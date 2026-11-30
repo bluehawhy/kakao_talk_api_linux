@@ -6,6 +6,8 @@ services:
     environment:
       # Set in your deployment environment or .env, not in source control.
       KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
+      # Optional public base URL; the dashboard supplies this automatically for published projects.
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
       # Optional override; defaults to the latest published project release.
       KAKAO_INSTALLER_URL: ${KAKAO_INSTALLER_URL:-}
     ports:
