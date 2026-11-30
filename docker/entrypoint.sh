@@ -44,17 +44,33 @@ bootstrap_wine() {
   else
     exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
     if [ ! -f "$exe" ]; then
-      if [ ! -r /opt/installer/KakaoTalk_Setup.exe ]; then
-        set_state installer_missing
-        echo 'Place official KakaoTalk_Setup.exe in the installer directory and restart.' >&2
-      else
-        set_state installing
-        wine /opt/installer/KakaoTalk_Setup.exe /S || true
-        wineserver -w || true
-        if [ ! -f "$exe" ]; then
-          set_state install_failed
-          echo 'KakaoTalk installation did not produce the expected executable.' >&2
+      installer=/opt/installer/KakaoTalk_Setup.exe
+      installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
+      mkdir -p /opt/installer
+      if [ ! -s "$installer" ]; then
+        set_state downloading_installer
+        echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
+        if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+          --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
+          rm -f "${installer}.tmp"
+          set_state installer_download_failed
+          echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
+          return
         fi
+        if [ ! -s "${installer}.tmp" ]; then
+          rm -f "${installer}.tmp"
+          set_state installer_download_failed
+          echo 'Downloaded KakaoTalk installer is empty.' >&2
+          return
+        fi
+        mv "${installer}.tmp" "$installer"
+      fi
+      set_state installing
+      wine "$installer" /S || true
+      wineserver -w || true
+      if [ ! -f "$exe" ]; then
+        set_state install_failed
+        echo 'KakaoTalk installation did not produce the expected executable.' >&2
       fi
     fi
     if [ -f "$exe" ]; then
