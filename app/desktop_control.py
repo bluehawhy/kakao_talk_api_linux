@@ -163,6 +163,71 @@ class DesktopControl:
                 raise ValueError("coordinates outside the virtual display")
             _run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "--repeat", str(count), "--delay", "100", str(button))
 
+    def click_named_button(self, *, window_title: str, button_names: tuple[str, ...]) -> dict[str, object]:
+        """Click OCR-detected text only in the named active window's button area."""
+        if not isinstance(window_title, str) or not window_title.strip():
+            raise ValueError("window_title is required")
+        if not button_names or any(not isinstance(name, str) or not name.strip() for name in button_names):
+            raise ValueError("button_names are required")
+
+        normalize = lambda value: re.sub(r"[^0-9a-z가-힣]", "", value.casefold())
+        accepted = {normalize(name) for name in button_names}
+        with desktop_transaction():
+            window = self.active_window()
+            title = str(window["title"])
+            if window_title.casefold() not in title.casefold():
+                raise DesktopError("active window title does not match")
+            geometry = self.window_geometry(int(window["id"]))
+            png = _run("scrot", "-", timeout=10.0)
+            try:
+                result = subprocess.run(
+                    ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", "11", "tsv"],
+                    input=png,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20.0,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise DesktopError("button text recognition could not complete") from exc
+            if result.returncode:
+                raise DesktopError("button text recognition failed")
+
+            candidates: list[tuple[float, int, int, int, int, str]] = []
+            for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
+                fields = line.split("\t", 11)
+                if len(fields) != 12 or fields[0] != "5":
+                    continue
+                try:
+                    left, top, width, height = map(int, fields[6:10])
+                    confidence = float(fields[10])
+                except ValueError:
+                    continue
+                text = fields[11].strip()
+                if normalize(text) not in accepted or confidence < 25:
+                    continue
+                center_x = left + width // 2
+                center_y = top + height // 2
+                if center_x < geometry["x"] + geometry["width"] * 0.45:
+                    continue
+                if center_y < geometry["y"] + geometry["height"] * 0.58:
+                    continue
+                if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
+                    continue
+                candidates.append((confidence, center_x, center_y, width, height, text))
+
+            if not candidates:
+                raise DesktopError("named button was not found in the active window")
+            confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[0], item[1], item[2]))
+            self.click(x, y)
+            return {
+                "window_title": title,
+                "button_name": label,
+                "confidence": round(confidence, 1),
+                "x": x,
+                "y": y,
+            }
+
     def scroll(self, direction: str, *, steps: int = 1) -> None:
         """Scroll at the current pointer location."""
         buttons = {"up": "4", "down": "5", "left": "6", "right": "7"}
