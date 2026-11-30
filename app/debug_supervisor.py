@@ -15,7 +15,7 @@ import time
 from app.settings import InvalidSettings, load_settings
 
 STATE = Path("/tmp/kakao-debug-state")
-PASSFILE = Path(os.environ["WINEPREFIX"]) / ".debug-vnc-pass"
+PASSFILE = Path(os.environ.get("KAKAO_SETTINGS_DIR", "/data/settings")) / ".debug-vnc-pass"
 stop_requested = False
 
 
