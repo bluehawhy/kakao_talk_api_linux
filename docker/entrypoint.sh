@@ -10,6 +10,7 @@ set_state() {
 set_install_stage() {
   printf '%s\n' "$1" > "${INSTALL_STAGE}.tmp"
   mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
+  echo "Installation stage: $1"
 }
 cleanup() {
   [ -z "${debug_pid:-}" ] || kill "$debug_pid" 2>/dev/null || true
