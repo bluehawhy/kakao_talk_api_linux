@@ -42,6 +42,16 @@ bootstrap_wine() {
     set_state install_failed
     echo 'Wine initialization failed.' >&2
   else
+    if [ ! -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
+      set_state installing_dependencies
+      echo 'Installing KakaoTalk Wine dependencies.'
+      if ! winetricks -q cjkfonts vcrun2022 riched20 msftedit; then
+        set_state install_failed
+        echo 'KakaoTalk Wine dependency installation failed.' >&2
+        return
+      fi
+      touch "$WINEPREFIX/.kakao-dependencies-ready"
+    fi
     exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
     installer=/opt/installer/KakaoTalk_Setup.exe
     installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
