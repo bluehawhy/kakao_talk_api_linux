@@ -68,7 +68,13 @@ bootstrap_wine() {
     fi
     if [ ! -f "$exe" ] || [ "$new_installer" -eq 1 ]; then
       set_state installing
-      wine "$installer" /S || true
+      echo 'Running KakaoTalk installer interactively with ko_KR.UTF-8.'
+      if LANG=ko_KR.UTF-8 wine "$installer"; then
+        installer_status=0
+      else
+        installer_status=$?
+      fi
+      echo "KakaoTalk installer exited with status ${installer_status}."
       wineserver -w || true
       if [ ! -f "$exe" ]; then
         set_state install_failed
