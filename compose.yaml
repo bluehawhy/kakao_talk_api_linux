@@ -1,0 +1,21 @@
+services:
+  kakao-api:
+    build: .
+    init: true
+    restart: unless-stopped
+    environment:
+      # Set in your deployment environment or .env, not in source control.
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+      # Diagnostic viewer listens only while enabled and only on the host.
+      - "127.0.0.1:6080:6080"
+    volumes:
+      - kakao-wine:/data/wine
+      - kakao-settings:/data/settings
+      # Download the official installer into ./installer before starting.
+      - ./installer:/opt/installer:ro
+
+volumes:
+  kakao-wine:
+  kakao-settings:
