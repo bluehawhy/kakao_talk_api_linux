@@ -43,28 +43,30 @@ bootstrap_wine() {
     echo 'Wine initialization failed.' >&2
   else
     exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-    if [ ! -f "$exe" ]; then
-      installer=/opt/installer/KakaoTalk_Setup.exe
-      installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
-      mkdir -p /opt/installer
-      if [ ! -s "$installer" ]; then
-        set_state downloading_installer
-        echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
-        if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
-          --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
-          rm -f "${installer}.tmp"
-          set_state installer_download_failed
-          echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
-          return
-        fi
-        if [ ! -s "${installer}.tmp" ]; then
-          rm -f "${installer}.tmp"
-          set_state installer_download_failed
-          echo 'Downloaded KakaoTalk installer is empty.' >&2
-          return
-        fi
-        mv "${installer}.tmp" "$installer"
+    installer=/opt/installer/KakaoTalk_Setup.exe
+    installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
+    mkdir -p /opt/installer
+    new_installer=0
+    if [ ! -s "$installer" ]; then
+      set_state downloading_installer
+      echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
+      if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+        --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
+        rm -f "${installer}.tmp"
+        set_state installer_download_failed
+        echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
+        return
       fi
+      if [ ! -s "${installer}.tmp" ]; then
+        rm -f "${installer}.tmp"
+        set_state installer_download_failed
+        echo 'Downloaded KakaoTalk installer is empty.' >&2
+        return
+      fi
+      mv "${installer}.tmp" "$installer"
+      new_installer=1
+    fi
+    if [ ! -f "$exe" ] || [ "$new_installer" -eq 1 ]; then
       set_state installing
       wine "$installer" /S || true
       wineserver -w || true
