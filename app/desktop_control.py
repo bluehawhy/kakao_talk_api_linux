@@ -1,0 +1,226 @@
+"""Internal X11 desktop primitives for the container's isolated display.
+
+No HTTP routes are provided here. Callers must verify the intended window and
+UI state before performing an action; command success does not prove that the
+application accepted it. Human noVNC input is outside this module's lock.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import re
+import subprocess
+import threading
+import time
+from typing import Iterator
+from uuid import uuid4
+
+_LOCK_PATH = Path("/tmp/kakao-desktop-control.lock")
+_THREAD_LOCK = threading.RLock()
+_THREAD_STATE = threading.local()
+_KEY_SEQUENCE = re.compile(r"^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*$")
+_MAX_CLIPBOARD_BYTES = 1024 * 1024
+
+
+class DesktopError(RuntimeError):
+    """An action failed or could not be verified."""
+
+
+class DesktopLockTimeout(DesktopError):
+    """Another automation operation held the desktop lock too long."""
+
+
+@contextmanager
+def desktop_transaction(timeout: float = 15.0) -> Iterator[None]:
+    """Serialize cooperating threads and processes; supports nested calls.
+
+    Keep compound workflows in one transaction so another worker cannot change
+    the focused window or clipboard between a check and its action.
+    """
+    if timeout <= 0:
+        raise ValueError("timeout must be positive")
+    deadline = time.monotonic() + timeout
+    if not _THREAD_LOCK.acquire(timeout=timeout):
+        raise DesktopLockTimeout("desktop is busy")
+    depth = getattr(_THREAD_STATE, "depth", 0)
+    fd = None
+    try:
+        if depth == 0:
+            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(_LOCK_PATH, flags, 0o600)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise DesktopLockTimeout("desktop is busy")
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        _THREAD_STATE.depth = depth + 1
+        try:
+            yield
+        finally:
+            _THREAD_STATE.depth = depth
+            if fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        _THREAD_LOCK.release()
+
+
+def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> bytes:
+    """Do not log arguments, output, clipboard content, or screenshots."""
+    try:
+        result = subprocess.run(
+            args,
+            input=input_bytes,
+            stdin=subprocess.DEVNULL if input_bytes is None else None,
+            # xclip -in forks a clipboard owner; do not leave a captured stdout
+            # pipe open in that background process.
+            stdout=subprocess.DEVNULL if input_bytes is not None else subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DesktopError(f"{args[0]} could not complete") from exc
+    if result.returncode:
+        raise DesktopError(f"{args[0]} failed with exit code {result.returncode}")
+    return result.stdout or b""
+
+
+def _positive_int(value: int, name: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+class DesktopControl:
+    """Use only within the container X11 session, not the host Wayland desktop."""
+
+    def screen_size(self) -> tuple[int, int]:
+        with desktop_transaction():
+            try:
+                width, height = map(int, _run("xdotool", "getdisplaygeometry").split())
+                return _positive_int(width, "width"), _positive_int(height, "height")
+            except ValueError as exc:
+                raise DesktopError("could not determine screen geometry") from exc
+
+    def screenshot_png(self) -> bytes:
+        """Return PNG bytes in memory; no screenshot file or log is created."""
+        with desktop_transaction():
+            data = _run("scrot", "-", timeout=10.0)
+            if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise DesktopError("screen capture did not return PNG data")
+            return data
+
+    def active_window(self) -> dict[str, object]:
+        with desktop_transaction():
+            try:
+                window_id = _positive_int(int(_run("xdotool", "getactivewindow").strip()), "window_id")
+                title = _run("xdotool", "getwindowname", str(window_id)).decode("utf-8", errors="replace").rstrip("\n")
+            except ValueError as exc:
+                raise DesktopError("could not determine active window") from exc
+            return {"id": window_id, "title": title}
+
+    def activate_window(self, window_id: int) -> None:
+        with desktop_transaction():
+            _run("xdotool", "windowactivate", "--sync", str(_positive_int(window_id, "window_id")))
+
+    def window_geometry(self, window_id: int) -> dict[str, int]:
+        """Return the window's X11 geometry without executing shell output."""
+        with desktop_transaction():
+            output = _run("xdotool", "getwindowgeometry", "--shell", str(_positive_int(window_id, "window_id")))
+            fields: dict[str, int] = {}
+            try:
+                for line in output.decode("ascii").splitlines():
+                    name, separator, value = line.partition("=")
+                    if separator and name in {"X", "Y", "WIDTH", "HEIGHT"}:
+                        fields[name] = int(value)
+                if set(fields) != {"X", "Y", "WIDTH", "HEIGHT"}:
+                    raise ValueError("geometry is incomplete")
+                _positive_int(fields["WIDTH"], "width")
+                _positive_int(fields["HEIGHT"], "height")
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise DesktopError("could not determine window geometry") from exc
+            return {"x": fields["X"], "y": fields["Y"], "width": fields["WIDTH"], "height": fields["HEIGHT"]}
+
+    def click(self, x: int, y: int, *, button: int = 1, count: int = 1) -> None:
+        """Screen-absolute coordinates; valid buttons are left, middle, right."""
+        if type(x) is not int or type(y) is not int or x < 0 or y < 0:
+            raise ValueError("coordinates must be non-negative integers")
+        if type(button) is not int or button not in (1, 2, 3):
+            raise ValueError("invalid mouse button")
+        if type(count) is not int or count not in (1, 2):
+            raise ValueError("count must be 1 or 2")
+        with desktop_transaction():
+            width, height = self.screen_size()
+            if not (0 <= x < width and 0 <= y < height):
+                raise ValueError("coordinates outside the virtual display")
+            _run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "--repeat", str(count), "--delay", "100", str(button))
+
+    def scroll(self, direction: str, *, steps: int = 1) -> None:
+        """Scroll at the current pointer location."""
+        buttons = {"up": "4", "down": "5", "left": "6", "right": "7"}
+        if direction not in buttons or type(steps) is not int or not 1 <= steps <= 100:
+            raise ValueError("invalid scroll request")
+        with desktop_transaction():
+            _run("xdotool", "click", "--repeat", str(steps), "--delay", "50", buttons[direction], timeout=10.0)
+
+    def press(self, keys: str) -> None:
+        """Send one X11 key or combination, e.g. Return or ctrl+shift+a."""
+        if not isinstance(keys, str) or len(keys) > 100 or not _KEY_SEQUENCE.fullmatch(keys):
+            raise ValueError("invalid key combination")
+        with desktop_transaction():
+            _run("xdotool", "key", "--clearmodifiers", keys)
+
+    def set_clipboard(self, text: str) -> None:
+        if not isinstance(text, str):
+            raise TypeError("clipboard content must be text")
+        data = text.encode("utf-8")
+        if len(data) > _MAX_CLIPBOARD_BYTES:
+            raise ValueError("clipboard content is too large")
+        with desktop_transaction():
+            _run("xclip", "-selection", "clipboard", "-in", input_bytes=data)
+
+    def get_clipboard(self, *, timeout: float = 5.0) -> str:
+        if not 0 < timeout <= 30:
+            raise ValueError("invalid clipboard timeout")
+        with desktop_transaction():
+            data = _run("xclip", "-selection", "clipboard", "-out", timeout=timeout)
+            if len(data) > _MAX_CLIPBOARD_BYTES:
+                raise DesktopError("clipboard content is too large")
+            try:
+                return data.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise DesktopError("clipboard does not contain UTF-8 text") from exc
+
+    def paste_text(self, text: str) -> None:
+        """Set the clipboard and paste without pressing Enter or sending a message."""
+        with desktop_transaction():
+            self.set_clipboard(text)
+            self.press("ctrl+v")
+
+    def copy_selection(self, *, timeout: float = 3.0) -> str:
+        """Copy the current selection; reject unchanged clipboard on failure."""
+        if not 0 < timeout <= 30:
+            raise ValueError("invalid copy timeout")
+        with desktop_transaction(timeout=max(15.0, timeout + 5.0)):
+            marker = "kakao-copy-marker-" + uuid4().hex
+            self.set_clipboard(marker)
+            self.press("ctrl+c")
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    value = self.get_clipboard(timeout=min(0.5, max(0.05, deadline - time.monotonic())))
+                except DesktopError:
+                    time.sleep(0.05)
+                    continue
+                if value != marker:
+                    return value
+                time.sleep(0.05)
+            raise DesktopError("copy could not be confirmed")
