@@ -47,7 +47,7 @@ bootstrap_wine() {
   set_install_stage wine_initialization
   if ! wineboot --init; then
     set_state install_failed
-    set_install_stage failed_kakao_installation_installer_download_installer_download_wine_dependencies_wine_initialization
+    set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
   else
     if [ ! -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
@@ -56,7 +56,7 @@ bootstrap_wine() {
       echo 'Installing KakaoTalk Wine dependencies.'
       if ! winetricks -q cjkfonts vcrun2022 riched20 msftedit; then
         set_state install_failed
-        set_install_stage failed
+        set_install_stage failed_wine_dependencies
         echo 'KakaoTalk Wine dependency installation failed.' >&2
         return
       fi
@@ -75,14 +75,14 @@ bootstrap_wine() {
         --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
         rm -f "${installer}.tmp"
         set_state installer_download_failed
-        set_install_stage failed
+        set_install_stage failed_installer_download
         echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
         return
       fi
       if [ ! -s "${installer}.tmp" ]; then
         rm -f "${installer}.tmp"
         set_state installer_download_failed
-        set_install_stage failed
+        set_install_stage failed_installer_download
         echo 'Downloaded KakaoTalk installer is empty.' >&2
         return
       fi
@@ -102,7 +102,7 @@ bootstrap_wine() {
       wineserver -w || true
       if [ ! -f "$exe" ]; then
         set_state install_failed
-        set_install_stage failed
+        set_install_stage failed_kakao_installation
         echo 'KakaoTalk installation did not produce the expected executable.' >&2
       fi
     fi
