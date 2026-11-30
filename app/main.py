@@ -84,7 +84,7 @@ def startup() -> None:
 
 def authorize(authorization: str | None) -> None:
     token = os.environ.get("KAKAO_CONTROL_TOKEN", "")
-    if len(token) < 16:
+    if len(token) < 12:
         raise HTTPException(status_code=503, detail={"code": "control_token_not_configured"})
     supplied = authorization or ""
     if not hmac.compare_digest(supplied.encode("utf-8"), ("Bearer " + token).encode("utf-8")):
