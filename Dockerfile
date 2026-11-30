@@ -4,21 +4,27 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     LANG=ko_KR.UTF-8 \
     TZ=Asia/Seoul \
-    WINEARCH=win32 \
-    WINEPREFIX=/data/wine \
+    WINEARCH=win64 \
+    WINEPREFIX=/data/wine/win64 \
     KAKAO_SETTINGS_DIR=/data/settings \
     KAKAO_CONTAINER_MANAGED=1 \
     WINEDEBUG=-all \
+    PATH=/opt/wine-11.8-staging-amd64/bin:${PATH} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 RUN dpkg --add-architecture i386 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-       wine wine32:i386 curl ca-certificates xvfb xauth openbox fonts-nanum locales tzdata \
+       wine wine32:i386 winetricks curl ca-certificates xz-utils xvfb xauth openbox fonts-nanum locales tzdata \
        x11vnc novnc websockify xdotool xclip scrot \
     && sed -i 's/^# *\(ko_KR.UTF-8 UTF-8\)/\1/' /etc/locale.gen \
     && locale-gen \
+    && curl --fail --location --silent --show-error \
+       https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-amd64.tar.xz \
+       --output /tmp/wine-11.8-staging-amd64.tar.xz \
+    && tar -xJf /tmp/wine-11.8-staging-amd64.tar.xz -C /opt \
+    && rm -f /tmp/wine-11.8-staging-amd64.tar.xz \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
     && mkdir -p /data/wine /data/settings /opt/kakao /opt/installer \
