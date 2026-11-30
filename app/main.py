@@ -11,6 +11,7 @@ import time
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
@@ -254,4 +255,12 @@ def send_message() -> None:
     unavailable()
 
 # noVNC static client files are installed by the system package in the image.
-app.mount("/viewer", StaticFiles(directory="/usr/share/novnc", html=True), name="viewer-static")
+NOVNC_DIR = Path("/usr/share/novnc").resolve()
+
+
+@app.get("/viewer/{asset_path:path}")
+def viewer_asset(asset_path: str) -> FileResponse:
+    asset = (NOVNC_DIR / asset_path).resolve()
+    if not asset.is_relative_to(NOVNC_DIR) or not asset.is_file():
+        raise HTTPException(status_code=404, detail="Not Found")
+    return FileResponse(asset)
