@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#10131b">
+  <title>카카오톡 가상 데스크톱</title>
+  <style>
+    :root { color-scheme: dark; font-family: Inter, Pretendard, "Noto Sans KR", system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; color: #eef2ff; background: radial-gradient(ellipse at top, #222b45 0, #10131b 55%); }
+    main { width: min(1180px, calc(100% - 32px)); margin: 0 auto; padding: 42px 0 28px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 22px; }
+    h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); letter-spacing: -.04em; }
+    .subtitle { color: #a8b1c7; margin: 9px 0 0; }
+    .status { border: 1px solid #39425a; border-radius: 999px; padding: 8px 12px; font-size: 13px; color: #cbd5e1; white-space: nowrap; }
+    .status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #64748b; }
+    .status[data-kind="ready"]::before { background: #4ade80; }
+    .status[data-kind="wait"]::before { background: #fbbf24; }
+    .status[data-kind="error"]::before { background: #fb7185; }
+    .card { overflow: hidden; border: 1px solid #30394d; border-radius: 18px; background: #171c28; box-shadow: 0 24px 80px #0005; }
+    .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 16px; border-bottom: 1px solid #30394d; }
+    .toolbar strong { font-size: 14px; }
+    button { border: 1px solid #47536c; border-radius: 9px; padding: 8px 12px; color: #eef2ff; background: #252d3d; cursor: pointer; }
+    button:hover { background: #303b50; }
+    .screen { position: relative; min-height: 300px; aspect-ratio: 16 / 10; background: #090b10; }
+    iframe { width: 100%; height: 100%; min-height: 300px; border: 0; position: absolute; inset: 0; background: #090b10; }
+    .message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
+    .message[hidden] { display: none; }
+    .message span { color: #9aa6bd; font-size: 14px; }
+    footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 16px 2px 0; }
+    @media (max-width: 620px) {
+      main { width: min(100% - 20px, 1180px); padding-top: 24px; }
+      header { display: block; }
+      .status { display: inline-block; margin-top: 16px; }
+      .screen, iframe { min-height: 58vh; }
+      .screen { aspect-ratio: auto; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>카카오톡 가상 데스크톱</h1>
+        <p class="subtitle">컨테이너에서 실행 중인 화면을 확인합니다.</p>
+      </div>
+      <div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div>
+    </header>
+    <section class="card" aria-label="가상 데스크톱 화면">
+      <div class="toolbar">
+        <strong>화면 보기</strong>
+        <button id="fullscreen" type="button">전체 화면</button>
+      </div>
+      <div id="screen" class="screen">
+        <div id="message" class="message">
+          <strong id="message-title">화면 상태를 확인하고 있어요.</strong>
+          <span id="message-detail">잠시만 기다려주세요.</span>
+        </div>
+      </div>
+    </section>
+    <footer>
+      화면 연결 시 noVNC가 요청하는 비밀번호를 입력하세요. 비밀번호는 서버의 가상 화면 연결용이며 카카오 계정 비밀번호와 다릅니다.
+    </footer>
+  </main>
+  <script>
+    // Public API deployment and the dashboard's project URL path.
+    const apiBase = "https://api.bluewaikiki.top/kakao_talk";
+    const statusNode = document.getElementById("status");
+    const message = document.getElementById("message");
+    const title = document.getElementById("message-title");
+    const detail = document.getElementById("message-detail");
+    let frame;
+
+    function show(kind, label, heading, description) {
+      statusNode.dataset.kind = kind;
+      statusNode.textContent = label;
+      title.textContent = heading;
+      detail.textContent = description;
+      message.hidden = false;
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch(apiBase + "/v1/desktop/viewer-status", { cache: "no-store" });
+        if (!response.ok) throw new Error("API " + response.status);
+        const state = await response.json();
+
+        if (!state.enabled) {
+          show("wait", "화면 꺼짐", "가상 화면이 꺼져 있습니다.", "서버 설정에서 화면을 켜고 컨테이너를 재시작하세요.");
+          return;
+        }
+        if (state.state === "password_required") {
+          show("wait", "비밀번호 설정 필요", "화면 연결 비밀번호가 필요합니다.", "서버에서 가상 화면 비밀번호를 먼저 설정한 뒤 새로고침하세요.");
+          return;
+        }
+        if (state.state !== "enabled") {
+          const installing = ["initializing", "downloading_installer", "installing", "launching"].includes(state.runtime);
+          show("wait", installing ? "초기화 중" : "화면 준비 중",
+            installing ? "카카오톡 실행 환경을 준비하고 있습니다." : "가상 화면 뷰어를 준비하고 있습니다.",
+            "준비가 끝나면 이 페이지를 새로고침하세요.");
+          return;
+        }
+        statusNode.dataset.kind = "ready";
+        statusNode.textContent = "화면 연결 가능";
+        message.hidden = true;
+        if (!frame) {
+          const apiPath = "/kakao_talk/viewer/websockify";
+          const viewer = apiBase + "/viewer/vnc.html?autoconnect=true&resize=scale&path=" + encodeURIComponent(apiPath);
+          frame = document.createElement("iframe");
+          frame.title = "카카오톡 가상 데스크톱";
+          frame.allow = "fullscreen";
+          frame.src = viewer;
+          document.getElementById("screen").appendChild(frame);
+        }
+      } catch (error) {
+        show("error", "API 연결 실패", "서버 상태를 가져오지 못했습니다.", "API 배포와 공개 주소를 확인한 뒤 다시 시도하세요.");
+      }
+    }
+
+    document.getElementById("fullscreen").addEventListener("click", async () => {
+      const screen = document.getElementById("screen");
+      try {
+        if (document.fullscreenElement) await document.exitFullscreen();
+        else await screen.requestFullscreen();
+      } catch (_) {}
+    });
+    refresh();
+  </script>
+</body>
+</html>
