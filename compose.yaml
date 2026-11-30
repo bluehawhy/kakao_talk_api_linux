@@ -5,7 +5,7 @@ services:
     restart: unless-stopped
     environment:
       # Set in your deployment environment or .env, not in source control.
-      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}\n      # Optional installer override; the default is the latest published project release.\n      KAKAO_INSTALLER_URL: ${KAKAO_INSTALLER_URL:-}
     ports:
       - "127.0.0.1:8000:8000"
       # Diagnostic viewer listens only while enabled and only on the host.
