@@ -6,6 +6,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     TZ=Asia/Seoul \
     WINEARCH=win32 \
     WINEPREFIX=/data/wine \
+    KAKAO_SETTINGS_DIR=/data/settings \
+    KAKAO_CONTAINER_MANAGED=1 \
     WINEDEBUG=-all \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
@@ -19,7 +21,7 @@ RUN dpkg --add-architecture i386 \
     && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
-    && mkdir -p /data/wine /opt/kakao /opt/installer \
+    && mkdir -p /data/wine /data/settings /opt/kakao /opt/installer \
     && chown -R app:app /data /opt/kakao
 
 WORKDIR /opt/kakao

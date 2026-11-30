@@ -1,4 +1,4 @@
-"""Opt-in local viewer for the container's Xvfb display.
+"""Locally accessible viewer, using the saved startup configuration.
 
 Each viewer component gets its own process group so that disabling it also
 terminates any WebSocket connection workers, not just the listener.
@@ -12,7 +12,8 @@ import socket
 import subprocess
 import time
 
-FLAG = Path("/tmp/kakao-debug-enabled")
+from app.settings import InvalidSettings, load_settings
+
 STATE = Path("/tmp/kakao-debug-state")
 PASSFILE = Path(os.environ["WINEPREFIX"]) / ".debug-vnc-pass"
 stop_requested = False
@@ -59,15 +60,19 @@ def main() -> None:
     os.umask(0o077)
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
-    FLAG.unlink(missing_ok=True)
-    state("stopped")
+    try:
+        enabled = load_settings()["desktop_enabled"]
+    except (OSError, InvalidSettings):
+        state("configuration_error")
+        return
+    state("starting" if enabled else "stopped")
     vnc: subprocess.Popen[bytes] | None = None
     web: subprocess.Popen[bytes] | None = None
     started = 0.0
     ready = False
     try:
         while not stop_requested:
-            if FLAG.exists() and PASSFILE.is_file() and PASSFILE.stat().st_size:
+            if enabled and PASSFILE.is_file() and PASSFILE.stat().st_size:
                 if vnc is None:
                     state("starting")
                     try:
@@ -83,35 +88,36 @@ def main() -> None:
                         )
                     except OSError:
                         print("Diagnostic viewer could not start.", flush=True)
-                        FLAG.unlink(missing_ok=True)
                         terminate(web)
                         terminate(vnc)
                         web = vnc = None
-                        state("stopped")
-                        continue
+                        state("failed")
+                        return
                     started = time.monotonic()
                 assert web is not None
                 if vnc.poll() is not None or web.poll() is not None:
-                    print("Diagnostic viewer failed; it has been disabled.", flush=True)
-                    FLAG.unlink(missing_ok=True)
+                    print("Diagnostic viewer failed; saved configuration remains unchanged.", flush=True)
+                    state("failed")
+                    return
                 elif ready or (port_open(5900) and port_open(6080)):
                     ready = True
                     state("enabled")
                 elif time.monotonic() - started > 6:
-                    print("Diagnostic viewer startup timed out; it has been disabled.", flush=True)
-                    FLAG.unlink(missing_ok=True)
+                    print("Diagnostic viewer startup timed out; saved configuration remains unchanged.", flush=True)
+                    state("failed")
+                    return
             else:
                 terminate(web)
                 terminate(vnc)
                 web = vnc = None
                 ready = False
-                state("stopped")
+                state("password_required" if enabled else "stopped")
             time.sleep(0.5)
     finally:
-        FLAG.unlink(missing_ok=True)
         terminate(web)
         terminate(vnc)
-        state("stopped")
+        if stop_requested:
+            state("stopped")
 
 
 if __name__ == "__main__":
