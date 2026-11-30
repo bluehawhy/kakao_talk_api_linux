@@ -55,7 +55,11 @@ INSTALL_STAGES = {
     "kakao_installation": (4, "카카오톡 설치"),
     "launching": (5, "카카오톡 실행"),
     "complete": (5, "설치 완료"),
-    "failed": (0, "설치 실패"),
+    "failed_wine_initialization": (1, "Wine 초기화 실패"),
+    "failed_wine_dependencies": (2, "Wine 의존성 설치 실패"),
+    "failed_installer_download": (3, "카카오톡 설치 파일 다운로드 실패"),
+    "failed_kakao_installation": (4, "카카오톡 설치 실패"),
+    "complete": (5, "설치 완료"),
 }
 VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
@@ -190,7 +194,7 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
     try:
         result = desktop.click_named_button(
             window_title="Wine Mono",
-            button_names=("설치(I)", "설치", "Install(I)", "Install"),
+            button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
         )
     except DesktopError as exc:
         raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc
@@ -204,7 +208,7 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
 
 
 @app.get("/v1/desktop/viewer-status")
-def desktop_viewer_status() -> dict[str, str | bool]:
+def desktop_viewer_status() -> dict[str, object]:
     """Public, non-sensitive status used by the read-only desktop viewer page."""
     try:
         settings = load_settings()
@@ -214,6 +218,7 @@ def desktop_viewer_status() -> dict[str, str | bool]:
         "enabled": settings["desktop_enabled"],
         "state": desktop_state(),
         "runtime": runtime_state(),
+        "installation": install_progress(),
     }
 
 
@@ -285,9 +290,9 @@ if PUBLIC_API_PREFIX:
 
 
 @app.get("/v1/session")
-def session() -> dict[str, str]:
+def session() -> dict[str, object]:
     # A running process does not prove that the user is signed in.
-    return {"runtime": runtime_state(), "login": "unknown"}
+    return {"runtime": runtime_state(), "installation": install_progress(), "login": "unknown"}
 
 
 @app.post("/v1/session/login", status_code=503)
