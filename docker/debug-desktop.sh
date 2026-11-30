@@ -3,7 +3,8 @@
 set -eu
 umask 077
 STATE=/tmp/kakao-debug-state
-PASSFILE="$WINEPREFIX/.debug-vnc-pass"
+SETTINGS_DIR="${KAKAO_SETTINGS_DIR:-/data/settings}"
+PASSFILE="$SETTINGS_DIR/.debug-vnc-pass"
 
 case "${1:-status}" in
   password)
