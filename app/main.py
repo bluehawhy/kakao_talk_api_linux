@@ -10,13 +10,22 @@ import signal
 import time
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+import websockets
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.settings import InvalidSettings, load_settings, update_desktop
 
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.bluewaikiki.top"],
+    allow_methods=["GET"],
+    allow_headers=["*"],
+)
 
 @app.middleware("http")
 async def strip_public_api_prefix(request, call_next):
@@ -137,6 +146,87 @@ def health() -> dict[str, str]:
     return {"status": "ok", "runtime": runtime_state()}
 
 
+@app.get("/v1/desktop/viewer-status")
+def desktop_viewer_status() -> dict[str, str | bool]:
+    """Public, non-sensitive status used by the read-only desktop viewer page."""
+    try:
+        settings = load_settings()
+    except (OSError, InvalidSettings) as exc:
+        raise HTTPException(status_code=503, detail={"code": "settings_unavailable"}) from exc
+    return {
+        "enabled": settings["desktop_enabled"],
+        "state": desktop_state(),
+        "runtime": runtime_state(),
+    }
+
+
+async def relay_viewer(websocket: WebSocket) -> None:
+    try:
+        enabled = load_settings()["desktop_enabled"]
+    except (OSError, InvalidSettings):
+        enabled = False
+    if not enabled or desktop_state() != "enabled":
+        await websocket.close(code=1013, reason="가상 화면이 켜져 있지 않습니다.")
+        return
+
+    client_protocol = websocket.headers.get("sec-websocket-protocol", "")
+    protocol = next((item.strip() for item in client_protocol.split(",") if item.strip()), None)
+    await websocket.accept(subprotocol=protocol)
+    try:
+        async with websockets.connect(
+            "ws://127.0.0.1:6080/websockify",
+            subprotocols=[protocol] if protocol else None,
+            max_size=None,
+        ) as upstream:
+            async def browser_to_viewer() -> None:
+                while True:
+                    message = await websocket.receive()
+                    if message["type"] == "websocket.disconnect":
+                        return
+                    if message.get("bytes") is not None:
+                        await upstream.send(message["bytes"])
+                    elif message.get("text") is not None:
+                        await upstream.send(message["text"])
+
+            async def viewer_to_browser() -> None:
+                async for message in upstream:
+                    if isinstance(message, bytes):
+                        await websocket.send_bytes(message)
+                    else:
+                        await websocket.send_text(message)
+
+            tasks = {
+                asyncio.create_task(browser_to_viewer()),
+                asyncio.create_task(viewer_to_browser()),
+            }
+            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                task.result()
+    except WebSocketDisconnect:
+        return
+    except Exception:
+        try:
+            await websocket.close(code=1011, reason="화면 연결이 종료되었습니다.")
+        except Exception:
+            pass
+
+
+@app.websocket("/viewer/websockify")
+async def desktop_viewer_websocket(websocket: WebSocket) -> None:
+    await relay_viewer(websocket)
+
+
+if PUBLIC_API_PREFIX:
+    app.add_api_websocket_route(
+        f"{PUBLIC_API_PREFIX}/viewer/websockify",
+        relay_viewer,
+        name="desktop-viewer-websocket-prefixed",
+    )
+
+
 @app.get("/v1/session")
 def session() -> dict[str, str]:
     # A running process does not prove that the user is signed in.
@@ -162,3 +252,6 @@ def open_chat() -> None:
 def send_message() -> None:
     # No click or message is sent without a verified GUI adapter.
     unavailable()
+
+# noVNC static client files are installed by the system package in the image.
+app.mount("/viewer", StaticFiles(directory="/usr/share/novnc", html=True), name="viewer-static")
