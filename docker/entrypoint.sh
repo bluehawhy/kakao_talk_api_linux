@@ -47,7 +47,7 @@ bootstrap_wine() {
   set_install_stage wine_initialization
   if ! wineboot --init; then
     set_state install_failed
-    set_install_stage failed
+    set_install_stage failed_kakao_installation_installer_download_installer_download_wine_dependencies_wine_initialization
     echo 'Wine initialization failed.' >&2
   else
     if [ ! -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
