@@ -17,7 +17,7 @@ from app.settings import InvalidSettings, load_settings, update_desktop
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 STATE_FILE = Path("/tmp/kakao-runtime-state")
-VALID_STATES = {"starting", "initializing", "installer_missing", "installing", "install_failed", "launching", "process_running", "process_exited"}
+VALID_STATES = {"starting", "initializing", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
 applied_revision: str | None = None
