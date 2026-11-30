@@ -106,7 +106,7 @@
         statusNode.textContent = "화면 연결 가능";
         message.hidden = true;
         if (!frame) {
-          const apiPath = "/kakao_talk/viewer/websockify";
+          const apiPath = "kakao_talk/viewer/websockify";
           const viewer = apiBase + "/viewer/vnc.html?autoconnect=true&resize=scale&path=" + encodeURIComponent(apiPath);
           frame = document.createElement("iframe");
           frame.title = "카카오톡 가상 데스크톱";
