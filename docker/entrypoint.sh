@@ -2,9 +2,15 @@
 set -eu
 
 STATE=/tmp/kakao-runtime-state
+INSTALL_STAGE=/tmp/kakao-install-stage
 set_state() {
   printf '%s\n' "$1" > "${STATE}.tmp"
   mv "${STATE}.tmp" "$STATE"
+}
+set_install_stage() {
+  printf '%s\n' "$1" > "${INSTALL_STAGE}.tmp"
+  mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
+  echo "Installation stage: $1"
 }
 cleanup() {
   [ -z "${debug_pid:-}" ] || kill "$debug_pid" 2>/dev/null || true
@@ -38,15 +44,19 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log &
 api_pid=$!
 bootstrap_wine() {
   set_state initializing
+  set_install_stage wine_initialization
   if ! wineboot --init; then
     set_state install_failed
+    set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
   else
     if [ ! -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
       set_state installing_dependencies
+      set_install_stage wine_dependencies
       echo 'Installing KakaoTalk Wine dependencies.'
       if ! winetricks -q cjkfonts vcrun2022 riched20 msftedit; then
         set_state install_failed
+        set_install_stage failed_wine_dependencies
         echo 'KakaoTalk Wine dependency installation failed.' >&2
         return
       fi
@@ -59,17 +69,20 @@ bootstrap_wine() {
     new_installer=0
     if [ ! -s "$installer" ]; then
       set_state downloading_installer
+      set_install_stage installer_download
       echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
       if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
         --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
         rm -f "${installer}.tmp"
         set_state installer_download_failed
+        set_install_stage failed_installer_download
         echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
         return
       fi
       if [ ! -s "${installer}.tmp" ]; then
         rm -f "${installer}.tmp"
         set_state installer_download_failed
+        set_install_stage failed_installer_download
         echo 'Downloaded KakaoTalk installer is empty.' >&2
         return
       fi
@@ -78,6 +91,7 @@ bootstrap_wine() {
     fi
     if [ ! -f "$exe" ] || [ "$new_installer" -eq 1 ]; then
       set_state installing
+      set_install_stage kakao_installation
       echo 'Running KakaoTalk installer interactively with ko_KR.UTF-8.'
       if LANG=ko_KR.UTF-8 wine "$installer"; then
         installer_status=0
@@ -88,10 +102,12 @@ bootstrap_wine() {
       wineserver -w || true
       if [ ! -f "$exe" ]; then
         set_state install_failed
+        set_install_stage failed_kakao_installation
         echo 'KakaoTalk installation did not produce the expected executable.' >&2
       fi
     fi
     if [ -f "$exe" ]; then
+      set_install_stage launching
       set_state launching
       wine "$exe" &
       wine_pid=$!
@@ -99,6 +115,7 @@ bootstrap_wine() {
       set_state process_running
       wait "$wine_pid" || true
       set_state process_exited
+      set_install_stage complete
     fi
   fi
 }

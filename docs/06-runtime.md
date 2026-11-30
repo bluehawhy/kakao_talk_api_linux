@@ -8,13 +8,31 @@
 - 별도 볼륨에 Wine 환경을 보관하고, 설치 파일이 없으면 GitHub의 최신 공개 릴리스에서 `KakaoTalk_Setup.exe`를 받아 카카오톡 설치·실행을 시도합니다. `KAKAO_INSTALLER_URL`로 다운로드 주소를 바꿀 수 있습니다.
 - noVNC 화면 설정 및 상태 API. 기본 설정은 켜짐이며 최초 화면 연결 비밀번호 설정 전에는 연결을 열지 않습니다.
 - 설정은 `kakao-settings` 볼륨에 저장하고 API 변경 후 Compose 재시작 정책으로 컨테이너를 다시 실행합니다.
-- `GET /healthz`로 API 실행 및 런타임 단계 확인. 대시보드 공개 URL처럼 `PUBLIC_API_URL`에 프로젝트 경로가 포함되면 접두어를 제거해 내부 API 경로로 전달합니다. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown` 반환.
+- `GET /healthz`와 `GET /v1/install`에서 런타임과 번호가 붙은 설치 진행 단계 확인. Wine Mono 창의 제목과 ‘설치’ 버튼을 OCR로 확인해 누르는 인증 API 포함. 대시보드 공개 URL처럼 `PUBLIC_API_URL`에 프로젝트 경로가 포함되면 접두어를 제거해 내부 API 경로로 전달합니다. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown` 반환.
 - 한국 시간 기준 화면 날짜 표기를 해석하고 오늘부터 3일 전까지 판별하는 함수. 실제 카톡 화면과의 연결은 미구현.
 - 내부 X11 화면 캡처, 창 확인, 마우스·키보드, 클립보드 및 협력 작업 간 잠금 기능. 상세는 [기본 화면 조작](07-desktop-control.md)을 참고하세요.
 
 ## 미구현
 
 카카오톡 로그인·모바일 인증 상태 확인, 채팅방 목록·식별·이동, 메시지 전송 및 전후 비교, 작업 큐 및 결과 API는 구현되지 않았습니다. 관련 경로 `POST /v1/session/login`, `GET /v1/chats`, `POST /v1/chats/open`, `POST /v1/messages`는 `503 automation_unavailable`을 반환합니다. 인증정보나 메시지를 넣어도 카톡에 전달하지 않습니다.
+
+## 설치 진행 단계와 Wine Mono 창
+
+설치 순서는 런타임 상태와 별도 단계 값으로 함께 기록합니다. `GET /healthz`는 공개 상태 확인용이고, `GET /v1/install`은 제어 토큰이 필요합니다. 1단계 Wine 초기화, 2단계 Wine 의존성, 3단계 설치 파일 다운로드, 4단계 카카오톡 설치, 5단계 카카오톡 실행 순으로 표시합니다. 로그에도 해당 작업 이름이 남습니다.
+
+```bash
+curl http://127.0.0.1:8000/healthz
+curl -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" http://127.0.0.1:8000/v1/install
+```
+
+Wine Mono 설치 관리자 창이 화면에 나타나면 아래 요청으로 버튼을 누릅니다. API는 활성 창 제목이 Wine Mono인지 확인한 다음, 창 하단 오른쪽에서 OCR이 ‘설치(I)’ 또는 ‘Install(I)’ 글자를 찾아 해당 버튼 위치를 클릭합니다. 제목이나 버튼이 확인되지 않으면 조작하지 않습니다.
+
+```bash
+curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
+  http://127.0.0.1:8000/v1/install/wine-mono
+```
+
+응답은 버튼 클릭 시도 결과입니다. 설치가 끝났다는 뜻은 아니므로 런타임 및 설치 단계를 다시 조회하세요. 한국어·영어 Tesseract OCR이 설치된 새 이미지가 필요합니다. API의 오류 응답과 설치 로그를 함께 보면 실패한 단계와 이유를 구분할 수 있습니다.
 
 ## 실행 시도
 

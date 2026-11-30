@@ -18,7 +18,7 @@ RUN dpkg --add-architecture i386 \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
        wine wine32:i386 curl ca-certificates xz-utils cabextract unzip p7zip-full file xvfb xauth openbox fonts-nanum locales tzdata \
-       x11vnc novnc websockify xdotool xclip scrot \
+       x11vnc novnc websockify xdotool xclip scrot tesseract-ocr tesseract-ocr-kor \
     && sed -i 's/^# *\(ko_KR.UTF-8 UTF-8\)/\1/' /etc/locale.gen \
     && locale-gen \
     && curl --fail --location --silent --show-error \

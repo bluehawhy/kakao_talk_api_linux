@@ -18,13 +18,14 @@ import websockets
 from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.settings import InvalidSettings, load_settings, update_desktop
+from app.desktop_control import DesktopControl, DesktopError
 
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://app.bluewaikiki.top"],
-    allow_methods=["GET"],
+    allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
 
@@ -46,6 +47,19 @@ async def strip_public_api_prefix(request, call_next):
 
 PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 STATE_FILE = Path("/tmp/kakao-runtime-state")
+INSTALL_STAGE_FILE = Path("/tmp/kakao-install-stage")
+INSTALL_STAGES = {
+    "wine_initialization": (1, "Wine 초기화"),
+    "wine_dependencies": (2, "Wine 의존성 설치"),
+    "installer_download": (3, "카카오톡 설치 파일 다운로드"),
+    "kakao_installation": (4, "카카오톡 설치"),
+    "launching": (5, "카카오톡 실행"),
+    "complete": (5, "설치 완료"),
+    "failed_wine_initialization": (1, "Wine 초기화 실패"),
+    "failed_wine_dependencies": (2, "Wine 의존성 설치 실패"),
+    "failed_installer_download": (3, "카카오톡 설치 파일 다운로드 실패"),
+    "failed_kakao_installation": (4, "카카오톡 설치 실패"),
+}
 VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
@@ -138,17 +152,62 @@ def runtime_state() -> str:
         return "unknown"
 
 
+def install_progress() -> dict[str, object]:
+    try:
+        stage = INSTALL_STAGE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        stage = "unknown"
+    step, label = INSTALL_STAGES.get(stage, (0, "단계 확인 불가"))
+    return {
+        "stage": stage,
+        "step": step,
+        "label": label,
+        "steps_total": 5,
+        "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies", "kakao_installation"},
+    }
+
+
 def unavailable() -> None:
     raise HTTPException(status_code=503, detail={"code": "automation_unavailable", "message": "카카오톡 화면 자동화가 아직 구현 및 검증되지 않았습니다."})
 
 
 @app.get("/healthz")
-def health() -> dict[str, str]:
-    return {"status": "ok", "runtime": runtime_state()}
+def health() -> dict[str, object]:
+    return {"status": "ok", "runtime": runtime_state(), "installation": install_progress()}
+
+
+@app.get("/v1/install")
+def installation_status(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    authorize(authorization)
+    return {"runtime": runtime_state(), **install_progress()}
+
+
+@app.post("/v1/install/wine-mono")
+def confirm_wine_mono_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    authorize(authorization)
+    progress = install_progress()
+    if not progress["wine_mono_action_available"]:
+        raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
+
+    desktop = DesktopControl()
+    try:
+        result = desktop.click_named_button(
+            window_title="Wine Mono",
+            button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
+        )
+    except DesktopError as exc:
+        raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc
+    return {
+        "action": "button_clicked",
+        "selector": {"window_title": "Wine Mono", "button_name": result["button_name"]},
+        "window_title": result["window_title"],
+        "ocr_confidence": result["confidence"],
+        "installation": install_progress(),
+    }
 
 
 @app.get("/v1/desktop/viewer-status")
-def desktop_viewer_status() -> dict[str, str | bool]:
+def desktop_viewer_status() -> dict[str, object]:
     """Public, non-sensitive status used by the read-only desktop viewer page."""
     try:
         settings = load_settings()
@@ -158,6 +217,7 @@ def desktop_viewer_status() -> dict[str, str | bool]:
         "enabled": settings["desktop_enabled"],
         "state": desktop_state(),
         "runtime": runtime_state(),
+        "installation": install_progress(),
     }
 
 
@@ -229,9 +289,9 @@ if PUBLIC_API_PREFIX:
 
 
 @app.get("/v1/session")
-def session() -> dict[str, str]:
+def session() -> dict[str, object]:
     # A running process does not prove that the user is signed in.
-    return {"runtime": runtime_state(), "login": "unknown"}
+    return {"runtime": runtime_state(), "installation": install_progress(), "login": "unknown"}
 
 
 @app.post("/v1/session/login", status_code=503)
