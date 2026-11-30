@@ -34,7 +34,7 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 
 ## 화면 설정 API
 
-`GET /v1/desktop`과 `PUT /v1/desktop`은 모두 `Authorization: Bearer <KAKAO_CONTROL_TOKEN>`을 요구합니다. 토큰은 16자 이상이어야 하며 설정하지 않으면 `503 control_token_not_configured`, 잘못된 토큰은 `401 unauthorized`입니다. 다른 카카오톡 API를 사용 가능하다는 의미는 아닙니다.
+`GET /v1/desktop`과 `PUT /v1/desktop`은 모두 `Authorization: Bearer <KAKAO_CONTROL_TOKEN>`을 요구합니다. 토큰은 12자 이상이어야 하며 설정하지 않으면 `503 control_token_not_configured`, 잘못된 토큰은 `401 unauthorized`입니다. 다른 카카오톡 API를 사용 가능하다는 의미는 아닙니다.
 
 `GET`은 저장된 `enabled`(기본 `true`), 설정 `revision`, 시작 시 읽은 `applied_revision`, 실제 화면 전달 `state`, `restart_pending`을 반환합니다. 실제 상태는 `starting`, `enabled`, `stopped`, `password_required`, `failed` 또는 `unknown` 등이 될 수 있습니다. 기본 설정이 켜져 있어도 VNC 비밀번호가 없으면 `password_required`이며 연결을 열지 않습니다.
 
