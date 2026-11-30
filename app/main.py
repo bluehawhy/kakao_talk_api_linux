@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import signal
 import time
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, StrictBool
@@ -16,6 +17,24 @@ from app.settings import InvalidSettings, load_settings, update_desktop
 
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
+
+@app.middleware("http")
+async def strip_public_api_prefix(request, call_next):
+    """Accept project-slug-prefixed requests from the dashboard's pass-through proxy."""
+    prefix = PUBLIC_API_PREFIX
+    request_path = request.scope.get("path", "")
+    if prefix and (request_path == prefix or request_path.startswith(prefix + "/")):
+        stripped_path = request_path[len(prefix):] or "/"
+        request.scope["path"] = stripped_path
+        raw_path = request.scope.get("raw_path")
+        if isinstance(raw_path, bytes):
+            encoded_prefix = prefix.encode("utf-8")
+            if raw_path.startswith(encoded_prefix):
+                request.scope["raw_path"] = raw_path[len(encoded_prefix):] or b"/"
+        request.scope["root_path"] = prefix
+    return await call_next(request)
+
+PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 STATE_FILE = Path("/tmp/kakao-runtime-state")
 VALID_STATES = {"starting", "initializing", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
