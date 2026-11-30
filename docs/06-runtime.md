@@ -8,7 +8,7 @@
 - 별도 볼륨에 Wine 환경을 보관하고, 설치 파일이 없으면 GitHub의 최신 공개 릴리스에서 `KakaoTalk_Setup.exe`를 받아 카카오톡 설치·실행을 시도합니다. `KAKAO_INSTALLER_URL`로 다운로드 주소를 바꿀 수 있습니다.
 - noVNC 화면 설정 및 상태 API. 기본 설정은 켜짐이며 최초 화면 연결 비밀번호 설정 전에는 연결을 열지 않습니다.
 - 설정은 `kakao-settings` 볼륨에 저장하고 API 변경 후 Compose 재시작 정책으로 컨테이너를 다시 실행합니다.
-- `GET /healthz`로 API 실행 및 런타임 단계 확인. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown` 반환.
+- `GET /healthz`로 API 실행 및 런타임 단계 확인. 대시보드 공개 URL처럼 `PUBLIC_API_URL`에 프로젝트 경로가 포함되면 접두어를 제거해 내부 API 경로로 전달합니다. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown` 반환.
 - 한국 시간 기준 화면 날짜 표기를 해석하고 오늘부터 3일 전까지 판별하는 함수. 실제 카톡 화면과의 연결은 미구현.
 - 내부 X11 화면 캡처, 창 확인, 마우스·키보드, 클립보드 및 협력 작업 간 잠금 기능. 상세는 [기본 화면 조작](07-desktop-control.md)을 참고하세요.
 
@@ -20,7 +20,7 @@
 
 1. Windows용 공식 설치 파일을 GitHub 릴리스에 `KakaoTalk_Setup.exe`라는 이름으로 첨부합니다. 컨테이너는 `https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe`에서 최신 **공개(published)** 릴리스 파일을 받습니다. 초안(draft) 릴리스는 다운로드 대상이 아닙니다.
 2. 16자 이상의 임의 제어 토큰을 안전하게 준비하고 `KAKAO_CONTROL_TOKEN` 환경변수 또는 접근 권한을 제한한 `.env` 파일에 설정합니다. 이 토큰은 화면 설정 API에서만 사용하는 비밀값이며 소스에 올리지 않습니다.
-3. `docker compose up --build -d` 실행 후 `curl http://127.0.0.1:8000/healthz`를 확인합니다. 설정 API 호출 시 같은 토큰을 사용합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
+3. `docker compose up --build -d` 실행 후 `curl http://127.0.0.1:8000/healthz`를 확인합니다. 설정 API 호출 시 같은 토큰을 사용합니다. 로컬 Compose를 프로젝트 경로 뒤에 두는 프록시로 공개한다면 `PUBLIC_API_URL`에 전체 공개 URL(예: `https://api.example.com/kakao_talk`)을 설정합니다. 대시보드 플랫폼 배포에서는 프로젝트의 공개 URL을 자동 주입합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
 
 새 컨테이너가 시작될 때 설치 파일이 내부에 없으면 최신 공개 릴리스에서 다운로드한 뒤 설치를 시도합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 릴리스 파일을 다시 받습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine 32비트와 사일런트 설치를 시도하지만 공식 설치 파일 버전·Wine 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
 
