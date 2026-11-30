@@ -22,7 +22,7 @@ RUN dpkg --add-architecture i386 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
     && mkdir -p /data/wine /data/settings /opt/kakao /opt/installer \
-    && chown -R app:app /data /opt/kakao
+    && chown -R app:app /data /opt/kakao /opt/installer
 
 WORKDIR /opt/kakao
 COPY requirements.txt ./
