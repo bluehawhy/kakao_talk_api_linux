@@ -1,0 +1,14 @@
+services:
+  kakao-api:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - kakao-wine:/data/wine
+      # Download the official installer into ./installer before starting.
+      - ./installer:/opt/installer:ro
+
+volumes:
+  kakao-wine:
