@@ -59,7 +59,6 @@ INSTALL_STAGES = {
     "failed_wine_dependencies": (2, "Wine 의존성 설치 실패"),
     "failed_installer_download": (3, "카카오톡 설치 파일 다운로드 실패"),
     "failed_kakao_installation": (4, "카카오톡 설치 실패"),
-    "complete": (5, "설치 완료"),
 }
 VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
