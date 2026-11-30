@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
+      # Diagnostic viewer listens only while enabled and only on the host.
+      - "127.0.0.1:6080:6080"
     volumes:
       - kakao-wine:/data/wine
       # Download the official installer into ./installer before starting.

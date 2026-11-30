@@ -23,7 +23,7 @@ Ubuntu 서버에서 카카오톡을 실행하고 클라이언트가 API로 로�
 - [데이터베이스](docs/03-database.md)
 - [상세 디자인](docs/04-design.md)
 - [테스트 계획](docs/05-testing.md)
-- [실행 기반과 현재 제한](docs/06-runtime.md)
+- [실행 기반과 가상 화면 열기·끄기](docs/06-runtime.md)
 
 ## 진행 순서
 

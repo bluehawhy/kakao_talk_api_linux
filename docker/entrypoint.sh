@@ -7,6 +7,7 @@ set_state() {
   mv "${STATE}.tmp" "$STATE"
 }
 cleanup() {
+  [ -z "${debug_pid:-}" ] || kill "$debug_pid" 2>/dev/null || true
   [ -z "${api_pid:-}" ] || kill "$api_pid" 2>/dev/null || true
   [ -z "${wine_pid:-}" ] || kill "$wine_pid" 2>/dev/null || true
   [ -z "${wm_pid:-}" ] || kill "$wm_pid" 2>/dev/null || true
@@ -26,6 +27,8 @@ if ! kill -0 "$xvfb_pid" 2>/dev/null; then
 fi
 openbox >/dev/null 2>&1 &
 wm_pid=$!
+python -m app.debug_supervisor &
+debug_pid=$!
 set_state initializing
 if ! wineboot --init; then
   set_state install_failed
