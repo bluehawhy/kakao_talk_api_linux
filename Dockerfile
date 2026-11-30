@@ -9,6 +9,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     KAKAO_SETTINGS_DIR=/data/settings \
     KAKAO_CONTAINER_MANAGED=1 \
     WINEDEBUG=-all \
+    WINEDLLOVERRIDES=winegstreamer= \
     PATH=/opt/wine-11.8-staging-amd64/bin:${PATH} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
