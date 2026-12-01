@@ -14,7 +14,7 @@ RUN apt-get update \
     && chown -R app:app /data/settings
 
 WORKDIR /opt/kakao
-RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.3
+RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.3 websockets==14.2
 COPY app ./app
 COPY --chmod=755 docker/debug-desktop.sh /usr/local/bin/debug-desktop
 USER app
