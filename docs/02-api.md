@@ -42,6 +42,12 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 
 Compose의 `restart: unless-stopped`가 필요합니다. API 프로세스를 정상 종료하고 컨테이너 진입점도 종료시켜 Docker의 재시작 정책을 사용하며 Docker 소켓은 노출하지 않습니다. `202`는 저장 및 재시작 예약이지 화면이 준비됐다는 뜻이 아닙니다. 클라이언트는 끊김 이후 `GET`을 다시 호출해 `restart_pending:false`, `revision == applied_revision` 및 실제 `state`를 확인합니다. 카카오톡과 API는 재시작 중 잠시 중단됩니다.
 
+## 배포 시 Wine 데이터 보존
+
+API Function 설정에서 컨테이너 경로 `/data/wine`을 영구 저장 경로로 지정하세요. Dockerfile의 Wine prefix는 `/data/wine/win64`입니다. 이 볼륨을 유지하면 컨테이너를 다시 배포해도 Wine 환경, 설치된 카카오톡, 로그인 세션을 재사용합니다.
+
+시작 스크립트는 prefix에 카카오톡 실행 파일이 있으면 설치 프로그램 다운로드와 재설치를 건너뜁니다. 영구 저장 경로가 연결되지 않았거나 실행 파일이 없을 때만 최신 공개 설치 프로그램을 내려받아 설치합니다. `/data/settings`는 화면 비밀번호와 설정용으로 별도 영구 저장 경로로 지정해야 합니다.
+
 ## Wine 및 카카오톡 데이터 초기화 API
 
 Wine prefix와 카카오톡 설치 데이터가 손상됐거나 재설치가 필요할 때 `DELETE /v1/wine/data`를 사용합니다. 요청에는 Bearer 제어 토큰과 확인 문자열이 필요합니다. 재배포 후 설치 상태를 유지하려면 플랫폼 Function 설정에서 컨테이너 경로 `/data/wine`을 영구 저장 경로로 지정해야 합니다.
