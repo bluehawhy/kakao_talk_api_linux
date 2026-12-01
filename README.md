@@ -21,7 +21,7 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 ## 목표
 
 - 카카오톡, 가상 화면(Viewer), API를 각각 독립된 Docker Function으로 실행합니다. Wine/Xvfb는 카카오톡 Function, noVNC/VNC는 Viewer Function에서 실행합니다.
-- 화면 보기의 기본 설정은 켜짐이며, 설정 변경 시 Viewer Function만 재시작합니다. 카카오톡 설치 파일은 KakaoTalk Function 시작 시 GitHub 최신 공개 릴리스에서 자동으로 내려받습니다.
+- 화면 보기의 기본 설정은 켜짐이며, 설정 변경 시 Viewer Function만 재시작합니다. 최초 KakaoTalk Function 실행은 자동 설치를 시작하며, 설치 데이터 삭제 뒤에는 `POST /v1/wine/install`을 호출해야 재설치가 진행됩니다.
 - 서버에서 카카오톡 화면을 조작하고 별도 클라이언트 앱이 API를 호출해 결과를 받습니다.
 - 아이디·비밀번호로 로그인하고 모바일 카카오톡에서 PC 인증을 확인합니다.
 - 오늘부터 3일 전까지 4개 날짜에 마지막 대화가 있는 방을 종류 구분 없이 카카오톡 표시 순서대로 조회하고, 목록 선택 또는 정확한 이름으로 이동합니다.
