@@ -25,7 +25,7 @@ case "${1:-status}" in
     echo '비밀번호를 저장했습니다. 뷰어 설정 볼륨에 보관됩니다.'
     ;;
   status)
-    printf '화면 연결 상태: %s\\n' "$(cat "$STATE" 2>/dev/null || printf unknown)"
+    printf '화면 연결 상태: %s\n' "$(cat "$STATE" 2>/dev/null || printf unknown)"
     test ! -s "$PASSFILE" || echo 'VNC 비밀번호: 저장됨'
     ;;
   *)
