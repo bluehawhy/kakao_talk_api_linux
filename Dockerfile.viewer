@@ -1,10 +1,22 @@
-FROM debian:bookworm-slim
+FROM python:3.12-slim-bookworm
 
-ENV DEBIAN_FRONTEND=noninteractive
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    KAKAO_SETTINGS_DIR=/data/settings \
+    KAKAO_DESKTOP_DISPLAY=fn-kakao-desktop:99
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends novnc websockify ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends x11vnc novnc ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 app \
+    && mkdir -p /data/settings \
+    && chown -R app:app /data/settings
 
+WORKDIR /opt/kakao
+RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.3
+COPY app ./app
+COPY --chmod=755 docker/debug-desktop.sh /usr/local/bin/debug-desktop
+USER app
 EXPOSE 6080
-CMD ["websockify", "--web", "/usr/share/novnc", "0.0.0.0:6080", "fn-kakao-desktop:5900"]
+CMD ["uvicorn", "app.viewer_agent:app", "--host", "0.0.0.0", "--port", "6080", "--no-access-log"]
