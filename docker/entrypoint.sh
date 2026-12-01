@@ -67,7 +67,7 @@ bootstrap_wine() {
     installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
     mkdir -p /opt/installer
     new_installer=0
-    if [ ! -s "$installer" ]; then
+    if [ ! -s "$installer" ] && [ ! -f "$exe" ]; then
       set_state downloading_installer
       set_install_stage installer_download
       echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
