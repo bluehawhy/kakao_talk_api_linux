@@ -13,7 +13,7 @@ from fastapi.responses import Response
 
 DESKTOP_URL = os.environ.get("KAKAO_DESKTOP_URL", "http://fn-kakao-desktop:8100").rstrip("/")
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
-VIEWER_CONTROL_URL = os.environ.get("KAKAO_VIEWER_CONTROL_URL", "http://fn-kakao-viewer:6081").rstrip("/")
+VIEWER_CONTROL_URL = os.environ.get("KAKAO_VIEWER_CONTROL_URL", "http://fn-kakao-viewer:6080").rstrip("/")
 VIEWER_WS_URL = VIEWER_URL.replace("https://", "wss://").replace("http://", "ws://")
 PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 HOP_HEADERS = {
