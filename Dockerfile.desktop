@@ -4,11 +4,12 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     LANG=ko_KR.UTF-8 \
     TZ=Asia/Seoul \
-    WINEARCH=win32 \
-    WINEPREFIX=/data/wine \
+    WINEARCH=win64 \
+    WINEPREFIX=/data/wine/wine64 \
     KAKAO_SETTINGS_DIR=/tmp/kakao-settings \
     KAKAO_CONTAINER_MANAGED=1 \
     WINEDEBUG=-all \
+    PATH=/opt/wine-11.8-staging-amd64/bin:${PATH} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -17,19 +18,29 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
     && apt-get update \
     && apt-get install -y --no-install-recommends \
        wine wine32:i386 xvfb xauth openbox fonts-nanum locales tzdata \
-       xdotool xclip scrot curl cabextract winetricks tesseract-ocr \
+       x11vnc novnc websockify xdotool xclip scrot curl cabextract winetricks \
+       tesseract-ocr xz-utils ca-certificates \
     && sed -i 's/^# *\\(ko_KR.UTF-8 UTF-8\\)/\\1/' /etc/locale.gen \
     && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
-    && mkdir -p /data/wine /tmp/kakao-settings /opt/kakao /opt/installer \
-    && chown -R app:app /data /tmp/kakao-settings /opt/kakao /opt/installer
+    && mkdir -p /data/wine/wine64 /data/settings /opt/kakao /opt/installer \
+    && chown -R app:app /data /opt/kakao /opt/installer
+
+RUN curl --fail --location --silent --show-error \
+       https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-amd64.tar.xz \
+       --output /tmp/wine-11.8-staging-amd64.tar.xz \
+    && echo '6c6f642b0954248493ebbd86ec232c46a6b9cf97c747ab3f1bcb707a22efed1d  /tmp/wine-11.8-staging-amd64.tar.xz' | sha256sum --check \
+    && tar -xJf /tmp/wine-11.8-staging-amd64.tar.xz -C /opt \
+    && rm /tmp/wine-11.8-staging-amd64.tar.xz \
+    && /opt/wine-11.8-staging-amd64/bin/wine --version
 
 WORKDIR /opt/kakao
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint
+COPY --chmod=755 docker/debug-desktop.sh /usr/local/bin/debug-desktop
 USER app
 EXPOSE 8100 6000
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
