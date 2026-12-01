@@ -8,7 +8,6 @@ from pathlib import Path
 import signal
 import subprocess
 import time
-from typing import Literal
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +20,8 @@ PASSFILE = Path(os.environ.get("KAKAO_SETTINGS_DIR", "/data/settings")) / ".debu
 STATE = Path("/tmp/kakao-debug-state")
 NOVNC = Path("/usr/share/novnc").resolve()
 DESKTOP_DISPLAY = os.environ.get("KAKAO_DESKTOP_DISPLAY", "fn-kakao-desktop:99")
+started_at = time.monotonic()
+restart_pending = False
 app = FastAPI(title="KakaoTalk Viewer", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware, allow_origins=["https://app.bluewaikiki.top"],
@@ -51,6 +52,11 @@ def display_state() -> str:
 @app.on_event("startup")
 async def start_supervisor() -> None:
     asyncio.create_task(supervise_viewer())
+
+
+async def restart_viewer() -> None:
+    await asyncio.sleep(max(1, 12 - (time.monotonic() - started_at)))
+    os.kill(os.getpid(), signal.SIGTERM)
 
 
 async def supervise_viewer() -> None:
@@ -121,21 +127,27 @@ def desktop_status(authorization: str | None = Header(default=None)) -> dict:
         "revision": settings["revision"],
         "applied_revision": settings["revision"],
         "state": display_state(),
-        "restart_pending": False,
+        "restart_pending": restart_pending,
     }
 
 
 @app.put("/v1/desktop", status_code=202)
-def desktop_update(body: DesktopRequest, authorization: str | None = Header(default=None)) -> dict:
+async def desktop_update(body: DesktopRequest, authorization: str | None = Header(default=None)) -> dict:
+    global restart_pending
     authorize(authorization)
+    if restart_pending:
+        raise HTTPException(status_code=409, detail={"code": "restart_pending"})
     try:
         settings, changed = update_desktop(body.enabled)
     except (OSError, InvalidSettings) as exc:
         raise HTTPException(status_code=503, detail={"code": "settings_unavailable"}) from exc
+    if changed:
+        restart_pending = True
+        asyncio.create_task(restart_viewer())
     return {
         "enabled": settings["desktop_enabled"],
         "revision": settings["revision"],
-        "restart_pending": False,
+        "restart_pending": changed,
         "viewer_reconfigured": changed,
     }
 
