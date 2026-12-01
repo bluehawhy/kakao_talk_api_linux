@@ -94,11 +94,8 @@ bootstrap_wine() {
     set_state install_failed
     set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
-  fi
-  if [ "$(cat "$STATE")" = "install_failed" ]; then
     return
   fi
-  if :; then
     echo 'Applying the X11 input style from the KakaoTalk Wine 11.8 setup.'
     if ! wine reg add 'HKEY_CURRENT_USER\Software\Wine\X11 Driver' /v InputStyle /t REG_SZ /d root /f; then
       echo 'Could not set the Wine X11 InputStyle registry value.' >&2
@@ -174,7 +171,6 @@ bootstrap_wine() {
       set_state process_exited
       set_install_stage complete
     fi
-  fi
 }
 install_mode=auto
 if [ -r "$INSTALL_MODE" ]; then
