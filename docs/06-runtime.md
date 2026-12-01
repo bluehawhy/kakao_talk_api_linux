@@ -134,3 +134,26 @@ docker exec "$VIEWER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비
 ## 다음 작업
 
 실제 카카오톡 PC 화면에서 로그인·모바일 인증, 채팅 목록의 날짜·방 식별 정보와 보내기 전후 표시를 확인해 GUI 어댑터를 구현해야 합니다. 목록을 잘못 인식하거나 전송 확인이 불가능하면 전송을 중단하거나 불확실한 결과로 반환해야 합니다.
+
+
+## 카카오톡 설치 화면 자동 진행
+
+설치 단계가 `kakao_installation`일 때 제어 API의 `POST /v1/install/advance`를 호출하면 현재 활성 창 제목과 OCR로 확인한 버튼 이름에 맞춰 한 단계씩 진행합니다.
+
+관찰한 초기 흐름은 다음과 같습니다.
+
+1. `KakaoTalk Setup` 안내창의 `OK`
+2. `Installer Language`에서 `한국어`를 선택하고 `OK`
+3. 카카오톡 시작 화면에서 `다음`
+4. 사용권 계약 화면은 자동 클릭하지 않고 사용자가 직접 검토·동의
+5. 설치가 끝나면 카카오톡 로그인 화면 표시
+
+버튼을 찾지 못하거나 창 제목이 예상과 다르면 API는 조작하지 않고 `installer_step_not_advanced`를 반환합니다. 호출 한 번에 현재 화면의 버튼 하나만 누릅니다. 사용권 화면은 설치 진행 API를 호출할 때 사용권 문구와 `동의함` 버튼을 모두 확인한 경우에만 해당 버튼을 누릅니다. 현재 관찰한 절차 중 사용권 동의 이후의 세부 화면은 기록되지 않았으므로, 앞으로 확인되는 설치 화면을 추가로 기록해야 합니다.
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
+  https://api.example.com/kakao_talk/v1/install/advance
+```
+
+응답의 `action`은 `button_clicked`입니다. 사용권 화면에서 동의 버튼을 누르는 동작도 설치 진행 API 호출로 실행됩니다. 버튼 클릭 응답은 화면 동작을 시도했다는 뜻이며, 설치 성공은 `GET /v1/install`의 단계와 화면에서 별도로 확인합니다.
