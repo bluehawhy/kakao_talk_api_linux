@@ -1,6 +1,18 @@
 #!/bin/sh
 set -eu
 
+# Dashboard runtime variables can override the Docker image PATH. Keep every
+# Wine command on the pinned staging build used to create this image.
+WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64/bin
+if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
+  PATH="$WINE_RUNTIME_BIN:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+  export PATH
+  echo "Using $(wine --version) from $WINE_RUNTIME_BIN."
+else
+  echo "Pinned Wine 11.8 runtime is missing: $WINE_RUNTIME_BIN" >&2
+  exit 1
+fi
+
 STATE=/tmp/kakao-runtime-state
 INSTALL_STAGE=/tmp/kakao-install-stage
 set_state() {
