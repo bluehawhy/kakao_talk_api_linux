@@ -4,11 +4,11 @@ set -eu
 STATE=/tmp/kakao-runtime-state
 INSTALL_STAGE=/tmp/kakao-install-stage
 set_state() {
-  printf '%s\\n' "$1" > "${STATE}.tmp"
+  printf '%s\n' "$1" > "${STATE}.tmp"
   mv "${STATE}.tmp" "$STATE"
 }
 set_install_stage() {
-  printf '%s\\n' "$1" > "${INSTALL_STAGE}.tmp"
+  printf '%s\n' "$1" > "${INSTALL_STAGE}.tmp"
   mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
   echo "Installation stage: $1"
 }
@@ -45,7 +45,7 @@ bootstrap_wine() {
     echo 'Wine initialization failed.' >&2
   else
     echo 'Applying the X11 input style from the KakaoTalk Wine 11.8 setup.'
-    if ! wine reg add 'HKEY_CURRENT_USER\\Software\\Wine\\X11 Driver' /v InputStyle /t REG_SZ /d root /f; then
+    if ! wine reg add 'HKEY_CURRENT_USER\Software\Wine\X11 Driver' /v InputStyle /t REG_SZ /d root /f; then
       echo 'Could not set the Wine X11 InputStyle registry value.' >&2
     fi
     if [ ! -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
