@@ -244,7 +244,7 @@ async def delete_wine_data(
         "operation": "delete",
         "data_path": os.environ.get("WINEPREFIX", "/data/wine/win64"),
         "volume_deleted": False,
-        "volume_contents_cleared": True,
+        "volume_clear_pending": True,
         "settings_preserved": True,
         "installation_started": False,
         "restart_pending": True,
