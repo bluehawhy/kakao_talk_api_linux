@@ -44,7 +44,7 @@ trap 'exit 143' INT TERM
 rm -f /tmp/kakao-debug-state
 set_state starting
 # Remove a stale display lock left by an interrupted restart.
-display_number=${DISPLAY#$:}
+display_number=${DISPLAY#*:}
 display_number=${display_number%%.*}
 lock_file="/tmp/.X${display_number}-lock"
 socket_file="/tmp/.X11-unix/X${display_number}"
