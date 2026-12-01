@@ -179,42 +179,48 @@ class DesktopControl:
                 raise DesktopError("active window title does not match")
             geometry = self.window_geometry(int(window["id"]))
             png = _run("scrot", "-", timeout=10.0)
-            try:
-                result = subprocess.run(
-                    ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", "11", "tsv"],
-                    input=png,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=20.0,
-                    check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise DesktopError("button text recognition could not complete") from exc
-            if result.returncode:
-                raise DesktopError("button text recognition failed")
-
             candidates: list[tuple[float, int, int, int, int, str]] = []
-            for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
-                fields = line.split("\t", 11)
-                if len(fields) != 12 or fields[0] != "5":
-                    continue
+            # Sparse-page OCR (PSM 11) can miss small button labels when a
+            # dialog also contains several paragraphs. Try block layout first,
+            # then retain sparse layout as a fallback for simpler windows.
+            for page_mode, minimum_confidence in (("6", 20), ("11", 25)):
                 try:
-                    left, top, width, height = map(int, fields[6:10])
-                    confidence = float(fields[10])
-                except ValueError:
+                    result = subprocess.run(
+                        ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode, "tsv"],
+                        input=png,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=12.0,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise DesktopError("button text recognition could not complete") from exc
+                if result.returncode:
                     continue
-                text = fields[11].strip()
-                if normalize(text) not in accepted or confidence < 25:
-                    continue
-                center_x = left + width // 2
-                center_y = top + height // 2
-                if center_x < geometry["x"] + geometry["width"] * 0.45:
-                    continue
-                if center_y < geometry["y"] + geometry["height"] * 0.58:
-                    continue
-                if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
-                    continue
-                candidates.append((confidence, center_x, center_y, width, height, text))
+
+                for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
+                    fields = line.split("\t", 11)
+                    if len(fields) != 12 or fields[0] != "5":
+                        continue
+                    try:
+                        left, top, width, height = map(int, fields[6:10])
+                        confidence = float(fields[10])
+                    except ValueError:
+                        continue
+                    text = fields[11].strip()
+                    if normalize(text) not in accepted or confidence < minimum_confidence:
+                        continue
+                    center_x = left + width // 2
+                    center_y = top + height // 2
+                    if center_x < geometry["x"] + geometry["width"] * 0.45:
+                        continue
+                    if center_y < geometry["y"] + geometry["height"] * 0.58:
+                        continue
+                    if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
+                        continue
+                    candidates.append((confidence, center_x, center_y, width, height, text))
+                if candidates:
+                    break
 
             if not candidates:
                 raise DesktopError("named button was not found in the active window")
