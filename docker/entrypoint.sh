@@ -8,8 +8,12 @@ if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   PATH="$WINE_RUNTIME_BIN:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
   WINE="$WINE_RUNTIME_BIN/wine"
   WINE64="$WINE_RUNTIME_BIN/wine"
-  export PATH WINE WINE64
+  WINEBOOT="$WINE_RUNTIME_BIN/wineboot"
+  WINESERVER="$WINE_RUNTIME_BIN/wineserver"
+  WINELOADER="$WINE"
+  export PATH WINE WINE64 WINEBOOT WINESERVER WINELOADER
   echo "Using $(wine --version) from $WINE_RUNTIME_BIN."
+  echo "Wine tools: wineboot=$WINEBOOT wineserver=$WINESERVER."
 else
   echo "Pinned Wine 11.8 runtime is missing: $WINE_RUNTIME_BIN" >&2
   exit 1
@@ -79,12 +83,19 @@ bootstrap_wine() {
   set_install_mode installing
   set_state initializing
   set_install_stage wine_initialization
-  if ! wineboot --init; then
+  if WINEDEBUG=err+all timeout --signal=TERM --kill-after=10s 180s "$WINEBOOT" --init; then
+    echo 'Wine prefix initialization completed.'
+  else
+    wineboot_status=$?
+    echo "Wine prefix initialization failed (exit=$wineboot_status); stopping remaining Wine processes." >&2
+    timeout --signal=TERM --kill-after=5s 15s "$WINESERVER" -k >/dev/null 2>&1 || true
+    timeout --signal=TERM --kill-after=5s 30s "$WINESERVER" -w >/dev/null 2>&1 || true
     set_install_mode install_failed
     set_state install_failed
     set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
-  else
+    return
+  fi
     echo 'Applying the X11 input style from the KakaoTalk Wine 11.8 setup.'
     if ! wine reg add 'HKEY_CURRENT_USER\Software\Wine\X11 Driver' /v InputStyle /t REG_SZ /d root /f; then
       echo 'Could not set the Wine X11 InputStyle registry value.' >&2
@@ -160,7 +171,6 @@ bootstrap_wine() {
       set_state process_exited
       set_install_stage complete
     fi
-  fi
 }
 install_mode=auto
 if [ -r "$INSTALL_MODE" ]; then
