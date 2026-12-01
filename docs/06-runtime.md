@@ -111,7 +111,7 @@ docker exec -i "$KAKAO" tar -C /data/wine -xzf - < kakao-wine-backup.tgz
 각 컨테이너에서 파일 복원을 확인한 뒤 API Function을 새 Gateway 이미지로 업데이트합니다. 기존 API 볼륨은 새 배포와 로그인이 정상인지 확인할 때까지 삭제하지 않습니다. 볼륨 이동을 건너뛰면 새 Function에서 기존 VNC 비밀번호와 Wine 로그인 데이터를 찾을 수 없습니다.
 ## 우분투 데스크톱에서 화면 보기
 
-가상 화면은 우분투의 **웹브라우저 탭 또는 창**에서 볼 수 있습니다. VNC 비밀번호는 카카오 계정 비밀번호와 별개이며, 컨테이너의 `/data/settings/.debug-vnc-pass` 파일에 저장됩니다. 컨테이너를 교체해도 남도록 해당 경로에 영구 볼륨이 연결되어 있어야 합니다.
+가상 화면은 우분투의 **웹브라우저 탭 또는 창**에서 볼 수 있습니다. VNC 비밀번호는 카카오 계정 비밀번호와 별개이며 Viewer Function의 `/data/settings/.debug-vnc-pass` 파일에 저장됩니다.
 
 VNC 비밀번호는 Viewer Function 안에서 설정합니다. 카카오 계정 비밀번호와 다르며 `/data/settings/.debug-vnc-pass`에 저장됩니다. Viewer 재배포 뒤에도 볼륨에 남아 있으므로 이미 저장되어 있으면 다시 입력할 필요가 없습니다.
 
@@ -127,7 +127,7 @@ docker exec "$VIEWER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비
 ```
 
 우분투 데스크톱 브라우저에서 공개 앱의 카카오 화면 페이지를 열어 noVNC에 연결합니다. Viewer의 6080 포트를 인터넷에 직접 공개하지 말고 API 프록시를 통하도록 둡니다.
-화면 설정을 끄면 재시작 후 VNC·WebSocket 전달이 중단되며 브라우저 탭이 열려 있어도 연결이 끊어집니다. 컨테이너 재시작으로 카카오톡도 재시작되므로 필요할 경우 다시 인증해야 합니다. 화면 설정과 카카오톡 데이터는 각각 별도 볼륨에 보관됩니다.
+화면 설정을 끄면 Viewer Function 재시작 후 VNC·WebSocket 전달이 중단되며 브라우저 탭이 열려 있어도 연결이 끊어집니다. KakaoTalk Function은 재시작되지 않으므로 카카오톡 로그인 상태와 `/data/wine` 데이터는 유지됩니다. 화면 설정과 카카오톡 데이터는 서로 다른 Function 볼륨에 보관됩니다.
 
 표준 VNC 비밀번호는 최대 첫 8바이트만 사용하고 저장 파일도 강력한 비밀 저장소가 아니므로 다른 비밀번호를 재사용하지 마세요. 디버그 포트는 호스트 localhost에만 바인딩되며 VNC 원본 포트는 게시하지 않습니다. 해당 화면에는 대화가 표시될 수 있으므로 인터넷에 직접 공개하지 마세요. 외부 API 접근의 HTTPS와 추가 접근 통제는 설치자가 구성해야 합니다.
 
