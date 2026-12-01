@@ -89,14 +89,14 @@ async def supervise_viewer() -> None:
             if vnc is None:
                 STATE.write_text("starting\n")
                 vnc = subprocess.Popen(
-                    ["x11vnc", "-display", DESKTOP_DISPLAY, "-rfbport", "5900",
+                    ["x11vnc", "-display", DESKTOP_DISPLAY, "-localhost", "-rfbport", "5900",
                      "-rfbauth", str(PASSFILE), "-forever", "-shared", "-noxdamage"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
                 started_at = time.monotonic()
                 ready = False
             if vnc.poll() is not None:
-                STATE.write_text("failed\\n")
+                STATE.write_text("failed\n")
                 stop(vnc)
                 vnc = None
             else:
@@ -104,9 +104,9 @@ async def supervise_viewer() -> None:
                 if time.monotonic() - started_at > 1:
                     ready = True
                 if ready:
-                    STATE.write_text("enabled\\n")
+                    STATE.write_text("enabled\n")
                 elif time.monotonic() - started_at > 10:
-                    STATE.write_text("failed\\n")
+                    STATE.write_text("failed\n")
         else:
             stop(vnc)
             vnc = None
