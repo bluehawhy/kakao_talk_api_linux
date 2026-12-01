@@ -34,7 +34,7 @@ fi
 openbox >/dev/null 2>&1 &
 wm_pid=$!
 # Start HTTP before Wine installation completes so failures remain observable.
-uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}" --no-access-log &
+uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
 bootstrap_wine() {
   set_state initializing
@@ -44,6 +44,10 @@ bootstrap_wine() {
     set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
   else
+    echo 'Applying the X11 input style from the KakaoTalk Wine 11.8 setup.'
+    if ! wine reg add 'HKEY_CURRENT_USER\Software\Wine\X11 Driver' /v InputStyle /t REG_SZ /d root /f; then
+      echo 'Could not set the Wine X11 InputStyle registry value.' >&2
+    fi
     if [ ! -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
       set_state installing_dependencies
       set_install_stage wine_dependencies
