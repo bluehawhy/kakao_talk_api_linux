@@ -145,14 +145,20 @@ def clear_wine_data() -> None:
         raise RuntimeError("wine_prefix_path_invalid")
 
     # Stop Wine processes before deleting files in the mounted prefix.
-    subprocess.run(
-        ["wineserver", "-k"], check=True, stdin=subprocess.DEVNULL,
+    # wineserver -k returns 1 when no server is running; the subsequent -w
+    # determines whether any Wine clients are still active before clearing data.
+    stop_result = subprocess.run(
+        ["wineserver", "-k"], check=False, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
     )
-    subprocess.run(
-        ["wineserver", "-w"], check=True, stdin=subprocess.DEVNULL,
+    wait_result = subprocess.run(
+        ["wineserver", "-w"], check=False, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
     )
+    if wait_result.returncode != 0:
+        raise subprocess.CalledProcessError(wait_result.returncode, wait_result.args)
+    if stop_result.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(stop_result.returncode, stop_result.args)
     prefix.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not prefix.is_dir():
         raise RuntimeError("wine_prefix_not_directory")
