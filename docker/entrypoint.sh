@@ -43,6 +43,24 @@ trap cleanup EXIT
 trap 'exit 143' INT TERM
 rm -f /tmp/kakao-debug-state
 set_state starting
+# Remove a stale display lock left by an interrupted restart.
+display_number=${DISPLAY#$:}
+display_number=${display_number%%.*}
+lock_file="/tmp/.X${display_number}-lock"
+socket_file="/tmp/.X11-unix/X${display_number}"
+if [ -e "$lock_file" ]; then
+  old_pid=$(tr -cd '0-9' < "$lock_file" 2>/dev/null || true)
+  old_name=""
+  if [ -n "$old_pid" ]; then
+    old_name=$(ps -p "$old_pid" -o comm= 2>/dev/null || true)
+  fi
+  if [ "$old_name" = "Xvfb" ]; then
+    kill "$old_pid" 2>/dev/null || true
+    sleep 1
+    kill -0 "$old_pid" 2>/dev/null && kill -KILL "$old_pid" 2>/dev/null || true
+  fi
+  rm -f "$lock_file" "$socket_file"
+fi
 # X11 is reachable only on this project's private Function network.
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -listen tcp -ac &
 
@@ -58,9 +76,11 @@ wm_pid=$!
 uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
 bootstrap_wine() {
+  set_install_mode installing
   set_state initializing
   set_install_stage wine_initialization
   if ! wineboot --init; then
+    set_install_mode install_failed
     set_state install_failed
     set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
@@ -74,6 +94,7 @@ bootstrap_wine() {
       set_install_stage wine_dependencies
       echo 'Installing KakaoTalk Wine dependencies.'
       if ! winetricks -q cjkfonts vcrun2022 riched20 msftedit; then
+        set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_wine_dependencies
         echo 'KakaoTalk Wine dependency installation failed.' >&2
@@ -93,6 +114,7 @@ bootstrap_wine() {
       if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
         --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
         rm -f "${installer}.tmp"
+        set_install_mode install_failed
         set_state installer_download_failed
         set_install_stage failed_installer_download
         echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
@@ -100,6 +122,7 @@ bootstrap_wine() {
       fi
       if [ ! -s "${installer}.tmp" ]; then
         rm -f "${installer}.tmp"
+        set_install_mode install_failed
         set_state installer_download_failed
         set_install_stage failed_installer_download
         echo 'Downloaded KakaoTalk installer is empty.' >&2
@@ -120,12 +143,14 @@ bootstrap_wine() {
       echo "KakaoTalk installer exited with status ${installer_status}."
       wineserver -w || true
       if [ ! -f "$exe" ]; then
+        set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_kakao_installation
         echo 'KakaoTalk installation did not produce the expected executable.' >&2
       fi
     fi
     if [ -f "$exe" ]; then
+      set_install_mode installed
       set_install_stage launching
       set_state launching
       wine "$exe" &
