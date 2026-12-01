@@ -44,7 +44,7 @@ Compose의 `restart: unless-stopped`가 필요합니다. API 프로세스를 정
 
 ## Wine 및 카카오톡 데이터 초기화 API
 
-Wine prefix와 카카오톡 설치 데이터가 손상됐거나 재설치가 필요할 때 `DELETE /v1/wine/data`를 사용합니다. 요청에는 Bearer 제어 토큰과 확인 문자열이 필요합니다.
+Wine prefix와 카카오톡 설치 데이터가 손상됐거나 재설치가 필요할 때 `DELETE /v1/wine/data`를 사용합니다. 요청에는 Bearer 제어 토큰과 확인 문자열이 필요합니다. 재배포 후 설치 상태를 유지하려면 플랫폼 Function 설정에서 컨테이너 경로 `/data/wine`을 영구 저장 경로로 지정해야 합니다.
 
 ```bash
 curl -X DELETE \
@@ -54,7 +54,7 @@ curl -X DELETE \
   https://api.bluewaikiki.top/kakao_talk/v1/wine/data
 ```
 
-요청을 접수하면 API가 Wine 프로세스를 종료하고 `/data/wine`의 **내용만 삭제**한 뒤 컨테이너 재시작을 예약합니다. Docker 볼륨 객체는 삭제하지 않으며, Docker 소켓도 사용하지 않습니다. 재시작 후 Wine 초기화와 카카오톡 설치를 다시 진행합니다. 설치 프로그램이 준비되어 있어야 설치가 이어집니다.
+요청을 접수하면 API가 Wine 프로세스를 종료하고 기본 Wine prefix인 `/data/wine/win64`의 **내용만 삭제**한 뒤 컨테이너 재시작을 예약합니다. Docker 볼륨 객체는 삭제하지 않으며 Docker 소켓도 사용하지 않습니다. 재시작 후 Wine 초기화와 카카오톡 설치를 다시 진행합니다. 설치 프로그램 다운로드와 설치는 초기화 요청을 실행할 때 다시 수행됩니다.
 
 Wine 설정과 카카오톡 로그인 세션은 지워집니다. 다시 카카오 계정 로그인 및 모바일 인증이 필요할 수 있습니다. `/data/settings`의 가상 화면 비밀번호와 API 설정은 보존됩니다. 작업이 수락되면 `202 Accepted` 및 `restart_pending:true`를 반환합니다. 완료 후 `GET /healthz`의 `runtime`과 `installation` 상태를 확인하세요. 초기화는 되돌릴 수 없습니다.
 
