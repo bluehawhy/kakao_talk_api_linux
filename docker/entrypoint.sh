@@ -4,11 +4,11 @@ set -eu
 STATE=/tmp/kakao-runtime-state
 INSTALL_STAGE=/tmp/kakao-install-stage
 set_state() {
-  printf '%s\\n' "$1" > "${STATE}.tmp"
+  printf '%s\n' "$1" > "${STATE}.tmp"
   mv "${STATE}.tmp" "$STATE"
 }
 set_install_stage() {
-  printf '%s\\n' "$1" > "${INSTALL_STAGE}.tmp"
+  printf '%s\n' "$1" > "${INSTALL_STAGE}.tmp"
   mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
   echo "Installation stage: $1"
 }
@@ -65,7 +65,7 @@ bootstrap_wine() {
       set_state downloading_installer
       set_install_stage installer_download
       echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
-      if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \\
+      if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
         --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
         rm -f "${installer}.tmp"
         set_state installer_download_failed
