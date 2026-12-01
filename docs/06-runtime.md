@@ -40,7 +40,9 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 2. 12자 이상의 임의 제어 토큰을 안전하게 준비하고 `KAKAO_CONTROL_TOKEN` 환경변수 또는 접근 권한을 제한한 `.env` 파일에 설정합니다. 이 토큰은 화면 설정 API에서만 사용하는 비밀값이며 소스에 올리지 않습니다.
 3. 로컬 개발은 `docker compose up --build -d`로 세 컨테이너를 실행하고 `curl http://127.0.0.1:8000/healthz`를 확인합니다. Dashboard Function 배포에서는 각 Function과 영구 경로를 먼저 구성합니다. 설정 API 호출 시 같은 토큰을 사용합니다. 로컬 Compose를 프로젝트 경로 뒤에 두는 프록시로 공개한다면 `PUBLIC_API_URL`에 전체 공개 URL(예: `https://api.example.com/kakao_talk`)을 설정합니다. 대시보드 플랫폼 배포에서는 프로젝트의 공개 URL을 자동 주입합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
 
-새 컨테이너가 시작될 때 설치 파일이 내부에 없으면 최신 공개 릴리스에서 다운로드한 뒤 설치를 시도합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 릴리스 파일을 다시 받습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine 32비트와 사일런트 설치를 시도하지만 공식 설치 파일 버전·Wine 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
+최초 컨테이너 시작 시에는 자동으로 Wine 초기화와 설치 절차를 시작합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 설치 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 공개 릴리스 파일을 다시 받을 수 있습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다.
+
+`DELETE /v1/wine/data`로 Wine 데이터를 삭제하면 컨테이너가 재시작된 뒤 `install_required` 상태에서 대기합니다. 실제 설치를 시작하려면 별도로 `POST /v1/wine/install`을 호출합니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine과 KakaoTalk 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
 
 상태 `process_running`은 Wine 프로세스가 시작된 것으로 관찰되었다는 의미일 뿐 카카오톡 로그인이나 정상 작동을 보장하지 않습니다. 볼륨에는 민감한 카카오톡 데이터가 포함될 수 있습니다.
 
