@@ -6,7 +6,9 @@ set -eu
 WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64/bin
 if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   PATH="$WINE_RUNTIME_BIN:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
-  export PATH
+  WINE="$WINE_RUNTIME_BIN/wine"
+  WINE64="$WINE_RUNTIME_BIN/wine"
+  export PATH WINE WINE64
   echo "Using $(wine --version) from $WINE_RUNTIME_BIN."
 else
   echo "Pinned Wine 11.8 runtime is missing: $WINE_RUNTIME_BIN" >&2
