@@ -9,7 +9,7 @@
 | 서비스 연결 | 서비스 접근 및 실행 상태 확인 | 초기 구현 |
 | 설치 단계 조회 | 현재 단계 번호·이름 및 런타임 상태 조회 | 초기 구현 |
 | Wine Mono 설치 버튼 | 제목이 맞는 Wine Mono 창에서 ‘설치’ 버튼을 OCR로 찾아 클릭 | 초기 구현, 화면 확인 필요 |
-| 화면 설정 | 켜짐·꺼짐 조회 및 변경 후 컨테이너 재시작 | 초기 구현, Docker 실환경 검증 필요 |
+| 화면 설정 | 켜짐·꺼짐 조회 및 변경 후 Viewer Function만 재시작 | 초기 구현, Docker 실환경 검증 필요 |
 | 카카오톡 로그인 | 아이디·비밀번호 입력 후 모바일 인증 대기와 로그인 결과 반환 | 미구현, 실제 인증 절차 검증 필요 |
 | 채팅 목록 조회 | 오늘부터 3일 전까지 4개 날짜의 모든 종류의 방을 카카오톡 최신 표시 순서대로 반환 | 미구현, 목록과 날짜 판별 방식 검증 필요 |
 | 채팅방 이동 | 목록에서 선택하거나 정확히 일치하는 이름으로 이동 후 결과 반환 | 미구현 |
@@ -38,9 +38,9 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 
 `GET`은 저장된 `enabled`(기본 `true`), 설정 `revision`, 시작 시 읽은 `applied_revision`, 실제 화면 전달 `state`, `restart_pending`을 반환합니다. 실제 상태는 `starting`, `enabled`, `stopped`, `password_required`, `failed` 또는 `unknown` 등이 될 수 있습니다. 기본 설정이 켜져 있어도 VNC 비밀번호가 없으면 `password_required`이며 연결을 열지 않습니다.
 
-`PUT` 요청 본문은 `{"enabled":true}` 또는 `{"enabled":false}`입니다. 설정을 별도 Docker 볼륨에 저장한 뒤 `202`와 `enabled`, `revision`, `restart_pending:true`를 응답하고 컨테이너 재시작을 예약합니다. 같은 값을 다시 요청해도 재시작합니다. 초기 시작 직후 Docker 재시작 정책이 적용될 시간을 확보하기 위해 재시작이 최대 수 초 지연될 수 있습니다. 재시작 대기 중 추가 변경은 `409 restart_pending`입니다. 설정 저장 실패는 `503 settings_unavailable`이며 시작된 설정과 저장된 설정을 비교해 확인할 수 있습니다.
+`PUT` 요청 본문은 `{"enabled":true}` 또는 `{"enabled":false}`입니다. 설정은 Viewer Function의 `/data/settings` 볼륨에 저장하고 `202`와 `enabled`, `revision`, `restart_pending`을 응답합니다. 값이 바뀐 경우 Viewer Function만 재시작하며 API와 KakaoTalk Function은 계속 실행됩니다. 기존과 같은 값을 보내면 재시작하지 않습니다. 재시작 대기 중 추가 변경은 `409 restart_pending`입니다. 설정 저장 실패는 `503 settings_unavailable`입니다.
 
-Compose의 `restart: unless-stopped`가 필요합니다. API 프로세스를 정상 종료하고 컨테이너 진입점도 종료시켜 Docker의 재시작 정책을 사용하며 Docker 소켓은 노출하지 않습니다. `202`는 저장 및 재시작 예약이지 화면이 준비됐다는 뜻이 아닙니다. 클라이언트는 끊김 이후 `GET`을 다시 호출해 `restart_pending:false`, `revision == applied_revision` 및 실제 `state`를 확인합니다. 카카오톡과 API는 재시작 중 잠시 중단됩니다.
+Viewer Function에는 Docker 재시작 정책이 필요합니다. `202`는 Viewer 설정 저장과 재시작 예약이며, 화면이 준비됐다는 뜻은 아닙니다. 클라이언트는 끊김 이후 `GET`을 다시 호출해 `restart_pending:false`, `revision == applied_revision` 및 실제 `state`를 확인합니다. KakaoTalk Function은 재시작되지 않으므로 Wine 데이터와 로그인 세션은 그대로 유지됩니다.
 
 ## 배포 시 Wine 데이터 보존
 
