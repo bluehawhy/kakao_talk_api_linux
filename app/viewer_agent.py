@@ -91,11 +91,12 @@ async def supervise_viewer() -> None:
                 vnc = subprocess.Popen(
                     ["x11vnc", "-display", DESKTOP_DISPLAY, "-localhost", "-rfbport", "5900",
                      "-rfbauth", str(PASSFILE), "-forever", "-shared", "-noxdamage"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 )
                 started_at = time.monotonic()
                 ready = False
             if vnc.poll() is not None:
+                print(f"x11vnc exited with status {vnc.returncode}.", flush=True)
                 STATE.write_text("failed\n")
                 stop(vnc)
                 vnc = None
