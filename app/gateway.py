@@ -13,6 +13,7 @@ from fastapi.responses import Response
 
 DESKTOP_URL = os.environ.get("KAKAO_DESKTOP_URL", "http://fn-kakao-desktop:8100").rstrip("/")
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
+VIEWER_CONTROL_URL = os.environ.get("KAKAO_VIEWER_CONTROL_URL", "http://fn-kakao-viewer:6081").rstrip("/")
 VIEWER_WS_URL = VIEWER_URL.replace("https://", "wss://").replace("http://", "ws://")
 PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 HOP_HEADERS = {
@@ -43,7 +44,11 @@ async def strip_public_api_prefix(request: Request, call_next):
 
 
 def upstream_for(path: str) -> str:
-    return VIEWER_URL if path == "viewer" or path.startswith("viewer/") else DESKTOP_URL
+    if path.startswith("v1/desktop"):
+        return VIEWER_CONTROL_URL
+    if path == "viewer" or path.startswith("viewer/"):
+        return VIEWER_URL
+    return DESKTOP_URL
 
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
