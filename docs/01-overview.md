@@ -22,7 +22,7 @@ Ubuntu 서버에서 Windows용 카카오톡을 실행하고 서버 측에서 화
 
 ## 구성 개요
 
-클라이언트 앱 → 설치자가 구성한 HTTPS·접근 인증 → API 서버 → 작업 처리기 → 서버 측 GUI 자동화 → Wine의 카카오톡 → 결과 반환.
+클라이언트 앱 → HTTPS/API Gateway Function → KakaoTalk Function(Wine·Xvfb·카카오톡) → 결과 반환. 화면 보기 요청은 API Gateway → Viewer Function(VNC·noVNC) → KakaoTalk의 가상 X 화면으로 전달합니다. API, Viewer, KakaoTalk는 각각 독립 컨테이너로 배포되며 Function별 볼륨은 Viewer의 `/data/settings`, KakaoTalk의 `/data/wine`에만 연결합니다. API는 영구 볼륨을 소유하지 않습니다.
 
 카톡 실행과 Wine 호환성, GUI 자동화 및 반환 결과의 신뢰도는 검증되지 않았습니다. 로그인 지원, 채팅 목록 조회, 정확한 방 식별 및 전송 후 재확인을 먼저 검증합니다.
 

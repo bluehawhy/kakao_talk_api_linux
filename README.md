@@ -4,10 +4,24 @@ Ubuntu 서버에서 카카오톡을 실행하고 클라이언트가 API로 로�
 
 > **현재 상태: 초기 실행 기반 구현 중.** Docker·Wine 실행 초안, 상태 API와 기본 화면 조작 내부 모듈을 추가했습니다. 로그인·채팅 목록·전송 자동화는 구현되지 않았으며 카카오톡 실기 검증도 진행하지 않았습니다. 카카오의 공식 제품이나 공식 API가 아닙니다.
 
+## Function 구성
+
+프로젝트 배포에서는 다음 세 Function을 같은 프로젝트의 사설 네트워크에 둡니다. API만 공개 진입점으로 사용합니다.
+
+| Function | Dockerfile | 역할 | 영구 데이터 |
+|---|---|---|---|
+| `api` | `Dockerfile` | 공개 API 인증과 KakaoTalk·Viewer Function으로 요청 전달 | 없음 |
+| `kakao-viewer` | `Dockerfile.viewer` | noVNC 웹 화면, VNC 연결과 비밀번호 설정 | `/data/settings` |
+| `kakao-desktop` | `Dockerfile.desktop` | Xvfb, Wine, 카카오톡 설치·실행 및 GUI 조작 API | `/data/wine` |
+
+Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소유합니다. API Function은 두 볼륨을 마운트하지 않으므로 API만 업데이트해도 VNC 비밀번호와 Wine/KakaoTalk 데이터는 유지됩니다. 화면 켜기·끄기는 설정을 저장한 뒤 Viewer Function만 재시작하며 KakaoTalk Function은 재시작하지 않습니다. Viewer 이미지를 업데이트해도 저장된 VNC 비밀번호는 그대로 남습니다. Wine 데이터는 KakaoTalk Function의 별도 영구 볼륨에 보관되어 API·Viewer 업데이트와 독립적입니다.
+
+각 Function은 서로 호출할 수 있도록 프로젝트 내부 네트워크 별칭을 사용합니다. BlueWaiKiki Dashboard에서 Function 네트워크 별칭 지원이 적용된 뒤 다음 이름을 설정해야 합니다: `fn-api`, `fn-kakao-viewer`, `fn-kakao-desktop`.
+
 ## 목표
 
-- Docker에서 Wine과 서버 측 화면 환경으로 Windows용 카카오톡을 실행합니다.
-- 화면 보기의 기본 설정은 켜짐이며, API로 변경하면 설정을 볼륨에 저장하고 컨테이너를 재시작합니다. 카카오톡 설치 파일은 배포 시작 시 GitHub 최신 공개 릴리스에서 자동으로 내려받습니다.
+- 카카오톡, 가상 화면(Viewer), API를 각각 독립된 Docker Function으로 실행합니다. Wine/Xvfb는 카카오톡 Function, noVNC/VNC는 Viewer Function에서 실행합니다.
+- 화면 보기의 기본 설정은 켜짐이며, 설정 변경 시 Viewer Function만 재시작합니다. 카카오톡 설치 파일은 KakaoTalk Function 시작 시 GitHub 최신 공개 릴리스에서 자동으로 내려받습니다.
 - 서버에서 카카오톡 화면을 조작하고 별도 클라이언트 앱이 API를 호출해 결과를 받습니다.
 - 아이디·비밀번호로 로그인하고 모바일 카카오톡에서 PC 인증을 확인합니다.
 - 오늘부터 3일 전까지 4개 날짜에 마지막 대화가 있는 방을 종류 구분 없이 카카오톡 표시 순서대로 조회하고, 목록 선택 또는 정확한 이름으로 이동합니다.

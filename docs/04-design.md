@@ -4,17 +4,19 @@
 
 ## 구성 요소
 
-| 구성 요소 | 역할 |
-| --- | --- |
-| 별도 클라이언트 앱 | API로 로그인, 연결, 채팅 목록·방 이동, 메시지 전송 요청 및 결과 표시 |
-| API 서버 / 설치자가 구성한 인증 프록시 | 요청 검증·결과 반환 및 운영 환경에 따른 HTTPS·접근 인증 |
-| 작업 처리기 | GUI 작업 순서 관리, 상태 및 오류 처리 |
-| 서버 측 GUI 자동화 | 기본 화면 조작 모듈 구현, 카톡 상태 확인·방 이동·결과 판별은 미구현 |
-| Ubuntu + Docker + Wine | Windows 카카오톡 실행 환경 |
-| 서버 화면 환경 | 카톡 창이 동작할 기존 또는 독립 가상 화면 |
-| 영구 볼륨 | Wine 환경 및 필요한 데이터 보존 |
+| Function | 역할 | 영구 저장 경로 |
+| --- | --- | --- |
+| API Gateway (`api`) | 외부 API 인증 통과, KakaoTalk·Viewer 내부 요청 프록시 | 없음 |
+| Viewer (`kakao-viewer`) | VNC·noVNC, 화면 설정, VNC 비밀번호 저장과 웹소켓 중계 | `/data/settings` |
+| KakaoTalk (`kakao-desktop`) | Xvfb, Wine, 카카오톡 설치·실행과 GUI 조작 API | `/data/wine` |
 
-서버의 Ubuntu에는 GUI가 있습니다. 컨테이너의 별도 가상 화면을 사용할지 기존 세션을 이용할지는 실제 환경과 격리 요구를 확인한 후 결정합니다. 클라이언트에는 API 결과를 제공합니다. 화면 보기는 기본 켜짐으로 설정하며 VNC 비밀번호가 있어야 실제 화면 연결이 열립니다. API로 설정을 변경하면 볼륨에 저장한 뒤 컨테이너를 재시작합니다. 현재 도커 초안은 noVNC를 호스트 localhost에만 제공하며 브라우저에서 창 또는 탭으로 여는 방식입니다.
+세 Function은 프로젝트 내부 네트워크로 연결하며 API Gateway만 공개 진입점으로 사용합니다. Viewer가 KakaoTalk Function의 Xvfb 화면을 사설 네트워크로 읽어 noVNC 화면을 제공합니다. VNC 원본 포트는 외부에 게시하지 않습니다.
+
+저장 데이터는 기능별로 소유합니다. API Gateway를 재배포해도 Viewer 비밀번호와 Wine 데이터에 접근하지 않습니다. Viewer의 `/data/settings`는 Viewer 업데이트 및 화면 토글 재시작 뒤에도 유지되고, KakaoTalk Function의 `/data/wine`은 API·Viewer 업데이트와 무관하게 유지됩니다. 화면 설정을 바꾸면 Viewer 설정을 저장하고 Viewer만 재시작합니다. 카카오톡은 계속 실행됩니다.
+
+## 배포 구성
+
+세 Function의 빌드 컨텍스트는 저장소 루트입니다. Dockerfile과 포트는 `Dockerfile`/8000, `Dockerfile.viewer`/6080, `Dockerfile.desktop`/8100을 사용합니다. 공용 프로젝트 런타임 토큰은 세 Function에 같은 값으로 주입하고, 내부 네트워크 별칭은 `fn-kakao-viewer`, `fn-kakao-desktop`입니다. 각 영구 경로는 해당 Function에만 연결합니다. 현재 단일 API Function에서 기능별 Function으로 옮길 때는 기존 두 볼륨을 먼저 백업한 뒤 새 볼륨으로 복원합니다. 절차는 [실행 기반 문서](06-runtime.md)를 참고하세요.
 
 ## 요청 흐름
 

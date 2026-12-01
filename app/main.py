@@ -123,13 +123,12 @@ async def restart_api_process() -> None:
 
 
 def clear_wine_data() -> None:
-    """Clear this service's mounted Wine prefix while retaining the volume."""
+    """Clear Wine prefix contents while retaining the mounted volume."""
     prefix = Path(os.environ.get("WINEPREFIX", "/data/wine/win64"))
     wine_root = Path("/data/wine")
     if (
         not prefix.is_absolute()
         or not prefix.is_relative_to(wine_root)
-        or prefix == wine_root
         or prefix.is_symlink()
     ):
         raise RuntimeError("wine_prefix_path_invalid")
