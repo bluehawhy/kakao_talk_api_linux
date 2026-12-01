@@ -137,9 +137,14 @@ def clear_wine_data() -> None:
         ["wineserver", "-w"], check=True, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
     )
-    if prefix.exists():
-        shutil.rmtree(prefix)
-    prefix.mkdir(mode=0o700, parents=True)
+    prefix.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not prefix.is_dir():
+        raise RuntimeError("wine_prefix_not_directory")
+    for child in prefix.iterdir():
+        if child.is_symlink() or not child.is_dir():
+            child.unlink()
+        else:
+            shutil.rmtree(child)
 
 
 async def reset_wine_data_and_restart() -> None:
