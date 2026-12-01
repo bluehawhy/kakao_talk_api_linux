@@ -145,10 +145,10 @@ def clear_wine_data() -> None:
 async def reset_wine_data_and_restart() -> None:
     global restart_pending
     try:
-        STATE_FILE.write_text("resetting\\n", encoding="utf-8")
+        STATE_FILE.write_text("resetting\n", encoding="utf-8")
         await asyncio.to_thread(clear_wine_data)
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        STATE_FILE.write_text("reset_failed\\n", encoding="utf-8")
+        STATE_FILE.write_text("reset_failed\n", encoding="utf-8")
         restart_pending = False
         return
     await restart_api_process()
