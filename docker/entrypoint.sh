@@ -40,7 +40,7 @@ for i in 1 2 3 4 5; do
   sleep 1
 done
 # Start HTTP before Wine installation completes so failures remain observable.
-uvicorn app.main:app --host 0.0.0.0 --port 8000 --no-access-log &
+uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}" --no-access-log &
 api_pid=$!
 bootstrap_wine() {
   set_state initializing
