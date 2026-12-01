@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError
+from app.installer_flow import InstallerFlowError, advance_installer
 
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
@@ -284,6 +285,23 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
         "ocr_confidence": result["confidence"],
         "installation": install_progress(),
     }
+
+
+@app.post("/v1/install/advance")
+def advance_kakao_installer(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    """Advance one recognized KakaoTalk installer dialog."""
+    authorize(authorization)
+    progress = install_progress()
+    if progress["stage"] != "kakao_installation":
+        raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
+    try:
+        result = advance_installer()
+    except (InstallerFlowError, DesktopError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "installer_step_not_advanced", "message": str(exc), **progress},
+        ) from exc
+    return {**result, "installation": install_progress()}
 
 
 @app.get("/v1/desktop/viewer-status")
