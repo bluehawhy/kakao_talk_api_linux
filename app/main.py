@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import httpx
 import os
 from pathlib import Path
 import signal
@@ -66,6 +67,8 @@ INSTALL_STAGES = {
 VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
+VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
+VIEWER_WS_URL = VIEWER_URL.replace("http://", "ws://", 1).replace("https://", "wss://", 1)
 applied_revision: str | None = None
 restart_pending = False
 started_at = time.monotonic()
@@ -99,12 +102,15 @@ def authorize(authorization: str | None) -> None:
         raise HTTPException(status_code=401, detail={"code": "unauthorized"}, headers={"WWW-Authenticate": "Bearer"})
 
 
-def desktop_state() -> str:
+def viewer_state() -> str:
+    """Read readiness from the separate viewer Function over the project network."""
     try:
-        value = DESKTOP_STATE_FILE.read_text(encoding="utf-8").strip()
-        return value if value in DESKTOP_STATES else "unknown"
-    except OSError:
-        return "unknown"
+        response = httpx.get(VIEWER_URL + "/healthz", timeout=2.0)
+        response.raise_for_status()
+        state = response.json().get("viewer")
+        return state if isinstance(state, str) and state in DESKTOP_STATES else "unknown"
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return "unavailable"
 
 
 def read_settings() -> dict:
@@ -172,7 +178,7 @@ def desktop_status(authorization: str | None = Header(default=None)) -> dict:
         "enabled": settings["desktop_enabled"],
         "revision": settings["revision"],
         "applied_revision": applied_revision,
-        "state": desktop_state(),
+        "state": viewer_state(),
         "restart_pending": restart_pending or settings["revision"] != applied_revision,
     }
 
@@ -300,7 +306,8 @@ async def relay_viewer(websocket: WebSocket) -> None:
         enabled = load_settings()["desktop_enabled"]
     except (OSError, InvalidSettings):
         enabled = False
-    if not enabled or desktop_state() != "enabled":
+    state = await asyncio.to_thread(viewer_state)
+    if not enabled or state != "enabled":
         await websocket.close(code=1013, reason="가상 화면이 켜져 있지 않습니다.")
         return
 
@@ -309,7 +316,7 @@ async def relay_viewer(websocket: WebSocket) -> None:
     await websocket.accept(subprotocol=protocol)
     try:
         async with websockets.connect(
-            "ws://127.0.0.1:6080/websockify",
+            VIEWER_WS_URL + "/websockify",
             subprotocols=[protocol] if protocol else None,
             max_size=None,
         ) as upstream:
