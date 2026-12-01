@@ -51,6 +51,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         normalized_screen = screen_text.casefold()
         consent_screen = (
             "사용권" in screen_text
+            or "사용자 계약" in screen_text
             or "license agreement" in normalized_screen
             or "terms of use" in normalized_screen
         )
