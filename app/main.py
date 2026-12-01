@@ -7,7 +7,10 @@ import hmac
 import os
 from pathlib import Path
 import signal
+import shutil
+import subprocess
 import time
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
@@ -60,7 +63,7 @@ INSTALL_STAGES = {
     "failed_installer_download": (3, "카카오톡 설치 파일 다운로드 실패"),
     "failed_kakao_installation": (4, "카카오톡 설치 실패"),
 }
-VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited"}
+VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
 applied_revision: str | None = None
@@ -71,6 +74,11 @@ started_at = time.monotonic()
 class DesktopRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: StrictBool
+
+
+class WineDataResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Literal["DELETE_WINE_DATA"]
 
 
 @app.on_event("startup")
@@ -114,6 +122,38 @@ async def restart_api_process() -> None:
     os.kill(os.getpid(), signal.SIGTERM)
 
 
+def clear_wine_data() -> None:
+    """Clear this service's mounted Wine prefix while retaining the volume."""
+    prefix = Path(os.environ.get("WINEPREFIX", "/data/wine"))
+    if prefix != Path("/data/wine") or prefix.is_symlink():
+        raise RuntimeError("wine_prefix_path_invalid")
+
+    # Stop Wine processes before deleting files in the mounted prefix.
+    subprocess.run(
+        ["wineserver", "-k"], check=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+    )
+    subprocess.run(
+        ["wineserver", "-w"], check=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+    )
+    if prefix.exists():
+        shutil.rmtree(prefix)
+    prefix.mkdir(mode=0o700, parents=True)
+
+
+async def reset_wine_data_and_restart() -> None:
+    global restart_pending
+    try:
+        STATE_FILE.write_text("resetting\\n", encoding="utf-8")
+        await asyncio.to_thread(clear_wine_data)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        STATE_FILE.write_text("reset_failed\\n", encoding="utf-8")
+        restart_pending = False
+        return
+    await restart_api_process()
+
+
 @app.get("/v1/desktop")
 def desktop_status(authorization: str | None = Header(default=None)) -> dict:
     authorize(authorization)
@@ -142,6 +182,30 @@ async def desktop_update(body: DesktopRequest, authorization: str | None = Heade
     restart_pending = True
     asyncio.create_task(restart_api_process())
     return {"enabled": settings["desktop_enabled"], "revision": settings["revision"], "restart_pending": True}
+
+
+@app.delete("/v1/wine/data", status_code=202)
+async def delete_wine_data(
+    body: WineDataResetRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Erase the persisted Wine/Kakao installation data and restart the container."""
+    global restart_pending
+    authorize(authorization)
+    if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
+        raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if restart_pending:
+        raise HTTPException(status_code=409, detail={"code": "restart_pending"})
+    restart_pending = True
+    asyncio.create_task(reset_wine_data_and_restart())
+    return {
+        "accepted": True,
+        "data_path": "/data/wine",
+        "volume_deleted": False,
+        "volume_contents_cleared": True,
+        "settings_preserved": True,
+        "restart_pending": True,
+    }
 
 
 def runtime_state() -> str:
