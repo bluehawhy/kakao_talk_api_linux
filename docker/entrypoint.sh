@@ -17,6 +17,7 @@ fi
 
 STATE=/tmp/kakao-runtime-state
 INSTALL_STAGE=/tmp/kakao-install-stage
+INSTALL_MODE=/data/wine/.kakao-install-mode
 set_state() {
   printf '%s\n' "$1" > "${STATE}.tmp"
   mv "${STATE}.tmp" "$STATE"
@@ -26,11 +27,17 @@ set_install_stage() {
   mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
   echo "Installation stage: $1"
 }
+set_install_mode() {
+  printf '%s\n' "$1" > "${INSTALL_MODE}.tmp"
+  mv "${INSTALL_MODE}.tmp" "$INSTALL_MODE"
+}
 cleanup() {
-  [ -z "${api_pid:-}" ] || kill "$api_pid" 2>/dev/null || true
-  [ -z "${bootstrap_pid:-}" ] || kill "$bootstrap_pid" 2>/dev/null || true
-  [ -z "${wm_pid:-}" ] || kill "$wm_pid" 2>/dev/null || true
-  [ -z "${xvfb_pid:-}" ] || kill "$xvfb_pid" 2>/dev/null || true
+  for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
+    [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
+  done
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM
@@ -130,8 +137,26 @@ bootstrap_wine() {
     fi
   fi
 }
-bootstrap_wine &
-bootstrap_pid=$!
+install_mode=auto
+if [ -r "$INSTALL_MODE" ]; then
+  install_mode=$(cat "$INSTALL_MODE")
+fi
+case "$install_mode" in
+  install_required)
+    set_state install_required
+    set_install_stage install_required
+    echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
+    ;;
+  install_failed)
+    set_state install_failed
+    set_install_stage install_failed
+    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
+    ;;
+  *)
+    bootstrap_wine &
+    bootstrap_pid=$!
+    ;;
+esac
 
 while kill -0 "$api_pid" 2>/dev/null; do
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then
