@@ -124,8 +124,14 @@ async def restart_api_process() -> None:
 
 def clear_wine_data() -> None:
     """Clear this service's mounted Wine prefix while retaining the volume."""
-    prefix = Path(os.environ.get("WINEPREFIX", "/data/wine"))
-    if prefix != Path("/data/wine") or prefix.is_symlink():
+    prefix = Path(os.environ.get("WINEPREFIX", "/data/wine/win64"))
+    wine_root = Path("/data/wine")
+    if (
+        not prefix.is_absolute()
+        or not prefix.is_relative_to(wine_root)
+        or prefix == wine_root
+        or prefix.is_symlink()
+    ):
         raise RuntimeError("wine_prefix_path_invalid")
 
     # Stop Wine processes before deleting files in the mounted prefix.
@@ -205,7 +211,7 @@ async def delete_wine_data(
     asyncio.create_task(reset_wine_data_and_restart())
     return {
         "accepted": True,
-        "data_path": "/data/wine",
+        "data_path": os.environ.get("WINEPREFIX", "/data/wine/win64"),
         "volume_deleted": False,
         "volume_contents_cleared": True,
         "settings_preserved": True,
