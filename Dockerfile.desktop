@@ -17,7 +17,7 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
     && apt-get update \
     && apt-get install -y --no-install-recommends \
        wine wine32:i386 xvfb xauth openbox fonts-nanum locales tzdata \
-       xdotool xclip scrot curl winetricks tesseract-ocr \
+       xdotool xclip scrot curl cabextract winetricks tesseract-ocr \
     && sed -i 's/^# *\\(ko_KR.UTF-8 UTF-8\\)/\\1/' /etc/locale.gen \
     && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
