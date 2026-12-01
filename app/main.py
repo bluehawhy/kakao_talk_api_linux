@@ -289,7 +289,7 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
 
 @app.post("/v1/install/advance")
 def advance_kakao_installer(authorization: str | None = Header(default=None)) -> dict[str, object]:
-    """Advance one recognized, non-consent KakaoTalk installer dialog."""
+    """Advance one recognized KakaoTalk installer dialog."""
     authorize(authorization)
     progress = install_progress()
     if progress["stage"] != "kakao_installation":
