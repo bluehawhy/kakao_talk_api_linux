@@ -90,7 +90,7 @@ async def supervise_viewer() -> None:
                 STATE.write_text("starting\n")
                 vnc = subprocess.Popen(
                     ["x11vnc", "-display", DESKTOP_DISPLAY, "-localhost", "-rfbport", "5900",
-                     "-rfbauth", str(PASSFILE), "-forever", "-shared", "-noxdamage"],
+                     "-rfbauth", str(PASSFILE), "-forever", "-shared", "-noxdamage", "-noshm"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 )
                 started_at = time.monotonic()
