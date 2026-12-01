@@ -9,11 +9,12 @@ services:
       KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
       KAKAO_DESKTOP_URL: http://fn-kakao-desktop:8100
       KAKAO_VIEWER_URL: http://fn-kakao-viewer:6080
+      KAKAO_VIEWER_CONTROL_URL: http://fn-kakao-viewer:6080
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
       - kakao-desktop
-      - vnc-web
+      - kakao-viewer
     networks:
       default:
         aliases:
@@ -30,23 +31,30 @@ services:
       PORT: "8100"
     expose:
       - "8100"
-      - "5900"
+      - "6000"
     volumes:
       - kakao-wine:/data/wine
-      - kakao-settings:/data/settings
     networks:
       default:
         aliases:
           - fn-kakao-desktop
 
-  vnc-web:
+  kakao-viewer:
     build:
       context: .
       dockerfile: Dockerfile.viewer
     init: true
     restart: unless-stopped
+    environment:
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
+      KAKAO_SETTINGS_DIR: /data/settings
+      KAKAO_DESKTOP_DISPLAY: fn-kakao-desktop:99
     expose:
       - "6080"
+    volumes:
+      - kakao-settings:/data/settings
+    depends_on:
+      - kakao-desktop
     networks:
       default:
         aliases:
