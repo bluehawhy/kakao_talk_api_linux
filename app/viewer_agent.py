@@ -95,19 +95,18 @@ async def supervise_viewer() -> None:
                 )
                 started_at = time.monotonic()
                 ready = False
-            if vnc.poll() is not None or web is None or web.poll() is not None:
-                STATE.write_text("failed\n")
-                stop(web)
+            if vnc.poll() is not None:
+                STATE.write_text("failed\\n")
                 stop(vnc)
-                vnc = web = None
+                vnc = None
             else:
-                # Let listeners initialize, then expose enabled state.
+                # Let x11vnc initialize before exposing the viewer state.
                 if time.monotonic() - started_at > 1:
                     ready = True
                 if ready:
-                    STATE.write_text("enabled\n")
+                    STATE.write_text("enabled\\n")
                 elif time.monotonic() - started_at > 10:
-                    STATE.write_text("failed\n")
+                    STATE.write_text("failed\\n")
         else:
             stop(vnc)
             vnc = None
