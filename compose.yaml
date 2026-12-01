@@ -1,22 +1,56 @@
 services:
-  kakao-api:
-    build: .
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
     init: true
     restart: unless-stopped
     environment:
-      # Set in your deployment environment or .env, not in source control.
       KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
-      # Optional public base URL; the dashboard supplies this automatically for published projects.
-      PUBLIC_API_URL: ${PUBLIC_API_URL:-}
-      # Optional override; defaults to the latest published project release.
-      KAKAO_INSTALLER_URL: ${KAKAO_INSTALLER_URL:-}
+      KAKAO_DESKTOP_URL: http://fn-kakao-desktop:8100
+      KAKAO_VIEWER_URL: http://fn-kakao-viewer:6080
     ports:
       - "127.0.0.1:8000:8000"
-      # Diagnostic viewer listens only while enabled and only on the host.
-      - "127.0.0.1:6080:6080"
+    depends_on:
+      - kakao-desktop
+      - vnc-web
+    networks:
+      default:
+        aliases:
+          - fn-api
+
+  kakao-desktop:
+    build:
+      context: .
+      dockerfile: Dockerfile.desktop
+    init: true
+    restart: unless-stopped
+    environment:
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
+      PORT: "8100"
+    expose:
+      - "8100"
+      - "5900"
     volumes:
       - kakao-wine:/data/wine
       - kakao-settings:/data/settings
+    networks:
+      default:
+        aliases:
+          - fn-kakao-desktop
+
+  vnc-web:
+    build:
+      context: .
+      dockerfile: Dockerfile.viewer
+    init: true
+    restart: unless-stopped
+    expose:
+      - "6080"
+    networks:
+      default:
+        aliases:
+          - fn-kakao-viewer
 
 volumes:
   kakao-wine:
