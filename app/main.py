@@ -295,7 +295,7 @@ def desktop_viewer_status() -> dict[str, object]:
         raise HTTPException(status_code=503, detail={"code": "settings_unavailable"}) from exc
     return {
         "enabled": settings["desktop_enabled"],
-        "state": desktop_state(),
+        "state": viewer_state(),
         "runtime": runtime_state(),
         "installation": install_progress(),
     }
