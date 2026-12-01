@@ -48,9 +48,13 @@ API Function 설정에서 컨테이너 경로 `/data/wine`을 영구 저장 경�
 
 시작 스크립트는 prefix에 카카오톡 실행 파일이 있으면 설치 프로그램 다운로드와 재설치를 건너뜁니다. 영구 저장 경로가 연결되지 않았거나 실행 파일이 없을 때만 최신 공개 설치 프로그램을 내려받아 설치합니다. `/data/settings`는 화면 비밀번호와 설정용으로 별도 영구 저장 경로로 지정해야 합니다.
 
-## Wine 및 카카오톡 데이터 초기화 API
+## Wine 데이터 삭제와 설치 API
 
-Wine prefix와 카카오톡 설치 데이터가 손상됐거나 재설치가 필요할 때 `DELETE /v1/wine/data`를 사용합니다. 요청에는 Bearer 제어 토큰과 확인 문자열이 필요합니다. 재배포 후 설치 상태를 유지하려면 플랫폼 Function 설정에서 컨테이너 경로 `/data/wine`을 영구 저장 경로로 지정해야 합니다.
+Wine 환경이나 카카오톡 설치가 손상됐을 때는 **삭제와 설치를 별도 요청**으로 진행합니다. 기존 데이터를 비운 뒤 자동 설치하지 않으므로, 삭제 결과를 확인하고 별도로 설치를 시작할 수 있습니다.
+
+### 1. Wine 데이터 삭제
+
+`DELETE /v1/wine/data`는 Bearer 제어 토큰과 확인 문자열 `DELETE_WINE_DATA`를 요구합니다.
 
 ```bash
 curl -X DELETE \
@@ -60,10 +64,23 @@ curl -X DELETE \
   https://api.bluewaikiki.top/kakao_talk/v1/wine/data
 ```
 
-요청을 접수하면 API가 Wine 프로세스를 종료하고 기본 Wine prefix인 `/data/wine/win64`의 **내용만 삭제**한 뒤 컨테이너 재시작을 예약합니다. Docker 볼륨 객체는 삭제하지 않으며 Docker 소켓도 사용하지 않습니다. 재시작 후 Wine 초기화와 카카오톡 설치를 다시 진행합니다. 설치 프로그램 다운로드와 설치는 초기화 요청을 실행할 때 다시 수행됩니다.
+요청을 접수하면 API가 Wine 프로세스를 종료하고 기본 Wine prefix `/data/wine/wine64`의 내용만 삭제한 뒤 컨테이너를 재시작합니다. 볼륨 객체는 삭제하지 않으며 `/data/settings`의 화면 비밀번호와 설정도 보존합니다. 재시작 후 설치 단계는 `install_required`가 되고 자동 설치는 대기합니다. `202 Accepted`는 삭제 작업 접수를 뜻하므로, 완료 뒤 `GET /v1/install`에서 `install_available:true`를 확인합니다.
 
-Wine 설정과 카카오톡 로그인 세션은 지워집니다. 다시 카카오 계정 로그인 및 모바일 인증이 필요할 수 있습니다. `/data/settings`의 가상 화면 비밀번호와 API 설정은 보존됩니다. 작업이 수락되면 `202 Accepted` 및 `restart_pending:true`를 반환합니다. 완료 후 `GET /healthz`의 `runtime`과 `installation` 상태를 확인하세요. 초기화는 되돌릴 수 없습니다.
+Wine 환경과 카카오톡 로그인 세션은 삭제됩니다. 다시 설치한 뒤 카카오 계정 로그인과 모바일 인증을 해야 할 수 있습니다.
 
+### 2. 설치 시작 또는 실패한 설치 재시도
+
+삭제가 끝난 뒤 `POST /v1/wine/install`을 호출하면 설치를 시작합니다. 이 요청은 현재 컨테이너를 재시작해 Wine 초기화, 의존성 설치, KakaoTalk 설치 파일 다운로드와 설치 절차를 진행합니다.
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
+  https://api.bluewaikiki.top/kakao_talk/v1/wine/install
+```
+
+요청 접수 시 `202 Accepted`와 `restart_pending:true`를 반환합니다. 설치가 이미 진행 중이거나 삭제/설치 전 상태이면 `409`를 반환합니다. 설치 실패 후에는 설치 단계 조회에서 `install_available:true`가 되며 같은 API로 재시도할 수 있습니다.
+
+최초 컨테이너 시작 시에는 기존 동작대로 자동 설치를 시작합니다. 이 삭제 API로 초기화한 뒤에는 명시적인 설치 API 요청이 있어야 설치가 시작됩니다. 설치 진행은 `GET /v1/install` 또는 `GET /healthz`에서 확인하고, Wine Mono 창과 카카오톡 설치 창이 나타나면 각각 해당 설치 조작 API를 호출합니다.
 ## 결과 모델 검토
 
 요청 접수와 실제 작업 완료는 구분합니다. 작업 중, 모바일 인증 대기, 완료, 실패, 결과 확인 불가를 구별하고, 실패 시 원인과 사용자가 취할 조치를 반환하는 방향입니다. 같은 내용의 별도 요청도 순서대로 하나씩 처리하고 매 전송 전후 상태를 비교해 메시지가 새로 표시되었는지 확인합니다. 시간도 참고하지만 시간만으로 동일 메시지를 구분할 수는 없습니다. 화면 표시 확인이 상대방의 수신이나 읽음을 뜻하지는 않습니다. 전송 여부를 확인할 수 없는 경우 성공으로 단정하지 않습니다.

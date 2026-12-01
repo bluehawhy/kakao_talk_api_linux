@@ -17,6 +17,7 @@ fi
 
 STATE=/tmp/kakao-runtime-state
 INSTALL_STAGE=/tmp/kakao-install-stage
+INSTALL_MODE=/data/wine/.kakao-install-mode
 set_state() {
   printf '%s\n' "$1" > "${STATE}.tmp"
   mv "${STATE}.tmp" "$STATE"
@@ -26,16 +27,40 @@ set_install_stage() {
   mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
   echo "Installation stage: $1"
 }
+set_install_mode() {
+  printf '%s\n' "$1" > "${INSTALL_MODE}.tmp"
+  mv "${INSTALL_MODE}.tmp" "$INSTALL_MODE"
+}
 cleanup() {
-  [ -z "${api_pid:-}" ] || kill "$api_pid" 2>/dev/null || true
-  [ -z "${bootstrap_pid:-}" ] || kill "$bootstrap_pid" 2>/dev/null || true
-  [ -z "${wm_pid:-}" ] || kill "$wm_pid" 2>/dev/null || true
-  [ -z "${xvfb_pid:-}" ] || kill "$xvfb_pid" 2>/dev/null || true
+  for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  done
+  for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
+    [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
+  done
 }
 trap cleanup EXIT
 trap 'exit 143' INT TERM
 rm -f /tmp/kakao-debug-state
 set_state starting
+# Remove a stale display lock left by an interrupted restart.
+display_number=${DISPLAY#*:}
+display_number=${display_number%%.*}
+lock_file="/tmp/.X${display_number}-lock"
+socket_file="/tmp/.X11-unix/X${display_number}"
+if [ -e "$lock_file" ]; then
+  old_pid=$(tr -cd '0-9' < "$lock_file" 2>/dev/null || true)
+  old_name=""
+  if [ -n "$old_pid" ]; then
+    old_name=$(ps -p "$old_pid" -o comm= 2>/dev/null || true)
+  fi
+  if [ "$old_name" = "Xvfb" ]; then
+    kill "$old_pid" 2>/dev/null || true
+    sleep 1
+    kill -0 "$old_pid" 2>/dev/null && kill -KILL "$old_pid" 2>/dev/null || true
+  fi
+  rm -f "$lock_file" "$socket_file"
+fi
 # X11 is reachable only on this project's private Function network.
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -listen tcp -ac &
 
@@ -51,9 +76,11 @@ wm_pid=$!
 uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
 bootstrap_wine() {
+  set_install_mode installing
   set_state initializing
   set_install_stage wine_initialization
   if ! wineboot --init; then
+    set_install_mode install_failed
     set_state install_failed
     set_install_stage failed_wine_initialization
     echo 'Wine initialization failed.' >&2
@@ -67,6 +94,7 @@ bootstrap_wine() {
       set_install_stage wine_dependencies
       echo 'Installing KakaoTalk Wine dependencies.'
       if ! winetricks -q cjkfonts vcrun2022 riched20 msftedit; then
+        set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_wine_dependencies
         echo 'KakaoTalk Wine dependency installation failed.' >&2
@@ -86,6 +114,7 @@ bootstrap_wine() {
       if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
         --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
         rm -f "${installer}.tmp"
+        set_install_mode install_failed
         set_state installer_download_failed
         set_install_stage failed_installer_download
         echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
@@ -93,6 +122,7 @@ bootstrap_wine() {
       fi
       if [ ! -s "${installer}.tmp" ]; then
         rm -f "${installer}.tmp"
+        set_install_mode install_failed
         set_state installer_download_failed
         set_install_stage failed_installer_download
         echo 'Downloaded KakaoTalk installer is empty.' >&2
@@ -113,12 +143,14 @@ bootstrap_wine() {
       echo "KakaoTalk installer exited with status ${installer_status}."
       wineserver -w || true
       if [ ! -f "$exe" ]; then
+        set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_kakao_installation
         echo 'KakaoTalk installation did not produce the expected executable.' >&2
       fi
     fi
     if [ -f "$exe" ]; then
+      set_install_mode installed
       set_install_stage launching
       set_state launching
       wine "$exe" &
@@ -130,8 +162,26 @@ bootstrap_wine() {
     fi
   fi
 }
-bootstrap_wine &
-bootstrap_pid=$!
+install_mode=auto
+if [ -r "$INSTALL_MODE" ]; then
+  install_mode=$(cat "$INSTALL_MODE")
+fi
+case "$install_mode" in
+  install_required)
+    set_state install_required
+    set_install_stage install_required
+    echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
+    ;;
+  install_failed)
+    set_state install_failed
+    set_install_stage install_failed
+    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
+    ;;
+  *)
+    bootstrap_wine &
+    bootstrap_pid=$!
+    ;;
+esac
 
 while kill -0 "$api_pid" 2>/dev/null; do
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then

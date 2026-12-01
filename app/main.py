@@ -53,6 +53,8 @@ async def strip_public_api_prefix(request, call_next):
 PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 STATE_FILE = Path("/tmp/kakao-runtime-state")
 INSTALL_STAGE_FILE = Path("/tmp/kakao-install-stage")
+INSTALL_MODE_FILE = Path("/data/wine/.kakao-install-mode")
+INSTALL_MODES = {"auto", "install_required", "install_requested", "installing", "install_failed", "installed"}
 INSTALL_STAGES = {
     "wine_initialization": (1, "Wine 초기화"),
     "wine_dependencies": (2, "Wine 의존성 설치"),
@@ -60,12 +62,14 @@ INSTALL_STAGES = {
     "kakao_installation": (4, "카카오톡 설치"),
     "launching": (5, "카카오톡 실행"),
     "complete": (5, "설치 완료"),
+    "install_required": (0, "설치 대기"),
+    "install_failed": (0, "설치 실패"),
     "failed_wine_initialization": (1, "Wine 초기화 실패"),
     "failed_wine_dependencies": (2, "Wine 의존성 설치 실패"),
     "failed_installer_download": (3, "카카오톡 설치 파일 다운로드 실패"),
     "failed_kakao_installation": (4, "카카오톡 설치 실패"),
 }
-VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed"}
+VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed", "install_required"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
@@ -159,13 +163,33 @@ def clear_wine_data() -> None:
             shutil.rmtree(child)
 
 
+def read_install_mode() -> str:
+    try:
+        value = INSTALL_MODE_FILE.read_text(encoding="utf-8").strip()
+        return value if value in INSTALL_MODES else "auto"
+    except OSError:
+        return "auto"
+
+
+def write_install_mode(value: str) -> None:
+    if value not in INSTALL_MODES:
+        raise ValueError("invalid_install_mode")
+    INSTALL_MODE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = INSTALL_MODE_FILE.with_name(INSTALL_MODE_FILE.name + ".tmp")
+    temporary.write_text(value + "\n", encoding="utf-8")
+    os.replace(temporary, INSTALL_MODE_FILE)
+
+
 async def reset_wine_data_and_restart() -> None:
     global restart_pending
     try:
         STATE_FILE.write_text("resetting\n", encoding="utf-8")
         await asyncio.to_thread(clear_wine_data)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+        write_install_mode("install_required")
+        INSTALL_STAGE_FILE.write_text("install_required\n", encoding="utf-8")
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError) as exc:
         STATE_FILE.write_text("reset_failed\n", encoding="utf-8")
+        print(f"Wine data deletion failed: {type(exc).__name__}", flush=True)
         restart_pending = False
         return
     await restart_api_process()
@@ -206,7 +230,7 @@ async def delete_wine_data(
     body: WineDataResetRequest,
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
-    """Erase the persisted Wine/Kakao installation data and restart the container."""
+    """Clear Wine/Kakao data and leave installation waiting for an explicit start."""
     global restart_pending
     authorize(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
@@ -217,10 +241,39 @@ async def delete_wine_data(
     asyncio.create_task(reset_wine_data_and_restart())
     return {
         "accepted": True,
+        "operation": "delete",
         "data_path": os.environ.get("WINEPREFIX", "/data/wine/win64"),
         "volume_deleted": False,
-        "volume_contents_cleared": True,
+        "volume_clear_pending": True,
         "settings_preserved": True,
+        "installation_started": False,
+        "restart_pending": True,
+    }
+
+
+@app.post("/v1/wine/install", status_code=202)
+async def start_wine_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    """Start Wine/Kakao installation after an explicit API request."""
+    global restart_pending
+    authorize(authorization)
+    if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
+        raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if restart_pending:
+        raise HTTPException(status_code=409, detail={"code": "restart_pending"})
+    if read_install_mode() not in {"install_required", "install_failed"}:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "install_not_available", "installation": install_progress()},
+        )
+    try:
+        write_install_mode("install_requested")
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
+    restart_pending = True
+    asyncio.create_task(restart_api_process())
+    return {
+        "accepted": True,
+        "operation": "install",
         "restart_pending": True,
     }
 
@@ -245,6 +298,7 @@ def install_progress() -> dict[str, object]:
         "label": label,
         "steps_total": 5,
         "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies", "kakao_installation"},
+        "install_available": read_install_mode() in {"install_required", "install_failed"},
     }
 
 
