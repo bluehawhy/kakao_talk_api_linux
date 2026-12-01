@@ -1,0 +1,10 @@
+FROM debian:bookworm-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends novnc websockify ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+EXPOSE 6080
+CMD ["websockify", "--web", "/usr/share/novnc", "0.0.0.0:6080", "fn-kakao-desktop:5900"]
