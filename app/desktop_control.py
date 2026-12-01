@@ -199,7 +199,7 @@ class DesktopControl:
                     continue
 
                 for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
-                    fields = line.split("\\t", 11)
+                    fields = line.split("\t", 11)
                     if len(fields) != 12 or fields[0] != "5":
                         continue
                     try:
