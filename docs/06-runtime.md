@@ -4,10 +4,10 @@
 
 ## 현재 구현
 
-- Docker 이미지에 Wine, 독립 Xvfb 화면 및 경량 창 관리자를 설치하는 초안.
-- 별도 볼륨에 Wine 환경을 보관하고, 설치 파일이 없으면 GitHub의 최신 공개 릴리스에서 `KakaoTalk_Setup.exe`를 받아 카카오톡 설치·실행을 시도합니다. `KAKAO_INSTALLER_URL`로 다운로드 주소를 바꿀 수 있습니다.
-- noVNC 화면 설정 및 상태 API. 기본 설정은 켜짐이며 최초 화면 연결 비밀번호 설정 전에는 연결을 열지 않습니다.
-- 설정은 `kakao-settings` 볼륨에 저장하고 API 변경 후 Compose 재시작 정책으로 컨테이너를 다시 실행합니다.
+- 세 Function용 Dockerfile을 분리했습니다. `api`는 공개 인증·프록시, `kakao-viewer`는 noVNC와 VNC 비밀번호, `kakao-desktop`은 Xvfb·Wine·카카오톡을 담당합니다.
+- KakaoTalk Function은 `/data/wine`에 Wine 환경을 보관합니다. 설치 파일이 없으면 GitHub의 최신 공개 릴리스에서 `KakaoTalk_Setup.exe`를 받습니다. `KAKAO_INSTALLER_URL`로 주소를 바꿀 수 있습니다.
+- Viewer Function은 `/data/settings`에 화면 설정과 VNC 비밀번호를 보관합니다. 기본 설정은 켜짐이며 최초 비밀번호 설정 전에는 연결을 열지 않습니다.
+- 화면 켜기·끄기 API는 설정을 Viewer 볼륨에 저장하고 Viewer Function만 재시작합니다. KakaoTalk Function은 재시작하지 않습니다.
 - `GET /healthz`와 `GET /v1/install`에서 런타임과 번호가 붙은 설치 진행 단계 확인. Wine Mono 창의 제목과 ‘설치’ 버튼을 OCR로 확인해 누르는 인증 API 포함. 대시보드 공개 URL처럼 `PUBLIC_API_URL`에 프로젝트 경로가 포함되면 접두어를 제거해 내부 API 경로로 전달합니다. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown` 반환.
 - 한국 시간 기준 화면 날짜 표기를 해석하고 오늘부터 3일 전까지 판별하는 함수. 실제 카톡 화면과의 연결은 미구현.
 - 내부 X11 화면 캡처, 창 확인, 마우스·키보드, 클립보드 및 협력 작업 간 잠금 기능. 상세는 [기본 화면 조작](07-desktop-control.md)을 참고하세요.
@@ -38,7 +38,7 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 
 1. Windows용 공식 설치 파일을 GitHub 릴리스에 `KakaoTalk_Setup.exe`라는 이름으로 첨부합니다. 컨테이너는 `https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe`에서 최신 **공개(published)** 릴리스 파일을 받습니다. 초안(draft) 릴리스는 다운로드 대상이 아닙니다.
 2. 12자 이상의 임의 제어 토큰을 안전하게 준비하고 `KAKAO_CONTROL_TOKEN` 환경변수 또는 접근 권한을 제한한 `.env` 파일에 설정합니다. 이 토큰은 화면 설정 API에서만 사용하는 비밀값이며 소스에 올리지 않습니다.
-3. `docker compose up --build -d` 실행 후 `curl http://127.0.0.1:8000/healthz`를 확인합니다. 설정 API 호출 시 같은 토큰을 사용합니다. 로컬 Compose를 프로젝트 경로 뒤에 두는 프록시로 공개한다면 `PUBLIC_API_URL`에 전체 공개 URL(예: `https://api.example.com/kakao_talk`)을 설정합니다. 대시보드 플랫폼 배포에서는 프로젝트의 공개 URL을 자동 주입합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
+3. 로컬 개발은 `docker compose up --build -d`로 세 컨테이너를 실행하고 `curl http://127.0.0.1:8000/healthz`를 확인합니다. Dashboard Function 배포에서는 각 Function과 영구 경로를 먼저 구성합니다. 설정 API 호출 시 같은 토큰을 사용합니다. 로컬 Compose를 프로젝트 경로 뒤에 두는 프록시로 공개한다면 `PUBLIC_API_URL`에 전체 공개 URL(예: `https://api.example.com/kakao_talk`)을 설정합니다. 대시보드 플랫폼 배포에서는 프로젝트의 공개 URL을 자동 주입합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
 
 새 컨테이너가 시작될 때 설치 파일이 내부에 없으면 최신 공개 릴리스에서 다운로드한 뒤 설치를 시도합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 릴리스 파일을 다시 받습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine 32비트와 사일런트 설치를 시도하지만 공식 설치 파일 버전·Wine 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
 
@@ -71,35 +71,62 @@ curl -X PUT -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
   http://127.0.0.1:8000/v1/desktop
 ```
 
-`202` 응답은 설정 저장과 재시작 예약을 의미합니다. 저장 후 Compose의 `restart: unless-stopped` 정책으로 컨테이너를 재시작하므로 API·카카오톡이 잠시 중단됩니다. 실제 적용 여부는 재접속 후 `GET /v1/desktop`에서 확인하세요. 시작 직후 요청하면 Docker 재시작 정책을 위한 대기 때문에 재시작이 지연될 수 있습니다. 정책을 제거하거나 다른 방식으로 실행하면 자동 재시작이 보장되지 않습니다.
+`202` 응답은 Viewer 설정 저장과 Viewer Function 재시작 예약을 뜻합니다. API와 KakaoTalk Function은 계속 실행됩니다. Viewer 재시작으로 화면 연결만 잠시 끊기며, 다시 연결한 뒤 `GET /v1/desktop`으로 적용 상태를 확인하세요.
 
+## Function 배포 구성과 데이터 분리
+
+세 Function을 같은 프로젝트의 사설 네트워크에 둡니다. API Function만 공개 API 진입점으로 지정합니다. Dashboard에서 Function 네트워크 별칭 지원이 반영된 버전이 필요합니다.
+
+| Function 이름 | Dockerfile | 컨테이너 포트 | 영구 경로 |
+|---|---|---:|---|
+| `api` | `Dockerfile` | 8000 | 없음 |
+| `kakao-viewer` | `Dockerfile.viewer` | 6080 | `/data/settings` |
+| `kakao-desktop` | `Dockerfile.desktop` | 8100 | `/data/wine` |
+
+각 Function의 빌드 컨텍스트는 저장소 루트 `.`입니다. `KAKAO_CONTROL_TOKEN`은 동일한 12자 이상의 비밀값을 세 Function에 런타임으로 전달합니다. API는 사설 네트워크 별칭 `fn-kakao-desktop`, `fn-kakao-viewer`를 사용합니다. KakaoTalk 컨테이너의 Xvfb 화면은 프로젝트 사설 네트워크에서 Viewer가 연결합니다. VNC 원본 포트는 외부에 공개하지 않습니다.
+
+- Viewer Function은 `/data/settings`에 `settings.json`과 `.debug-vnc-pass`를 저장합니다. Viewer 재배포나 화면 켜기·끄기로 재시작해도 값이 유지됩니다.
+- KakaoTalk Function은 `/data/wine`에 Wine prefix와 KakaoTalk 설치 상태를 저장합니다. API·Viewer 업데이트와 별개입니다.
+- API Function에는 영구 볼륨을 연결하지 않습니다.
+
+### 기존 API 볼륨 데이터 옮기기
+
+현재 단일 API Function에 이미 `/data/settings`와 `/data/wine` 마운트가 있다면, 새 Function으로 전환하기 전에 서버에서 백업합니다. 컨테이너 이름을 실제 API 컨테이너로 바꾸세요.
+
+```sh
+OLD_API=bwp-프로젝트ID-api-function-1
+docker exec "$OLD_API" tar -C /data/settings -czf - . > kakao-settings-backup.tgz
+docker exec "$OLD_API" tar -C /data/wine -czf - . > kakao-wine-backup.tgz
+```
+
+새 `kakao-viewer`와 `kakao-desktop` Function을 만든 뒤 각각 영구 경로를 연결하고 백업을 복원합니다.
+
+```sh
+VIEWER=bwp-프로젝트ID-kakao-viewer-function-1
+KAKAO=bwp-프로젝트ID-kakao-desktop-function-1
+docker exec -i "$VIEWER" tar -C /data/settings -xzf - < kakao-settings-backup.tgz
+docker exec -i "$KAKAO" tar -C /data/wine -xzf - < kakao-wine-backup.tgz
+```
+
+각 컨테이너에서 파일 복원을 확인한 뒤 API Function을 새 Gateway 이미지로 업데이트합니다. 기존 API 볼륨은 새 배포와 로그인이 정상인지 확인할 때까지 삭제하지 않습니다. 볼륨 이동을 건너뛰면 새 Function에서 기존 VNC 비밀번호와 Wine 로그인 데이터를 찾을 수 없습니다.
 ## 우분투 데스크톱에서 화면 보기
 
 가상 화면은 우분투의 **웹브라우저 탭 또는 창**에서 볼 수 있습니다. VNC 비밀번호는 카카오 계정 비밀번호와 별개이며, 컨테이너의 `/data/settings/.debug-vnc-pass` 파일에 저장됩니다. 컨테이너를 교체해도 남도록 해당 경로에 영구 볼륨이 연결되어 있어야 합니다.
 
-먼저 컨테이너와 마운트를 확인합니다.
+VNC 비밀번호는 Viewer Function 안에서 설정합니다. 카카오 계정 비밀번호와 다르며 `/data/settings/.debug-vnc-pass`에 저장됩니다. Viewer 재배포 뒤에도 볼륨에 남아 있으므로 이미 저장되어 있으면 다시 입력할 필요가 없습니다.
 
 ```sh
-CONTAINER=bwp-6c6111a6991775cb-api-function-1
-docker inspect "$CONTAINER" --format '{{json .Mounts}}'
+VIEWER=bwp-프로젝트ID-kakao-viewer-function-1
+docker exec -it "$VIEWER" debug-desktop password
 ```
 
-출력된 마운트 목록에 `Destination`이 `/data/settings`인 항목이 있어야 합니다. 목록이 `[]`이거나 `/data/settings`가 없으면 비밀번호가 컨테이너 임시 파일시스템에 저장될 수 있으니, 영구 볼륨을 연결한 뒤 진행하세요.
-
-화면 연결이 실행 중이면 먼저 화면 설정 API로 끄고 컨테이너 재시작이 끝날 때까지 기다립니다. 그런 다음 아래 명령을 실행하세요. x11vnc가 비밀번호와 재입력을 받아 일치 여부를 확인하고, 확인되면 파일을 저장합니다.
+명령은 비밀번호와 재입력을 받아 확인 후 저장합니다. 파일 내용을 표시하지 않고 저장 상태만 확인하려면:
 
 ```sh
-docker exec -it "$CONTAINER" debug-desktop password
+docker exec "$VIEWER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비밀번호 파일 저장됨" || echo "비밀번호 파일 없음"'
 ```
 
-저장됐는지 파일 내용은 출력하지 않고 확인합니다.
-
-```sh
-docker exec "$CONTAINER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비밀번호 파일 저장됨" || echo "비밀번호 파일 없음"'
-```
-
-컨테이너를 재시작하거나 재배포한 뒤에도 같은 확인 명령이 `비밀번호 파일 저장됨`을 출력해야 영구 저장된 것입니다. 그 다음 우분투 데스크톱 브라우저에서 `http://127.0.0.1:6080/vnc.html`을 열고 Connect 및 VNC 비밀번호를 입력합니다. 화면 켜기 API가 브라우저 창을 자동으로 여는 것은 아닙니다. SSH로만 접속했거나 로그인 화면만 켜진 상태라면 우분투 데스크톱 창이 자동으로 표시되지 않습니다.
-
+우분투 데스크톱 브라우저에서 공개 앱의 카카오 화면 페이지를 열어 noVNC에 연결합니다. Viewer의 6080 포트를 인터넷에 직접 공개하지 말고 API 프록시를 통하도록 둡니다.
 화면 설정을 끄면 재시작 후 VNC·WebSocket 전달이 중단되며 브라우저 탭이 열려 있어도 연결이 끊어집니다. 컨테이너 재시작으로 카카오톡도 재시작되므로 필요할 경우 다시 인증해야 합니다. 화면 설정과 카카오톡 데이터는 각각 별도 볼륨에 보관됩니다.
 
 표준 VNC 비밀번호는 최대 첫 8바이트만 사용하고 저장 파일도 강력한 비밀 저장소가 아니므로 다른 비밀번호를 재사용하지 마세요. 디버그 포트는 호스트 localhost에만 바인딩되며 VNC 원본 포트는 게시하지 않습니다. 해당 화면에는 대화가 표시될 수 있으므로 인터넷에 직접 공개하지 마세요. 외부 API 접근의 HTTPS와 추가 접근 통제는 설치자가 구성해야 합니다.
