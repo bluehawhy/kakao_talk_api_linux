@@ -10,7 +10,7 @@ import subprocess
 import time
 from typing import Literal
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, StrictBool
@@ -56,7 +56,6 @@ async def start_supervisor() -> None:
 async def supervise_viewer() -> None:
     """Start/stop the VNC and WebSocket processes from persisted settings."""
     vnc: subprocess.Popen | None = None
-    web: subprocess.Popen | None = None
     started_at = 0.0
     ready = False
 
@@ -88,10 +87,6 @@ async def supervise_viewer() -> None:
                      "-rfbauth", str(PASSFILE), "-forever", "-shared", "-noxdamage"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
-                web = subprocess.Popen(
-                    ["websockify", "--web", "/usr/share/novnc", "0.0.0.0:6080", "127.0.0.1:5900"],
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
                 started_at = time.monotonic()
                 ready = False
             if vnc.poll() is not None or web is None or web.poll() is not None:
@@ -108,9 +103,8 @@ async def supervise_viewer() -> None:
                 elif time.monotonic() - started_at > 10:
                     STATE.write_text("failed\n")
         else:
-            stop(web)
             stop(vnc)
-            vnc = web = None
+            vnc = None
             STATE.write_text("password_required\n" if enabled else "stopped\n")
         await asyncio.sleep(0.5)
 
@@ -171,3 +165,47 @@ def viewer_asset(asset_path: str) -> FileResponse:
     if not asset.is_relative_to(NOVNC) or not asset.is_file():
         raise HTTPException(status_code=404, detail="Not Found")
     return FileResponse(asset)
+
+@app.websocket("/websockify")
+async def websockify(websocket: WebSocket) -> None:
+    """Bridge noVNC WebSocket frames to the local VNC TCP listener."""
+    protocols = [item.strip() for item in websocket.headers.get("sec-websocket-protocol", "").split(",") if item.strip()]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", 5900)
+    except OSError:
+        await websocket.close(code=1013, reason="화면 연결이 준비되지 않았습니다.")
+        return
+    await websocket.accept(subprotocol="binary" if "binary" in protocols else (protocols[0] if protocols else None))
+
+    async def browser_to_vnc() -> None:
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                return
+            data = message.get("bytes")
+            if data is None and message.get("text") is not None:
+                data = message["text"].encode("utf-8")
+            if data:
+                writer.write(data)
+                await writer.drain()
+
+    async def vnc_to_browser() -> None:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                return
+            await websocket.send_bytes(data)
+
+    try:
+        tasks = {asyncio.create_task(browser_to_vnc()), asyncio.create_task(vnc_to_browser())}
+        done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        for task in done:
+            task.result()
+    except (WebSocketDisconnect, OSError):
+        pass
+    finally:
+        writer.close()
+        await writer.wait_closed()
