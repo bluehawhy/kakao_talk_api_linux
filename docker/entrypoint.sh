@@ -87,10 +87,11 @@ bootstrap_wine() {
   wineboot_trace_prefix=/tmp/kakao-wineboot.strace
   rm -f "$wineboot_log" "$wineboot_trace_prefix".*
   echo "Starting Wine initialization with bounded syscall tracing (180s max)."
-  if WINEDEBUG=+timestamp,+pid,err+all strace -ff -tt -T -s 160 \
+  if WINEDEBUG=+timestamp,+pid,err+all timeout --signal=TERM --kill-after=10s 180s \
+    strace -ff -tt -T -s 160 \
     -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
     -o "$wineboot_trace_prefix" \
-    timeout --signal=TERM --kill-after=10s 180s "$WINEBOOT" --init >"$wineboot_log" 2>&1; then
+    "$WINEBOOT" --init >"$wineboot_log" 2>&1; then
     echo 'Wine prefix initialization completed.'
     echo 'Wine initialization log (last 80 lines):'
     tail -n 80 "$wineboot_log" || true
