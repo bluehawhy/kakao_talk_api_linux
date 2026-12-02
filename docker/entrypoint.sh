@@ -84,8 +84,13 @@ bootstrap_wine() {
   set_state initializing
   set_install_stage wine_initialization
   wineboot_log=/tmp/kakao-wineboot.log
-  rm -f "$wineboot_log"
-  if WINEDEBUG=+timestamp,+pid,err+all timeout --signal=TERM --kill-after=10s 180s "$WINEBOOT" --init >"$wineboot_log" 2>&1; then
+  wineboot_trace_prefix=/tmp/kakao-wineboot.strace
+  rm -f "$wineboot_log" "$wineboot_trace_prefix".*
+  echo "Starting Wine initialization with bounded syscall tracing (180s max)."
+  if WINEDEBUG=+timestamp,+pid,err+all strace -ff -tt -T -s 160 \
+    -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
+    -o "$wineboot_trace_prefix" \
+    timeout --signal=TERM --kill-after=10s 180s "$WINEBOOT" --init >"$wineboot_log" 2>&1; then
     echo 'Wine prefix initialization completed.'
     echo 'Wine initialization log (last 80 lines):'
     tail -n 80 "$wineboot_log" || true
@@ -94,6 +99,21 @@ bootstrap_wine() {
     echo "Wine prefix initialization failed (exit=$wineboot_status); stopping remaining Wine processes." >&2
     echo 'Wine initialization log (last 160 lines):' >&2
     tail -n 160 "$wineboot_log" >&2 || true
+    echo 'Wine syscall trace (last 30 lines per process, up to 12 processes):' >&2
+    python - <<'PY' >&2
+from pathlib import Path
+
+traces = sorted(Path("/tmp").glob("kakao-wineboot.strace.*"))
+print(f"Wine trace files: {len(traces)}", flush=True)
+for trace in traces[:12]:
+    try:
+        lines = trace.read_text(errors="replace").splitlines()
+        print(f"--- {trace.name} ({len(lines)} lines) ---", flush=True)
+        for line in lines[-30:]:
+            print(line, flush=True)
+    except OSError as exc:
+        print(f"--- {trace.name}: {type(exc).__name__} ---", flush=True)
+PY
     echo 'Wine processes still present after initialization timeout:' >&2
     python - <<'PY' >&2
 from pathlib import Path
@@ -102,7 +122,7 @@ for proc in Path("/proc").iterdir():
     if not proc.name.isdigit():
         continue
     try:
-        cmdline = (proc / "cmdline").read_bytes().replace(b"\\0", b" ").decode(errors="replace").strip()
+        cmdline = (proc / "cmdline").read_bytes().replace(bytes([0]), b" ").decode(errors="replace").strip()
         if not any(term in cmdline.lower() for term in ("wine", "wineserver", "rundll32", "winedevice")):
             continue
         status = (proc / "status").read_text(errors="replace")
