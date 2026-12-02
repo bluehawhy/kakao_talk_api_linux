@@ -19,7 +19,7 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
     && apt-get install -y --no-install-recommends \
        wine wine32:i386 xvfb xauth openbox fonts-nanum locales tzdata \
        x11vnc novnc websockify xdotool xclip scrot curl cabextract winetricks \
-       libegl1 libvulkan1 mesa-vulkan-drivers tesseract-ocr tesseract-ocr-kor xz-utils ca-certificates \
+       libegl1 libvulkan1 mesa-vulkan-drivers strace tesseract-ocr tesseract-ocr-kor xz-utils ca-certificates \
     && sed -i 's/^# *\\(ko_KR.UTF-8 UTF-8\\)/\\1/' /etc/locale.gen \
     && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
