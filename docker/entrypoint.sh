@@ -25,11 +25,12 @@ INSTALL_MODE=/data/wine/.kakao-install-mode
 set_state() {
   printf '%s\n' "$1" > "${STATE}.tmp"
   mv "${STATE}.tmp" "$STATE"
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Runtime state: $1"
 }
 set_install_stage() {
   printf '%s\n' "$1" > "${INSTALL_STAGE}.tmp"
   mv "${INSTALL_STAGE}.tmp" "$INSTALL_STAGE"
-  echo "Installation stage: $1"
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Installation stage: $1"
 }
 set_install_mode() {
   printf '%s\n' "$1" > "${INSTALL_MODE}.tmp"
@@ -79,6 +80,73 @@ wm_pid=$!
 # Start HTTP before Wine installation completes so failures remain observable.
 uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
+wine_process_snapshot() {
+  python - <<'PY'
+from pathlib import Path
+
+needles = ("wine", "wineserver", "winedevice", "rundll32", "strace", "timeout")
+seen = 0
+for proc in sorted(Path("/proc").iterdir(), key=lambda item: int(item.name) if item.name.isdigit() else -1):
+    if not proc.name.isdigit():
+        continue
+    try:
+        raw = (proc / "cmdline").read_bytes()
+        cmdline = raw.replace(bytes([0]), b" ").decode(errors="replace").strip()
+        comm = (proc / "comm").read_text(errors="replace").strip()
+        if not any(word in (comm + " " + cmdline).lower() for word in needles):
+            continue
+        fields = {}
+        for line in (proc / "status").read_text(errors="replace").splitlines():
+            if ":" in line:
+                key, value = line.split(":", 1)
+                if key in ("Name", "State", "PPid", "Threads", "VmRSS"):
+                    fields[key] = value.strip()
+        try:
+            wchan = (proc / "wchan").read_text(errors="replace").strip()
+        except OSError:
+            wchan = "unavailable"
+        try:
+            syscall = (proc / "syscall").read_text(errors="replace").strip()
+        except OSError:
+            syscall = "unavailable"
+        try:
+            exe = str((proc / "exe").resolve())
+        except OSError:
+            exe = "unavailable"
+        try:
+            cwd = str((proc / "cwd").resolve())
+        except OSError:
+            cwd = "unavailable"
+        print(
+            "pid={} name={} state={} ppid={} threads={} rss={} wchan={} syscall={} exe={} cwd={} cmd={}".format(
+                proc.name, fields.get("Name", comm), fields.get("State", "?"),
+                fields.get("PPid", "?"), fields.get("Threads", "?"),
+                fields.get("VmRSS", "?"), wchan, syscall, exe, cwd, cmdline[:350]
+            ),
+            flush=True,
+        )
+        try:
+            fds = []
+            for fd in sorted((proc / "fd").iterdir(), key=lambda item: int(item.name) if item.name.isdigit() else -1)[:12]:
+                try:
+                    fds.append("{}->{}".format(fd.name, fd.resolve()))
+                except OSError:
+                    pass
+            if fds:
+                print("  fds=" + " | ".join(fds), flush=True)
+        except OSError:
+            pass
+        seen += 1
+        if seen >= 30:
+            print("Process snapshot truncated at 30 matching processes.", flush=True)
+            break
+    except (OSError, PermissionError):
+        pass
+if seen == 0:
+    print("No matching Wine/bootstrap processes found.", flush=True)
+PY
+}
+
 bootstrap_wine() {
   set_install_mode installing
   set_state initializing
@@ -86,18 +154,40 @@ bootstrap_wine() {
   wineboot_log=/tmp/kakao-wineboot.log
   wineboot_trace_prefix=/tmp/kakao-wineboot.strace
   rm -f "$wineboot_log" "$wineboot_trace_prefix".*
-  echo "Starting Wine initialization with bounded syscall tracing (180s max)."
-  if WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all timeout --signal=TERM --kill-after=10s 180s \
+  wineboot_monitor_log=/tmp/kakao-wineboot-processes.log
+  rm -f "$wineboot_monitor_log"
+  wineboot_started=$(date +%s)
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization with bounded syscall tracing (180s max)."
+  echo "Wine initialization config: binary=$WINEBOOT version=$(wine --version) prefix=$WINEPREFIX display=$DISPLAY arch=$WINEARCH lang=$LANG."
+  WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all timeout --signal=TERM --kill-after=10s 180s \
     strace -ff -tt -T -s 160 \
     -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
     -o "$wineboot_trace_prefix" \
-    "$WINEBOOT" --init >"$wineboot_log" 2>&1; then
+    "$WINEBOOT" --init >"$wineboot_log" 2>&1 &
+  wineboot_pid=$!
+  (
+    while kill -0 "$wineboot_pid" 2>/dev/null; do
+      echo "--- process snapshot $(date '+%Y-%m-%dT%H:%M:%S%z') ---"
+      wine_process_snapshot
+      sleep 10
+    done
+  ) >>"$wineboot_monitor_log" 2>&1 &
+  wineboot_monitor_pid=$!
+  if wait "$wineboot_pid"; then
+    wineboot_status=0
+  else
+    wineboot_status=$?
+  fi
+  kill "$wineboot_monitor_pid" 2>/dev/null || true
+  wait "$wineboot_monitor_pid" 2>/dev/null || true
+  wineboot_elapsed=$(($(date +%s) - wineboot_started))
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Wine initialization process finished: exit=$wineboot_status elapsed=$wineboot_elapsed s."
+  if [ "$wineboot_status" -eq 0 ]; then
     echo 'Wine prefix initialization completed.'
     echo 'Wine initialization log (last 80 lines):'
     tail -n 80 "$wineboot_log" || true
   else
-    wineboot_status=$?
-    echo "Wine prefix initialization failed (exit=$wineboot_status); stopping remaining Wine processes." >&2
+    echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Wine prefix initialization failed (exit=$wineboot_status elapsed=$wineboot_elapsed s); stopping remaining Wine processes." >&2
     echo 'Wine initialization log (last 160 lines):' >&2
     tail -n 160 "$wineboot_log" >&2 || true
     echo 'Wine loader error details:' >&2
@@ -163,29 +253,23 @@ for trace in traces[:12]:
     except OSError as exc:
         print(f"--- {trace.name}: {type(exc).__name__} ---", flush=True)
 PY
-    echo 'Wine processes still present after initialization timeout:' >&2
+    echo 'Wine process snapshots collected during initialization:' >&2
+    if [ -s "$wineboot_monitor_log" ]; then
+      tail -n 180 "$wineboot_monitor_log" >&2 || true
+    else
+      echo 'No periodic process snapshots were captured.' >&2
+    fi
+    echo 'Wine process snapshot at failure:' >&2
+    wine_process_snapshot >&2
     python - <<'PY' >&2
 from pathlib import Path
-
-for proc in Path("/proc").iterdir():
-    if not proc.name.isdigit():
-        continue
-    try:
-        cmdline = (proc / "cmdline").read_bytes().replace(bytes([0]), b" ").decode(errors="replace").strip()
-        if not any(term in cmdline.lower() for term in ("wine", "wineserver", "rundll32", "winedevice")):
-            continue
-        status = (proc / "status").read_text(errors="replace")
-        state = next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("State:")), "unknown")
-        print(f"pid={proc.name} state={state} cmd={cmdline[:400]}", flush=True)
-    except (OSError, PermissionError):
-        pass
 
 prefix = Path("/data/wine/wine64")
 try:
     names = sorted(child.name for child in prefix.iterdir())
-    print(f"Wine prefix {prefix}: entries={names[:40]}", flush=True)
+    print("Wine prefix {}: entries={}".format(prefix, names[:80]), flush=True)
 except OSError as exc:
-    print(f"Wine prefix {prefix}: {type(exc).__name__}", flush=True)
+    print("Wine prefix {}: {}".format(prefix, type(exc).__name__), flush=True)
 PY
     timeout --signal=TERM --kill-after=5s 15s "$WINESERVER" -k >/dev/null 2>&1 || true
     timeout --signal=TERM --kill-after=5s 30s "$WINESERVER" -w >/dev/null 2>&1 || true
