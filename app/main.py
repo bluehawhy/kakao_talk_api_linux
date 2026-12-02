@@ -54,6 +54,9 @@ PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("
 STATE_FILE = Path("/tmp/kakao-runtime-state")
 INSTALL_STAGE_FILE = Path("/tmp/kakao-install-stage")
 INSTALL_MODE_FILE = Path("/data/wine/.kakao-install-mode")
+WINE_TRACE_LOG_FILE = Path("/tmp/kakao-wineboot.log")
+WINE_TRACE_PREFIX = Path("/tmp/kakao-wineboot.strace")
+WINE_TRACE_ACTIVE_STATES = {"initializing"}
 INSTALL_MODES = {"auto", "install_required", "install_requested", "installing", "install_failed", "installed"}
 INSTALL_STAGES = {
     "wine_initialization": (1, "Wine 초기화"),
@@ -186,6 +189,35 @@ def write_install_mode(value: str) -> None:
     os.replace(temporary, INSTALL_MODE_FILE)
 
 
+def wine_trace_active() -> bool:
+    try:
+        stage = INSTALL_STAGE_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        stage = ""
+    return runtime_state() in WINE_TRACE_ACTIVE_STATES or stage == "wine_initialization"
+
+
+def clear_wine_trace_files() -> dict[str, int]:
+    """Remove only Wine initialization diagnostic files from this container's /tmp."""
+    targets = [
+        WINE_TRACE_LOG_FILE,
+        *WINE_TRACE_PREFIX.parent.glob(WINE_TRACE_PREFIX.name + ".*"),
+    ]
+    deleted_files = 0
+    deleted_bytes = 0
+    for path in targets:
+        try:
+            details = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not (path.is_file() or path.is_symlink()):
+            continue
+        deleted_bytes += details.st_size
+        path.unlink()
+        deleted_files += 1
+    return {"deleted_files": deleted_files, "deleted_bytes": deleted_bytes}
+
+
 async def reset_wine_data_and_restart() -> None:
     global restart_pending
     try:
@@ -257,6 +289,19 @@ async def delete_wine_data(
     }
 
 
+@app.delete("/v1/wine/traces")
+def delete_wine_traces(authorization: str | None = Header(default=None)) -> dict[str, int | bool]:
+    """Delete completed Wine initialization traces without touching the Wine prefix."""
+    authorize(authorization)
+    if wine_trace_active():
+        raise HTTPException(status_code=409, detail={"code": "wine_trace_active"})
+    try:
+        result = clear_wine_trace_files()
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail={"code": "wine_trace_cleanup_failed"}) from exc
+    return {"deleted": True, **result}
+
+
 @app.post("/v1/wine/install", status_code=202)
 async def start_wine_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Start Wine/Kakao installation after an explicit API request."""
@@ -271,7 +316,10 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
             status_code=409,
             detail={"code": "install_not_available", "installation": install_progress()},
         )
+    if wine_trace_active():
+        raise HTTPException(status_code=409, detail={"code": "wine_trace_active"})
     try:
+        trace_cleanup = clear_wine_trace_files()
         write_install_mode("install_requested")
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
@@ -280,6 +328,8 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
     return {
         "accepted": True,
         "operation": "install",
+        "trace_files_deleted": trace_cleanup["deleted_files"],
+        "trace_bytes_deleted": trace_cleanup["deleted_bytes"],
         "restart_pending": True,
     }
 
