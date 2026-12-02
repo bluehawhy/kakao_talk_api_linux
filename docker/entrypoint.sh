@@ -87,7 +87,7 @@ bootstrap_wine() {
   wineboot_trace_prefix=/tmp/kakao-wineboot.strace
   rm -f "$wineboot_log" "$wineboot_trace_prefix".*
   echo "Starting Wine initialization with bounded syscall tracing (180s max)."
-  if WINEDEBUG=+timestamp,+pid,err+all timeout --signal=TERM --kill-after=10s 180s \
+  if WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all timeout --signal=TERM --kill-after=10s 180s \
     strace -ff -tt -T -s 160 \
     -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
     -o "$wineboot_trace_prefix" \
@@ -100,6 +100,54 @@ bootstrap_wine() {
     echo "Wine prefix initialization failed (exit=$wineboot_status); stopping remaining Wine processes." >&2
     echo 'Wine initialization log (last 160 lines):' >&2
     tail -n 160 "$wineboot_log" >&2 || true
+    echo 'Wine loader error details:' >&2
+    python - "$wineboot_log" <<'PY' >&2
+from pathlib import Path
+import re
+import sys
+
+log = Path(sys.argv[1])
+patterns = re.compile(
+    r"(err:|warn:.*(?:dll|module)|could not load|failed to load|not found|"
+    r"c0000135|kernel32|ntdll)",
+    re.IGNORECASE,
+)
+try:
+    lines = log.read_text(errors="replace").splitlines()
+except OSError as exc:
+    print(f"Could not read Wine loader log: {type(exc).__name__}", flush=True)
+else:
+    matches = [line for line in lines if patterns.search(line)]
+    print(f"Matching loader lines: {len(matches)}", flush=True)
+    for line in matches[-240:]:
+        print(line, flush=True)
+
+runtime_root = Path("/opt/wine-11.8-staging-amd64")
+for relative in (
+    "lib/wine/x86_64-windows/ntdll.dll",
+    "lib/wine/x86_64-windows/kernel32.dll",
+):
+    path = runtime_root / relative
+    try:
+        stat = path.stat()
+        print(f"Bundled Wine DLL present: {path} ({stat.st_size} bytes)", flush=True)
+    except OSError as exc:
+        print(f"Bundled Wine DLL unavailable: {path} ({type(exc).__name__})", flush=True)
+
+wine64 = runtime_root / "bin/wine64"
+if wine64.is_file():
+    import subprocess
+    result = subprocess.run(
+        ["ldd", str(wine64)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    missing = [line for line in (result.stdout + result.stderr).splitlines() if "not found" in line]
+    print("ELF direct dependencies: " + ("; ".join(missing) if missing else "no missing direct dependencies reported"), flush=True)
+else:
+    print(f"wine64 loader not found for ldd check: {wine64}", flush=True)
+PY
     echo 'Wine syscall trace (last 30 lines per process, up to 12 processes):' >&2
     python - <<'PY' >&2
 from pathlib import Path
