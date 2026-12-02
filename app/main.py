@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError
-from app.installer_flow import InstallerFlowError, advance_installer
+from app.installer_flow import InstallerFlowError, advance_installer, click_and_confirm
 
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
@@ -332,17 +332,23 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
 
     desktop = DesktopControl()
     try:
-        result = desktop.click_named_button(
+        result = click_and_confirm(
+            desktop,
             window_title="Wine Mono",
             button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
+            step="wine_mono",
         )
     except DesktopError as exc:
         raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc
+    except InstallerFlowError as exc:
+        raise HTTPException(status_code=409, detail={"code": "install_step_not_advanced", "message": str(exc), **progress}) from exc
     return {
         "action": "button_clicked",
         "selector": {"window_title": "Wine Mono", "button_name": result["button_name"]},
         "window_title": result["window_title"],
         "ocr_confidence": result["confidence"],
+        "next_window_title": result["next_window_title"],
+        "next_screen_changed": result["next_screen_changed"],
         "installation": install_progress(),
     }
 
