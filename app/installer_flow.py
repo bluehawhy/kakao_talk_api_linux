@@ -5,7 +5,10 @@ screens fail closed.
 """
 from __future__ import annotations
 
+import hashlib
+import re
 import subprocess
+import time
 
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 
@@ -31,6 +34,80 @@ def _screen_text(desktop: DesktopControl) -> str:
     return result.stdout.decode("utf-8", errors="replace")
 
 
+def _page_fingerprint(text: str) -> str:
+    normalized = re.sub(r"\\s+", "", text.casefold())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
+
+
+def _step_log(step: str, event: str, **details: object) -> None:
+    fields = " ".join(f"{key}={value!r}" for key, value in details.items())
+    print(f"Installer UI: step={step} event={event} {fields}".rstrip(), flush=True)
+
+
+def click_and_confirm(
+    desktop: DesktopControl,
+    *,
+    window_title: str,
+    button_names: tuple[str, ...],
+    step: str,
+    transition_timeout: float = 15.0,
+) -> dict[str, object]:
+    """Click one recognized button and confirm that the visible page changes."""
+    before_window = desktop.active_window()
+    before_title = str(before_window.get("title", ""))
+    before_text = _screen_text(desktop)
+    before_fingerprint = _page_fingerprint(before_text)
+    _step_log(step, "dialog_detected", window_title=before_title, screen_fingerprint=before_fingerprint)
+    if window_title.casefold() not in before_title.casefold():
+        _step_log(step, "wrong_dialog", expected=window_title, actual=before_title)
+        raise InstallerFlowError("active window is not the expected installer dialog")
+
+    _step_log(step, "button_search_started", accepted_names=button_names)
+    try:
+        clicked = desktop.click_named_button(window_title=window_title, button_names=button_names)
+    except DesktopError as exc:
+        _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
+        raise
+
+    _step_log(
+        step, "button_clicked",
+        window_title=clicked["window_title"],
+        button_name=clicked["button_name"],
+        confidence=clicked["confidence"],
+    )
+    deadline = time.monotonic() + transition_timeout
+    while time.monotonic() < deadline:
+        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        try:
+            after_window = desktop.active_window()
+            after_title = str(after_window.get("title", ""))
+            after_fingerprint = _page_fingerprint(_screen_text(desktop))
+        except (DesktopError, InstallerFlowError):
+            continue
+        if after_title != before_title or after_fingerprint != before_fingerprint:
+            _step_log(
+                step, "next_dialog_observed",
+                previous_title=before_title,
+                next_title=after_title,
+                previous_fingerprint=before_fingerprint,
+                next_fingerprint=after_fingerprint,
+            )
+            return {
+                **clicked,
+                "next_window_title": after_title,
+                "next_screen_changed": True,
+                "next_screen_fingerprint": after_fingerprint,
+            }
+
+    _step_log(
+        step, "next_dialog_not_observed",
+        window_title=before_title,
+        screen_fingerprint=before_fingerprint,
+        timeout_seconds=transition_timeout,
+    )
+    raise InstallerFlowError("button click was issued but the next installer screen was not observed")
+
+
 def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Advance one known installer page, failing closed on unknown windows.
 
@@ -38,7 +115,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
     exact Korean consent button are both visible.
     """
     desktop = desktop or DesktopControl()
-    with desktop_transaction(timeout=20.0):
+    _step_log("kakao_installer", "step_request_received")
+    with desktop_transaction(timeout=45.0):
         window = desktop.active_window()
         title = str(window.get("title", ""))
         normalized_title = title.casefold()
@@ -48,6 +126,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             raise InstallerFlowError("active window is not a recognized KakaoTalk installer")
 
         screen_text = _screen_text(desktop)
+        _step_log("kakao_installer", "dialog_detected", window_title=title, screen_fingerprint=_page_fingerprint(screen_text))
         normalized_screen = screen_text.casefold()
         consent_screen = (
             "사용권" in screen_text
@@ -58,9 +137,11 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         if consent_screen:
             if "동의함" not in screen_text:
                 raise InstallerFlowError("license consent button was not recognized")
-            result = desktop.click_named_button(
+            result = click_and_confirm(
+                desktop,
                 window_title=title,
                 button_names=("동의함",),
+                step="license_consent",
             )
             return {
                 "action": "button_clicked",
@@ -68,6 +149,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "window_title": result["window_title"],
                 "button_name": result["button_name"],
                 "ocr_confidence": result["confidence"],
+                "next_window_title": result["next_window_title"],
+                "next_screen_changed": result["next_screen_changed"],
             }
 
         if language_window:
@@ -84,9 +167,11 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 desktop.press("Return")
                 if "한국어" not in _screen_text(desktop):
                     raise InstallerFlowError("Korean language selection could not be confirmed")
-            result = desktop.click_named_button(
+            result = click_and_confirm(
+                desktop,
                 window_title=title,
                 button_names=("OK",),
+                step="installer_language",
             )
             return {
                 "action": "button_clicked",
@@ -94,6 +179,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "button_name": result["button_name"],
                 "selected_language": "한국어",
                 "ocr_confidence": result["confidence"],
+                "next_window_title": result["next_window_title"],
+                "next_screen_changed": result["next_screen_changed"],
             }
 
         # Click only the currently visible, named button; one action per call.
@@ -104,7 +191,12 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             ("설치(I)", "설치", "Install(I)", "Install"),
         ):
             try:
-                result = desktop.click_named_button(window_title=title, button_names=names)
+                result = click_and_confirm(
+                    desktop,
+                    window_title=title,
+                    button_names=names,
+                    step="installer_continue",
+                )
             except DesktopError:
                 continue
             return {
@@ -112,6 +204,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "window_title": result["window_title"],
                 "button_name": result["button_name"],
                 "ocr_confidence": result["confidence"],
+                "next_window_title": result["next_window_title"],
+                "next_screen_changed": result["next_screen_changed"],
             }
 
         raise InstallerFlowError("no supported installer button was found")
