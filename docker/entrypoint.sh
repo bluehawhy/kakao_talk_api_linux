@@ -83,11 +83,41 @@ bootstrap_wine() {
   set_install_mode installing
   set_state initializing
   set_install_stage wine_initialization
-  if WINEDEBUG=err+all timeout --signal=TERM --kill-after=10s 180s "$WINEBOOT" --init; then
+  wineboot_log=/tmp/kakao-wineboot.log
+  rm -f "$wineboot_log"
+  if WINEDEBUG=+timestamp,+pid,err+all timeout --signal=TERM --kill-after=10s 180s "$WINEBOOT" --init >"$wineboot_log" 2>&1; then
     echo 'Wine prefix initialization completed.'
+    echo 'Wine initialization log (last 80 lines):'
+    tail -n 80 "$wineboot_log" || true
   else
     wineboot_status=$?
     echo "Wine prefix initialization failed (exit=$wineboot_status); stopping remaining Wine processes." >&2
+    echo 'Wine initialization log (last 160 lines):' >&2
+    tail -n 160 "$wineboot_log" >&2 || true
+    echo 'Wine processes still present after initialization timeout:' >&2
+    python - <<'PY' >&2
+from pathlib import Path
+
+for proc in Path("/proc").iterdir():
+    if not proc.name.isdigit():
+        continue
+    try:
+        cmdline = (proc / "cmdline").read_bytes().replace(b"\\0", b" ").decode(errors="replace").strip()
+        if not any(term in cmdline.lower() for term in ("wine", "wineserver", "rundll32", "winedevice")):
+            continue
+        status = (proc / "status").read_text(errors="replace")
+        state = next((line.split(":", 1)[1].strip() for line in status.splitlines() if line.startswith("State:")), "unknown")
+        print(f"pid={proc.name} state={state} cmd={cmdline[:400]}", flush=True)
+    except (OSError, PermissionError):
+        pass
+
+prefix = Path("/data/wine/wine64")
+try:
+    names = sorted(child.name for child in prefix.iterdir())
+    print(f"Wine prefix {prefix}: entries={names[:40]}", flush=True)
+except OSError as exc:
+    print(f"Wine prefix {prefix}: {type(exc).__name__}", flush=True)
+PY
     timeout --signal=TERM --kill-after=5s 15s "$WINESERVER" -k >/dev/null 2>&1 || true
     timeout --signal=TERM --kill-after=5s 30s "$WINESERVER" -w >/dev/null 2>&1 || true
     set_install_mode install_failed
