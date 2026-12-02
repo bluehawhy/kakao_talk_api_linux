@@ -35,7 +35,7 @@ def _screen_text(desktop: DesktopControl) -> str:
 
 
 def _page_fingerprint(text: str) -> str:
-    normalized = re.sub(r"\\s+", "", text.casefold())
+    normalized = re.sub(r"\s+", "", text.casefold())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
 
 
@@ -123,6 +123,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         language_window = "installer language" in normalized_title
         setup_window = "kakaotalk setup" in normalized_title or "카카오톡 설치" in title
         if not language_window and not setup_window:
+            _step_log("kakao_installer", "unexpected_dialog", window_title=title)
             raise InstallerFlowError("active window is not a recognized KakaoTalk installer")
 
         screen_text = _screen_text(desktop)
@@ -136,6 +137,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         )
         if consent_screen:
             if "동의함" not in screen_text:
+                _step_log("license_consent", "button_not_recognized", window_title=title)
                 raise InstallerFlowError("license consent button was not recognized")
             result = click_and_confirm(
                 desktop,
