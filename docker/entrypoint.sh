@@ -157,9 +157,9 @@ bootstrap_wine() {
   wineboot_monitor_log=/tmp/kakao-wineboot-processes.log
   rm -f "$wineboot_monitor_log"
   wineboot_started=$(date +%s)
-  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization with bounded syscall tracing (180s max)."
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization with bounded syscall tracing (600s max)."
   echo "Wine initialization config: binary=$WINEBOOT version=$(wine --version) prefix=$WINEPREFIX display=$DISPLAY arch=$WINEARCH lang=$LANG."
-  WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all timeout --signal=TERM --kill-after=10s 180s \
+  WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all timeout --signal=TERM --kill-after=10s 600s \
     strace -ff -tt -T -s 160 \
     -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
     -o "$wineboot_trace_prefix" \
