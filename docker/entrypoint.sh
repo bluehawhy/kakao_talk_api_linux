@@ -4,8 +4,10 @@ set -eu
 # Dashboard runtime variables can override the Docker image PATH. Keep every
 # Wine command on the pinned staging build used to create this image.
 WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64-wow64/bin
-# This bundle uses Wine 11 new WoW64 architecture. Select its mode explicitly.
-WINEARCH=wow64
+# Create a normal 64-bit prefix. The bundled Wine 11 WoW64 runtime supports
+# 32-bit applications in this prefix; WINEARCH=wow64 is for switching an
+# existing prefix to new WoW64 mode, not for choosing the prefix architecture.
+WINEARCH=win64
 export WINEARCH
 if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   PATH="$WINE_RUNTIME_BIN:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
@@ -218,9 +220,13 @@ bootstrap_wine() {
   wait "$wineboot_monitor_pid" 2>/dev/null || true
   wineboot_elapsed=$(($(date +%s) - wineboot_started))
   echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Wine initialization process finished: exit=$wineboot_status elapsed=$wineboot_elapsed s."
-  if [ "$wineboot_status" -eq 0 ] && [ ! -e "$prefix_syswow64/kernel32.dll" ]; then
-    echo "Wine initialization reported success but 32-bit kernel32.dll is missing: $prefix_syswow64/kernel32.dll" >&2
-    wineboot_status=53
+  if [ "$wineboot_status" -eq 0 ]; then
+    for loader_dll in kernel32.dll ntdll.dll; do
+      if [ ! -e "$prefix_syswow64/$loader_dll" ]; then
+        echo "Wine initialization reported success but 32-bit $loader_dll is missing: $prefix_syswow64/$loader_dll" >&2
+        wineboot_status=53
+      fi
+    done
   fi
   if [ "$wineboot_status" -eq 0 ]; then
     echo 'Wine prefix initialization completed.'
