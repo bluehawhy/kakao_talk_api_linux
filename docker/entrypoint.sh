@@ -11,7 +11,10 @@ if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   WINEBOOT="$WINE_RUNTIME_BIN/wineboot"
   WINESERVER="$WINE_RUNTIME_BIN/wineserver"
   WINELOADER="$WINE"
-  export PATH WINE WINE64 WINEBOOT WINESERVER WINELOADER
+  XMODIFIERS="@im=fcitx"
+  GTK_IM_MODULE=fcitx
+  QT_IM_MODULE=fcitx
+  export PATH WINE WINE64 WINEBOOT WINESERVER WINELOADER XMODIFIERS GTK_IM_MODULE QT_IM_MODULE
   echo "Using $(wine --version) from $WINE_RUNTIME_BIN."
   echo "Wine tools: wineboot=$WINEBOOT wineserver=$WINESERVER."
 else
@@ -77,6 +80,19 @@ if ! kill -0 "$xvfb_pid" 2>/dev/null; then
 fi
 openbox >/dev/null 2>&1 &
 wm_pid=$!
+# Run Fcitx in the same Xvfb session so VNC users can compose Korean input.
+if command -v dbus-launch >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
+  eval "$(dbus-launch --sh-syntax)"
+  fcitx5 -d --replace
+  sleep 1
+  if command -v fcitx5-remote >/dev/null 2>&1 && fcitx5-remote -n >/dev/null 2>&1; then
+    echo "Fcitx 5 started for X display $DISPLAY with the Hangul input method configured."
+  else
+    echo "Fcitx 5 started, but its input method status could not be confirmed." >&2
+  fi
+else
+  echo "Fcitx 5 or dbus-launch is unavailable; Korean IME support is disabled." >&2
+fi
 # Start HTTP before Wine installation completes so failures remain observable.
 uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
@@ -159,7 +175,8 @@ bootstrap_wine() {
   wineboot_started=$(date +%s)
   echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization with bounded syscall tracing (600s max)."
   echo "Wine initialization config: binary=$WINEBOOT version=$(wine --version) prefix=$WINEPREFIX display=$DISPLAY arch=$WINEARCH lang=$LANG."
-  WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all timeout --signal=TERM --kill-after=10s 600s \
+  echo 'Wine prefix bootstrap temporarily disables winegstreamer to avoid a known prefix-creation hang in some environments.'
+  WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all WINEDLLOVERRIDES=winegstreamer= timeout --signal=TERM --kill-after=10s 600s \
     strace -ff -tt -T -s 160 \
     -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
     -o "$wineboot_trace_prefix" \
@@ -216,6 +233,8 @@ runtime_root = Path("/opt/wine-11.8-staging-amd64")
 for relative in (
     "lib/wine/x86_64-windows/ntdll.dll",
     "lib/wine/x86_64-windows/kernel32.dll",
+    "lib/wine/i386-windows/ntdll.dll",
+    "lib/wine/i386-windows/kernel32.dll",
 ):
     path = runtime_root / relative
     try:
@@ -223,6 +242,15 @@ for relative in (
         print(f"Bundled Wine DLL present: {path} ({stat.st_size} bytes)", flush=True)
     except OSError as exc:
         print(f"Bundled Wine DLL unavailable: {path} ({type(exc).__name__})", flush=True)
+
+prefix = Path("/data/wine/wine64/drive_c/windows")
+for subdir in ("system32", "syswow64"):
+    directory = prefix / subdir
+    try:
+        names = sorted(child.name for child in directory.iterdir() if child.name.lower() in {"kernel32.dll", "ntdll.dll", "start.exe"})
+        print(f"Wine prefix {subdir} loader files: {names}", flush=True)
+    except OSError as exc:
+        print(f"Wine prefix {subdir} unavailable: {type(exc).__name__}", flush=True)
 
 wine64 = runtime_root / "bin/wine64"
 if wine64.is_file():

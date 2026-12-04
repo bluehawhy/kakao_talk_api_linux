@@ -4,6 +4,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     LANG=ko_KR.UTF-8 \
     TZ=Asia/Seoul \
+    XMODIFIERS=@im=fcitx \
+    GTK_IM_MODULE=fcitx \
+    QT_IM_MODULE=fcitx \
     WINEARCH=win64 \
     WINEPREFIX=/data/wine/wine64 \
     KAKAO_SETTINGS_DIR=/tmp/kakao-settings \
@@ -18,14 +21,16 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
     && apt-get update \
     && apt-get install -y --no-install-recommends \
        wine wine32:i386 xvfb xauth openbox fonts-nanum locales tzdata \
+       dbus-x11 fcitx5 fcitx5-hangul fcitx5-frontend-gtk3 fcitx5-frontend-qt5 \
        x11vnc novnc websockify xdotool xclip scrot curl cabextract winetricks \
        libegl1 libvulkan1 mesa-vulkan-drivers strace tesseract-ocr tesseract-ocr-kor xz-utils ca-certificates \
     && sed -i 's/^# *\\(ko_KR.UTF-8 UTF-8\\)/\\1/' /etc/locale.gen \
     && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
-    && mkdir -p /data/wine/wine64 /data/settings /opt/kakao /opt/installer \
-    && chown -R app:app /data /opt/kakao /opt/installer
+    && mkdir -p /data/wine/wine64 /data/settings /opt/kakao /opt/installer /home/app/.config/fcitx5 \
+    && printf '%s\n' '[Groups/0]' 'Name=Default' 'Default Layout=us' 'DefaultIM=hangul' '' '[Groups/0/Items/0]' 'Name=keyboard-us' 'Layout=' '' '[Groups/0/Items/1]' 'Name=hangul' 'Layout=us' '' '[GroupOrder]' '0=Default' > /home/app/.config/fcitx5/profile \
+    && chown -R app:app /data /opt/kakao /opt/installer /home/app/.config
 
 RUN curl --fail --location --silent --show-error \
        https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-amd64.tar.xz \
