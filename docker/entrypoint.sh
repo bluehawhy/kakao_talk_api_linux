@@ -3,7 +3,7 @@ set -eu
 
 # Dashboard runtime variables can override the Docker image PATH. Keep every
 # Wine command on the pinned staging build used to create this image.
-WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64/bin
+WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64-wow64/bin
 if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   PATH="$WINE_RUNTIME_BIN:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
   WINE="$WINE_RUNTIME_BIN/wine"
@@ -243,7 +243,7 @@ else:
     for line in matches[-240:]:
         print(line, flush=True)
 
-runtime_root = Path("/opt/wine-11.8-staging-amd64")
+runtime_root = Path("/opt/wine-11.8-staging-amd64-wow64")
 for relative in (
     "lib/wine/x86_64-windows/ntdll.dll",
     "lib/wine/x86_64-windows/kernel32.dll",
@@ -266,11 +266,11 @@ for subdir in ("system32", "syswow64"):
     except OSError as exc:
         print(f"Wine prefix {subdir} unavailable: {type(exc).__name__}", flush=True)
 
-wine64 = runtime_root / "bin/wine64"
-if wine64.is_file():
+wine_loader = runtime_root / "bin/wine"
+if wine_loader.is_file():
     import subprocess
     result = subprocess.run(
-        ["ldd", str(wine64)],
+        ["ldd", str(wine_loader)],
         capture_output=True,
         text=True,
         check=False,
@@ -278,7 +278,7 @@ if wine64.is_file():
     missing = [line for line in (result.stdout + result.stderr).splitlines() if "not found" in line]
     print("ELF direct dependencies: " + ("; ".join(missing) if missing else "no missing direct dependencies reported"), flush=True)
 else:
-    print(f"wine64 loader not found for ldd check: {wine64}", flush=True)
+    print(f"Wine loader not found for ldd check: {wine_loader}", flush=True)
 PY
     echo 'Wine initialization ran without ptrace tracing; see the Wine log and process snapshots above.' >&2
     echo 'Wine process snapshots collected during initialization:' >&2

@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     KAKAO_SETTINGS_DIR=/tmp/kakao-settings \
     KAKAO_CONTAINER_MANAGED=1 \
     WINEDEBUG=-all \
-    PATH=/opt/wine-11.8-staging-amd64/bin:${PATH} \
+    PATH=/opt/wine-11.8-staging-amd64-wow64/bin:${PATH} \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
@@ -33,12 +33,12 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
     && chown -R app:app /data /opt/kakao /opt/installer /home/app/.config
 
 RUN curl --fail --location --silent --show-error \
-       https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-amd64.tar.xz \
-       --output /tmp/wine-11.8-staging-amd64.tar.xz \
-    && echo '6c6f642b0954248493ebbd86ec232c46a6b9cf97c747ab3f1bcb707a22efed1d  /tmp/wine-11.8-staging-amd64.tar.xz' | sha256sum --check \
-    && tar -xJf /tmp/wine-11.8-staging-amd64.tar.xz -C /opt \
-    && rm /tmp/wine-11.8-staging-amd64.tar.xz \
-    && /opt/wine-11.8-staging-amd64/bin/wine --version
+       https://github.com/Kron4ek/Wine-Builds/releases/download/11.8/wine-11.8-staging-amd64-wow64.tar.xz \
+       --output /tmp/wine-11.8-staging-amd64-wow64.tar.xz \
+    && echo '373b00192a830c728046fb098d786d909dd1dfac28f2bf92de382d3246de3f20  /tmp/wine-11.8-staging-amd64-wow64.tar.xz' | sha256sum --check \
+    && tar -xJf /tmp/wine-11.8-staging-amd64-wow64.tar.xz -C /opt \
+    && rm /tmp/wine-11.8-staging-amd64-wow64.tar.xz \
+    && /opt/wine-11.8-staging-amd64-wow64/bin/wine --version
 
 WORKDIR /opt/kakao
 COPY requirements.txt ./
