@@ -172,15 +172,30 @@ bootstrap_wine() {
   prefix_system32="$prefix_windows/system32"
   prefix_syswow64="$prefix_windows/syswow64"
   kakao_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-  if [ "$WINEPREFIX" = "/data/wine/wine64" ] \
-    && [ -d "$prefix_system32" ] \
-    && [ -d "$prefix_syswow64" ] \
-    && [ -z "$(find "$prefix_syswow64" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] \
-    && [ ! -f "$kakao_exe" ]; then
-    echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Detected incomplete Wine prefix: system32 exists but syswow64 is empty; KakaoTalk is not installed."
-    echo 'Removing only the incomplete Wine prefix before a clean initialization retry.'
-    rm -rf -- "$WINEPREFIX"
-    mkdir -p "$WINEPREFIX"
+  if [ "$WINEPREFIX" = "/data/wine/wine64" ] && [ ! -f "$kakao_exe" ]; then
+    prefix_has_metadata=0
+    if [ -f "$WINEPREFIX/system.reg" ] || [ -f "$WINEPREFIX/user.reg" ] || [ -f "$WINEPREFIX/userdef.reg" ]; then
+      prefix_has_metadata=1
+    fi
+    prefix_incomplete=0
+    if [ "$prefix_has_metadata" -eq 1 ]; then
+      for required_dll in \
+        "$prefix_system32/kernel32.dll" \
+        "$prefix_system32/ntdll.dll" \
+        "$prefix_syswow64/kernel32.dll" \
+        "$prefix_syswow64/ntdll.dll"; do
+        if [ ! -e "$required_dll" ]; then
+          prefix_incomplete=1
+          break
+        fi
+      done
+    fi
+    if [ "$prefix_incomplete" -eq 1 ]; then
+      echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Detected incomplete Wine prefix: registry metadata exists but required Windows DLLs are missing; KakaoTalk is not installed."
+      echo 'Removing only the incomplete Wine prefix before a clean initialization retry.'
+      rm -rf -- "$WINEPREFIX"
+      mkdir -p "$WINEPREFIX"
+    fi
   fi
   # Wine 11 prefix bootstrap can time out if the Z: drive is not the
   # filesystem root. Set it explicitly before wineboot creates its devices.
