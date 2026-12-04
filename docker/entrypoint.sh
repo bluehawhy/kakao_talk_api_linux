@@ -11,7 +11,10 @@ if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   WINEBOOT="$WINE_RUNTIME_BIN/wineboot"
   WINESERVER="$WINE_RUNTIME_BIN/wineserver"
   WINELOADER="$WINE"
-  export PATH WINE WINE64 WINEBOOT WINESERVER WINELOADER
+  XMODIFIERS="@im=fcitx"
+  GTK_IM_MODULE=fcitx
+  QT_IM_MODULE=fcitx
+  export PATH WINE WINE64 WINEBOOT WINESERVER WINELOADER XMODIFIERS GTK_IM_MODULE QT_IM_MODULE
   echo "Using $(wine --version) from $WINE_RUNTIME_BIN."
   echo "Wine tools: wineboot=$WINEBOOT wineserver=$WINESERVER."
 else
@@ -77,6 +80,19 @@ if ! kill -0 "$xvfb_pid" 2>/dev/null; then
 fi
 openbox >/dev/null 2>&1 &
 wm_pid=$!
+# Run Fcitx in the same Xvfb session so VNC users can compose Korean input.
+if command -v dbus-launch >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
+  eval "$(dbus-launch --sh-syntax)"
+  fcitx5 -d --replace
+  sleep 1
+  if command -v fcitx5-remote >/dev/null 2>&1 && fcitx5-remote -n >/dev/null 2>&1; then
+    echo "Fcitx 5 started for X display $DISPLAY with the Hangul input method configured."
+  else
+    echo "Fcitx 5 started, but its input method status could not be confirmed." >&2
+  fi
+else
+  echo "Fcitx 5 or dbus-launch is unavailable; Korean IME support is disabled." >&2
+fi
 # Start HTTP before Wine installation completes so failures remain observable.
 uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
