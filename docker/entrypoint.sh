@@ -4,8 +4,7 @@ set -eu
 # Dashboard runtime variables can override the Docker image PATH. Keep every
 # Wine command on the pinned staging build used to create this image.
 WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64-wow64/bin
-# This bundle uses Wine 11 new WoW64 architecture. Explicitly select it;
-# WINEARCH=win64 leaves wineboot on the legacy initialization path.
+# This bundle uses Wine 11 new WoW64 architecture. Select its mode explicitly.
 WINEARCH=wow64
 export WINEARCH
 if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
