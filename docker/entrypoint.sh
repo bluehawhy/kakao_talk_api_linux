@@ -121,10 +121,9 @@ for proc in sorted(Path("/proc").iterdir(), key=lambda item: int(item.name) if i
             wchan = (proc / "wchan").read_text(errors="replace").strip()
         except OSError:
             wchan = "unavailable"
-        try:
-            syscall = (proc / "syscall").read_text(errors="replace").strip()
-        except OSError:
-            syscall = "unavailable"
+        # Reading /proc/<pid>/syscall requires ptrace permission and creates
+        # noisy kernel audit messages on this host. Keep snapshots non-invasive.
+        syscall = "not collected (ptrace disabled)"
         try:
             exe = str((proc / "exe").resolve())
         except OSError:
@@ -182,18 +181,15 @@ bootstrap_wine() {
   set_state initializing
   set_install_stage wine_initialization
   wineboot_log=/tmp/kakao-wineboot.log
-  wineboot_trace_prefix=/tmp/kakao-wineboot.strace
-  rm -f "$wineboot_log" "$wineboot_trace_prefix".*
+  rm -f "$wineboot_log"
   wineboot_monitor_log=/tmp/kakao-wineboot-processes.log
   rm -f "$wineboot_monitor_log"
   wineboot_started=$(date +%s)
-  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization with bounded syscall tracing (600s max)."
+  echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization without ptrace tracing (600s max)."
   echo "Wine initialization config: binary=$WINEBOOT version=$(wine --version) prefix=$WINEPREFIX display=$DISPLAY arch=$WINEARCH lang=$LANG."
   echo 'Wine prefix bootstrap temporarily disables winegstreamer to avoid a known prefix-creation hang in some environments.'
-  WINEDEBUG=+timestamp,+pid,+tid,+loaddll,+module,err+all WINEDLLOVERRIDES=winegstreamer= timeout --signal=TERM --kill-after=10s 600s \
-    strace -ff -tt -T -s 160 \
-    -e trace=%process,%network,%ipc,futex,flock,fcntl,poll,ppoll,select,pselect6,epoll_wait,epoll_pwait,wait4,waitid,clock_nanosleep,nanosleep \
-    -o "$wineboot_trace_prefix" \
+  WINEARCH="${WINEARCH:-win64}" WINEDEBUG=+timestamp,+pid,+tid,err+all WINEDLLOVERRIDES=winegstreamer= \
+    timeout --signal=TERM --kill-after=10s 600s \
     "$WINEBOOT" --init >"$wineboot_log" 2>&1 &
   wineboot_pid=$!
   (
@@ -284,21 +280,7 @@ if wine64.is_file():
 else:
     print(f"wine64 loader not found for ldd check: {wine64}", flush=True)
 PY
-    echo 'Wine syscall trace (last 30 lines per process, up to 12 processes):' >&2
-    python - <<'PY' >&2
-from pathlib import Path
-
-traces = sorted(Path("/tmp").glob("kakao-wineboot.strace.*"))
-print(f"Wine trace files: {len(traces)}", flush=True)
-for trace in traces[:12]:
-    try:
-        lines = trace.read_text(errors="replace").splitlines()
-        print(f"--- {trace.name} ({len(lines)} lines) ---", flush=True)
-        for line in lines[-30:]:
-            print(line, flush=True)
-    except OSError as exc:
-        print(f"--- {trace.name}: {type(exc).__name__} ---", flush=True)
-PY
+    echo 'Wine initialization ran without ptrace tracing; see the Wine log and process snapshots above.' >&2
     echo 'Wine process snapshots collected during initialization:' >&2
     if [ -s "$wineboot_monitor_log" ]; then
       tail -n 180 "$wineboot_monitor_log" >&2 || true
