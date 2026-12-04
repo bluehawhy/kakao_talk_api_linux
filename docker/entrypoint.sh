@@ -164,6 +164,20 @@ PY
 }
 
 bootstrap_wine() {
+  prefix_windows="$WINEPREFIX/drive_c/windows"
+  prefix_system32="$prefix_windows/system32"
+  prefix_syswow64="$prefix_windows/syswow64"
+  kakao_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+  if [ "$WINEPREFIX" = "/data/wine/wine64" ] \
+    && [ -d "$prefix_system32" ] \
+    && [ -d "$prefix_syswow64" ] \
+    && [ -z "$(find "$prefix_syswow64" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ] \
+    && [ ! -f "$kakao_exe" ]; then
+    echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Detected incomplete Wine prefix: system32 exists but syswow64 is empty; KakaoTalk is not installed."
+    echo 'Removing only the incomplete Wine prefix before a clean initialization retry.'
+    rm -rf -- "$WINEPREFIX"
+    mkdir -p "$WINEPREFIX"
+  fi
   set_install_mode installing
   set_state initializing
   set_install_stage wine_initialization
@@ -199,6 +213,10 @@ bootstrap_wine() {
   wait "$wineboot_monitor_pid" 2>/dev/null || true
   wineboot_elapsed=$(($(date +%s) - wineboot_started))
   echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Wine initialization process finished: exit=$wineboot_status elapsed=$wineboot_elapsed s."
+  if [ "$wineboot_status" -eq 0 ] && [ ! -e "$prefix_syswow64/kernel32.dll" ]; then
+    echo "Wine initialization reported success but 32-bit kernel32.dll is missing: $prefix_syswow64/kernel32.dll" >&2
+    wineboot_status=53
+  fi
   if [ "$wineboot_status" -eq 0 ]; then
     echo 'Wine prefix initialization completed.'
     echo 'Wine initialization log (last 80 lines):'
