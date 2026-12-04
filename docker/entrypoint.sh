@@ -180,6 +180,12 @@ bootstrap_wine() {
     rm -rf -- "$WINEPREFIX"
     mkdir -p "$WINEPREFIX"
   fi
+  # Wine 11 prefix bootstrap can time out if the Z: drive is not the
+  # filesystem root. Set it explicitly before wineboot creates its devices.
+  prefix_dosdevices="$WINEPREFIX/dosdevices"
+  mkdir -p "$prefix_dosdevices"
+  ln -sfn / "$prefix_dosdevices/z:"
+  echo "Wine prefix Z: target: $(readlink -e "$prefix_dosdevices/z:" || echo unavailable)"
   set_install_mode installing
   set_state initializing
   set_install_stage wine_initialization
