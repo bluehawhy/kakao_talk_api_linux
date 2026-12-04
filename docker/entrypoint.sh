@@ -4,6 +4,10 @@ set -eu
 # Dashboard runtime variables can override the Docker image PATH. Keep every
 # Wine command on the pinned staging build used to create this image.
 WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64-wow64/bin
+# This bundle uses Wine 11 new WoW64 architecture. Explicitly select it;
+# WINEARCH=win64 leaves wineboot on the legacy initialization path.
+WINEARCH=wow64
+export WINEARCH
 if [ -x "$WINE_RUNTIME_BIN/wine" ]; then
   PATH="$WINE_RUNTIME_BIN:${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
   WINE="$WINE_RUNTIME_BIN/wine"
@@ -188,7 +192,7 @@ bootstrap_wine() {
   echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Starting Wine initialization without ptrace tracing (600s max)."
   echo "Wine initialization config: binary=$WINEBOOT version=$(wine --version) prefix=$WINEPREFIX display=$DISPLAY arch=$WINEARCH lang=$LANG."
   echo 'Wine prefix bootstrap temporarily disables winegstreamer to avoid a known prefix-creation hang in some environments.'
-  WINEARCH="${WINEARCH:-win64}" WINEDEBUG=+timestamp,+pid,+tid,err+all WINEDLLOVERRIDES=winegstreamer= \
+  WINEARCH="$WINEARCH" WINEDEBUG=+timestamp,+pid,+tid,err+all WINEDLLOVERRIDES=winegstreamer= \
     timeout --signal=TERM --kill-after=10s 600s \
     "$WINEBOOT" --init >"$wineboot_log" 2>&1 &
   wineboot_pid=$!
