@@ -31,7 +31,7 @@ def _screen_text(desktop: DesktopControl) -> str:
                 timeout=20.0,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
             errors = True
             continue
         if result.returncode:

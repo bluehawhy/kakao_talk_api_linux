@@ -106,34 +106,6 @@ def startup() -> None:
         applied_revision = load_settings()["revision"]
     except (OSError, InvalidSettings):
         applied_revision = None
-    asyncio.create_task(auto_accept_wine_mono())
-
-
-async def auto_accept_wine_mono() -> None:
-    """Click Install only when the active window is the Wine Mono dialog."""
-    clicked_for_current_dialog = False
-    while True:
-        try:
-            progress = install_progress()
-            if progress["stage"] != "wine_initialization":
-                clicked_for_current_dialog = False
-            elif not clicked_for_current_dialog:
-                desktop = DesktopControl()
-                window = await asyncio.to_thread(desktop.active_window)
-                if "wine mono" in str(window.get("title", "")).casefold():
-                    result = await asyncio.to_thread(click_wine_mono_install, desktop)
-                    clicked_for_current_dialog = True
-                    print(
-                        "Wine Mono dialog accepted automatically: "
-                        f"button={result['button_name']!r} "
-                        f"ocr_text_found={result['ocr_text_found']!r} "
-                        f"click_dispatched={result['click_dispatched']!r} "
-                        f"transition_verified={result['transition_verified']!r}",
-                        flush=True,
-                    )
-        except (DesktopError, InstallerFlowError, OSError) as exc:
-            print(f"Wine Mono auto action not completed: {exc}", flush=True)
-        await asyncio.sleep(3)
 
 
 def authorize(authorization: str | None) -> None:
@@ -426,6 +398,19 @@ def health() -> dict[str, object]:
 def installation_status(authorization: str | None = Header(default=None)) -> dict[str, object]:
     authorize(authorization)
     return {"runtime": runtime_state(), **install_progress()}
+
+
+@app.get("/v1/desktop/ocr")
+def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    """Read OCR text and coordinates from the virtual screen without clicking."""
+    authorize(authorization)
+    try:
+        return DesktopControl().recognize_screen()
+    except DesktopError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "screen_ocr_failed", "message": str(exc)},
+        ) from exc
 
 
 @app.post("/v1/install/wine-mono")

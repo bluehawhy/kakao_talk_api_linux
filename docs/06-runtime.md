@@ -25,7 +25,14 @@ curl http://127.0.0.1:8000/healthz
 curl -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" http://127.0.0.1:8000/v1/install
 ```
 
-Wine Mono 설치 관리자 창이 화면에 나타나면 API가 활성 창 제목이 Wine Mono인지 확인하고 Tesseract의 여러 페이지 모드로 버튼을 읽어 마우스로 누릅니다. OCR이 버튼 글자를 놓쳐도 제목으로 대상 대화상자를 확인한 경우에만 해당 창의 오른쪽 아래 Install 위치를 클릭합니다. 클릭 후 같은 대화상자가 다운로드 중 유지될 수 있으므로 화면 지문 변화로 재시도하지 않습니다. Wine 초기화 단계 상태를 조회해 완료 여부를 확인합니다. 이 처리는 Wine 초기화·의존성 단계에서만 동작합니다. 별도 제어가 필요하면 아래 API를 직접 호출할 수 있습니다.
+설치 창은 자동으로 클릭하지 않습니다. `GET /v1/desktop/ocr`로 인식된 글자와 단어별 좌표를 확인하고, 좌표가 실제 버튼과 맞는지 확인한 뒤 별도 클릭 API를 호출합니다. OCR 조회는 읽기 전용이며 화면 크기와 활성 창 정보, PSM별 신뢰도를 반환합니다.
+
+```bash
+curl -sS -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
+  http://127.0.0.1:8000/v1/desktop/ocr
+```
+
+Wine Mono 설치 버튼 클릭은 OCR 결과에서 버튼과 좌표를 확인한 뒤 아래 API를 호출합니다.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \

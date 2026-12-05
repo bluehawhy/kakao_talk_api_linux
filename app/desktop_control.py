@@ -118,6 +118,68 @@ class DesktopControl:
                 raise DesktopError("screen capture did not return PNG data")
             return data
 
+    def recognize_screen(self) -> dict[str, object]:
+        """Return OCR text and word boxes for the current X11 screen; never clicks."""
+        with desktop_transaction(timeout=45.0):
+            png = _run("scrot", "-", timeout=10.0)
+            if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise DesktopError("screen capture did not return PNG data")
+            width, height = map(int, _run("xdotool", "getdisplaygeometry").split())
+            window = self.active_window()
+            geometry = self.window_geometry(int(window["id"]))
+            page_results: list[dict[str, object]] = []
+            for page_mode in ("6", "11", "12"):
+                try:
+                    result = subprocess.run(
+                        ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode,
+                         "-c", "user_defined_dpi=300", "tsv"],
+                        input=png,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=20.0,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    raise DesktopError("screen OCR could not complete") from exc
+                if result.returncode:
+                    error = result.stderr.decode("utf-8", errors="replace")[-500:]
+                    raise DesktopError(f"screen OCR failed in PSM {page_mode}: {error.strip()}")
+
+                words: list[dict[str, object]] = []
+                lines: dict[tuple[str, str, str, str], list[str]] = {}
+                for row in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
+                    fields = row.split("\t", 11)
+                    if len(fields) != 12 or fields[0] != "5":
+                        continue
+                    try:
+                        left, top, box_width, box_height = map(int, fields[6:10])
+                        confidence = float(fields[10])
+                    except ValueError:
+                        continue
+                    text = fields[11].strip()
+                    if not text:
+                        continue
+                    words.append({
+                        "text": text,
+                        "confidence": round(confidence, 1),
+                        "box": {"x": left, "y": top, "width": box_width, "height": box_height},
+                    })
+                    lines.setdefault((fields[1], fields[2], fields[3], fields[4]), []).append(text)
+                page_results.append({
+                    "psm": int(page_mode),
+                    "text": "\n".join(" ".join(parts) for parts in lines.values()),
+                    "words": words,
+                    "word_count": len(words),
+                })
+
+            return {
+                "click_performed": False,
+                "screen": {"width": width, "height": height},
+                "active_window": window,
+                "window_geometry": geometry,
+                "ocr": page_results,
+            }
+
     def active_window(self) -> dict[str, object]:
         with desktop_transaction():
             try:
@@ -193,10 +255,10 @@ class DesktopControl:
             for page_mode, minimum_confidence in (("6", 15), ("11", 20), ("12", 20)):
                 try:
                     result = subprocess.run(
-                        [
-                            "tesseract", "stdin", "stdout", "-l", "kor+eng",
-                            "--psm", page_mode, "-c", "user_defined_dpi=300", "tsv",
-                        ],
+                    [
+                        "tesseract", "stdin", "stdout", "-l", "kor+eng",
+                        "--psm", page_mode, "-c", "user_defined_dpi=300", "tsv",
+                    ],
                         input=png,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
