@@ -19,10 +19,10 @@ from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
 
 from app.settings import InvalidSettings, load_settings, update_desktop
-from app.desktop_control import DesktopControl, DesktopError
+from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_flow import (
     InstallerFlowError,
     advance_installer,
@@ -97,6 +97,30 @@ class DesktopRequest(BaseModel):
 class WineDataResetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal["DELETE_WINE_DATA"]
+
+
+class ScreenButtonClickRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: StrictStr
+    x: StrictInt
+    y: StrictInt
+
+
+def authorize_viewer_session(authorization: str | None) -> None:
+    """Validate the browser's short-lived viewer session with the viewer service."""
+    token = (authorization or "")
+    if not token.startswith("Bearer ") or len(token) > 512:
+        raise HTTPException(status_code=401, detail={"code": "viewer_session_required"})
+    try:
+        response = httpx.get(
+            VIEWER_URL + "/v1/desktop/session/validate",
+            headers={"Authorization": token},
+            timeout=5.0,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=503, detail={"code": "viewer_session_validation_unavailable"}) from exc
+    if response.status_code != 200:
+        raise HTTPException(status_code=401, detail={"code": "viewer_session_expired"})
 
 
 @app.on_event("startup")
@@ -403,7 +427,7 @@ def installation_status(authorization: str | None = Header(default=None)) -> dic
 @app.get("/v1/desktop/ocr")
 def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Read OCR text and coordinates from the virtual screen without clicking."""
-    authorize(authorization)
+    authorize_viewer_session(authorization)
     try:
         return DesktopControl().recognize_screen()
     except DesktopError as exc:
@@ -411,6 +435,57 @@ def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dic
             status_code=503,
             detail={"code": "screen_ocr_failed", "message": str(exc)},
         ) from exc
+
+
+@app.post("/v1/desktop/click")
+def click_ocr_button(
+    body: ScreenButtonClickRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Click a button only if fresh OCR still finds the selected supported label."""
+    authorize_viewer_session(authorization)
+    normalize = lambda value: "".join(char for char in value.casefold() if char.isalnum() or "가" <= char <= "힣")
+    allowed_labels = {
+        "install", "installi", "install1", "next", "nextn", "back", "backb", "cancel", "cancelc", "finish", "ok", "yes", "no",
+        "설치", "설치i", "다음", "다음n", "뒤로", "뒤로b", "취소", "취소c", "마침", "확인", "예", "아니오",
+    }
+    selected = normalize(body.text)
+    if selected not in allowed_labels:
+        raise HTTPException(status_code=400, detail={"code": "unsupported_button_label"})
+
+    control = DesktopControl()
+    try:
+        with desktop_transaction(timeout=45.0):
+            window = control.active_window()
+            title = str(window.get("title", ""))
+            if not any(name in title.casefold() for name in ("wine mono", "kakaotalk setup", "kakaotalk")):
+                raise HTTPException(status_code=409, detail={"code": "unsupported_active_window", "window_title": title})
+            screen = control.recognize_screen()
+            match = None
+            for page in screen["ocr"]:
+                for word in page["words"]:
+                    box = word["box"]
+                    center_x = int(box["x"]) + int(box["width"]) // 2
+                    center_y = int(box["y"]) + int(box["height"]) // 2
+                    if normalize(str(word["text"])) == selected and center_x == body.x and center_y == body.y:
+                        match = word
+                        break
+                if match:
+                    break
+            if match is None:
+                raise HTTPException(status_code=409, detail={"code": "selected_ocr_button_is_stale"})
+            if float(match["confidence"]) < 20:
+                raise HTTPException(status_code=409, detail={"code": "ocr_confidence_too_low"})
+            control.click(body.x, body.y)
+    except DesktopError as exc:
+        raise HTTPException(status_code=503, detail={"code": "screen_click_failed", "message": str(exc)}) from exc
+    return {
+        "click_dispatched": True,
+        "active_window": title,
+        "button_text": str(match["text"]),
+        "x": body.x,
+        "y": body.y,
+    }
 
 
 @app.post("/v1/install/wine-mono")
