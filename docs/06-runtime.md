@@ -18,14 +18,14 @@
 
 ## 설치 진행 단계와 Wine Mono 창
 
-설치 순서는 런타임 상태와 별도 단계 값으로 함께 기록합니다. `GET /healthz`는 공개 상태 확인용이고, `GET /v1/install`은 제어 토큰이 필요합니다. 1단계 Wine 초기화, 2단계 Wine 의존성, 3단계 설치 파일 다운로드, 4단계 카카오톡 설치, 5단계 카카오톡 실행 순으로 표시합니다. 로그에도 해당 작업 이름이 남습니다.
+설치 순서는 런타임 상태와 별도 단계 값으로 함께 기록합니다. `GET /healthz`는 공개 상태 확인용이고, `GET /v1/install`은 제어 토큰이 필요합니다. Wine 초기화(1/6), Wine 의존성 설치(2/6), Wine 준비 완료(3/6), 카카오톡 설치 파일 다운로드(4/6), 카카오톡 설치(5/6), 카카오톡 실행(6/6) 순으로 표시합니다. 로그에도 해당 작업 이름이 남습니다.
 
 ```bash
 curl http://127.0.0.1:8000/healthz
 curl -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" http://127.0.0.1:8000/v1/install
 ```
 
-Wine Mono 설치 관리자 창이 화면에 나타나면 아래 요청으로 버튼을 누릅니다. API는 활성 창 제목이 Wine Mono인지 확인한 다음, 창 하단 오른쪽에서 OCR이 ‘설치(I)’ 또는 ‘Install(I)’ 글자를 찾아 해당 버튼 위치를 클릭합니다. 제목이나 버튼이 확인되지 않으면 조작하지 않습니다.
+Wine Mono 설치 관리자 창이 화면에 나타나면 API가 활성 창 제목이 Wine Mono인지 확인한 뒤, 창 하단 오른쪽의 OCR 인식 결과가 ‘설치(I)’ 또는 ‘Install(I)’일 때 해당 버튼을 자동 클릭합니다. 제목이나 버튼이 확인되지 않으면 조작하지 않습니다. 이 처리는 Wine 초기화·의존성 단계에서만 동작합니다. 별도 제어가 필요하면 아래 API를 직접 호출할 수 있습니다.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
@@ -40,9 +40,9 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 2. 12자 이상의 임의 제어 토큰을 안전하게 준비하고 `KAKAO_CONTROL_TOKEN` 환경변수 또는 접근 권한을 제한한 `.env` 파일에 설정합니다. 이 토큰은 화면 설정 API에서만 사용하는 비밀값이며 소스에 올리지 않습니다.
 3. 로컬 개발은 `docker compose up --build -d`로 세 컨테이너를 실행하고 `curl http://127.0.0.1:8000/healthz`를 확인합니다. Dashboard Function 배포에서는 각 Function과 영구 경로를 먼저 구성합니다. 설정 API 호출 시 같은 토큰을 사용합니다. 로컬 Compose를 프로젝트 경로 뒤에 두는 프록시로 공개한다면 `PUBLIC_API_URL`에 전체 공개 URL(예: `https://api.example.com/kakao_talk`)을 설정합니다. 대시보드 플랫폼 배포에서는 프로젝트의 공개 URL을 자동 주입합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
 
-최초 컨테이너 시작 시에는 자동으로 Wine 초기화와 설치 절차를 시작합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 설치 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 공개 릴리스 파일을 다시 받을 수 있습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다.
+최초 컨테이너 시작 시에는 자동으로 Wine 환경 준비를 시작하고 `wine_ready`에서 대기합니다. Wine이 준비되면 `POST /v1/kakao/install`을 호출해 카카오톡 설치를 시작합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 설치 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 공개 릴리스 파일을 다시 받을 수 있습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다.
 
-`DELETE /v1/wine/data`로 Wine 데이터를 삭제하면 컨테이너가 재시작된 뒤 `install_required` 상태에서 대기합니다. 실제 설치를 시작하려면 별도로 `POST /v1/wine/install`을 호출합니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine과 KakaoTalk 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
+`DELETE /v1/wine/data`로 Wine 데이터를 삭제하면 컨테이너가 재시작된 뒤 `install_required` 상태에서 대기합니다. Wine 준비는 `POST /v1/wine/install`, KakaoTalk 설치는 Wine 준비가 끝난 뒤 `POST /v1/kakao/install`로 시작합니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine과 KakaoTalk 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
 
 상태 `process_running`은 Wine 프로세스가 시작된 것으로 관찰되었다는 의미일 뿐 카카오톡 로그인이나 정상 작동을 보장하지 않습니다. 볼륨에는 민감한 카카오톡 데이터가 포함될 수 있습니다.
 

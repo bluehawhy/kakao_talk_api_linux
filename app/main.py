@@ -57,22 +57,23 @@ INSTALL_MODE_FILE = Path("/data/wine/.kakao-install-mode")
 WINE_TRACE_LOG_FILE = Path("/tmp/kakao-wineboot.log")
 WINE_TRACE_PREFIX = Path("/tmp/kakao-wineboot.strace")
 WINE_TRACE_ACTIVE_STATES = {"initializing"}
-INSTALL_MODES = {"auto", "install_required", "install_requested", "installing", "install_failed", "installed"}
+INSTALL_MODES = {"auto", "install_required", "install_requested", "wine_requested", "wine_ready", "kakao_requested", "installing", "install_failed", "installed"}
 INSTALL_STAGES = {
     "wine_initialization": (1, "Wine 초기화"),
     "wine_dependencies": (2, "Wine 의존성 설치"),
-    "installer_download": (3, "카카오톡 설치 파일 다운로드"),
-    "kakao_installation": (4, "카카오톡 설치"),
-    "launching": (5, "카카오톡 실행"),
-    "complete": (5, "설치 완료"),
+    "wine_ready": (3, "Wine 준비 완료"),
+    "installer_download": (4, "카카오톡 설치 파일 다운로드"),
+    "kakao_installation": (5, "카카오톡 설치"),
+    "launching": (6, "카카오톡 실행"),
+    "complete": (6, "설치 완료"),
     "install_required": (0, "설치 대기"),
     "install_failed": (0, "설치 실패"),
     "failed_wine_initialization": (1, "Wine 초기화 실패"),
     "failed_wine_dependencies": (2, "Wine 의존성 설치 실패"),
-    "failed_installer_download": (3, "카카오톡 설치 파일 다운로드 실패"),
-    "failed_kakao_installation": (4, "카카오톡 설치 실패"),
+    "failed_installer_download": (4, "카카오톡 설치 파일 다운로드 실패"),
+    "failed_kakao_installation": (5, "카카오톡 설치 실패"),
 }
-VALID_STATES = {"starting", "initializing", "installing_dependencies", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed", "install_required"}
+VALID_STATES = {"starting", "initializing", "installing_dependencies", "wine_ready", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed", "install_required"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
@@ -99,6 +100,34 @@ def startup() -> None:
         applied_revision = load_settings()["revision"]
     except (OSError, InvalidSettings):
         applied_revision = None
+    asyncio.create_task(auto_accept_wine_mono())
+
+
+async def auto_accept_wine_mono() -> None:
+    """Click Install only when the active window is the Wine Mono dialog."""
+    while True:
+        try:
+            progress = install_progress()
+            if progress["wine_mono_action_available"]:
+                desktop = DesktopControl()
+                window = await asyncio.to_thread(desktop.active_window)
+                if "wine mono" in str(window.get("title", "")).casefold():
+                    result = await asyncio.to_thread(
+                        click_and_confirm,
+                        desktop,
+                        window_title="Wine Mono",
+                        button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
+                        step="wine_mono_auto",
+                    )
+                    print(
+                        "Wine Mono dialog accepted automatically: "
+                        f"button={result['button_name']!r} "
+                        f"screen_changed={result['next_screen_changed']!r}",
+                        flush=True,
+                    )
+        except (DesktopError, InstallerFlowError, OSError) as exc:
+            print(f"Wine Mono auto action not completed: {exc}", flush=True)
+        await asyncio.sleep(3)
 
 
 def authorize(authorization: str | None) -> None:
@@ -304,7 +333,7 @@ def delete_wine_traces(authorization: str | None = Header(default=None)) -> dict
 
 @app.post("/v1/wine/install", status_code=202)
 async def start_wine_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
-    """Start Wine/Kakao installation after an explicit API request."""
+    """Start Wine environment setup; KakaoTalk installation is separate."""
     global restart_pending
     authorize(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
@@ -320,18 +349,34 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
         raise HTTPException(status_code=409, detail={"code": "wine_trace_active"})
     try:
         trace_cleanup = clear_wine_trace_files()
-        write_install_mode("install_requested")
+        write_install_mode("wine_requested")
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
     restart_pending = True
     asyncio.create_task(restart_api_process())
     return {
         "accepted": True,
-        "operation": "install",
+        "operation": "wine_install",
         "trace_files_deleted": trace_cleanup["deleted_files"],
         "trace_bytes_deleted": trace_cleanup["deleted_bytes"],
         "restart_pending": True,
     }
+
+
+@app.post("/v1/kakao/install", status_code=202)
+def start_kakao_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    """Continue with KakaoTalk only after Wine is ready."""
+    authorize(authorization)
+    if read_install_mode() != "wine_ready":
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "wine_environment_not_ready", "installation": install_progress()},
+        )
+    try:
+        write_install_mode("kakao_requested")
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
+    return {"accepted": True, "operation": "kakao_install", "restart_pending": False}
 
 
 def runtime_state() -> str:
@@ -352,8 +397,12 @@ def install_progress() -> dict[str, object]:
         "stage": stage,
         "step": step,
         "label": label,
-        "steps_total": 5,
-        "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies", "kakao_installation"},
+        "steps_total": 6,
+        "phase": "wine" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "kakao",
+        "phase_label": "Wine 환경 준비" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "카카오톡 설치",
+        "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies"},
+        "wine_install_available": read_install_mode() in {"install_required", "install_failed"},
+        "kakao_install_available": read_install_mode() == "wine_ready",
         "install_available": read_install_mode() in {"install_required", "install_failed"},
     }
 

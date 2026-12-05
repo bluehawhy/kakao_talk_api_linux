@@ -366,6 +366,14 @@ PY
       fi
       touch "$WINEPREFIX/.kakao-dependencies-ready"
     fi
+    set_state wine_ready
+    set_install_stage wine_ready
+    set_install_mode wine_ready
+    echo 'Wine environment is ready; waiting for POST /v1/kakao/install before downloading or launching the KakaoTalk installer.'
+    while [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" != "kakao_requested" ]; do
+      sleep 2
+    done
+    set_install_mode installing
     exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
     installer=/opt/installer/KakaoTalk_Setup.exe
     installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
