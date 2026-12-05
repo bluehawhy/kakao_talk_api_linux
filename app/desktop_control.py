@@ -131,7 +131,15 @@ class DesktopControl:
             png = self.screenshot_png()
 
         title = str(window.get("title", ""))
-        language = "eng" if "wine mono" in title.casefold() else "kor+eng"
+        normalized_title = title.casefold()
+        # Installer dialogs currently render their copy in English. Using the
+        # Korean+English model on these short, compact messages tends to split
+        # English words into punctuation and stray characters. Keep normal
+        # desktop OCR bilingual, and use English only for known installer UI.
+        installer_window = any(name in normalized_title for name in (
+            "wine mono", "kakaotalk setup",
+        ))
+        language = "eng" if installer_window else "kor+eng"
         try:
             with Image.open(BytesIO(png)) as image:
                 width, height = image.size
