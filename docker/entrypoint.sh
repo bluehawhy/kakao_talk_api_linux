@@ -94,18 +94,34 @@ import xml.etree.ElementTree as ET
 path = sys.argv[1]
 tree = ET.parse(path)
 root = tree.getroot()
-number = root.find("./desktops/number")
+
+def child(parent, name):
+    return next((node for node in parent if node.tag.rsplit("}", 1)[-1] == name), None)
+
+desktops = child(root, "desktops")
+number = child(desktops, "number") if desktops is not None else None
 if number is None:
     raise SystemExit("Openbox configuration has no desktop count")
 number.text = "1"
-names = root.find("./desktops/names")
+names = child(desktops, "names")
 if names is not None:
-    for name in list(names)[1:]:
+    children = list(names)
+    for name in children[1:]:
         names.remove(name)
-root_context = root.find("./mouse/context[@name='Root']")
+
+mouse = child(root, "mouse")
+root_context = next(
+    (node for node in mouse if node.tag.rsplit("}", 1)[-1] == "context" and node.get("name") == "Root"),
+    None,
+) if mouse is not None else None
 if root_context is not None:
-    for binding in list(root_context.findall("mousebind")):
-        actions = [binding.get("action", "")] + [action.get("name", "") for action in binding.findall("action")]
+    for binding in list(root_context):
+        if binding.tag.rsplit("}", 1)[-1] != "mousebind":
+            continue
+        actions = [binding.get("action", "")] + [
+            action.get("name", "") for action in binding
+            if action.tag.rsplit("}", 1)[-1] == "action"
+        ]
         if binding.get("button") in {"Up", "Down"} and any(action.startswith("Desktop") for action in actions):
             root_context.remove(binding)
 tree.write(path, encoding="UTF-8", xml_declaration=True)
