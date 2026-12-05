@@ -79,6 +79,7 @@
     <section class="card install-controls" aria-label="설치 명령">
       <div class="tools-header"><h2>설치</h2><div class="controls">
         <button id="wine-install-button" type="button" disabled>Wine 설치 시작</button>
+        <button id="wine-reset-button" type="button" disabled>Wine 초기화</button>
         <button id="kakao-install-button" type="button" disabled>카카오톡 설치 시작</button>
         <button id="install-refresh-button" type="button">상태 새로고침</button>
       </div></div>
@@ -111,6 +112,7 @@
     const ocrButton = document.getElementById("ocr-button");
     const clickButton = document.getElementById("click-button");
     const wineInstallButton = document.getElementById("wine-install-button");
+    const wineResetButton = document.getElementById("wine-reset-button");
     const kakaoInstallButton = document.getElementById("kakao-install-button");
     const installRefreshButton = document.getElementById("install-refresh-button");
     const installStatus = document.getElementById("install-status");
@@ -150,6 +152,7 @@
       ocrButton.disabled = true;
       clickButton.disabled = true;
       wineInstallButton.disabled = true;
+      wineResetButton.disabled = true;
       kakaoInstallButton.disabled = true;
       expiryLabel.textContent = "";
       clearTimeout(expiryTimer);
@@ -193,6 +196,7 @@
           ? `${progress.label} (${progress.step || 0}/${progress.steps_total || 6}) · ${state.runtime || "상태 확인 중"}`
           : `설치 단계 확인 중 · ${state.runtime || "상태 확인 중"}`;
         wineInstallButton.disabled = !token || !progress.wine_install_available;
+        wineResetButton.disabled = !token;
         kakaoInstallButton.disabled = !token || !progress.kakao_install_available;
         if (wineAutoFlow) await advanceWineInstall(progress);
         return progress;
@@ -200,6 +204,7 @@
         installStatus.textContent = "설치 상태를 불러오지 못했습니다.";
         installNotice.textContent = error.message;
         wineInstallButton.disabled = true;
+        wineResetButton.disabled = true;
         kakaoInstallButton.disabled = true;
         return null;
       }
@@ -261,6 +266,26 @@
         await refreshInstallStatus();
       } catch (error) {
         if (path === "/v1/wine/install") wineAutoFlow = false;
+        installNotice.textContent = error.message;
+        await refreshInstallStatus();
+      }
+    }
+    async function resetWineData() {
+      if (!token) { installNotice.textContent = "먼저 1시간 세션으로 로그인하세요."; return; }
+      if (!window.confirm("Wine 환경과 설치된 카카오톡 데이터를 모두 초기화할까요? 화면 설정과 로그인 세션 설정은 유지됩니다.")) return;
+      wineInstallButton.disabled = true;
+      wineResetButton.disabled = true;
+      kakaoInstallButton.disabled = true;
+      installNotice.textContent = "Wine 및 카카오톡 데이터를 초기화하고 있습니다…";
+      wineAutoFlow = false;
+      try {
+        await api("/v1/wine/data", {
+          method:"DELETE", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({confirm:"DELETE_WINE_DATA"}),
+        });
+        installStatus.textContent = "초기화 요청 접수됨 · 컨테이너 재시작 후 Wine 설치를 시작할 수 있습니다.";
+        installNotice.textContent = "초기화가 끝나면 Wine 설치 시작 버튼을 누르세요.";
+      } catch (error) {
         installNotice.textContent = error.message;
         await refreshInstallStatus();
       }
@@ -344,6 +369,7 @@
       finally { clickButton.disabled = !selectedWord; }
     });
     wineInstallButton.addEventListener("click", () => startInstall("/v1/wine/install", "Wine 설치"));
+    wineResetButton.addEventListener("click", resetWineData);
     kakaoInstallButton.addEventListener("click", () => startInstall("/v1/kakao/install", "카카오톡 설치"));
     installRefreshButton.addEventListener("click", refreshInstallStatus);
     document.getElementById("fullscreen").addEventListener("click", async () => {

@@ -301,7 +301,7 @@ async def delete_wine_data(
 ) -> dict[str, object]:
     """Clear Wine/Kakao data and leave installation waiting for an explicit start."""
     global restart_pending
-    authorize(authorization)
+    authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
     if restart_pending:
