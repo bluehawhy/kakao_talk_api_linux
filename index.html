@@ -124,6 +124,9 @@
     let selectedWord = null;
     let latestOcr = null;
     let expiryTimer = null;
+    let wineAutoFlow = false;
+    let wineMonoClickSent = false;
+    let wineMonoCheckRunning = false;
 
     function status(kind, label) { statusNode.dataset.kind = kind; statusNode.textContent = label; }
     function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
@@ -191,6 +194,7 @@
           : `설치 단계 확인 중 · ${state.runtime || "상태 확인 중"}`;
         wineInstallButton.disabled = !token || !progress.wine_install_available;
         kakaoInstallButton.disabled = !token || !progress.kakao_install_available;
+        if (wineAutoFlow) await advanceWineInstall(progress);
         return progress;
       } catch (error) {
         installStatus.textContent = "설치 상태를 불러오지 못했습니다.";
@@ -200,8 +204,51 @@
         return null;
       }
     }
+    async function advanceWineInstall(progress) {
+      if (!wineAutoFlow || wineMonoClickSent || wineMonoCheckRunning) return;
+      if (progress.stage === "wine_ready") {
+        wineAutoFlow = false;
+        installNotice.textContent = "Wine 환경 준비가 완료됐습니다.";
+        return;
+      }
+      if (["install_failed", "failed_wine_initialization", "failed_wine_dependencies"].includes(progress.stage)) {
+        wineAutoFlow = false;
+        installNotice.textContent = "Wine 준비가 실패했습니다. 상태와 로그를 확인하세요.";
+        return;
+      }
+      if (!progress.wine_mono_action_available || !token) return;
+
+      wineMonoCheckRunning = true;
+      try {
+        const screen = await api("/v1/desktop/ocr");
+        if (!(screen.active_window?.title || "").toLocaleLowerCase().includes("wine mono")) return;
+        const bounds = screen.window_geometry || {};
+        const normalize = value => (value || "").toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
+        const candidates = (screen.ocr || []).flatMap(page => page.words || [])
+          .filter(word => normalize(word.text) === "install")
+          .map(word => ({word, x:word.box.x + Math.floor(word.box.width / 2), y:word.box.y + Math.floor(word.box.height / 2)}))
+          .filter(item => item.x >= bounds.x + bounds.width * 0.55 && item.y >= bounds.y + bounds.height * 0.55);
+        candidates.sort((a,b) => b.y - a.y || b.x - a.x);
+        if (!candidates.length) return;
+        const {word, x, y} = candidates[0];
+        const result = await api("/v1/desktop/click", {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({text:word.text, x, y}),
+        });
+        wineMonoClickSent = true;
+        installNotice.textContent = `Wine Mono Install 클릭됨 · (${result.x}, ${result.y})`;
+      } catch (error) {
+        installNotice.textContent = `Wine Mono 창을 기다리는 중 · ${error.message}`;
+      } finally {
+        wineMonoCheckRunning = false;
+      }
+    }
     async function startInstall(path, label) {
       if (!token) { installNotice.textContent = "먼저 1시간 세션으로 로그인하세요."; return; }
+      if (path === "/v1/wine/install") {
+        wineAutoFlow = true;
+        wineMonoClickSent = false;
+      }
       wineInstallButton.disabled = true;
       kakaoInstallButton.disabled = true;
       installNotice.textContent = `${label} 요청을 보내고 있습니다…`;
@@ -213,6 +260,7 @@
           : "설치 요청을 접수했습니다. 진행 상태를 확인하고 있습니다.";
         await refreshInstallStatus();
       } catch (error) {
+        if (path === "/v1/wine/install") wineAutoFlow = false;
         installNotice.textContent = error.message;
         await refreshInstallStatus();
       }
