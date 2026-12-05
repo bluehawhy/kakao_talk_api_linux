@@ -17,14 +17,14 @@ class InstallerFlowError(RuntimeError):
     """The visible installer state could not be safely advanced."""
 
 
-def _screen_text(desktop: DesktopControl) -> str:
+def _screen_text(desktop: DesktopControl, *, language: str = "kor+eng") -> str:
     png = desktop.screenshot_png()
     errors = False
     succeeded = False
     for page_mode in ("6", "11", "12"):
         try:
             result = subprocess.run(
-                ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode],
+                ["tesseract", "stdin", "stdout", "-l", language, "--psm", page_mode],
                 input=png,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -143,7 +143,7 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
         if "wine mono" not in title.casefold():
             raise InstallerFlowError("active window is not the Wine Mono installer")
 
-        screen_text = _screen_text(desktop)
+        screen_text = _screen_text(desktop, language="eng")
         normalized = re.sub(r"[^0-9a-z가-힣]", "", screen_text.casefold())
         body_recognized = (
             "winecouldnotfind" in normalized
@@ -162,6 +162,7 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
         result = desktop.click_named_button(
             window_title="Wine Mono",
             button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
+            ocr_language="eng",
             fallback_ratio=(0.86, 0.88),
             fallback_button_name="Install (Wine Mono dialog mouse fallback)",
         )
