@@ -25,7 +25,7 @@ curl http://127.0.0.1:8000/healthz
 curl -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" http://127.0.0.1:8000/v1/install
 ```
 
-설치 창은 자동으로 클릭하지 않습니다. `GET /v1/desktop/ocr`로 인식된 글자와 단어별 좌표를 확인하고, 좌표가 실제 버튼과 맞는지 확인한 뒤 별도 클릭 API를 호출합니다. OCR 조회는 읽기 전용이며 화면 크기와 활성 창 정보, PSM별 신뢰도를 반환합니다.
+웹 뷰어에서는 VNC 비밀번호 로그인 후 1시간 세션 토큰을 받고, OCR 인식·후보 선택·버튼 클릭 요청을 할 수 있습니다. 설치 창은 자동으로 클릭하지 않습니다. 웹에서 인식된 글자와 좌표를 확인하고 버튼을 직접 선택하면 API가 현재 화면에서도 같은 버튼이 확인되는지 재검증한 뒤 클릭합니다. OCR 조회 자체는 읽기 전용입니다. 아래 콘솔 호출은 웹 UI 대신 직접 점검할 때 사용할 수 있습니다.
 
 ```bash
 curl -sS -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
