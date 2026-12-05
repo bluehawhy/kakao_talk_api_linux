@@ -83,7 +83,35 @@ if ! kill -0 "$xvfb_pid" 2>/dev/null; then
   echo 'Virtual display failed to start.' >&2
   exit 1
 fi
-openbox >/dev/null 2>&1 &
+# Keep one Openbox workspace and disable the root-window wheel bindings that
+# switch workspaces when a noVNC user scrolls over the desktop background.
+openbox_config=/tmp/kakao-openbox-rc.xml
+cp /etc/xdg/openbox/rc.xml "$openbox_config"
+python - "$openbox_config" <<'PY'
+import sys
+import xml.etree.ElementTree as ET
+
+path = sys.argv[1]
+tree = ET.parse(path)
+root = tree.getroot()
+number = root.find("./desktops/number")
+if number is None:
+    raise SystemExit("Openbox configuration has no desktop count")
+number.text = "1"
+names = root.find("./desktops/names")
+if names is not None:
+    for name in list(names)[1:]:
+        names.remove(name)
+root_context = root.find("./mouse/context[@name='Root']")
+if root_context is not None:
+    for binding in list(root_context.findall("mousebind")):
+        actions = [binding.get("action", "")] + [action.get("name", "") for action in binding.findall("action")]
+        if binding.get("button") in {"Up", "Down"} and any(action.startswith("Desktop") for action in actions):
+            root_context.remove(binding)
+tree.write(path, encoding="UTF-8", xml_declaration=True)
+PY
+echo 'Openbox configured with one workspace and no root-window scroll switching.'
+openbox --config-file "$openbox_config" >/dev/null 2>&1 &
 wm_pid=$!
 # Run Fcitx in the same Xvfb session so VNC users can compose Korean input.
 if command -v dbus-launch >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; then
