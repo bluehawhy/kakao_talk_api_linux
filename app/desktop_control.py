@@ -169,6 +169,7 @@ class DesktopControl:
         window_title: str,
         button_names: tuple[str, ...],
         fallback_ratio: tuple[float, float] | None = None,
+        fallback_button_name: str | None = None,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
@@ -239,7 +240,7 @@ class DesktopControl:
                 self.click(x, y)
                 return {
                     "window_title": title,
-                    "button_name": "Install (Wine Mono bottom-right fallback)",
+                    "button_name": fallback_button_name or f"{button_names[0]} (position fallback)",
                     "confidence": 0.0,
                     "x": x,
                     "y": y,

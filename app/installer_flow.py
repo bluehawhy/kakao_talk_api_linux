@@ -52,6 +52,7 @@ def click_and_confirm(
     step: str,
     transition_timeout: float = 15.0,
     fallback_position: tuple[float, float] | None = None,
+    fallback_button_name: str | None = None,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
     before_window = desktop.active_window()
@@ -69,6 +70,7 @@ def click_and_confirm(
             window_title=window_title,
             button_names=button_names,
             fallback_ratio=fallback_position,
+            fallback_button_name=fallback_button_name,
         )
     except DesktopError as exc:
         _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
@@ -153,6 +155,30 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             return {
                 "action": "button_clicked",
                 "step": "license_consent",
+                "window_title": result["window_title"],
+                "button_name": result["button_name"],
+                "ocr_confidence": result["confidence"],
+                "next_window_title": result["next_window_title"],
+                "next_screen_changed": result["next_screen_changed"],
+            }
+
+        setup_warning = (
+            setup_window
+            and "current user only" in normalized_screen
+            and "click ok to continue" in normalized_screen
+        )
+        if setup_warning:
+            result = click_and_confirm(
+                desktop,
+                window_title=title,
+                button_names=("OK",),
+                step="kakao_setup_warning",
+                fallback_position=(0.51, 0.86),
+                fallback_button_name="OK (KakaoTalk warning position fallback)",
+            )
+            return {
+                "action": "button_clicked",
+                "step": "kakao_setup_warning",
                 "window_title": result["window_title"],
                 "button_name": result["button_name"],
                 "ocr_confidence": result["confidence"],
