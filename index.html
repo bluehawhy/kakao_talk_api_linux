@@ -10,123 +10,255 @@
     :root { color-scheme: dark; font-family: Inter, Pretendard, "Noto Sans KR", system-ui, sans-serif; }
     * { box-sizing: border-box; }
     body { margin: 0; min-height: 100vh; color: #eef2ff; background: radial-gradient(ellipse at top, #222b45 0, #10131b 55%); }
-    main { width: min(1180px, calc(100% - 32px)); margin: 0 auto; padding: 42px 0 28px; }
-    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 22px; }
+    main { width: min(1180px, calc(100% - 32px)); margin: 0 auto; padding: 32px 0 28px; }
+    header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 20px; }
     h1 { margin: 0; font-size: clamp(24px, 4vw, 34px); letter-spacing: -.04em; }
-    .subtitle { color: #a8b1c7; margin: 9px 0 0; }
+    h2 { margin: 0; font-size: 17px; }
+    .subtitle { color: #a8b1c7; margin: 8px 0 0; }
     .status { border: 1px solid #39425a; border-radius: 999px; padding: 8px 12px; font-size: 13px; color: #cbd5e1; white-space: nowrap; }
     .status::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: #64748b; }
     .status[data-kind="ready"]::before { background: #4ade80; }
     .status[data-kind="wait"]::before { background: #fbbf24; }
     .status[data-kind="error"]::before { background: #fb7185; }
-    .card { overflow: hidden; border: 1px solid #30394d; border-radius: 18px; background: #171c28; box-shadow: 0 24px 80px #0005; }
+    .card { overflow: hidden; border: 1px solid #30394d; border-radius: 18px; background: #171c28; box-shadow: 0 24px 80px #0005; margin-bottom: 16px; }
     .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 13px 16px; border-bottom: 1px solid #30394d; }
-    .toolbar strong { font-size: 14px; }
-    button { border: 1px solid #47536c; border-radius: 9px; padding: 8px 12px; color: #eef2ff; background: #252d3d; cursor: pointer; }
+    button, input, select { border: 1px solid #47536c; border-radius: 9px; padding: 9px 12px; color: #eef2ff; background: #252d3d; font: inherit; }
+    button { cursor: pointer; }
     button:hover { background: #303b50; }
-    .screen { position: relative; min-height: 300px; aspect-ratio: 16 / 10; background: #090b10; }
-    iframe { width: 100%; height: 100%; min-height: 300px; border: 0; position: absolute; inset: 0; background: #090b10; }
-    .message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
-    .message[hidden] { display: none; }
-    .message span { color: #9aa6bd; font-size: 14px; }
-    footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 16px 2px 0; }
-    @media (max-width: 620px) {
-      main { width: min(100% - 20px, 1180px); padding-top: 24px; }
-      header { display: block; }
-      .status { display: inline-block; margin-top: 16px; }
-      .screen, iframe { min-height: 58vh; }
-      .screen { aspect-ratio: auto; }
-    }
+    button:disabled { cursor: not-allowed; opacity: .5; }
+    input { min-width: 0; }
+    .login { padding: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .login label { color: #cbd5e1; font-size: 14px; }
+    .login input { flex: 1 1 220px; }
+    .hint { color: #9aa6bd; font-size: 13px; line-height: 1.5; margin: 0 16px 16px; }
+    .screen { position: relative; min-height: 360px; height: min(64vh, 720px); background: #090b10; }
+    iframe { width: 100%; height: 100%; border: 0; position: absolute; inset: 0; background: #090b10; }
+    .screen-message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
+    .screen-message[hidden] { display: none; }
+    .screen-message span { color: #9aa6bd; font-size: 14px; }
+    .tools { padding: 16px; }
+    .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
+    .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .ocr-summary { color:#9aa6bd; font-size:13px; margin:12px 0; }
+    .ocr-lines { display:flex; flex-wrap:wrap; gap:8px; }
+    .ocr-word { border:1px solid #39445d; background:#202738; padding:7px 9px; border-radius:8px; text-align:left; }
+    .ocr-word[aria-pressed="true"] { border-color:#60a5fa; background:#183354; }
+    .ocr-word small { color:#9aa6bd; display:block; font-size:11px; margin-top:3px; }
+    .empty { color:#9aa6bd; font-size:14px; padding:8px 0; }
+    .notice { color:#cbd5e1; font-size:13px; min-height:20px; }
+    footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
+    @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
   </style>
 </head>
 <body>
   <main>
     <header>
-      <div>
-        <h1>카카오톡 가상 데스크톱</h1>
-        <p class="subtitle">컨테이너에서 실행 중인 화면을 확인합니다.</p>
-      </div>
+      <div><h1>카카오톡 가상 데스크톱</h1><p class="subtitle">화면을 보고 OCR 텍스트와 버튼 위치를 확인합니다.</p></div>
       <div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div>
     </header>
+    <section class="card" id="login-card" aria-label="가상 데스크톱 로그인">
+      <div class="toolbar"><strong>1시간 세션 로그인</strong></div>
+      <form class="login" id="login-form">
+        <label for="vnc-password">가상 화면 비밀번호</label>
+        <input id="vnc-password" type="password" autocomplete="current-password" required maxlength="128" placeholder="noVNC 비밀번호">
+        <button type="submit" id="login-button">로그인</button>
+        <button type="button" id="logout-button" hidden>로그아웃</button>
+        <button type="button" id="fullscreen">전체 화면</button>
+      </form>
+      <p class="hint">비밀번호는 서버에서 확인한 뒤 브라우저에 저장하지 않습니다. 발급된 세션은 이 탭에서 최대 1시간 유지됩니다.</p>
+    </section>
     <section class="card" aria-label="가상 데스크톱 화면">
-      <div class="toolbar">
-        <strong>화면 보기</strong>
-        <button id="fullscreen" type="button">전체 화면</button>
-      </div>
+      <div class="toolbar"><strong>화면 보기</strong><span id="expiry-label" class="notice"></span></div>
       <div id="screen" class="screen">
-        <div id="message" class="message">
-          <strong id="message-title">화면 상태를 확인하고 있어요.</strong>
-          <span id="message-detail">잠시만 기다려주세요.</span>
-        </div>
+        <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
       </div>
     </section>
-    <footer>
-      화면 연결 시 noVNC가 요청하는 비밀번호를 입력하세요. 비밀번호는 서버의 가상 화면 연결용이며 카카오 계정 비밀번호와 다릅니다.
-    </footer>
+    <section class="card tools" aria-label="OCR 및 버튼 선택">
+      <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
+        <label for="psm">인식 방식</label><select id="psm"><option value="6">일반 문단 (PSM 6)</option><option value="11">버튼·흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
+        <button id="ocr-button" type="button" disabled>OCR 인식</button><button id="click-button" type="button" disabled>선택한 버튼 클릭</button>
+      </div></div>
+      <p id="ocr-summary" class="ocr-summary">로그인하면 OCR 인식 버튼을 사용할 수 있습니다.</p>
+      <div id="ocr-lines" class="ocr-lines"><span class="empty">아직 OCR 결과가 없습니다.</span></div>
+      <p id="ocr-notice" class="notice" role="status" aria-live="polite"></p>
+    </section>
+    <footer>OCR 인식은 텍스트와 좌표만 표시합니다. 마우스 클릭은 인식된 지원 버튼을 직접 선택하고 실행할 때만 전달됩니다.</footer>
   </main>
   <script>
-    // Public API deployment and the dashboard's project URL path.
     const apiBase = "https://api.bluewaikiki.top/kakao_talk";
+    const apiOrigin = new URL(apiBase).origin;
     const statusNode = document.getElementById("status");
-    const message = document.getElementById("message");
-    const title = document.getElementById("message-title");
-    const detail = document.getElementById("message-detail");
-    let frame;
+    const message = document.getElementById("screen-message");
+    const messageTitle = document.getElementById("message-title");
+    const messageDetail = document.getElementById("message-detail");
+    const passwordInput = document.getElementById("vnc-password");
+    const loginButton = document.getElementById("login-button");
+    const logoutButton = document.getElementById("logout-button");
+    const expiryLabel = document.getElementById("expiry-label");
+    const ocrButton = document.getElementById("ocr-button");
+    const clickButton = document.getElementById("click-button");
+    const ocrSummary = document.getElementById("ocr-summary");
+    const ocrLines = document.getElementById("ocr-lines");
+    const ocrNotice = document.getElementById("ocr-notice");
+    let frame = null;
+    let token = "";
+    let selectedWord = null;
+    let latestOcr = null;
+    let expiryTimer = null;
 
-    function show(kind, label, heading, description) {
-      statusNode.dataset.kind = kind;
-      statusNode.textContent = label;
-      title.textContent = heading;
-      detail.textContent = description;
-      message.hidden = false;
+    function status(kind, label) { statusNode.dataset.kind = kind; statusNode.textContent = label; }
+    function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
+    function setSession(value, expiresAt) {
+      token = value;
+      sessionStorage.setItem("kakaoViewerToken", value);
+      sessionStorage.setItem("kakaoViewerExpiresAt", String(expiresAt));
+      logoutButton.hidden = false;
+      ocrButton.disabled = false;
+      expiryLabel.textContent = "세션 만료: " + new Date(expiresAt * 1000).toLocaleTimeString("ko-KR");
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(expireSession, Math.max(0, expiresAt * 1000 - Date.now()));
+      connectViewer();
     }
-
-    async function refresh() {
-      try {
-        const response = await fetch(apiBase + "/v1/desktop/viewer-status", { cache: "no-store" });
-        if (!response.ok) throw new Error("API " + response.status);
-        const state = await response.json();
-
-        if (!state.enabled) {
-          show("wait", "화면 꺼짐", "가상 화면이 꺼져 있습니다.", "서버 설정에서 화면을 켜고 컨테이너를 재시작하세요.");
-          return;
-        }
-        if (state.state === "password_required") {
-          show("wait", "비밀번호 설정 필요", "화면 연결 비밀번호가 필요합니다.", "서버에서 가상 화면 비밀번호를 먼저 설정한 뒤 새로고침하세요.");
-          return;
-        }
-        if (state.state !== "enabled") {
-          const installing = ["initializing", "downloading_installer", "installing", "launching"].includes(state.runtime);
-          show("wait", installing ? "초기화 중" : "화면 준비 중",
-            installing ? "카카오톡 실행 환경을 준비하고 있습니다." : "가상 화면 뷰어를 준비하고 있습니다.",
-            "준비가 끝나면 이 페이지를 새로고침하세요.");
-          return;
-        }
-        statusNode.dataset.kind = "ready";
-        statusNode.textContent = "화면 연결 가능";
-        message.hidden = true;
-        if (!frame) {
-          const apiPath = "kakao_talk/viewer/websockify";
-          const viewer = apiBase + "/viewer/vnc.html?autoconnect=true&resize=scale&path=" + encodeURIComponent(apiPath);
-          frame = document.createElement("iframe");
-          frame.title = "카카오톡 가상 데스크톱";
-          frame.allow = "fullscreen";
-          frame.src = viewer;
-          document.getElementById("screen").appendChild(frame);
-        }
-      } catch (error) {
-        show("error", "API 연결 실패", "서버 상태를 가져오지 못했습니다.", "API 배포와 공개 주소를 확인한 뒤 다시 시도하세요.");
+    function clearSession() {
+      token = "";
+      sessionStorage.removeItem("kakaoViewerToken");
+      sessionStorage.removeItem("kakaoViewerExpiresAt");
+      logoutButton.hidden = true;
+      ocrButton.disabled = true;
+      clickButton.disabled = true;
+      expiryLabel.textContent = "";
+      clearTimeout(expiryTimer);
+      if (frame) { frame.remove(); frame = null; }
+      screenMessage("로그인 후 화면을 연결합니다.", "가상 화면 비밀번호를 입력하세요.");
+      status("wait", "로그아웃");
+    }
+    async function expireSession() {
+      clearSession();
+      screenMessage("세션이 만료됐습니다.", "비밀번호를 다시 입력해 주세요.");
+    }
+    function connectViewer() {
+      if (!frame) {
+        frame = document.createElement("iframe");
+        frame.title = "카카오톡 가상 데스크톱";
+        frame.allow = "fullscreen";
+        frame.src = apiBase + "/viewer/managed.html";
+        frame.addEventListener("load", () => {
+          if (token) frame.contentWindow.postMessage({type:"kakao-viewer-session", token}, apiOrigin);
+        });
+        document.getElementById("screen").appendChild(frame);
+      } else {
+        frame.contentWindow.postMessage({type:"kakao-viewer-session", token}, apiOrigin);
+      }
+      message.hidden = true;
+      status("ready", "로그인됨 · 화면 연결 중");
+    }
+    async function api(path, options = {}) {
+      const response = await fetch(apiBase + path, {...options, cache:"no-store", headers:{...(options.headers || {}), Authorization:"Bearer " + token}});
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.detail?.code || data.detail?.message || "API " + response.status);
+      return data;
+    }
+    function supportedButton(text) {
+      const value = text.toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
+      return ["install","installi","install1","next","nextn","back","backb","cancel","cancelc","finish","ok","yes","no","설치","설치i","다음","다음n","뒤로","뒤로b","취소","취소c","마침","확인","예","아니오"].includes(value);
+    }
+    function renderOcr(page) {
+      latestOcr = page;
+      selectedWord = null;
+      clickButton.disabled = true;
+      ocrLines.replaceChildren();
+      const words = page.words || [];
+      ocrSummary.textContent = `PSM ${page.psm} · ${words.length}개 단어 · ${latestOcr.language || ""} · ${latestOcr.active_window?.title || "창 제목 없음"}`;
+      if (!words.length) { ocrLines.innerHTML = '<span class="empty">인식된 글자가 없습니다.</span>'; return; }
+      for (const word of words) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ocr-word";
+        button.setAttribute("aria-pressed", "false");
+        button.append(document.createTextNode(word.text));
+        const small = document.createElement("small");
+        small.textContent = `신뢰도 ${word.confidence}% · x${word.box.x}, y${word.box.y}, ${word.box.width}×${word.box.height}` + (supportedButton(word.text) ? " · 지원 버튼" : "");
+        button.append(small);
+        if (supportedButton(word.text)) button.addEventListener("click", () => {
+          document.querySelectorAll(".ocr-word[aria-pressed=true]").forEach(node => node.setAttribute("aria-pressed", "false"));
+          button.setAttribute("aria-pressed", "true");
+          selectedWord = {text:word.text, x:word.box.x + Math.floor(word.box.width / 2), y:word.box.y + Math.floor(word.box.height / 2)};
+          clickButton.disabled = false;
+          ocrNotice.textContent = `선택됨: “${word.text}” (${selectedWord.x}, ${selectedWord.y})`;
+        });
+        ocrLines.append(button);
       }
     }
-
+    document.getElementById("login-form").addEventListener("submit", async event => {
+      event.preventDefault();
+      loginButton.disabled = true;
+      status("wait", "로그인 확인 중");
+      try {
+        const response = await fetch(apiBase + "/v1/desktop/session", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({password:passwordInput.value}), cache:"no-store"});
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.detail?.code || "로그인 실패");
+        passwordInput.value = "";
+        setSession(data.session_token, data.expires_at);
+      } catch (error) { status("error", "로그인 실패"); screenMessage("로그인할 수 없습니다.", error.message); }
+      finally { loginButton.disabled = false; }
+    });
+    logoutButton.addEventListener("click", async () => {
+      try { await api("/v1/desktop/session/logout", {method:"POST"}); } catch (_) {}
+      clearSession();
+    });
+    ocrButton.addEventListener("click", async () => {
+      ocrButton.disabled = true;
+      ocrNotice.textContent = "화면을 인식하고 있습니다…";
+      try {
+        latestOcr = await api("/v1/desktop/ocr");
+        const mode = Number(document.getElementById("psm").value);
+        const page = latestOcr.ocr.find(item => item.psm === mode) || latestOcr.ocr[0];
+        renderOcr(page);
+        ocrNotice.textContent = page.words.length ? "파란색으로 표시된 지원 버튼을 선택할 수 있습니다." : "글자를 인식하지 못했습니다.";
+      } catch (error) { ocrNotice.textContent = error.message; if (/expired|session/i.test(error.message)) expireSession(); }
+      finally { ocrButton.disabled = !token; }
+    });
+    clickButton.addEventListener("click", async () => {
+      if (!selectedWord) return;
+      clickButton.disabled = true;
+      ocrNotice.textContent = "선택한 버튼이 현재 화면에도 있는지 다시 확인하고 있습니다…";
+      try {
+        const result = await api("/v1/desktop/click", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(selectedWord)});
+        ocrNotice.textContent = `클릭 전달됨: ${result.button_text} · (${result.x}, ${result.y})`;
+        selectedWord = null;
+      } catch (error) { ocrNotice.textContent = error.message; }
+      finally { clickButton.disabled = !selectedWord; }
+    });
     document.getElementById("fullscreen").addEventListener("click", async () => {
       const screen = document.getElementById("screen");
-      try {
-        if (document.fullscreenElement) await document.exitFullscreen();
-        else await screen.requestFullscreen();
-      } catch (_) {}
+      try { if (document.fullscreenElement) await document.exitFullscreen(); else await screen.requestFullscreen(); } catch (_) {}
     });
-    refresh();
+    window.addEventListener("message", event => {
+      if (event.origin !== apiOrigin || event.source !== frame?.contentWindow || event.data?.type !== "kakao-viewer-state") return;
+      if (event.data.text.includes("연결 완료") || event.data.text.includes("비밀번호 입력 완료")) status("ready", "화면 연결됨 · 1시간 세션");
+      else if (event.data.text.includes("실패") || event.data.text.includes("만료")) status("error", event.data.text);
+    });
+    async function restoreSession() {
+      try {
+        const saved = sessionStorage.getItem("kakaoViewerToken");
+        const expiresAt = Number(sessionStorage.getItem("kakaoViewerExpiresAt"));
+        if (!saved || expiresAt * 1000 <= Date.now()) { clearSession(); return; }
+        token = saved;
+        const result = await api("/v1/desktop/session/validate");
+        setSession(saved, result.expires_at);
+      } catch (_) { clearSession(); }
+    }
+    async function refreshStatus() {
+      try {
+        const response = await fetch(apiBase + "/v1/desktop/viewer-status", {cache:"no-store"});
+        if (!response.ok) throw new Error();
+        const state = await response.json();
+        if (!state.enabled) { status("wait", "화면 꺼짐"); screenMessage("가상 화면이 꺼져 있습니다.", "서버 설정에서 화면을 켜세요."); }
+        else if (state.state !== "enabled") { status("wait", "화면 준비 중"); screenMessage("가상 화면을 준비하고 있습니다.", "잠시 후 다시 확인하세요."); }
+      } catch (_) { status("error", "API 연결 실패"); }
+    }
+    refreshStatus();
+    restoreSession();
   </script>
 </body>
 </html>
