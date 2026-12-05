@@ -36,7 +36,7 @@ app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redo
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://app.bluewaikiki.top"],
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
