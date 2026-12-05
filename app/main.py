@@ -337,7 +337,7 @@ def delete_wine_traces(authorization: str | None = Header(default=None)) -> dict
 async def start_wine_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Start Wine environment setup; KakaoTalk installation is separate."""
     global restart_pending
-    authorize(authorization)
+    authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
     if restart_pending:
@@ -368,7 +368,7 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
 @app.post("/v1/kakao/install", status_code=202)
 def start_kakao_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Continue with KakaoTalk only after Wine is ready."""
-    authorize(authorization)
+    authorize_viewer_session(authorization)
     if read_install_mode() != "wine_ready":
         raise HTTPException(
             status_code=409,
