@@ -127,11 +127,13 @@ class DesktopControl:
             width, height = map(int, _run("xdotool", "getdisplaygeometry").split())
             window = self.active_window()
             geometry = self.window_geometry(int(window["id"]))
+            title = str(window.get("title", "")).casefold()
+            language = "eng" if "wine mono" in title else "kor+eng"
             page_results: list[dict[str, object]] = []
             for page_mode in ("6", "11", "12"):
                 try:
                     result = subprocess.run(
-                        ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode,
+                        ["tesseract", "stdin", "stdout", "-l", language, "--psm", page_mode,
                          "-c", "user_defined_dpi=300", "tsv"],
                         input=png,
                         stdout=subprocess.PIPE,
@@ -177,6 +179,7 @@ class DesktopControl:
                 "screen": {"width": width, "height": height},
                 "active_window": window,
                 "window_geometry": geometry,
+                "language": language,
                 "ocr": page_results,
             }
 
@@ -230,6 +233,7 @@ class DesktopControl:
         *,
         window_title: str,
         button_names: tuple[str, ...],
+        ocr_language: str = "kor+eng",
         fallback_ratio: tuple[float, float] | None = None,
         fallback_button_name: str | None = None,
     ) -> dict[str, object]:
@@ -256,7 +260,7 @@ class DesktopControl:
                 try:
                     result = subprocess.run(
                     [
-                        "tesseract", "stdin", "stdout", "-l", "kor+eng",
+                        "tesseract", "stdin", "stdout", "-l", ocr_language,
                         "--psm", page_mode, "-c", "user_defined_dpi=300", "tsv",
                     ],
                         input=png,
