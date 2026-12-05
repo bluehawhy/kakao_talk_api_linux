@@ -19,7 +19,9 @@ import time
 from typing import Iterator
 from uuid import uuid4
 
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image
+
+from app.screen_ocr import recognize_dialog
 
 _LOCK_PATH = Path("/tmp/kakao-desktop-control.lock")
 _THREAD_LOCK = threading.RLock()
@@ -122,106 +124,43 @@ class DesktopControl:
             return data
 
     def recognize_screen(self) -> dict[str, object]:
-        """OCR the active window enlarged, returning word boxes in screen coordinates."""
-        with desktop_transaction(timeout=45.0):
-            png = _run("scrot", "-", timeout=10.0)
-            if not png.startswith(b"\x89PNG\r\n\x1a\n"):
-                raise DesktopError("screen capture did not return PNG data")
-            width, height = map(int, _run("xdotool", "getdisplaygeometry").split())
+        """Read window text and keep word boxes in virtual screen coordinates."""
+        with desktop_transaction(timeout=8.0):
             window = self.active_window()
             geometry = self.window_geometry(int(window["id"]))
-            title = str(window.get("title", "")).casefold()
-            language = "eng" if "wine mono" in title else "kor+eng"
-            try:
-                screen_image = Image.open(BytesIO(png)).convert("L")
+            png = self.screenshot_png()
+
+        title = str(window.get("title", ""))
+        language = "eng" if "wine mono" in title.casefold() else "kor+eng"
+        try:
+            with Image.open(BytesIO(png)) as image:
+                width, height = image.size
                 left = max(0, geometry["x"])
                 top = max(0, geometry["y"])
-                right = min(screen_image.width, geometry["x"] + geometry["width"])
-                bottom = min(screen_image.height, geometry["y"] + geometry["height"])
+                right = min(width, geometry["x"] + geometry["width"])
+                bottom = min(height, geometry["y"] + geometry["height"])
                 if right <= left or bottom <= top:
-                    left, top, right, bottom = 0, 0, screen_image.width, screen_image.height
-                crop = screen_image.crop((left, top, right, bottom))
-                scale = min(3.0, max(1.0, 900.0 / max(1, crop.height)))
-                resized = crop.resize(
-                    (max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
-                    Image.Resampling.LANCZOS,
-                )
-                enhanced = ImageOps.autocontrast(resized).filter(
-                    ImageFilter.UnsharpMask(radius=1.5, percent=140, threshold=3)
-                )
-                scaled_png = BytesIO()
-                enhanced.save(scaled_png, format="PNG")
-                ocr_image = scaled_png.getvalue()
-                scale_x = enhanced.width / crop.width
-                scale_y = enhanced.height / crop.height
-            except (OSError, ValueError) as exc:
-                raise DesktopError("could not prepare active window for OCR") from exc
+                    left, top, right, bottom = 0, 0, width, height
+                crop = image.crop((left, top, right, bottom)).convert("RGB")
+            pages, selected, scale = recognize_dialog(
+                crop, origin=(left, top), language=language, window_title=title,
+            )
+        except (OSError, ValueError) as exc:
+            raise DesktopError("screen OCR could not complete") from exc
 
-            page_results: list[dict[str, object]] = []
-            for page_mode in ("6", "11", "12"):
-                try:
-                    result = subprocess.run(
-                        ["tesseract", "stdin", "stdout", "-l", language, "--psm", page_mode,
-                         "-c", "user_defined_dpi=300", "-c", "preserve_interword_spaces=1", "tsv"],
-                        input=ocr_image,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        timeout=20.0,
-                        check=False,
-                    )
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise DesktopError("screen OCR could not complete") from exc
-                if result.returncode:
-                    error = result.stderr.decode("utf-8", errors="replace")[-500:]
-                    raise DesktopError(f"screen OCR failed in PSM {page_mode}: {error.strip()}")
-
-                words: list[dict[str, object]] = []
-                lines: dict[tuple[str, str, str, str], list[str]] = {}
-                for row in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
-                    fields = row.split("\t", 11)
-                    if len(fields) != 12 or fields[0] != "5":
-                        continue
-                    try:
-                        word_left, word_top, word_width, word_height = map(int, fields[6:10])
-                        confidence = float(fields[10])
-                    except ValueError:
-                        continue
-                    text = fields[11].strip()
-                    if not text:
-                        continue
-                    box_left = left + round(word_left / scale_x)
-                    box_top = top + round(word_top / scale_y)
-                    box_width = max(1, round(word_width / scale_x))
-                    box_height = max(1, round(word_height / scale_y))
-                    words.append({
-                        "text": text,
-                        "confidence": round(confidence, 1),
-                        "box": {"x": box_left, "y": box_top, "width": box_width, "height": box_height},
-                    })
-                    lines.setdefault((fields[1], fields[2], fields[3], fields[4]), []).append(text)
-                page_results.append({
-                    "psm": int(page_mode),
-                    "text": "\n".join(" ".join(parts) for parts in lines.values()),
-                    "words": words,
-                    "word_count": len(words),
-                })
-
-            return {
-                "click_performed": False,
-                "screen": {"width": width, "height": height},
-                "active_window": window,
-                "window_geometry": geometry,
-                "language": language,
-                "recognition_region": {
-                    "x": left,
-                    "y": top,
-                    "width": right - left,
-                    "height": bottom - top,
-                    "scale_x": round(scale_x, 2),
-                    "scale_y": round(scale_y, 2),
-                },
-                "ocr": page_results,
-            }
+        return {
+            "click_performed": False,
+            "screen": {"width": width, "height": height},
+            "active_window": window,
+            "window_geometry": geometry,
+            "language": selected["language"],
+            "ocr_selection": {"psm": selected["psm"], "quality_score": selected["quality_score"]},
+            "recognition_region": {
+                "x": left, "y": top, "width": right - left, "height": bottom - top,
+                "scale_x": round(scale[0], 2), "scale_y": round(scale[1], 2),
+            },
+            "ocr": pages,
+        }
 
     def active_window(self) -> dict[str, object]:
         with desktop_transaction():

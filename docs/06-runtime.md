@@ -39,7 +39,7 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
   http://127.0.0.1:8000/v1/install/wine-mono
 ```
 
-응답의 `click_dispatched`는 마우스 클릭 전송 결과이며 설치 완료를 보장하지 않습니다. `transition_verified`가 `false`이면 화면 전환 확인을 하지 않았다는 뜻입니다. 런타임 및 설치 단계를 다시 조회하세요. 한국어·영어 Tesseract OCR이 설치된 이미지가 필요합니다. API의 오류 응답과 설치 로그를 함께 보면 실패한 단계와 이유를 구분할 수 있습니다.
+응답의 `click_dispatched`는 마우스 클릭 전송 결과이며 설치 완료를 보장하지 않습니다. `transition_verified`가 `false`이면 화면 전환 확인을 하지 않았다는 뜻입니다. 런타임 및 설치 단계를 다시 조회하세요. 화면 OCR에는 한국어·영어 Tesseract가 필요합니다. 웹에서 줄 단위 인식 결과와 전체 창 인식 결과를 선택하고, 전체 문장과 단어별 좌표를 확인할 수 있습니다. API의 오류 응답과 설치 로그를 함께 보면 실패한 단계와 이유를 구분할 수 있습니다.
 
 ## 실행 시도
 

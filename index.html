@@ -40,6 +40,7 @@
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
     .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
     .ocr-summary { color:#9aa6bd; font-size:13px; margin:12px 0; }
+    .ocr-full-text { white-space:pre-wrap; overflow-wrap:anywhere; padding:12px; border:1px solid #30394d; border-radius:10px; background:#111722; color:#eef2ff; font:14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; min-height:48px; }
     .ocr-lines { display:flex; flex-wrap:wrap; gap:8px; }
     .ocr-word { border:1px solid #39445d; background:#202738; padding:7px 9px; border-radius:8px; text-align:left; }
     .ocr-word[aria-pressed="true"] { border-color:#60a5fa; background:#183354; }
@@ -86,10 +87,11 @@
     </section>
     <section class="card tools" aria-label="OCR 및 버튼 선택">
       <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
-        <label for="psm">인식 방식</label><select id="psm"><option value="6">일반 문단 (PSM 6)</option><option value="11">버튼·흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
+        <label for="psm">인식 방식</label><select id="psm"><option value="auto">자동 선택</option><option value="7">줄 단위 인식</option><option value="6">일반 문단 (PSM 6)</option><option value="11">흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
         <button id="ocr-button" type="button" disabled>OCR 인식</button><button id="click-button" type="button" disabled>선택한 버튼 클릭</button>
       </div></div>
       <p id="ocr-summary" class="ocr-summary">로그인하면 OCR 인식 버튼을 사용할 수 있습니다.</p>
+      <pre id="ocr-full-text" class="ocr-full-text" aria-label="인식한 전체 텍스트">아직 인식 결과가 없습니다.</pre>
       <div id="ocr-lines" class="ocr-lines"><span class="empty">아직 OCR 결과가 없습니다.</span></div>
       <p id="ocr-notice" class="notice" role="status" aria-live="polite"></p>
     </section>
@@ -114,6 +116,7 @@
     const installStatus = document.getElementById("install-status");
     const installNotice = document.getElementById("install-notice");
     const ocrSummary = document.getElementById("ocr-summary");
+    const ocrFullText = document.getElementById("ocr-full-text");
     const ocrLines = document.getElementById("ocr-lines");
     const ocrNotice = document.getElementById("ocr-notice");
     let frame = null;
@@ -223,9 +226,11 @@
       clickButton.disabled = true;
       ocrLines.replaceChildren();
       const words = page.words || [];
+      ocrFullText.textContent = page.text || "인식된 전체 문장이 없습니다.";
       const region = latestOcr?.recognition_region;
-      const scaleLabel = region ? ` · 활성 창 ${region.scale_x}× 확대` : "";
-      ocrSummary.textContent = `PSM ${page.psm} · ${words.length}개 단어 · ${latestOcr?.language || ""}${scaleLabel} · ${latestOcr?.active_window?.title || "창 제목 없음"}`;
+      const scaleLabel = region && page.psm !== 7 ? ` · 활성 창 ${region.scale_x}× 확대` : "";
+      const modeLabel = page.psm === 7 ? "줄 단위 인식" : `PSM ${page.psm}`;
+      ocrSummary.textContent = `${modeLabel} · ${words.length}개 단어 · ${page.language || latestOcr?.language || ""} · 신뢰도 ${page.mean_confidence ?? "-"}${scaleLabel} · ${latestOcr?.active_window?.title || "창 제목 없음"}`;
       if (!words.length) { ocrLines.innerHTML = '<span class="empty">인식된 글자가 없습니다.</span>'; return; }
       for (const word of words) {
         const button = document.createElement("button");
@@ -268,10 +273,14 @@
       ocrNotice.textContent = "화면을 인식하고 있습니다…";
       try {
         latestOcr = await api("/v1/desktop/ocr");
-        const mode = Number(document.getElementById("psm").value);
-        const page = latestOcr.ocr.find(item => item.psm === mode) || latestOcr.ocr[0];
+        const mode = document.getElementById("psm").value;
+        const automatic = latestOcr.ocr.find(item => item.psm === latestOcr.ocr_selection?.psm) || latestOcr.ocr[0];
+        const manual = latestOcr.ocr.find(item => item.psm === Number(mode));
+        const page = manual || automatic;
         renderOcr(page);
-        ocrNotice.textContent = page.words.length ? "파란색으로 표시된 지원 버튼을 선택할 수 있습니다." : "글자를 인식하지 못했습니다.";
+        ocrNotice.textContent = mode !== "auto" && !manual
+          ? "이 화면에서 선택한 방식의 결과를 얻지 못해 자동 인식 결과를 표시합니다."
+          : page.words.length ? "" : "글자를 인식하지 못했습니다.";
       } catch (error) { ocrNotice.textContent = error.message; if (/expired|session/i.test(error.message)) expireSession(); }
       finally { ocrButton.disabled = !token; }
     });
