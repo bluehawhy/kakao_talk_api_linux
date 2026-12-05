@@ -1,0 +1,341 @@
+"""Tesseract profiles for dialog text and word coordinates."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from io import BytesIO
+import os
+import re
+from statistics import median
+import subprocess
+import time
+
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps
+
+
+@dataclass(frozen=True)
+class Word:
+    text: str
+    confidence: float
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def as_dict(self) -> dict:
+        return {
+            "text": self.text, "confidence": round(self.confidence, 1),
+            "box": {"x": self.x, "y": self.y, "width": self.width, "height": self.height},
+        }
+
+
+def _read(image, *, language, psm, origin, scale, border, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0.1:
+        return None
+    png = BytesIO()
+    ImageOps.expand(image, border=border, fill=255).save(png, format="PNG")
+    try:
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", language, "--psm", str(psm),
+             "--dpi", "300", "tsv"],
+            input=png.getvalue(), capture_output=True, check=False,
+            timeout=min(4.0, remaining), env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    if result.returncode:
+        return None
+
+    rows = {}
+    for row in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
+        fields = row.split("\t", 11)
+        if len(fields) != 12 or fields[0] != "5" or not fields[11].strip():
+            continue
+        try:
+            x, y, width, height = map(int, fields[6:10])
+            confidence = float(fields[10])
+        except ValueError:
+            continue
+        if confidence < 0 or min(width, height) <= 0:
+            continue
+        rx = max(0, x - border)
+        ry = max(0, y - border)
+        right = min(image.width, x + width - border)
+        bottom = min(image.height, y + height - border)
+        if right <= rx or bottom <= ry:
+            continue
+        x0 = round(rx / scale[0])
+        y0 = round(ry / scale[1])
+        word = Word(fields[11].strip(), confidence, origin[0] + x0, origin[1] + y0,
+                    max(1, round(right / scale[0]) - x0), max(1, round(bottom / scale[1]) - y0))
+        rows.setdefault(tuple(fields[1:5]), []).append(word)
+    return list(rows.values())
+
+
+def _letters(word):
+    return sum(char.isalnum() for char in word.text)
+
+
+def _quality(words):
+    if not words:
+        return 0.0
+    weights = [max(1, _letters(word)) for word in words]
+    average = sum(word.confidence * weight for word, weight in zip(words, weights)) / sum(weights)
+    noise = sum(not _letters(word) for word in words)
+    return average - 25 * noise / len(words)
+
+
+def _page(psm, language, preprocessing, rows):
+    words = [word for row in rows for word in row]
+    average = sum(word.confidence for word in words) / len(words) if words else 0
+    return {
+        "psm": psm, "language": language, "preprocessing": preprocessing,
+        "word_count": len(words), "words": [word.as_dict() for word in words],
+        "text": _page_text(rows),
+        "mean_confidence": round(average, 1), "quality_score": round(_quality(words), 1),
+    }
+
+
+def _page_text(rows):
+    lines = []
+    previous = None
+    for row in rows:
+        top = min(word.y for word in row)
+        bottom = max(word.y + word.height for word in row)
+        if previous and top - previous[0] > 0.75 * max(previous[1], bottom - top):
+            lines.append("")
+        lines.append(" ".join(word.text for word in row))
+        previous = bottom, bottom - top
+    return "\n".join(lines)
+
+
+def _spans(projection, gap=0):
+    spans = []
+    for index, present in enumerate(projection):
+        if not present:
+            continue
+        if spans and index - spans[-1][1] <= gap:
+            spans[-1] = spans[-1][0], index + 1
+        else:
+            spans.append((index, index + 1))
+    return spans
+
+
+def _local_dark(gray, radius):
+    background = gray.filter(ImageFilter.MaxFilter(radius)).filter(ImageFilter.MinFilter(radius))
+    return ImageChops.subtract(background, gray)
+
+
+def _text_mask(gray):
+    """Keep character-sized marks for layout. The OCR pass still uses the original pixels."""
+    mask = _local_dark(gray, 11).point(lambda pixel: 255 if pixel >= 42 else 0)
+    draw = ImageDraw.Draw(mask)
+    for vertical, source in ((False, mask.copy()), (True, mask.transpose(Image.Transpose.TRANSPOSE))):
+        data = source.tobytes()
+        for row in range(source.height):
+            pixels = data[row * source.width : (row + 1) * source.width]
+            for run in re.finditer(rb"\xff{45,}", pixels):
+                a, b = run.start(), run.end() - 1
+                draw.line((row, a, row, b) if vertical else (a, row, b, row), fill=0)
+
+    width, height = mask.size
+    pending = bytearray(mask.tobytes())
+    clean = Image.new("L", mask.size)
+    draw = ImageDraw.Draw(clean)
+    for start in range(len(pending)):
+        if not pending[start]:
+            continue
+        queue = [start]
+        pending[start] = 0
+        component = []
+        while queue:
+            y, x = divmod(queue.pop(), width)
+            component.append((x, y))
+            for ny in range(max(0, y - 1), min(height, y + 2)):
+                for nx in range(max(0, x - 1), min(width, x + 2)):
+                    neighbor = ny * width + nx
+                    if pending[neighbor]:
+                        pending[neighbor] = 0
+                        queue.append(neighbor)
+        xs, ys = zip(*component)
+        if len(component) >= 5 and 4 <= max(ys) - min(ys) <= 40 and max(xs) - min(xs) <= 65:
+            draw.point(component, fill=255)
+    return clean
+
+
+def _line_regions(gray):
+    width, height = gray.size
+    # Leave a small margin inside the window frame.
+    inset = min(6, width // 10, height // 10)
+    interior = gray.crop((inset, inset, width - inset, height - inset))
+    mask = _text_mask(interior)
+    row_spans = _spans(mask.getprojection()[1], gap=1)
+    regions = []
+    for top, bottom in row_spans:
+        row = mask.crop((0, top, mask.width, bottom))
+        gap = max(16, min(28, bottom - top))
+        for left, right in _spans(row.getprojection()[0], gap=gap):
+            if right - left < 6:
+                continue
+            bounds = row.crop((left, 0, right, row.height)).getbbox()
+            regions.append((
+                max(0, left + inset - 6), max(0, top + bounds[1] + inset - 2),
+                min(width, right + inset + 7), min(height, top + bounds[3] + inset + 3),
+            ))
+    return regions
+
+
+def _colored_span(image):
+    """Find a long colored run inside a line, such as a styled hyperlink."""
+    red, green, blue = image.split()
+    darkest = ImageChops.darker(red, ImageChops.darker(green, blue))
+    lightest = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    chroma = ImageChops.subtract(lightest, darkest)
+    box = chroma.point(lambda pixel: 255 if pixel >= 28 else 0).getbbox()
+    if not box:
+        return None
+    left, top, right, bottom = box
+    if right - left < 36 or right - left > image.width * 0.9:
+        return None
+    # Use the strongest channel contrast in the colored run.
+    bands = (red, green, blue)
+    foreground = max(
+        (ImageChops.subtract(a, b) for a in bands for b in bands if a is not b),
+        key=lambda channel: sum(channel.crop(box).histogram()[36:]),
+    )
+    return (
+        max(0, left - 5), max(0, top - 1),
+        min(image.width, right + 3), min(image.height, bottom + 1),
+    ), ImageOps.invert(foreground.point(lambda pixel: min(255, pixel * 2)))
+
+
+def _url_word(words):
+    text = "".join(word.text for word in words)
+    if not re.fullmatch(r"https?://[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?:[/?#][A-Za-z0-9/?#._~%:@!$&'()*+,;=\[\]-]*)?", text):
+        return None
+    x, y = min(word.x for word in words), min(word.y for word in words)
+    right = max(word.x + word.width for word in words)
+    bottom = max(word.y + word.height for word in words)
+    return Word(text, min(word.confidence for word in words), x, y, right - x, bottom - y)
+
+
+def _line_words(rgb, rect, *, origin, language, deadline):
+    left, top, right, bottom = rect
+    region = rgb.crop(rect)
+    gray = region.convert("L")
+    zoom = 3
+    offset = origin[0] + left, origin[1] + top
+    enlarged = gray.resize((gray.width * zoom, gray.height * zoom), Image.Resampling.LANCZOS)
+
+    def read(image, position=offset, scale=zoom):
+        rows = _read(
+            image, language=language, psm=7, origin=position, scale=(scale, scale),
+            border=20, deadline=deadline,
+        )
+        return [word for row in (rows or []) for word in row]
+
+    original = read(enlarged)
+    thirds = (gray.crop((0, 0, max(1, gray.width // 4), gray.height)),
+              gray.crop((gray.width * 3 // 4, 0, gray.width, gray.height)))
+    background = sum(median(edge.getdata()) for edge in thirds) / 2
+    # Window title bars can have a medium-bright background with white text.
+    red, green, blue = region.split()
+    colored_background = median(ImageChops.subtract(blue, red).getdata()) > 25
+    inverted = background < 155 or colored_background
+    contrast = ImageOps.invert(enlarged) if inverted else enlarged
+    contrast = ImageOps.invert(_local_dark(contrast, 15).point(lambda pixel: min(255, pixel * 2)))
+    enhanced = read(contrast)
+    words = enhanced if enhanced and _quality(enhanced) >= _quality(original) - 2 else original
+    if not words or not any(_letters(word) for word in words):
+        return []
+    if _quality(words) < 30 and len(words) < 2:
+        return []
+    if not inverted and any(word.text.startswith(("http", "//")) for word in words):
+        row = rgb.crop((0, top, rgb.width, bottom))
+        colored = _colored_span(row)
+        if colored:
+            box, chroma = colored
+            a, b, c, d = box
+            if a < right and c > left:
+                span = chroma.crop(box).resize(((c - a) * 2, (d - b) * 2), Image.Resampling.LANCZOS)
+                url = _url_word(read(span, position=(origin[0] + a, offset[1] + b), scale=2))
+                if url:
+                    x1, x2 = origin[0] + a, origin[0] + c
+                    words = [word for word in words if not x1 <= word.x + word.width / 2 <= x2] + [url]
+                    words.sort(key=lambda word: word.x)
+    return words
+
+
+def _reading_order(words):
+    """Group words at the same height and read each row from left to right."""
+    rows = []
+    for word in sorted(words, key=lambda item: item.y + item.height / 2):
+        center = word.y + word.height / 2
+        if rows:
+            previous = rows[-1]
+            anchor = median(item.y + item.height / 2 for item in previous)
+            typical_height = median(item.height for item in previous)
+            if abs(center - anchor) <= max(3, min(word.height, typical_height) * 0.55):
+                previous.append(word)
+                continue
+        rows.append([word])
+    return [sorted(row, key=lambda word: word.x) for row in rows]
+
+
+def _remove_title_icons(rows, title, window_top):
+    title_words = title.casefold().split()
+    if not rows or not title_words or min(word.y for word in rows[0]) - window_top > 28:
+        return rows
+    first = rows[0]
+    texts = [word.text.casefold() for word in first]
+    for start in range(len(first) - len(title_words) + 1):
+        end = start + len(title_words)
+        if texts[start:end] != title_words:
+            continue
+        gap = max(20, median(word.height for word in first[start:end]) * 1.5)
+        start_is_separate = start == 0 or first[start].x - first[start - 1].x - first[start - 1].width >= gap
+        end_is_separate = end == len(first) or first[end].x - first[end - 1].x - first[end - 1].width >= gap
+        if start_is_separate and end_is_separate:
+            return [first[start:end], *rows[1:]]
+    return rows
+
+
+def recognize_dialog(rgb, *, origin, language, window_title=""):
+    """Return line and full-window results under one time budget."""
+    deadline = time.monotonic() + 19
+    gray = rgb.convert("L")
+    zoom = min(3.0, max(1.0, 900 / gray.height))
+    resized = gray.resize((round(gray.width * zoom), round(gray.height * zoom)), Image.Resampling.LANCZOS)
+    scale = resized.width / gray.width, resized.height / gray.height
+    baseline = ImageOps.autocontrast(resized)
+    baseline_deadline = min(deadline, time.monotonic() + 7)
+    pages = []
+    for psm in (6, 11, 12):
+        rows = _read(baseline, language=language, psm=psm, origin=origin,
+                     scale=scale, border=20, deadline=baseline_deadline)
+        if rows is not None:
+            pages.append(_page(psm, language, "gray", rows))
+
+    if not pages:
+        raise ValueError("no Tesseract profile completed")
+    best = max(pages, key=lambda page: page["quality_score"])
+    # Large or dense windows retain the full-window profiles.
+    if gray.width * gray.height > 1_000_000 or time.monotonic() >= deadline:
+        return pages, best, scale
+    regions = _line_regions(gray)
+    if not 1 <= len(regions) <= 22:
+        return pages, best, scale
+    words = []
+    for rect in regions:
+        if time.monotonic() >= deadline - 0.1:
+            return pages, best, scale
+        words.extend(_line_words(rgb, rect, origin=origin, language=language, deadline=deadline))
+    rows = _remove_title_icons(_reading_order(words), window_title, origin[1])
+    line_page = _page(7, language, "lines", rows)
+    baseline_chars = max(sum(char.isalnum() for char in page["text"]) for page in pages)
+    pages.append(line_page)
+    line_chars = sum(char.isalnum() for char in line_page["text"])
+    if words and line_chars >= baseline_chars * 0.82 and line_page["quality_score"] >= best["quality_score"] - 2:
+        best = line_page
+    return pages, best, scale
