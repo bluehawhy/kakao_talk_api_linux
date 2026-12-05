@@ -115,6 +115,43 @@ def click_and_confirm(
     raise InstallerFlowError("button click was issued but the next installer screen was not observed")
 
 
+def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[str, object]:
+    """Dismiss only KakaoTalk's current-user warning; do not advance other pages."""
+    desktop = desktop or DesktopControl()
+    step = "kakao_setup_warning"
+    with desktop_transaction(timeout=45.0):
+        window = desktop.active_window()
+        title = str(window.get("title", ""))
+        normalized_title = title.casefold()
+        if "kakaotalk setup" not in normalized_title and "카카오톡 설치" not in title:
+            raise InstallerFlowError("active window is not the KakaoTalk setup warning")
+
+        screen_text = _screen_text(desktop)
+        normalized_screen = screen_text.casefold()
+        if "current user only" not in normalized_screen or "click ok to continue" not in normalized_screen:
+            raise InstallerFlowError("the KakaoTalk current-user warning is not visible")
+
+        _step_log(step, "recognized", window_title=title, screen_fingerprint=_page_fingerprint(screen_text))
+        result = click_and_confirm(
+            desktop,
+            window_title=title,
+            button_names=("OK",),
+            step=step,
+            fallback_position=(0.51, 0.86),
+            fallback_button_name="OK (KakaoTalk warning position fallback)",
+        )
+        return {
+            "action": "button_clicked",
+            "step": step,
+            "window_title": result["window_title"],
+            "button_name": result["button_name"],
+            "ocr_confidence": result["confidence"],
+            "next_window_title": result["next_window_title"],
+            "next_screen_changed": result["next_screen_changed"],
+            "next_screen_fingerprint": result["next_screen_fingerprint"],
+        }
+
+
 def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Advance one known installer page, failing closed on unknown windows.
 

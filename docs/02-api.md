@@ -1,6 +1,6 @@
 # API
 
-> 상태: 화면 설정과 상태 API만 초기 구현되었습니다. 카카오톡 자동화 API는 미구현이며 Docker 실환경 검증이 필요합니다.
+> 상태: 설치 상태 조회와 설치 화면 단계 조작 API가 구현되었습니다. 실제 설치기 화면에서 단계별 검증이 필요합니다.
 
 ## 제공할 기능
 
@@ -9,6 +9,7 @@
 | 서비스 연결 | 서비스 접근 및 실행 상태 확인 | 초기 구현 |
 | 설치 단계 조회 | 현재 단계 번호·이름 및 런타임 상태 조회 | 초기 구현 |
 | Wine Mono 설치 버튼 | 제목이 맞는 Wine Mono 창에서 ‘설치’ 버튼을 OCR로 찾아 클릭 | 초기 구현, 화면 확인 필요 |
+| 카카오톡 경고창 확인 | 현재 사용자 경고 화면에서만 `OK`를 눌러 다음 화면 변화 확인 | 초기 구현, 화면 확인 필요 |
 | 화면 설정 | 켜짐·꺼짐 조회 및 변경 후 Viewer Function만 재시작 | 초기 구현, Docker 실환경 검증 필요 |
 | 카카오톡 로그인 | 아이디·비밀번호 입력 후 모바일 인증 대기와 로그인 결과 반환 | 미구현, 실제 인증 절차 검증 필요 |
 | 채팅 목록 조회 | 오늘부터 3일 전까지 4개 날짜의 모든 종류의 방을 카카오톡 최신 표시 순서대로 반환 | 미구현, 목록과 날짜 판별 방식 검증 필요 |
@@ -46,6 +47,18 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 ```
 
 요청은 현재 활성 창 제목에 `Wine Mono`가 포함되고, 창 하단 오른쪽 버튼 영역에서 OCR로 `설치(I)` 또는 `Install(I)` 버튼을 인식했을 때만 클릭합니다. 창이나 버튼을 확인하지 못하면 `409 install_button_not_found`으로 중단합니다. 응답의 `button_clicked`은 클릭 동작이 실행됐다는 뜻이며 설치 완료를 보장하지 않습니다. 이어서 `GET /v1/install`과 `GET /healthz` 또는 컨테이너 로그에서 다음 단계를 확인합니다. 이 기능은 Docker 이미지에 한국어·영어 Tesseract OCR 패키지가 포함되어야 합니다.
+
+## 카카오톡 현재 사용자 경고 확인
+
+설치 중 `KakaoTalk installation is for the current user only` 및 `Click OK to continue the installation` 문구가 있는 경고창에서만 `OK`를 누르는 단일 단계 API입니다. 다른 설치 화면에서는 버튼을 누르지 않습니다. 요청 뒤 응답의 `next_screen_changed`와 화면을 확인하고, 다음 단계는 별도의 API 호출로 진행합니다.
+
+```bash
+curl -X POST \
+  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
+  http://127.0.0.1:8000/v1/install/confirm-kakao-warning
+```
+
+`GET /v1/install`의 단계가 `kakao_installation`이 아니면 `409 wrong_installation_step`, 지정된 경고창이나 문구가 보이지 않으면 `409 kakao_warning_not_confirmed`를 반환합니다. 클릭 결과가 확인되면 `button_clicked`, 실제로 다음 화면이 달라졌는지는 `next_screen_changed`로 구분합니다.
 
 ## 화면 설정 API
 
