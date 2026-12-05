@@ -105,10 +105,13 @@ def startup() -> None:
 
 async def auto_accept_wine_mono() -> None:
     """Click Install only when the active window is the Wine Mono dialog."""
+    clicked_for_current_dialog = False
     while True:
         try:
             progress = install_progress()
-            if progress["wine_mono_action_available"]:
+            if progress["stage"] != "wine_initialization":
+                clicked_for_current_dialog = False
+            elif not clicked_for_current_dialog:
                 desktop = DesktopControl()
                 window = await asyncio.to_thread(desktop.active_window)
                 if "wine mono" in str(window.get("title", "")).casefold():
@@ -118,7 +121,9 @@ async def auto_accept_wine_mono() -> None:
                         window_title="Wine Mono",
                         button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
                         step="wine_mono_auto",
+                        fallback_position=(0.86, 0.88),
                     )
+                    clicked_for_current_dialog = True
                     print(
                         "Wine Mono dialog accepted automatically: "
                         f"button={result['button_name']!r} "
@@ -436,6 +441,7 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
             window_title="Wine Mono",
             button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
             step="wine_mono",
+            fallback_position=(0.86, 0.88),
         )
     except DesktopError as exc:
         raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc

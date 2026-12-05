@@ -163,8 +163,14 @@ class DesktopControl:
                 raise ValueError("coordinates outside the virtual display")
             _run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "--repeat", str(count), "--delay", "100", str(button))
 
-    def click_named_button(self, *, window_title: str, button_names: tuple[str, ...]) -> dict[str, object]:
-        """Click OCR-detected text only in the named active window's button area."""
+    def click_named_button(
+        self,
+        *,
+        window_title: str,
+        button_names: tuple[str, ...],
+        fallback_ratio: tuple[float, float] | None = None,
+    ) -> dict[str, object]:
+        """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
             raise ValueError("window_title is required")
         if not button_names or any(not isinstance(name, str) or not name.strip() for name in button_names):
@@ -223,7 +229,21 @@ class DesktopControl:
                     break
 
             if not candidates:
-                raise DesktopError("named button was not found in the active window")
+                if fallback_ratio is None:
+                    raise DesktopError("named button was not found in the active window")
+                ratio_x, ratio_y = fallback_ratio
+                if not (0.5 <= ratio_x <= 0.98 and 0.6 <= ratio_y <= 0.98):
+                    raise ValueError("fallback button position is outside the safe button area")
+                x = geometry["x"] + round(geometry["width"] * ratio_x)
+                y = geometry["y"] + round(geometry["height"] * ratio_y)
+                self.click(x, y)
+                return {
+                    "window_title": title,
+                    "button_name": "Install (Wine Mono bottom-right fallback)",
+                    "confidence": 0.0,
+                    "x": x,
+                    "y": y,
+                }
             confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[0], item[1], item[2]))
             self.click(x, y)
             return {

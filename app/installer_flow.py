@@ -51,6 +51,7 @@ def click_and_confirm(
     button_names: tuple[str, ...],
     step: str,
     transition_timeout: float = 15.0,
+    fallback_position: tuple[float, float] | None = None,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
     before_window = desktop.active_window()
@@ -64,7 +65,11 @@ def click_and_confirm(
 
     _step_log(step, "button_search_started", accepted_names=button_names)
     try:
-        clicked = desktop.click_named_button(window_title=window_title, button_names=button_names)
+        clicked = desktop.click_named_button(
+            window_title=window_title,
+            button_names=button_names,
+            fallback_ratio=fallback_position,
+        )
     except DesktopError as exc:
         _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
         raise
