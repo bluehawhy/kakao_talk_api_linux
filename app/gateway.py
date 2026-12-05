@@ -44,6 +44,8 @@ async def strip_public_api_prefix(request: Request, call_next):
 
 
 def upstream_for(path: str) -> str:
+    if path in {"v1/desktop/ocr", "v1/desktop/click"}:
+        return DESKTOP_URL
     if path.startswith("v1/desktop"):
         return VIEWER_CONTROL_URL
     if path == "viewer" or path.startswith("viewer/"):
