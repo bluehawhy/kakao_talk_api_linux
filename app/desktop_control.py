@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+from io import BytesIO
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,8 @@ import threading
 import time
 from typing import Iterator
 from uuid import uuid4
+
+from PIL import Image, ImageFilter, ImageOps
 
 _LOCK_PATH = Path("/tmp/kakao-desktop-control.lock")
 _THREAD_LOCK = threading.RLock()
@@ -119,7 +122,7 @@ class DesktopControl:
             return data
 
     def recognize_screen(self) -> dict[str, object]:
-        """Return OCR text and word boxes for the current X11 screen; never clicks."""
+        """OCR the active window enlarged, returning word boxes in screen coordinates."""
         with desktop_transaction(timeout=45.0):
             png = _run("scrot", "-", timeout=10.0)
             if not png.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -129,13 +132,38 @@ class DesktopControl:
             geometry = self.window_geometry(int(window["id"]))
             title = str(window.get("title", "")).casefold()
             language = "eng" if "wine mono" in title else "kor+eng"
+            try:
+                screen_image = Image.open(BytesIO(png)).convert("L")
+                left = max(0, geometry["x"])
+                top = max(0, geometry["y"])
+                right = min(screen_image.width, geometry["x"] + geometry["width"])
+                bottom = min(screen_image.height, geometry["y"] + geometry["height"])
+                if right <= left or bottom <= top:
+                    left, top, right, bottom = 0, 0, screen_image.width, screen_image.height
+                crop = screen_image.crop((left, top, right, bottom))
+                scale = min(3.0, max(1.0, 900.0 / max(1, crop.height)))
+                resized = crop.resize(
+                    (max(1, round(crop.width * scale)), max(1, round(crop.height * scale))),
+                    Image.Resampling.LANCZOS,
+                )
+                enhanced = ImageOps.autocontrast(resized).filter(
+                    ImageFilter.UnsharpMask(radius=1.5, percent=140, threshold=3)
+                )
+                scaled_png = BytesIO()
+                enhanced.save(scaled_png, format="PNG")
+                ocr_image = scaled_png.getvalue()
+                scale_x = enhanced.width / crop.width
+                scale_y = enhanced.height / crop.height
+            except (OSError, ValueError) as exc:
+                raise DesktopError("could not prepare active window for OCR") from exc
+
             page_results: list[dict[str, object]] = []
             for page_mode in ("6", "11", "12"):
                 try:
                     result = subprocess.run(
                         ["tesseract", "stdin", "stdout", "-l", language, "--psm", page_mode,
-                         "-c", "user_defined_dpi=300", "tsv"],
-                        input=png,
+                         "-c", "user_defined_dpi=300", "-c", "preserve_interword_spaces=1", "tsv"],
+                        input=ocr_image,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         timeout=20.0,
@@ -154,17 +182,21 @@ class DesktopControl:
                     if len(fields) != 12 or fields[0] != "5":
                         continue
                     try:
-                        left, top, box_width, box_height = map(int, fields[6:10])
+                        word_left, word_top, word_width, word_height = map(int, fields[6:10])
                         confidence = float(fields[10])
                     except ValueError:
                         continue
                     text = fields[11].strip()
                     if not text:
                         continue
+                    box_left = left + round(word_left / scale_x)
+                    box_top = top + round(word_top / scale_y)
+                    box_width = max(1, round(word_width / scale_x))
+                    box_height = max(1, round(word_height / scale_y))
                     words.append({
                         "text": text,
                         "confidence": round(confidence, 1),
-                        "box": {"x": left, "y": top, "width": box_width, "height": box_height},
+                        "box": {"x": box_left, "y": box_top, "width": box_width, "height": box_height},
                     })
                     lines.setdefault((fields[1], fields[2], fields[3], fields[4]), []).append(text)
                 page_results.append({
@@ -180,6 +212,14 @@ class DesktopControl:
                 "active_window": window,
                 "window_geometry": geometry,
                 "language": language,
+                "recognition_region": {
+                    "x": left,
+                    "y": top,
+                    "width": right - left,
+                    "height": bottom - top,
+                    "scale_x": round(scale_x, 2),
+                    "scale_y": round(scale_y, 2),
+                },
                 "ocr": page_results,
             }
 
