@@ -18,20 +18,32 @@ class InstallerFlowError(RuntimeError):
 
 
 def _screen_text(desktop: DesktopControl) -> str:
-    try:
-        result = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", "11"],
-            input=desktop.screenshot_png(),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=20.0,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise InstallerFlowError("installer screen could not be read") from exc
-    if result.returncode:
+    png = desktop.screenshot_png()
+    errors = False
+    succeeded = False
+    for page_mode in ("6", "11", "12"):
+        try:
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode],
+                input=png,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=20.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            errors = True
+            continue
+        if result.returncode:
+            errors = True
+            continue
+        succeeded = True
+        text = result.stdout.decode("utf-8", errors="replace").strip()
+        if text:
+            return text
+    if errors and not succeeded:
         raise InstallerFlowError("installer screen could not be read")
-    return result.stdout.decode("utf-8", errors="replace")
+    return ""
 
 
 def _page_fingerprint(text: str) -> str:
@@ -113,6 +125,62 @@ def click_and_confirm(
         timeout_seconds=transition_timeout,
     )
     raise InstallerFlowError("button click was issued but the next installer screen was not observed")
+
+
+def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, object]:
+    """Click Wine Mono's Install button once using OCR, then a dialog-specific mouse fallback.
+
+    Wine Mono can keep the same window visible while downloading, so a page
+    fingerprint is not a reliable success condition. The Wine bootstrap state
+    is the authoritative completion signal; this function reports the click
+    dispatch separately and never retries the click itself.
+    """
+    desktop = desktop or DesktopControl()
+    step = "wine_mono_install"
+    with desktop_transaction(timeout=45.0):
+        window = desktop.active_window()
+        title = str(window.get("title", ""))
+        if "wine mono" not in title.casefold():
+            raise InstallerFlowError("active window is not the Wine Mono installer")
+
+        screen_text = _screen_text(desktop)
+        normalized = re.sub(r"[^0-9a-z가-힣]", "", screen_text.casefold())
+        body_recognized = (
+            "winecouldnotfind" in normalized
+            or "winenotfind" in normalized
+            or "wine-mono" in screen_text.casefold()
+            or "neededfornet" in normalized
+        )
+        _step_log(
+            step,
+            "dialog_recognized",
+            window_title=title,
+            ocr_text_found=bool(screen_text),
+            wine_mono_body_found=body_recognized,
+        )
+
+        result = desktop.click_named_button(
+            window_title="Wine Mono",
+            button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
+            fallback_ratio=(0.86, 0.88),
+            fallback_button_name="Install (Wine Mono dialog mouse fallback)",
+        )
+        _step_log(
+            step,
+            "install_click_dispatched",
+            button_name=result["button_name"],
+            ocr_confidence=result["confidence"],
+            x=result["x"],
+            y=result["y"],
+            used_position_fallback="fallback" in str(result["button_name"]).casefold(),
+        )
+        return {
+            **result,
+            "ocr_text_found": bool(screen_text),
+            "wine_mono_body_found": body_recognized,
+            "click_dispatched": True,
+            "transition_verified": False,
+        }
 
 
 def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[str, object]:

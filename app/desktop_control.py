@@ -190,10 +190,13 @@ class DesktopControl:
             # Sparse-page OCR (PSM 11) can miss small button labels when a
             # dialog also contains several paragraphs. Try block layout first,
             # then retain sparse layout as a fallback for simpler windows.
-            for page_mode, minimum_confidence in (("6", 20), ("11", 25)):
+            for page_mode, minimum_confidence in (("6", 15), ("11", 20), ("12", 20)):
                 try:
                     result = subprocess.run(
-                        ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode, "tsv"],
+                        [
+                            "tesseract", "stdin", "stdout", "-l", "kor+eng",
+                            "--psm", page_mode, "-c", "user_defined_dpi=300", "tsv",
+                        ],
                         input=png,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,

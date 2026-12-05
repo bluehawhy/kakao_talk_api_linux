@@ -23,7 +23,13 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError
-from app.installer_flow import InstallerFlowError, advance_installer, click_and_confirm, confirm_kakao_setup_warning
+from app.installer_flow import (
+    InstallerFlowError,
+    advance_installer,
+    click_and_confirm,
+    click_wine_mono_install,
+    confirm_kakao_setup_warning,
+)
 
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
@@ -115,19 +121,14 @@ async def auto_accept_wine_mono() -> None:
                 desktop = DesktopControl()
                 window = await asyncio.to_thread(desktop.active_window)
                 if "wine mono" in str(window.get("title", "")).casefold():
-                    result = await asyncio.to_thread(
-                        click_and_confirm,
-                        desktop,
-                        window_title="Wine Mono",
-                        button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
-                        step="wine_mono_auto",
-                        fallback_position=(0.86, 0.88),
-                    )
+                    result = await asyncio.to_thread(click_wine_mono_install, desktop)
                     clicked_for_current_dialog = True
                     print(
                         "Wine Mono dialog accepted automatically: "
                         f"button={result['button_name']!r} "
-                        f"screen_changed={result['next_screen_changed']!r}",
+                        f"ocr_text_found={result['ocr_text_found']!r} "
+                        f"click_dispatched={result['click_dispatched']!r} "
+                        f"transition_verified={result['transition_verified']!r}",
                         flush=True,
                     )
         except (DesktopError, InstallerFlowError, OSError) as exc:
@@ -434,15 +435,8 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
     if not progress["wine_mono_action_available"]:
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
 
-    desktop = DesktopControl()
     try:
-        result = click_and_confirm(
-            desktop,
-            window_title="Wine Mono",
-            button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
-            step="wine_mono",
-            fallback_position=(0.86, 0.88),
-        )
+        result = click_wine_mono_install()
     except DesktopError as exc:
         raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc
     except InstallerFlowError as exc:
@@ -452,8 +446,10 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
         "selector": {"window_title": "Wine Mono", "button_name": result["button_name"]},
         "window_title": result["window_title"],
         "ocr_confidence": result["confidence"],
-        "next_window_title": result["next_window_title"],
-        "next_screen_changed": result["next_screen_changed"],
+        "ocr_text_found": result["ocr_text_found"],
+        "wine_mono_body_found": result["wine_mono_body_found"],
+        "click_dispatched": result["click_dispatched"],
+        "transition_verified": result["transition_verified"],
         "installation": install_progress(),
     }
 

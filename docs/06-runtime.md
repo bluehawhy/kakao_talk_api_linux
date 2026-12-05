@@ -25,14 +25,14 @@ curl http://127.0.0.1:8000/healthz
 curl -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" http://127.0.0.1:8000/v1/install
 ```
 
-Wine Mono 설치 관리자 창이 화면에 나타나면 API가 활성 창 제목이 Wine Mono인지 확인한 뒤, 창 하단 오른쪽의 OCR 인식 결과가 ‘설치(I)’ 또는 ‘Install(I)’일 때 해당 버튼을 자동 클릭합니다. 제목이나 버튼이 확인되지 않으면 조작하지 않습니다. 이 처리는 Wine 초기화·의존성 단계에서만 동작합니다. 별도 제어가 필요하면 아래 API를 직접 호출할 수 있습니다.
+Wine Mono 설치 관리자 창이 화면에 나타나면 API가 활성 창 제목이 Wine Mono인지 확인하고 Tesseract의 여러 페이지 모드로 버튼을 읽어 마우스로 누릅니다. OCR이 버튼 글자를 놓쳐도 제목으로 대상 대화상자를 확인한 경우에만 해당 창의 오른쪽 아래 Install 위치를 클릭합니다. 클릭 후 같은 대화상자가 다운로드 중 유지될 수 있으므로 화면 지문 변화로 재시도하지 않습니다. Wine 초기화 단계 상태를 조회해 완료 여부를 확인합니다. 이 처리는 Wine 초기화·의존성 단계에서만 동작합니다. 별도 제어가 필요하면 아래 API를 직접 호출할 수 있습니다.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
   http://127.0.0.1:8000/v1/install/wine-mono
 ```
 
-응답은 버튼 클릭 시도 결과입니다. 설치가 끝났다는 뜻은 아니므로 런타임 및 설치 단계를 다시 조회하세요. 한국어·영어 Tesseract OCR이 설치된 새 이미지가 필요합니다. API의 오류 응답과 설치 로그를 함께 보면 실패한 단계와 이유를 구분할 수 있습니다.
+응답의 `click_dispatched`는 마우스 클릭 전송 결과이며 설치 완료를 보장하지 않습니다. `transition_verified`가 `false`이면 화면 전환 확인을 하지 않았다는 뜻입니다. 런타임 및 설치 단계를 다시 조회하세요. 한국어·영어 Tesseract OCR이 설치된 이미지가 필요합니다. API의 오류 응답과 설치 로그를 함께 보면 실패한 단계와 이유를 구분할 수 있습니다.
 
 ## 실행 시도
 
