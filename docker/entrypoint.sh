@@ -201,6 +201,18 @@ bootstrap_wine() {
   # filesystem root. Set it explicitly before wineboot creates its devices.
   prefix_dosdevices="$WINEPREFIX/dosdevices"
   mkdir -p "$prefix_dosdevices"
+  # On a blank prefix, wineboot can start the wine.inf SetupAPI import before
+  # the Windows destination tree exists. SetupAPI then reports error=3 for
+  # every system DLL and waits until the bootstrap timeout. Pre-create the
+  # standard drive mapping and destination directories so wine.inf can copy
+  # the 64-bit and WoW64 files into place.
+  mkdir -p \
+    "$WINEPREFIX/drive_c/windows/system32/drivers" \
+    "$WINEPREFIX/drive_c/windows/syswow64" \
+    "$WINEPREFIX/drive_c/windows/system" \
+    "$WINEPREFIX/drive_c/windows/Fonts" \
+    "$WINEPREFIX/drive_c/users/app"
+  ln -sfn ../drive_c "$prefix_dosdevices/c:"
   ln -sfn / "$prefix_dosdevices/z:"
   echo "Wine prefix Z: target: $(readlink -e "$prefix_dosdevices/z:" || echo unavailable)"
   set_install_mode installing
