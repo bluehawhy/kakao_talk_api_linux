@@ -219,12 +219,13 @@
       return ["install","installi","install1","next","nextn","back","backb","cancel","cancelc","finish","ok","yes","no","설치","설치i","다음","다음n","뒤로","뒤로b","취소","취소c","마침","확인","예","아니오"].includes(value);
     }
     function renderOcr(page) {
-      latestOcr = page;
       selectedWord = null;
       clickButton.disabled = true;
       ocrLines.replaceChildren();
       const words = page.words || [];
-      ocrSummary.textContent = `PSM ${page.psm} · ${words.length}개 단어 · ${latestOcr.language || ""} · ${latestOcr.active_window?.title || "창 제목 없음"}`;
+      const region = latestOcr?.recognition_region;
+      const scaleLabel = region ? ` · 활성 창 ${region.scale_x}× 확대` : "";
+      ocrSummary.textContent = `PSM ${page.psm} · ${words.length}개 단어 · ${latestOcr?.language || ""}${scaleLabel} · ${latestOcr?.active_window?.title || "창 제목 없음"}`;
       if (!words.length) { ocrLines.innerHTML = '<span class="empty">인식된 글자가 없습니다.</span>'; return; }
       for (const word of words) {
         const button = document.createElement("button");
