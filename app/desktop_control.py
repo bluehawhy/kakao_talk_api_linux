@@ -170,6 +170,39 @@ class DesktopControl:
             "ocr": pages,
         }
 
+    def visible_windows(self, title_pattern: str) -> list[dict[str, object]]:
+        """Find visible X11 windows by title even when none is the active window."""
+        if not isinstance(title_pattern, str) or not title_pattern.strip() or len(title_pattern) > 120:
+            raise ValueError("title_pattern is required")
+        try:
+            result = subprocess.run(
+                ["xdotool", "search", "--onlyvisible", "--name", title_pattern],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DesktopError("visible window search could not complete") from exc
+        if result.returncode == 1:
+            return []
+        if result.returncode:
+            raise DesktopError(f"visible window search failed with exit code {result.returncode}")
+
+        windows = []
+        for raw_id in result.stdout.decode("ascii", errors="ignore").splitlines():
+            try:
+                window_id = _positive_int(int(raw_id.strip()), "window_id")
+                title = _run("xdotool", "getwindowname", str(window_id)).decode("utf-8", errors="replace").rstrip("\\n")
+                if title_pattern.casefold() not in title.casefold():
+                    continue
+                geometry = self.window_geometry(window_id)
+                windows.append({"id": window_id, "title": title, **geometry})
+            except (ValueError, DesktopError):
+                continue
+        return windows
+
     def active_window(self) -> dict[str, object]:
         with desktop_transaction():
             try:
