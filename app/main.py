@@ -137,58 +137,121 @@ async def startup() -> None:
 
 
 async def _watch_wine_mono_dialog() -> None:
-    """Watch the virtual desktop during Wine setup and accept Wine Mono server-side."""
-    attempted_title: str | None = None
+    """Repeatedly inspect Wine Mono with OCR and click only an OCR-matched Install button."""
+    attempted_window_id: int | None = None
     while True:
         try:
             progress = install_progress()
             if progress["stage"] not in {"wine_initialization", "wine_dependencies"}:
-                attempted_title = None
+                attempted_window_id = None
                 await asyncio.sleep(5)
                 continue
 
             desktop = DesktopControl()
-            window = await asyncio.to_thread(desktop.active_window)
-            title = str(window.get("title", ""))
-            if "wine mono" not in title.casefold():
-                attempted_title = None
-                await asyncio.sleep(3)
-                continue
-
-            if attempted_title == title:
-                # Wine Mono can keep its dialog open during download. Never click
-                # repeatedly while the same dialog remains visible.
+            windows = await asyncio.to_thread(desktop.visible_windows, "Wine Mono")
+            if not windows:
+                attempted_window_id = None
+                print(
+                    f"Installer UI watcher: scan stage={progress['stage']!r} "
+                    "visible_wine_mono_windows=0",
+                    flush=True,
+                )
                 await asyncio.sleep(5)
                 continue
 
-            print(
-                f"Installer UI watcher: Wine Mono dialog detected "
-                f"stage={progress['stage']!r} title={title!r}",
-                flush=True,
-            )
-            try:
-                result = await asyncio.to_thread(_wine_mono_install_action)
-            except HTTPException as exc:
-                detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+            for window in windows:
+                window_id = int(window["id"])
+                title = str(window["title"])
                 print(
-                    f"Installer UI watcher: Wine Mono click attempt failed "
-                    f"code={detail.get('code')!r} message={detail.get('message')!r}",
+                    f"Installer UI watcher: scan stage={progress['stage']!r} "
+                    f"visible_wine_mono_window id={window_id} title={title!r} "
+                    f"geometry={window.get('x')},{window.get('y')},"
+                    f"{window.get('width')}x{window.get('height')}",
                     flush=True,
                 )
-            else:
-                attempted_title = title
-                print(
-                    f"Installer UI watcher: Wine Mono Install dispatched "
-                    f"button={result.get('button_name')!r} "
-                    f"x={result.get('x')} y={result.get('y')} "
-                    f"ocr_confidence={result.get('ocr_confidence')}",
-                    flush=True,
-                )
+                try:
+                    await asyncio.to_thread(desktop.activate_window, window_id)
+                    screen = await asyncio.to_thread(desktop.recognize_screen)
+                    screen_title = str((screen.get("active_window") or {}).get("title", ""))
+                    pages = screen.get("ocr", [])
+                    selected_psm = (screen.get("ocr_selection") or {}).get("psm")
+                    selected_page = next((page for page in pages if page.get("psm") == selected_psm), None)
+                    recognized_text = str((selected_page or {}).get("text", ""))
+                    words = [
+                        word
+                        for page in pages
+                        for word in page.get("words", [])
+                        if isinstance(word, dict)
+                    ]
+                    button_words = [
+                        {
+                            "text": word.get("text"),
+                            "confidence": word.get("confidence"),
+                            "box": word.get("box"),
+                            "psm": page.get("psm"),
+                        }
+                        for page in pages
+                        for word in page.get("words", [])
+                        if re.sub(r"[^0-9a-z]", "", str(word.get("text", "")).casefold())
+                        in {"install", "installi", "install1"}
+                    ]
+                    print(
+                        f"Installer UI watcher: OCR scan id={window_id} "
+                        f"active_title={screen_title!r} psm={selected_psm!r} "
+                        f"language={screen.get('language')!r} words={len(words)} "
+                        f"text={recognized_text[:1200]!r} install_candidates={button_words!r}",
+                        flush=True,
+                    )
+                    if "wine mono" not in screen_title.casefold():
+                        print(
+                            f"Installer UI watcher: OCR active window mismatch "
+                            f"expected={title!r} actual={screen_title!r}",
+                            flush=True,
+                        )
+                        continue
+                    if attempted_window_id == window_id:
+                        print(
+                            f"Installer UI watcher: dialog still visible after previous click; "
+                            f"no repeat click id={window_id}",
+                            flush=True,
+                        )
+                        continue
+
+                    try:
+                        result = await asyncio.to_thread(
+                            _wine_mono_install_action,
+                            screen,
+                        )
+                    except HTTPException as exc:
+                        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+                        print(
+                            f"Installer UI watcher: click not dispatched "
+                            f"code={detail.get('code')!r} message={detail.get('message')!r}; "
+                            "will OCR again on next scan",
+                            flush=True,
+                        )
+                    else:
+                        attempted_window_id = window_id
+                        print(
+                            f"Installer UI watcher: OCR-matched Install click dispatched "
+                            f"button={result.get('button_name')!r} "
+                            f"x={result.get('x')} y={result.get('y')} "
+                            f"ocr_confidence={result.get('ocr_confidence')}",
+                            flush=True,
+                        )
+                except (DesktopError, InstallerFlowError) as exc:
+                    print(
+                        f"Installer UI watcher: window/OCR scan failed "
+                        f"id={window_id} error={type(exc).__name__}: {exc}; "
+                        "will retry on next scan",
+                        flush=True,
+                    )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             print(
-                f"Installer UI watcher: scan failed error={type(exc).__name__}: {exc}",
+                f"Installer UI watcher: scan failed error={type(exc).__name__}: {exc}; "
+                "will retry on next scan",
                 flush=True,
             )
         await asyncio.sleep(5)
@@ -563,16 +626,15 @@ def browser_wine_mono_install(authorization: str | None = Header(default=None)) 
     return _wine_mono_install_action()
 
 
-def _wine_mono_install_action() -> dict[str, object]:
+def _wine_mono_install_action(screen: dict[str, object] | None = None) -> dict[str, object]:
     progress = install_progress()
     if not progress["wine_mono_action_available"]:
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
 
     try:
-        # Keep browser/manual requests and the background watcher from issuing
-        # simultaneous clicks against the same X display.
+        # Keep manual requests and the server watcher from issuing simultaneous clicks.
         with _wine_mono_click_lock:
-            result = click_wine_mono_install()
+            result = click_wine_mono_install(screen=screen)
     except DesktopError as exc:
         raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc
     except InstallerFlowError as exc:
@@ -587,6 +649,8 @@ def _wine_mono_install_action() -> dict[str, object]:
         "ocr_confidence": result["confidence"],
         "ocr_text_found": result["ocr_text_found"],
         "wine_mono_body_found": result["wine_mono_body_found"],
+        "ocr_text": result["ocr_text"],
+        "ocr_selection": result["ocr_selection"],
         "click_dispatched": result["click_dispatched"],
         "transition_verified": result["transition_verified"],
         "installation": install_progress(),
