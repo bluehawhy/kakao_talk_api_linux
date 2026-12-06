@@ -126,8 +126,8 @@
     let selectedWord = null;
     let latestOcr = null;
     let expiryTimer = null;
-    let wineAutoFlow = false;
-    let wineMonoClickSent = false;
+    let wineAutoFlow = sessionStorage.getItem("kakaoWineAutoFlow") === "1";
+    let wineMonoClickSent = sessionStorage.getItem("kakaoWineMonoClickSent") === "1";
     let wineMonoCheckRunning = false;
 
     function status(kind, label) { statusNode.dataset.kind = kind; statusNode.textContent = label; }
@@ -154,6 +154,10 @@
       wineInstallButton.disabled = true;
       wineResetButton.disabled = true;
       kakaoInstallButton.disabled = true;
+      wineAutoFlow = false;
+      wineMonoClickSent = false;
+      sessionStorage.removeItem("kakaoWineAutoFlow");
+      sessionStorage.removeItem("kakaoWineMonoClickSent");
       expiryLabel.textContent = "";
       clearTimeout(expiryTimer);
       if (frame) { frame.remove(); frame = null; }
@@ -213,11 +217,17 @@
       if (!wineAutoFlow || wineMonoClickSent || wineMonoCheckRunning) return;
       if (progress.stage === "wine_ready") {
         wineAutoFlow = false;
+        wineMonoClickSent = false;
+        sessionStorage.removeItem("kakaoWineAutoFlow");
+        sessionStorage.removeItem("kakaoWineMonoClickSent");
         installNotice.textContent = "Wine 환경 준비가 완료됐습니다.";
         return;
       }
       if (["install_failed", "failed_wine_initialization", "failed_wine_dependencies"].includes(progress.stage)) {
         wineAutoFlow = false;
+        wineMonoClickSent = false;
+        sessionStorage.removeItem("kakaoWineAutoFlow");
+        sessionStorage.removeItem("kakaoWineMonoClickSent");
         installNotice.textContent = "Wine 준비가 실패했습니다. 상태와 로그를 확인하세요.";
         return;
       }
@@ -225,23 +235,13 @@
 
       wineMonoCheckRunning = true;
       try {
-        const screen = await api("/v1/desktop/ocr");
-        if (!(screen.active_window?.title || "").toLocaleLowerCase().includes("wine mono")) return;
-        const bounds = screen.window_geometry || {};
-        const normalize = value => (value || "").toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
-        const candidates = (screen.ocr || []).flatMap(page => page.words || [])
-          .filter(word => normalize(word.text) === "install")
-          .map(word => ({word, x:word.box.x + Math.floor(word.box.width / 2), y:word.box.y + Math.floor(word.box.height / 2)}))
-          .filter(item => item.x >= bounds.x + bounds.width * 0.55 && item.y >= bounds.y + bounds.height * 0.55);
-        candidates.sort((a,b) => b.y - a.y || b.x - a.x);
-        if (!candidates.length) return;
-        const {word, x, y} = candidates[0];
-        const result = await api("/v1/desktop/click", {
-          method:"POST", headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({text:word.text, x, y}),
-        });
+        // Use the dialog-aware server action. It finds the lower-right
+        // Install button with OCR and a guarded position fallback; the user
+        // does not need to select an OCR result manually.
+        const result = await api("/v1/desktop/wine-mono/install", {method:"POST"});
         wineMonoClickSent = true;
-        installNotice.textContent = `Wine Mono Install 클릭됨 · (${result.x}, ${result.y})`;
+        sessionStorage.setItem("kakaoWineMonoClickSent", "1");
+        installNotice.textContent = `Wine Mono ${result.button_name || "Install"} 클릭 요청 완료`;
       } catch (error) {
         installNotice.textContent = `Wine Mono 창을 기다리는 중 · ${error.message}`;
       } finally {
@@ -253,6 +253,8 @@
       if (path === "/v1/wine/install") {
         wineAutoFlow = true;
         wineMonoClickSent = false;
+        sessionStorage.setItem("kakaoWineAutoFlow", "1");
+        sessionStorage.removeItem("kakaoWineMonoClickSent");
       }
       wineInstallButton.disabled = true;
       kakaoInstallButton.disabled = true;

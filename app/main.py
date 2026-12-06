@@ -491,6 +491,17 @@ def click_ocr_button(
 @app.post("/v1/install/wine-mono")
 def confirm_wine_mono_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     authorize(authorization)
+    return _wine_mono_install_action()
+
+
+@app.post("/v1/desktop/wine-mono/install")
+def browser_wine_mono_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
+    """Click Wine Mono Install from the logged-in desktop page."""
+    authorize_viewer_session(authorization)
+    return _wine_mono_install_action()
+
+
+def _wine_mono_install_action() -> dict[str, object]:
     progress = install_progress()
     if not progress["wine_mono_action_available"]:
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
@@ -503,6 +514,9 @@ def confirm_wine_mono_install(authorization: str | None = Header(default=None)) 
         raise HTTPException(status_code=409, detail={"code": "install_step_not_advanced", "message": str(exc), **progress}) from exc
     return {
         "action": "button_clicked",
+        "button_name": result["button_name"],
+        "x": result["x"],
+        "y": result["y"],
         "selector": {"window_title": "Wine Mono", "button_name": result["button_name"]},
         "window_title": result["window_title"],
         "ocr_confidence": result["confidence"],
