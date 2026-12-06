@@ -10,6 +10,7 @@ from pathlib import Path
 import signal
 import shutil
 import subprocess
+import threading
 import time
 from typing import Literal
 from urllib.parse import urlsplit
@@ -87,6 +88,7 @@ VIEWER_WS_URL = VIEWER_URL.replace("http://", "ws://", 1).replace("https://", "w
 applied_revision: str | None = None
 restart_pending = False
 started_at = time.monotonic()
+_wine_mono_click_lock = threading.Lock()
 
 
 class DesktopRequest(BaseModel):
@@ -124,12 +126,72 @@ def authorize_viewer_session(authorization: str | None) -> None:
 
 
 @app.on_event("startup")
-def startup() -> None:
+async def startup() -> None:
     global applied_revision
     try:
         applied_revision = load_settings()["revision"]
     except (OSError, InvalidSettings):
         applied_revision = None
+    # Installation UI must progress without a browser or viewer session.
+    asyncio.create_task(_watch_wine_mono_dialog())
+
+
+async def _watch_wine_mono_dialog() -> None:
+    """Watch the virtual desktop during Wine setup and accept Wine Mono server-side."""
+    attempted_title: str | None = None
+    while True:
+        try:
+            progress = install_progress()
+            if progress["stage"] not in {"wine_initialization", "wine_dependencies"}:
+                attempted_title = None
+                await asyncio.sleep(5)
+                continue
+
+            desktop = DesktopControl()
+            window = await asyncio.to_thread(desktop.active_window)
+            title = str(window.get("title", ""))
+            if "wine mono" not in title.casefold():
+                attempted_title = None
+                await asyncio.sleep(3)
+                continue
+
+            if attempted_title == title:
+                # Wine Mono can keep its dialog open during download. Never click
+                # repeatedly while the same dialog remains visible.
+                await asyncio.sleep(5)
+                continue
+
+            print(
+                f"Installer UI watcher: Wine Mono dialog detected "
+                f"stage={progress['stage']!r} title={title!r}",
+                flush=True,
+            )
+            try:
+                result = await asyncio.to_thread(_wine_mono_install_action)
+            except HTTPException as exc:
+                detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+                print(
+                    f"Installer UI watcher: Wine Mono click attempt failed "
+                    f"code={detail.get('code')!r} message={detail.get('message')!r}",
+                    flush=True,
+                )
+            else:
+                attempted_title = title
+                print(
+                    f"Installer UI watcher: Wine Mono Install dispatched "
+                    f"button={result.get('button_name')!r} "
+                    f"x={result.get('x')} y={result.get('y')} "
+                    f"ocr_confidence={result.get('ocr_confidence')}",
+                    flush=True,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(
+                f"Installer UI watcher: scan failed error={type(exc).__name__}: {exc}",
+                flush=True,
+            )
+        await asyncio.sleep(5)
 
 
 def authorize(authorization: str | None) -> None:
@@ -507,7 +569,10 @@ def _wine_mono_install_action() -> dict[str, object]:
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
 
     try:
-        result = click_wine_mono_install()
+        # Keep browser/manual requests and the background watcher from issuing
+        # simultaneous clicks against the same X display.
+        with _wine_mono_click_lock:
+            result = click_wine_mono_install()
     except DesktopError as exc:
         raise HTTPException(status_code=409, detail={"code": "install_button_not_found", "message": str(exc), **progress}) from exc
     except InstallerFlowError as exc:
