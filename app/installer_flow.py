@@ -127,60 +127,108 @@ def click_and_confirm(
     raise InstallerFlowError("button click was issued but the next installer screen was not observed")
 
 
-def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, object]:
-    """Click Wine Mono's Install button once using OCR, then a dialog-specific mouse fallback.
-
-    Wine Mono can keep the same window visible while downloading, so a page
-    fingerprint is not a reliable success condition. The Wine bootstrap state
-    is the authoritative completion signal; this function reports the click
-    dispatch separately and never retries the click itself.
-    """
+def click_wine_mono_install(
+    desktop: DesktopControl | None = None,
+    *,
+    screen: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """OCR the visible Wine Mono dialog and click only a recognized Install label."""
     desktop = desktop or DesktopControl()
     step = "wine_mono_install"
     with desktop_transaction(timeout=45.0):
-        window = desktop.active_window()
+        screen = screen or desktop.recognize_screen()
+        window = screen.get("active_window", {})
         title = str(window.get("title", ""))
         if "wine mono" not in title.casefold():
+            _step_log(step, "wrong_dialog", actual=title)
             raise InstallerFlowError("active window is not the Wine Mono installer")
 
-        screen_text = _screen_text(desktop, language="eng")
-        normalized = re.sub(r"[^0-9a-z가-힣]", "", screen_text.casefold())
-        body_recognized = (
-            "winecouldnotfind" in normalized
-            or "winenotfind" in normalized
-            or "wine-mono" in screen_text.casefold()
-            or "neededfornet" in normalized
-        )
+        pages = screen.get("ocr", [])
+        selected_psm = (screen.get("ocr_selection") or {}).get("psm")
+        selected_page = next((page for page in pages if page.get("psm") == selected_psm), None)
+        screen_text = str((selected_page or {}).get("text", ""))
+        words = [
+            word
+            for page in pages
+            for word in page.get("words", [])
+            if isinstance(word, dict)
+        ]
+        geometry = screen.get("window_geometry") or {}
+        normalized_title = title.casefold()
         _step_log(
             step,
-            "dialog_recognized",
+            "ocr_scan_completed",
             window_title=title,
-            ocr_text_found=bool(screen_text),
-            wine_mono_body_found=body_recognized,
+            selected_psm=selected_psm,
+            language=screen.get("language"),
+            page_count=len(pages),
+            word_count=len(words),
+            window_geometry=geometry,
+            screen_text=screen_text[:1200],
         )
 
-        result = desktop.click_named_button(
-            window_title="Wine Mono",
-            button_names=("설치(I)", "설치", "설치(1)", "Install(I)", "Install(1)", "Install"),
-            ocr_language="eng",
-            fallback_ratio=(0.86, 0.88),
-            fallback_button_name="Install (Wine Mono dialog mouse fallback)",
-        )
+        normalize = lambda value: re.sub(r"[^0-9a-z]", "", str(value).casefold())
+        accepted = {"install", "installi", "install1"}
+        candidates = []
+        for word in words:
+            label = normalize(word.get("text", ""))
+            box = word.get("box") or {}
+            try:
+                x = int(box["x"]) + int(box["width"]) // 2
+                y = int(box["y"]) + int(box["height"]) // 2
+                confidence = float(word["confidence"])
+                left, top = int(geometry["x"]), int(geometry["y"])
+                width, height = int(geometry["width"]), int(geometry["height"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (
+                label in accepted
+                and confidence >= 20
+                and x >= left + width * 0.45
+                and y >= top + height * 0.58
+                and x < left + width
+                and y < top + height
+            ):
+                candidates.append({
+                    "text": word.get("text"),
+                    "confidence": round(confidence, 1),
+                    "x": x,
+                    "y": y,
+                    "box": box,
+                    "psm": next(
+                        (page.get("psm") for page in pages if word in page.get("words", [])),
+                        None,
+                    ),
+                })
+
+        _step_log(step, "install_button_candidates", candidates=candidates)
+        if not candidates:
+            _step_log(step, "click_skipped", reason="OCR did not identify the Install button")
+            raise InstallerFlowError("OCR did not identify the Wine Mono Install button; click skipped")
+
+        button = max(candidates, key=lambda item: item["confidence"])
+        desktop.click(button["x"], button["y"])
         _step_log(
             step,
             "install_click_dispatched",
-            button_name=result["button_name"],
-            ocr_confidence=result["confidence"],
-            x=result["x"],
-            y=result["y"],
-            used_position_fallback="fallback" in str(result["button_name"]).casefold(),
+            button_name=button["text"],
+            confidence=button["confidence"],
+            x=button["x"],
+            y=button["y"],
+            click_source="fresh_window_cropped_ocr",
         )
         return {
-            **result,
+            "window_title": title,
+            "button_name": str(button["text"]),
+            "confidence": button["confidence"],
+            "x": button["x"],
+            "y": button["y"],
             "ocr_text_found": bool(screen_text),
-            "wine_mono_body_found": body_recognized,
+            "wine_mono_body_found": "wine-mono" in screen_text.casefold() or "wine mono" in screen_text.casefold(),
             "click_dispatched": True,
             "transition_verified": False,
+            "ocr_text": screen_text[:1200],
+            "ocr_selection": screen.get("ocr_selection"),
         }
 
 
