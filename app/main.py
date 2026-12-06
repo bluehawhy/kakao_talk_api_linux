@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import httpx
 import os
+import re
 from pathlib import Path
 import signal
 import shutil
