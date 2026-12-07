@@ -384,10 +384,13 @@ def select_kakao_installer_language(
             """OCR the dialog and its expanded combo popup, which can extend outside its window."""
             png = desktop.screenshot_png()
             screen_width, screen_height = desktop.screen_size()
-            crop_left = max(0, left - 12)
-            crop_top = max(0, top + int(height * 0.25))
-            crop_right = min(screen_width, left + width + 12)
-            crop_bottom = min(screen_height, top + height + 320)
+            # Include the complete dialog, the space below it, and a wide
+            # horizontal margin: native combo popups may be separate X11
+            # windows whose bounds exceed the parent dialog.
+            crop_left = max(0, left - 180)
+            crop_top = max(0, top - 12)
+            crop_right = min(screen_width, left + width + 180)
+            crop_bottom = min(screen_height, top + height + 360)
             with Image.open(BytesIO(png)) as image:
                 crop = image.crop((crop_left, crop_top, crop_right, crop_bottom)).convert("RGB")
                 crop = crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS)
