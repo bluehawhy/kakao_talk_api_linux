@@ -16,6 +16,10 @@ from app.desktop_control import DesktopControl, DesktopError, desktop_transactio
 class InstallerFlowError(RuntimeError):
     """The visible installer state could not be safely advanced."""
 
+    def __init__(self, message: str, *, click_dispatched: bool = False):
+        super().__init__(message)
+        self.click_dispatched = click_dispatched
+
 
 def _screen_text(desktop: DesktopControl, *, language: str = "kor+eng") -> str:
     png = desktop.screenshot_png()
@@ -62,7 +66,7 @@ def click_and_confirm(
     window_title: str,
     button_names: tuple[str, ...],
     step: str,
-    transition_timeout: float = 15.0,
+    transition_timeout: float = 25.0,
     fallback_position: tuple[float, float] | None = None,
     fallback_button_name: str | None = None,
 ) -> dict[str, object]:
@@ -95,36 +99,68 @@ def click_and_confirm(
         confidence=clicked["confidence"],
     )
     deadline = time.monotonic() + transition_timeout
+    stable_state = None
+    stable_observations = 0
+    last_title = before_title
+    last_fingerprint = before_fingerprint
     while time.monotonic() < deadline:
-        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        time.sleep(min(0.75, max(0.0, deadline - time.monotonic())))
         try:
             after_window = desktop.active_window()
             after_title = str(after_window.get("title", ""))
-            after_fingerprint = _page_fingerprint(_screen_text(desktop))
+            after_text = _screen_text(desktop)
         except (DesktopError, InstallerFlowError):
+            stable_state = None
+            stable_observations = 0
             continue
-        if after_title != before_title or after_fingerprint != before_fingerprint:
+        # A blank/failed OCR frame during a window transition is not proof that
+        # the next installer page appeared. Require readable, changed content
+        # to remain visible across two consecutive observations.
+        if not after_text:
+            stable_state = None
+            stable_observations = 0
+            continue
+        after_fingerprint = _page_fingerprint(after_text)
+        last_title = after_title
+        last_fingerprint = after_fingerprint
+        changed = after_title != before_title or after_fingerprint != before_fingerprint
+        state = (after_title, after_fingerprint)
+        if changed and state == stable_state:
+            stable_observations += 1
+        elif changed:
+            stable_state = state
+            stable_observations = 1
+        else:
+            stable_state = None
+            stable_observations = 0
+        if stable_observations >= 2:
             _step_log(
                 step, "next_dialog_observed",
                 previous_title=before_title,
                 next_title=after_title,
                 previous_fingerprint=before_fingerprint,
                 next_fingerprint=after_fingerprint,
+                stable_observations=stable_observations,
             )
             return {
                 **clicked,
                 "next_window_title": after_title,
                 "next_screen_changed": True,
                 "next_screen_fingerprint": after_fingerprint,
+                "transition_verified": True,
             }
 
     _step_log(
         step, "next_dialog_not_observed",
-        window_title=before_title,
-        screen_fingerprint=before_fingerprint,
+        window_title=last_title,
+        screen_fingerprint=last_fingerprint,
         timeout_seconds=transition_timeout,
+        click_dispatched=True,
     )
-    raise InstallerFlowError("button click was issued but the next installer screen was not observed")
+    raise InstallerFlowError(
+        "button click was sent, but a readable next installer screen was not confirmed; inspect the current screen before retrying",
+        click_dispatched=True,
+    )
 
 
 def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, object]:
@@ -218,6 +254,7 @@ def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[s
             "next_window_title": result["next_window_title"],
             "next_screen_changed": result["next_screen_changed"],
             "next_screen_fingerprint": result["next_screen_fingerprint"],
+            "transition_verified": result["transition_verified"],
         }
 
 
@@ -266,6 +303,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "ocr_confidence": result["confidence"],
                 "next_window_title": result["next_window_title"],
                 "next_screen_changed": result["next_screen_changed"],
+                "next_screen_fingerprint": result["next_screen_fingerprint"],
+                "transition_verified": result["transition_verified"],
             }
 
         setup_warning = (
@@ -290,6 +329,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "ocr_confidence": result["confidence"],
                 "next_window_title": result["next_window_title"],
                 "next_screen_changed": result["next_screen_changed"],
+                "next_screen_fingerprint": result["next_screen_fingerprint"],
+                "transition_verified": result["transition_verified"],
             }
 
         if language_window:
@@ -314,12 +355,15 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             )
             return {
                 "action": "button_clicked",
+                "step": "installer_language",
                 "window_title": result["window_title"],
                 "button_name": result["button_name"],
                 "selected_language": "한국어",
                 "ocr_confidence": result["confidence"],
                 "next_window_title": result["next_window_title"],
                 "next_screen_changed": result["next_screen_changed"],
+                "next_screen_fingerprint": result["next_screen_fingerprint"],
+                "transition_verified": result["transition_verified"],
             }
 
         # Click only the currently visible, named button; one action per call.
@@ -340,11 +384,14 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 continue
             return {
                 "action": "button_clicked",
+                "step": "installer_continue",
                 "window_title": result["window_title"],
                 "button_name": result["button_name"],
                 "ocr_confidence": result["confidence"],
                 "next_window_title": result["next_window_title"],
                 "next_screen_changed": result["next_screen_changed"],
+                "next_screen_fingerprint": result["next_screen_fingerprint"],
+                "transition_verified": result["transition_verified"],
             }
 
         raise InstallerFlowError("no supported installer button was found")

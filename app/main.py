@@ -537,10 +537,20 @@ def advance_kakao_installer(authorization: str | None = Header(default=None)) ->
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
     try:
         result = advance_installer()
-    except (InstallerFlowError, DesktopError) as exc:
+    except InstallerFlowError as exc:
         raise HTTPException(
             status_code=409,
-            detail={"code": "installer_step_not_advanced", "message": str(exc), **progress},
+            detail={
+                "code": "installer_step_not_advanced",
+                "message": str(exc),
+                "click_dispatched": exc.click_dispatched,
+                **progress,
+            },
+        ) from exc
+    except DesktopError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "installer_step_not_advanced", "message": str(exc), "click_dispatched": False, **progress},
         ) from exc
     return {**result, "installation": install_progress()}
 

@@ -81,6 +81,7 @@
         <button id="wine-install-button" type="button" disabled>Wine 설치 시작</button>
         <button id="wine-reset-button" type="button" disabled>Wine 초기화</button>
         <button id="kakao-install-button" type="button" disabled>카카오톡 설치 시작</button>
+        <button id="installer-next-button" type="button" disabled>설치 다음 단계 확인</button>
         <button id="install-refresh-button" type="button">상태 새로고침</button>
       </div></div>
       <p id="install-status" class="ocr-summary">로그인 후 설치 상태와 실행 가능 여부를 확인합니다.</p>
@@ -114,6 +115,7 @@
     const wineInstallButton = document.getElementById("wine-install-button");
     const wineResetButton = document.getElementById("wine-reset-button");
     const kakaoInstallButton = document.getElementById("kakao-install-button");
+    const installerNextButton = document.getElementById("installer-next-button");
     const installRefreshButton = document.getElementById("install-refresh-button");
     const installStatus = document.getElementById("install-status");
     const installNotice = document.getElementById("install-notice");
@@ -154,6 +156,7 @@
       wineInstallButton.disabled = true;
       wineResetButton.disabled = true;
       kakaoInstallButton.disabled = true;
+      installerNextButton.disabled = true;
       wineAutoFlow = false;
       wineMonoClickSent = false;
       sessionStorage.removeItem("kakaoWineAutoFlow");
@@ -189,7 +192,12 @@
     async function api(path, options = {}) {
       const response = await fetch(apiBase + path, {...options, cache:"no-store", headers:{...(options.headers || {}), Authorization:"Bearer " + token}});
       const data = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(data.detail?.code || data.detail?.message || "API " + response.status);
+      if (!response.ok) {
+        const error = new Error(data.detail?.message || data.detail?.code || "API " + response.status);
+        error.code = data.detail?.code;
+        error.detail = data.detail || {};
+        throw error;
+      }
       return data;
     }
     async function refreshInstallStatus() {
@@ -204,6 +212,7 @@
         wineInstallButton.disabled = !token || !progress.wine_install_available;
         wineResetButton.disabled = !token;
         kakaoInstallButton.disabled = !token || !progress.kakao_install_available;
+        installerNextButton.disabled = !token || progress.stage !== "kakao_installation";
         if (wineAutoFlow) await advanceWineInstall(progress);
         return progress;
       } catch (error) {
@@ -212,6 +221,7 @@
         wineInstallButton.disabled = true;
         wineResetButton.disabled = true;
         kakaoInstallButton.disabled = true;
+        installerNextButton.disabled = true;
         return null;
       }
     }
@@ -271,6 +281,24 @@
       } catch (error) {
         if (path === "/v1/wine/install") wineAutoFlow = false;
         installNotice.textContent = error.message;
+        await refreshInstallStatus();
+      }
+    }
+    async function advanceInstallerStep() {
+      if (!token) { installNotice.textContent = "먼저 1시간 세션으로 로그인하세요."; return; }
+      installerNextButton.disabled = true;
+      installNotice.textContent = "현재 설치 창의 버튼을 확인하고, 다음 화면이 나타나는지 검증하고 있습니다…";
+      try {
+        const result = await api("/v1/install/advance", {method:"POST"});
+        const title = result.next_window_title || "다음 설치 화면";
+        installNotice.textContent = `${result.step || "설치 단계"} · ${result.button_name} 클릭 · 다음 화면 확인 완료 (${title})`;
+      } catch (error) {
+        if (error.code === "installer_step_not_advanced" && error.detail?.click_dispatched) {
+          installNotice.textContent = "버튼 클릭은 전송됐지만 다음 화면을 확인하지 못했습니다. 현재 화면을 확인하고 같은 버튼을 다시 누르지 마세요.";
+        } else {
+          installNotice.textContent = `설치 단계를 진행하지 못했습니다 · ${error.message}`;
+        }
+      } finally {
         await refreshInstallStatus();
       }
     }
@@ -375,6 +403,7 @@
     wineInstallButton.addEventListener("click", () => startInstall("/v1/wine/install", "Wine 설치"));
     wineResetButton.addEventListener("click", resetWineData);
     kakaoInstallButton.addEventListener("click", () => startInstall("/v1/kakao/install", "카카오톡 설치"));
+    installerNextButton.addEventListener("click", advanceInstallerStep);
     installRefreshButton.addEventListener("click", refreshInstallStatus);
     document.getElementById("fullscreen").addEventListener("click", async () => {
       const screen = document.getElementById("screen");
