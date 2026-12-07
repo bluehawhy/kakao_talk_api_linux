@@ -254,10 +254,18 @@ def confirm_kakao_setup_warning(
         screen_text = str((selected_page or {}).get("text", ""))
         normalized_text = re.sub(r"[^a-z0-9]+", "", screen_text.casefold())
         has_current_user_warning = (
-            "currentuseronly" in normalized_text
-            and (
-                "clickoktocontinue" in normalized_text
-                or ("continue" in normalized_text and "installation" in normalized_text)
+            (
+                "currentuseronly" in normalized_text
+                and (
+                    "clickoktocontinue" in normalized_text
+                    or ("continue" in normalized_text and "installation" in normalized_text)
+                )
+            )
+            or (
+                "runningtheinstallerasadministrator" in normalized_text
+                and "differentuser" in normalized_text
+                and "continue" in normalized_text
+                and "installation" in normalized_text
             )
         )
         words = [
