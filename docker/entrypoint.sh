@@ -462,7 +462,10 @@ PY
         installer_status=$?
       fi
       echo "KakaoTalk installer exited with status ${installer_status}."
-      wineserver -w || true
+      # wineserver -w waits for every Wine process, including KakaoTalk if
+      # the installer launches it from its Finish screen. The installer
+      # command above has already returned, so do not wait on the whole server.
+      sleep 1
       if [ ! -f "$exe" ]; then
         set_install_mode install_failed
         set_state install_failed
@@ -472,14 +475,36 @@ PY
     fi
     if [ -f "$exe" ]; then
       set_install_mode installed
-      set_install_stage launching
-      set_state launching
-      wine "$exe" &
-      wine_pid=$!
-      set_state process_running
-      wait "$wine_pid" || true
-      set_state process_exited
-      set_install_stage complete
+      if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
+        echo 'KakaoTalk login window is already visible after setup; skipping duplicate launch.'
+        set_state process_running
+        set_install_stage complete
+      else
+        set_install_stage launching
+        set_state launching
+        wine "$exe" &
+        wine_pid=$!
+        # Installation is complete when the app window is visible; keep the
+        # completion stage while the long-running KakaoTalk process stays open.
+        for attempt in $(seq 1 30); do
+          if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
+            break
+          fi
+          if ! kill -0 "$wine_pid" 2>/dev/null; then
+            break
+          fi
+          sleep 0.5
+        done
+        if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
+          set_state process_running
+          set_install_stage complete
+          echo 'KakaoTalk login window detected; installation stage is complete.'
+        else
+          echo 'KakaoTalk executable was launched, but its window is not visible yet.'
+        fi
+        wait "$wine_pid" || true
+        set_state process_exited
+      fi
     fi
 }
 install_mode=auto
