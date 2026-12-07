@@ -94,11 +94,14 @@ import xml.etree.ElementTree as ET
 path = sys.argv[1]
 tree = ET.parse(path)
 root = tree.getroot()
-number = root.find("./desktops/number")
+desktops = root.find("./desktops")
+if desktops is None:
+    desktops = ET.SubElement(root, "desktops")
+number = desktops.find("number")
 if number is None:
-    raise SystemExit("Openbox configuration has no desktop count")
+    number = ET.SubElement(desktops, "number")
 number.text = "1"
-names = root.find("./desktops/names")
+names = desktops.find("names")
 if names is not None:
     for name in list(names)[1:]:
         names.remove(name)

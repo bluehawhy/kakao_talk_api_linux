@@ -28,6 +28,8 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
     && locale-gen \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
+    && mkdir -p /tmp/.X11-unix \
+    && chmod 1777 /tmp/.X11-unix \
     && mkdir -p /data/wine/wine64 /data/settings /opt/kakao /opt/installer /home/app/.config/fcitx5 \
     && printf '%s\n' '[Groups/0]' 'Name=Default' 'Default Layout=us' 'DefaultIM=hangul' '' '[Groups/0/Items/0]' 'Name=keyboard-us' 'Layout=' '' '[Groups/0/Items/1]' 'Name=hangul' 'Layout=us' '' '[GroupOrder]' '0=Default' > /home/app/.config/fcitx5/profile \
     && chown -R app:app /data /opt/kakao /opt/installer /home/app/.config
