@@ -402,7 +402,7 @@ def select_kakao_installer_language(
             for page_mode in ("6", "11"):
                 try:
                     result = subprocess.run(
-                        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", page_mode],
+                        ["tesseract", "stdin", "stdout", "-l", "kor+eng", "--psm", page_mode],
                         input=crop_png,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
