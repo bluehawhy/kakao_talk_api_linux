@@ -256,12 +256,15 @@ class DesktopControl:
         ocr_language: str = "kor+eng",
         fallback_ratio: tuple[float, float] | None = None,
         fallback_button_name: str | None = None,
+        minimum_y_ratio: float = 0.58,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
             raise ValueError("window_title is required")
         if not button_names or any(not isinstance(name, str) or not name.strip() for name in button_names):
             raise ValueError("button_names are required")
+        if not isinstance(minimum_y_ratio, (int, float)) or not 0.58 <= minimum_y_ratio <= 0.96:
+            raise ValueError("minimum_y_ratio is outside the safe button area")
 
         normalize = lambda value: re.sub(r"[^0-9a-z가-힣]", "", value.casefold())
         accepted = {normalize(name) for name in button_names}
@@ -310,7 +313,7 @@ class DesktopControl:
                     center_y = top + height // 2
                     if center_x < geometry["x"] + geometry["width"] * 0.45:
                         continue
-                    if center_y < geometry["y"] + geometry["height"] * 0.58:
+                    if center_y < geometry["y"] + geometry["height"] * minimum_y_ratio:
                         continue
                     if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
                         continue
