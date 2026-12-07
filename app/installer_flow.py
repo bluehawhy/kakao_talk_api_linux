@@ -65,6 +65,7 @@ def click_and_confirm(
     transition_timeout: float = 15.0,
     fallback_position: tuple[float, float] | None = None,
     fallback_button_name: str | None = None,
+    button_min_y_ratio: float | None = None,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
     before_window = desktop.active_window()
@@ -83,6 +84,7 @@ def click_and_confirm(
             button_names=button_names,
             fallback_ratio=fallback_position,
             fallback_button_name=fallback_button_name,
+            minimum_y_ratio=button_min_y_ratio if button_min_y_ratio is not None else 0.58,
         )
     except DesktopError as exc:
         _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
@@ -541,8 +543,11 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             raise InstallerFlowError("active window is not a recognized KakaoTalk installer")
 
         screen_text = _screen_text(desktop)
-        _step_log("kakao_installer", "dialog_detected", window_title=title, screen_fingerprint=_page_fingerprint(screen_text))
+        screen_fingerprint = _page_fingerprint(screen_text)
+        _step_log("kakao_installer", "dialog_detected", window_title=title,
+                  screen_fingerprint=screen_fingerprint, screen_text=screen_text[:1600])
         normalized_screen = screen_text.casefold()
+        compact_screen = re.sub(r"[^0-9a-z가-힣]", "", normalized_screen)
         consent_screen = (
             "사용권" in screen_text
             or "사용자 계약" in screen_text
@@ -593,6 +598,62 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "next_screen_changed": result["next_screen_changed"],
             }
 
+        finish_screen = setup_window and any(
+            marker in compact_screen
+            for marker in (
+                "카카오톡설치완료",
+                "설치가완료되었습니다",
+                "installationcomplete",
+                "installationhasbeencompleted",
+            )
+        )
+        if finish_screen:
+            result = click_and_confirm(
+                desktop,
+                window_title=title,
+                button_names=("마침", "Finish"),
+                step="kakao_installer_finish",
+                transition_timeout=30.0,
+                fallback_position=(0.74, 0.92),
+                fallback_button_name="마침 (완료 화면 하단 버튼)",
+                button_min_y_ratio=0.84,
+            )
+            return {
+                "action": "installer_finished",
+                "step": "kakao_installer_finish",
+                "window_title": result["window_title"],
+                "button_name": result["button_name"],
+                "ocr_confidence": result["confidence"],
+                "next_window_title": result["next_window_title"],
+                "next_screen_changed": result["next_screen_changed"],
+            }
+
+        welcome_screen = setup_window and (
+            "카카오톡설치를시작합니다" in compact_screen
+            or "계속하시려면다음버튼을눌러주세요" in compact_screen
+            or "pressnexttocontinue" in compact_screen
+        )
+        if welcome_screen:
+            result = click_and_confirm(
+                desktop,
+                window_title=title,
+                button_names=("다음 >", "다음", "Next"),
+                step="kakao_installer_welcome",
+                transition_timeout=30.0,
+                fallback_position=(0.74, 0.92),
+                fallback_button_name="다음 (시작 화면 하단 버튼)",
+                button_min_y_ratio=0.84,
+            )
+            return {
+                "action": "button_clicked",
+                "step": "kakao_installer_welcome",
+                "window_title": result["window_title"],
+                "button_name": result["button_name"],
+                "ocr_confidence": result["confidence"],
+                "next_window_title": result["next_window_title"],
+                "next_screen_changed": result["next_screen_changed"],
+            }
+
         if language_window:
             if "한국어" not in screen_text:
                 geometry = desktop.window_geometry(int(window["id"]))
@@ -636,6 +697,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                     window_title=title,
                     button_names=names,
                     step="installer_continue",
+                    button_min_y_ratio=0.82,
                 )
             except DesktopError:
                 continue
