@@ -49,7 +49,16 @@
     .notice { color:#cbd5e1; font-size:13px; min-height:20px; }
     .install-controls { padding:16px; }
     .install-controls .controls { margin-top:12px; }
+    .install-login-grid { display:grid; grid-template-columns:minmax(0, 1fr) minmax(0, 1fr); gap:0 16px; align-items:stretch; }
+    .install-login-grid > .card { min-width:0; }
+    .kakao-login-form { display:grid; grid-template-columns:82px minmax(0, 1fr); align-items:center; gap:10px 12px; padding:16px; }
+    .kakao-login-form label { color:#cbd5e1; font-size:14px; }
+    .kakao-login-form input { width:100%; }
+    .kakao-login-form button { grid-column:2; justify-self:start; }
+    .kakao-login .hint { margin-bottom:8px; }
+    .kakao-login-notice { padding:0 16px; min-height:20px; }
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
+    @media (max-width: 760px) { .install-login-grid { grid-template-columns:1fr; gap:0; } }
     @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
   </style>
 </head>
@@ -76,16 +85,30 @@
         <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
       </div>
     </section>
-    <section class="card install-controls" aria-label="설치 명령">
-      <div class="tools-header"><h2>설치</h2><div class="controls">
-        <button id="wine-reset-button" type="button" disabled>Wine 초기화</button>
-        <button id="wine-install-button" type="button" disabled>Wine 설치 시작</button>
-        <button id="kakao-install-button" type="button" disabled>카카오톡 설치 시작</button>
-        <button id="install-refresh-button" type="button">상태 새로고침</button>
-      </div></div>
-      <p id="install-status" class="ocr-summary">로그인 후 설치 상태와 실행 가능 여부를 확인합니다.</p>
-      <p id="install-notice" class="notice" role="status" aria-live="polite"></p>
-    </section>
+    <div class="install-login-grid" aria-label="설치 및 카카오톡 로그인">
+      <section class="card install-controls" aria-label="설치 명령">
+        <div class="tools-header"><h2>설치</h2><div class="controls">
+          <button id="wine-reset-button" type="button" disabled>Wine 초기화</button>
+          <button id="wine-install-button" type="button" disabled>Wine 설치 시작</button>
+          <button id="kakao-install-button" type="button" disabled>카카오톡 설치 시작</button>
+          <button id="install-refresh-button" type="button">상태 새로고침</button>
+        </div></div>
+        <p id="install-status" class="ocr-summary">로그인 후 설치 상태와 실행 가능 여부를 확인합니다.</p>
+        <p id="install-notice" class="notice" role="status" aria-live="polite"></p>
+      </section>
+      <section class="card kakao-login" aria-label="카카오톡 로그인">
+        <div class="toolbar"><strong>카카오톡 로그인</strong></div>
+        <form id="kakao-login-form" class="kakao-login-form" autocomplete="off">
+          <label for="kakao-account">아이디</label>
+          <input id="kakao-account" type="text" autocomplete="off" required maxlength="320" placeholder="카카오 계정">
+          <label for="kakao-password">비밀번호</label>
+          <input id="kakao-password" type="password" autocomplete="off" required maxlength="256" placeholder="카카오톡 비밀번호">
+          <button id="kakao-login-button" type="submit" disabled>카카오톡 로그인</button>
+        </form>
+        <p class="hint">입력한 계정 정보는 카카오톡 화면에 전달한 뒤 저장하지 않습니다.</p>
+        <p id="kakao-login-notice" class="notice kakao-login-notice" role="status" aria-live="polite"></p>
+      </section>
+    </div>
     <section class="card tools" aria-label="OCR 및 버튼 선택">
       <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
         <label for="psm">인식 방식</label><select id="psm"><option value="auto">자동 선택</option><option value="7">줄 단위 인식</option><option value="6">일반 문단 (PSM 6)</option><option value="11">흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
@@ -117,6 +140,11 @@
     const installRefreshButton = document.getElementById("install-refresh-button");
     const installStatus = document.getElementById("install-status");
     const installNotice = document.getElementById("install-notice");
+    const kakaoLoginForm = document.getElementById("kakao-login-form");
+    const kakaoAccountInput = document.getElementById("kakao-account");
+    const kakaoPasswordInput = document.getElementById("kakao-password");
+    const kakaoLoginButton = document.getElementById("kakao-login-button");
+    const kakaoLoginNotice = document.getElementById("kakao-login-notice");
     const ocrSummary = document.getElementById("ocr-summary");
     const ocrFullText = document.getElementById("ocr-full-text");
     const ocrLines = document.getElementById("ocr-lines");
@@ -138,6 +166,7 @@
       sessionStorage.setItem("kakaoViewerExpiresAt", String(expiresAt));
       logoutButton.hidden = false;
       ocrButton.disabled = false;
+      kakaoLoginButton.disabled = false;
       refreshInstallStatus();
       expiryLabel.textContent = "세션 만료: " + new Date(expiresAt * 1000).toLocaleTimeString("ko-KR");
       clearTimeout(expiryTimer);
@@ -154,6 +183,9 @@
       wineInstallButton.disabled = true;
       wineResetButton.disabled = true;
       kakaoInstallButton.disabled = true;
+      kakaoLoginButton.disabled = true;
+      kakaoLoginForm.reset();
+      kakaoLoginNotice.textContent = "";
       wineAutoFlow = false;
       wineMonoClickSent = false;
       sessionStorage.removeItem("kakaoWineAutoFlow");
@@ -342,6 +374,26 @@
     logoutButton.addEventListener("click", async () => {
       try { await api("/v1/desktop/session/logout", {method:"POST"}); } catch (_) {}
       clearSession();
+    });
+    kakaoLoginForm.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (!token) { kakaoLoginNotice.textContent = "먼저 1시간 세션으로 로그인하세요."; return; }
+      kakaoLoginButton.disabled = true;
+      kakaoLoginNotice.textContent = "카카오톡 로그인 화면에 입력하고 있습니다…";
+      try {
+        await api("/v1/kakao/login", {
+          method:"POST",
+          headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({account:kakaoAccountInput.value, password:kakaoPasswordInput.value}),
+        });
+        kakaoLoginNotice.textContent = "로그인 요청을 보냈습니다. PC 인증이나 추가 확인이 나오면 화면에서 진행하세요.";
+      } catch (error) {
+        kakaoLoginNotice.textContent = error.message;
+      } finally {
+        kakaoAccountInput.value = "";
+        kakaoPasswordInput.value = "";
+        kakaoLoginButton.disabled = !token;
+      }
     });
     ocrButton.addEventListener("click", async () => {
       ocrButton.disabled = true;
