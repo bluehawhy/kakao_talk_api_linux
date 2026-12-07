@@ -556,8 +556,30 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         )
         if consent_screen:
             if "동의함" not in screen_text:
-                _step_log("license_consent", "button_not_recognized", window_title=title)
-                raise InstallerFlowError("license consent button was not recognized")
+                geometry = desktop.window_geometry(int(window["id"]))
+                # Focus the license text and move to its end so the consent
+                # control is enabled and visible before attempting OCR again.
+                desktop.click(
+                    geometry["x"] + geometry["width"] // 2,
+                    geometry["y"] + int(geometry["height"] * 0.62),
+                )
+                desktop.press("End")
+                for page_down in range(12):
+                    screen_text = _screen_text(desktop)
+                    _step_log(
+                        "license_consent",
+                        "scrolled_to_find_consent_button",
+                        page_down=page_down,
+                        consent_button_visible="동의함" in screen_text,
+                        screen_text=screen_text[:1000],
+                    )
+                    if "동의함" in screen_text:
+                        break
+                    desktop.press("Page_Down")
+                    time.sleep(0.15)
+                if "동의함" not in screen_text:
+                    _step_log("license_consent", "button_not_recognized_after_scroll", window_title=title)
+                    raise InstallerFlowError("license consent button was not recognized after scrolling")
             result = click_and_confirm(
                 desktop,
                 window_title=title,
