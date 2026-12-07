@@ -573,10 +573,16 @@ case "$install_mode" in
       set_install_mode installed
       bootstrap_wine &
       bootstrap_pid=$!
+    elif [ -f "$WINEPREFIX/.kakao-dependencies-ready" ]; then
+      echo "Wine dependencies are ready; resuming KakaoTalk installation after the prior failure."
+      install_mode=installing
+      set_install_mode installing
+      bootstrap_wine &
+      bootstrap_pid=$!
     else
       set_state install_failed
       set_install_stage install_failed
-      echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
+      echo 'Wine installation failed; waiting for POST /v1/wine/install to retry.'
     fi
     ;;
   installed)
