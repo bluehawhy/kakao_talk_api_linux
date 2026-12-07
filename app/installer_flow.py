@@ -72,7 +72,12 @@ _INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
         "step": "kakao_setup_warning",
         "titles": ("kakaotalk setup", "카카오톡 설치"),
         "button_markers": ("ok",),
-        "body_markers": ("kakaotalkinstallationisforcurrentuseronly", "clickoktocontinue"),
+        "body_markers": (
+            "kakaotalkinstallationisforcurrentuseronly",
+            "clickoktocontinue",
+            "runningtheinstallerasadministrator",
+            "clickoktocontinuetheinstallation",
+        ),
         "buttons": ("OK",),
     },
     {
@@ -157,18 +162,17 @@ def _resolve_installer_dialog(
     screen_text: str,
 ) -> dict[str, object] | None:
     compact_window_title = _compact_text(window_title)
-    compact_ocr_title = _compact_text(ocr_title_line)
     compact_last_line = _compact_text(ocr_last_line)
     compact_screen = _compact_text(screen_text)
     for dialog in _INSTALLER_DIALOGS:
         titles = dialog["titles"]
         button_markers = dialog["button_markers"]
         body_markers = dialog["body_markers"]
-        title_matches = any(
-            _compact_text(alias) in compact_window_title
-            and _compact_text(alias) in compact_ocr_title
-            for alias in titles
-        )
+        # X11 provides the active window title as structured metadata. Small
+        # installer title bars are often omitted by pixel OCR, so requiring
+        # the same title to be recognized twice incorrectly rejects valid
+        # dialogs (for example, "KakaoTalk Setup" with a visible OK button).
+        title_matches = any(_compact_text(alias) in compact_window_title for alias in titles)
         button_matches = not button_markers or any(
             _compact_text(marker) in compact_last_line for marker in button_markers
         )
@@ -183,7 +187,7 @@ def _resolve_installer_dialog(
 def _recognized_dialog_lines(
     desktop: DesktopControl,
     *,
-    ocr_language: str = "kor+eng",
+    ocr_language: str | None = None,
 ) -> tuple[dict[str, object], str, list[str]]:
     observation = desktop.recognize_screen(ocr_language=ocr_language)
     active_window = observation.get("active_window")
@@ -195,7 +199,12 @@ def _recognized_dialog_lines(
     selection = observation.get("ocr_selection")
     selected_psm = selection.get("psm") if isinstance(selection, dict) else None
     page = next((item for item in pages if isinstance(item, dict) and item.get("psm") == selected_psm), pages[0])
-    text = str(page.get("text", "")) if isinstance(page, dict) else ""
+    body_text = str(page.get("text", "")) if isinstance(page, dict) else ""
+    title = str(active_window.get("title", "")).strip()
+    # Keep the actual active title as a distinct first line. It comes from
+    # X11 window metadata, not a fabricated OCR word/coordinate, so button
+    # clicks still rely only on text detected from the screenshot.
+    text = f"{title}\n{body_text}" if title else body_text
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     return active_window, text, lines
 
