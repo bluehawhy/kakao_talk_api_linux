@@ -195,7 +195,9 @@ class DesktopControl:
             try:
                 window_id = _positive_int(int(raw_id.strip()), "window_id")
                 title = _run("xdotool", "getwindowname", str(window_id)).decode("utf-8", errors="replace").rstrip("\\n")
-                if title_pattern.casefold() not in title.casefold():
+                # The installer may switch to a localized or transient title;
+                # callers can request all visible windows with the explicit ".*" pattern.
+                if title_pattern != ".*" and title_pattern.casefold() not in title.casefold():
                     continue
                 geometry = self.window_geometry(window_id)
                 windows.append({"id": window_id, "title": title, **geometry})
