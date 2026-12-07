@@ -326,6 +326,16 @@ async def _watch_kakao_setup_warning() -> None:
                     windows_by_id[str(item.get("id"))] = item
             windows = list(windows_by_id.values())
             if not windows:
+                # xdotool title matching can miss Wine child windows after a locale
+                # change; enumerate visible windows and validate each active title below.
+                windows = await asyncio.to_thread(desktop.visible_windows, ".*")
+                if windows:
+                    print(
+                        "Kakao installer UI watcher: title search found no installer window; "
+                        f"checking all visible windows {[item.get('title') for item in windows]!r}",
+                        flush=True,
+                    )
+            if not windows:
                 attempted_page = None
                 print(
                     "Kakao installer UI watcher: scan stage='kakao_installation' "
