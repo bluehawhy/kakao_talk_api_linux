@@ -134,8 +134,9 @@ class DesktopControl:
         normalized_title = title.casefold()
         # Installer dialogs currently render their copy in English. Using the
         # Korean+English model on these short, compact messages tends to split
-        # English words into punctuation and stray characters. Keep normal
-        # desktop OCR bilingual, and use English only for known installer UI.
+        # English words into punctuation and stray characters (for example,
+        # the KakaoTalk current-user warning). Keep the normal desktop OCR
+        # bilingual, and use the English model only for known installer UI.
         installer_window = any(name in normalized_title for name in (
             "wine mono", "kakaotalk setup",
         ))
@@ -169,41 +170,6 @@ class DesktopControl:
             },
             "ocr": pages,
         }
-
-    def visible_windows(self, title_pattern: str) -> list[dict[str, object]]:
-        """Find visible X11 windows by title even when none is the active window."""
-        if not isinstance(title_pattern, str) or not title_pattern.strip() or len(title_pattern) > 120:
-            raise ValueError("title_pattern is required")
-        try:
-            result = subprocess.run(
-                ["xdotool", "search", "--onlyvisible", "--name", title_pattern],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=5.0,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise DesktopError("visible window search could not complete") from exc
-        if result.returncode == 1:
-            return []
-        if result.returncode:
-            raise DesktopError(f"visible window search failed with exit code {result.returncode}")
-
-        windows = []
-        for raw_id in result.stdout.decode("ascii", errors="ignore").splitlines():
-            try:
-                window_id = _positive_int(int(raw_id.strip()), "window_id")
-                title = _run("xdotool", "getwindowname", str(window_id)).decode("utf-8", errors="replace").rstrip("\\n")
-                # The installer may switch to a localized or transient title;
-                # callers can request all visible windows with the explicit ".*" pattern.
-                if title_pattern != ".*" and title_pattern.casefold() not in title.casefold():
-                    continue
-                geometry = self.window_geometry(window_id)
-                windows.append({"id": window_id, "title": title, **geometry})
-            except (ValueError, DesktopError):
-                continue
-        return windows
 
     def active_window(self) -> dict[str, object]:
         with desktop_transaction():
@@ -258,15 +224,12 @@ class DesktopControl:
         ocr_language: str = "kor+eng",
         fallback_ratio: tuple[float, float] | None = None,
         fallback_button_name: str | None = None,
-        minimum_y_ratio: float = 0.58,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
             raise ValueError("window_title is required")
         if not button_names or any(not isinstance(name, str) or not name.strip() for name in button_names):
             raise ValueError("button_names are required")
-        if not isinstance(minimum_y_ratio, (int, float)) or not 0.58 <= minimum_y_ratio <= 0.96:
-            raise ValueError("minimum_y_ratio is outside the safe button area")
 
         normalize = lambda value: re.sub(r"[^0-9a-z가-힣]", "", value.casefold())
         accepted = {normalize(name) for name in button_names}
@@ -315,7 +278,7 @@ class DesktopControl:
                     center_y = top + height // 2
                     if center_x < geometry["x"] + geometry["width"] * 0.45:
                         continue
-                    if center_y < geometry["y"] + geometry["height"] * minimum_y_ratio:
+                    if center_y < geometry["y"] + geometry["height"] * 0.58:
                         continue
                     if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
                         continue

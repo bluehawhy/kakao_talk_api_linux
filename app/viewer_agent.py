@@ -295,7 +295,7 @@ def _managed_viewer_html() -> str:
 <body><div id="state">세션 연결 대기 중</div><iframe id="vnc" title="카카오톡 가상 데스크톱"></iframe>
 <script>
 (() => {
-  const allowedParent = "https://app.bluewaikiki.top";
+  const allowedParent = new URLSearchParams(location.search).get("parentOrigin") || new URL(document.referrer).origin;
   const base = location.pathname.replace(/\/viewer\/managed\.html$/, "");
   const state = document.getElementById("state");
   const vnc = document.getElementById("vnc");

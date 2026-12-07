@@ -23,7 +23,11 @@ HOP_HEADERS = {
 app = FastAPI(title="Kakao Talk API Gateway", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["https://app.bluewaikiki.top"],
+    allow_origins=[
+        "https://app.bluewaikiki.top",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+    ],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
 )

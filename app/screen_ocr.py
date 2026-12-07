@@ -129,7 +129,9 @@ def _local_dark(gray, radius):
 
 def _text_mask(gray):
     """Keep character-sized marks for layout. The OCR pass still uses the original pixels."""
-    mask = _local_dark(gray, 11).point(lambda pixel: 255 if pixel >= 42 else 0)
+    # Pale UI labels (for example Kakao's gray text on a yellow panel) have
+    # weaker local contrast than ordinary black-on-white document text.
+    mask = _local_dark(gray, 11).point(lambda pixel: 255 if pixel >= 26 else 0)
     draw = ImageDraw.Draw(mask)
     for vertical, source in ((False, mask.copy()), (True, mask.transpose(Image.Transpose.TRANSPOSE))):
         data = source.tobytes()
@@ -224,13 +226,13 @@ def _line_words(rgb, rect, *, origin, language, deadline):
     left, top, right, bottom = rect
     region = rgb.crop(rect)
     gray = region.convert("L")
-    zoom = 3
+    zoom = 4
     offset = origin[0] + left, origin[1] + top
     enlarged = gray.resize((gray.width * zoom, gray.height * zoom), Image.Resampling.LANCZOS)
 
-    def read(image, position=offset, scale=zoom):
+    def read(image, position=offset, scale=zoom, psm=7):
         rows = _read(
-            image, language=language, psm=7, origin=position, scale=(scale, scale),
+            image, language=language, psm=psm, origin=position, scale=(scale, scale),
             border=20, deadline=deadline,
         )
         return [word for row in (rows or []) for word in row]
@@ -246,7 +248,28 @@ def _line_words(rgb, rect, *, origin, language, deadline):
     contrast = ImageOps.invert(enlarged) if inverted else enlarged
     contrast = ImageOps.invert(_local_dark(contrast, 15).point(lambda pixel: min(255, pixel * 2)))
     enhanced = read(contrast)
-    words = enhanced if enhanced and _quality(enhanced) >= _quality(original) - 2 else original
+
+    # Build a second, locally thresholded image. This separates faint gray
+    # labels from colored panels and white button surfaces without relying on
+    # one global brightness threshold for the whole dialog.
+    source = ImageOps.invert(gray) if inverted else gray
+    local_ink = _local_dark(source, 11)
+    thresholded = local_ink.point(lambda pixel: 0 if pixel >= 20 else 255)
+    thresholded = thresholded.resize(
+        (thresholded.width * zoom, thresholded.height * zoom), Image.Resampling.NEAREST,
+    )
+    binary = read(thresholded)
+
+    candidates = [candidate for candidate in (original, enhanced, binary) if candidate]
+    words = max(candidates, key=_quality) if candidates else []
+
+    # Tesseract's raw-line mode can recover compact Korean labels that PSM 7
+    # splits around icons or unusually wide spaces. Only spend the extra pass
+    # when the first readings are weak, keeping the screen OCR time bounded.
+    if words and _quality(words) < 68 and time.monotonic() < deadline - 0.25:
+        raw_line = read(contrast, psm=13)
+        if raw_line and _quality(raw_line) > _quality(words):
+            words = raw_line
     if not words or not any(_letters(word) for word in words):
         return []
     if _quality(words) < 30 and len(words) < 2:

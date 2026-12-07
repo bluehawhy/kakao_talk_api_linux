@@ -41,6 +41,58 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 - [실행 기반과 가상 화면 열기·끄기](docs/06-runtime.md)
 - [서버 내부 기본 화면 조작](docs/07-desktop-control.md)
 
+## 로컬 실행 및 카카오톡 화면 보기
+
+Docker Compose로 API, noVNC 화면 뷰어, Wine·카카오톡 데스크톱을 실행하고 같은 컴퓨터의 브라우저에서 가상 화면을 확인할 수 있습니다. 로컬 API 포트는 `127.0.0.1:8000`에만 연결되며, VNC 원본 포트는 외부에 공개하지 않습니다.
+
+### 1. 컨테이너 실행
+
+저장소 루트(`kakao_talk_api_linux`)에서 실행합니다.
+
+```bash
+docker compose up --build -d
+docker compose ps
+curl http://127.0.0.1:8000/healthz
+```
+
+처음 실행할 때는 Wine 준비와 카카오톡 설치가 진행될 수 있습니다. 진행 상황과 오류는 다음 명령으로 확인합니다.
+
+```bash
+docker compose logs -f kakao-desktop
+```
+
+### 2. 가상 화면 비밀번호 설정
+
+별도의 가상 화면 비밀번호를 한 번 설정합니다. 이 비밀번호는 카카오 계정 비밀번호와 다릅니다.
+
+```bash
+docker compose exec kakao-viewer debug-desktop password
+```
+
+### 3. 로컬 웹 화면 열기
+
+저장소 루트에서 정적 페이지 서버를 실행합니다.
+
+```bash
+python3 -m http.server 8080 --bind 127.0.0.1
+```
+
+같은 컴퓨터의 브라우저에서 아래 주소를 엽니다.
+
+```text
+http://127.0.0.1:8080/?api=http%3A%2F%2F127.0.0.1%3A8000
+```
+
+화면 페이지에서 앞서 설정한 가상 화면 비밀번호로 로그인하면 카카오톡 가상 화면이 표시됩니다. 이 페이지는 설치 상태 확인과 OCR 버튼 조작도 제공합니다. 별도 터미널에서 `Ctrl+C`를 누르면 정적 페이지 서버를 종료할 수 있습니다.
+
+API 상태 확인 주소는 `http://127.0.0.1:8000/healthz`입니다. 종료할 때는 저장소 루트에서 다음을 실행합니다.
+
+```bash
+docker compose down
+```
+
+> 로컬 접속은 Compose가 실행 중인 같은 컴퓨터에서만 가능합니다. 다른 기기나 외부 네트워크에서 보려면 별도 네트워크·인증 설정이 필요합니다. 카카오톡 로그인은 화면에 표시되는 카카오톡에서 진행합니다.
+
 ## 진행 순서
 
 1. Docker에서 카카오톡 실행과 로그인·인증 가능성을 확인합니다.
