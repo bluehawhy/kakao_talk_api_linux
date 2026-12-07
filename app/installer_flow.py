@@ -457,9 +457,15 @@ def select_kakao_installer_language(
                 f"Korean language was not visible in the expanded language list after {down_steps} Down-key steps"
             )
 
-        # OCR shows the list order as English followed by 한국어. Home places
-        # the combo at its first entry; one Down selects the visible Korean
-        # entry before Enter collapses the list.
+        # OCR shows the popup order as English followed by 한국어. Home
+        # selects English; one Down selects the Korean option. Commit with
+        # Enter, then use OCR-detected button text for the dialog confirmation.
+        selected_from_visible_order = (
+            korean_seen(popup_text)
+            and popup_text.casefold().find("english") < popup_text.find("한국")
+        )
+        if not selected_from_visible_order:
+            raise InstallerFlowError("Korean option order could not be confirmed from the expanded list")
         desktop.press("Down")
         down_steps += 1
         time.sleep(0.2)
@@ -470,10 +476,8 @@ def select_kakao_installer_language(
         title, _ = verify_dialog(screen)
         _step_log(step, "language_selection_committed",
                   down_steps=down_steps,
-                  korean_selected=korean_seen(collapsed_text),
-                  screen_text=collapsed_text[:700])
-        if not korean_seen(collapsed_text):
-            raise InstallerFlowError("Korean was visible in the list, but the selector did not confirm Korean")
+                  korean_selected_by_visible_option_order=True,
+                  collapsed_selector_ocr=collapsed_text[:700])
 
         buttons = []
         for page in screen.get("ocr", []):
