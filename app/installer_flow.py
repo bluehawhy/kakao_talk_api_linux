@@ -390,22 +390,26 @@ def select_kakao_installer_language(
         )
 
         selector_x = left + width // 2
-        selector_y = top + int(height * 0.62)
+        # The language combo is above the bottom-row OK/Cancel buttons. Keep
+        # the click clear of the default OK button so Return cannot dismiss the
+        # dialog before OCR confirms the language.
+        selector_y = top + int(height * 0.50)
         down_steps = 0
         if not korean_is_selected(text):
-            # Focus the language selector, go to its first item, then commit each
-            # candidate before OCR so we can tell which language is selected.
             desktop.click(selector_x, selector_y)
             desktop.press("Home")
-            desktop.press("Return")
             time.sleep(0.2)
             screen = desktop.recognize_screen()
             title, text = selected_text(screen)
-            _step_log(step, "language_candidate_checked", down_steps=0, screen_text=text[:700])
+            _step_log(
+                step,
+                "language_candidate_checked",
+                down_steps=0,
+                korean_visible=korean_is_selected(text),
+                screen_text=text[:700],
+            )
             while not korean_is_selected(text) and down_steps < max_down_steps:
-                desktop.click(selector_x, selector_y)
                 desktop.press("Down")
-                desktop.press("Return")
                 down_steps += 1
                 time.sleep(0.2)
                 screen = desktop.recognize_screen()
@@ -414,13 +418,28 @@ def select_kakao_installer_language(
                     step,
                     "language_candidate_checked",
                     down_steps=down_steps,
+                    korean_visible=korean_is_selected(text),
+                    screen_text=text[:700],
+                )
+
+            if korean_is_selected(text):
+                # Commit the highlighted language only after OCR sees Korean,
+                # then read the collapsed selector again before pressing OK.
+                desktop.press("Return")
+                time.sleep(0.2)
+                screen = desktop.recognize_screen()
+                title, text = selected_text(screen)
+                _step_log(
+                    step,
+                    "language_selection_committed",
+                    down_steps=down_steps,
                     korean_selected=korean_is_selected(text),
                     screen_text=text[:700],
                 )
 
         if not korean_is_selected(text):
             raise InstallerFlowError(
-                f"Korean language was not found after {down_steps} Down-key steps"
+                f"Korean language was not selected after {down_steps} Down-key steps"
             )
 
         pages = screen.get("ocr", [])
