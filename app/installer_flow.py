@@ -66,6 +66,7 @@ def click_and_confirm(
     fallback_position: tuple[float, float] | None = None,
     fallback_button_name: str | None = None,
     button_min_y_ratio: float | None = None,
+    keyboard_fallback_if_click_fails: bool = False,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
     before_window = desktop.active_window()
@@ -87,8 +88,29 @@ def click_and_confirm(
             minimum_y_ratio=button_min_y_ratio if button_min_y_ratio is not None else 0.58,
         )
     except DesktopError as exc:
+        normalized_before_text = re.sub(r"[^0-9a-z가-힣]", "", before_text.casefold())
+        recognized_button_text = any(
+            re.sub(r"[^0-9a-z가-힣]", "", name.casefold()) in normalized_before_text
+            for name in button_names
+        )
         _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
-        raise
+        if not keyboard_fallback_if_click_fails or not recognized_button_text:
+            raise
+        desktop.press("Return")
+        clicked = {
+            "window_title": before_title,
+            "button_name": fallback_button_name or f"{button_names[0]} (Enter fallback)",
+            "confidence": 0.0,
+            "x": None,
+            "y": None,
+        }
+        _step_log(
+            step,
+            "keyboard_fallback_dispatched",
+            key="Return",
+            recognized_button_text=True,
+            source_error=str(exc),
+        )
 
     _step_log(
         step, "button_clicked",
@@ -642,6 +664,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 fallback_position=(0.74, 0.92),
                 fallback_button_name="마침 (완료 화면 하단 버튼)",
                 button_min_y_ratio=0.84,
+                keyboard_fallback_if_click_fails=True,
             )
             return {
                 "action": "installer_finished",
