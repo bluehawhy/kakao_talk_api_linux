@@ -135,6 +135,7 @@ async def startup() -> None:
         applied_revision = None
     # Installation UI must progress without a browser or viewer session.
     asyncio.create_task(_watch_wine_mono_dialog())
+    asyncio.create_task(_watch_kakao_setup_warning())
 
 
 async def _watch_wine_mono_dialog() -> None:
@@ -253,6 +254,117 @@ async def _watch_wine_mono_dialog() -> None:
             print(
                 f"Installer UI watcher: scan failed error={type(exc).__name__}: {exc}; "
                 "will retry on next scan",
+                flush=True,
+            )
+        await asyncio.sleep(5)
+
+
+_kakao_warning_click_lock = threading.Lock()
+
+
+async def _watch_kakao_setup_warning() -> None:
+    """OCR KakaoTalk's current-user warning on the server and click its verified OK button."""
+    attempted_window_id: int | None = None
+    while True:
+        try:
+            progress = install_progress()
+            if progress["stage"] != "kakao_installation":
+                attempted_window_id = None
+                await asyncio.sleep(5)
+                continue
+
+            desktop = DesktopControl()
+            windows = await asyncio.to_thread(desktop.visible_windows, "KakaoTalk Setup")
+            if not windows:
+                attempted_window_id = None
+                print(
+                    "Kakao installer UI watcher: scan stage='kakao_installation' "
+                    "visible_setup_windows=0",
+                    flush=True,
+                )
+                await asyncio.sleep(5)
+                continue
+
+            for window in windows:
+                window_id = int(window["id"])
+                title = str(window.get("title", ""))
+                try:
+                    await asyncio.to_thread(desktop.activate_window, window_id)
+                    screen = await asyncio.to_thread(desktop.recognize_screen)
+                    active_title = str((screen.get("active_window") or {}).get("title", ""))
+                    pages = screen.get("ocr", [])
+                    selected_psm = (screen.get("ocr_selection") or {}).get("psm")
+                    page = next((item for item in pages if item.get("psm") == selected_psm), None)
+                    text = str((page or {}).get("text", ""))
+                    words = [
+                        word for item in pages for word in item.get("words", [])
+                        if isinstance(word, dict)
+                    ]
+                    button_candidates = [
+                        {
+                            "text": word.get("text"),
+                            "confidence": word.get("confidence"),
+                            "box": word.get("box"),
+                            "psm": item.get("psm"),
+                        }
+                        for item in pages
+                        for word in item.get("words", [])
+                        if re.sub(r"[^0-9a-z]", "", str(word.get("text", "")).casefold())
+                        in {"ok", "0k"}
+                    ]
+                    print(
+                        f"Kakao installer UI watcher: OCR scan id={window_id} "
+                        f"active_title={active_title!r} psm={selected_psm!r} "
+                        f"language={screen.get('language')!r} words={len(words)} "
+                        f"text={text[:1400]!r} ok_candidates={button_candidates!r}",
+                        flush=True,
+                    )
+                    if "kakaotalk setup" not in active_title.casefold():
+                        print(
+                            f"Kakao installer UI watcher: active window mismatch "
+                            f"expected={title!r} actual={active_title!r}",
+                            flush=True,
+                        )
+                        continue
+                    if attempted_window_id == window_id:
+                        print(
+                            f"Kakao installer UI watcher: warning remains visible after click; "
+                            f"no repeat click id={window_id}",
+                            flush=True,
+                        )
+                        continue
+                    try:
+                        with _kakao_warning_click_lock:
+                            result = await asyncio.to_thread(
+                                confirm_kakao_setup_warning, desktop, screen=screen
+                            )
+                    except (InstallerFlowError, DesktopError) as exc:
+                        print(
+                            f"Kakao installer UI watcher: OK click skipped "
+                            f"reason={type(exc).__name__}: {exc}; will OCR again",
+                            flush=True,
+                        )
+                    else:
+                        attempted_window_id = window_id
+                        print(
+                            "Kakao installer UI watcher: verified current-user warning "
+                            f"OK click dispatched button={result.get('button_name')!r} "
+                            f"x={result.get('x')} y={result.get('y')} "
+                            f"ocr_confidence={result.get('ocr_confidence')}",
+                            flush=True,
+                        )
+                except (DesktopError, InstallerFlowError) as exc:
+                    print(
+                        f"Kakao installer UI watcher: window/OCR scan failed "
+                        f"id={window_id} error={type(exc).__name__}: {exc}; will retry",
+                        flush=True,
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            print(
+                f"Kakao installer UI watcher: scan failed "
+                f"error={type(exc).__name__}: {exc}; will retry",
                 flush=True,
             )
         await asyncio.sleep(5)
