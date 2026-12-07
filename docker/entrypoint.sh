@@ -412,8 +412,13 @@ PY
     fi
     set_state wine_ready
     set_install_stage wine_ready
-    set_install_mode wine_ready
-    echo 'Wine environment is ready; waiting for POST /v1/kakao/install before downloading or launching the KakaoTalk installer.'
+    if [ "${install_mode:-auto}" = "installing" ] || [ "${install_mode:-auto}" = "kakao_requested" ]; then
+      echo 'Resuming KakaoTalk setup after container restart; preserving the existing Wine prefix.'
+      set_install_mode kakao_requested
+    else
+      set_install_mode wine_ready
+      echo 'Wine environment is ready; waiting for POST /v1/kakao/install before downloading or launching the KakaoTalk installer.'
+    fi
     while [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" != "kakao_requested" ]; do
       sleep 2
     done
