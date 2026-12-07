@@ -232,40 +232,104 @@ def click_wine_mono_install(
         }
 
 
-def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[str, object]:
-    """Dismiss only KakaoTalk's current-user warning; do not advance other pages."""
+def confirm_kakao_setup_warning(
+    desktop: DesktopControl | None = None,
+    *,
+    screen: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Click OCR-matched OK only on KakaoTalk's current-user warning dialog."""
     desktop = desktop or DesktopControl()
     step = "kakao_setup_warning"
     with desktop_transaction(timeout=45.0):
-        window = desktop.active_window()
+        screen = screen or desktop.recognize_screen()
+        window = screen.get("active_window", {})
         title = str(window.get("title", ""))
-        normalized_title = title.casefold()
-        if "kakaotalk setup" not in normalized_title and "카카오톡 설치" not in title:
+        if "kakaotalk setup" not in title.casefold() and "카카오톡 설치" not in title:
+            _step_log(step, "wrong_dialog", actual=title)
             raise InstallerFlowError("active window is not the KakaoTalk setup warning")
 
-        screen_text = _screen_text(desktop)
-        normalized_screen = screen_text.casefold()
-        if "current user only" not in normalized_screen or "click ok to continue" not in normalized_screen:
-            raise InstallerFlowError("the KakaoTalk current-user warning is not visible")
+        pages = screen.get("ocr", [])
+        selected_psm = (screen.get("ocr_selection") or {}).get("psm")
+        selected_page = next((page for page in pages if page.get("psm") == selected_psm), None)
+        screen_text = str((selected_page or {}).get("text", ""))
+        normalized_text = re.sub(r"[^a-z0-9]+", "", screen_text.casefold())
+        has_current_user_warning = (
+            "currentuseronly" in normalized_text
+            and (
+                "clickoktocontinue" in normalized_text
+                or ("continue" in normalized_text and "installation" in normalized_text)
+            )
+        )
+        words = [
+            word for page in pages for word in page.get("words", [])
+            if isinstance(word, dict)
+        ]
+        geometry = screen.get("window_geometry") or {}
+        candidates: list[dict[str, object]] = []
+        for word in words:
+            label = re.sub(r"[^a-z0-9]+", "", str(word.get("text", "")).casefold())
+            if label not in {"ok", "0k"}:
+                continue
+            box = word.get("box") or {}
+            try:
+                left, top = int(geometry["x"]), int(geometry["y"])
+                width, height = int(geometry["width"]), int(geometry["height"])
+                x = int(box["x"]) + int(box["width"]) // 2
+                y = int(box["y"]) + int(box["height"]) // 2
+                confidence = float(word["confidence"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if (
+                confidence >= 20
+                and left + width * 0.25 <= x <= left + width * 0.75
+                and top + height * 0.65 <= y <= top + height * 0.98
+            ):
+                candidates.append({
+                    "text": str(word.get("text", "")),
+                    "confidence": round(confidence, 1),
+                    "x": x,
+                    "y": y,
+                    "box": box,
+                })
 
-        _step_log(step, "recognized", window_title=title, screen_fingerprint=_page_fingerprint(screen_text))
-        result = click_and_confirm(
-            desktop,
+        _step_log(
+            step,
+            "ocr_scan_completed",
             window_title=title,
-            button_names=("OK",),
-            step=step,
-            fallback_position=(0.51, 0.86),
-            fallback_button_name="OK (KakaoTalk warning position fallback)",
+            selected_psm=selected_psm,
+            language=screen.get("language"),
+            window_geometry=geometry,
+            warning_text_detected=has_current_user_warning,
+            screen_text=screen_text[:1400],
+            ok_button_candidates=candidates,
+        )
+        if not has_current_user_warning:
+            raise InstallerFlowError("the KakaoTalk current-user warning text was not recognized")
+        if not candidates:
+            raise InstallerFlowError("OCR did not find the warning dialog's OK button")
+
+        button = max(candidates, key=lambda item: float(item["confidence"]))
+        desktop.click(int(button["x"]), int(button["y"]))
+        _step_log(
+            step,
+            "ok_click_dispatched",
+            button_name=button["text"],
+            confidence=button["confidence"],
+            x=button["x"],
+            y=button["y"],
+            click_source="current_user_warning_cropped_ocr",
         )
         return {
             "action": "button_clicked",
             "step": step,
-            "window_title": result["window_title"],
-            "button_name": result["button_name"],
-            "ocr_confidence": result["confidence"],
-            "next_window_title": result["next_window_title"],
-            "next_screen_changed": result["next_screen_changed"],
-            "next_screen_fingerprint": result["next_screen_fingerprint"],
+            "window_title": title,
+            "button_name": button["text"],
+            "ocr_confidence": button["confidence"],
+            "x": button["x"],
+            "y": button["y"],
+            "ocr_text": screen_text[:1400],
+            "ocr_selection": screen.get("ocr_selection"),
+            "click_dispatched": True,
         }
 
 
