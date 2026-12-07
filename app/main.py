@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import httpx
 import os
 import re
@@ -16,7 +17,7 @@ import time
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -779,6 +780,121 @@ def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dic
             status_code=503,
             detail={"code": "screen_ocr_failed", "message": str(exc)},
         ) from exc
+
+
+@app.post("/v1/kakao/login")
+async def submit_kakao_login(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Type transient credentials into the verified KakaoTalk login window."""
+    authorize_viewer_session(authorization)
+    try:
+        content_length = int(request.headers.get("content-length", "0") or "0")
+    except ValueError:
+        content_length = 0
+    if content_length > 4096:
+        raise HTTPException(status_code=413, detail={"code": "login_request_too_large"})
+
+    raw_body = await request.body()
+    if len(raw_body) > 4096:
+        raise HTTPException(status_code=413, detail={"code": "login_request_too_large"})
+    try:
+        payload = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail={"code": "invalid_login_request"})
+    if not isinstance(payload, dict) or set(payload) != {"account", "password"}:
+        raise HTTPException(status_code=400, detail={"code": "invalid_login_request"})
+
+    account = payload.get("account")
+    password = payload.get("password")
+    if (
+        not isinstance(account, str)
+        or not isinstance(password, str)
+        or not account.strip()
+        or not password
+        or len(account) > 320
+        or len(password) > 256
+        or any(ord(char) < 32 or ord(char) == 127 for char in account + password)
+    ):
+        raise HTTPException(status_code=422, detail={"code": "invalid_login_credentials"})
+    account = account.strip()
+
+    control = DesktopControl()
+    try:
+        with desktop_transaction(timeout=45.0):
+            window = control.active_window()
+            title = str(window.get("title", ""))
+            normalized_title = title.casefold()
+            if not any(name in normalized_title for name in ("kakaotalk", "카카오톡")):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_window_not_active"},
+                )
+            if any(name in normalized_title for name in ("setup", "installer", "설치")):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_window_not_active"},
+                )
+
+            screen = control.recognize_screen()
+            screen_window = screen.get("active_window")
+            if not isinstance(screen_window, dict) or screen_window.get("id") != window.get("id"):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_window_changed"},
+                )
+            ocr_text = " ".join(
+                str(page.get("text", ""))
+                for page in screen.get("ocr", [])
+                if isinstance(page, dict)
+            )
+            normalized_text = re.sub(r"[^0-9a-z가-힣]", "", ocr_text.casefold())
+            has_login = "로그인" in normalized_text or "login" in normalized_text
+            has_account = any(marker in normalized_text for marker in ("카카오계정", "qrcode", "qr코드"))
+            has_password = "비밀번호" in normalized_text or "password" in normalized_text
+            if not (has_login and has_account and has_password):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_screen_not_recognized"},
+                )
+
+            geometry = screen.get("window_geometry")
+            if not isinstance(geometry, dict):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_window_geometry_unavailable"},
+                )
+            # These window-relative points match the stacked account/password fields and login button.
+            center_x = int(geometry["x"]) + int(geometry["width"]) // 2
+            id_y = int(geometry["y"]) + round(int(geometry["height"]) * 0.385)
+            password_y = int(geometry["y"]) + round(int(geometry["height"]) * 0.44)
+            login_y = int(geometry["y"]) + round(int(geometry["height"]) * 0.51)
+
+            try:
+                control.click(center_x, id_y)
+                control.press("ctrl+a")
+                control.paste_text(account)
+                control.set_clipboard("")
+                control.click(center_x, password_y)
+                control.press("ctrl+a")
+                control.paste_text(password)
+                control.set_clipboard("")
+                control.click(center_x, login_y)
+            except DesktopError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail={"code": "kakao_login_input_failed"},
+                ) from exc
+            finally:
+                try:
+                    control.set_clipboard("")
+                except DesktopError:
+                    pass
+    except DesktopError as exc:
+        raise HTTPException(status_code=503, detail={"code": "kakao_login_desktop_unavailable"}) from exc
+
+    return {"submitted": True, "active_window": title}
 
 
 @app.post("/v1/desktop/click")
