@@ -326,13 +326,28 @@ async def _watch_kakao_setup_warning() -> None:
                     windows_by_id[str(item.get("id"))] = item
             windows = list(windows_by_id.values())
             if not windows:
-                # xdotool title matching can miss Wine child windows after a locale
-                # change; enumerate visible windows and validate each active title below.
-                windows = await asyncio.to_thread(desktop.visible_windows, ".*")
-                if windows:
+                # xdotool title matching can miss Wine child windows after a locale change.
+                # Prefer the focused window (the installer is the visible active dialog),
+                # then consider only matching titles from the all-window fallback.
+                active_window = await asyncio.to_thread(desktop.active_window)
+                active_title = str(active_window.get("title", ""))
+                if "kakaotalk setup" in active_title.casefold() or "카카오톡 설치" in active_title:
+                    windows = [active_window]
                     print(
-                        "Kakao installer UI watcher: title search found no installer window; "
-                        f"checking all visible windows {[item.get('title') for item in windows]!r}",
+                        "Kakao installer UI watcher: using focused installer window "
+                        f"id={active_window.get('id')} title={active_title!r}",
+                        flush=True,
+                    )
+                else:
+                    all_visible = await asyncio.to_thread(desktop.visible_windows, ".*")
+                    windows = [
+                        item for item in all_visible
+                        if "kakaotalk setup" in str(item.get("title", "")).casefold()
+                        or "카카오톡 설치" in str(item.get("title", ""))
+                    ]
+                    print(
+                        "Kakao installer UI watcher: focused window was not the installer; "
+                        f"matching visible windows {[item.get('title') for item in windows]!r}",
                         flush=True,
                     )
             if not windows:
