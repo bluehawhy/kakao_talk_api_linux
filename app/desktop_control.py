@@ -123,7 +123,7 @@ class DesktopControl:
                 raise DesktopError("screen capture did not return PNG data")
             return data
 
-    def recognize_screen(self) -> dict[str, object]:
+    def recognize_screen(self, *, ocr_language: str | None = None) -> dict[str, object]:
         """Read window text and keep word boxes in virtual screen coordinates."""
         with desktop_transaction(timeout=8.0):
             window = self.active_window()
@@ -140,7 +140,9 @@ class DesktopControl:
         installer_window = any(name in normalized_title for name in (
             "wine mono", "kakaotalk setup",
         ))
-        language = "eng" if installer_window else "kor+eng"
+        language = ocr_language or ("eng" if installer_window else "kor+eng")
+        if language not in {"eng", "kor+eng"}:
+            raise ValueError("unsupported OCR language profile")
         try:
             with Image.open(BytesIO(png)) as image:
                 width, height = image.size

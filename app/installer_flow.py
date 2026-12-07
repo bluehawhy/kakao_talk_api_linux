@@ -60,6 +60,146 @@ def _step_log(step: str, event: str, **details: object) -> None:
     print(f"Installer UI: step={step} event={event} {fields}".rstrip(), flush=True)
 
 
+def _compact_text(value: str) -> str:
+    return re.sub(r"[^0-9a-z가-힣]", "", value.casefold())
+
+
+# Resolve every action from the OCR title line and the final OCR line, with
+# optional body markers for dialogs that share the same title and button label.
+# This is a lookup table, not a fixed sequence.
+_INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
+    {
+        "step": "kakao_setup_warning",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("ok",),
+        "body_markers": ("kakaotalkinstallationisforcurrentuseronly", "clickoktocontinue"),
+        "buttons": ("OK",),
+    },
+    {
+        "step": "installer_language",
+        "titles": ("installer language",),
+        "button_markers": ("ok",),
+        "body_markers": (),
+        "buttons": ("OK",),
+        "select_korean": True,
+    },
+    {
+        "step": "license_consent",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("동의함",),
+        "body_markers": ("licenseagreement", "termsofuse", "사용자계약", "사용권"),
+        "buttons": ("동의함",),
+    },
+    {
+        "step": "installer_welcome",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("다음", "next"),
+        "body_markers": ("welcometothekakaotalksetupwizard", "welcometothekakaotalksetup"),
+        "buttons": ("다음 >", "다음", "Next >", "Next"),
+    },
+    {
+        "step": "installer_destination",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("다음", "next"),
+        "body_markers": ("selectdestinationlocation", "설치위치선택", "설치폴더선택"),
+        "buttons": ("다음 >", "다음", "Next >", "Next"),
+    },
+    {
+        "step": "installer_components",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("다음", "next"),
+        "body_markers": ("selectcomponents", "구성요소선택"),
+        "buttons": ("다음 >", "다음", "Next >", "Next"),
+    },
+    {
+        "step": "installer_start_menu",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("다음", "next"),
+        "body_markers": ("selectstartmenufolder", "시작메뉴폴더선택"),
+        "buttons": ("다음 >", "다음", "Next >", "Next"),
+    },
+    {
+        "step": "installer_tasks",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("다음", "next"),
+        "body_markers": ("selectadditionaltasks", "추가작업선택"),
+        "buttons": ("다음 >", "다음", "Next >", "Next"),
+    },
+    {
+        "step": "installer_ready",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("설치", "install"),
+        "body_markers": ("readytoinstall", "설치를준비", "설치준비완료"),
+        "buttons": ("설치(I)", "설치", "Install(I)", "Install"),
+    },
+    {
+        "step": "installer_complete",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": ("마침", "finish"),
+        "body_markers": ("completingthekakaotalksetupwizard", "setuphasfinishedinstalling", "설치가완료"),
+        "buttons": ("마침", "Finish"),
+    },
+    {
+        "step": "installer_in_progress",
+        "titles": ("kakaotalk setup", "카카오톡 설치"),
+        "button_markers": (),
+        "body_markers": ("pleasewaitwhilesetupinstalls", "installationinprogress", "설치중"),
+        "buttons": (),
+        "wait": True,
+    },
+)
+
+
+def _resolve_installer_dialog(
+    window_title: str,
+    ocr_title_line: str,
+    ocr_last_line: str,
+    screen_text: str,
+) -> dict[str, object] | None:
+    compact_window_title = _compact_text(window_title)
+    compact_ocr_title = _compact_text(ocr_title_line)
+    compact_last_line = _compact_text(ocr_last_line)
+    compact_screen = _compact_text(screen_text)
+    for dialog in _INSTALLER_DIALOGS:
+        titles = dialog["titles"]
+        button_markers = dialog["button_markers"]
+        body_markers = dialog["body_markers"]
+        title_matches = any(
+            _compact_text(alias) in compact_window_title
+            and _compact_text(alias) in compact_ocr_title
+            for alias in titles
+        )
+        button_matches = not button_markers or any(
+            _compact_text(marker) in compact_last_line for marker in button_markers
+        )
+        body_matches = not body_markers or any(
+            _compact_text(marker) in compact_screen for marker in body_markers
+        )
+        if title_matches and button_matches and body_matches:
+            return dialog
+    return None
+
+
+def _recognized_dialog_lines(
+    desktop: DesktopControl,
+    *,
+    ocr_language: str = "kor+eng",
+) -> tuple[dict[str, object], str, list[str]]:
+    observation = desktop.recognize_screen(ocr_language=ocr_language)
+    active_window = observation.get("active_window")
+    if not isinstance(active_window, dict):
+        raise InstallerFlowError("active installer window title could not be read")
+    pages = observation.get("ocr")
+    if not isinstance(pages, list) or not pages:
+        raise InstallerFlowError("installer dialog OCR returned no page")
+    selection = observation.get("ocr_selection")
+    selected_psm = selection.get("psm") if isinstance(selection, dict) else None
+    page = next((item for item in pages if isinstance(item, dict) and item.get("psm") == selected_psm), pages[0])
+    text = str(page.get("text", "")) if isinstance(page, dict) else ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return active_window, text, lines
+
+
 def click_and_confirm(
     desktop: DesktopControl,
     *,
@@ -69,13 +209,38 @@ def click_and_confirm(
     transition_timeout: float = 25.0,
     fallback_position: tuple[float, float] | None = None,
     fallback_button_name: str | None = None,
+    title_first_line_markers: tuple[str, ...] = (),
+    button_last_line_markers: tuple[str, ...] = (),
+    body_markers: tuple[str, ...] = (),
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
-    before_window = desktop.active_window()
+    before_window, before_text, before_lines = _recognized_dialog_lines(desktop)
     before_title = str(before_window.get("title", ""))
-    before_text = _screen_text(desktop)
+    if not before_lines:
+        raise InstallerFlowError("installer dialog OCR returned no readable lines")
+    before_first_line = before_lines[0]
+    before_last_line = before_lines[-1]
+    if title_first_line_markers and not any(
+        _compact_text(marker) in _compact_text(before_first_line)
+        for marker in title_first_line_markers
+    ):
+        raise InstallerFlowError("OCR title line no longer matches the resolved installer dialog")
+    if button_last_line_markers and not any(
+        _compact_text(marker) in _compact_text(before_last_line)
+        for marker in button_last_line_markers
+    ):
+        raise InstallerFlowError("OCR final line does not contain the mapped installer button")
+    if body_markers and not any(
+        _compact_text(marker) in _compact_text(before_text)
+        for marker in body_markers
+    ):
+        raise InstallerFlowError("OCR dialog body no longer matches the resolved installer step")
     before_fingerprint = _page_fingerprint(before_text)
-    _step_log(step, "dialog_detected", window_title=before_title, screen_fingerprint=before_fingerprint)
+    _step_log(
+        step, "dialog_detected", window_title=before_title,
+        ocr_title_line=before_first_line, ocr_button_line=before_last_line,
+        screen_fingerprint=before_fingerprint,
+    )
     if window_title.casefold() not in before_title.casefold():
         _step_log(step, "wrong_dialog", expected=window_title, actual=before_title)
         raise InstallerFlowError("active window is not the expected installer dialog")
@@ -221,33 +386,29 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
 
 
 def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[str, object]:
-    """Dismiss only KakaoTalk's current-user warning; do not advance other pages."""
+    """Dismiss only the warning matched by OCR title, body, and final OK line."""
     desktop = desktop or DesktopControl()
-    step = "kakao_setup_warning"
     with desktop_transaction(timeout=45.0):
-        window = desktop.active_window()
+        window, screen_text, lines = _recognized_dialog_lines(desktop)
         title = str(window.get("title", ""))
-        normalized_title = title.casefold()
-        if "kakaotalk setup" not in normalized_title and "카카오톡 설치" not in title:
-            raise InstallerFlowError("active window is not the KakaoTalk setup warning")
+        if not lines:
+            raise InstallerFlowError("installer dialog OCR returned no readable lines")
+        dialog = _resolve_installer_dialog(title, lines[0], lines[-1], screen_text)
+        if not dialog or dialog["step"] != "kakao_setup_warning":
+            raise InstallerFlowError("OCR title, warning text, and final OK line do not match the KakaoTalk setup warning")
 
-        screen_text = _screen_text(desktop)
-        normalized_screen = screen_text.casefold()
-        if "current user only" not in normalized_screen or "click ok to continue" not in normalized_screen:
-            raise InstallerFlowError("the KakaoTalk current-user warning is not visible")
-
-        _step_log(step, "recognized", window_title=title, screen_fingerprint=_page_fingerprint(screen_text))
         result = click_and_confirm(
             desktop,
             window_title=title,
             button_names=("OK",),
-            step=step,
-            fallback_position=(0.51, 0.86),
-            fallback_button_name="OK (KakaoTalk warning position fallback)",
+            step="kakao_setup_warning",
+            title_first_line_markers=dialog["titles"],
+            button_last_line_markers=dialog["button_markers"],
+            body_markers=dialog["body_markers"],
         )
         return {
             "action": "button_clicked",
-            "step": step,
+            "step": "kakao_setup_warning",
             "window_title": result["window_title"],
             "button_name": result["button_name"],
             "ocr_confidence": result["confidence"],
@@ -259,139 +420,77 @@ def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[s
 
 
 def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object]:
-    """Advance one known installer page, failing closed on unknown windows.
-
-    The license button is clicked only when the recognized terms text and the
-    exact Korean consent button are both visible.
-    """
+    """Resolve the active dialog independently and advance only its mapped button."""
     desktop = desktop or DesktopControl()
     _step_log("kakao_installer", "step_request_received")
     with desktop_transaction(timeout=45.0):
-        window = desktop.active_window()
+        window, screen_text, lines = _recognized_dialog_lines(desktop)
         title = str(window.get("title", ""))
-        normalized_title = title.casefold()
-        language_window = "installer language" in normalized_title
-        setup_window = "kakaotalk setup" in normalized_title or "카카오톡 설치" in title
-        if not language_window and not setup_window:
-            _step_log("kakao_installer", "unexpected_dialog", window_title=title)
-            raise InstallerFlowError("active window is not a recognized KakaoTalk installer")
-
-        screen_text = _screen_text(desktop)
-        _step_log("kakao_installer", "dialog_detected", window_title=title, screen_fingerprint=_page_fingerprint(screen_text))
-        normalized_screen = screen_text.casefold()
-        consent_screen = (
-            "사용권" in screen_text
-            or "사용자 계약" in screen_text
-            or "license agreement" in normalized_screen
-            or "terms of use" in normalized_screen
+        if not lines:
+            _step_log("kakao_installer", "ocr_lines_missing", window_title=title)
+            raise InstallerFlowError("installer dialog OCR returned no readable lines")
+        first_line = lines[0]
+        last_line = lines[-1]
+        fingerprint = _page_fingerprint(screen_text)
+        _step_log(
+            "kakao_installer", "dialog_observed", window_title=title,
+            ocr_title_line=first_line, ocr_button_line=last_line,
+            screen_fingerprint=fingerprint,
         )
-        if consent_screen:
-            if "동의함" not in screen_text:
-                _step_log("license_consent", "button_not_recognized", window_title=title)
-                raise InstallerFlowError("license consent button was not recognized")
-            result = click_and_confirm(
-                desktop,
-                window_title=title,
-                button_names=("동의함",),
-                step="license_consent",
+        dialog = _resolve_installer_dialog(title, first_line, last_line, screen_text)
+        if dialog is None:
+            _step_log(
+                "kakao_installer", "unmapped_dialog", window_title=title,
+                ocr_title_line=first_line, ocr_button_line=last_line,
+                screen_fingerprint=fingerprint,
             )
+            raise InstallerFlowError("OCR title line and final button line do not match a known installer step")
+
+        step = str(dialog["step"])
+        _step_log("kakao_installer", "step_resolved", window_title=title, step=step)
+        if dialog.get("wait"):
             return {
-                "action": "button_clicked",
-                "step": "license_consent",
-                "window_title": result["window_title"],
-                "button_name": result["button_name"],
-                "ocr_confidence": result["confidence"],
-                "next_window_title": result["next_window_title"],
-                "next_screen_changed": result["next_screen_changed"],
-                "next_screen_fingerprint": result["next_screen_fingerprint"],
-                "transition_verified": result["transition_verified"],
+                "action": "waiting",
+                "step": step,
+                "window_title": title,
+                "button_name": "",
+                "next_window_title": title,
+                "next_screen_changed": False,
+                "next_screen_fingerprint": fingerprint,
+                "transition_verified": True,
             }
 
-        setup_warning = (
-            setup_window
-            and "current user only" in normalized_screen
-            and "click ok to continue" in normalized_screen
-        )
-        if setup_warning:
-            result = click_and_confirm(
-                desktop,
-                window_title=title,
-                button_names=("OK",),
-                step="kakao_setup_warning",
-                fallback_position=(0.51, 0.86),
-                fallback_button_name="OK (KakaoTalk warning position fallback)",
+        if dialog.get("select_korean") and "한국어" not in screen_text:
+            geometry = desktop.window_geometry(int(window["id"]))
+            desktop.click(
+                geometry["x"] + geometry["width"] // 2,
+                geometry["y"] + int(geometry["height"] * 0.62),
             )
-            return {
-                "action": "button_clicked",
-                "step": "kakao_setup_warning",
-                "window_title": result["window_title"],
-                "button_name": result["button_name"],
-                "ocr_confidence": result["confidence"],
-                "next_window_title": result["next_window_title"],
-                "next_screen_changed": result["next_screen_changed"],
-                "next_screen_fingerprint": result["next_screen_fingerprint"],
-                "transition_verified": result["transition_verified"],
-            }
-
-        if language_window:
+            desktop.press("Home")
+            desktop.press("Down")
+            desktop.press("Return")
+            screen_text = _screen_text(desktop)
             if "한국어" not in screen_text:
-                geometry = desktop.window_geometry(int(window["id"]))
-                # The observed language dialog places its combo box near the
-                # center, slightly below the vertical midpoint.
-                desktop.click(
-                    geometry["x"] + geometry["width"] // 2,
-                    geometry["y"] + int(geometry["height"] * 0.62),
-                )
-                desktop.press("Home")
-                desktop.press("Down")
-                desktop.press("Return")
-                if "한국어" not in _screen_text(desktop):
-                    raise InstallerFlowError("Korean language selection could not be confirmed")
-            result = click_and_confirm(
-                desktop,
-                window_title=title,
-                button_names=("OK",),
-                step="installer_language",
-            )
-            return {
-                "action": "button_clicked",
-                "step": "installer_language",
-                "window_title": result["window_title"],
-                "button_name": result["button_name"],
-                "selected_language": "한국어",
-                "ocr_confidence": result["confidence"],
-                "next_window_title": result["next_window_title"],
-                "next_screen_changed": result["next_screen_changed"],
-                "next_screen_fingerprint": result["next_screen_fingerprint"],
-                "transition_verified": result["transition_verified"],
-            }
+                raise InstallerFlowError("Korean language selection could not be confirmed")
 
-        # Click only the currently visible, named button; one action per call.
-        # The consent button is handled only by the exact terms-screen branch above.
-        for names in (
-            ("OK",),
-            ("다음 >", "다음", "Next"),
-            ("설치(I)", "설치", "Install(I)", "Install"),
-        ):
-            try:
-                result = click_and_confirm(
-                    desktop,
-                    window_title=title,
-                    button_names=names,
-                    step="installer_continue",
-                )
-            except DesktopError:
-                continue
-            return {
-                "action": "button_clicked",
-                "step": "installer_continue",
-                "window_title": result["window_title"],
-                "button_name": result["button_name"],
-                "ocr_confidence": result["confidence"],
-                "next_window_title": result["next_window_title"],
-                "next_screen_changed": result["next_screen_changed"],
-                "next_screen_fingerprint": result["next_screen_fingerprint"],
-                "transition_verified": result["transition_verified"],
-            }
-
-        raise InstallerFlowError("no supported installer button was found")
+        result = click_and_confirm(
+            desktop,
+            window_title=title,
+            button_names=dialog["buttons"],
+            step=step,
+            title_first_line_markers=dialog["titles"],
+            button_last_line_markers=dialog["button_markers"],
+            body_markers=dialog["body_markers"],
+        )
+        return {
+            "action": "button_clicked",
+            "step": step,
+            "window_title": result["window_title"],
+            "button_name": result["button_name"],
+            "selected_language": "한국어" if dialog.get("select_korean") else None,
+            "ocr_confidence": result["confidence"],
+            "next_window_title": result["next_window_title"],
+            "next_screen_changed": result["next_screen_changed"],
+            "next_screen_fingerprint": result["next_screen_fingerprint"],
+            "transition_verified": result["transition_verified"],
+        }

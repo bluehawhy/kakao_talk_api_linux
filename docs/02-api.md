@@ -67,7 +67,7 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 
 ## 카카오톡 현재 사용자 경고 확인
 
-설치 중 `KakaoTalk installation is for the current user only` 및 `Click OK to continue the installation` 문구가 있는 경고창에서만 `OK`를 누르는 단일 단계 API입니다. 다른 설치 화면에서는 버튼을 누르지 않습니다. 요청 뒤 응답의 `next_screen_changed`와 화면을 확인하고, 다음 단계는 별도의 API 호출로 진행합니다.
+현재 OCR 제목 줄과 마지막 줄 버튼을 확인해 `KakaoTalk Setup` 경고창의 `OK` 버튼을 누르는 단일 단계 API입니다. 필요한 경고 본문 문구도 함께 확인하며, 다른 화면에서는 버튼을 누르지 않습니다. 요청 뒤 응답의 `next_screen_changed`와 다음 창 제목을 확인합니다. 웹 화면은 각 새 화면을 다시 OCR 판별해 설치 중인 단계를 자동 호출합니다.
 
 ```bash
 curl -X POST \
