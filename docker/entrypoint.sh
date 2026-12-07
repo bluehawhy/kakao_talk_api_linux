@@ -475,38 +475,7 @@ PY
     fi
     if [ -f "$exe" ]; then
       set_install_mode installed
-      if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)
-}
-install_mode=auto
-if [ -r "$INSTALL_MODE" ]; then
-  install_mode=$(cat "$INSTALL_MODE")
-fi
-case "$install_mode" in
-  install_required)
-    set_state install_required
-    set_install_stage install_required
-    echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
-    ;;
-  install_failed)
-    set_state install_failed
-    set_install_stage install_failed
-    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
-    ;;
-  *)
-    bootstrap_wine &
-    bootstrap_pid=$!
-    ;;
-esac
-
-while kill -0 "$api_pid" 2>/dev/null; do
-  if ! kill -0 "$xvfb_pid" 2>/dev/null; then
-    echo 'Virtual display exited.' >&2
-    exit 1
-  fi
-  sleep 3
-done
-wait "$api_pid"
- >/dev/null 2>&1; then
+      if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
         echo 'KakaoTalk login window is already visible after setup; skipping duplicate launch.'
         set_state process_running
         set_install_stage complete
@@ -518,38 +487,7 @@ wait "$api_pid"
         # Installation is complete when the app window is visible; keep the
         # completion stage while the long-running KakaoTalk process stays open.
         for attempt in $(seq 1 30); do
-          if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)
-}
-install_mode=auto
-if [ -r "$INSTALL_MODE" ]; then
-  install_mode=$(cat "$INSTALL_MODE")
-fi
-case "$install_mode" in
-  install_required)
-    set_state install_required
-    set_install_stage install_required
-    echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
-    ;;
-  install_failed)
-    set_state install_failed
-    set_install_stage install_failed
-    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
-    ;;
-  *)
-    bootstrap_wine &
-    bootstrap_pid=$!
-    ;;
-esac
-
-while kill -0 "$api_pid" 2>/dev/null; do
-  if ! kill -0 "$xvfb_pid" 2>/dev/null; then
-    echo 'Virtual display exited.' >&2
-    exit 1
-  fi
-  sleep 3
-done
-wait "$api_pid"
- >/dev/null 2>&1; then
+          if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
             break
           fi
           if ! kill -0 "$wine_pid" 2>/dev/null; then
@@ -557,38 +495,7 @@ wait "$api_pid"
           fi
           sleep 0.5
         done
-        if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)
-}
-install_mode=auto
-if [ -r "$INSTALL_MODE" ]; then
-  install_mode=$(cat "$INSTALL_MODE")
-fi
-case "$install_mode" in
-  install_required)
-    set_state install_required
-    set_install_stage install_required
-    echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
-    ;;
-  install_failed)
-    set_state install_failed
-    set_install_stage install_failed
-    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
-    ;;
-  *)
-    bootstrap_wine &
-    bootstrap_pid=$!
-    ;;
-esac
-
-while kill -0 "$api_pid" 2>/dev/null; do
-  if ! kill -0 "$xvfb_pid" 2>/dev/null; then
-    echo 'Virtual display exited.' >&2
-    exit 1
-  fi
-  sleep 3
-done
-wait "$api_pid"
- >/dev/null 2>&1; then
+        if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
           set_state process_running
           set_install_stage complete
           echo 'KakaoTalk login window detected; installation stage is complete.'
