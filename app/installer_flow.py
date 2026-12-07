@@ -429,10 +429,10 @@ def select_kakao_installer_language(
 
         # Click the dropdown arrow itself. The option popup can extend beyond
         # the dialog's X11 bounds, so OCR the expanded screen region directly.
-        dropdown_x = left + width - 12
+        dropdown_x = left + int(width * 0.88)
         dropdown_y = top + int(height * 0.50)
         desktop.click(dropdown_x, dropdown_y)
-        time.sleep(0.2)
+        time.sleep(0.4)
         desktop.press("Home")
         time.sleep(0.2)
 
