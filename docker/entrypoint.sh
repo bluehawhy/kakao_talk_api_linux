@@ -217,7 +217,12 @@ find_kakao_executable() {
     printf '%s\n' "$preferred_exe"
     return 0
   fi
-  find "$WINEPREFIX/drive_c" -type f -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true
+  candidate_exe=$(find "$WINEPREFIX/drive_c" -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true)
+  # Wine/Windows installers can leave the launcher as a symlink. Match the
+  # filename regardless of inode type, then follow it when checking usability.
+  if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
+    printf '%s\n' "$candidate_exe"
+  fi
 }
 bootstrap_wine() {
   prefix_windows="$WINEPREFIX/drive_c/windows"
