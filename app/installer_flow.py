@@ -432,7 +432,11 @@ def select_kakao_installer_language(
         dropdown_x = left + int(width * 0.88)
         dropdown_y = top + int(height * 0.50)
         desktop.click(dropdown_x, dropdown_y)
-        time.sleep(0.4)
+        time.sleep(0.2)
+        # Explicitly open native Windows combo boxes when a click only gives
+        # them keyboard focus but does not expand the option list.
+        desktop.press("alt+Down")
+        time.sleep(0.3)
         desktop.press("Home")
         time.sleep(0.2)
 
