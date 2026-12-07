@@ -264,13 +264,13 @@ _kakao_warning_click_lock = threading.Lock()
 
 
 async def _watch_kakao_setup_warning() -> None:
-    """OCR KakaoTalk's current-user warning on the server and click its verified OK button."""
-    attempted_window_id: int | None = None
+    """Continuously OCR KakaoTalk installer pages and advance verified buttons server-side."""
+    attempted_page: tuple[int, str] | None = None
     while True:
         try:
             progress = install_progress()
             if progress["stage"] != "kakao_installation":
-                attempted_window_id = None
+                attempted_page = None
                 await asyncio.sleep(5)
                 continue
 
@@ -301,6 +301,7 @@ async def _watch_kakao_setup_warning() -> None:
                                 desktop,
                                 screen=language_screen,
                             )
+                        attempted_page = None
                         print(
                             "Kakao installer UI watcher: Korean language selected and "
                             f"OK click dispatched down_steps={result.get('down_steps')} "
@@ -320,7 +321,7 @@ async def _watch_kakao_setup_warning() -> None:
 
             windows = await asyncio.to_thread(desktop.visible_windows, "KakaoTalk Setup")
             if not windows:
-                attempted_window_id = None
+                attempted_page = None
                 print(
                     "Kakao installer UI watcher: scan stage='kakao_installation' "
                     "visible_setup_windows=0",
@@ -339,7 +340,8 @@ async def _watch_kakao_setup_warning() -> None:
                     pages = screen.get("ocr", [])
                     selected_psm = (screen.get("ocr_selection") or {}).get("psm")
                     page = next((item for item in pages if item.get("psm") == selected_psm), None)
-                    text = str((page or {}).get("text", ""))
+                    visible_text = str((page or {}).get("text", ""))
+                    fingerprint = re.sub(r"[^0-9a-z가-힣]", "", visible_text.casefold())
                     words = [
                         word for item in pages for word in item.get("words", [])
                         if isinstance(word, dict)
@@ -353,14 +355,14 @@ async def _watch_kakao_setup_warning() -> None:
                         }
                         for item in pages
                         for word in item.get("words", [])
-                        if re.sub(r"[^0-9a-z]", "", str(word.get("text", "")).casefold())
-                        in {"ok", "0k"}
+                        if re.sub(r"[^0-9a-z가-힣]", "", str(word.get("text", "")).casefold())
+                        in {"ok", "0k", "next", "다음", "install", "설치", "finish", "마침"}
                     ]
                     print(
-                        f"Kakao installer UI watcher: OCR scan id={window_id} "
+                        f"Kakao installer UI watcher: server OCR scan id={window_id} "
                         f"active_title={active_title!r} psm={selected_psm!r} "
                         f"language={screen.get('language')!r} words={len(words)} "
-                        f"text={text[:1400]!r} ok_candidates={button_candidates!r}",
+                        f"text={visible_text[:1400]!r} button_candidates={button_candidates!r}",
                         flush=True,
                     )
                     if "kakaotalk setup" not in active_title.casefold():
@@ -370,33 +372,60 @@ async def _watch_kakao_setup_warning() -> None:
                             flush=True,
                         )
                         continue
-                    if attempted_window_id == window_id:
+
+                    page_key = (window_id, fingerprint)
+                    if fingerprint and attempted_page == page_key:
                         print(
-                            f"Kakao installer UI watcher: warning remains visible after click; "
-                            f"no repeat click id={window_id}",
+                            "Kakao installer UI watcher: same page remained after "
+                            f"previous action; waiting for a visual change id={window_id} "
+                            f"fingerprint={fingerprint!r}",
                             flush=True,
                         )
                         continue
+
+                    compact_text = re.sub(r"[^a-z0-9]", "", visible_text.casefold())
+                    is_current_user_warning = (
+                        "currentuseronly" in compact_text
+                        and "clickoktocontinue" in compact_text
+                    ) or (
+                        "runningtheinstallerasadministrator" in compact_text
+                        and "differentuser" in compact_text
+                        and "continue" in compact_text
+                    )
                     try:
                         with _kakao_warning_click_lock:
-                            result = await asyncio.to_thread(
-                                confirm_kakao_setup_warning, desktop, screen=screen
-                            )
+                            if is_current_user_warning:
+                                result = await asyncio.to_thread(
+                                    confirm_kakao_setup_warning, desktop, screen=screen
+                                )
+                                action = "warning_ok"
+                            else:
+                                result = await asyncio.to_thread(advance_installer, desktop)
+                                action = str(result.get("action", "installer_button"))
                     except (InstallerFlowError, DesktopError) as exc:
+                        if "button click was issued but the next installer screen was not observed" in str(exc):
+                            attempted_page = page_key
                         print(
-                            f"Kakao installer UI watcher: OK click skipped "
+                            f"Kakao installer UI watcher: server action skipped "
                             f"reason={type(exc).__name__}: {exc}; will OCR again",
                             flush=True,
                         )
                     else:
-                        attempted_window_id = window_id
+                        attempted_page = page_key
                         print(
-                            "Kakao installer UI watcher: verified current-user warning "
-                            f"OK click dispatched button={result.get('button_name')!r} "
+                            f"Kakao installer UI watcher: server OCR click dispatched "
+                            f"action={action!r} button={result.get('button_name')!r} "
                             f"x={result.get('x')} y={result.get('y')} "
-                            f"ocr_confidence={result.get('ocr_confidence')}",
+                            f"ocr_confidence={result.get('ocr_confidence', result.get('confidence'))} "
+                            f"next_window={result.get('next_window_title')!r}",
                             flush=True,
                         )
+                        if action == "installer_finished":
+                            print(
+                                "Kakao installer UI watcher: Finish was recognized and clicked; "
+                                "waiting for the installer process to exit.",
+                                flush=True,
+                            )
                 except (DesktopError, InstallerFlowError) as exc:
                     print(
                         f"Kakao installer UI watcher: window/OCR scan failed "
@@ -412,7 +441,6 @@ async def _watch_kakao_setup_warning() -> None:
                 flush=True,
             )
         await asyncio.sleep(5)
-
 
 def authorize(authorization: str | None) -> None:
     token = os.environ.get("KAKAO_CONTROL_TOKEN", "")
