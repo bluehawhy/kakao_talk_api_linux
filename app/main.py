@@ -31,6 +31,7 @@ from app.installer_flow import (
     click_and_confirm,
     click_wine_mono_install,
     confirm_kakao_setup_warning,
+    select_kakao_installer_language,
 )
 
 
@@ -274,6 +275,49 @@ async def _watch_kakao_setup_warning() -> None:
                 continue
 
             desktop = DesktopControl()
+            language_windows = await asyncio.to_thread(desktop.visible_windows, "Installer Language")
+            if language_windows:
+                for language_window in language_windows:
+                    language_window_id = int(language_window["id"])
+                    language_title = str(language_window.get("title", ""))
+                    try:
+                        await asyncio.to_thread(desktop.activate_window, language_window_id)
+                        language_screen = await asyncio.to_thread(desktop.recognize_screen)
+                        visible_title = str((language_screen.get("active_window") or {}).get("title", ""))
+                        pages = language_screen.get("ocr", [])
+                        psm = (language_screen.get("ocr_selection") or {}).get("psm")
+                        selected_page = next((item for item in pages if item.get("psm") == psm), None)
+                        visible_text = str((selected_page or {}).get("text", ""))
+                        print(
+                            f"Kakao installer UI watcher: language dialog detected "
+                            f"id={language_window_id} title={visible_title!r} "
+                            f"psm={psm!r} language={language_screen.get('language')!r} "
+                            f"text={visible_text[:1000]!r}",
+                            flush=True,
+                        )
+                        with _kakao_warning_click_lock:
+                            result = await asyncio.to_thread(
+                                select_kakao_installer_language,
+                                desktop,
+                                screen=language_screen,
+                            )
+                        print(
+                            "Kakao installer UI watcher: Korean language selected and "
+                            f"OK click dispatched down_steps={result.get('down_steps')} "
+                            f"x={result.get('x')} y={result.get('y')} "
+                            f"ocr_confidence={result.get('ocr_confidence')}",
+                            flush=True,
+                        )
+                    except (InstallerFlowError, DesktopError) as exc:
+                        print(
+                            f"Kakao installer UI watcher: language selection not completed "
+                            f"id={language_window_id} title={language_title!r} "
+                            f"error={type(exc).__name__}: {exc}; will OCR again",
+                            flush=True,
+                        )
+                await asyncio.sleep(5)
+                continue
+
             windows = await asyncio.to_thread(desktop.visible_windows, "KakaoTalk Setup")
             if not windows:
                 attempted_window_id = None
