@@ -211,11 +211,24 @@ if seen == 0:
 PY
 }
 
+find_kakao_executable() {
+  preferred_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+  if [ -f "$preferred_exe" ]; then
+    printf '%s\n' "$preferred_exe"
+    return 0
+  fi
+  find "$WINEPREFIX/drive_c" -type f -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true
+}
 bootstrap_wine() {
   prefix_windows="$WINEPREFIX/drive_c/windows"
   prefix_system32="$prefix_windows/system32"
   prefix_syswow64="$prefix_windows/syswow64"
-  kakao_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+  kakao_exe=$(find_kakao_executable)
+  if [ -z "$kakao_exe" ]; then
+    kakao_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+  else
+    echo "Detected KakaoTalk executable in Wine prefix: $kakao_exe"
+  fi
   if [ "$WINEPREFIX" = "/data/wine/wine64" ] && [ ! -f "$kakao_exe" ]; then
     prefix_has_metadata=0
     if [ -f "$WINEPREFIX/system.reg" ] || [ -f "$WINEPREFIX/user.reg" ] || [ -f "$WINEPREFIX/userdef.reg" ]; then
@@ -410,25 +423,42 @@ PY
       fi
       touch "$WINEPREFIX/.kakao-dependencies-ready"
     fi
-    set_state wine_ready
-    set_install_stage wine_ready
-    if [ "${install_mode:-auto}" = "installing" ] || [ "${install_mode:-auto}" = "kakao_requested" ]; then
+    current_mode="${install_mode:-auto}"
+    if [ "$current_mode" = "installing" ] || [ "$current_mode" = "kakao_requested" ]; then
       echo 'Resuming KakaoTalk setup after container restart; preserving the existing Wine prefix.'
       set_install_mode kakao_requested
+    elif [ "$current_mode" = "installed" ]; then
+      echo 'KakaoTalk was already installed; restoring its login window.'
     else
+      set_state wine_ready
+      set_install_stage wine_ready
       set_install_mode wine_ready
       echo 'Wine environment is ready; waiting for POST /v1/kakao/install before downloading or launching the KakaoTalk installer.'
     fi
-    while [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" != "kakao_requested" ]; do
+    while [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" != "kakao_requested" ] && [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" != "installed" ]; do
       sleep 2
     done
-    set_install_mode installing
-    exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+    current_mode=$(cat "$INSTALL_MODE" 2>/dev/null || true)
+    if [ "$current_mode" = "kakao_requested" ]; then
+      set_install_mode installing
+      current_mode=installing
+    fi
+    exe=$(find_kakao_executable)
+    if [ -z "$exe" ]; then
+      exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+      if [ "$current_mode" = "installed" ]; then
+        echo "Installed marker exists but KakaoTalk.exe was not found; retrying KakaoTalk setup."
+        set_install_mode installing
+        current_mode=installing
+      fi
+    else
+      echo "Detected KakaoTalk executable: $exe"
+    fi
     installer=/opt/installer/KakaoTalk_Setup.exe
     installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
     mkdir -p /opt/installer
     new_installer=0
-    if [ ! -s "$installer" ] && [ ! -f "$exe" ]; then
+    if [ "$current_mode" = "installing" ] && [ ! -s "$installer" ] && [ ! -f "$exe" ]; then
       set_state downloading_installer
       set_install_stage installer_download
       echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
@@ -452,7 +482,7 @@ PY
       mv "${installer}.tmp" "$installer"
       new_installer=1
     fi
-    if [ ! -f "$exe" ] || [ "$new_installer" -eq 1 ]; then
+    if [ "$current_mode" = "installing" ] && { [ ! -f "$exe" ] || [ "$new_installer" -eq 1 ]; }; then
       set_state installing
       set_install_stage kakao_installation
       echo 'Running KakaoTalk installer interactively with ko_KR.UTF-8.'
@@ -465,42 +495,60 @@ PY
       # wineserver -w waits for every Wine process, including KakaoTalk if
       # the installer launches it from its Finish screen. The installer
       # command above has already returned, so do not wait on the whole server.
-      sleep 1
-      if [ ! -f "$exe" ]; then
-        set_install_mode install_failed
-        set_state install_failed
-        set_install_stage failed_kakao_installation
-        echo 'KakaoTalk installation did not produce the expected executable.' >&2
+      login_visible=0
+      for attempt in $(seq 1 60); do
+        if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
+          login_visible=1
+          break
+        fi
+        sleep 1
+      done
+      if [ "$login_visible" -eq 1 ]; then
+        set_install_mode installed
+        set_install_stage complete
+        set_state process_running
+        echo 'KakaoTalk login window detected after installer exit; installation stage is complete.'
+      else
+        exe=$(find_kakao_executable)
+        if [ -z "$exe" ]; then
+          set_install_mode install_failed
+          set_state install_failed
+          set_install_stage failed_kakao_installation
+          echo 'KakaoTalk installer exited without a visible login window or discoverable KakaoTalk.exe.' >&2
+          return
+        fi
+        echo "KakaoTalk executable found after installer exit: $exe"
       fi
     fi
-    if [ -f "$exe" ]; then
+    exe=$(find_kakao_executable)
+    if [ -n "$exe" ] && [ -f "$exe" ]; then
       set_install_mode installed
+      set_install_stage complete
       if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
-        echo 'KakaoTalk login window is already visible after setup; skipping duplicate launch.'
+        echo 'KakaoTalk login window is already visible; skipping duplicate launch.'
         set_state process_running
-        set_install_stage complete
       else
-        set_install_stage launching
         set_state launching
         wine "$exe" &
         wine_pid=$!
-        # Installation is complete when the app window is visible; keep the
-        # completion stage while the long-running KakaoTalk process stays open.
-        for attempt in $(seq 1 30); do
+        for attempt in $(seq 1 60); do
           if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
             break
           fi
           if ! kill -0 "$wine_pid" 2>/dev/null; then
             break
           fi
-          sleep 0.5
+          sleep 1
         done
         if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
           set_state process_running
-          set_install_stage complete
           echo 'KakaoTalk login window detected; installation stage is complete.'
+        elif kill -0 "$wine_pid" 2>/dev/null; then
+          set_state process_running
+          echo 'KakaoTalk process is running; the installation remains complete while its window initializes.'
         else
-          echo 'KakaoTalk executable was launched, but its window is not visible yet.'
+          set_state process_exited
+          echo 'KakaoTalk process exited before its login window appeared.' >&2
         fi
         wait "$wine_pid" || true
         set_state process_exited
@@ -518,9 +566,22 @@ case "$install_mode" in
     echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
     ;;
   install_failed)
-    set_state install_failed
-    set_install_stage install_failed
-    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
+    existing_kakao_exe=$(find_kakao_executable)
+    if [ -n "$existing_kakao_exe" ]; then
+      echo "Recovering completed KakaoTalk installation from existing executable: $existing_kakao_exe"
+      install_mode=installed
+      set_install_mode installed
+      bootstrap_wine &
+      bootstrap_pid=$!
+    else
+      set_state install_failed
+      set_install_stage install_failed
+      echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
+    fi
+    ;;
+  installed)
+    bootstrap_wine &
+    bootstrap_pid=$!
     ;;
   *)
     bootstrap_wine &
