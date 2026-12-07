@@ -347,7 +347,10 @@ def select_kakao_installer_language(
     screen: dict[str, object] | None = None,
     max_down_steps: int = 40,
 ) -> dict[str, object]:
-    """Select Korean in the KakaoTalk language dialog, OCR-checking each keyboard step."""
+    """Select Korean in the KakaoTalk language dialog and verify before OK."""
+    from io import BytesIO
+    from PIL import Image
+
     desktop = desktop or DesktopControl()
     step = "installer_language"
     if type(max_down_steps) is not int or not 1 <= max_down_steps <= 60:
@@ -356,7 +359,7 @@ def select_kakao_installer_language(
     with desktop_transaction(timeout=120.0):
         screen = screen or desktop.recognize_screen()
 
-        def selected_text(current: dict[str, object]) -> tuple[str, str]:
+        def verify_dialog(current: dict[str, object]) -> tuple[str, str]:
             active = current.get("active_window", {})
             title = str(active.get("title", ""))
             if "installer language" not in title.casefold():
@@ -366,7 +369,7 @@ def select_kakao_installer_language(
             page = next((item for item in pages if item.get("psm") == selected_psm), None)
             return title, str((page or {}).get("text", ""))
 
-        title, text = selected_text(screen)
+        title, dialog_text = verify_dialog(screen)
         geometry = screen.get("window_geometry") or {}
         try:
             left, top = int(geometry["x"]), int(geometry["y"])
@@ -374,9 +377,42 @@ def select_kakao_installer_language(
         except (KeyError, TypeError, ValueError) as exc:
             raise InstallerFlowError("language dialog geometry is unavailable") from exc
 
-        def korean_is_selected(value: str) -> bool:
-            normalized = re.sub(r"[^a-z0-9가-힣]", "", value.casefold())
-            return "한국어" in normalized or "korean" in normalized
+        def korean_seen(value: str) -> bool:
+            return bool(re.search(r"한국어|korean", value, re.IGNORECASE))
+
+        def read_language_region() -> str:
+            """OCR the dialog and its expanded combo popup, which can extend outside its window."""
+            png = desktop.screenshot_png()
+            screen_width, screen_height = desktop.screen_size()
+            crop_left = max(0, left - 12)
+            crop_top = max(0, top + int(height * 0.25))
+            crop_right = min(screen_width, left + width + 12)
+            crop_bottom = min(screen_height, top + height + 320)
+            with Image.open(BytesIO(png)) as image:
+                crop = image.crop((crop_left, crop_top, crop_right, crop_bottom)).convert("RGB")
+                crop = crop.resize((crop.width * 3, crop.height * 3), Image.Resampling.LANCZOS)
+                output = BytesIO()
+                crop.save(output, format="PNG")
+                crop_png = output.getvalue()
+
+            texts: list[str] = []
+            for page_mode in ("6", "11"):
+                try:
+                    result = subprocess.run(
+                        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", page_mode],
+                        input=crop_png,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=12.0,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                if result.returncode == 0:
+                    value = result.stdout.decode("utf-8", errors="replace").strip()
+                    if value:
+                        texts.append(value)
+            return "\n".join(texts)
 
         _step_log(
             step,
@@ -385,66 +421,50 @@ def select_kakao_installer_language(
             selected_psm=(screen.get("ocr_selection") or {}).get("psm"),
             language=screen.get("language"),
             window_geometry=geometry,
-            screen_text=text[:1000],
-            korean_already_selected=korean_is_selected(text),
+            screen_text=dialog_text[:1000],
         )
 
-        selector_x = left + width // 2
-        # The language combo is above the bottom-row OK/Cancel buttons. Keep
-        # the click clear of the default OK button so Return cannot dismiss the
-        # dialog before OCR confirms the language.
-        selector_y = top + int(height * 0.50)
+        # Click the dropdown arrow itself. The option popup can extend beyond
+        # the dialog's X11 bounds, so OCR the expanded screen region directly.
+        dropdown_x = left + width - 12
+        dropdown_y = top + int(height * 0.50)
+        desktop.click(dropdown_x, dropdown_y)
+        time.sleep(0.2)
+        desktop.press("Home")
+        time.sleep(0.2)
+
+        popup_text = read_language_region()
+        _step_log(step, "language_candidate_checked", down_steps=0,
+                  korean_visible=korean_seen(popup_text), screen_text=popup_text[:700])
         down_steps = 0
-        if not korean_is_selected(text):
-            desktop.click(selector_x, selector_y)
-            desktop.press("Home")
-            time.sleep(0.2)
-            screen = desktop.recognize_screen()
-            title, text = selected_text(screen)
-            _step_log(
-                step,
-                "language_candidate_checked",
-                down_steps=0,
-                korean_visible=korean_is_selected(text),
-                screen_text=text[:700],
-            )
-            while not korean_is_selected(text) and down_steps < max_down_steps:
-                desktop.press("Down")
-                down_steps += 1
-                time.sleep(0.2)
-                screen = desktop.recognize_screen()
-                title, text = selected_text(screen)
-                _step_log(
-                    step,
-                    "language_candidate_checked",
-                    down_steps=down_steps,
-                    korean_visible=korean_is_selected(text),
-                    screen_text=text[:700],
-                )
+        while not korean_seen(popup_text) and down_steps < max_down_steps:
+            desktop.press("Down")
+            down_steps += 1
+            time.sleep(0.25)
+            popup_text = read_language_region()
+            _step_log(step, "language_candidate_checked", down_steps=down_steps,
+                      korean_visible=korean_seen(popup_text), screen_text=popup_text[:700])
 
-            if korean_is_selected(text):
-                # Commit the highlighted language only after OCR sees Korean,
-                # then read the collapsed selector again before pressing OK.
-                desktop.press("Return")
-                time.sleep(0.2)
-                screen = desktop.recognize_screen()
-                title, text = selected_text(screen)
-                _step_log(
-                    step,
-                    "language_selection_committed",
-                    down_steps=down_steps,
-                    korean_selected=korean_is_selected(text),
-                    screen_text=text[:700],
-                )
-
-        if not korean_is_selected(text):
+        if not korean_seen(popup_text):
             raise InstallerFlowError(
-                f"Korean language was not selected after {down_steps} Down-key steps"
+                f"Korean language was not visible in the expanded language list after {down_steps} Down-key steps"
             )
 
-        pages = screen.get("ocr", [])
+        # Commit the highlighted option, then confirm OCR can read Korean in
+        # the collapsed selector before finding and clicking the dialog's OK.
+        desktop.press("Return")
+        time.sleep(0.25)
+        screen = desktop.recognize_screen()
+        title, collapsed_text = verify_dialog(screen)
+        _step_log(step, "language_selection_committed",
+                  down_steps=down_steps,
+                  korean_selected=korean_seen(collapsed_text),
+                  screen_text=collapsed_text[:700])
+        if not korean_seen(collapsed_text):
+            raise InstallerFlowError("Korean option was visible, but the collapsed selector did not confirm it")
+
         buttons = []
-        for page in pages:
+        for page in screen.get("ocr", []):
             for word in page.get("words", []):
                 if not isinstance(word, dict):
                     continue
@@ -458,19 +478,9 @@ def select_kakao_installer_language(
                     confidence = float(word["confidence"])
                 except (KeyError, TypeError, ValueError):
                     continue
-                if (
-                    confidence >= 20
-                    and left + width * 0.40 <= x <= left + width
-                    and top + height * 0.62 <= y <= top + height
-                ):
-                    buttons.append({
-                        "text": str(word.get("text", "")),
-                        "confidence": round(confidence, 1),
-                        "x": x,
-                        "y": y,
-                        "box": box,
-                        "psm": page.get("psm"),
-                    })
+                if confidence >= 20 and left + width * 0.40 <= x < left + width and top + height * 0.62 <= y < top + height:
+                    buttons.append({"text": str(word.get("text", "")), "confidence": round(confidence, 1),
+                                    "x": x, "y": y, "box": box, "psm": page.get("psm")})
 
         _step_log(step, "ok_button_candidates", candidates=buttons)
         if not buttons:
@@ -478,17 +488,10 @@ def select_kakao_installer_language(
 
         button = max(buttons, key=lambda item: float(item["confidence"]))
         desktop.click(int(button["x"]), int(button["y"]))
-        _step_log(
-            step,
-            "language_ok_click_dispatched",
-            selected_language="Korean",
-            down_steps=down_steps,
-            button_name=button["text"],
-            confidence=button["confidence"],
-            x=button["x"],
-            y=button["y"],
-            click_source="ocr_verified_language_and_ok_button",
-        )
+        _step_log(step, "language_ok_click_dispatched", selected_language="Korean",
+                  down_steps=down_steps, button_name=button["text"],
+                  confidence=button["confidence"], x=button["x"], y=button["y"],
+                  click_source="expanded_dropdown_ocr_and_collapsed_language_confirmation")
         return {
             "action": "language_selected",
             "window_title": title,
@@ -498,11 +501,10 @@ def select_kakao_installer_language(
             "ocr_confidence": button["confidence"],
             "x": button["x"],
             "y": button["y"],
-            "ocr_text": text[:1000],
+            "ocr_text": collapsed_text[:1000],
             "ocr_selection": screen.get("ocr_selection"),
             "click_dispatched": True,
         }
-
 
 def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Advance one known installer page, failing closed on unknown windows.
