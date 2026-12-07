@@ -455,20 +455,20 @@ PY
       echo "Detected KakaoTalk executable: $exe"
     fi
     installer=/opt/installer/KakaoTalk_Setup.exe
-    installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
+    installer_url="${KAKAO_INSTALLER_URL:-https://lk.kakaocdn.net/talkpc/talk/qwin64/KakaoTalk_Setup.exe}"
     mkdir -p /opt/installer
     new_installer=0
     if [ "$current_mode" = "installing" ] && [ ! -s "$installer" ] && [ ! -f "$exe" ]; then
       set_state downloading_installer
       set_install_stage installer_download
-      echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
+      echo "Downloading KakaoTalk installer from $installer_url."
       if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 \
         --connect-timeout 20 --max-time 900 "$installer_url" --output "${installer}.tmp"; then
         rm -f "${installer}.tmp"
         set_install_mode install_failed
         set_state installer_download_failed
         set_install_stage failed_installer_download
-        echo 'KakaoTalk installer download failed. Ensure a published release contains KakaoTalk_Setup.exe.' >&2
+        echo 'KakaoTalk installer download failed. Ensure the configured KakaoTalk download URL is reachable.' >&2
         return
       fi
       if [ ! -s "${installer}.tmp" ]; then
@@ -495,29 +495,46 @@ PY
       # wineserver -w waits for every Wine process, including KakaoTalk if
       # the installer launches it from its Finish screen. The installer
       # command above has already returned, so do not wait on the whole server.
-      login_visible=0
-      for attempt in $(seq 1 60); do
-        if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
-          login_visible=1
-          break
-        fi
-        sleep 1
-      done
-      if [ "$login_visible" -eq 1 ]; then
+      if [ "$installer_status" -eq 0 ]; then
         set_install_mode installed
         set_install_stage complete
-        set_state process_running
-        echo 'KakaoTalk login window detected after installer exit; installation stage is complete.'
-      else
+        if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
+          set_state process_running
+          echo 'KakaoTalk login window is visible; installer exited successfully and installation is complete.'
+        else
+          set_state installed
+          echo 'KakaoTalk installer exited successfully after its Finish step; installation is complete.'
+        fi
         exe=$(find_kakao_executable)
-        if [ -z "$exe" ]; then
+        if [ -n "$exe" ]; then
+          echo "KakaoTalk executable found after installer exit: $exe"
+        fi
+      else
+        login_visible=0
+        for attempt in $(seq 1 60); do
+          if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
+            login_visible=1
+            break
+          fi
+          sleep 1
+        done
+        exe=$(find_kakao_executable)
+        if [ "$login_visible" -eq 1 ] || [ -n "$exe" ]; then
+          set_install_mode installed
+          set_install_stage complete
+          if [ "$login_visible" -eq 1 ]; then
+            set_state process_running
+            echo 'KakaoTalk login window detected after installer exit; installation stage is complete.'
+          else
+            echo "KakaoTalk executable found after installer exit: $exe"
+          fi
+        else
           set_install_mode install_failed
           set_state install_failed
           set_install_stage failed_kakao_installation
-          echo 'KakaoTalk installer exited without a visible login window or discoverable KakaoTalk.exe.' >&2
+          echo 'KakaoTalk installer exited unsuccessfully without a visible login window or discoverable KakaoTalk.exe.' >&2
           return
         fi
-        echo "KakaoTalk executable found after installer exit: $exe"
       fi
     fi
     exe=$(find_kakao_executable)
@@ -527,6 +544,9 @@ PY
       if xdotool search --onlyvisible --name '^(카카오톡|KakaoTalk)$' >/dev/null 2>&1; then
         echo 'KakaoTalk login window is already visible; skipping duplicate launch.'
         set_state process_running
+      elif [ "${installer_status:-}" = "0" ]; then
+        set_state installed
+        echo 'Installer exited successfully; skipping a duplicate KakaoTalk launch.'
       else
         set_state launching
         wine "$exe" &
