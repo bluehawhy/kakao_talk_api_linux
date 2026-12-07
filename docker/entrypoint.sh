@@ -232,10 +232,12 @@ bootstrap_wine() {
 
   current_mode="${install_mode:-auto}"
   kakao_install_complete=0
-  if [ -f "$kakao_exe" ] && [ "$current_mode" = "installed" ]; then
-    kakao_install_complete=1
-  elif [ -f "$kakao_exe" ] && [ -f "$WINEPREFIX/.kakao-dependencies-ready" ] &&
-    { [ "$current_mode" = "auto" ] || [ "$current_mode" = "wine_ready" ] || [ "$current_mode" = "wine_requested" ]; }; then
+  if [ -f "$kakao_exe" ] &&
+    [ "$current_mode" != "install_required" ] &&
+    [ "$current_mode" != "install_failed" ]; then
+    # KakaoTalk.exe is the durable installation marker. Older entrypoint
+    # versions may have changed the saved mode back to "installing" during
+    # Wine bootstrap, so do not trust that mode over the installed file.
     kakao_install_complete=1
   fi
   if [ "$kakao_install_complete" -eq 1 ]; then
