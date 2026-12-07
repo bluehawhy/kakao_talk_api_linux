@@ -585,6 +585,9 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 window_title=title,
                 button_names=("동의함",),
                 step="license_consent",
+                fallback_position=(0.74, 0.92),
+                fallback_button_name="동의함 (약관 화면 하단 버튼)",
+                button_min_y_ratio=0.84,
             )
             return {
                 "action": "button_clicked",
