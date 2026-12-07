@@ -378,7 +378,7 @@ def select_kakao_installer_language(
             raise InstallerFlowError("language dialog geometry is unavailable") from exc
 
         def korean_seen(value: str) -> bool:
-            return bool(re.search(r"한국어|korean", value, re.IGNORECASE))
+            return bool(re.search(r"한국|korean", value, re.IGNORECASE))
 
         def read_language_region() -> str:
             """OCR the dialog and its expanded combo popup, which can extend outside its window."""
@@ -457,18 +457,23 @@ def select_kakao_installer_language(
                 f"Korean language was not visible in the expanded language list after {down_steps} Down-key steps"
             )
 
-        # Commit the highlighted option, then confirm OCR can read Korean in
-        # the collapsed selector before finding and clicking the dialog's OK.
+        # OCR shows the list order as English followed by 한국어. Home places
+        # the combo at its first entry; one Down selects the visible Korean
+        # entry before Enter collapses the list.
+        desktop.press("Down")
+        down_steps += 1
+        time.sleep(0.2)
         desktop.press("Return")
-        time.sleep(0.25)
+        time.sleep(0.3)
+        collapsed_text = read_language_region()
         screen = desktop.recognize_screen()
-        title, collapsed_text = verify_dialog(screen)
+        title, _ = verify_dialog(screen)
         _step_log(step, "language_selection_committed",
                   down_steps=down_steps,
                   korean_selected=korean_seen(collapsed_text),
                   screen_text=collapsed_text[:700])
         if not korean_seen(collapsed_text):
-            raise InstallerFlowError("Korean option was visible, but the collapsed selector did not confirm it")
+            raise InstallerFlowError("Korean was visible in the list, but the selector did not confirm Korean")
 
         buttons = []
         for page in screen.get("ocr", []):
