@@ -341,6 +341,150 @@ def confirm_kakao_setup_warning(
         }
 
 
+def select_kakao_installer_language(
+    desktop: DesktopControl | None = None,
+    *,
+    screen: dict[str, object] | None = None,
+    max_down_steps: int = 40,
+) -> dict[str, object]:
+    """Select Korean in the KakaoTalk language dialog, OCR-checking each keyboard step."""
+    desktop = desktop or DesktopControl()
+    step = "installer_language"
+    if type(max_down_steps) is not int or not 1 <= max_down_steps <= 60:
+        raise ValueError("invalid language navigation limit")
+
+    with desktop_transaction(timeout=120.0):
+        screen = screen or desktop.recognize_screen()
+
+        def selected_text(current: dict[str, object]) -> tuple[str, str]:
+            active = current.get("active_window", {})
+            title = str(active.get("title", ""))
+            if "installer language" not in title.casefold():
+                raise InstallerFlowError("active window is not the KakaoTalk installer language dialog")
+            pages = current.get("ocr", [])
+            selected_psm = (current.get("ocr_selection") or {}).get("psm")
+            page = next((item for item in pages if item.get("psm") == selected_psm), None)
+            return title, str((page or {}).get("text", ""))
+
+        title, text = selected_text(screen)
+        geometry = screen.get("window_geometry") or {}
+        try:
+            left, top = int(geometry["x"]), int(geometry["y"])
+            width, height = int(geometry["width"]), int(geometry["height"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise InstallerFlowError("language dialog geometry is unavailable") from exc
+
+        def korean_is_selected(value: str) -> bool:
+            normalized = re.sub(r"[^a-z0-9가-힣]", "", value.casefold())
+            return "한국어" in normalized or "korean" in normalized
+
+        _step_log(
+            step,
+            "language_dialog_detected",
+            window_title=title,
+            selected_psm=(screen.get("ocr_selection") or {}).get("psm"),
+            language=screen.get("language"),
+            window_geometry=geometry,
+            screen_text=text[:1000],
+            korean_already_selected=korean_is_selected(text),
+        )
+
+        selector_x = left + width // 2
+        selector_y = top + int(height * 0.62)
+        down_steps = 0
+        if not korean_is_selected(text):
+            # Focus the language selector, go to its first item, then commit each
+            # candidate before OCR so we can tell which language is selected.
+            desktop.click(selector_x, selector_y)
+            desktop.press("Home")
+            desktop.press("Return")
+            time.sleep(0.2)
+            screen = desktop.recognize_screen()
+            title, text = selected_text(screen)
+            _step_log(step, "language_candidate_checked", down_steps=0, screen_text=text[:700])
+            while not korean_is_selected(text) and down_steps < max_down_steps:
+                desktop.click(selector_x, selector_y)
+                desktop.press("Down")
+                desktop.press("Return")
+                down_steps += 1
+                time.sleep(0.2)
+                screen = desktop.recognize_screen()
+                title, text = selected_text(screen)
+                _step_log(
+                    step,
+                    "language_candidate_checked",
+                    down_steps=down_steps,
+                    korean_selected=korean_is_selected(text),
+                    screen_text=text[:700],
+                )
+
+        if not korean_is_selected(text):
+            raise InstallerFlowError(
+                f"Korean language was not found after {down_steps} Down-key steps"
+            )
+
+        pages = screen.get("ocr", [])
+        buttons = []
+        for page in pages:
+            for word in page.get("words", []):
+                if not isinstance(word, dict):
+                    continue
+                label = re.sub(r"[^a-z0-9]", "", str(word.get("text", "")).casefold())
+                if label not in {"ok", "0k"}:
+                    continue
+                box = word.get("box") or {}
+                try:
+                    x = int(box["x"]) + int(box["width"]) // 2
+                    y = int(box["y"]) + int(box["height"]) // 2
+                    confidence = float(word["confidence"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if (
+                    confidence >= 20
+                    and left + width * 0.40 <= x <= left + width
+                    and top + height * 0.62 <= y <= top + height
+                ):
+                    buttons.append({
+                        "text": str(word.get("text", "")),
+                        "confidence": round(confidence, 1),
+                        "x": x,
+                        "y": y,
+                        "box": box,
+                        "psm": page.get("psm"),
+                    })
+
+        _step_log(step, "ok_button_candidates", candidates=buttons)
+        if not buttons:
+            raise InstallerFlowError("Korean is selected, but OCR did not find the language dialog OK button")
+
+        button = max(buttons, key=lambda item: float(item["confidence"]))
+        desktop.click(int(button["x"]), int(button["y"]))
+        _step_log(
+            step,
+            "language_ok_click_dispatched",
+            selected_language="Korean",
+            down_steps=down_steps,
+            button_name=button["text"],
+            confidence=button["confidence"],
+            x=button["x"],
+            y=button["y"],
+            click_source="ocr_verified_language_and_ok_button",
+        )
+        return {
+            "action": "language_selected",
+            "window_title": title,
+            "selected_language": "Korean",
+            "down_steps": down_steps,
+            "button_name": button["text"],
+            "ocr_confidence": button["confidence"],
+            "x": button["x"],
+            "y": button["y"],
+            "ocr_text": text[:1000],
+            "ocr_selection": screen.get("ocr_selection"),
+            "click_dispatched": True,
+        }
+
+
 def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Advance one known installer page, failing closed on unknown windows.
 
