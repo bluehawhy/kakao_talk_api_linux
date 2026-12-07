@@ -409,7 +409,11 @@
       clickButton.disabled = true;
       ocrLines.replaceChildren();
       const words = page.words || [];
-      ocrFullText.textContent = page.text || "인식된 전체 문장이 없습니다.";
+      const activeTitle = latestOcr?.active_window?.title?.trim();
+      const recognizedText = page.text || "인식된 전체 문장이 없습니다.";
+      ocrFullText.textContent = activeTitle
+        ? `활성 창 제목 (화면 OCR 좌표 없음): ${activeTitle}\n\n${recognizedText}`
+        : recognizedText;
       const region = latestOcr?.recognition_region;
       const scaleLabel = region && page.psm !== 7 ? ` · 활성 창 ${region.scale_x}× 확대` : "";
       const modeLabel = page.psm === 7 ? "줄 단위 인식" : `PSM ${page.psm}`;
