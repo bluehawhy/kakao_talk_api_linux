@@ -319,7 +319,12 @@ async def _watch_kakao_setup_warning() -> None:
                 await asyncio.sleep(5)
                 continue
 
-            windows = await asyncio.to_thread(desktop.visible_windows, "KakaoTalk Setup")
+            windows_by_id: dict[str, dict[str, object]] = {}
+            for title_pattern in ("KakaoTalk Setup", "카카오톡 설치"):
+                found_windows = await asyncio.to_thread(desktop.visible_windows, title_pattern)
+                for item in found_windows:
+                    windows_by_id[str(item.get("id"))] = item
+            windows = list(windows_by_id.values())
             if not windows:
                 attempted_page = None
                 print(
@@ -365,7 +370,11 @@ async def _watch_kakao_setup_warning() -> None:
                         f"text={visible_text[:1400]!r} button_candidates={button_candidates!r}",
                         flush=True,
                     )
-                    if "kakaotalk setup" not in active_title.casefold():
+                    normalized_active_title = active_title.casefold()
+                    if (
+                        "kakaotalk setup" not in normalized_active_title
+                        and "카카오톡 설치" not in active_title
+                    ):
                         print(
                             f"Kakao installer UI watcher: active window mismatch "
                             f"expected={title!r} actual={active_title!r}",
