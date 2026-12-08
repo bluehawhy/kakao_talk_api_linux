@@ -72,13 +72,12 @@ _INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
         "step": "kakao_setup_warning",
         "titles": ("kakaotalk setup", "카카오톡 설치"),
         "button_markers": ("ok",),
-        "body_markers": (
-            "kakaotalkinstallationisforcurrentuseronly",
-            "clickoktocontinue",
-            "runningtheinstallerasadministrator",
-            "clickoktocontinuetheinstallation",
-        ),
+        # The active window title and final OCR line are the stable signals.
+        # Installer warning text varies across versions and OCR frequently
+        # drops or merges words in the explanatory paragraph.
+        "body_markers": (),
         "buttons": ("OK",),
+        "prefer_bottommost": True,
     },
     {
         "step": "installer_language",
@@ -221,6 +220,7 @@ def click_and_confirm(
     title_first_line_markers: tuple[str, ...] = (),
     button_last_line_markers: tuple[str, ...] = (),
     body_markers: tuple[str, ...] = (),
+    prefer_bottommost: bool = False,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
     before_window, before_text, before_lines = _recognized_dialog_lines(desktop)
@@ -261,6 +261,7 @@ def click_and_confirm(
             button_names=button_names,
             fallback_ratio=fallback_position,
             fallback_button_name=fallback_button_name,
+            prefer_bottommost=prefer_bottommost,
         )
     except DesktopError as exc:
         _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
@@ -413,7 +414,7 @@ def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[s
             step="kakao_setup_warning",
             title_first_line_markers=dialog["titles"],
             button_last_line_markers=dialog["button_markers"],
-            body_markers=dialog["body_markers"],
+            prefer_bottommost=True,
         )
         return {
             "action": "button_clicked",
@@ -490,6 +491,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             title_first_line_markers=dialog["titles"],
             button_last_line_markers=dialog["button_markers"],
             body_markers=dialog["body_markers"],
+            prefer_bottommost=bool(dialog.get("prefer_bottommost")),
         )
         return {
             "action": "button_clicked",

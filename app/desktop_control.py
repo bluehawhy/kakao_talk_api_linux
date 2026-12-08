@@ -226,6 +226,7 @@ class DesktopControl:
         ocr_language: str = "kor+eng",
         fallback_ratio: tuple[float, float] | None = None,
         fallback_button_name: str | None = None,
+        prefer_bottommost: bool = False,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
@@ -278,12 +279,13 @@ class DesktopControl:
                         continue
                     center_x = left + width // 2
                     center_y = top + height // 2
-                    if center_x < geometry["x"] + geometry["width"] * 0.45:
-                        continue
-                    if center_y < geometry["y"] + geometry["height"] * 0.58:
-                        continue
                     if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
                         continue
+                    if not prefer_bottommost:
+                        if center_x < geometry["x"] + geometry["width"] * 0.45:
+                            continue
+                        if center_y < geometry["y"] + geometry["height"] * 0.58:
+                            continue
                     candidates.append((confidence, center_x, center_y, width, height, text))
                 if candidates:
                     break
@@ -304,7 +306,10 @@ class DesktopControl:
                     "x": x,
                     "y": y,
                 }
-            confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[0], item[1], item[2]))
+            if prefer_bottommost:
+                confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[2], item[1], item[0]))
+            else:
+                confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[0], item[1], item[2]))
             self.click(x, y)
             return {
                 "window_title": title,

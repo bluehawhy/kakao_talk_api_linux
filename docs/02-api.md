@@ -67,7 +67,7 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 
 ## 카카오톡 현재 사용자 경고 확인
 
-현재 OCR 제목 줄과 마지막 줄 버튼을 확인해 `KakaoTalk Setup` 경고창의 `OK` 버튼을 누르는 단일 단계 API입니다. 필요한 경고 본문 문구도 함께 확인하며, 다른 화면에서는 버튼을 누르지 않습니다. 요청 뒤 응답의 `next_screen_changed`와 다음 창 제목을 확인합니다. 웹 화면은 각 새 화면을 다시 OCR 판별해 설치 중인 단계를 자동 호출합니다.
+현재 활성 창 제목이 `KakaoTalk Setup`이고 마지막 OCR 줄에 `OK`가 있을 때, 해당 창에서 가장 아래에 인식된 `OK` 버튼을 누르는 단일 단계 API입니다. 경고 본문 OCR이 불완전해도 처리하며, 다른 창이나 마지막 줄에 `OK`가 없는 화면에서는 버튼을 누르지 않습니다. 요청 뒤 응답의 `next_screen_changed`와 다음 창 제목을 확인합니다. 웹 화면은 각 새 화면을 다시 OCR 판별해 설치 중인 단계를 자동 호출합니다.
 
 ```bash
 curl -X POST \
@@ -75,7 +75,7 @@ curl -X POST \
   http://127.0.0.1:8000/v1/install/confirm-kakao-warning
 ```
 
-`GET /v1/install`의 단계가 `kakao_installation`이 아니면 `409 wrong_installation_step`, 지정된 경고창이나 문구가 보이지 않으면 `409 kakao_warning_not_confirmed`를 반환합니다. 클릭 결과가 확인되면 `button_clicked`, 실제로 다음 화면이 달라졌는지는 `next_screen_changed`로 구분합니다.
+`GET /v1/install`의 단계가 `kakao_installation`이 아니면 `409 wrong_installation_step`, 지정된 창 제목이나 마지막 OCR 줄의 버튼이 확인되지 않으면 `409 kakao_warning_not_confirmed`를 반환합니다. 클릭 결과가 확인되면 `button_clicked`, 실제로 다음 화면이 달라졌는지는 `next_screen_changed`로 구분합니다.
 
 ## 화면 설정 API
 
