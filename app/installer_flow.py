@@ -305,10 +305,24 @@ def click_and_confirm(
             stable_observations = 0
             continue
         after_fingerprint = _page_fingerprint(after_text)
+        after_lines = [line.strip() for line in after_text.splitlines() if line.strip()]
+        after_step = None
+        if after_lines:
+            after_dialog = _resolve_installer_dialog(
+                after_title, after_lines[0], after_lines[-1], after_text,
+            )
+            if after_dialog is not None:
+                after_step = str(after_dialog["step"])
         last_title = after_title
         last_fingerprint = after_fingerprint
-        changed = after_title != before_title or after_fingerprint != before_fingerprint
-        state = (after_title, after_fingerprint)
+        # OCR text can vary between passes on the same page. A changed text
+        # hash alone is not evidence that the click advanced the wizard.
+        # For the same setup window, require OCR to resolve a different known
+        # installer step; a changed window title is also a real transition.
+        changed = after_title != before_title or (
+            after_step is not None and after_step != step
+        )
+        state = (after_title, after_step or after_fingerprint)
         if changed and state == stable_state:
             stable_observations += 1
         elif changed:
@@ -324,6 +338,7 @@ def click_and_confirm(
                 next_title=after_title,
                 previous_fingerprint=before_fingerprint,
                 next_fingerprint=after_fingerprint,
+                next_step=after_step,
                 stable_observations=stable_observations,
             )
             return {
