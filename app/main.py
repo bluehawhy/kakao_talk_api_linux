@@ -203,7 +203,7 @@ async def server_installer_automation() -> None:
             except Exception as exc:
                 print(
                     "Server installer automation: KakaoTalk check failed "
-                    f"error={type(exc).__name__}.",
+                    f"error={type(exc).__name__} detail={str(exc)[:300]!r}.",
                     flush=True,
                 )
         await asyncio.sleep(max(1, interval - (time.monotonic() - tick_started)))
