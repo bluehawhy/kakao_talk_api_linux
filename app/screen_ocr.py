@@ -453,10 +453,25 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
             page_rows = _reading_order(combined)
             page.update(_page(page["psm"], page["language"], page["preprocessing"], page_rows))
     best = max(pages, key=lambda page: page["quality_score"])
-    # Large or dense windows retain the full-window profiles.
-    if gray.width * gray.height > 1_000_000 or time.monotonic() >= deadline:
+    kakao_login_window = (
+        any(name in title for name in ("kakao", "카카오"))
+        and "setup" not in title
+    )
+    # Large Kakao login windows still need line OCR because their pale form
+    # labels are easy to lose in the full-window pass. Find the line boxes on
+    # a smaller copy, then OCR the corresponding original-resolution crops.
+    if (gray.width * gray.height > 1_000_000 and not kakao_login_window) or time.monotonic() >= deadline:
         return pages, best, scale
-    regions = _line_regions(gray)
+    detection_scale = min(1.0, 1000 / max(gray.size))
+    detection = (
+        gray if detection_scale == 1.0 else gray.resize(
+            (round(gray.width * detection_scale), round(gray.height * detection_scale)),
+            Image.Resampling.LANCZOS,
+        )
+    )
+    regions = _line_regions(detection)
+    if detection_scale < 1.0:
+        regions = [tuple(round(value / detection_scale) for value in rect) for rect in regions]
     if not 1 <= len(regions) <= 22:
         return pages, best, scale
     words = []
