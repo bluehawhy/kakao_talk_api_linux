@@ -62,4 +62,8 @@ services:
 
 volumes:
   kakao-wine:
+    # The platform composes each release from a different directory. Pin this
+    # volume to the currently running deployment's existing data so upgrades
+    # keep the Wine prefix and installed KakaoTalk.
+    name: 7a05c19cb2eec3e4_kakao-wine
   kakao-settings:
