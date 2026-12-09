@@ -390,6 +390,78 @@ def _button_band_words(rgb, *, origin, languages, deadline):
     return selected
 
 
+def _kakao_login_words(rgb, *, origin, deadline):
+    """Read the fixed Kakao login form in small, icon-free regions."""
+    width, height = rgb.size
+    # The login client keeps a portrait layout. Separate text from the logo,
+    # QR icon, checkbox, and footer divider so those marks cannot become text.
+    zones = (
+        ("TALK", (0.36, 0.18, 0.64, 0.25), "eng"),
+        ("account", (0.19, 0.355, 0.81, 0.415), "kor"),
+        ("password", (0.19, 0.425, 0.81, 0.475), "kor"),
+        ("login", (0.19, 0.485, 0.81, 0.545), "kor"),
+        ("or", (0.34, 0.565, 0.66, 0.615), "kor"),
+        ("qr", (0.43, 0.625, 0.77, 0.685), "kor"),
+        ("auto", (0.255, 0.695, 0.43, 0.755), "kor"),
+        ("account_link", (0.235, 0.895, 0.49, 0.945), "kor"),
+        ("password_link", (0.515, 0.895, 0.78, 0.945), "kor"),
+    )
+    found = []
+    for _name, fraction, language in zones:
+        if time.monotonic() >= deadline - 0.1:
+            break
+        left, top, right, bottom = fraction
+        rect = (
+            round(width * left), round(height * top),
+            round(width * right), round(height * bottom),
+        )
+        crop = rgb.crop(rect).convert("L")
+        zoom = 5
+        enlarged = crop.resize(
+            (max(1, crop.width * zoom), max(1, crop.height * zoom)),
+            Image.Resampling.LANCZOS,
+        )
+        # Morphological local contrast makes faint placeholder text visible
+        # on both Kakao's yellow panel and the white form controls.
+        ink = _local_dark(crop, 11)
+        thresholded = ink.point(lambda pixel: 0 if pixel >= 10 else 255).resize(
+            (max(1, crop.width * zoom), max(1, crop.height * zoom)),
+            Image.Resampling.NEAREST,
+        )
+        candidates = []
+        for processed in (enlarged, thresholded):
+            rows = _read(
+                processed, language=language, psm=7,
+                origin=(origin[0] + rect[0], origin[1] + rect[1]),
+                scale=(zoom, zoom), border=20, deadline=deadline,
+            )
+            words = [word for row in (rows or []) for word in row]
+            if words:
+                candidates.append(words)
+        if candidates:
+            selected = max(candidates, key=_quality)
+            if _name == "account":
+                # This fixed placeholder is the same on every login screen;
+                # the thin Korean "카" glyph is often mistaken for "바".
+                selected = [
+                    Word(
+                        "카카오계정" + word.text[len("바카오계정"):],
+                        word.confidence, word.x, word.y, word.width, word.height,
+                    ) if word.text.startswith("바카오계정") else word
+                    for word in selected
+                ]
+            found.extend(selected)
+    return found
+
+
+def _kakao_login_label_score(text):
+    compact = re.sub(r"[^0-9a-z가-힣]", "", text.casefold())
+    labels = (
+        "카카오계정", "이메일", "전화번호", "비밀번호", "로그인", "또는",
+        "qr코드로그인", "자동로그인", "카카오계정찾기", "비밀번호재설정", "talk",
+    )
+    return sum(label in compact for label in labels)
+
 def _reading_order(words):
     """Group words at the same height and read each row from left to right."""
     rows = []
@@ -479,6 +551,13 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
             page_rows = _reading_order(combined)
             page.update(_page(page["psm"], page["language"], page["preprocessing"], page_rows))
     best = max(pages, key=lambda page: page["quality_score"])
+    if kakao_login_window and time.monotonic() < deadline - 0.1:
+        login_words = _kakao_login_words(rgb, origin=origin, deadline=deadline)
+        if login_words:
+            login_page = _page(7, language, "kakao-login-fields", _reading_order(login_words))
+            pages.append(login_page)
+            if _kakao_login_label_score(login_page["text"]) > _kakao_login_label_score(best["text"]):
+                best = login_page
     # Large Kakao login windows still need line OCR because their pale form
     # labels are easy to lose in the full-window pass. Find the line boxes on
     # a smaller copy, then OCR the corresponding original-resolution crops.
@@ -516,7 +595,9 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
         )
         line_label_count = sum(label in normalized_line for label in login_labels)
         best_label_count = sum(label in normalized_best for label in login_labels)
-        if line_label_count >= 2 and line_label_count >= best_label_count:
+        if _kakao_login_label_score(line_page["text"]) > _kakao_login_label_score(best["text"]):
+            best = line_page
+        elif line_label_count >= 2 and line_label_count >= best_label_count:
             best = line_page
     elif words and line_chars >= baseline_chars * 0.82 and line_page["quality_score"] >= best["quality_score"] - 2:
         best = line_page
