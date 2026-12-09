@@ -397,7 +397,7 @@ def _kakao_login_words(rgb, *, origin, deadline):
     # QR icon, checkbox, and footer divider so those marks cannot become text.
     zones = (
         ("TALK", (0.36, 0.18, 0.64, 0.25), "eng"),
-        ("account", (0.19, 0.355, 0.81, 0.415), "kor+eng"),
+        ("account", (0.19, 0.355, 0.81, 0.415), "kor"),
         ("password", (0.19, 0.425, 0.81, 0.475), "kor"),
         ("login", (0.19, 0.485, 0.81, 0.545), "kor"),
         ("or", (0.34, 0.565, 0.66, 0.615), "kor"),
