@@ -455,32 +455,17 @@ PY
         installer_status=$?
       fi
       echo "KakaoTalk installer exited with status ${installer_status}."
-      # The setup wizard can spawn KakaoTalk and exit before the wizard finishes.
-      # Wait for that installer process only; wineserver -w also waits for KakaoTalk.
-      installer_process_seen=0
-      attempt=0
-      while [ "$attempt" -lt 300 ]; do
-        attempt=$((attempt + 1))
-        if pgrep -f '[K]akaoTalk_Setup.exe' >/dev/null 2>&1; then
-          installer_process_seen=1
-        elif [ "$installer_process_seen" -eq 1 ]; then
-          echo "KakaoTalk setup process exited; checking the Wine prefix."
-          break
-        elif [ "$attempt" -ge 15 ]; then
-          echo "KakaoTalk setup process was not visible; checking the Wine prefix."
-          break
-        fi
-        sleep 2
-      done
-      # Search the persisted Wine prefix after the setup wizard has exited.
-      for attempt in 1 2 3 4 5; do
+      # The setup wizard may leave Wine processes alive after Finish.
+      # Poll the persisted prefix directly and stop as soon as KakaoTalk.exe appears.
+      candidate_exe=""
+      for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
         candidate_exe=$(find_kakao_executable)
         if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
           exe="$candidate_exe"
           echo "KakaoTalk executable found after installation at $exe."
           break
         fi
-        [ "$attempt" -eq 5 ] || sleep 2
+        [ "$attempt" -eq 15 ] || sleep 2
       done
       if [ ! -f "$exe" ]; then
         echo "KakaoTalk.exe was not found in $WINEPREFIX/drive_c after installation." >&2
