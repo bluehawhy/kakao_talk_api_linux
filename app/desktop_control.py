@@ -281,6 +281,7 @@ class DesktopControl:
         fallback_button_name: str | None = None,
         fallback_key: str | None = None,
         prefer_bottommost: bool = False,
+        prefer_topmost: bool = False,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
@@ -340,7 +341,7 @@ class DesktopControl:
                         continue
                     if not (geometry["y"] <= center_y < geometry["y"] + geometry["height"]):
                         continue
-                    if not prefer_bottommost:
+                    if not (prefer_bottommost or prefer_topmost):
                         if center_x < geometry["x"] + geometry["width"] * 0.45:
                             continue
                         if center_y < geometry["y"] + geometry["height"] * 0.58:
@@ -374,6 +375,8 @@ class DesktopControl:
                 }
             if prefer_bottommost:
                 confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[2], item[1], item[0]))
+            elif prefer_topmost:
+                confidence, x, y, _, _, label = min(candidates, key=lambda item: (item[2], -item[0], item[1]))
             else:
                 confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[0], item[1], item[2]))
             self.click(x, y)
