@@ -468,11 +468,27 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         first_line = lines[0]
         last_line = lines[-1]
         fingerprint = _page_fingerprint(screen_text)
-        _step_log(
-            "kakao_installer", "dialog_observed", window_title=title,
-            ocr_title_line=first_line, ocr_button_line=last_line,
-            screen_fingerprint=fingerprint,
-        )
+        observation_details: dict[str, object] = {
+            "window_title": title,
+            "ocr_title_line": first_line,
+            "ocr_button_line": last_line,
+            "screen_fingerprint": fingerprint,
+        }
+        normalized_screen = _compact_text(screen_text)
+        if any(name in _compact_text(title) for name in ("kakaotalk", "카카오톡")) and "setup" not in title.casefold():
+            observation_details["login_label_presence"] = {
+                "account": "카카오계정" in normalized_screen,
+                "email_and_phone_hint": "이메일" in normalized_screen and "전화번호" in normalized_screen,
+                "password": "비밀번호" in normalized_screen,
+                "login": "로그인" in normalized_screen,
+                "or": "또는" in normalized_screen,
+                "qr_login": "코드로그인" in normalized_screen,
+                "auto_login": "자동로그인" in normalized_screen,
+                "find_account": "계정찾기" in normalized_screen,
+                "reset_password": "비밀번호재설정" in normalized_screen,
+                "talk_logo": "talk" in normalized_screen,
+            }
+        _step_log("kakao_installer", "dialog_observed", **observation_details)
         dialog = _resolve_installer_dialog(title, first_line, last_line, screen_text)
         if dialog is None:
             _step_log(
