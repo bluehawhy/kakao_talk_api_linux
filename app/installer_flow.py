@@ -107,8 +107,8 @@ _INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
         # The Korean welcome page's footer label is often omitted by Tesseract
         # even when its body clearly identifies the Next action. Restrict this
         # position fallback to that exact title/body-matched screen.
-        "fallback_position": (0.73, 0.94),
-        "fallback_button_name": "다음 (welcome-page position fallback)",
+        "fallback_key": "Return",
+        "fallback_button_name": "다음 (welcome-page focused-button keyboard fallback)",
     },
     {
         "step": "installer_destination",
@@ -226,6 +226,7 @@ def click_and_confirm(
     transition_timeout: float = 25.0,
     fallback_position: tuple[float, float] | None = None,
     fallback_button_name: str | None = None,
+    fallback_key: str | None = None,
     title_first_line_markers: tuple[str, ...] = (),
     button_last_line_markers: tuple[str, ...] = (),
     body_markers: tuple[str, ...] = (),
@@ -270,6 +271,7 @@ def click_and_confirm(
             button_names=button_names,
             fallback_ratio=fallback_position,
             fallback_button_name=fallback_button_name,
+            fallback_key=fallback_key,
             prefer_bottommost=prefer_bottommost,
         )
     except DesktopError as exc:
@@ -514,6 +516,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             step=step,
             fallback_position=dialog.get("fallback_position"),
             fallback_button_name=dialog.get("fallback_button_name"),
+            fallback_key=dialog.get("fallback_key"),
             title_first_line_markers=dialog["titles"],
             button_last_line_markers=dialog["button_markers"],
             body_markers=dialog["body_markers"],
