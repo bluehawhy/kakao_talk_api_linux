@@ -515,12 +515,26 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
     if not pages:
         raise ValueError("no Tesseract profile completed")
     title = window_title.casefold()
-    kakao_login_window = (
+    kakao_window = (
         any(name in title for name in ("kakao", "카카오"))
         and "setup" not in title
     )
+    kakao_screen_text = " ".join(
+        str(page.get("text", "")) for page in pages if isinstance(page, dict)
+    )
+    compact_kakao_text = re.sub(r"[^0-9a-z가-힣]", "", kakao_screen_text.casefold())
+    main_screen_markers = (
+        "친구", "채팅", "업데이트한친구", "생일인친구", "친구의생일",
+    )
+    has_main_screen_content = any(marker in compact_kakao_text for marker in main_screen_markers)
+    kakao_login_window = (
+        kakao_window
+        and not has_main_screen_content
+        and "비밀번호" in compact_kakao_text
+        and "로그인" in compact_kakao_text
+    )
     button_languages = (
-        ("kor+eng",) if ("kakao" in title or "카카오" in title) and not kakao_login_window else ()
+        ("kor+eng",) if ("kakao" in title or "카카오" in title) and not kakao_window else ()
     )
     button_words = _button_band_words(
         rgb, origin=origin, languages=button_languages,
