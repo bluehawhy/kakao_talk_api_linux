@@ -192,13 +192,23 @@ async def server_installer_automation() -> None:
 
         if stage == "kakao_installation":
             try:
-                result = await asyncio.to_thread(advance_installer)
-                print(
-                    "Server installer automation: KakaoTalk dialog processed "
-                    f"action={result.get('action', '')!r} step={result.get('step', '')!r} "
-                    f"button={result.get('button_name', '')!r}.",
-                    flush=True,
-                )
+                window = await asyncio.to_thread(DesktopControl().active_window)
+                window_title = str(window.get("title", "")).strip()
+                normalized_title = window_title.casefold()
+                if "setup" not in normalized_title and "카카오톡 설치" not in normalized_title:
+                    print(
+                        "Server installer automation: waiting for KakaoTalk installer window; "
+                        f"active_window={window_title!r}.",
+                        flush=True,
+                    )
+                else:
+                    result = await asyncio.to_thread(advance_installer)
+                    print(
+                        "Server installer automation: KakaoTalk dialog processed "
+                        f"action={result.get('action', '')!r} step={result.get('step', '')!r} "
+                        f"button={result.get('button_name', '')!r}.",
+                        flush=True,
+                    )
             except (InstallerFlowError, DesktopError) as exc:
                 print(
                     "Server installer automation: KakaoTalk dialog check failed "
@@ -858,21 +868,29 @@ def login(
                 )
 
             try:
+                print("Kakao login automation: account field located; typing credentials.", flush=True)
                 control.click(*account_anchor)
                 control.press("ctrl+a")
                 control.set_clipboard(username)
                 control.press("ctrl+v")
 
+                print("Kakao login automation: password field located; typing password.", flush=True)
                 control.click(*password_anchor)
                 control.press("ctrl+a")
                 control.set_clipboard(password)
                 control.press("ctrl+v")
 
+                print("Kakao login automation: locating the credential Login button.", flush=True)
                 clicked = control.click_named_button(
                     window_title=title,
                     button_names=("로그인",),
                     ocr_language="kor",
-                    prefer_bottommost=True,
+                    prefer_topmost=True,
+                )
+                print(
+                    "Kakao login automation: Login button clicked "
+                    f"button={clicked['button_name']!r} confidence={clicked['confidence']}.",
+                    flush=True,
                 )
             finally:
                 control.set_clipboard("")
