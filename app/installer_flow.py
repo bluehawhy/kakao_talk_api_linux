@@ -104,6 +104,11 @@ _INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
             "계속하시려면다음버튼을눌러주세요",
         ),
         "buttons": ("다음 >", "다음", "Next >", "Next"),
+        # The Korean welcome page's footer label is often omitted by Tesseract
+        # even when its body clearly identifies the Next action. Restrict this
+        # position fallback to that exact title/body-matched screen.
+        "fallback_position": (0.73, 0.94),
+        "fallback_button_name": "다음 (welcome-page position fallback)",
     },
     {
         "step": "installer_destination",
@@ -492,6 +497,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             window_title=title,
             button_names=dialog["buttons"],
             step=step,
+            fallback_position=dialog.get("fallback_position"),
+            fallback_button_name=dialog.get("fallback_button_name"),
             title_first_line_markers=dialog["titles"],
             button_last_line_markers=dialog["button_markers"],
             body_markers=dialog["body_markers"],
