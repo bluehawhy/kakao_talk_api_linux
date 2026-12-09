@@ -478,24 +478,8 @@ PY
     if [ -f "$exe" ]; then
       set_install_mode installed
       echo "KakaoTalk executable confirmed in the Wine prefix at $exe."
-      if xdotool search --onlyvisible --name '^(KakaoTalk|카카오톡)[[:space:]]*
-}
-# Reconcile persistent Wine/KakaoTalk data on every container start. The
-# server installs KakaoTalk when its executable is absent and launches it when
-# already installed; browser sessions are only used to view the desktop.
-bootstrap_wine &
-bootstrap_pid=$!
-
-while kill -0 "$api_pid" 2>/dev/null; do
-  if ! kill -0 "$xvfb_pid" 2>/dev/null; then
-    echo 'Virtual display exited.' >&2
-    exit 1
-  fi
-  sleep 3
-done
-wait "$api_pid"
- >/dev/null 2>&1; then
-        echo "KakaoTalk login window is already open; skipping a duplicate launch."
+      if xdotool search --onlyvisible --name 'KakaoTalk' >/dev/null 2>&1 || xdotool search --onlyvisible --name '카카오톡' >/dev/null 2>&1; then
+        echo "KakaoTalk window is already open; skipping a duplicate launch."
         set_state process_running
         set_install_stage complete
         return
