@@ -290,6 +290,52 @@ def _line_words(rgb, rect, *, origin, language, deadline):
     return words
 
 
+def _button_band_words(rgb, *, origin, languages, deadline):
+    """Read the installer control row separately, including localized labels."""
+    width, height = rgb.size
+    # Windows installer buttons sit in a footer spanning the bottom of the
+    # dialog. A dedicated enlarged pass avoids losing their small labels when
+    # whole-window OCR favors the larger explanatory text.
+    top = max(0, round(height * 0.76))
+    band = ImageOps.autocontrast(rgb.crop((0, top, width, height)).convert("L"))
+    zoom = 4
+    enlarged = band.resize((band.width * zoom, band.height * zoom), Image.Resampling.LANCZOS)
+    candidates = []
+    for language in dict.fromkeys(languages):
+        for psm in (6, 11):
+            rows = _read(
+                enlarged, language=language, psm=psm,
+                origin=(origin[0], origin[1] + top), scale=(zoom, zoom),
+                border=24, deadline=deadline,
+            )
+            words = [word for row in (rows or []) for word in row]
+            # Keep actual button labels only; footer noise should not alter
+            # the dialog's reading order or its final-line button check.
+            for word in words:
+                normalized = re.sub(r"[^0-9a-z가-힣]", "", word.text.casefold())
+                if normalized in {
+                    "다음", "취소", "뒤로", "설치", "마침", "동의함",
+                    "next", "cancel", "back", "install", "finish", "ok",
+                }:
+                    candidates.append(word)
+    if not candidates:
+        return []
+    # Prefer the clearer result when both layout modes or language profiles
+    # see the same control; leave distinct controls (다음, 취소) intact.
+    selected = []
+    for word in sorted(candidates, key=lambda item: item.confidence, reverse=True):
+        normalized = re.sub(r"[^0-9a-z가-힣]", "", word.text.casefold())
+        duplicate = any(
+            re.sub(r"[^0-9a-z가-힣]", "", prior.text.casefold()) == normalized
+            and abs(prior.x - word.x) <= max(prior.width, word.width)
+            and abs(prior.y - word.y) <= max(prior.height, word.height)
+            for prior in selected
+        )
+        if not duplicate:
+            selected.append(word)
+    return selected
+
+
 def _reading_order(words):
     """Group words at the same height and read each row from left to right."""
     rows = []
@@ -342,6 +388,36 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
 
     if not pages:
         raise ValueError("no Tesseract profile completed")
+    title = window_title.casefold()
+    button_languages = ("kor+eng",) if "kakao" in title or "카카오" in title else ()
+    button_words = _button_band_words(
+        rgb, origin=origin, languages=button_languages,
+        deadline=min(deadline, time.monotonic() + 3.5),
+    )
+    if button_words:
+        # Merge the localized footer labels into each full-window profile so
+        # callers that select a profile by PSM still see the detected buttons.
+        for page in pages:
+            existing = [
+                Word(
+                    str(item["text"]), float(item["confidence"]),
+                    int(item["box"]["x"]), int(item["box"]["y"]),
+                    int(item["box"]["width"]), int(item["box"]["height"]),
+                )
+                for item in page["words"]
+            ]
+            combined = list(existing)
+            for word in button_words:
+                duplicate = any(
+                    prior.text.casefold() == word.text.casefold()
+                    and abs(prior.x - word.x) <= max(prior.width, word.width)
+                    and abs(prior.y - word.y) <= max(prior.height, word.height)
+                    for prior in combined
+                )
+                if not duplicate:
+                    combined.append(word)
+            page_rows = _reading_order(combined)
+            page.update(_page(page["psm"], page["language"], page["preprocessing"], page_rows))
     best = max(pages, key=lambda page: page["quality_score"])
     # Large or dense windows retain the full-window profiles.
     if gray.width * gray.height > 1_000_000 or time.monotonic() >= deadline:

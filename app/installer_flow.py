@@ -98,7 +98,11 @@ _INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
         "step": "installer_welcome",
         "titles": ("kakaotalk setup", "카카오톡 설치"),
         "button_markers": ("다음", "next"),
-        "body_markers": ("welcometothekakaotalksetupwizard", "welcometothekakaotalksetup"),
+        "body_markers": (
+            "welcometothekakaotalksetupwizard", "welcometothekakaotalksetup",
+            "카카오톡설치를시작합니다", "컴퓨터에카카오톡을설치합니다",
+            "계속하시려면다음버튼을눌러주세요",
+        ),
         "buttons": ("다음 >", "다음", "Next >", "Next"),
     },
     {
