@@ -330,28 +330,44 @@ def _button_band_words(rgb, *, origin, languages, deadline):
     # Windows installer buttons sit in a footer spanning the bottom of the
     # dialog. A dedicated enlarged pass avoids losing their small labels when
     # whole-window OCR favors the larger explanatory text.
-    top = max(0, round(height * 0.76))
+    top = max(0, round(height * 0.68))
     band = ImageOps.autocontrast(rgb.crop((0, top, width, height)).convert("L"))
-    zoom = 4
+    zoom = 5
     enlarged = band.resize((band.width * zoom, band.height * zoom), Image.Resampling.LANCZOS)
+    ink = _local_dark(band, 11)
+    thresholded = ink.point(lambda pixel: 0 if pixel >= 12 else 255)
+    thresholded = thresholded.resize(
+        (thresholded.width * zoom, thresholded.height * zoom), Image.Resampling.NEAREST,
+    )
     candidates = []
-    for language in dict.fromkeys(languages):
-        for psm in (6, 11):
-            rows = _read(
-                enlarged, language=language, psm=psm,
-                origin=(origin[0], origin[1] + top), scale=(zoom, zoom),
-                border=24, deadline=deadline,
-            )
-            words = [word for row in (rows or []) for word in row]
-            # Keep actual button labels only; footer noise should not alter
-            # the dialog's reading order or its final-line button check.
-            for word in words:
-                normalized = re.sub(r"[^0-9a-z가-힣]", "", word.text.casefold())
-                if normalized in {
-                    "다음", "취소", "뒤로", "설치", "마침", "동의함",
-                    "next", "cancel", "back", "install", "finish", "ok",
-                }:
-                    candidates.append(word)
+    # A Korean-only profile avoids turning a short label like "다음" into
+    # unrelated Latin marks. Keep the mixed and English profiles as fallbacks
+    # for installer releases that show English controls.
+    profiles = list(dict.fromkeys(("kor", *languages, "kor+eng", "eng")))
+    for image in (enlarged, thresholded):
+        for language in profiles:
+            for psm in (7, 11, 13):
+                if time.monotonic() >= deadline - 0.1:
+                    break
+                rows = _read(
+                    image, language=language, psm=psm,
+                    origin=(origin[0], origin[1] + top), scale=(zoom, zoom),
+                    border=24, deadline=deadline,
+                )
+                words = [word for row in (rows or []) for word in row]
+                # Keep actual button labels only; footer noise should not alter
+                # the dialog's reading order or its final-line button check.
+                for word in words:
+                    normalized = re.sub(r"[^0-9a-z가-힣]", "", word.text.casefold())
+                    if normalized in {
+                        "다음", "취소", "뒤로", "설치", "마침", "동의함",
+                        "next", "cancel", "back", "install", "finish", "ok",
+                    }:
+                        candidates.append(word)
+            if time.monotonic() >= deadline - 0.1:
+                break
+        if time.monotonic() >= deadline - 0.1:
+            break
     if not candidates:
         return []
     # Prefer the clearer result when both layout modes or language profiles
@@ -426,7 +442,7 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
     button_languages = ("kor+eng",) if "kakao" in title or "카카오" in title else ()
     button_words = _button_band_words(
         rgb, origin=origin, languages=button_languages,
-        deadline=min(deadline, time.monotonic() + 3.5),
+        deadline=min(deadline, time.monotonic() + 4.5),
     )
     if button_words:
         # Merge the localized footer labels into each full-window profile so
