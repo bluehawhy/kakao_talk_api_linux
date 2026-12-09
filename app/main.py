@@ -87,6 +87,7 @@ VIEWER_WS_URL = VIEWER_URL.replace("http://", "ws://", 1).replace("https://", "w
 applied_revision: str | None = None
 restart_pending = False
 started_at = time.monotonic()
+installer_automation_task: asyncio.Task | None = None
 
 
 class DesktopRequest(BaseModel):
@@ -124,12 +125,88 @@ def authorize_viewer_session(authorization: str | None) -> None:
 
 
 @app.on_event("startup")
-def startup() -> None:
-    global applied_revision
+async def startup() -> None:
+    global applied_revision, installer_automation_task
     try:
         applied_revision = load_settings()["revision"]
     except (OSError, InvalidSettings):
         applied_revision = None
+    installer_automation_task = asyncio.create_task(server_installer_automation())
+
+
+@app.on_event("shutdown")
+async def stop_server_installer_automation() -> None:
+    global installer_automation_task
+    if installer_automation_task is None:
+        return
+    installer_automation_task.cancel()
+    try:
+        await installer_automation_task
+    except asyncio.CancelledError:
+        pass
+    installer_automation_task = None
+
+
+async def server_installer_automation() -> None:
+    """Advance Wine and KakaoTalk setup from server state without a browser."""
+    interval = 60
+    try:
+        interval = max(10, min(300, int(os.environ.get("KAKAO_INSTALLER_CHECK_INTERVAL_SECONDS", "60"))))
+    except ValueError:
+        pass
+    wine_mono_click_sent = False
+    print(f"Server installer automation started; OCR interval={interval}s.", flush=True)
+    while True:
+        tick_started = time.monotonic()
+        stage = install_progress()["stage"]
+        if stage in {"wine_initialization", "wine_dependencies"}:
+            if not wine_mono_click_sent:
+                try:
+                    result = await asyncio.to_thread(click_wine_mono_install)
+                    wine_mono_click_sent = True
+                    print(
+                        "Server installer automation: Wine Mono install click dispatched "
+                        f"button={result.get('button_name', '')!r}.",
+                        flush=True,
+                    )
+                except (InstallerFlowError, DesktopError) as exc:
+                    print(
+                        "Server installer automation: Wine Mono dialog not ready "
+                        f"error={str(exc)[:240]!r}.",
+                        flush=True,
+                    )
+                except Exception as exc:
+                    print(
+                        "Server installer automation: Wine Mono check failed "
+                        f"error={type(exc).__name__}.",
+                        flush=True,
+                    )
+        else:
+            wine_mono_click_sent = False
+
+        if stage == "kakao_installation":
+            try:
+                result = await asyncio.to_thread(advance_installer)
+                print(
+                    "Server installer automation: KakaoTalk dialog processed "
+                    f"action={result.get('action', '')!r} step={result.get('step', '')!r} "
+                    f"button={result.get('button_name', '')!r}.",
+                    flush=True,
+                )
+            except (InstallerFlowError, DesktopError) as exc:
+                print(
+                    "Server installer automation: KakaoTalk dialog check failed "
+                    f"click_dispatched={getattr(exc, 'click_dispatched', False)} "
+                    f"error={str(exc)[:300]!r}.",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    "Server installer automation: KakaoTalk check failed "
+                    f"error={type(exc).__name__}.",
+                    flush=True,
+                )
+        await asyncio.sleep(max(1, interval - (time.monotonic() - tick_started)))
 
 
 def authorize(authorization: str | None) -> None:
@@ -299,7 +376,7 @@ async def delete_wine_data(
     body: WineDataResetRequest,
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
-    """Clear Wine/Kakao data and leave installation waiting for an explicit start."""
+    """Clear Wine/Kakao data and let the restarted server reinstall automatically."""
     global restart_pending
     authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
@@ -316,6 +393,7 @@ async def delete_wine_data(
         "volume_clear_pending": True,
         "settings_preserved": True,
         "installation_started": False,
+        "installation_scheduled": True,
         "restart_pending": True,
     }
 

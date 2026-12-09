@@ -1,6 +1,6 @@
 # 실행 기반과 현재 제한
 
-> 상태: 초기 코드. Docker 이미지 빌드, Wine과 실제 카카오톡 실행은 아직 검증되지 않았습니다. 이 버전은 사용 가능한 카카오톡 API 완성본이 아닙니다.
+> 상태: 설치 상태 확인과 자동 진행은 `kakao-desktop` 서버가 담당합니다. 새 배포 후 Wine 및 카카오톡 실행 흐름은 실제 환경에서 확인해야 합니다.
 
 ## 현재 구현
 
@@ -8,7 +8,7 @@
 - KakaoTalk Function은 `/data/wine`에 Wine 환경을 보관합니다. 설치 파일이 없으면 GitHub의 최신 공개 릴리스에서 `KakaoTalk_Setup.exe`를 받습니다. `KAKAO_INSTALLER_URL`로 주소를 바꿀 수 있습니다.
 - Viewer Function은 `/data/settings`에 화면 설정과 VNC 비밀번호를 보관합니다. 기본 설정은 켜짐이며 최초 비밀번호 설정 전에는 연결을 열지 않습니다.
 - 화면 켜기·끄기 API는 설정을 Viewer 볼륨에 저장하고 Viewer Function만 재시작합니다. KakaoTalk Function은 재시작하지 않습니다.
-- `GET /healthz`와 `GET /v1/install`에서 런타임과 번호가 붙은 설치 진행 단계 확인. Wine Mono 창의 제목과 ‘설치’ 버튼을 OCR로 확인해 누르는 인증 API 포함. 대시보드 공개 URL처럼 `PUBLIC_API_URL`에 프로젝트 경로가 포함되면 접두어를 제거해 내부 API 경로로 전달합니다. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown` 반환.
+- `GET /healthz`와 `GET /v1/install`에서 런타임과 번호가 붙은 설치 진행 단계를 확인합니다. `kakao-desktop` 서버가 Wine Mono와 KakaoTalk 설치 창을 OCR로 확인하고 버튼을 자동 진행합니다. 브라우저 세션은 화면 보기와 상태 조회에만 사용합니다. 대시보드 공개 URL처럼 `PUBLIC_API_URL`에 프로젝트 경로가 포함되면 접두어를 제거해 내부 API 경로로 전달합니다. `GET /v1/session`은 프로세스 단계와 로그인 상태 `unknown`을 반환합니다.
 - 한국 시간 기준 화면 날짜 표기를 해석하고 오늘부터 3일 전까지 판별하는 함수. 실제 카톡 화면과의 연결은 미구현.
 - 내부 X11 화면 캡처, 창 확인, 마우스·키보드, 클립보드 및 협력 작업 간 잠금 기능. 상세는 [기본 화면 조작](07-desktop-control.md)을 참고하세요.
 
@@ -25,14 +25,14 @@ curl http://127.0.0.1:8000/healthz
 curl -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" http://127.0.0.1:8000/v1/install
 ```
 
-웹 뷰어에서는 VNC 비밀번호 로그인 후 1시간 세션 토큰을 받습니다. **Wine 설치 시작**과 **카카오톡 설치 시작** 버튼은 서로 다른 API 요청을 보내며, Wine 준비가 완료되어야 카카오톡 설치 버튼이 활성화됩니다. 설치 중에는 아래 OCR 조건에 맞는 버튼을 한 단계씩 자동 클릭합니다. 별도 OCR 인식·후보 선택·수동 클릭 기능은 화면 점검용입니다.
+웹 뷰어에서는 VNC 비밀번호 로그인 후 1시간 세션 토큰을 받습니다. 이 세션은 화면 보기, OCR 결과 확인, 수동 화면 조작에 사용합니다. 설치 자동 진행은 웹 페이지가 열려 있거나 세션이 유효한지와 관계없이 서버가 수행합니다. 화면 OCR과 버튼 후보 선택은 점검용입니다.
 
 ```bash
 curl -sS -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
   http://127.0.0.1:8000/v1/desktop/ocr
 ```
 
-Wine Mono 설치 버튼 클릭은 OCR 결과에서 버튼과 좌표를 확인한 뒤 아래 API를 호출합니다.
+관리자가 수동으로 Wine Mono 버튼을 한 번 눌러야 하는 경우의 제어 API는 다음과 같습니다. 정상 설치 흐름에서는 서버 자동화가 이 동작을 수행합니다.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
@@ -47,9 +47,9 @@ curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
 2. 12자 이상의 임의 제어 토큰을 안전하게 준비하고 `KAKAO_CONTROL_TOKEN` 환경변수 또는 접근 권한을 제한한 `.env` 파일에 설정합니다. 이 토큰은 화면 설정 API에서만 사용하는 비밀값이며 소스에 올리지 않습니다.
 3. 로컬 개발은 `docker compose up --build -d`로 세 컨테이너를 실행하고 `curl http://127.0.0.1:8000/healthz`를 확인합니다. Dashboard Function 배포에서는 각 Function과 영구 경로를 먼저 구성합니다. 설정 API 호출 시 같은 토큰을 사용합니다. 로컬 Compose를 프로젝트 경로 뒤에 두는 프록시로 공개한다면 `PUBLIC_API_URL`에 전체 공개 URL(예: `https://api.example.com/kakao_talk`)을 설정합니다. 대시보드 플랫폼 배포에서는 프로젝트의 공개 URL을 자동 주입합니다. GitHub 저장소가 비공개라면 직접 다운로드 URL은 쓸 수 없으므로 인증된 다운로드 구성이 필요합니다.
 
-최초 컨테이너 시작 시에는 자동으로 Wine 환경 준비를 시작하고 `wine_ready`에서 대기합니다. Wine이 준비되면 `POST /v1/kakao/install`을 호출해 카카오톡 설치를 시작합니다. 같은 컨테이너를 단순 재시작할 때는 보관된 설치 파일을 재사용하며, 새 이미지로 재배포되어 컨테이너가 교체되면 최신 공개 릴리스 파일을 다시 받을 수 있습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 주소를 덮어쓸 수 있습니다.
+컨테이너가 시작될 때 서버는 영구 Wine prefix에서 `KakaoTalk.exe`를 찾습니다. 실행 파일이 있으면 카카오톡을 열어 로그인 화면으로 진입하고, 없으면 Wine 환경을 준비한 뒤 설치 파일을 다운로드해 설치를 시작합니다. 설치 창은 서버의 OCR 감독 루프가 60초 간격으로 읽고, 알려진 제목·본문·버튼 조합만 처리합니다. 이 흐름은 브라우저의 세션이나 설치 버튼 요청에 의존하지 않습니다. `KAKAO_INSTALLER_URL`을 지정하면 기본 공개 릴리스 다운로드 주소를 덮어쓸 수 있습니다.
 
-`DELETE /v1/wine/data`로 Wine 데이터를 삭제하면 컨테이너가 재시작된 뒤 `install_required` 상태에서 대기합니다. Wine 준비는 `POST /v1/wine/install`, KakaoTalk 설치는 Wine 준비가 끝난 뒤 `POST /v1/kakao/install`로 시작합니다. 다운로드 실패 시 API는 계속 실행되고 런타임 상태와 로그에 `installer_download_failed`를 기록합니다. Wine과 KakaoTalk 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
+`DELETE /v1/wine/data`는 확인 후 영구 Wine 데이터를 지우고 컨테이너를 재시작합니다. 재시작 뒤 서버가 Wine과 카카오톡을 자동으로 다시 설치합니다. 설치 실패 시 상태와 서버 로그에 실패 단계가 기록되며, 화면의 **설치 재시도** 버튼은 오류 복구용입니다. Wine과 KakaoTalk 호환성, 실행 경로, 한글 입력은 별도 확인이 필요합니다. API 포트는 기본적으로 호스트의 localhost에만 바인딩됩니다. 외부에 연결할 경우 설치자가 인증과 HTTPS를 구성해야 합니다.
 
 상태 `process_running`은 Wine 프로세스가 시작된 것으로 관찰되었다는 의미일 뿐 카카오톡 로그인이나 정상 작동을 보장하지 않습니다. 볼륨에는 민감한 카카오톡 데이터가 포함될 수 있습니다.
 
@@ -145,24 +145,16 @@ docker exec "$VIEWER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비
 실제 카카오톡 PC 화면에서 로그인·모바일 인증, 채팅 목록의 날짜·방 식별 정보와 보내기 전후 표시를 확인해 GUI 어댑터를 구현해야 합니다. 목록을 잘못 인식하거나 전송 확인이 불가능하면 전송을 중단하거나 불확실한 결과로 반환해야 합니다.
 
 
-## 카카오톡 설치 화면 자동 진행
+## 카카오톡 설치 화면 서버 자동 진행
 
-설치 단계가 `kakao_installation`이면 웹 화면이 `POST /v1/install/advance`를 자동 호출합니다. 자동 OCR 확인은 60초마다 한 번 실행합니다. OCR은 현재 창을 읽고, **첫 번째 OCR 줄의 제목 키워드**, 필요한 경우 본문 문구, **마지막 OCR 줄의 버튼 키워드**가 한 단계 규칙과 모두 일치할 때만 해당 버튼을 클릭합니다. 버튼 순서를 미리 재생하지 않습니다. 클릭 뒤 다음 창의 제목과 화면 변경을 검증한 후 새 화면을 다시 판별합니다. 설치 진행 화면이면 다음 60초 OCR까지 대기합니다. OCR 줄이 등록된 규칙과 맞지 않으면 조작하지 않고 멈춥니다. 클릭은 전송됐지만 다음 화면을 확인하지 못한 경우에도 중복 클릭을 막기 위해 자동 진행을 멈춥니다. 설치 단계가 `complete`가 되거나 런타임이 `process_running`으로 카카오톡 실행을 확인하면 자동 OCR 루프를 종료합니다. 웹 화면의 일반 상태 표시는 5초마다 갱신되지만 설치창 OCR은 실행하지 않습니다.
+`kakao-desktop`의 서버 감독 루프가 설치 단계를 확인하고 60초 간격으로 OCR을 실행합니다. OCR은 현재 창의 제목과 마지막 버튼 줄, 필요한 본문 문구를 단계별 규칙과 비교한 뒤 일치할 때만 버튼을 누릅니다. 순서가 정해진 맹목 클릭은 하지 않습니다. 설치 진행 화면은 다음 확인까지 대기하고, 알 수 없는 창은 조작하지 않고 로그에 남깁니다. 설치가 완료되면 컨테이너 시작 흐름이 설치된 실행 파일을 열어 로그인 화면으로 이동합니다. 웹 페이지는 5초마다 상태만 읽고 설치 버튼을 누르거나 OCR 감독 루프를 시작하지 않습니다.
 
 현재 확인한 규칙은 다음과 같습니다.
 
-| OCR 제목 줄 | 추가 확인 | OCR 마지막 줄 | 처리 |
+| OCR 창 제목 | 추가 확인 | OCR 마지막 줄 | 처리 |
 |---|---|---|---|
 | `KakaoTalk Setup` | 현재 사용자 설치 안내 문구 | `OK` | `OK` 클릭 후 다음 창 검증 |
 | `Installer Language` | — | `OK` | 한국어 선택 후 `OK` 클릭 |
 | `KakaoTalk Setup` | 사용권 계약 문구 | `동의함` | `동의함` 클릭 |
 
-그 밖의 설치 화면은 화면 제목·본문·마지막 줄 버튼이 확인된 뒤에만 규칙으로 추가합니다.
-
-```bash
-curl -X POST \
-  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
-  https://api.example.com/kakao_talk/v1/install/advance
-```
-
-응답의 `action`은 `button_clicked`입니다. 사용권 화면에서 동의 버튼을 누르는 동작도 설치 진행 API 호출로 실행됩니다. 버튼 클릭 응답은 화면 동작을 시도했다는 뜻이며, 설치 성공은 `GET /v1/install`의 단계와 화면에서 별도로 확인합니다.
+그 밖의 설치 화면은 규칙이 추가되기 전까지 서버가 조작하지 않고 로그에 남깁니다. `GET /v1/install`과 `GET /healthz`로 현재 진행 단계와 실패 상태를 확인할 수 있습니다.

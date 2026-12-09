@@ -406,17 +406,18 @@ PY
     set_state wine_ready
     set_install_stage wine_ready
     set_install_mode wine_ready
-    echo 'Wine environment is ready; waiting for POST /v1/kakao/install before downloading or launching the KakaoTalk installer.'
-    while [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" != "kakao_requested" ]; do
-      sleep 2
-    done
-    set_install_mode installing
+    echo 'Wine environment is ready; checking the persistent prefix for KakaoTalk.'
     exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
+    candidate_exe=$(find "$WINEPREFIX/drive_c" -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true)
+    if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
+      exe="$candidate_exe"
+    fi
     installer=/opt/installer/KakaoTalk_Setup.exe
     installer_url="${KAKAO_INSTALLER_URL:-https://github.com/bluehawhy/kakao_talk_api_linux/releases/latest/download/KakaoTalk_Setup.exe}"
     mkdir -p /opt/installer
     new_installer=0
     if [ ! -s "$installer" ] && [ ! -f "$exe" ]; then
+      set_install_mode installing
       set_state downloading_installer
       set_install_stage installer_download
       echo "Downloading KakaoTalk installer from ${KAKAO_INSTALLER_URL:+configured URL}${KAKAO_INSTALLER_URL:-the latest published GitHub release}."
@@ -441,6 +442,7 @@ PY
       new_installer=1
     fi
     if [ ! -f "$exe" ] || [ "$new_installer" -eq 1 ]; then
+      set_install_mode installing
       set_state installing
       set_install_stage kakao_installation
       echo 'Running KakaoTalk installer interactively with ko_KR.UTF-8.'
@@ -460,6 +462,7 @@ PY
     fi
     if [ -f "$exe" ]; then
       set_install_mode installed
+      echo "KakaoTalk executable found at $exe. Launching it after container startup."
       set_install_stage launching
       set_state launching
       wine "$exe" &
@@ -470,26 +473,11 @@ PY
       set_install_stage complete
     fi
 }
-install_mode=auto
-if [ -r "$INSTALL_MODE" ]; then
-  install_mode=$(cat "$INSTALL_MODE")
-fi
-case "$install_mode" in
-  install_required)
-    set_state install_required
-    set_install_stage install_required
-    echo 'Wine data is cleared; waiting for POST /v1/wine/install.'
-    ;;
-  install_failed)
-    set_state install_failed
-    set_install_stage install_failed
-    echo 'Installation failed; waiting for POST /v1/wine/install to retry.'
-    ;;
-  *)
-    bootstrap_wine &
-    bootstrap_pid=$!
-    ;;
-esac
+# Reconcile persistent Wine/KakaoTalk data on every container start. The
+# server installs KakaoTalk when its executable is absent and launches it when
+# already installed; browser sessions are only used to view the desktop.
+bootstrap_wine &
+bootstrap_pid=$!
 
 while kill -0 "$api_pid" 2>/dev/null; do
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then
