@@ -455,9 +455,9 @@ PY
         installer_status=$?
       fi
       echo "KakaoTalk installer exited with status ${installer_status}."
-      wineserver -w || true
-      # The pre-install scan cannot know where the setup wizard placed the app.
-      # Search the persisted Wine prefix again after setup has fully exited.
+      # Do not use wineserver -w here: KakaoTalk may already have launched from
+      # the setup wizard, and that command would wait for the user to close it.
+      # Search the persisted Wine prefix while the app remains available.
       for attempt in 1 2 3 4 5; do
         candidate_exe=$(find_kakao_executable)
         if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
@@ -477,7 +477,30 @@ PY
     fi
     if [ -f "$exe" ]; then
       set_install_mode installed
-      echo "KakaoTalk executable found at $exe. Launching it after container startup."
+      echo "KakaoTalk executable confirmed in the Wine prefix at $exe."
+      if xdotool search --onlyvisible --name '^(KakaoTalk|카카오톡)[[:space:]]*
+}
+# Reconcile persistent Wine/KakaoTalk data on every container start. The
+# server installs KakaoTalk when its executable is absent and launches it when
+# already installed; browser sessions are only used to view the desktop.
+bootstrap_wine &
+bootstrap_pid=$!
+
+while kill -0 "$api_pid" 2>/dev/null; do
+  if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+    echo 'Virtual display exited.' >&2
+    exit 1
+  fi
+  sleep 3
+done
+wait "$api_pid"
+ >/dev/null 2>&1; then
+        echo "KakaoTalk login window is already open; skipping a duplicate launch."
+        set_state process_running
+        set_install_stage complete
+        return
+      fi
+      echo "Launching KakaoTalk from its confirmed Wine path."
       set_install_stage launching
       set_state launching
       wine "$exe" &
