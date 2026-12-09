@@ -70,7 +70,41 @@ def _read(image, *, language, psm, origin, scale, border, deadline):
         word = Word(fields[11].strip(), confidence, origin[0] + x0, origin[1] + y0,
                     max(1, round(right / scale[0]) - x0), max(1, round(bottom / scale[1]) - y0))
         rows.setdefault(tuple(fields[1:5]), []).append(word)
-    return list(rows.values())
+    return [_join_hangul_fragments(row) for row in rows.values()]
+
+
+def _join_hangul_fragments(row):
+    """Join Korean syllables that Tesseract emitted as separate words."""
+    if len(row) < 2:
+        return row
+    joined = []
+    for word in sorted(row, key=lambda item: item.x):
+        if joined:
+            previous = joined[-1]
+            gap = word.x - (previous.x + previous.width)
+            height = min(previous.height, word.height)
+            fragments = (
+                len(previous.text) == 1 and "가" <= previous.text <= "힣"
+                and len(word.text) == 1 and "가" <= word.text <= "힣"
+            )
+            # Korean syllables in a word are nearly adjacent; actual word
+            # spaces are wider. Scale the cutoff with the rendered font size.
+            if fragments and gap <= max(1, round(height * 0.30)):
+                left = min(previous.x, word.x)
+                top = min(previous.y, word.y)
+                right = max(previous.x + previous.width, word.x + word.width)
+                bottom = max(previous.y + previous.height, word.y + word.height)
+                total_width = previous.width + word.width
+                confidence = (
+                    previous.confidence * previous.width + word.confidence * word.width
+                ) / max(1, total_width)
+                joined[-1] = Word(
+                    previous.text + word.text, confidence, left, top,
+                    right - left, bottom - top,
+                )
+                continue
+        joined.append(word)
+    return joined
 
 
 def _letters(word):
@@ -131,7 +165,7 @@ def _text_mask(gray):
     """Keep character-sized marks for layout. The OCR pass still uses the original pixels."""
     # Pale UI labels (for example Kakao's gray text on a yellow panel) have
     # weaker local contrast than ordinary black-on-white document text.
-    mask = _local_dark(gray, 11).point(lambda pixel: 255 if pixel >= 26 else 0)
+    mask = _local_dark(gray, 11).point(lambda pixel: 255 if pixel >= 18 else 0)
     draw = ImageDraw.Draw(mask)
     for vertical, source in ((False, mask.copy()), (True, mask.transpose(Image.Transpose.TRANSPOSE))):
         data = source.tobytes()
@@ -254,7 +288,7 @@ def _line_words(rgb, rect, *, origin, language, deadline):
     # one global brightness threshold for the whole dialog.
     source = ImageOps.invert(gray) if inverted else gray
     local_ink = _local_dark(source, 11)
-    thresholded = local_ink.point(lambda pixel: 0 if pixel >= 20 else 255)
+    thresholded = local_ink.point(lambda pixel: 0 if pixel >= 12 else 255)
     thresholded = thresholded.resize(
         (thresholded.width * zoom, thresholded.height * zoom), Image.Resampling.NEAREST,
     )

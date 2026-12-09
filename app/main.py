@@ -831,7 +831,7 @@ def login(
                     detail={"code": "kakao_login_window_not_active", "window_title": title},
                 )
 
-            observation = control.recognize_screen(ocr_language="kor+eng")
+            observation = control.recognize_screen(ocr_language="kor")
             pages = observation.get("ocr", [])
             screen_text = " ".join(
                 str(page.get("text", "")) for page in pages if isinstance(page, dict)
@@ -871,7 +871,7 @@ def login(
                 clicked = control.click_named_button(
                     window_title=title,
                     button_names=("로그인",),
-                    ocr_language="kor+eng",
+                    ocr_language="kor",
                     prefer_bottommost=True,
                 )
             finally:

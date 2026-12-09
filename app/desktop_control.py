@@ -140,8 +140,11 @@ class DesktopControl:
         installer_window = any(name in normalized_title for name in (
             "wine mono", "kakaotalk setup",
         ))
-        language = ocr_language or ("eng" if installer_window else "kor+eng")
-        if language not in {"eng", "kor+eng"}:
+        kakao_window = any(name in normalized_title for name in ("kakaotalk", "카카오"))
+        language = ocr_language or (
+            "eng" if installer_window else "kor" if kakao_window else "kor+eng"
+        )
+        if language not in {"eng", "kor", "kor+eng"}:
             raise ValueError("unsupported OCR language profile")
         try:
             with Image.open(BytesIO(png)) as image:
