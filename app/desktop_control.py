@@ -91,8 +91,10 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> 
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise DesktopError(f"{args[0]} could not complete") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DesktopError(f"{args[0]} timed out after {timeout:.1f}s") from exc
+    except OSError as exc:
+        raise DesktopError(f"{args[0]} is unavailable") from exc
     if result.returncode:
         raise DesktopError(f"{args[0]} failed with exit code {result.returncode}")
     return result.stdout or b""
@@ -219,7 +221,14 @@ class DesktopControl:
             width, height = self.screen_size()
             if not (0 <= x < width and 0 <= y < height):
                 raise ValueError("coordinates outside the virtual display")
-            _run("xdotool", "mousemove", "--sync", str(x), str(y), "click", "--repeat", str(count), "--delay", "100", str(button))
+            try:
+                # --sync can wait indefinitely when Wine's modal loop temporarily
+                # blocks pointer acknowledgements. Move and click as separate
+                # commands so the click is still sent without that handshake.
+                _run("xdotool", "mousemove", str(x), str(y))
+                _run("xdotool", "click", "--repeat", str(count), "--delay", "100", str(button))
+            except DesktopError as exc:
+                raise DesktopError(f"mouse input at ({x}, {y}) failed: {exc}") from exc
 
     def click_named_button(
         self,
