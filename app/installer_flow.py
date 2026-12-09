@@ -461,7 +461,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             raise InstallerFlowError("OCR title line and final button line do not match a known installer step")
 
         step = str(dialog["step"])
-        _step_log("kakao_installer", "step_resolved", window_title=title, step=step)
+        _step_log("kakao_installer", "step_resolved", window_title=title, resolved_step=step)
         if dialog.get("wait"):
             return {
                 "action": "waiting",
