@@ -44,6 +44,9 @@ set_install_mode() {
   printf '%s\n' "$1" > "${INSTALL_MODE}.tmp"
   mv "${INSTALL_MODE}.tmp" "$INSTALL_MODE"
 }
+find_kakao_executable() {
+  find "$WINEPREFIX/drive_c" -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true
+}
 cleanup() {
   for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
     [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
@@ -203,7 +206,7 @@ bootstrap_wine() {
   prefix_system32="$prefix_windows/system32"
   prefix_syswow64="$prefix_windows/syswow64"
   kakao_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-  candidate_exe=$(find "$WINEPREFIX/drive_c" -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true)
+  candidate_exe=$(find_kakao_executable)
   # Wine installers can leave KakaoTalk.exe as a symlink or outside the
   # default install directory. Accept it when the target resolves to a file.
   if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
@@ -408,7 +411,7 @@ PY
     set_install_mode wine_ready
     echo 'Wine environment is ready; checking the persistent prefix for KakaoTalk.'
     exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-    candidate_exe=$(find "$WINEPREFIX/drive_c" -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true)
+    candidate_exe=$(find_kakao_executable)
     if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
       exe="$candidate_exe"
     fi
@@ -453,7 +456,19 @@ PY
       fi
       echo "KakaoTalk installer exited with status ${installer_status}."
       wineserver -w || true
+      # The pre-install scan cannot know where the setup wizard placed the app.
+      # Search the persisted Wine prefix again after setup has fully exited.
+      for attempt in 1 2 3 4 5; do
+        candidate_exe=$(find_kakao_executable)
+        if [ -n "$candidate_exe" ] && [ -f "$candidate_exe" ]; then
+          exe="$candidate_exe"
+          echo "KakaoTalk executable found after installation at $exe."
+          break
+        fi
+        [ "$attempt" -eq 5 ] || sleep 2
+      done
       if [ ! -f "$exe" ]; then
+        echo "KakaoTalk.exe was not found in $WINEPREFIX/drive_c after installation." >&2
         set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_kakao_installation
