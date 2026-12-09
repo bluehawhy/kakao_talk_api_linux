@@ -83,13 +83,17 @@ def _join_hangul_fragments(row):
             previous = joined[-1]
             gap = word.x - (previous.x + previous.width)
             height = min(previous.height, word.height)
+            previous_is_hangul = (
+                1 <= len(previous.text) <= 10
+                and all("가" <= char <= "힣" for char in previous.text)
+            )
             fragments = (
-                len(previous.text) == 1 and "가" <= previous.text <= "힣"
+                previous_is_hangul
                 and len(word.text) == 1 and "가" <= word.text <= "힣"
             )
-            # Korean syllables in a word are nearly adjacent; actual word
-            # spaces are wider. Scale the cutoff with the rendered font size.
-            if fragments and gap <= max(1, round(height * 0.30)):
+            # Continue joining a run of separate Hangul syllables instead of
+            # stopping after the first pair (e.g. "카 카 오 계 정").
+            if fragments and gap <= max(1, round(height * 0.34)):
                 left = min(previous.x, word.x)
                 top = min(previous.y, word.y)
                 right = max(previous.x + previous.width, word.x + word.width)
@@ -439,7 +443,13 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
     if not pages:
         raise ValueError("no Tesseract profile completed")
     title = window_title.casefold()
-    button_languages = ("kor+eng",) if "kakao" in title or "카카오" in title else ()
+    kakao_login_window = (
+        any(name in title for name in ("kakao", "카카오"))
+        and "setup" not in title
+    )
+    button_languages = (
+        ("kor+eng",) if ("kakao" in title or "카카오" in title) and not kakao_login_window else ()
+    )
     button_words = _button_band_words(
         rgb, origin=origin, languages=button_languages,
         deadline=min(deadline, time.monotonic() + 4.5),
@@ -469,10 +479,6 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
             page_rows = _reading_order(combined)
             page.update(_page(page["psm"], page["language"], page["preprocessing"], page_rows))
     best = max(pages, key=lambda page: page["quality_score"])
-    kakao_login_window = (
-        any(name in title for name in ("kakao", "카카오"))
-        and "setup" not in title
-    )
     # Large Kakao login windows still need line OCR because their pale form
     # labels are easy to lose in the full-window pass. Find the line boxes on
     # a smaller copy, then OCR the corresponding original-resolution crops.
@@ -494,12 +500,24 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
     for rect in regions:
         if time.monotonic() >= deadline - 0.1:
             return pages, best, scale
-        words.extend(_line_words(rgb, rect, origin=origin, language=language, deadline=deadline))
+        line_language = "kor" if kakao_login_window else language
+        words.extend(_line_words(rgb, rect, origin=origin, language=line_language, deadline=deadline))
     rows = _remove_title_icons(_reading_order(words), window_title, origin[1])
     line_page = _page(7, language, "lines", rows)
     baseline_chars = max(sum(char.isalnum() for char in page["text"]) for page in pages)
     pages.append(line_page)
     line_chars = sum(char.isalnum() for char in line_page["text"])
-    if words and line_chars >= baseline_chars * 0.82 and line_page["quality_score"] >= best["quality_score"] - 2:
+    if kakao_login_window and words:
+        normalized_line = re.sub(r"[^0-9a-z가-힣]", "", line_page["text"].casefold())
+        normalized_best = re.sub(r"[^0-9a-z가-힣]", "", best["text"].casefold())
+        login_labels = (
+            "카카오계정", "이메일또는전화번호", "비밀번호", "로그인",
+            "qr코드로그인", "자동로그인", "카카오계정찾기", "비밀번호재설정",
+        )
+        line_label_count = sum(label in normalized_line for label in login_labels)
+        best_label_count = sum(label in normalized_best for label in login_labels)
+        if line_label_count >= 2 and line_label_count >= best_label_count:
+            best = line_page
+    elif words and line_chars >= baseline_chars * 0.82 and line_page["quality_score"] >= best["quality_score"] - 2:
         best = line_page
     return pages, best, scale
