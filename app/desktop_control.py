@@ -238,6 +238,7 @@ class DesktopControl:
         ocr_language: str = "kor+eng",
         fallback_ratio: tuple[float, float] | None = None,
         fallback_button_name: str | None = None,
+        fallback_key: str | None = None,
         prefer_bottommost: bool = False,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
@@ -306,6 +307,15 @@ class DesktopControl:
                     candidates.append((confidence, center_x, center_y, width, height, text))
 
             if not candidates:
+                if fallback_key is not None:
+                    self.press(fallback_key)
+                    return {
+                        "window_title": title,
+                        "button_name": fallback_button_name or f"{button_names[0]} (keyboard fallback)",
+                        "confidence": 0.0,
+                        "x": None,
+                        "y": None,
+                    }
                 if fallback_ratio is None:
                     raise DesktopError("named button was not found in the active window")
                 ratio_x, ratio_y = fallback_ratio
