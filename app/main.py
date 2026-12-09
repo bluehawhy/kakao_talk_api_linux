@@ -107,6 +107,12 @@ class ScreenButtonClickRequest(BaseModel):
     y: StrictInt
 
 
+class KakaoLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: StrictStr
+    password: StrictStr
+
+
 def authorize_viewer_session(authorization: str | None) -> None:
     """Validate the browser's short-lived viewer session with the viewer service."""
     token = (authorization or "")
@@ -733,15 +739,156 @@ if PUBLIC_API_PREFIX:
     )
 
 
+def _kakao_login_field_center(pages: object, marker: str) -> tuple[int, int] | None:
+    """Locate a login form placeholder from OCR text without logging its contents."""
+    if not isinstance(pages, list):
+        return None
+
+    compact = lambda value: "".join(
+        char for char in str(value).casefold()
+        if char.isalnum() or "가" <= char <= "힣"
+    )
+    for page in pages:
+        if not isinstance(page, dict) or not isinstance(page.get("words"), list):
+            continue
+        words = []
+        for item in page["words"]:
+            if not isinstance(item, dict) or not isinstance(item.get("box"), dict):
+                continue
+            try:
+                box = item["box"]
+                x, y = int(box["x"]), int(box["y"])
+                width, height = int(box["width"]), int(box["height"])
+                confidence = float(item.get("confidence", 0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if width <= 0 or height <= 0 or confidence < 10:
+                continue
+            words.append({
+                "text": str(item.get("text", "")),
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+                "center_y": y + height // 2,
+            })
+
+        rows: list[list[dict[str, object]]] = []
+        for word in sorted(words, key=lambda item: (int(item["center_y"]), int(item["x"]))):
+            row = next((
+                candidate for candidate in rows
+                if abs(
+                    sum(int(existing["center_y"]) for existing in candidate) // len(candidate)
+                    - int(word["center_y"])
+                ) <= max(10, int(word["height"]) // 2)
+            ), None)
+            if row is None:
+                rows.append([word])
+            else:
+                row.append(word)
+
+        for row in rows:
+            row.sort(key=lambda item: int(item["x"]))
+            row_text = "".join(compact(item["text"]) for item in row)
+            if marker in row_text:
+                first = row[0]
+                return (
+                    int(first["x"]) + int(first["width"]) // 2,
+                    int(first["y"]) + int(first["height"]) // 2,
+                )
+    return None
+
+
 @app.get("/v1/session")
 def session() -> dict[str, object]:
     # A running process does not prove that the user is signed in.
     return {"runtime": runtime_state(), "installation": install_progress(), "login": "unknown"}
 
 
-@app.post("/v1/session/login", status_code=503)
-def login() -> None:
-    unavailable()
+@app.post("/v1/session/login")
+def login(
+    body: KakaoLoginRequest,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    """Submit Kakao credentials to the visible login form without persisting them."""
+    authorize_viewer_session(authorization)
+    username = body.username.strip()
+    password = body.password
+    if not username or len(username) > 254 or not password or len(password) > 256:
+        raise HTTPException(status_code=400, detail={"code": "invalid_login_fields"})
+
+    control = DesktopControl()
+    try:
+        with desktop_transaction(timeout=45.0):
+            window = control.active_window()
+            title = str(window.get("title", "")).strip()
+            normalized_title = title.casefold()
+            if "setup" in normalized_title or not any(
+                marker in normalized_title for marker in ("kakaotalk", "카카오톡")
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_window_not_active", "window_title": title},
+                )
+
+            observation = control.recognize_screen(ocr_language="kor+eng")
+            pages = observation.get("ocr", [])
+            screen_text = " ".join(
+                str(page.get("text", "")) for page in pages if isinstance(page, dict)
+            )
+            normalized_screen = "".join(
+                char for char in screen_text.casefold()
+                if char.isalnum() or "가" <= char <= "힣"
+            )
+            if "로그인" not in normalized_screen or "비밀번호" not in normalized_screen:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_form_not_detected"},
+                )
+
+            account_anchor = next((
+                position for marker in ("카카오계정", "이메일", "전화번호")
+                if (position := _kakao_login_field_center(pages, marker)) is not None
+            ), None)
+            password_anchor = _kakao_login_field_center(pages, "비밀번호")
+            if account_anchor is None or password_anchor is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": "kakao_login_fields_not_detected"},
+                )
+
+            try:
+                control.click(*account_anchor)
+                control.press("ctrl+a")
+                control.set_clipboard(username)
+                control.press("ctrl+v")
+
+                control.click(*password_anchor)
+                control.press("ctrl+a")
+                control.set_clipboard(password)
+                control.press("ctrl+v")
+
+                clicked = control.click_named_button(
+                    window_title=title,
+                    button_names=("로그인",),
+                    ocr_language="kor+eng",
+                    prefer_bottommost=True,
+                )
+            finally:
+                control.set_clipboard("")
+    except HTTPException:
+        raise
+    except DesktopError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "kakao_login_input_failed", "message": str(exc)},
+        ) from exc
+
+    return {
+        "submitted": True,
+        "button_name": clicked["button_name"],
+        "message": "카카오톡 로그인 화면에 입력했습니다. 추가 인증이 표시되면 화면에서 완료하세요.",
+    }
 
 
 @app.get("/v1/chats", status_code=503)
