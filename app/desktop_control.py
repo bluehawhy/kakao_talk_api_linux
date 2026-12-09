@@ -179,7 +179,7 @@ class DesktopControl:
             "ocr": pages,
         }
 
-def active_window(self) -> dict[str, object]:
+    def active_window(self) -> dict[str, object]:
         with desktop_transaction():
             active_error = None
             try:
