@@ -79,6 +79,7 @@ def desktop_transaction(timeout: float = 15.0) -> Iterator[None]:
 
 def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> bytes:
     """Do not log arguments, output, clipboard content, or screenshots."""
+    operation = " ".join(args[:2])
     try:
         result = subprocess.run(
             args,
@@ -92,11 +93,11 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> 
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise DesktopError(f"{args[0]} timed out after {timeout:.1f}s") from exc
+        raise DesktopError(f"{operation} timed out after {timeout:.1f}s") from exc
     except OSError as exc:
-        raise DesktopError(f"{args[0]} is unavailable") from exc
+        raise DesktopError(f"{operation} is unavailable") from exc
     if result.returncode:
-        raise DesktopError(f"{args[0]} failed with exit code {result.returncode}")
+        raise DesktopError(f"{operation} failed with exit code {result.returncode}")
     return result.stdout or b""
 
 
@@ -178,13 +179,53 @@ class DesktopControl:
             "ocr": pages,
         }
 
-    def active_window(self) -> dict[str, object]:
+def active_window(self) -> dict[str, object]:
         with desktop_transaction():
+            active_error = None
             try:
                 window_id = _positive_int(int(_run("xdotool", "getactivewindow").strip()), "window_id")
                 title = _run("xdotool", "getwindowname", str(window_id)).decode("utf-8", errors="replace").rstrip("\n")
-            except ValueError as exc:
-                raise DesktopError("could not determine active window") from exc
+                if title:
+                    return {"id": window_id, "title": title}
+                active_error = DesktopError("active window has no title")
+            except (DesktopError, ValueError) as exc:
+                active_error = exc
+
+            # Some headless X11 window-manager states have no EWMH active
+            # window even though KakaoTalk is visible in the VNC framebuffer.
+            # In that case, search mapped windows and prefer a KakaoTalk window.
+            try:
+                output = _run("xdotool", "search", "--onlyvisible", "--name", ".")
+            except DesktopError as exc:
+                raise DesktopError(
+                    f"active window lookup failed ({active_error}); visible window search failed ({exc})"
+                ) from exc
+
+            candidates = []
+            for value in output.decode("ascii", errors="ignore").splitlines()[:40]:
+                try:
+                    candidate_id = _positive_int(int(value), "window_id")
+                    candidate_title = _run(
+                        "xdotool", "getwindowname", str(candidate_id), timeout=2.0,
+                    ).decode("utf-8", errors="replace").rstrip("\n")
+                    if not candidate_title.strip():
+                        continue
+                    geometry = self.window_geometry(candidate_id)
+                except (DesktopError, ValueError):
+                    continue
+                area = geometry["width"] * geometry["height"]
+                candidates.append((candidate_id, candidate_title, area))
+
+            if not candidates:
+                raise DesktopError(
+                    f"active window lookup failed ({active_error}); no visible titled windows found"
+                ) from active_error
+
+            kakao_windows = [
+                candidate for candidate in candidates
+                if any(marker in candidate[1].casefold() for marker in ("kakao", "카카오", "wine mono"))
+            ]
+            window_id, title, _ = max(kakao_windows or candidates, key=lambda item: item[2])
             return {"id": window_id, "title": title}
 
     def activate_window(self, window_id: int) -> None:
