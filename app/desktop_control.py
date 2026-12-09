@@ -244,42 +244,47 @@ class DesktopControl:
             geometry = self.window_geometry(int(window["id"]))
             png = _run("scrot", "-", timeout=10.0)
             candidates: list[tuple[float, int, int, int, int, str]] = []
-            # Sparse-page OCR (PSM 11) can miss small button labels when a
-            # dialog also contains several paragraphs. Try block layout first,
-            # then retain sparse layout as a fallback for simpler windows.
-            for page_mode, minimum_confidence in (("6", 15), ("11", 20), ("12", 20)):
-                try:
-                    result = subprocess.run(
-                    [
-                        "tesseract", "stdin", "stdout", "-l", ocr_language,
-                        "--psm", page_mode, "-c", "user_defined_dpi=300", "tsv",
-                    ],
-                        input=png,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.DEVNULL,
-                        timeout=12.0,
-                        check=False,
-                    )
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise DesktopError("button text recognition could not complete") from exc
-                if result.returncode:
-                    continue
+            left = max(0, geometry["x"])
+            top = max(0, geometry["y"])
+            with Image.open(BytesIO(png)) as image:
+                screen_width, screen_height = image.size
+                right = min(screen_width, geometry["x"] + geometry["width"])
+                bottom = min(screen_height, geometry["y"] + geometry["height"])
+                if right <= left or bottom <= top:
+                    left, top, right, bottom = 0, 0, screen_width, screen_height
+                crop = image.crop((left, top, right, bottom)).convert("RGB")
+            try:
+                pages, _, _ = recognize_dialog(
+                    crop, origin=(left, top), language=ocr_language, window_title=title,
+                )
+            except (OSError, ValueError) as exc:
+                raise DesktopError("button text recognition could not complete") from exc
 
-                for line in result.stdout.decode("utf-8", errors="replace").splitlines()[1:]:
-                    fields = line.split("\t", 11)
-                    if len(fields) != 12 or fields[0] != "5":
+            # Reuse the same active-window OCR and localized footer pass shown
+            # to the user. This keeps button clicks aligned with the visible
+            # OCR coordinates instead of running a separate full-screen read.
+            for page in pages:
+                minimum_confidence = 15 if page.get("psm") in (6, 7) else 20
+                for item in page.get("words", []):
+                    text = str(item.get("text", "")).strip()
+                    if normalize(text) not in accepted:
                         continue
                     try:
-                        left, top, width, height = map(int, fields[6:10])
-                        confidence = float(fields[10])
-                    except ValueError:
+                        box = item["box"]
+                        word_x = int(box["x"])
+                        word_y = int(box["y"])
+                        width = int(box["width"])
+                        height = int(box["height"])
+                        confidence = float(item["confidence"])
+                    except (KeyError, TypeError, ValueError):
                         continue
-                    text = fields[11].strip()
-                    if normalize(text) not in accepted or confidence < minimum_confidence:
+                    if confidence < minimum_confidence:
                         continue
-                    center_x = left + width // 2
-                    center_y = top + height // 2
-                    if center_x >= geometry["x"] + geometry["width"] or center_y >= geometry["y"] + geometry["height"]:
+                    center_x = word_x + width // 2
+                    center_y = word_y + height // 2
+                    if not (geometry["x"] <= center_x < geometry["x"] + geometry["width"]):
+                        continue
+                    if not (geometry["y"] <= center_y < geometry["y"] + geometry["height"]):
                         continue
                     if not prefer_bottommost:
                         if center_x < geometry["x"] + geometry["width"] * 0.45:
@@ -287,8 +292,6 @@ class DesktopControl:
                         if center_y < geometry["y"] + geometry["height"] * 0.58:
                             continue
                     candidates.append((confidence, center_x, center_y, width, height, text))
-                if candidates:
-                    break
 
             if not candidates:
                 if fallback_ratio is None:
