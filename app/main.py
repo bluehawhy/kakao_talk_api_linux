@@ -15,7 +15,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
@@ -529,6 +529,28 @@ def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dic
             status_code=503,
             detail={"code": "screen_ocr_failed", "message": str(exc)},
         ) from exc
+
+
+@app.get("/v1/desktop/screenshot")
+def capture_desktop_screenshot(authorization: str | None = Header(default=None)) -> Response:
+    """Capture the current KakaoTalk virtual desktop without saving it."""
+    authorize_viewer_session(authorization)
+    try:
+        image = DesktopControl().screenshot_png()
+    except DesktopError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "screen_capture_failed", "message": str(exc)},
+        ) from exc
+    return Response(
+        content=image,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post("/v1/desktop/click")
