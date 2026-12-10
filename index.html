@@ -36,6 +36,10 @@
     .screen-message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
     .screen-message[hidden] { display: none; }
     #ocr-highlight { display:none; position:absolute; z-index:3; box-sizing:border-box; border:2px solid #00ffff; pointer-events:none; }
+    .capture-dialog { width:min(96vw, 1280px); max-width:96vw; max-height:94vh; padding:12px; border:1px solid #47536c; border-radius:14px; background:#171c28; color:#eef2ff; }
+    .capture-dialog::backdrop { background:#000b; }
+    .capture-dialog form { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+    #screen-capture-image { display:block; max-width:100%; max-height:82vh; width:auto; height:auto; margin:auto; object-fit:contain; background:#090b10; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
     .tools { padding: 16px; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -75,12 +79,16 @@
       <p class="hint">화면 연결 비밀번호로 1시간 세션을 발급합니다. 카카오 계정 로그인 정보와는 별도입니다.</p>
     </section>
     <section class="card" aria-label="가상 데스크톱 화면">
-      <div class="toolbar"><strong>화면 보기</strong><span id="expiry-label" class="notice"></span></div>
+      <div class="toolbar"><strong>화면 보기</strong><div class="controls"><span id="expiry-label" class="notice"></span><button id="screen-capture-button" type="button" disabled>현재 카톡 화면 캡처</button></div></div>
       <div id="screen" class="screen">
         <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
         <div id="ocr-highlight" aria-hidden="true"></div>
       </div>
     </section>
+    <dialog id="screen-capture-dialog" class="capture-dialog" aria-label="카카오톡 화면 캡처">
+      <form method="dialog"><strong>카카오톡 화면 캡처</strong><button type="submit">닫기</button></form>
+      <img id="screen-capture-image" alt="현재 카카오톡 가상 화면">
+    </dialog>
     <section class="card" aria-label="카카오톡 계정 로그인">
       <div class="toolbar"><strong>카카오톡 로그인</strong></div>
       <form class="account-login" id="kakao-login-form">
@@ -119,6 +127,9 @@
     const kakaoPasswordInput = document.getElementById("kakao-password");
     const kakaoLoginNotice = document.getElementById("kakao-login-notice");
     const expiryLabel = document.getElementById("expiry-label");
+    const screenCaptureButton = document.getElementById("screen-capture-button");
+    const screenCaptureDialog = document.getElementById("screen-capture-dialog");
+    const screenCaptureImage = document.getElementById("screen-capture-image");
     const ocrButton = document.getElementById("ocr-button");
     const clickButton = document.getElementById("click-button");
     const ocrSummary = document.getElementById("ocr-summary");
@@ -131,6 +142,7 @@
     let selectedOcrWord = null;
     let latestOcr = null;
     let expiryTimer = null;
+    let screenCaptureUrl = null;
 
     function status(kind, label) { statusNode.dataset.kind = kind; statusNode.textContent = label; }
     function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
@@ -140,6 +152,7 @@
       sessionStorage.setItem("kakaoViewerExpiresAt", String(expiresAt));
       logoutButton.hidden = false;
       ocrButton.disabled = false;
+      screenCaptureButton.disabled = false;
       kakaoLoginButton.disabled = false;
       expiryLabel.textContent = "세션 만료: " + new Date(expiresAt * 1000).toLocaleTimeString("ko-KR");
       clearTimeout(expiryTimer);
@@ -152,7 +165,11 @@
       sessionStorage.removeItem("kakaoViewerExpiresAt");
       logoutButton.hidden = true;
       ocrButton.disabled = true;
+      screenCaptureButton.disabled = true;
       clickButton.disabled = true;
+      if (screenCaptureDialog.open) screenCaptureDialog.close();
+      if (screenCaptureUrl) { URL.revokeObjectURL(screenCaptureUrl); screenCaptureUrl = null; }
+      screenCaptureImage.removeAttribute("src");
       kakaoLoginButton.disabled = true;
       expiryLabel.textContent = "";
       clearTimeout(expiryTimer);
@@ -304,6 +321,31 @@
     logoutButton.addEventListener("click", async () => {
       try { await api("/v1/desktop/session/logout", {method:"POST"}); } catch (_) {}
       clearSession();
+    });
+    screenCaptureButton.addEventListener("click", async () => {
+      screenCaptureButton.disabled = true;
+      ocrNotice.textContent = "카카오톡 화면을 캡처하고 있습니다…";
+      try {
+        const response = await fetch(apiBase + "/v1/desktop/screenshot", {
+          headers: {Authorization:"Bearer " + token},
+          cache: "no-store",
+        });
+        if (!response.ok) {
+          const detail = await response.json().catch(() => ({}));
+          throw new Error(detail.detail?.message || detail.detail?.code || "화면 캡처에 실패했습니다.");
+        }
+        const image = await response.blob();
+        if (screenCaptureUrl) URL.revokeObjectURL(screenCaptureUrl);
+        screenCaptureUrl = URL.createObjectURL(image);
+        screenCaptureImage.src = screenCaptureUrl;
+        if (!screenCaptureDialog.open) screenCaptureDialog.showModal();
+        ocrNotice.textContent = "현재 카카오톡 화면을 캡처했습니다.";
+      } catch (error) {
+        ocrNotice.textContent = error.message;
+        if (/expired|session/i.test(error.message)) expireSession();
+      } finally {
+        screenCaptureButton.disabled = !token;
+      }
     });
     ocrButton.addEventListener("click", async () => {
       ocrButton.disabled = true;
