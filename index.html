@@ -101,7 +101,7 @@
     <section class="card tools" aria-label="OCR 및 버튼 선택">
       <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
         <label for="psm">인식 방식</label><select id="psm"><option value="auto">자동 선택</option><option value="7">줄 단위 인식</option><option value="6">일반 문단 (PSM 6)</option><option value="11">흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
-        <button id="ocr-button" type="button" disabled>OCR 인식</button><button id="click-button" type="button" disabled>선택한 버튼 클릭</button>
+        <button id="ocr-button" type="button" disabled>OCR 인식</button><button id="copy-ocr-button" type="button" disabled>OCR 복사</button><button id="click-button" type="button" disabled>선택한 버튼 클릭</button>
       </div></div>
       <p id="ocr-summary" class="ocr-summary">로그인하면 OCR 인식 버튼을 사용할 수 있습니다.</p>
       <pre id="ocr-full-text" class="ocr-full-text" aria-label="인식한 전체 텍스트">아직 인식 결과가 없습니다.</pre>
@@ -131,6 +131,7 @@
     const screenCaptureDialog = document.getElementById("screen-capture-dialog");
     const screenCaptureImage = document.getElementById("screen-capture-image");
     const ocrButton = document.getElementById("ocr-button");
+    const copyOcrButton = document.getElementById("copy-ocr-button");
     const clickButton = document.getElementById("click-button");
     const ocrSummary = document.getElementById("ocr-summary");
     const ocrFullText = document.getElementById("ocr-full-text");
@@ -165,6 +166,7 @@
       sessionStorage.removeItem("kakaoViewerExpiresAt");
       logoutButton.hidden = true;
       ocrButton.disabled = true;
+      copyOcrButton.disabled = true;
       screenCaptureButton.disabled = true;
       clickButton.disabled = true;
       if (screenCaptureDialog.open) screenCaptureDialog.close();
@@ -247,6 +249,7 @@
       ocrFullText.textContent = activeTitle
         ? `활성 창 제목 (화면 OCR 좌표 없음): ${activeTitle}\\n\\n${recognizedText}`
         : recognizedText;
+      copyOcrButton.disabled = !ocrFullText.textContent.trim();
       const region = latestOcr?.recognition_region;
       const scaleLabel = region && page.psm !== 7 ? ` · 활성 창 ${region.scale_x}× 확대` : "";
       const modeLabel = page.psm === 7 ? "줄 단위 인식" : `PSM ${page.psm}`;
@@ -362,6 +365,32 @@
           : page.words.length ? "" : "글자를 인식하지 못했습니다.";
       } catch (error) { ocrNotice.textContent = error.message; if (/expired|session/i.test(error.message)) expireSession(); }
       finally { ocrButton.disabled = !token; }
+    });
+    copyOcrButton.addEventListener("click", async () => {
+      const text = ocrFullText.textContent.trim();
+      if (!text) return;
+      copyOcrButton.disabled = true;
+      try {
+        if (navigator.clipboard?.writeText && window.isSecureContext) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const temporary = document.createElement("textarea");
+          temporary.value = text;
+          temporary.setAttribute("readonly", "");
+          temporary.style.position = "fixed";
+          temporary.style.opacity = "0";
+          document.body.appendChild(temporary);
+          temporary.select();
+          const copied = document.execCommand("copy");
+          temporary.remove();
+          if (!copied) throw new Error("클립보드 복사에 실패했습니다.");
+        }
+        ocrNotice.textContent = "OCR 결과를 복사했습니다.";
+      } catch (error) {
+        ocrNotice.textContent = error.message || "OCR 결과를 복사하지 못했습니다.";
+      } finally {
+        copyOcrButton.disabled = !token || !ocrFullText.textContent.trim();
+      }
     });
     clickButton.addEventListener("click", async () => {
       if (!selectedWord) return;
