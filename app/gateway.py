@@ -49,7 +49,7 @@ async def strip_public_api_prefix(request: Request, call_next):
 
 def upstream_for(path: str) -> str:
     if path in {
-        "v1/desktop/ocr", "v1/desktop/click", "v1/desktop/viewer-status",
+        "v1/desktop/ocr", "v1/desktop/screenshot", "v1/desktop/click", "v1/desktop/viewer-status",
         "v1/wine/install", "v1/kakao/install",
     }:
         return DESKTOP_URL
