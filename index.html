@@ -35,6 +35,7 @@
     iframe { width: 100%; height: 100%; border: 0; position: absolute; inset: 0; background: #090b10; }
     .screen-message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
     .screen-message[hidden] { display: none; }
+    #ocr-highlight { display:none; position:absolute; z-index:3; box-sizing:border-box; border:2px solid #00ffff; pointer-events:none; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
     .tools { padding: 16px; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -77,6 +78,7 @@
       <div class="toolbar"><strong>화면 보기</strong><span id="expiry-label" class="notice"></span></div>
       <div id="screen" class="screen">
         <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
+        <div id="ocr-highlight" aria-hidden="true"></div>
       </div>
     </section>
     <section class="card" aria-label="카카오톡 계정 로그인">
@@ -105,6 +107,8 @@
     const apiOrigin = new URL(apiBase).origin;
     const statusNode = document.getElementById("status");
     const message = document.getElementById("screen-message");
+    const screenNode = document.getElementById("screen");
+    const ocrHighlight = document.getElementById("ocr-highlight");
     const messageTitle = document.getElementById("message-title");
     const messageDetail = document.getElementById("message-detail");
     const passwordInput = document.getElementById("vnc-password");
@@ -124,6 +128,7 @@
     let frame = null;
     let token = "";
     let selectedWord = null;
+    let selectedOcrWord = null;
     let latestOcr = null;
     let expiryTimer = null;
 
@@ -192,15 +197,38 @@
       const value = text.toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
       return ["install","installi","install1","next","nextn","back","backb","cancel","cancelc","finish","ok","yes","no","설치","설치i","다음","다음n","뒤로","뒤로b","취소","취소c","마침","확인","예","아니오"].includes(value);
     }
+    function updateOcrHighlight(word) {
+      const size = latestOcr?.screen;
+      const box = word?.box;
+      if (!size?.width || !size?.height || !box || !box.width || !box.height) {
+        ocrHighlight.style.display = "none";
+        return;
+      }
+      const left = Math.max(0, box.x);
+      const top = Math.max(0, box.y);
+      const right = Math.min(size.width, box.x + box.width);
+      const bottom = Math.min(size.height, box.y + box.height);
+      if (right <= left || bottom <= top) {
+        ocrHighlight.style.display = "none";
+        return;
+      }
+      ocrHighlight.style.left = `${left / size.width * 100}%`;
+      ocrHighlight.style.top = `${top / size.height * 100}%`;
+      ocrHighlight.style.width = `${(right - left) / size.width * 100}%`;
+      ocrHighlight.style.height = `${(bottom - top) / size.height * 100}%`;
+      ocrHighlight.style.display = "block";
+    }
     function renderOcr(page) {
       selectedWord = null;
+      selectedOcrWord = null;
+      ocrHighlight.style.display = "none";
       clickButton.disabled = true;
       ocrLines.replaceChildren();
       const words = page.words || [];
       const activeTitle = latestOcr?.active_window?.title?.trim();
       const recognizedText = page.text || "인식된 전체 문장이 없습니다.";
       ocrFullText.textContent = activeTitle
-        ? `활성 창 제목 (화면 OCR 좌표 없음): ${activeTitle}\n\n${recognizedText}`
+        ? `활성 창 제목 (화면 OCR 좌표 없음): ${activeTitle}\\n\\n${recognizedText}`
         : recognizedText;
       const region = latestOcr?.recognition_region;
       const scaleLabel = region && page.psm !== 7 ? ` · 활성 창 ${region.scale_x}× 확대` : "";
@@ -216,12 +244,25 @@
         const small = document.createElement("small");
         small.textContent = `신뢰도 ${word.confidence}% · x${word.box.x}, y${word.box.y}, ${word.box.width}×${word.box.height}` + (supportedButton(word.text) ? " · 지원 버튼" : "");
         button.append(small);
-        if (supportedButton(word.text)) button.addEventListener("click", () => {
+        button.addEventListener("click", () => {
           document.querySelectorAll(".ocr-word[aria-pressed=true]").forEach(node => node.setAttribute("aria-pressed", "false"));
+          if (selectedOcrWord === word) {
+            selectedOcrWord = null;
+            selectedWord = null;
+            ocrHighlight.style.display = "none";
+            clickButton.disabled = true;
+            ocrNotice.textContent = "화면 위치 표시를 해제했습니다.";
+            return;
+          }
+          selectedOcrWord = word;
           button.setAttribute("aria-pressed", "true");
-          selectedWord = {text:word.text, x:word.box.x + Math.floor(word.box.width / 2), y:word.box.y + Math.floor(word.box.height / 2)};
-          clickButton.disabled = false;
-          ocrNotice.textContent = `선택됨: “${word.text}” (${selectedWord.x}, ${selectedWord.y})`;
+          updateOcrHighlight(word);
+          selectedWord = supportedButton(word.text)
+            ? {text:word.text, x:word.box.x + Math.floor(word.box.width / 2), y:word.box.y + Math.floor(word.box.height / 2)}
+            : null;
+          clickButton.disabled = !selectedWord;
+          ocrNotice.textContent = `화면 위치 표시: “${word.text}” · x${word.box.x}, y${word.box.y}`;
+          screenNode.scrollIntoView({behavior:"smooth", block:"center"});
         });
         ocrLines.append(button);
       }
