@@ -489,10 +489,16 @@ def install_progress() -> dict[str, object]:
     except OSError:
         stage = "unknown"
     step, label = INSTALL_STAGES.get(stage, (0, "단계 확인 불가"))
+    install_mode = read_install_mode()
     return {
         "stage": stage,
         "step": step,
         "label": label,
+        # `installed` is written only after the persistent Wine prefix contains
+        # a non-empty KakaoTalk.exe. Expose that verification explicitly.
+        "install_mode": install_mode,
+        "success": install_mode == "installed",
+        "result": "success" if install_mode == "installed" else "failed" if install_mode == "install_failed" else "pending",
         "steps_total": 6,
         "phase": "wine" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "kakao",
         "phase_label": "Wine 환경 준비" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "카카오톡 설치",
