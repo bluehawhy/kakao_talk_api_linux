@@ -27,10 +27,14 @@
     button:hover { background: #303b50; }
     button:disabled { cursor: not-allowed; opacity: .5; }
     input { min-width: 0; }
-    .login { padding: 16px; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-    .login label { color: #cbd5e1; font-size: 14px; }
-    .login input { flex: 1 1 220px; }
-    .hint { color: #9aa6bd; font-size: 13px; line-height: 1.5; margin: 0 16px 16px; }
+    .control-row { display:flex; align-items:center; gap:10px; min-width:0; padding:12px 16px; flex-wrap:nowrap; overflow-x:auto; white-space:nowrap; scrollbar-width:thin; }
+    .control-row > strong, .control-row > label, .control-row > button, .control-row > span { flex:0 0 auto; }
+    .control-row > input { flex:1 0 160px; width:1px; }
+    .control-row .row-status { flex:1 1 auto; min-width:120px; overflow:hidden; text-overflow:ellipsis; color:#cbd5e1; font-size:13px; }
+    .control-row .row-title { min-width:max-content; }
+    .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+    .screen-toolbar { justify-content:flex-start; }
+    .screen-label { padding:9px 16px; color:#cbd5e1; font-size:13px; border-top:1px solid #30394d; }
     .screen { position: relative; min-height: 360px; height: min(64vh, 720px); background: #090b10; }
     iframe { width: 100%; height: 100%; border: 0; position: absolute; inset: 0; background: #090b10; }
     .screen-message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
@@ -52,13 +56,9 @@
     .ocr-word small { color:#9aa6bd; display:block; font-size:11px; margin-top:3px; }
     .empty { color:#9aa6bd; font-size:14px; padding:8px 0; }
     .notice { color:#cbd5e1; font-size:13px; min-height:20px; }
-    .account-login { padding:16px; display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)) auto; gap:10px; align-items:end; }
-    .account-login label { display:grid; gap:6px; color:#cbd5e1; font-size:13px; }
-    .account-login input { width:100%; }
-    .account-login button { min-height:40px; }
-    .account-login-notice { grid-column:1 / -1; min-height:20px; margin:0; color:#9aa6bd; font-size:13px; }
+    .account-login input { flex-basis:180px; }
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
-    @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } .account-login { grid-template-columns:1fr; } .account-login button { width:100%; } }
+    @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
   </style>
 </head>
 <body>
@@ -68,18 +68,39 @@
       <div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div>
     </header>
     <section class="card" id="login-card" aria-label="가상 데스크톱 연결">
-      <div class="toolbar"><strong>화면 연결</strong></div>
-      <form class="login" id="viewer-login-form">
-        <label for="vnc-password">가상 화면 비밀번호</label>
-        <input id="vnc-password" type="password" autocomplete="current-password" required maxlength="128" placeholder="noVNC 비밀번호">
-        <button type="submit" id="viewer-login-button">화면 연결</button>
-        <button type="button" id="logout-button" hidden>로그아웃</button>
-        <button type="button" id="fullscreen">전체 화면</button>
+      <form class="control-row" id="viewer-login-form">
+        <strong class="row-title">화면연결</strong>
+        <label for="vnc-password">비밀번호</label>
+        <input id="vnc-password" type="password" autocomplete="current-password" required maxlength="128" placeholder="화면연결 비밀번호">
+        <button type="submit" id="viewer-login-button">연결</button>
       </form>
-      <p class="hint">화면 연결 비밀번호로 1시간 세션을 발급합니다. 카카오 계정 로그인 정보와는 별도입니다.</p>
+    </section>
+    <section class="card" aria-label="카카오톡 설치">
+      <div class="control-row">
+        <strong class="row-title">설치</strong>
+        <button id="install-button" type="button" disabled>설치</button>
+        <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
+      </div>
+    </section>
+    <section class="card" aria-label="카카오톡 계정 로그인">
+      <form class="control-row account-login" id="kakao-login-form">
+        <strong class="row-title">카카오톡 로그인</strong>
+        <label class="sr-only" for="kakao-account">아이디</label>
+        <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
+        <label class="sr-only" for="kakao-password">비밀번호</label>
+        <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
+        <button id="kakao-login-button" type="submit" disabled>로그인</button>
+        <span id="kakao-login-notice" class="sr-only" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
+      </form>
     </section>
     <section class="card" aria-label="가상 데스크톱 화면">
-      <div class="toolbar"><strong>화면 보기</strong><div class="controls"><span id="expiry-label" class="notice"></span><button id="screen-capture-button" type="button" disabled>현재 카톡 화면 캡처</button></div></div>
+      <div class="control-row screen-toolbar">
+        <strong class="row-title">화면 보기</strong>
+        <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
+        <button id="screen-refresh-button" type="button" disabled>새로고침</button>
+        <button id="fullscreen" type="button">전체화면</button>
+      </div>
+      <div class="screen-label">화면 표시</div>
       <div id="screen" class="screen">
         <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
         <div id="ocr-highlight" aria-hidden="true"></div>
@@ -89,15 +110,6 @@
       <form method="dialog"><strong>카카오톡 화면 캡처</strong><button type="submit">닫기</button></form>
       <img id="screen-capture-image" alt="현재 카카오톡 가상 화면">
     </dialog>
-    <section class="card" aria-label="카카오톡 계정 로그인">
-      <div class="toolbar"><strong>카카오톡 로그인</strong></div>
-      <form class="account-login" id="kakao-login-form">
-        <label for="kakao-account">카카오톡 아이디<input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="이메일 또는 전화번호"></label>
-        <label for="kakao-password">카카오톡 비밀번호<input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="카카오톡 비밀번호"></label>
-        <button id="kakao-login-button" type="submit" disabled>카카오톡 로그인</button>
-        <p id="kakao-login-notice" class="account-login-notice" role="status" aria-live="polite">먼저 화면 연결을 완료하세요. 로그인 후 모바일 또는 QR 인증이 필요할 수 있습니다.</p>
-      </form>
-    </section>
     <section class="card tools" aria-label="OCR 및 버튼 선택">
       <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
         <label for="psm">인식 방식</label><select id="psm"><option value="auto">자동 선택</option><option value="7">줄 단위 인식</option><option value="6">일반 문단 (PSM 6)</option><option value="11">흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
@@ -121,13 +133,14 @@
     const messageDetail = document.getElementById("message-detail");
     const passwordInput = document.getElementById("vnc-password");
     const viewerLoginButton = document.getElementById("viewer-login-button");
-    const logoutButton = document.getElementById("logout-button");
+    const installButton = document.getElementById("install-button");
+    const installationStatus = document.getElementById("installation-status");
     const kakaoLoginButton = document.getElementById("kakao-login-button");
     const kakaoAccountInput = document.getElementById("kakao-account");
     const kakaoPasswordInput = document.getElementById("kakao-password");
     const kakaoLoginNotice = document.getElementById("kakao-login-notice");
-    const expiryLabel = document.getElementById("expiry-label");
     const screenCaptureButton = document.getElementById("screen-capture-button");
+    const screenRefreshButton = document.getElementById("screen-refresh-button");
     const screenCaptureDialog = document.getElementById("screen-capture-dialog");
     const screenCaptureImage = document.getElementById("screen-capture-image");
     const ocrButton = document.getElementById("ocr-button");
@@ -144,6 +157,7 @@
     let latestOcr = null;
     let expiryTimer = null;
     let screenCaptureUrl = null;
+    let installation = null;
 
     function status(kind, label) { statusNode.dataset.kind = kind; statusNode.textContent = label; }
     function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
@@ -151,11 +165,13 @@
       token = value;
       sessionStorage.setItem("kakaoViewerToken", value);
       sessionStorage.setItem("kakaoViewerExpiresAt", String(expiresAt));
-      logoutButton.hidden = false;
+      viewerLoginButton.textContent = "로그아웃";
+      passwordInput.required = false;
       ocrButton.disabled = false;
       screenCaptureButton.disabled = false;
+      screenRefreshButton.disabled = false;
       kakaoLoginButton.disabled = false;
-      expiryLabel.textContent = "세션 만료: " + new Date(expiresAt * 1000).toLocaleTimeString("ko-KR");
+      installButton.disabled = !(installation?.wine_install_available || installation?.kakao_install_available);
       clearTimeout(expiryTimer);
       expiryTimer = setTimeout(expireSession, Math.max(0, expiresAt * 1000 - Date.now()));
       connectViewer();
@@ -164,20 +180,23 @@
       token = "";
       sessionStorage.removeItem("kakaoViewerToken");
       sessionStorage.removeItem("kakaoViewerExpiresAt");
-      logoutButton.hidden = true;
+      viewerLoginButton.textContent = "연결";
+      viewerLoginButton.disabled = false;
+      passwordInput.required = true;
       ocrButton.disabled = true;
       copyOcrButton.disabled = true;
       screenCaptureButton.disabled = true;
+      screenRefreshButton.disabled = true;
+      installButton.disabled = true;
       clickButton.disabled = true;
       if (screenCaptureDialog.open) screenCaptureDialog.close();
       if (screenCaptureUrl) { URL.revokeObjectURL(screenCaptureUrl); screenCaptureUrl = null; }
       screenCaptureImage.removeAttribute("src");
       kakaoLoginButton.disabled = true;
-      expiryLabel.textContent = "";
       clearTimeout(expiryTimer);
       if (frame) { frame.remove(); frame = null; }
       screenMessage("로그인 후 화면을 연결합니다.", "가상 화면 비밀번호를 입력하세요.");
-      status("wait", "로그아웃");
+      status("wait", "연결 끊김");
     }
     async function expireSession() {
       clearSession();
@@ -215,6 +234,19 @@
     function supportedButton(text) {
       const value = text.toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
       return ["install","installi","install1","next","nextn","back","backb","cancel","cancelc","finish","ok","yes","no","설치","설치i","다음","다음n","뒤로","뒤로b","취소","취소c","마침","확인","예","아니오"].includes(value);
+    }
+    function renderInstallation(value) {
+      installation = value || null;
+      const failed = installation?.result === "failed" || installation?.install_mode === "install_failed";
+      if (!installation) installationStatus.textContent = "상태: 확인 불가";
+      else if (installation.success || installation.result === "success") installationStatus.textContent = "상태: 설치 완료";
+      else if (failed) installationStatus.textContent = "상태: 설치 실패 · 재설치 가능";
+      else {
+        const progress = installation.step ? ` (${installation.step}/${installation.steps_total || 6})` : "";
+        installationStatus.textContent = `상태: ${installation.label || "설치 대기"}${progress}`;
+      }
+      installButton.textContent = failed ? "재설치" : "설치";
+      installButton.disabled = !token || !(installation?.wine_install_available || installation?.kakao_install_available);
     }
     function updateOcrHighlight(word) {
       const size = latestOcr?.screen;
@@ -289,6 +321,12 @@
     }
     document.getElementById("viewer-login-form").addEventListener("submit", async event => {
       event.preventDefault();
+      if (token) {
+        viewerLoginButton.disabled = true;
+        try { await api("/v1/desktop/session/logout", {method:"POST"}); } catch (_) {}
+        clearSession();
+        return;
+      }
       viewerLoginButton.disabled = true;
       status("wait", "로그인 확인 중");
       try {
@@ -302,11 +340,12 @@
     });
     document.getElementById("kakao-login-form").addEventListener("submit", async event => {
       event.preventDefault();
-      if (!token) { kakaoLoginNotice.textContent = "먼저 화면 연결을 완료하세요."; return; }
+      if (!token) { kakaoLoginNotice.textContent = "먼저 화면 연결을 완료하세요."; status("wait", "먼저 화면을 연결하세요"); return; }
       const username = kakaoAccountInput.value.trim();
       const password = kakaoPasswordInput.value;
       kakaoLoginButton.disabled = true;
       kakaoLoginNotice.textContent = "카카오톡 로그인 화면을 확인하고 있습니다…";
+      status("wait", "카카오톡 로그인 요청 중");
       try {
         await api("/v1/session/login", {
           method:"POST",
@@ -314,16 +353,29 @@
           body:JSON.stringify({username, password}),
         });
         kakaoLoginNotice.textContent = "로그인 요청을 전달했습니다. 모바일 인증이나 QR 인증이 표시되면 화면에서 완료하세요.";
+        status("ready", "로그인 요청 전달됨 · 모바일 또는 QR 인증 확인");
       } catch (error) {
         kakaoLoginNotice.textContent = error.message;
+        status("error", error.message);
       } finally {
         kakaoPasswordInput.value = "";
         kakaoLoginButton.disabled = !token;
       }
     });
-    logoutButton.addEventListener("click", async () => {
-      try { await api("/v1/desktop/session/logout", {method:"POST"}); } catch (_) {}
-      clearSession();
+    installButton.addEventListener("click", async () => {
+      if (!token || !installation) return;
+      installButton.disabled = true;
+      installationStatus.textContent = "상태: 설치 요청 중";
+      try {
+        const endpoint = installation.wine_install_available ? "/v1/wine/install" : "/v1/kakao/install";
+        await api(endpoint, {method:"POST"});
+        installationStatus.textContent = "상태: 요청 전달됨 · 서버 준비 중";
+        status("wait", "설치 요청 전달됨");
+        setTimeout(refreshStatus, 1200);
+      } catch (error) {
+        installationStatus.textContent = "상태: " + error.message;
+        installButton.disabled = false;
+      }
     });
     screenCaptureButton.addEventListener("click", async () => {
       screenCaptureButton.disabled = true;
@@ -349,6 +401,12 @@
       } finally {
         screenCaptureButton.disabled = !token;
       }
+    });
+    screenRefreshButton.addEventListener("click", () => {
+      if (!token) return;
+      if (!frame) { connectViewer(); return; }
+      status("wait", "화면 새로고침 중");
+      frame.src = frame.src;
     });
     ocrButton.addEventListener("click", async () => {
       ocrButton.disabled = true;
@@ -427,12 +485,14 @@
         const response = await fetch(apiBase + "/v1/desktop/viewer-status", {cache:"no-store"});
         if (!response.ok) throw new Error();
         const state = await response.json();
+        renderInstallation(state.installation);
         if (!state.enabled) { status("wait", "화면 꺼짐"); screenMessage("가상 화면이 꺼져 있습니다.", "서버 설정에서 화면을 켜세요."); }
         else if (state.state !== "enabled") { status("wait", "화면 준비 중"); screenMessage("가상 화면을 준비하고 있습니다.", "잠시 후 다시 확인하세요."); }
       } catch (_) { status("error", "API 연결 실패"); }
     }
     refreshStatus();
     restoreSession();
+    setInterval(refreshStatus, 10000);
   </script>
 </body>
 </html>
