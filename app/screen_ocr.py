@@ -462,6 +462,74 @@ def _kakao_login_label_score(text):
     )
     return sum(label in compact for label in labels)
 
+
+
+def _is_kakao_friends_screen(title, pages):
+    """Detect the friends view using its characteristic section headings."""
+    if not any(name in title for name in ("kakao", "카카오")) or "setup" in title:
+        return False
+    text = re.sub(
+        r"[^0-9a-z가-힣]", "",
+        " ".join(str(page.get("text", "")) for page in pages).casefold(),
+    )
+    if _kakao_login_label_score(text) >= 3:
+        return False
+    return "친구" in text and any(
+        marker in text for marker in ("업데이트", "엄데이트", "생일인", "즐겨찾는")
+    )
+
+
+def _kakao_friends_words(rgb, *, origin, deadline):
+    """Read Korean friend-list text without the icon rail, then sort by screen position."""
+    width, height = rgb.size
+    left = round(width * 0.20)
+    top = round(height * 0.025)
+    content = rgb.crop((left, top, width, height)).convert("L")
+    zoom = min(3.0, max(1.0, 1000 / content.height))
+    enlarged = ImageOps.autocontrast(content.resize(
+        (round(content.width * zoom), round(content.height * zoom)),
+        Image.Resampling.LANCZOS,
+    ))
+    candidates = []
+    for psm in (11, 6):
+        result = _read(
+            enlarged, language="kor", psm=psm,
+            origin=(origin[0] + left, origin[1] + top),
+            scale=(zoom, zoom), border=20, deadline=deadline,
+        )
+        words = [word for row in (result or []) for word in row if _letters(word)]
+        if words:
+            candidates.append(words)
+        if time.monotonic() >= deadline - 0.1:
+            break
+    if not candidates:
+        return []
+    rows = _reading_order(max(candidates, key=_quality))
+
+    # Correct only fixed interface labels; leave user and friend names untouched.
+    corrections = {
+        "엄데이트한친구": "업데이트한 친구",
+        "업데이트한친구": "업데이트한 친구",
+        "생일인친구": "생일인 친구",
+        "즐겨찾는친구": "즐겨찾는 친구",
+        "넌물하기": "선물하기",
+    }
+    for row in rows:
+        compact = re.sub(r"[^0-9a-z가-힣]", "", "".join(word.text for word in row).casefold())
+        for source, replacement in corrections.items():
+            if compact.startswith(source):
+                first = row[0]
+                count = " ".join(word.text for word in row if word.text.isdigit())
+                corrected = f"{replacement} {count}" if count else replacement
+                row[:] = [Word(
+                    corrected, first.confidence, first.x, first.y,
+                    max(word.x + word.width for word in row) - first.x,
+                    max(word.y + word.height for word in row) - first.y,
+                )]
+                break
+    return rows
+
+
 def _reading_order(words):
     """Group words at the same height and read each row from left to right."""
     rows = []
@@ -572,6 +640,12 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
             pages.append(login_page)
             if _kakao_login_label_score(login_page["text"]) > _kakao_login_label_score(best["text"]):
                 best = login_page
+    if kakao_window and has_main_screen_content and time.monotonic() < deadline - 0.1:
+        friends_rows = _kakao_friends_words(rgb, origin=origin, deadline=deadline)
+        if friends_rows:
+            friends_page = _page(7, "kor", "kakao-friends-list", friends_rows)
+            pages.insert(0, friends_page)
+            return pages, friends_page, scale
     # Large Kakao login windows still need line OCR because their pale form
     # labels are easy to lose in the full-window pass. Find the line boxes on
     # a smaller copy, then OCR the corresponding original-resolution crops.
