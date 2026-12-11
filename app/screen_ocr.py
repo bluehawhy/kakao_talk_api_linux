@@ -463,6 +463,19 @@ def _kakao_login_label_score(text):
     return sum(label in compact for label in labels)
 
 
+def _kakao_yellow_ratio(rgb):
+    """Estimate whether a Kakao window is on its yellow login surface."""
+    pixels = rgb.convert("RGB").load()
+    total = yellow = 0
+    for y in range(0, rgb.height, 4):
+        for x in range(0, rgb.width, 4):
+            red, green, blue = pixels[x, y]
+            total += 1
+            if red >= 190 and green >= 150 and blue <= 110 and red - blue >= 90:
+                yellow += 1
+    return yellow / max(1, total)
+
+
 
 def _is_kakao_friends_screen(title, pages):
     """Detect the friends view using its characteristic section headings."""
@@ -479,32 +492,124 @@ def _is_kakao_friends_screen(title, pages):
     )
 
 
-def _kakao_friends_words(rgb, *, origin, deadline):
-    """Read Korean friend-list text without the icon rail, then sort by screen position."""
+def _kakao_friends_words(rgb, *, origin, language, deadline):
+    """Read the Kakao friends view with enlarged, icon-clean text regions."""
     width, height = rgb.size
-    left = round(width * 0.20)
-    top = round(height * 0.025)
-    content = rgb.crop((left, top, width, height)).convert("L")
-    zoom = min(3.0, max(1.0, 1000 / content.height))
-    enlarged = ImageOps.autocontrast(content.resize(
+    # Screenshots include a large black desktop around the centered Kakao
+    # window. Find the light window body first; fixed fractions of the entire
+    # screenshot put the crop in the desktop on wide VNC captures.
+    bright = rgb.convert("RGB")
+    column_counts = [0] * width
+    pixels = bright.load()
+    for x in range(width):
+        column_counts[x] = sum(
+            1 for y in range(height)
+            if min(pixels[x, y]) >= 180
+        )
+    column_spans = [span for span in _spans(
+        [count >= max(12, round(height * 0.18)) for count in column_counts], gap=3
+    ) if span[1] - span[0] >= width * 0.12]
+    if column_spans:
+        window_left, window_right = max(column_spans, key=lambda span: span[1] - span[0])
+        row_counts = [sum(
+            1 for x in range(window_left, window_right)
+            if min(pixels[x, y]) >= 180
+        ) for y in range(height)]
+        row_spans = [span for span in _spans(
+            [count >= max(12, round((window_right - window_left) * 0.30)) for count in row_counts], gap=3
+        ) if span[1] - span[0] >= height * 0.25]
+    else:
+        window_left, window_right = 0, width
+        row_spans = []
+    if row_spans:
+        window_top, window_bottom = max(row_spans, key=lambda span: span[1] - span[0])
+    else:
+        window_top, window_bottom = 0, height
+    window_width = window_right - window_left
+    # Kakao's friends pane starts just to the right of its fixed icon rail.
+    left = min(window_right - 1, window_left + round(window_width * 0.17))
+    top = window_top
+    content_rgb = rgb.crop((left, top, window_right, window_bottom))
+    # Avatars and toolbar icons were being classified as text (for example,
+    # a profile photo became "0" and the friend name "eun" became "600").
+    # Clear only the avatar rail and top-right toolbar icons; keep the search
+    # field, friend labels, and the bottom advertisement intact.
+    mask = ImageDraw.Draw(content_rgb)
+    pane_width = content_rgb.width
+    avatar_left = round(pane_width * 0.02)
+    avatar_right = round(pane_width * 0.18)
+    avatar_top = round(content_rgb.height * 0.22)
+    avatar_bottom = round(content_rgb.height * 0.88)
+    mask.rectangle((avatar_left, avatar_top, avatar_right, avatar_bottom), fill="white")
+    toolbar_left = round(pane_width * 0.72)
+    toolbar_top = round(content_rgb.height * 0.015)
+    toolbar_bottom = round(content_rgb.height * 0.12)
+    mask.rectangle((toolbar_left, toolbar_top, content_rgb.width, toolbar_bottom), fill="white")
+
+    content = content_rgb.convert("L")
+    # The friends list uses small, pale UI text. Upscale to a consistent
+    # character size before recognition, then compare normal and locally
+    # thresholded images instead of trusting one full-window pass.
+    zoom = min(4.0, max(2.0, 1600 / content.height))
+    enlarged = content.resize(
         (round(content.width * zoom), round(content.height * zoom)),
         Image.Resampling.LANCZOS,
-    ))
+    )
+    contrasted = ImageOps.autocontrast(enlarged)
+    local_ink = _local_dark(content, 15)
+    thresholded = local_ink.point(lambda pixel: 0 if pixel >= 13 else 255).resize(
+        (round(content.width * zoom), round(content.height * zoom)),
+        Image.Resampling.NEAREST,
+    )
     candidates = []
-    for psm in (11, 6):
-        result = _read(
-            enlarged, language="kor", psm=psm,
-            origin=(origin[0] + left, origin[1] + top),
-            scale=(zoom, zoom), border=20, deadline=deadline,
-        )
-        words = [word for row in (result or []) for word in row if _letters(word)]
-        if words:
-            candidates.append(words)
-        if time.monotonic() >= deadline - 0.1:
+    pass_deadline = min(deadline, time.monotonic() + 4.5)
+    for processed in (contrasted, thresholded):
+        for psm in (11, 6):
+            result = _read(
+                processed, language=language, psm=psm,
+                origin=(origin[0] + left, origin[1] + top),
+                scale=(zoom, zoom), border=24, deadline=pass_deadline,
+            )
+            words = [word for row in (result or []) for word in row if _letters(word)]
+            if words:
+                candidates.append(words)
+            if time.monotonic() >= pass_deadline - 0.1:
+                break
+        if time.monotonic() >= pass_deadline - 0.1:
             break
+
+    # Recognize isolated rows at higher resolution as a second candidate. This
+    # keeps neighboring avatars, dividers, and the narrow search controls from
+    # confusing the main text pass.
+    if time.monotonic() < deadline - 0.5:
+        regions = _line_regions(content)
+        if 1 <= len(regions) <= 20:
+            line_deadline = min(deadline, time.monotonic() + 5.0)
+            line_words = []
+            for rect in regions:
+                if time.monotonic() >= line_deadline - 0.1:
+                    break
+                line_words.extend(_line_words(
+                    content_rgb, rect,
+                    origin=(origin[0] + left, origin[1] + top),
+                    language=language, deadline=line_deadline,
+                ))
+            if line_words:
+                candidates.append(line_words)
     if not candidates:
         return []
-    rows = _reading_order(max(candidates, key=_quality))
+
+    def candidate_score(words):
+        text = re.sub(r"[^0-9a-z가-힣]", "", " ".join(word.text for word in words).casefold())
+        markers = (
+            "친구", "이름검색", "통합검색", "생일인친구", "친구의생일",
+            "선물하기", "즐겨찾는친구", "관리소", "롯데면세점",
+        )
+        coverage = sum(marker in text for marker in markers)
+        chars = sum(_letters(word) for word in words)
+        return _quality(words) + 3.5 * coverage + min(chars, 120) * 0.04
+
+    rows = _reading_order(max(candidates, key=candidate_score))
 
     # Correct only fixed interface labels; leave user and friend names untouched.
     corrections = {
@@ -513,6 +618,8 @@ def _kakao_friends_words(rgb, *, origin, deadline):
         "생일인친구": "생일인 친구",
         "즐겨찾는친구": "즐겨찾는 친구",
         "넌물하기": "선물하기",
+        "선물하기": "선물하기",
+        "이름검색통합검색": "이름 검색 통합검색",
     }
     for row in rows:
         compact = re.sub(r"[^0-9a-z가-힣]", "", "".join(word.text for word in row).casefold())
@@ -640,10 +747,19 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
             pages.append(login_page)
             if _kakao_login_label_score(login_page["text"]) > _kakao_login_label_score(best["text"]):
                 best = login_page
-    if kakao_window and has_main_screen_content and time.monotonic() < deadline - 0.1:
-        friends_rows = _kakao_friends_words(rgb, origin=origin, deadline=deadline)
+    # Baseline OCR can miss every Korean word on the compact friends window,
+    # so requiring it to recognize "친구" first prevents this recovery pass.
+    # The large yellow area distinguishes Kakao's login form visually.
+    if (
+        kakao_window and not kakao_login_window
+        and _kakao_yellow_ratio(rgb) < 0.08
+        and time.monotonic() < deadline - 0.1
+    ):
+        friends_rows = _kakao_friends_words(
+            rgb, origin=origin, language=language, deadline=deadline,
+        )
         if friends_rows:
-            friends_page = _page(7, "kor", "kakao-friends-list", friends_rows)
+            friends_page = _page(7, language, "kakao-friends-list", friends_rows)
             pages.insert(0, friends_page)
             return pages, friends_page, scale
     # Large Kakao login windows still need line OCR because their pale form
