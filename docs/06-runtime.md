@@ -18,6 +18,8 @@
 
 ## 설치 진행 단계와 Wine Mono 창
 
+설치 진단은 `kakao-desktop` 로그에서 확인할 수 있습니다. `KAKAO_INSTALL_DISCOVERY`는 시작 모드, 확인된 실행 파일 이름, 기존 설치 재사용·Wine 복구·재시도 차단·설치 검증을 구분합니다. `KAKAO_INSTALLER_UI`는 설치 단계, OCR 버튼 후보 수와 제외 사유, 클릭 요청/확인 여부, 이후 창 관찰과 시간 초과를 JSON으로 기록합니다. `transition_observed` 중 `known_next_step`은 알려진 다음 단계이고, `changed_title_unmapped`는 창만 바뀌었음을 뜻합니다. 설치 OCR 진단에는 화면·OCR 원문, 창 제목, 사용자 경로, 자격 증명을 남기지 않습니다.
+
 설치 순서는 런타임 상태와 별도 단계 값으로 함께 기록합니다. `GET /healthz`는 공개 상태 확인용이고, `GET /v1/install`은 제어 토큰이 필요합니다. Wine 초기화(1/6), Wine 의존성 설치(2/6), Wine 준비 완료(3/6), 카카오톡 설치 파일 다운로드(4/6), 카카오톡 설치(5/6), 카카오톡 실행(6/6) 순으로 표시합니다. 로그에도 해당 작업 이름이 남습니다.
 
 ```bash

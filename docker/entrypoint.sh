@@ -271,9 +271,16 @@ bootstrap_wine() {
   # verified prefix even after a false "install_failed" on an older image.
   exe=$(find_kakao_executable)
   if [ -s "$exe" ] && wine_prefix_ready; then
+    echo "KAKAO_INSTALL_DISCOVERY decision=reuse startup_mode=$startup_install_mode executable=${exe##*/} wine_ready=1"
     echo 'Reusing the existing Wine prefix and KakaoTalk client.'
     launch_kakao "$exe"
     return
+  fi
+
+  if [ -s "$exe" ]; then
+    echo "KAKAO_INSTALL_DISCOVERY decision=repair_wine startup_mode=$startup_install_mode executable=${exe##*/} wine_ready=0"
+  else
+    echo "KAKAO_INSTALL_DISCOVERY decision=check_after_wine startup_mode=$startup_install_mode executable=missing"
   fi
 
   # Repair missing Wine files in place. Never delete the persistent prefix
@@ -462,6 +469,7 @@ PY
           set_install_mode install_failed
           set_state install_failed
           set_install_stage failed_kakao_installation
+          echo "KAKAO_INSTALL_DISCOVERY decision=retry_suppressed startup_mode=$startup_install_mode executable=missing" >&2
           echo "KAKAO_INSTALL_RESULT=failed reason=executable_missing startup_mode=$startup_install_mode retry_suppressed=1" >&2
           echo "No valid bin/KakaoTalkUI.exe or KakaoTalk.exe found after a previous '$startup_install_mode' state. Suppressing automatic installer retry on service restart; use the explicit reinstall action to try again." >&2
           return
@@ -501,6 +509,7 @@ PY
       set_install_mode installing
       set_state installing
       set_install_stage kakao_installation
+      echo "KAKAO_INSTALL_DISCOVERY decision=run_setup startup_mode=$startup_install_mode executable=missing"
       echo 'Running KakaoTalk installer interactively with ko_KR.UTF-8.'
       if LANG=ko_KR.UTF-8 wine "$installer"; then
         installer_status=0
@@ -519,12 +528,17 @@ PY
         waited=$((waited + 2))
       done
       if [ ! -s "$exe" ]; then
+        echo "KAKAO_INSTALL_DISCOVERY decision=verification_failed startup_mode=$startup_install_mode executable=missing waited_seconds=$waited" >&2
         set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_kakao_installation
         echo "KAKAO_INSTALL_RESULT=failed reason=executable_not_found installer_exit=$installer_status waited_seconds=$waited" >&2
         echo "No valid bin/KakaoTalkUI.exe or KakaoTalk.exe found in the Wine prefix after installation." >&2
+      else
+        echo "KAKAO_INSTALL_DISCOVERY decision=verified_after_setup startup_mode=$startup_install_mode executable=${exe##*/} waited_seconds=$waited"
       fi
+    else
+      echo "KAKAO_INSTALL_DISCOVERY decision=reuse_after_wine startup_mode=$startup_install_mode executable=${exe##*/}"
     fi
     if [ -s "$exe" ]; then
       launch_kakao "$exe"

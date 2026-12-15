@@ -21,6 +21,7 @@ from uuid import uuid4
 
 from PIL import Image
 
+from app.installer_diagnostics import installer_log
 from app.screen_ocr import recognize_dialog
 
 _LOCK_PATH = Path("/tmp/kakao-desktop-control.lock")
@@ -282,6 +283,7 @@ class DesktopControl:
         fallback_key: str | None = None,
         prefer_bottommost: bool = False,
         prefer_topmost: bool = False,
+        installer_step: str | None = None,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
@@ -291,10 +293,25 @@ class DesktopControl:
 
         normalize = lambda value: re.sub(r"[^0-9a-z가-힣]", "", value.casefold())
         accepted = {normalize(name) for name in button_names}
+
+        def record(event: str, **metrics: str | int | bool) -> None:
+            if installer_step is not None:
+                installer_log(installer_step, event, **metrics)
+
+        def dispatch(method: str, action, *args) -> None:
+            record("input_dispatch_started", method=method)
+            try:
+                action(*args)
+            except DesktopError:
+                # The command can fail or time out after X11 received the input.
+                record("input_dispatch_unconfirmed", method=method)
+                raise
+            record("input_dispatched", method=method)
         with desktop_transaction():
             window = self.active_window()
             title = str(window["title"])
             if window_title.casefold() not in title.casefold():
+                record("input_not_dispatched", reason="unexpected_window")
                 raise DesktopError("active window title does not match")
             geometry = self.window_geometry(int(window["id"]))
             png = _run("scrot", "-", timeout=10.0)
@@ -313,16 +330,19 @@ class DesktopControl:
                     crop, origin=(left, top), language=ocr_language, window_title=title,
                 )
             except (OSError, ValueError) as exc:
+                record("input_not_dispatched", reason="button_ocr_failed")
                 raise DesktopError("button text recognition could not complete") from exc
 
             # Reuse the same active-window OCR and localized footer pass shown
             # to the user. This keeps button clicks aligned with the visible
             # OCR coordinates instead of running a separate full-screen read.
+            rejected_label = rejected_invalid = rejected_confidence = rejected_position = 0
             for page in pages:
                 minimum_confidence = 15 if page.get("psm") in (6, 7) else 20
                 for item in page.get("words", []):
                     text = str(item.get("text", "")).strip()
                     if normalize(text) not in accepted:
+                        rejected_label += 1
                         continue
                     try:
                         box = item["box"]
@@ -332,29 +352,43 @@ class DesktopControl:
                         height = int(box["height"])
                         confidence = float(item["confidence"])
                     except (KeyError, TypeError, ValueError):
+                        rejected_invalid += 1
                         continue
                     if confidence < minimum_confidence:
+                        rejected_confidence += 1
                         continue
                     center_x = word_x + width // 2
                     center_y = word_y + height // 2
                     if not (geometry["x"] <= center_x < geometry["x"] + geometry["width"]):
+                        rejected_position += 1
                         continue
                     if not (geometry["y"] <= center_y < geometry["y"] + geometry["height"]):
+                        rejected_position += 1
                         continue
                     if not (prefer_bottommost or prefer_topmost):
                         if center_x < geometry["x"] + geometry["width"] * 0.45:
+                            rejected_position += 1
                             continue
                         if center_y < geometry["y"] + geometry["height"] * 0.58:
+                            rejected_position += 1
                             continue
                     candidates.append((confidence, center_x, center_y, width, height, text))
+
+            record(
+                "button_candidates",
+                accepted=len(candidates), rejected_label=rejected_label,
+                rejected_invalid=rejected_invalid, rejected_confidence=rejected_confidence,
+                rejected_position=rejected_position,
+            )
 
             # OCR may take several seconds. Never send a click or Return to a
             # different window if the wizard lost focus during recognition.
             if self.active_window() != window:
+                record("input_not_dispatched", reason="focus_changed")
                 raise DesktopError("active window changed during button recognition")
             if not candidates:
                 if fallback_key is not None:
-                    self.press(fallback_key)
+                    dispatch("keyboard_fallback", self.press, fallback_key)
                     return {
                         "window_title": title,
                         "button_name": fallback_button_name or f"{button_names[0]} (keyboard fallback)",
@@ -363,13 +397,14 @@ class DesktopControl:
                         "y": None,
                     }
                 if fallback_ratio is None:
+                    record("input_not_dispatched", reason="no_accepted_button")
                     raise DesktopError("named button was not found in the active window")
                 ratio_x, ratio_y = fallback_ratio
                 if not (0.5 <= ratio_x <= 0.98 and 0.6 <= ratio_y <= 0.98):
                     raise ValueError("fallback button position is outside the safe button area")
                 x = geometry["x"] + round(geometry["width"] * ratio_x)
                 y = geometry["y"] + round(geometry["height"] * ratio_y)
-                self.click(x, y)
+                dispatch("position_fallback", self.click, x, y)
                 return {
                     "window_title": title,
                     "button_name": fallback_button_name or f"{button_names[0]} (position fallback)",
@@ -383,7 +418,7 @@ class DesktopControl:
                 confidence, x, y, _, _, label = min(candidates, key=lambda item: (item[2], -item[0], item[1]))
             else:
                 confidence, x, y, _, _, label = max(candidates, key=lambda item: (item[0], item[1], item[2]))
-            self.click(x, y)
+            dispatch("ocr_click", self.click, x, y)
             return {
                 "window_title": title,
                 "button_name": label,

@@ -93,6 +93,10 @@ class InstallTests(unittest.TestCase):
         for window in ("KakaoTalk Setup", "카카오톡 설치"):
             log = self.run_bootstrap(window)
             self.assertIn(f"run-client={self.client}", log)
+            discovery = next(line for line in log.splitlines() if line.startswith("KAKAO_INSTALL_DISCOVERY"))
+            self.assertIn("decision=reuse", discovery)
+            self.assertIn("executable=KakaoTalkUI.exe", discovery)
+            self.assertNotIn(str(self.prefix), discovery)
             self.assertNotIn("run-setup", log)
             self.assertNotIn("wineboot", log)
             self.assertEqual(self.mode.read_text().strip(), "installed")
@@ -128,6 +132,7 @@ class InstallTests(unittest.TestCase):
         (self.legacy.parent / "bin").symlink_to(self.root / "outside/bin")
         log = self.run_bootstrap()
         self.assertIn("retry_suppressed=1", log)
+        self.assertIn("KAKAO_INSTALL_DISCOVERY decision=retry_suppressed startup_mode=installed executable=missing", log)
         self.assertNotIn("run-setup", log)
         self.assertNotIn("run-client=", log)
         self.assertEqual(self.mode.read_text().strip(), "install_failed")
@@ -142,6 +147,7 @@ class InstallTests(unittest.TestCase):
         log = self.run_bootstrap("KakaoTalk Setup", install=True)
         self.assertEqual(log.count("run-setup"), 1)
         self.assertIn("KAKAO_INSTALL_RESULT=success executable=KakaoTalkUI.exe", log)
+        self.assertIn("KAKAO_INSTALL_DISCOVERY decision=verified_after_setup", log)
         self.assertIn(f"run-client={self.client}", log)
 
     def test_exit_zero_alone_is_not_success_or_permission_to_retry(self):

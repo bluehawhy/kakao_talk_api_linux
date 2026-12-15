@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
 
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
+from app.installer_diagnostics import installer_log
 from app.installer_flow import (
     InstallerFlowError,
     advance_installer,
@@ -30,6 +31,7 @@ from app.installer_flow import (
     click_wine_mono_install,
     confirm_kakao_setup_warning,
     is_installer_window,
+    installer_window_kind,
 )
 
 
@@ -169,25 +171,14 @@ async def server_installer_automation() -> None:
         if stage in {"wine_initialization", "wine_dependencies"}:
             if not wine_mono_click_sent:
                 try:
-                    result = await asyncio.to_thread(click_wine_mono_install)
+                    await asyncio.to_thread(click_wine_mono_install)
                     wine_mono_click_sent = True
-                    print(
-                        "Server installer automation: Wine Mono install click dispatched "
-                        f"button={result.get('button_name', '')!r}.",
-                        flush=True,
-                    )
-                except (InstallerFlowError, DesktopError) as exc:
-                    print(
-                        "Server installer automation: Wine Mono dialog not ready "
-                        f"error={str(exc)[:240]!r}.",
-                        flush=True,
-                    )
-                except Exception as exc:
-                    print(
-                        "Server installer automation: Wine Mono check failed "
-                        f"error={type(exc).__name__}.",
-                        flush=True,
-                    )
+                except InstallerFlowError:
+                    installer_log("wine_mono_install", "check_failed", reason="dialog_not_ready")
+                except DesktopError:
+                    installer_log("wine_mono_install", "check_failed", reason="desktop_error")
+                except Exception:
+                    installer_log("wine_mono_install", "check_failed", reason="unexpected_error")
         else:
             wine_mono_click_sent = False
 
@@ -196,31 +187,21 @@ async def server_installer_automation() -> None:
                 window = await asyncio.to_thread(DesktopControl().active_window)
                 window_title = str(window.get("title", "")).strip()
                 if not is_installer_window(window_title):
-                    print(
-                        "Server installer automation: waiting for KakaoTalk installer window.",
-                        flush=True,
+                    installer_log(
+                        "kakao_installer", "waiting_for_window",
+                        window_kind=installer_window_kind(window_title),
                     )
                 else:
-                    result = await asyncio.to_thread(advance_installer)
-                    print(
-                        "Server installer automation: KakaoTalk dialog processed "
-                        f"action={result.get('action', '')!r} step={result.get('step', '')!r} "
-                        f"button={result.get('button_name', '')!r}.",
-                        flush=True,
-                    )
-            except (InstallerFlowError, DesktopError) as exc:
-                print(
-                    "Server installer automation: KakaoTalk dialog check failed "
-                    f"click_dispatched={getattr(exc, 'click_dispatched', False)} "
-                    f"error={str(exc)[:300]!r}.",
-                    flush=True,
+                    await asyncio.to_thread(advance_installer)
+            except InstallerFlowError as exc:
+                installer_log(
+                    "kakao_installer", "check_failed", reason="installer_flow",
+                    click_dispatched=exc.click_dispatched,
                 )
-            except Exception as exc:
-                print(
-                    "Server installer automation: KakaoTalk check failed "
-                    f"error={type(exc).__name__} detail={str(exc)[:300]!r}.",
-                    flush=True,
-                )
+            except DesktopError:
+                installer_log("kakao_installer", "check_failed", reason="desktop_error")
+            except Exception:
+                installer_log("kakao_installer", "check_failed", reason="unexpected_error")
         await asyncio.sleep(max(1, interval - (time.monotonic() - tick_started)))
 
 

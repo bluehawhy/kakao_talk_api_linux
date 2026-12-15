@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
+from app.installer_diagnostics import installer_log as _step_log
 
 
 class InstallerFlowError(RuntimeError):
@@ -53,11 +54,6 @@ def _screen_text(desktop: DesktopControl, *, language: str = "kor+eng") -> str:
 def _page_fingerprint(text: str) -> str:
     normalized = re.sub(r"\s+", "", text.casefold())
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
-
-
-def _step_log(step: str, event: str, **details: object) -> None:
-    fields = " ".join(f"{key}={value!r}" for key, value in details.items())
-    print(f"Installer UI: step={step} event={event} {fields}".rstrip(), flush=True)
 
 
 def _compact_text(value: str) -> str:
@@ -169,6 +165,20 @@ def is_installer_window(title: str) -> bool:
     return any(normalized in dialog["titles"] for dialog in _INSTALLER_DIALOGS)
 
 
+def installer_window_kind(title: str) -> str:
+    """Classify titles without copying untrusted window text into logs."""
+    normalized = " ".join(title.casefold().split())
+    if normalized == "installer language":
+        return "language"
+    if is_installer_window(title):
+        return "setup"
+    if normalized == "wine mono":
+        return "wine_mono"
+    if normalized in {"kakaotalk", "카카오톡"}:
+        return "client"
+    return "other" if normalized else "none"
+
+
 def _resolve_installer_dialog(
     window_title: str,
     ocr_title_line: str,
@@ -229,6 +239,7 @@ def _recognized_dialog_lines(
             if dialog:
                 matches.setdefault(dialog["step"], body)
         if len(matches) > 1:
+            _step_log("kakao_installer", "ocr_profiles_conflict", known_step_count=len(matches))
             raise InstallerFlowError("conflicting installer steps in one OCR capture")
         if matches:
             body_text = next(iter(matches.values()))
@@ -259,66 +270,62 @@ def click_and_confirm(
     before_window, before_text, before_lines = _recognized_dialog_lines(desktop)
     before_title = str(before_window.get("title", ""))
     if not before_lines:
+        _step_log(step, "input_not_dispatched", reason="no_readable_lines")
         raise InstallerFlowError("installer dialog OCR returned no readable lines")
     before_first_line = before_lines[0]
     before_last_line = before_lines[-1]
     if title_first_line_markers and not is_installer_window(before_title):
+        _step_log(step, "input_not_dispatched", reason="unexpected_window")
         raise InstallerFlowError("active window is no longer an installer dialog")
     if title_first_line_markers and not any(
         _compact_text(marker) in _compact_text(before_first_line)
         for marker in title_first_line_markers
     ):
+        _step_log(step, "input_not_dispatched", reason="title_mismatch")
         raise InstallerFlowError("OCR title line no longer matches the resolved installer dialog")
     if button_last_line_markers and not any(
         _compact_text(marker) in _compact_text(before_last_line)
         for marker in button_last_line_markers
     ):
+        _step_log(step, "input_not_dispatched", reason="button_line_mismatch")
         raise InstallerFlowError("OCR final line does not contain the mapped installer button")
     if body_markers and not any(
         _compact_text(marker) in _compact_text(before_text)
         for marker in body_markers
     ):
+        _step_log(step, "input_not_dispatched", reason="body_mismatch")
         raise InstallerFlowError("OCR dialog body no longer matches the resolved installer step")
-    before_fingerprint = _page_fingerprint(before_text)
-    _step_log(
-        step, "dialog_detected", window_title=before_title,
-        ocr_title_line=before_first_line, ocr_button_line=before_last_line,
-        screen_fingerprint=before_fingerprint,
-    )
     if window_title.casefold() not in before_title.casefold():
-        _step_log(step, "wrong_dialog", expected=window_title, actual=before_title)
+        _step_log(step, "input_not_dispatched", reason="unexpected_window")
         raise InstallerFlowError("active window is not the expected installer dialog")
 
-    _step_log(step, "button_search_started", accepted_names=button_names)
-    try:
-        clicked = desktop.click_named_button(
-            window_title=window_title,
-            button_names=button_names,
-            fallback_ratio=fallback_position,
-            fallback_button_name=fallback_button_name,
-            fallback_key=fallback_key,
-            prefer_bottommost=prefer_bottommost,
-        )
-    except DesktopError as exc:
-        _step_log(step, "button_not_found_or_click_failed", window_title=before_title, error=str(exc))
-        raise
-
-    _step_log(
-        step, "button_clicked",
-        window_title=clicked["window_title"],
-        button_name=clicked["button_name"],
-        confidence=clicked["confidence"],
+    _step_log(step, "button_search_started", window_kind=installer_window_kind(before_title))
+    clicked = desktop.click_named_button(
+        window_title=window_title,
+        button_names=button_names,
+        fallback_ratio=fallback_position,
+        fallback_button_name=fallback_button_name,
+        fallback_key=fallback_key,
+        prefer_bottommost=prefer_bottommost,
+        installer_step=step,
     )
     deadline = time.monotonic() + transition_timeout
     stable_state = None
     stable_observations = 0
-    last_title = before_title
-    last_fingerprint = before_fingerprint
+    last_window_kind = installer_window_kind(before_title)
+    last_observation = "not_sampled"
+    focus_changed = False
+    sample_count = 0
     while time.monotonic() < deadline:
         time.sleep(min(0.75, max(0.0, deadline - time.monotonic())))
+        sample_count += 1
+        last_observation = "window_unavailable"
         try:
             after_window = desktop.active_window()
             after_title = str(after_window.get("title", ""))
+            last_window_kind = installer_window_kind(after_title)
+            focus_changed |= after_window.get("id") != before_window.get("id")
+            last_observation = "ocr_unreadable"
             after_text = _screen_text(desktop)
         except (DesktopError, InstallerFlowError):
             stable_state = None
@@ -340,8 +347,6 @@ def click_and_confirm(
             )
             if after_dialog is not None:
                 after_step = str(after_dialog["step"])
-        last_title = after_title
-        last_fingerprint = after_fingerprint
         # OCR text can vary between passes on the same page. A changed text
         # hash alone is not evidence that the click advanced the wizard.
         # For the same setup window, require OCR to resolve a different known
@@ -349,6 +354,12 @@ def click_and_confirm(
         changed = after_title.strip().casefold() != before_title.strip().casefold() or (
             after_step is not None and after_step != step
         )
+        if after_step is not None:
+            last_observation = "same_step" if after_step == step else "known_next_step"
+        elif changed:
+            last_observation = "changed_title_unmapped"
+        else:
+            last_observation = "same_title_unmapped"
         state = (after_title.strip().casefold(), after_step or after_fingerprint)
         if changed and state == stable_state:
             stable_observations += 1
@@ -360,13 +371,10 @@ def click_and_confirm(
             stable_observations = 0
         if stable_observations >= 2:
             _step_log(
-                step, "next_dialog_observed",
-                previous_title=before_title,
-                next_title=after_title,
-                previous_fingerprint=before_fingerprint,
-                next_fingerprint=after_fingerprint,
-                next_step=after_step,
-                stable_observations=stable_observations,
+                step, "transition_observed", observation=last_observation,
+                window_kind=last_window_kind, next_step=after_step,
+                stable_count=stable_observations, sample_count=sample_count,
+                focus_changed=focus_changed, click_dispatched=True,
             )
             return {
                 **clicked,
@@ -377,11 +385,10 @@ def click_and_confirm(
             }
 
     _step_log(
-        step, "next_dialog_not_observed",
-        window_title=last_title,
-        screen_fingerprint=last_fingerprint,
-        timeout_seconds=transition_timeout,
-        click_dispatched=True,
+        step, "transition_timeout", observation=last_observation,
+        window_kind=last_window_kind, stable_count=stable_observations,
+        sample_count=sample_count, focus_changed=focus_changed,
+        timeout_seconds=transition_timeout, click_dispatched=True,
     )
     raise InstallerFlowError(
         "button click was sent, but a readable next installer screen was not confirmed; inspect the current screen before retrying",
@@ -403,6 +410,7 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
         window = desktop.active_window()
         title = str(window.get("title", ""))
         if "wine mono" not in title.casefold():
+            _step_log(step, "input_not_dispatched", reason="unexpected_window")
             raise InstallerFlowError("active window is not the Wine Mono installer")
 
         screen_text = _screen_text(desktop, language="eng")
@@ -416,7 +424,6 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
         _step_log(
             step,
             "dialog_recognized",
-            window_title=title,
             ocr_text_found=bool(screen_text),
             wine_mono_body_found=body_recognized,
         )
@@ -427,15 +434,7 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
             ocr_language="eng",
             fallback_ratio=(0.86, 0.88),
             fallback_button_name="Install (Wine Mono dialog mouse fallback)",
-        )
-        _step_log(
-            step,
-            "install_click_dispatched",
-            button_name=result["button_name"],
-            ocr_confidence=result["confidence"],
-            x=result["x"],
-            y=result["y"],
-            used_position_fallback="fallback" in str(result["button_name"]).casefold(),
+            installer_step=step,
         )
         return {
             **result,
@@ -488,32 +487,27 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
         window, screen_text, lines = _recognized_dialog_lines(desktop)
         title = str(window.get("title", ""))
         if not lines:
-            _step_log("kakao_installer", "ocr_lines_missing", window_title=title)
+            _step_log("kakao_installer", "input_not_dispatched", reason="no_readable_lines")
             raise InstallerFlowError("installer dialog OCR returned no readable lines")
         first_line = lines[0]
         last_line = lines[-1]
         fingerprint = _page_fingerprint(screen_text)
-        observation_details: dict[str, object] = {
-            "window_title": title,
-            "ocr_title_line": first_line,
-            "ocr_button_line": last_line,
-            "screen_fingerprint": fingerprint,
-        }
+        window_kind = installer_window_kind(title)
         if not is_installer_window(title):
+            _step_log("kakao_installer", "input_not_dispatched", reason="unexpected_window", window_kind=window_kind)
             raise InstallerFlowError("active window is not an installer dialog")
-        _step_log("kakao_installer", "dialog_observed", **observation_details)
         dialog = _resolve_installer_dialog(title, first_line, last_line, screen_text)
         if dialog is None:
             _step_log(
-                "kakao_installer", "unmapped_dialog", window_title=title,
-                ocr_title_line=first_line, ocr_button_line=last_line,
-                screen_fingerprint=fingerprint,
+                "kakao_installer", "input_not_dispatched",
+                reason="unmapped_dialog", window_kind=window_kind, line_count=len(lines),
             )
             raise InstallerFlowError("OCR title line and final button line do not match a known installer step")
 
         step = str(dialog["step"])
-        _step_log("kakao_installer", "step_resolved", window_title=title, resolved_step=step)
+        _step_log(step, "step_resolved", window_kind=window_kind, line_count=len(lines))
         if dialog.get("wait"):
+            _step_log(step, "input_not_dispatched", reason="wait_for_installation")
             return {
                 "action": "waiting",
                 "step": step,
@@ -527,8 +521,10 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
 
         if dialog.get("select_korean") and "한국어" not in _compact_text(screen_text):
             if "selectalanguage" not in _compact_text(screen_text):
+                _step_log(step, "input_not_dispatched", reason="language_prompt_unmapped")
                 raise InstallerFlowError("installer language prompt was not recognized")
             if desktop.active_window() != window:
+                _step_log(step, "input_not_dispatched", reason="focus_changed")
                 raise InstallerFlowError("installer language window lost focus")
             geometry = desktop.window_geometry(int(window["id"]))
             desktop.click(
@@ -538,8 +534,10 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             desktop.press("Home")
             desktop.press("Down")
             desktop.press("Return")
+            _step_log(step, "language_selection_dispatched")
             screen_text = _screen_text(desktop)
             if "한국어" not in _compact_text(screen_text):
+                _step_log(step, "language_selection_unconfirmed")
                 raise InstallerFlowError("Korean language selection could not be confirmed")
 
         result = click_and_confirm(
