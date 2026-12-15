@@ -19,8 +19,9 @@ from fastapi.responses import FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, UUID4
 
+from app import reinstall
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -66,7 +67,7 @@ INSTALL_MODE_FILE = Path("/data/wine/.kakao-install-mode")
 WINE_TRACE_LOG_FILE = Path("/tmp/kakao-wineboot.log")
 WINE_TRACE_PREFIX = Path("/tmp/kakao-wineboot.strace")
 WINE_TRACE_ACTIVE_STATES = {"initializing"}
-INSTALL_MODES = {"auto", "install_required", "install_requested", "wine_requested", "wine_ready", "kakao_requested", "installing", "install_failed", "installed"}
+INSTALL_MODES = {"auto", "install_required", "install_requested", "wine_requested", "wine_ready", "kakao_requested", "installing", "install_failed", "installed", "reinstalling"}
 INSTALL_STAGES = {
     "wine_initialization": (1, "Wine 초기화"),
     "wine_dependencies": (2, "Wine 의존성 설치"),
@@ -81,6 +82,8 @@ INSTALL_STAGES = {
     "failed_wine_dependencies": (2, "Wine 의존성 설치 실패"),
     "failed_installer_download": (4, "카카오톡 설치 파일 다운로드 실패"),
     "failed_kakao_installation": (5, "카카오톡 설치 실패"),
+    "reinstall_stopping": (4, "기존 카카오톡 종료 및 설치 파일 준비"),
+    "reinstall_recovery_required": (5, "재설치 중단 · 기존 설치 파일 보관 중"),
 }
 VALID_STATES = {"starting", "initializing", "installing_dependencies", "wine_ready", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed", "install_required"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
@@ -91,6 +94,7 @@ applied_revision: str | None = None
 restart_pending = False
 started_at = time.monotonic()
 installer_automation_task: asyncio.Task | None = None
+reinstall_task: asyncio.Task | None = None
 
 
 class DesktopRequest(BaseModel):
@@ -101,6 +105,12 @@ class DesktopRequest(BaseModel):
 class WineDataResetRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal["DELETE_WINE_DATA"]
+
+
+class ReinstallRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm: Literal["REINSTALL_KAKAO"]
+    request_id: UUID4
 
 
 class ScreenButtonClickRequest(BaseModel):
@@ -135,12 +145,14 @@ def authorize_viewer_session(authorization: str | None) -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global applied_revision, installer_automation_task
+    global applied_revision, installer_automation_task, reinstall_task
     try:
         applied_revision = load_settings()["revision"]
     except (OSError, InvalidSettings):
         applied_revision = None
     installer_automation_task = asyncio.create_task(server_installer_automation())
+    if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1" and reinstall_in_progress():
+        reinstall_task = asyncio.create_task(run_kakao_reinstall(recovery=True))
 
 
 @app.on_event("shutdown")
@@ -356,6 +368,8 @@ async def desktop_update(body: DesktopRequest, authorization: str | None = Heade
     authorize(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if reinstall_in_progress():
+        raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if restart_pending:
         raise HTTPException(status_code=409, detail={"code": "restart_pending"})
     try:
@@ -377,6 +391,8 @@ async def delete_wine_data(
     authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if reinstall_in_progress():
+        raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if restart_pending:
         raise HTTPException(status_code=409, detail={"code": "restart_pending"})
     restart_pending = True
@@ -414,6 +430,8 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
     authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if reinstall_in_progress():
+        raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if restart_pending:
         raise HTTPException(status_code=409, detail={"code": "restart_pending"})
     if read_install_mode() not in {"install_required", "install_failed"}:
@@ -443,6 +461,8 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
 def start_kakao_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Continue with KakaoTalk only after Wine is ready."""
     authorize_viewer_session(authorization)
+    if reinstall_in_progress():
+        raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if read_install_mode() != "wine_ready":
         raise HTTPException(
             status_code=409,
@@ -453,6 +473,91 @@ def start_kakao_install(authorization: str | None = Header(default=None)) -> dic
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
     return {"accepted": True, "operation": "kakao_install", "restart_pending": False}
+
+
+def reinstall_status() -> dict | None:
+    try:
+        return reinstall.instance().status()
+    except (OSError, reinstall.ReinstallError):
+        return {"status": "recovery_required", "reason": "invalid_reinstall_journal"}
+
+
+def reinstall_in_progress() -> bool:
+    value = reinstall_status()
+    return bool(value and value["status"] in reinstall.ACTIVE | {"recovery_required"})
+
+
+def update_reinstall_status(phase: str) -> None:
+    mode, stage, state = {
+        "stopping": ("reinstalling", "reinstall_stopping", "installing"),
+        "installing": ("reinstalling", "kakao_installation", "installing"),
+        "installed": ("installed", "complete", "process_exited"),
+        "recovery_required": ("install_failed", "reinstall_recovery_required", "install_failed"),
+    }[phase]
+    write_install_mode(mode)
+    reinstall.write_atomic(INSTALL_STAGE_FILE, stage + "\n")
+    reinstall.write_atomic(STATE_FILE, state + "\n")
+
+
+async def run_kakao_reinstall(*, recovery: bool = False) -> None:
+    try:
+        executable = await asyncio.to_thread(
+            reinstall.instance().work, update_reinstall_status, recovery=recovery,
+            expect_running=not recovery and runtime_state() in {"launching", "process_running"},
+        )
+        if executable is None:
+            return
+        # The wizard can launch the verified client itself.
+        existing = await asyncio.create_subprocess_exec(
+            "xdotool", "search", "--onlyvisible", "--name", "^(KakaoTalk|카카오톡)[[:space:]]*$",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        if await existing.wait() == 0:
+            reinstall.write_atomic(STATE_FILE, "process_running\n")
+            return
+        launched = await asyncio.create_subprocess_exec(
+            "wine", str(executable),
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+        reinstall.write_atomic(STATE_FILE, "process_running\n")
+        current = reinstall_status()
+        asyncio.create_task(reap_reinstalled_client(launched, current["id"] if current else None))
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        print("KAKAO_REINSTALL event=worker_or_launch_failed", flush=True)
+
+
+async def reap_reinstalled_client(process, request_id: str | None) -> None:
+    await process.wait()
+    current = reinstall_status()
+    if current and current.get("id") == request_id and current["status"] in {"complete", "failed"}:
+        reinstall.write_atomic(STATE_FILE, "process_exited\n")
+
+
+@app.post("/v1/kakao/reinstall", status_code=202)
+async def start_kakao_reinstall(
+    body: ReinstallRequest, authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    global reinstall_task
+    authorize_viewer_session(authorization)
+    if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
+        raise HTTPException(status_code=503, detail={"code": "reinstall_not_managed"})
+    if restart_pending:
+        raise HTTPException(status_code=409, detail={"code": "restart_pending"})
+    if reinstall_task is not None and not reinstall_task.done():
+        active = reinstall_status()
+        if active and active.get("id") == str(body.request_id):
+            return {"accepted": True, "operation": "kakao_reinstall", "status": active["status"]}
+        raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
+
+    try:
+        job, queued = reinstall.instance().enqueue(str(body.request_id), read_install_mode())
+    except reinstall.ReinstallError as exc:
+        raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail={"code": "reinstall_state_unavailable"}) from exc
+    if queued:
+        reinstall_task = asyncio.create_task(run_kakao_reinstall())
+    return {"accepted": True, "operation": "kakao_reinstall", "status": job["status"]}
 
 
 def runtime_state() -> str:
@@ -470,6 +575,9 @@ def install_progress() -> dict[str, object]:
         stage = "unknown"
     step, label = INSTALL_STAGES.get(stage, (0, "단계 확인 불가"))
     install_mode = read_install_mode()
+    job = reinstall_status()
+    job_status = job["status"] if job else None
+    busy = job_status in reinstall.ACTIVE | {"recovery_required"}
     return {
         "stage": stage,
         "step": step,
@@ -477,15 +585,19 @@ def install_progress() -> dict[str, object]:
         # `installed` is written only after the persistent Wine prefix contains
         # a validated bin/KakaoTalkUI.exe or legacy KakaoTalk.exe.
         "install_mode": install_mode,
-        "success": install_mode == "installed",
-        "result": "success" if install_mode == "installed" else "failed" if install_mode == "install_failed" else "pending",
+        "success": install_mode == "installed" and not busy,
+        "reinstall_available": install_mode == "installed" and not busy and not restart_pending,
+        "reinstall_status": job_status,
+        "reinstall_reason": job.get("reason") if job else None,
+        "result": ("failed" if job_status == "recovery_required" else "pending" if busy else
+                   "success" if install_mode == "installed" else "failed" if install_mode == "install_failed" else "pending"),
         "steps_total": 6,
         "phase": "wine" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "kakao",
         "phase_label": "Wine 환경 준비" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "카카오톡 설치",
         "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies"},
-        "wine_install_available": read_install_mode() in {"install_required", "install_failed"},
-        "kakao_install_available": read_install_mode() == "wine_ready",
-        "install_available": read_install_mode() in {"install_required", "install_failed"},
+        "wine_install_available": not busy and install_mode in {"install_required", "install_failed"},
+        "kakao_install_available": not busy and install_mode == "wine_ready",
+        "install_available": not busy and install_mode in {"install_required", "install_failed"},
     }
 
 

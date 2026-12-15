@@ -164,6 +164,11 @@ if command -v dbus-launch >/dev/null 2>&1 && command -v fcitx5 >/dev/null 2>&1; 
 else
   echo "Fcitx 5 or dbus-launch is unavailable; Korean IME support is disabled." >&2
 fi
+# Capture pending intent before HTTP starts; the API worker owns recovery.
+reinstall_pending_at_boot=0
+if python -m app.reinstall pending; then
+  reinstall_pending_at_boot=1
+fi
 # Start HTTP before Wine installation completes so failures remain observable.
 uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8100}" --no-access-log &
 api_pid=$!
@@ -252,8 +257,11 @@ launch_kakao() {
   wine_pid=$!
   set_state process_running
   wait "$wine_pid" || true
-  set_state process_exited
-  set_install_stage complete
+  # A reinstall worker can stop this client while starting a new wizard.
+  if [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" = installed ]; then
+    set_state process_exited
+    set_install_stage complete
+  fi
 }
 
 bootstrap_wine() {
@@ -548,8 +556,10 @@ PY
 # prefix or explicit install request may install KakaoTalk; a prior failed,
 # interrupted, or completed attempt is not retried just because the service
 # restarted. Browser sessions are only used to view the desktop.
-bootstrap_wine &
-bootstrap_pid=$!
+if [ "$reinstall_pending_at_boot" -eq 0 ]; then
+  bootstrap_wine &
+  bootstrap_pid=$!
+fi
 
 while kill -0 "$api_pid" 2>/dev/null; do
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then

@@ -41,7 +41,11 @@
     .screen-message[hidden] { display: none; }
     #ocr-highlight { display:none; position:absolute; z-index:3; box-sizing:border-box; border:2px solid #00ffff; pointer-events:none; }
     .capture-dialog { width:min(96vw, 1280px); max-width:96vw; max-height:94vh; padding:12px; border:1px solid #47536c; border-radius:14px; background:#171c28; color:#eef2ff; }
-    .capture-dialog::backdrop { background:#000b; }
+    .capture-dialog::backdrop, .reinstall-dialog::backdrop { background:#000b; }
+    .reinstall-dialog { width:min(420px, calc(100% - 32px)); padding:20px; border:1px solid #47536c; border-radius:14px; background:#171c28; color:#eef2ff; }
+    .reinstall-dialog p { color:#cbd5e1; line-height:1.5; }
+    .reinstall-dialog form { display:flex; justify-content:flex-end; gap:8px; }
+    #confirm-reinstall { background:#7b292f; border-color:#bd6068; }
     .capture-dialog form { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
     #screen-capture-image { display:block; max-width:100%; max-height:82vh; width:auto; height:auto; margin:auto; object-fit:contain; background:#090b10; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
@@ -82,6 +86,14 @@
         <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
       </div>
     </section>
+    <dialog id="reinstall-dialog" class="reinstall-dialog" aria-labelledby="reinstall-title" aria-describedby="reinstall-description">
+      <h2 id="reinstall-title">카카오톡을 재설치할까요?</h2>
+      <p id="reinstall-description">카카오톡을 닫고 기존 프로그램을 새 설치로 교체합니다. Wine과 사용자 데이터는 지우지 않지만, 설치 후 로그인이나 PC 인증이 다시 필요할 수 있습니다.</p>
+      <form method="dialog">
+        <button value="cancel" autofocus>취소</button>
+        <button id="confirm-reinstall" value="confirm">재설치</button>
+      </form>
+    </dialog>
     <section class="card" aria-label="카카오톡 계정 로그인">
       <form class="control-row account-login" id="kakao-login-form">
         <strong class="row-title">카카오톡 로그인</strong>
@@ -135,6 +147,7 @@
     const viewerLoginButton = document.getElementById("viewer-login-button");
     const installButton = document.getElementById("install-button");
     const installationStatus = document.getElementById("installation-status");
+    const reinstallDialog = document.getElementById("reinstall-dialog");
     const kakaoLoginButton = document.getElementById("kakao-login-button");
     const kakaoAccountInput = document.getElementById("kakao-account");
     const kakaoPasswordInput = document.getElementById("kakao-password");
@@ -158,6 +171,8 @@
     let expiryTimer = null;
     let screenCaptureUrl = null;
     let installation = null;
+    let installRequestPending = false;
+    let reinstallRequestId = null;
 
     function status(kind, label) { statusNode.dataset.kind = kind; statusNode.textContent = label; }
     function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
@@ -171,7 +186,7 @@
       screenCaptureButton.disabled = false;
       screenRefreshButton.disabled = false;
       kakaoLoginButton.disabled = false;
-      installButton.disabled = !(installation?.wine_install_available || installation?.kakao_install_available);
+      renderInstallation(installation);
       clearTimeout(expiryTimer);
       expiryTimer = setTimeout(expireSession, Math.max(0, expiresAt * 1000 - Date.now()));
       connectViewer();
@@ -188,6 +203,7 @@
       screenCaptureButton.disabled = true;
       screenRefreshButton.disabled = true;
       installButton.disabled = true;
+      if (reinstallDialog.open) { reinstallDialog.returnValue = "cancel"; reinstallDialog.close(); }
       clickButton.disabled = true;
       if (screenCaptureDialog.open) screenCaptureDialog.close();
       if (screenCaptureUrl) { URL.revokeObjectURL(screenCaptureUrl); screenCaptureUrl = null; }
@@ -237,16 +253,31 @@
     }
     function renderInstallation(value) {
       installation = value || null;
+      const reinstallStatus = installation?.reinstall_status;
+      const busy = ["queued", "staged", "installing"].includes(reinstallStatus);
+      const installed = installation?.success || installation?.result === "success";
       const failed = installation?.result === "failed" || installation?.install_mode === "install_failed";
       if (!installation) installationStatus.textContent = "상태: 확인 불가";
-      else if (installation.success || installation.result === "success") installationStatus.textContent = "상태: 설치 완료";
-      else if (failed) installationStatus.textContent = "상태: 설치 실패 · 재설치 가능";
+      else if (busy) {
+        installationStatus.textContent = reinstallStatus === "installing"
+          ? "상태: 카카오톡 재설치 중" : "상태: 카카오톡 재설치 준비 중";
+      } else if (reinstallStatus === "recovery_required") {
+        installationStatus.textContent = "상태: 재설치 중단 · 기존 설치 파일 보관 중";
+      } else if (installed) {
+        installationStatus.textContent = reinstallStatus === "failed"
+          ? installation?.reinstall_reason === "client_identity_unverified"
+            ? "상태: 재설치 중단 · 실행 중인 카카오톡 확인 불가 · 이전 설치 유지"
+            : "상태: 재설치 실패 · 이전 설치 유지"
+          : "상태: 설치 완료";
+      } else if (failed) installationStatus.textContent = "상태: 설치 실패 · 재시도 가능";
       else {
         const progress = installation.step ? ` (${installation.step}/${installation.steps_total || 6})` : "";
         installationStatus.textContent = `상태: ${installation.label || "설치 대기"}${progress}`;
       }
-      installButton.textContent = failed ? "재설치" : "설치";
-      installButton.disabled = !token || !(installation?.wine_install_available || installation?.kakao_install_available);
+      installButton.textContent = installed || busy ? "재설치" : failed ? "다시 설치" : "설치";
+      installButton.disabled = !token || installRequestPending || busy || !(
+        installation?.reinstall_available || installation?.wine_install_available || installation?.kakao_install_available
+      );
     }
     function updateOcrHighlight(word) {
       const size = latestOcr?.screen;
@@ -363,20 +394,50 @@
       }
     });
     installButton.addEventListener("click", async () => {
-      if (!token || !installation) return;
+      if (!token || !installation || installRequestPending) return;
+      if (installation.reinstall_available) {
+        reinstallDialog.returnValue = "cancel";
+        if (!reinstallDialog.open) reinstallDialog.showModal();
+        return;
+      }
+      const endpoint = installation.wine_install_available ? "/v1/wine/install" : "/v1/kakao/install";
+      if (installation.wine_install_available || installation.kakao_install_available) await requestInstall(endpoint);
+    });
+    reinstallDialog.addEventListener("close", async () => {
+      if (reinstallDialog.returnValue !== "confirm" || !token || !installation?.reinstall_available || installRequestPending) return;
+      reinstallRequestId ||= crypto.randomUUID();
+      await requestInstall("/v1/kakao/reinstall", {confirm:"REINSTALL_KAKAO", request_id:reinstallRequestId});
+    });
+    async function requestInstall(endpoint, body) {
+      installRequestPending = true;
       installButton.disabled = true;
-      installationStatus.textContent = "상태: 설치 요청 중";
+      installationStatus.textContent = body ? "상태: 재설치 요청 중" : "상태: 설치 요청 중";
       try {
-        const endpoint = installation.wine_install_available ? "/v1/wine/install" : "/v1/kakao/install";
-        await api(endpoint, {method:"POST"});
-        installationStatus.textContent = "상태: 요청 전달됨 · 서버 준비 중";
-        status("wait", "설치 요청 전달됨");
+        const result = await api(endpoint, body
+          ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)}
+          : {method:"POST"});
+        if (body) {
+          reinstallRequestId = null;
+          renderInstallation({...installation, reinstall_status:result.status});
+        }
+        status("wait", body ? "재설치 요청 전달됨" : "설치 요청 전달됨");
         setTimeout(refreshStatus, 1200);
       } catch (error) {
-        installationStatus.textContent = "상태: " + error.message;
-        installButton.disabled = false;
+        if (error.code) reinstallRequestId = null;
+        const messages = {
+          unsupported_package_path: "표준 설치 경로의 카카오톡을 확인하지 못했습니다. 기존 데이터는 변경하지 않았습니다.",
+          reinstall_busy: "이미 재설치가 진행 중이거나 복구가 필요합니다.",
+          reinstall_not_available: "설치 완료 상태에서만 재설치할 수 있습니다.",
+          retained_packages_require_review: "이전 재설치에서 보관한 파일의 확인이 필요합니다. 설치와 사용자 데이터는 변경하지 않았습니다."
+        };
+        installationStatus.textContent = "상태: " + (messages[error.code] || error.message);
+      } finally {
+        installRequestPending = false;
+        installButton.disabled = !token || ["queued","staged","installing"].includes(installation?.reinstall_status) || !(
+          installation?.reinstall_available || installation?.wine_install_available || installation?.kakao_install_available
+        );
       }
-    });
+    }
     screenCaptureButton.addEventListener("click", async () => {
       screenCaptureButton.disabled = true;
       ocrNotice.textContent = "카카오톡 화면을 캡처하고 있습니다…";
