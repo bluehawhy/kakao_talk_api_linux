@@ -29,6 +29,7 @@ from app.installer_flow import (
     click_and_confirm,
     click_wine_mono_install,
     confirm_kakao_setup_warning,
+    is_installer_window,
 )
 
 
@@ -194,11 +195,9 @@ async def server_installer_automation() -> None:
             try:
                 window = await asyncio.to_thread(DesktopControl().active_window)
                 window_title = str(window.get("title", "")).strip()
-                normalized_title = window_title.casefold()
-                if "setup" not in normalized_title and "카카오톡 설치" not in normalized_title:
+                if not is_installer_window(window_title):
                     print(
-                        "Server installer automation: waiting for KakaoTalk installer window; "
-                        f"active_window={window_title!r}.",
+                        "Server installer automation: waiting for KakaoTalk installer window.",
                         flush=True,
                     )
                 else:
@@ -495,7 +494,7 @@ def install_progress() -> dict[str, object]:
         "step": step,
         "label": label,
         # `installed` is written only after the persistent Wine prefix contains
-        # a non-empty KakaoTalk.exe. Expose that verification explicitly.
+        # a validated bin/KakaoTalkUI.exe or legacy KakaoTalk.exe.
         "install_mode": install_mode,
         "success": install_mode == "installed",
         "result": "success" if install_mode == "installed" else "failed" if install_mode == "install_failed" else "pending",

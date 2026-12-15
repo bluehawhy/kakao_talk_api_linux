@@ -163,13 +163,19 @@ _INSTALLER_DIALOGS: tuple[dict[str, object], ...] = (
 )
 
 
+def is_installer_window(title: str) -> bool:
+    """Use the same title allowlist for the supervisor and dialog resolver."""
+    normalized = " ".join(title.casefold().split())
+    return any(normalized in dialog["titles"] for dialog in _INSTALLER_DIALOGS)
+
+
 def _resolve_installer_dialog(
     window_title: str,
     ocr_title_line: str,
     ocr_last_line: str,
     screen_text: str,
 ) -> dict[str, object] | None:
-    compact_window_title = _compact_text(window_title)
+    compact_window_title = " ".join(window_title.casefold().split())
     compact_last_line = _compact_text(ocr_last_line)
     compact_screen = _compact_text(screen_text)
     for dialog in _INSTALLER_DIALOGS:
@@ -180,7 +186,7 @@ def _resolve_installer_dialog(
         # installer title bars are often omitted by pixel OCR, so requiring
         # the same title to be recognized twice incorrectly rejects valid
         # dialogs (for example, "KakaoTalk Setup" with a visible OK button).
-        title_matches = any(_compact_text(alias) in compact_window_title for alias in titles)
+        title_matches = compact_window_title in titles
         button_matches = not button_markers or any(
             _compact_text(marker) in compact_last_line for marker in button_markers
         )
@@ -209,6 +215,23 @@ def _recognized_dialog_lines(
     page = next((item for item in pages if isinstance(item, dict) and item.get("psm") == selected_psm), pages[0])
     body_text = str(page.get("text", "")) if isinstance(page, dict) else ""
     title = str(active_window.get("title", "")).strip()
+    if is_installer_window(title):
+        # A text-rich profile can lose the small footer. Try complete pages
+        # from the same capture; never splice a body and button across pages.
+        matches = {}
+        for candidate in [page, *pages]:
+            if not isinstance(candidate, dict):
+                continue
+            body = str(candidate.get("text", "")).strip()
+            if not body:
+                continue
+            dialog = _resolve_installer_dialog(title, title, body.splitlines()[-1], body)
+            if dialog:
+                matches.setdefault(dialog["step"], body)
+        if len(matches) > 1:
+            raise InstallerFlowError("conflicting installer steps in one OCR capture")
+        if matches:
+            body_text = next(iter(matches.values()))
     # Keep the actual active title as a distinct first line. It comes from
     # X11 window metadata, not a fabricated OCR word/coordinate, so button
     # clicks still rely only on text detected from the screenshot.
@@ -239,6 +262,8 @@ def click_and_confirm(
         raise InstallerFlowError("installer dialog OCR returned no readable lines")
     before_first_line = before_lines[0]
     before_last_line = before_lines[-1]
+    if title_first_line_markers and not is_installer_window(before_title):
+        raise InstallerFlowError("active window is no longer an installer dialog")
     if title_first_line_markers and not any(
         _compact_text(marker) in _compact_text(before_first_line)
         for marker in title_first_line_markers
@@ -321,10 +346,10 @@ def click_and_confirm(
         # hash alone is not evidence that the click advanced the wizard.
         # For the same setup window, require OCR to resolve a different known
         # installer step; a changed window title is also a real transition.
-        changed = after_title != before_title or (
+        changed = after_title.strip().casefold() != before_title.strip().casefold() or (
             after_step is not None and after_step != step
         )
-        state = (after_title, after_step or after_fingerprint)
+        state = (after_title.strip().casefold(), after_step or after_fingerprint)
         if changed and state == stable_state:
             stable_observations += 1
         elif changed:
@@ -474,20 +499,8 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             "ocr_button_line": last_line,
             "screen_fingerprint": fingerprint,
         }
-        normalized_screen = _compact_text(screen_text)
-        if any(name in _compact_text(title) for name in ("kakaotalk", "카카오톡")) and "setup" not in title.casefold():
-            observation_details["login_label_presence"] = {
-                "account": "카카오계정" in normalized_screen,
-                "email_and_phone_hint": "이메일" in normalized_screen and "전화번호" in normalized_screen,
-                "password": "비밀번호" in normalized_screen,
-                "login": "로그인" in normalized_screen,
-                "or": "또는" in normalized_screen,
-                "qr_login": "코드로그인" in normalized_screen,
-                "auto_login": "자동로그인" in normalized_screen,
-                "find_account": "계정찾기" in normalized_screen,
-                "reset_password": "비밀번호재설정" in normalized_screen,
-                "talk_logo": "talk" in normalized_screen,
-            }
+        if not is_installer_window(title):
+            raise InstallerFlowError("active window is not an installer dialog")
         _step_log("kakao_installer", "dialog_observed", **observation_details)
         dialog = _resolve_installer_dialog(title, first_line, last_line, screen_text)
         if dialog is None:
@@ -512,7 +525,11 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "transition_verified": True,
             }
 
-        if dialog.get("select_korean") and "한국어" not in screen_text:
+        if dialog.get("select_korean") and "한국어" not in _compact_text(screen_text):
+            if "selectalanguage" not in _compact_text(screen_text):
+                raise InstallerFlowError("installer language prompt was not recognized")
+            if desktop.active_window() != window:
+                raise InstallerFlowError("installer language window lost focus")
             geometry = desktop.window_geometry(int(window["id"]))
             desktop.click(
                 geometry["x"] + geometry["width"] // 2,
@@ -522,7 +539,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             desktop.press("Down")
             desktop.press("Return")
             screen_text = _screen_text(desktop)
-            if "한국어" not in screen_text:
+            if "한국어" not in _compact_text(screen_text):
                 raise InstallerFlowError("Korean language selection could not be confirmed")
 
         result = click_and_confirm(

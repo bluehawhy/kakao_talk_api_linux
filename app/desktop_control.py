@@ -348,6 +348,10 @@ class DesktopControl:
                             continue
                     candidates.append((confidence, center_x, center_y, width, height, text))
 
+            # OCR may take several seconds. Never send a click or Return to a
+            # different window if the wizard lost focus during recognition.
+            if self.active_window() != window:
+                raise DesktopError("active window changed during button recognition")
             if not candidates:
                 if fallback_key is not None:
                     self.press(fallback_key)

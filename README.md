@@ -18,6 +18,12 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 
 각 Function은 서로 호출할 수 있도록 프로젝트 내부 네트워크 별칭을 사용합니다. BlueWaiKiki Dashboard에서 Function 네트워크 별칭 지원이 적용된 뒤 다음 이름을 설정해야 합니다: `fn-api`, `fn-kakao-viewer`, `fn-kakao-desktop`.
 
+## 설치 완료 판정
+
+`kakao-desktop`은 Wine의 C: 드라이브에서 신버전 `bin/KakaoTalkUI.exe`를 먼저 찾고, 없으면 구버전 `KakaoTalk.exe`를 확인합니다. 설치 마법사 종료 코드나 창 제목만으로 성공을 판단하지 않습니다. 이전에 실행 파일을 찾지 못해 실패로 표시됐더라도, 영구 볼륨에 유효한 실행 파일이 남아 있으면 다음 시작 때 재설치 없이 사용합니다. Wine과 의존성이 준비돼 있으면 초기화 단계도 건너뜁니다. 시작 시 Wine 데이터는 자동 삭제하지 않으며, 초기화는 명시적으로 확인한 삭제 요청으로만 수행합니다. 설치 성공은 로그인 성공과 별개입니다.
+
+회귀 테스트: `python -m unittest discover -s tests` (Linux, GNU find). 임시 디렉터리와 모의 Wine·창 조회를 사용하며 실제 설치나 로그인은 하지 않습니다.
+
 ## 목표
 
 - 카카오톡, 가상 화면(Viewer), API를 각각 독립된 Docker Function으로 실행합니다. Wine/Xvfb는 카카오톡 Function, noVNC/VNC는 Viewer Function에서 실행합니다.

@@ -477,9 +477,17 @@ def _kakao_yellow_ratio(rgb):
 
 
 
+def _is_kakao_client_window(title: str) -> bool:
+    title = title.casefold()
+    return (
+        any(name in title for name in ("kakao", "카카오"))
+        and "setup" not in title and "설치" not in title
+    )
+
+
 def _is_kakao_friends_screen(title, pages):
     """Detect the friends view using its characteristic section headings."""
-    if not any(name in title for name in ("kakao", "카카오")) or "setup" in title:
+    if not _is_kakao_client_window(title):
         return False
     text = re.sub(
         r"[^0-9a-z가-힣]", "",
@@ -690,10 +698,7 @@ def recognize_dialog(rgb, *, origin, language, window_title=""):
     if not pages:
         raise ValueError("no Tesseract profile completed")
     title = window_title.casefold()
-    kakao_window = (
-        any(name in title for name in ("kakao", "카카오"))
-        and "setup" not in title
-    )
+    kakao_window = _is_kakao_client_window(title)
     kakao_screen_text = " ".join(
         str(page.get("text", "")) for page in pages if isinstance(page, dict)
     )

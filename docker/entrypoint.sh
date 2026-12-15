@@ -44,8 +44,40 @@ set_install_mode() {
   printf '%s\n' "$1" > "${INSTALL_MODE}.tmp"
   mv "${INSTALL_MODE}.tmp" "$INSTALL_MODE"
 }
-find_kakao_executable() {
-  find "$WINEPREFIX/drive_c" -iname 'KakaoTalk.exe' -print -quit 2>/dev/null || true
+wine_prefix_ready() {
+  [ -s "$WINEPREFIX/system.reg" ] && [ -f "$WINEPREFIX/.kakao-dependencies-ready" ] || return 1
+  for arch in system32 syswow64; do
+    for dll in kernel32.dll ntdll.dll; do
+      [ -s "$WINEPREFIX/drive_c/windows/$arch/$dll" ] || return 1
+    done
+  done
+}
+
+find_kakao_executable() (
+  drive="$WINEPREFIX/drive_c"
+  [ -d "$drive" ] && [ ! -L "$drive" ] || return 0
+  # The Qt client is installed as bin/KakaoTalkUI.exe. Prefer it over
+  # legacy clients, even when an upgrade left both executables behind.
+  # Check the Windows MZ header before accepting a candidate. GNU
+  # find -P never follows Wine's links to the host (including user folders).
+  for pattern in '*/bin/KakaoTalkUI.exe' '*/KakaoTalk.exe'; do
+    match=$(find -P "$drive" -xdev -maxdepth 12 -ipath "$pattern" \
+      \( -ipath "$drive/Program Files/*" -o -ipath "$drive/Program Files (x86)/*" \
+         -o \( -ipath "$drive/users/*/AppData/Local/*" ! -ipath '*/Local/Temp/*' \) \
+         -o \( ! -ipath "$drive/users/*" ! -ipath "$drive/windows/*" \
+                \( -ipath '*/Kakao/*' -o -ipath '*/KakaoTalk/*' \) \) \) \
+      -type f -size +0c -exec sh -c 'test "$(head -c 2 -- "$1")" = MZ' sh {} \; \
+      -print -quit 2>/dev/null || true)
+    if [ -n "$match" ]; then
+      printf '%s\n' "$match"
+      return 0
+    fi
+  done
+)
+
+kakao_client_visible() {
+  # "KakaoTalk Setup" / "카카오톡 설치" are not the running client.
+  xdotool search --onlyvisible --name '^[[:space:]]*(KakaoTalk|카카오톡)[[:space:]]*$' >/dev/null 2>&1
 }
 cleanup() {
   for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
@@ -201,6 +233,29 @@ if seen == 0:
 PY
 }
 
+launch_kakao() {
+  exe="$1"
+  set_install_mode installed
+  executable_size=$(wc -c < "$exe" | tr -d '[:space:]')
+  echo "KAKAO_INSTALL_RESULT=success executable=${exe##*/} bytes=$executable_size installer_exit=${installer_status:-not_run}"
+  echo "KakaoTalk executable confirmed as a non-empty file in the Wine prefix."
+  if kakao_client_visible; then
+    echo "KakaoTalk window is already open; skipping a duplicate launch."
+    set_state process_running
+    set_install_stage complete
+    return
+  fi
+  echo "Launching KakaoTalk from its confirmed Wine path."
+  set_install_stage launching
+  set_state launching
+  wine "$exe" &
+  wine_pid=$!
+  set_state process_running
+  wait "$wine_pid" || true
+  set_state process_exited
+  set_install_stage complete
+}
+
 bootstrap_wine() {
   # Capture the persisted install intent before startup changes the mode.
   startup_install_mode=auto
@@ -212,41 +267,21 @@ bootstrap_wine() {
     *) startup_install_mode=auto ;;
   esac
   echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Persistent KakaoTalk install mode at startup: $startup_install_mode."
-  prefix_windows="$WINEPREFIX/drive_c/windows"
-  prefix_system32="$prefix_windows/system32"
-  prefix_syswow64="$prefix_windows/syswow64"
-  kakao_exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-  candidate_exe=$(find_kakao_executable)
-  # Wine installers can leave KakaoTalk.exe as a symlink or outside the
-  # default install directory. Accept it when the target resolves to a file.
-  if [ -n "$candidate_exe" ] && [ -s "$candidate_exe" ]; then
-    kakao_exe="$candidate_exe"
+  # A desktop image update is not an install/reset request. Reuse the
+  # verified prefix even after a false "install_failed" on an older image.
+  exe=$(find_kakao_executable)
+  if [ -s "$exe" ] && wine_prefix_ready; then
+    echo 'Reusing the existing Wine prefix and KakaoTalk client.'
+    launch_kakao "$exe"
+    return
   fi
-  if [ "$WINEPREFIX" = "/data/wine/wine64" ] && [ ! -s "$kakao_exe" ]; then
-    prefix_has_metadata=0
-    if [ -f "$WINEPREFIX/system.reg" ] || [ -f "$WINEPREFIX/user.reg" ] || [ -f "$WINEPREFIX/userdef.reg" ]; then
-      prefix_has_metadata=1
-    fi
-    prefix_incomplete=0
-    if [ "$prefix_has_metadata" -eq 1 ]; then
-      for required_dll in \
-        "$prefix_system32/kernel32.dll" \
-        "$prefix_system32/ntdll.dll" \
-        "$prefix_syswow64/kernel32.dll" \
-        "$prefix_syswow64/ntdll.dll"; do
-        if [ ! -e "$required_dll" ]; then
-          prefix_incomplete=1
-          break
-        fi
-      done
-    fi
-    if [ "$prefix_incomplete" -eq 1 ]; then
-      echo "$(date '+%Y-%m-%dT%H:%M:%S%z') Detected incomplete Wine prefix: registry metadata exists but required Windows DLLs are missing; KakaoTalk is not installed."
-      echo 'Removing only the incomplete Wine prefix before a clean initialization retry.'
-      rm -rf -- "$WINEPREFIX"
-      mkdir -p "$WINEPREFIX"
-    fi
+
+  # Repair missing Wine files in place. Never delete the persistent prefix
+  # here; only the authenticated DELETE_WINE_DATA operation may reset it.
+  if [ "$startup_install_mode" = auto ] && [ -f "$WINEPREFIX/system.reg" ]; then
+    startup_install_mode=existing_prefix
   fi
+  prefix_syswow64="$WINEPREFIX/drive_c/windows/syswow64"
   # Wine 11 prefix bootstrap can time out if the Z: drive is not the
   # filesystem root. Set it explicitly before wineboot creates its devices.
   prefix_dosdevices="$WINEPREFIX/dosdevices"
@@ -420,19 +455,15 @@ PY
     set_install_stage wine_ready
     set_install_mode wine_ready
     echo 'Wine environment is ready; checking the persistent prefix for KakaoTalk.'
-    exe="$WINEPREFIX/drive_c/Program Files/Kakao/KakaoTalk/KakaoTalk.exe"
-    candidate_exe=$(find_kakao_executable)
-    if [ -n "$candidate_exe" ] && [ -s "$candidate_exe" ]; then
-      exe="$candidate_exe"
-    fi
+    exe=$(find_kakao_executable)
     if [ ! -s "$exe" ]; then
       case "$startup_install_mode" in
-        wine_ready|installing|install_failed|installed)
+        existing_prefix|wine_ready|installing|install_failed|installed)
           set_install_mode install_failed
           set_state install_failed
           set_install_stage failed_kakao_installation
           echo "KAKAO_INSTALL_RESULT=failed reason=executable_missing startup_mode=$startup_install_mode retry_suppressed=1" >&2
-          echo "KakaoTalk.exe is missing after a previous '$startup_install_mode' state. Suppressing automatic installer retry on service restart; use the explicit reinstall action to try again." >&2
+          echo "No valid bin/KakaoTalkUI.exe or KakaoTalk.exe found after a previous '$startup_install_mode' state. Suppressing automatic installer retry on service restart; use the explicit reinstall action to try again." >&2
           return
           ;;
       esac
@@ -478,45 +509,25 @@ PY
       fi
       echo "KakaoTalk installer exited with status ${installer_status}."
       # The setup wizard may leave Wine processes alive after Finish.
-      # Poll the persisted prefix directly and stop as soon as KakaoTalk.exe appears.
-      candidate_exe=""
-      for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        candidate_exe=$(find_kakao_executable)
-        if [ -n "$candidate_exe" ] && [ -s "$candidate_exe" ]; then
-          exe="$candidate_exe"
-          echo "KakaoTalk executable found after installation at $exe."
-          break
-        fi
-        [ "$attempt" -eq 15 ] || sleep 2
+      # Include the final check at 30s, rather than stopping after 14 sleeps.
+      waited=0
+      while :; do
+        exe=$(find_kakao_executable)
+        [ ! -s "$exe" ] || break
+        [ "$waited" -lt 30 ] || break
+        sleep 2
+        waited=$((waited + 2))
       done
       if [ ! -s "$exe" ]; then
         set_install_mode install_failed
         set_state install_failed
         set_install_stage failed_kakao_installation
-        echo "KAKAO_INSTALL_RESULT=failed reason=executable_not_found installer_exit=$installer_status waited_seconds=30" >&2
-        echo "KakaoTalk.exe was not found as a non-empty file in $WINEPREFIX/drive_c after installation." >&2
+        echo "KAKAO_INSTALL_RESULT=failed reason=executable_not_found installer_exit=$installer_status waited_seconds=$waited" >&2
+        echo "No valid bin/KakaoTalkUI.exe or KakaoTalk.exe found in the Wine prefix after installation." >&2
       fi
     fi
     if [ -s "$exe" ]; then
-      set_install_mode installed
-      executable_size=$(wc -c < "$exe" | tr -d '[:space:]')
-      echo "KAKAO_INSTALL_RESULT=success executable=$exe bytes=$executable_size installer_exit=${installer_status:-not_run}"
-      echo "KakaoTalk executable confirmed as a non-empty file in the Wine prefix at $exe."
-      if xdotool search --onlyvisible --name 'KakaoTalk' >/dev/null 2>&1 || xdotool search --onlyvisible --name '카카오톡' >/dev/null 2>&1; then
-        echo "KakaoTalk window is already open; skipping a duplicate launch."
-        set_state process_running
-        set_install_stage complete
-        return
-      fi
-      echo "Launching KakaoTalk from its confirmed Wine path."
-      set_install_stage launching
-      set_state launching
-      wine "$exe" &
-      wine_pid=$!
-      set_state process_running
-      wait "$wine_pid" || true
-      set_state process_exited
-      set_install_stage complete
+      launch_kakao "$exe"
     fi
 }
 # Reconcile persistent Wine/KakaoTalk data on every container start. A blank
