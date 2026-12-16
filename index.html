@@ -82,7 +82,7 @@
     <section class="card" aria-label="카카오톡 설치">
       <div class="control-row">
         <strong class="row-title">설치</strong>
-        <button id="install-button" type="button" disabled>설치</button>
+        <button id="install-button" type="button" aria-describedby="installation-status" disabled>설치</button>
         <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
       </div>
     </section>
@@ -255,7 +255,12 @@
       installation = value || null;
       const reinstallStatus = installation?.reinstall_status;
       const busy = ["queued", "staged", "installing"].includes(reinstallStatus);
-      const installed = installation?.package_installed === true || installation?.install_mode === "installed";
+      // The label is about files on disk, not whether the login window is ready.
+      const installed = installation?.package_installed ?? (installation?.install_mode
+        ? installation.install_mode === "installed"
+        : installation?.success === true || installation?.result === "success");
+      const waitingForClient = ["launching", "reinstall_checking_window",
+        "reinstall_confirmation_required", "reinstall_launch_unconfirmed"].includes(installation?.stage);
       const failed = installation?.result === "failed" || installation?.install_mode === "install_failed";
       if (!installation) installationStatus.textContent = "상태: 확인 불가";
       else if (busy) {
@@ -263,8 +268,9 @@
           ? "상태: 카카오톡 재설치 중" : "상태: 카카오톡 재설치 준비 중";
       } else if (reinstallStatus === "recovery_required") {
         installationStatus.textContent = "상태: 재설치 중단 · 기존 설치 파일 보관 중";
-      } else if (["reinstall_checking_window", "reinstall_confirmation_required", "reinstall_launch_unconfirmed", "installed_client_stopped", "launching"].includes(installation?.stage)) {
-        installationStatus.textContent = "상태: " + installation.label;
+      } else if (waitingForClient || installation?.stage === "installed_client_stopped") {
+        installationStatus.textContent = "상태: " + (installation.label || "카카오톡 실행 확인 중");
+        if (installed && waitingForClient) installationStatus.textContent += " · 재설치 대기";
       } else if (installed) {
         installationStatus.textContent = reinstallStatus === "failed"
           ? installation?.reinstall_reason === "client_identity_unverified"
@@ -277,9 +283,10 @@
         installationStatus.textContent = `상태: ${installation.label || "설치 대기"}${progress}`;
       }
       installButton.textContent = installed || busy ? "재설치" : failed ? "다시 설치" : "설치";
-      installButton.disabled = !token || installRequestPending || busy || !(
-        installation?.reinstall_available || installation?.wine_install_available || installation?.kakao_install_available
-      );
+      const actionAvailable = installed ? installation?.reinstall_available
+        : installation?.wine_install_available || installation?.kakao_install_available;
+      installButton.disabled = !token || installRequestPending || busy || waitingForClient ||
+        reinstallStatus === "recovery_required" || !actionAvailable;
     }
     function updateOcrHighlight(word) {
       const size = latestOcr?.screen;
@@ -396,7 +403,7 @@
       }
     });
     installButton.addEventListener("click", async () => {
-      if (!token || !installation || installRequestPending) return;
+      if (installButton.disabled || !token || !installation || installRequestPending) return;
       if (installation.reinstall_available) {
         reinstallDialog.returnValue = "cancel";
         if (!reinstallDialog.open) reinstallDialog.showModal();
@@ -406,7 +413,8 @@
       if (installation.wine_install_available || installation.kakao_install_available) await requestInstall(endpoint);
     });
     reinstallDialog.addEventListener("close", async () => {
-      if (reinstallDialog.returnValue !== "confirm" || !token || !installation?.reinstall_available || installRequestPending) return;
+      if (reinstallDialog.returnValue !== "confirm" || installButton.disabled ||
+          !token || !installation?.reinstall_available || installRequestPending) return;
       reinstallRequestId ||= crypto.randomUUID();
       await requestInstall("/v1/kakao/reinstall", {confirm:"REINSTALL_KAKAO", request_id:reinstallRequestId});
     });
