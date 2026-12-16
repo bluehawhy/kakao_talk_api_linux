@@ -1,7 +1,9 @@
 """Persistent, package-only KakaoTalk reinstall for the dedicated desktop."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import fcntl
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -23,6 +25,11 @@ PACKAGE_PATHS = tuple(
     for program_files in ("Program Files", "Program Files (x86)")
 )
 CLIENT_PATHS = (Path("bin/KakaoTalkUI.exe"), Path("KakaoTalk.exe"))
+LOCAL_PROGRAMS_SLOT = len(PACKAGE_PATHS)
+LOCAL_PROGRAMS_TAIL = Path("AppData", "Local", "Programs", "Kakao", "KakaoTalk")
+# These files are present in the published Qt installer payload. A lone
+# executable in the user profile is never sufficient to move a directory.
+QT_MARKERS = (Path("version.info"), Path("bin/qt.conf"), Path("bin/CrashReporter.exe"))
 ACTIVE = {"queued", "staged", "installing"}
 TERMINAL = {"complete", "failed", "recovery_required"}
 
@@ -75,21 +82,169 @@ def pe_file(path: Path) -> bool:
         return file.read(4) == b"PE\x00\x00"
 
 
-def installed_package(prefix: Path) -> tuple[int, Path]:
-    """Never stage user directories, custom targets, links, or ambiguous installs."""
-    if not safe_directory(prefix):
-        raise ReinstallError("unsupported_package_path")
-    found = []
-    for index, location in enumerate(PACKAGE_PATHS):
-        root = prefix / location
-        if not safe_directory(root) or root.stat().st_dev != prefix.stat().st_dev:
-            continue
-        client = next((root / relative for relative in CLIENT_PATHS if pe_file(root / relative)), None)
-        if client:
-            found.append((index, client))
-    if len(found) != 1:
-        raise ReinstallError("unsupported_package_path")
-    return found[0]
+class PackagePathError(ReinstallError):
+    def __init__(self, reason: str) -> None:
+        super().__init__("unsupported_package_path")
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Package:
+    slot: int
+    root: Path
+    client: Path
+
+
+def mount_paths() -> tuple[Path, ...]:
+    mounts = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount = line.split()[4]
+        for escaped, literal in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")):
+            mount = mount.replace(escaped, literal)
+        mounts.append(Path(mount))
+    return tuple(mounts)
+
+
+def reject_mount_crossing(prefix: Path, package: Path, mounts: tuple[Path, ...]) -> None:
+    if any(
+        mount != prefix and mount.is_relative_to(prefix)
+        and (package.is_relative_to(mount) or mount.is_relative_to(package))
+        for mount in mounts
+    ):
+        raise PackagePathError("mount_boundary")
+
+
+def windows_path(
+    base: Path, relative: Path, *, directory: bool = True, mounts: tuple[Path, ...] = (),
+) -> Path | None:
+    """Resolve allowlisted parts case-insensitively, never through a symlink."""
+    current = base
+    for i, part in enumerate(relative.parts):
+        matches = [child for child in current.iterdir() if child.name.casefold() == part.casefold()]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise PackagePathError("case_collision")
+        current = matches[0]
+        if current in mounts:
+            raise PackagePathError("mount_boundary")
+        if current.is_symlink() or ((i < len(relative.parts) - 1 or directory) and not current.is_dir()):
+            raise PackagePathError("unsafe_component")
+        if part.isascii() and not current.name.isascii():
+            raise PackagePathError("unsafe_component")
+    return current
+
+
+def profile_name(name: str) -> bool:
+    return (
+        bool(name) and name not in {".", ".."} and len(name) <= 255
+        and not any(ord(char) < 32 or char in "/:\\" for char in name)
+        and name.casefold() not in {"public", "default", "default user", "all users"}
+    )
+
+
+def journal_path(job: dict) -> Path:
+    slot = job["slot"]
+    if type(slot) is not int or not 0 <= slot <= LOCAL_PROGRAMS_SLOT:
+        raise ValueError("invalid package slot")
+    if "package_relative" not in job:
+        if slot == LOCAL_PROGRAMS_SLOT:
+            raise ValueError("missing package path")
+        return PACKAGE_PATHS[slot]  # Older journal format, exact original spelling.
+    value = job["package_relative"]
+    relative = Path(value)
+    if relative.is_absolute() or relative.as_posix() != value:
+        raise ValueError("invalid package path")
+    parts = relative.parts
+    if slot == LOCAL_PROGRAMS_SLOT:
+        if len(parts) != len(LOCAL_PROGRAMS_TAIL.parts) + 3 or not profile_name(parts[2]):
+            raise ValueError("invalid profile")
+        expected = ("drive_c", "users", parts[2], *LOCAL_PROGRAMS_TAIL.parts)
+    else:
+        expected = PACKAGE_PATHS[slot].parts
+    if len(parts) != len(expected) or any(
+        actual.casefold() != canonical.casefold() or canonical.isascii() and not actual.isascii()
+        for actual, canonical in zip(parts, expected)
+    ):
+        raise ValueError("invalid package path")
+    return relative
+
+
+def find_package_client(root: Path, *, qt_only: bool = False) -> Path | None:
+    modern = windows_path(root, CLIENT_PATHS[0], directory=False)
+    if modern is not None and pe_file(modern):
+        markers = [windows_path(root, name, directory=False) for name in QT_MARKERS]
+        if all(path is not None and path.is_file() and path.stat().st_size > 0 for path in markers) and pe_file(markers[-1]):
+            return modern
+        if qt_only:
+            raise PackagePathError("qt_payload_incomplete")
+    if not qt_only:
+        legacy = windows_path(root, CLIENT_PATHS[1], directory=False)
+        if legacy is not None and pe_file(legacy):
+            return legacy
+        if modern is not None:
+            raise PackagePathError("qt_payload_incomplete")
+    return None
+
+
+def installed_package(prefix: Path, *, diagnostic: bool = False) -> Package:
+    """Find one verified app-only root, never a cache or a profile directory."""
+    try:
+        if not safe_directory(prefix):
+            raise PackagePathError("unsafe_prefix")
+        mounts = mount_paths()
+        found = []
+
+        def inspect(root: Path, slot: int, *, qt_only: bool = False) -> None:
+            if root.stat().st_dev != prefix.stat().st_dev:
+                raise PackagePathError("mount_boundary")
+            reject_mount_crossing(prefix, root, mounts)
+            client = find_package_client(root, qt_only=qt_only)
+            if client is not None:
+                found.append(Package(slot, root, client))
+
+        for index, location in enumerate(PACKAGE_PATHS):
+            root = windows_path(prefix, location, mounts=mounts)
+            if root is not None:
+                inspect(root, index)
+        users = windows_path(prefix, Path("drive_c", "users"), mounts=mounts)
+        if users is not None:
+            profiles = [child for child in users.iterdir() if profile_name(child.name)]
+            for profile in profiles:
+                # Wine creates several aliases at this level; don't traverse them.
+                if profile.is_symlink() or not profile.is_dir():
+                    continue
+                if profile in mounts:
+                    raise PackagePathError("mount_boundary")
+                root = windows_path(profile, LOCAL_PROGRAMS_TAIL, mounts=mounts)
+                if root is not None:
+                    if sum(child.name.casefold() == profile.name.casefold() for child in profiles) != 1:
+                        raise PackagePathError("case_collision")
+                    inspect(root, LOCAL_PROGRAMS_SLOT, qt_only=True)
+        if len(found) != 1:
+            raise PackagePathError("multiple_packages" if found else "no_approved_package")
+        if diagnostic:
+            layout = "local_programs_qt" if found[0].slot == LOCAL_PROGRAMS_SLOT else "program_files"
+            print(f"KAKAO_REINSTALL_PATH decision=accepted layout={layout}", flush=True)
+        return found[0]
+    except PackagePathError as exc:
+        if diagnostic:
+            print(f"KAKAO_REINSTALL_PATH decision=rejected reason={exc.reason}", flush=True)
+        raise
+
+
+@lru_cache(maxsize=4)
+def _cached_probe(prefix: Path, _time_slot: int) -> bool:
+    try:
+        installed_package(prefix)
+    except (OSError, ReinstallError):
+        return False
+    return True
+
+
+def package_supported(prefix: Path) -> bool:
+    """Read-only health probe. Reinstall requests never use this cached result."""
+    return _cached_probe(prefix, int(time.monotonic() // 10))
 
 
 def stop_client(client: Path, *, expect_running: bool = False, proc: Path = Path("/proc")) -> None:
@@ -174,8 +329,7 @@ class Reinstall:
             valid = (
                 str(uuid.UUID(job["id"], version=4)) == job["id"]
                 and job["status"] in ACTIVE | TERMINAL
-                and type(job["slot"]) is int
-                and job["slot"] in range(len(PACKAGE_PATHS))
+                and bool(journal_path(job))
             )
         except (KeyError, TypeError, ValueError, AttributeError):
             valid = False
@@ -204,15 +358,8 @@ class Reinstall:
         previous = work / "previous-package"
         if not safe_directory(work) or not safe_directory(previous) or not shutil.rmtree.avoids_symlink_attacks:
             raise ReinstallError("backup_cleanup_deferred")
-        # Reject separate mounts, including same-device bind mounts. Never
-        # traverse a mounted subtree even though the outer path is confined.
-        target = str(previous)
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            mount = line.split()[4]
-            for escaped, literal in (("\\040", " "), ("\\011", "\t"), ("\\012", "\n"), ("\\134", "\\")):
-                mount = mount.replace(escaped, literal)
-            if mount == target or mount.startswith(target + "/"):
-                raise ReinstallError("backup_cleanup_deferred")
+        # Check for nested mounts, including same-device bind mounts.
+        reject_mount_crossing(self.directory.parent, previous, mount_paths())
         fd = os.open(work, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
         try:
             shutil.rmtree("previous-package", dir_fd=fd)
@@ -233,11 +380,14 @@ class Reinstall:
             raise ReinstallError("reinstall_not_available")
         if self._has_retained_packages():
             raise ReinstallError("retained_packages_require_review")
-        slot, _ = installed_package(self.prefix)
+        package = installed_package(self.prefix, diagnostic=True)
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if current:
             write_atomic(self.directory / (current["id"] + ".json"), json.dumps(current) + "\n")
-        job = self._save({"id": request_id, "slot": slot}, "queued")
+        job = self._save({
+            "id": request_id, "slot": package.slot,
+            "package_relative": package.root.relative_to(self.prefix).as_posix(),
+        }, "queued")
         return job, True
 
     def _installer(self) -> Path:
@@ -301,7 +451,8 @@ class Reinstall:
         )):
             return None
         work = self.directory / job["id"]
-        package = self.prefix / PACKAGE_PATHS[job["slot"]]
+        relative = journal_path(job)
+        package = self.prefix / relative
         previous = work / "previous-package"
         # All swaps stay within the persistent Wine volume. Never wipe a
         # prefix, follow a symlink, or traverse/delete a package's contents.
@@ -318,15 +469,22 @@ class Reinstall:
         client_stopped = previous.exists()
         try:
             if job["status"] == "queued" and not previous.exists():
-                current_slot, client = installed_package(self.prefix)
-                if current_slot != job["slot"]:
+                current = installed_package(self.prefix)
+                if current.slot != job["slot"] or current.root != package:
                     raise ReinstallError("package_changed")
+                original_inode = current.client.stat().st_ino
                 installer = self._installer()  # Download before stopping or moving anything.
-                install_update("stopping")
-                stop_client(client, expect_running=expect_running)
-                client_stopped = True
-                if installed_package(self.prefix) != (current_slot, client):
+                checked = installed_package(self.prefix)
+                if checked != current or checked.client.stat().st_ino != original_inode:
                     raise ReinstallError("package_changed")
+                reject_mount_crossing(self.directory.parent, work, mount_paths())
+                install_update("stopping")
+                stop_client(current.client, expect_running=expect_running)
+                client_stopped = True
+                checked = installed_package(self.prefix)
+                if checked != current or checked.client.stat().st_ino != original_inode:
+                    raise ReinstallError("package_changed")
+                reject_mount_crossing(self.directory.parent, work, mount_paths())
                 move_package(package, previous)
                 job = self._save(job, "staged")
                 install_update("installing")
@@ -335,7 +493,7 @@ class Reinstall:
                 end = time.monotonic() + 30
                 while True:
                     try:
-                        _, new_client = installed_package(self.prefix)
+                        new_install = installed_package(self.prefix)
                         break
                     except ReinstallError:
                         if time.monotonic() >= end:
@@ -347,7 +505,7 @@ class Reinstall:
                     self._remove_verified_backup(work)
                 except (OSError, ReinstallError):
                     print("KAKAO_REINSTALL event=backup_cleanup_deferred", flush=True)
-                return new_client
+                return new_install.client
         except (ReinstallError, OSError, subprocess.SubprocessError) as exc:
             reason = str(exc) if isinstance(exc, ReinstallError) else "reinstall_io_error"
 
@@ -359,23 +517,30 @@ class Reinstall:
             if previous.exists():
                 if not safe_directory(previous):
                     raise ReinstallError("unsafe_package_directory")
-                if package.exists() or package.is_symlink():
-                    if not safe_directory(package):
-                        raise ReinstallError("unsafe_package_directory")
+                mounts = mount_paths()
+                reject_mount_crossing(self.directory.parent, previous, mounts)
+                reject_mount_crossing(self.prefix, package, mounts)
+                partial_source = windows_path(self.prefix, relative, mounts=mounts)
+                if partial_source is not None:
+                    reject_mount_crossing(self.prefix, partial_source, mounts)
                     partial = work / "failed-new-package"
                     if partial.exists() or partial.is_symlink():
                         raise ReinstallError("recovery_conflict")
                     # If this package launched despite a failed verification,
                     # don't move it while it is in use.
-                    active = next((package / name for name in CLIENT_PATHS if pe_file(package / name)), None)
+                    active = next(
+                        (path for name in CLIENT_PATHS
+                         if (path := windows_path(partial_source, name, directory=False)) is not None and pe_file(path)),
+                        None,
+                    )
                     if active:
                         stop_client(active)
-                    move_package(package, partial)
+                    move_package(partial_source, partial)
                 move_package(previous, package)
-            _, old_client = installed_package(self.prefix)
+            old_install = installed_package(self.prefix)
             install_update("installed")
             self._save(job, "failed", reason)
-            return old_client if client_stopped else None
+            return old_install.client if client_stopped else None
         except (ReinstallError, OSError, subprocess.SubprocessError):
             self._save(job, "recovery_required", reason)
             install_update("recovery_required")

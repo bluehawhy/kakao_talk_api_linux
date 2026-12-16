@@ -150,4 +150,4 @@ curl -X POST \
 
 `POST /v1/kakao/reinstall`은 유효한 화면 세션을 인증하고 설치 완료 상태에서만 별도 작업을 등록합니다. JSON 본문은 `{"confirm":"REINSTALL_KAKAO","request_id":"<UUIDv4>"}`입니다. 같은 요청 ID는 다시 실행하지 않으며, 진행 중 다른 요청은 409로 거절합니다. 요청 응답 202는 등록을 뜻하며 완료 여부는 설치 상태의 `reinstall_status`로 확인합니다.
 
-재설치는 표준 위치의 프로그램만 교체합니다. `DELETE /v1/wine/data`와 달리 Wine 환경이나 사용자 데이터를 삭제하지 않습니다. 지원하지 않는 설치 경로, 실행 중인 프로세스 확인 실패, 복구 파일 확인이 필요한 경우 기존 데이터를 보존한 채 중단합니다.
+재설치는 표준 시스템 경로 또는 사용자별 `AppData/Local/Programs/Kakao/KakaoTalk`의 검증된 Qt 프로그램만 교체합니다. `/healthz`는 설치 완료 시 같은 판정의 참/거짓 값 `reinstall_package_supported`를 별도로 제공합니다. 이 값은 최대 10초간 캐시되며, 실제 요청은 설치 위치와 파일을 다시 확인합니다. `DELETE /v1/wine/data`와 달리 Wine 환경이나 사용자 데이터를 삭제하지 않습니다. 지원하지 않는 설치 경로, 실행 중인 프로세스 확인 실패, 복구 파일 확인이 필요한 경우 기존 데이터를 보존한 채 중단합니다.

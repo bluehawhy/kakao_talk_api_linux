@@ -607,7 +607,10 @@ def unavailable() -> None:
 
 @app.get("/healthz")
 def health() -> dict[str, object]:
-    return {"status": "ok", "runtime": runtime_state(), "installation": install_progress()}
+    installation = install_progress()
+    if installation["install_mode"] == "installed":
+        installation["reinstall_package_supported"] = reinstall.package_supported(reinstall.instance().prefix)
+    return {"status": "ok", "runtime": runtime_state(), "installation": installation}
 
 
 @app.get("/v1/install")

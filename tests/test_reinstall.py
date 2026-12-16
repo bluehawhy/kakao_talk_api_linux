@@ -1,5 +1,7 @@
 """Package replacement and API tests; no Wine client or real user files."""
 
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 import os
 import signal
@@ -20,6 +22,14 @@ def write_pe(path: Path, payload: bytes) -> None:
     path.write_bytes(b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\x00\x00" + payload)
 
 
+def write_qt(client: Path, payload: bytes) -> None:
+    write_pe(client, payload)
+    root = client.parent.parent
+    for marker in reinstall.QT_MARKERS[:-1]:
+        (root / marker).write_bytes(b"data")
+    write_pe(root / reinstall.QT_MARKERS[-1], b"reporter")
+
+
 class ReinstallTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -28,7 +38,7 @@ class ReinstallTests(unittest.TestCase):
         self.package = self.prefix / reinstall.PACKAGE_PATHS[0]
         self.client = self.package / reinstall.CLIENT_PATHS[0]
         self.profile = self.prefix / "drive_c/users/app/AppData/Roaming/Kakao/private.bin"
-        write_pe(self.client, b"original")
+        write_qt(self.client, b"original")
         self.profile.parent.mkdir(parents=True)
         self.profile.write_bytes(b"keep me")
         self.reinstall = reinstall.Reinstall(self.prefix)
@@ -58,7 +68,7 @@ class ReinstallTests(unittest.TestCase):
         def setup(_):
             self.assertFalse(self.package.exists())
             self.assertTrue(self.profile.is_file())
-            write_pe(self.client, b"fresh")
+            write_qt(self.client, b"fresh")
 
         result, setup_mock, stop = self.run_work(setup, expect_running=True)
         self.assertEqual(result, self.client)
@@ -139,6 +149,136 @@ class ReinstallTests(unittest.TestCase):
         with self.assertRaisesRegex(reinstall.ReinstallError, "unsupported_package_path"):
             self.queue()
         self.assertIsNone(self.reinstall.status())
+
+    def use_user_programs(self):
+        self.package.rename(self.package.with_name("not-a-candidate"))
+        self.package = self.prefix / "drive_c/users/Private Fixture/Appdata/LOCAL/programs/kakao/KakaoTalk"
+        self.client = self.package / "bin" / "kakaotalkui.EXE"
+        write_qt(self.client, b"original")
+
+    def test_qt_local_programs_reinstalls_only_the_mixed_case_application_folder(self):
+        self.use_user_programs()
+        local = self.package.parents[2]
+        private_data = local / "Kakao/KakaoTalk/do-not-delete.db"
+        private_data.parent.mkdir(parents=True)
+        private_data.write_bytes(b"private")
+        output = StringIO()
+        with redirect_stdout(output):
+            queued = self.queue()
+        self.assertIn("decision=accepted layout=local_programs_qt", output.getvalue())
+        self.assertNotIn("Private Fixture", output.getvalue())
+        self.assertNotIn(str(self.prefix), output.getvalue())
+        self.assertEqual(queued["slot"], reinstall.LOCAL_PROGRAMS_SLOT)
+        self.assertEqual(reinstall.journal_path(queued), self.package.relative_to(self.prefix))
+
+        def setup(_):
+            self.assertFalse(self.package.exists())
+            self.assertEqual(private_data.read_bytes(), b"private")
+            write_qt(self.client, b"fresh")
+
+        path, setup_mock, _ = self.run_work(setup)
+        self.assertEqual(path, self.client)
+        setup_mock.assert_called_once()
+        self.assertEqual(private_data.read_bytes(), b"private")
+        self.assertFalse((self.reinstall.directory / self.operation_id / "previous-package").exists())
+
+    def test_local_programs_rollback_case_variant_preserves_prior_package(self):
+        self.use_user_programs()
+        self.queue()
+        different_case = self.package.with_name("KAKAOTALK")
+
+        def fail(_):
+            different_case.mkdir()
+            (different_case / "partial.txt").write_bytes(b"failed")
+            raise reinstall.ReinstallError("installer_failed")
+
+        path, _, _ = self.run_work(fail)
+        self.assertEqual(path, self.client)
+        self.assertFalse(different_case.exists())
+        self.assertTrue(self.client.read_bytes().endswith(b"original"))
+        self.assertEqual(self.reinstall.status()["status"], "failed")
+
+    def test_only_approved_program_root_can_be_used_even_if_other_payload_looks_valid(self):
+        self.use_user_programs()
+        self.package.rename(self.package.with_name("not-a-candidate"))
+        local = self.package.parents[2]
+        outside = local / "Kakao/KakaoTalk" / reinstall.CLIENT_PATHS[0]
+        write_qt(outside, b"private data tree")
+        with self.assertRaisesRegex(reinstall.PackagePathError, "unsupported_package_path") as error:
+            self.queue()
+        self.assertEqual(error.exception.reason, "no_approved_package")
+        write_pe(self.client, b"standalone executable")
+        with self.assertRaises(reinstall.PackagePathError) as error:
+            self.queue()
+        self.assertEqual(error.exception.reason, "qt_payload_incomplete")
+        self.assertTrue(outside.exists())
+        self.assertIsNone(self.reinstall.status())
+
+    def test_case_collision_symlink_and_nested_mounts_are_rejected_before_queueing(self):
+        self.use_user_programs()
+        twin = self.package.with_name("KAKAOTALK")
+        twin.mkdir()
+        with self.assertRaises(reinstall.PackagePathError) as error:
+            self.queue()
+        self.assertEqual(error.exception.reason, "case_collision")
+
+        twin.rmdir()
+        with patch.object(reinstall, "mount_paths", return_value=(self.package / "bin",)):
+            with self.assertRaises(reinstall.PackagePathError) as error:
+                self.queue()
+            self.assertEqual(error.exception.reason, "mount_boundary")
+        with patch.object(reinstall, "mount_paths", return_value=(self.package.parents[2],)):
+            with self.assertRaises(reinstall.PackagePathError) as error:
+                self.queue()
+            self.assertEqual(error.exception.reason, "mount_boundary")
+
+        data = self.package.rename(self.package.with_name("outside"))
+        self.package.symlink_to(data, target_is_directory=True)
+        with self.assertRaises(reinstall.PackagePathError) as error:
+            self.queue()
+        self.assertEqual(error.exception.reason, "unsafe_component")
+        self.assertIsNone(self.reinstall.status())
+
+    def test_multiple_profile_programs_and_unsafe_journal_path_never_mutate_files(self):
+        self.use_user_programs()
+        other = self.prefix / "drive_c/users/Other Profile" / reinstall.LOCAL_PROGRAMS_TAIL / reinstall.CLIENT_PATHS[0]
+        write_qt(other, b"second copy")
+        with self.assertRaises(reinstall.PackagePathError) as error:
+            self.queue()
+        self.assertEqual(error.exception.reason, "multiple_packages")
+        for relative in (
+            "../../somewhere", "drive_c/users/app/AppData/Local/Kakao/KakaoTalk",
+            "drive_c/users/../AppData/Local/Programs/Kakao/KakaoTalk",
+        ):
+            with self.assertRaises(ValueError):
+                reinstall.journal_path({"slot": reinstall.LOCAL_PROGRAMS_SLOT, "package_relative": relative})
+        self.assertIsNone(self.reinstall.status())
+
+    def test_legacy_program_files_case_is_supported_without_user_programs_expansion(self):
+        self.package.rename(self.package.with_name("not-a-candidate"))
+        self.package = self.prefix / "drive_c" / "Program Files (X86)" / "KAKAO" / "kakaotalk"
+        self.client = self.package / "kakaotalk.EXE"
+        write_pe(self.client, b"legacy")
+        pkg = reinstall.installed_package(self.prefix)
+        self.assertEqual(pkg.client, self.client)
+        self.assertEqual(pkg.slot, 1)
+        self.assertEqual(reinstall.journal_path({"slot": 1}), reinstall.PACKAGE_PATHS[1])
+
+    def test_health_support_probe_is_read_only_and_does_not_expose_profile(self):
+        self.use_user_programs()
+        with (
+            patch.object(reinstall, "instance", return_value=self.reinstall),
+            patch.object(main, "read_install_mode", return_value="installed"),
+        ):
+            body = TestClient(main.app).get("/healthz")
+        self.assertIs(body.json()["installation"]["reinstall_package_supported"], True)
+        self.assertNotIn("Private Fixture", body.text)
+        self.assertNotIn(str(self.prefix), body.text)
+        self.assertIsNone(self.reinstall.status())
+        self.client.unlink()
+        # The queue must revalidate even after a positive health result.
+        with self.assertRaises(reinstall.PackagePathError):
+            self.queue()
 
     def test_process_matching_signals_only_verified_binary_and_skips_unrelated_process(self):
         proc = self.prefix.parent / "mock-proc"
