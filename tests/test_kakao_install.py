@@ -67,6 +67,13 @@ class InstallTests(unittest.TestCase):
         self.write(self.prefix / ".kakao-dependencies-ready")
         self.write(self.prefix / "keep.data", b"persist")
 
+    def test_launcher_exit_cannot_mark_install_wizard_complete(self):
+        self.mode.write_text("installed")
+        self.write(self.client)
+        self.run_bootstrap(window="KakaoTalk Setup")
+        self.assertEqual((self.root / "state").read_text().strip(), "launch_unconfirmed")
+        self.assertEqual((self.root / "stage").read_text().strip(), "reinstall_confirmation_required")
+
     @staticmethod
     def write(path, data=b"MZmock"):
         path.parent.mkdir(parents=True, exist_ok=True)

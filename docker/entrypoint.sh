@@ -79,6 +79,9 @@ kakao_client_visible() {
   # "KakaoTalk Setup" / "카카오톡 설치" are not the running client.
   xdotool search --onlyvisible --name '^[[:space:]]*(KakaoTalk|카카오톡)[[:space:]]*$' >/dev/null 2>&1
 }
+kakao_setup_visible() {
+  xdotool search --onlyvisible --name '^[[:space:]]*(KakaoTalk Setup|카카오톡 설치|Installer Language)[[:space:]]*$' >/dev/null 2>&1
+}
 cleanup() {
   for pid in "${api_pid:-}" "${bootstrap_pid:-}" "${wm_pid:-}" "${xvfb_pid:-}"; do
     [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
@@ -246,8 +249,8 @@ launch_kakao() {
   echo "KakaoTalk executable confirmed as a non-empty file in the Wine prefix."
   if kakao_client_visible; then
     echo "KakaoTalk window is already open; skipping a duplicate launch."
-    set_state process_running
-    set_install_stage complete
+    set_state launching
+    set_install_stage launching
     return
   fi
   echo "Launching KakaoTalk from its confirmed Wine path."
@@ -255,12 +258,20 @@ launch_kakao() {
   set_state launching
   wine "$exe" &
   wine_pid=$!
-  set_state process_running
   wait "$wine_pid" || true
-  # A reinstall worker can stop this client while starting a new wizard.
+  # The Wine launcher can exit before its GUI. Do not finalize a still-visible
+  # wizard or overwrite stage from the reinstall worker / UI supervisor.
   if [ "$(cat "$INSTALL_MODE" 2>/dev/null || true)" = installed ]; then
-    set_state process_exited
-    set_install_stage complete
+    case "$(cat "$INSTALL_STAGE" 2>/dev/null || true)" in
+      launching|complete)
+        if kakao_setup_visible; then
+          set_state launch_unconfirmed
+          set_install_stage reinstall_confirmation_required
+        elif ! kakao_client_visible; then
+          set_state process_exited
+          set_install_stage installed_client_stopped
+        fi ;;
+    esac
   fi
 }
 

@@ -282,13 +282,10 @@ def confirm_post_reinstall_notice(desktop: DesktopControl, claim: Callable[[], b
         ):
             _step_log(step, "input_not_dispatched", reason="notice_not_recognized")
             return False
-        if not claim():
-            _step_log(step, "input_not_dispatched", reason="notice_already_claimed_or_outside_reinstall")
-            return False
         desktop.click_named_button(
             window_title="KakaoTalk Setup", expected_window=window,
             button_names=("OK",), ocr_language="eng", prefer_bottommost=True,
-            ocr_condition=_is_current_user_notice, installer_step=step,
+            ocr_condition=_is_current_user_notice, installer_step=step, dispatch_guard=claim,
         )
         return True
 
@@ -350,9 +347,12 @@ def click_and_confirm(
     button_last_line_markers: tuple[str, ...] = (),
     body_markers: tuple[str, ...] = (),
     prefer_bottommost: bool = False,
+    expected_window: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
     before_window, before_text, before_lines = _recognized_dialog_lines(desktop)
+    if expected_window is not None and before_window != expected_window:
+        raise InstallerFlowError("installer window changed before follow-up input")
     before_title = str(before_window.get("title", ""))
     if not before_lines:
         _step_log(step, "input_not_dispatched", reason="no_readable_lines")
@@ -393,6 +393,7 @@ def click_and_confirm(
         fallback_key=fallback_key,
         prefer_bottommost=prefer_bottommost,
         installer_step=step,
+        **({"expected_window": before_window} if expected_window is not None else {}),
     )
     if step == "installer_complete":
         return _confirm_finish(desktop, clicked, transition_timeout)
@@ -567,7 +568,11 @@ def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[s
         }
 
 
-def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object]:
+def advance_installer(
+    desktop: DesktopControl | None = None,
+    *,
+    follow_up_attempts: set[tuple[int, str]] | None = None,
+) -> dict[str, object]:
     """Resolve the active dialog independently and advance only its mapped button."""
     desktop = desktop or DesktopControl()
     _step_log("kakao_installer", "step_request_received")
@@ -607,6 +612,16 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
                 "transition_verified": True,
             }
 
+        if follow_up_attempts is not None:
+            # After the package is written, continue safe navigation/Finish
+            # only. Never trigger a second install or approve license/options.
+            if step not in {"installer_welcome", "installer_complete"}:
+                raise InstallerFlowError("post-install dialog requires a manual decision")
+            key = (int(window["id"]), step)
+            if key in follow_up_attempts or len(follow_up_attempts) >= 8:
+                raise InstallerFlowError("post-install dialog already attempted")
+            follow_up_attempts.add(key)
+
         if dialog.get("select_korean") and "한국어" not in _compact_text(screen_text):
             if "selectalanguage" not in _compact_text(screen_text):
                 _step_log(step, "input_not_dispatched", reason="language_prompt_unmapped")
@@ -640,6 +655,7 @@ def advance_installer(desktop: DesktopControl | None = None) -> dict[str, object
             button_last_line_markers=dialog["button_markers"],
             body_markers=dialog["body_markers"],
             prefer_bottommost=bool(dialog.get("prefer_bottommost")),
+            **({"expected_window": window} if follow_up_attempts is not None else {}),
         )
         return {
             "action": "button_clicked",

@@ -255,7 +255,7 @@
       installation = value || null;
       const reinstallStatus = installation?.reinstall_status;
       const busy = ["queued", "staged", "installing"].includes(reinstallStatus);
-      const installed = installation?.success || installation?.result === "success";
+      const installed = installation?.package_installed === true || installation?.install_mode === "installed";
       const failed = installation?.result === "failed" || installation?.install_mode === "install_failed";
       if (!installation) installationStatus.textContent = "상태: 확인 불가";
       else if (busy) {
@@ -263,14 +263,14 @@
           ? "상태: 카카오톡 재설치 중" : "상태: 카카오톡 재설치 준비 중";
       } else if (reinstallStatus === "recovery_required") {
         installationStatus.textContent = "상태: 재설치 중단 · 기존 설치 파일 보관 중";
-      } else if (["reinstall_checking_window", "reinstall_confirmation_required", "reinstall_launch_unconfirmed"].includes(installation?.stage)) {
+      } else if (["reinstall_checking_window", "reinstall_confirmation_required", "reinstall_launch_unconfirmed", "installed_client_stopped", "launching"].includes(installation?.stage)) {
         installationStatus.textContent = "상태: " + installation.label;
       } else if (installed) {
         installationStatus.textContent = reinstallStatus === "failed"
           ? installation?.reinstall_reason === "client_identity_unverified"
             ? "상태: 재설치 중단 · 실행 중인 카카오톡 확인 불가 · 이전 설치 유지"
             : "상태: 재설치 실패 · 이전 설치 유지"
-          : "상태: 설치 완료";
+          : installation?.client_ready === false ? "상태: 설치 파일 확인 · 실행 화면 대기" : "상태: 설치 완료";
       } else if (failed) installationStatus.textContent = "상태: 설치 실패 · 재시도 가능";
       else {
         const progress = installation.step ? ` (${installation.step}/${installation.steps_total || 6})` : "";

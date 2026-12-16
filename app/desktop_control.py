@@ -307,6 +307,7 @@ class DesktopControl:
         installer_step: str | None = None,
         expected_window: dict[str, object] | None = None,
         ocr_condition: Callable[[str], bool] | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
@@ -322,6 +323,9 @@ class DesktopControl:
                 installer_log(installer_step, event, **metrics)
 
         def dispatch(method: str, action, *args) -> None:
+            if dispatch_guard is not None and not dispatch_guard():
+                record("input_not_dispatched", reason="dispatch_not_authorized")
+                raise DesktopError("installer input was not authorized")
             record("input_dispatch_started", method=method)
             try:
                 action(*args)

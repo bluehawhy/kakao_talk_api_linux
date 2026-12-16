@@ -73,9 +73,16 @@ class FinishAndNoticeTests(unittest.TestCase):
         window = {"title": "KakaoTalk Setup", "id": 20}
         desktop.active_window.return_value = window
         claim = MagicMock(side_effect=[True, False])
+
+        def input_dispatch(**kwargs):
+            if not kwargs["dispatch_guard"]():
+                raise control.DesktopError("installer input was not authorized")
+
+        desktop.click_named_button.side_effect = input_dispatch
         self.assertTrue(flow.confirm_post_reinstall_notice(desktop, claim))
-        self.assertFalse(flow.confirm_post_reinstall_notice(desktop, claim))
-        desktop.click_named_button.assert_called_once()
+        with self.assertRaises(control.DesktopError):
+            flow.confirm_post_reinstall_notice(desktop, claim)
+        self.assertEqual(desktop.click_named_button.call_count, 2)
         kwargs = desktop.click_named_button.call_args.kwargs
         self.assertEqual(kwargs["expected_window"], window)
         self.assertEqual(kwargs["button_names"], ("OK",))
@@ -108,6 +115,22 @@ class FinishAndNoticeTests(unittest.TestCase):
                 )
             click.assert_not_called()
             press.assert_not_called()
+
+    def test_post_install_followup_never_clicks_install_again(self):
+        desktop = fake_desktop("카카오톡 설치", "설치 준비 완료\n설치")
+        with self.assertRaisesRegex(flow.InstallerFlowError, "manual decision"):
+            flow.advance_installer(desktop, follow_up_attempts=set())
+        desktop.click_named_button.assert_not_called()
+
+    def test_post_install_finish_attempt_is_bounded_per_window(self):
+        desktop = fake_desktop("카카오톡 설치", FINISH)
+        desktop.observe_kakao_windows.return_value = "client"
+        attempts = set()
+        with patch.object(flow.time, "sleep"):
+            flow.advance_installer(desktop, follow_up_attempts=attempts)
+        with self.assertRaisesRegex(flow.InstallerFlowError, "already attempted"):
+            flow.advance_installer(desktop, follow_up_attempts=attempts)
+        desktop.click_named_button.assert_called_once()
 
     def test_bad_x_display_is_not_a_no_window_result(self):
         desktop = control.DesktopControl()
@@ -176,3 +199,68 @@ class PostInstallWorkerTests(unittest.TestCase):
             self.assertFalse(instance.claim_post_reinstall_notice(str(uuid4())))
             self.assertTrue(instance.claim_post_reinstall_notice(operation))
             self.assertFalse(reinstall.Reinstall(instance.prefix).claim_post_reinstall_notice(operation))
+
+
+class VerifyInstalledDesktopTests(unittest.TestCase):
+    def verify(self, states, *, stage="complete", busy=False, job_id="fixture"):
+        with (
+            patch.object(main, "read_install_mode", return_value="installed"),
+            patch.object(main, "reinstall_active", return_value=busy),
+            patch.object(main, "runtime_state", return_value="process_exited"),
+            patch.object(main, "install_progress", return_value={"stage": stage}),
+            patch.object(main, "wait_for_kakao_window", AsyncMock(side_effect=states)),
+            patch.object(main, "confirm_post_reinstall_notice", return_value=True) as notice,
+            patch.object(main, "advance_installer") as advance,
+            patch.object(main, "mark_reinstall_window") as state,
+        ):
+            asyncio.run(main.reconcile_installed_desktop(stage, job_id, set()))
+        return notice, advance, state
+
+    def test_already_installed_with_setup_still_visible_is_not_complete(self):
+        notice, advance, state = self.verify(["setup", "setup", "setup"])
+        notice.assert_called_once()
+        advance.assert_called_once()
+        self.assertEqual(state.call_args.args, ("reinstall_confirmation_required", "launch_unconfirmed"))
+
+    def test_finish_is_not_complete_until_a_client_window_is_seen(self):
+        notice, advance, state = self.verify(["setup", "setup", "client"])
+        notice.assert_called_once()
+        advance.assert_called_once()
+        self.assertEqual(state.call_args.args, ("complete", "process_running"))
+
+    def test_without_completed_reinstall_a_new_install_action_is_not_dispatched(self):
+        notice, advance, state = self.verify(["setup"], job_id=None)
+        notice.assert_not_called()
+        advance.assert_not_called()
+        self.assertEqual(state.call_args.args, ("reinstall_confirmation_required", "launch_unconfirmed"))
+
+    def test_active_reinstall_is_never_interrupted(self):
+        notice, advance, state = self.verify([], busy=True)
+        notice.assert_not_called()
+        advance.assert_not_called()
+        state.assert_not_called()
+
+    def test_package_commit_moves_to_window_check_not_completed(self):
+        with (
+            patch.object(main, "write_install_mode") as mode,
+            patch.object(main.reinstall, "write_atomic") as write,
+        ):
+            main.update_reinstall_status("installed")
+        mode.assert_called_once_with("installed")
+        self.assertEqual(write.call_args_list[0].args, (main.INSTALL_STAGE_FILE, "reinstall_checking_window\n"))
+        self.assertEqual(write.call_args_list[1].args, (main.STATE_FILE, "launching\n"))
+
+    def test_file_installation_and_runtime_readiness_are_independent(self):
+        with TemporaryDirectory() as temp:
+            stage = Path(temp) / "stage"
+            stage.write_text("complete")
+            with (
+                patch.object(main, "INSTALL_STAGE_FILE", stage),
+                patch.object(main, "read_install_mode", return_value="installed"),
+                patch.object(main, "reinstall_status", return_value={"status": "complete"}),
+                patch.object(main, "runtime_state", return_value="process_exited"),
+            ):
+                result = main.install_progress()
+        self.assertTrue(result["package_installed"])
+        self.assertFalse(result["client_ready"])
+        self.assertFalse(result["success"])
