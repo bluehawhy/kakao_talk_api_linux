@@ -77,6 +77,7 @@ INSTALL_STAGES = {
     "kakao_installation": (5, "카카오톡 설치"),
     "launching": (6, "카카오톡 실행"),
     "complete": (6, "카카오톡 실행 확인"),
+    "installed_launch_timed_out": (6, "설치 파일 확인 · 카카오톡 창 대기 시간 초과"),
     "installed_client_stopped": (6, "설치 파일 있음 · 카카오톡 실행 안 됨"),
     "install_required": (0, "설치 대기"),
     "install_failed": (0, "설치 실패"),
@@ -90,10 +91,11 @@ INSTALL_STAGES = {
     "reinstall_confirmation_required": (6, "프로그램 설치됨 · 남은 설치 창을 확인해 주세요"),
     "reinstall_launch_unconfirmed": (6, "프로그램 설치됨 · 카카오톡 실행 화면 확인 불가"),
 }
+KAKAO_LAUNCH_GRACE_SECONDS = 60
 REINSTALL_WINDOW_STAGES = {
     "reinstall_checking_window", "reinstall_confirmation_required", "reinstall_launch_unconfirmed",
 }
-VALID_STATES = {"starting", "initializing", "installing_dependencies", "wine_ready", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "launch_unconfirmed", "resetting", "reset_failed", "install_required"}
+VALID_STATES = {"starting", "initializing", "installing_dependencies", "wine_ready", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "launch_timed_out", "process_running", "process_exited", "launch_unconfirmed", "resetting", "reset_failed", "install_required"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
@@ -224,7 +226,9 @@ async def server_installer_automation() -> None:
                 installer_log("kakao_installer", "check_failed", reason="desktop_error")
             except Exception:
                 installer_log("kakao_installer", "check_failed", reason="unexpected_error")
-        if stage in (REINSTALL_WINDOW_STAGES - {"reinstall_checking_window"}) | {"complete", "launching", "installed_client_stopped"}:
+        if stage in (REINSTALL_WINDOW_STAGES - {"reinstall_checking_window"}) | {
+            "complete", "launching", "installed_client_stopped", "installed_launch_timed_out",
+        }:
             try:
                 job = reinstall_status()
                 job_id = job["id"] if job and job["status"] == "complete" else None
@@ -552,6 +556,18 @@ def reinstall_active() -> bool:
     return reinstall_in_progress()
 
 
+def launch_grace_elapsed(stage: str) -> bool:
+    """The temporary stage file belongs to this container/launch, not the volume."""
+    try:
+        with INSTALL_STAGE_FILE.open(encoding="utf-8") as current:
+            if current.read().strip() != stage:
+                return False
+            modified_at = os.fstat(current.fileno()).st_mtime
+    except OSError:
+        return False
+    return time.time() - modified_at >= KAKAO_LAUNCH_GRACE_SECONDS
+
+
 async def reconcile_installed_desktop(
     stage: str, completed_job_id: str | None, follow_up_attempts: set[tuple[int, str]],
 ) -> None:
@@ -571,11 +587,28 @@ async def reconcile_installed_desktop(
     if observed == "none" and stage == "complete":
         mark_reinstall_window("installed_client_stopped", "process_exited")
         return
+    bounded_launch = stage == "launching" or (
+        previous_state == "launch_timed_out" and stage in REINSTALL_WINDOW_STAGES
+    )
+    if observed == "none" and bounded_launch and launch_grace_elapsed(stage):
+        # Two observations saw neither a setup nor a client window. Do not
+        # say Wine exited: a hidden client may still need verified shutdown.
+        mark_reinstall_window("installed_launch_timed_out", "launch_timed_out")
+        return
+    if observed == "unavailable" and (
+        stage == "installed_launch_timed_out" or (stage == "launching" and launch_grace_elapsed(stage))
+    ):
+        # A failed display probe is different from an empty desktop.
+        mark_reinstall_window("reinstall_launch_unconfirmed", "launch_timed_out")
+        return
     if observed != "setup":
         return
     if stage != "reinstall_confirmation_required":
-        mark_reinstall_window("reinstall_confirmation_required", "launch_unconfirmed")
-    if not completed_job_id:
+        state = "launch_timed_out" if previous_state == "launch_timed_out" else "launch_unconfirmed"
+        mark_reinstall_window("reinstall_confirmation_required", state)
+    # A new setup window after the launch timed out is evidence to block
+    # retry, not permission to click or start another program.
+    if previous_state == "launch_timed_out" or not completed_job_id:
         return
     desktop = DesktopControl()
     manager = reinstall.instance()
@@ -607,12 +640,16 @@ async def reconcile_installed_desktop(
             mark_reinstall_window("complete", "process_running")
 
 
-async def run_kakao_reinstall(*, recovery: bool = False) -> None:
+async def run_kakao_reinstall(
+    *, recovery: bool = False, require_running_identity: bool = False,
+) -> None:
     try:
         manager = reinstall.instance()
         executable = await asyncio.to_thread(
             manager.work, update_reinstall_status, recovery=recovery,
-            expect_running=not recovery and runtime_state() in {"launching", "process_running"},
+            expect_running=not recovery and (
+                require_running_identity or runtime_state() in {"launching", "launch_timed_out", "process_running"}
+            ),
         )
         if executable is None:
             return
@@ -674,11 +711,24 @@ async def start_kakao_reinstall(
             return {"accepted": True, "operation": "kakao_reinstall", "status": active["status"]}
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
 
-    if install_progress()["stage"] in REINSTALL_WINDOW_STAGES | {"launching"}:
+    stage = install_progress()["stage"]
+    if stage in REINSTALL_WINDOW_STAGES | {"launching"}:
         current = reinstall_status()
         if current and current.get("id") == str(body.request_id):
             return {"accepted": True, "operation": "kakao_reinstall", "status": current["status"]}
         raise HTTPException(status_code=409, detail={"code": "reinstall_window_unconfirmed"})
+
+    # A timeout only allows the user to ask for a retry. If a fresh probe
+    # finds any setup/client window or the display is unavailable, don't queue.
+    timed_out = stage == "installed_launch_timed_out"
+    if timed_out:
+        current = reinstall_status()
+        if current and current.get("id") == str(body.request_id):
+            return {"accepted": True, "operation": "kakao_reinstall", "status": current["status"]}
+        if await wait_for_kakao_window(samples=2, delay=0.75) != "none":
+            raise HTTPException(status_code=409, detail={"code": "reinstall_window_unconfirmed"})
+        if restart_pending or reinstall_active() or install_progress()["stage"] != stage:
+            raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
 
     try:
         job, queued = reinstall.instance().enqueue(str(body.request_id), read_install_mode())
@@ -687,7 +737,7 @@ async def start_kakao_reinstall(
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=503, detail={"code": "reinstall_state_unavailable"}) from exc
     if queued:
-        reinstall_task = asyncio.create_task(run_kakao_reinstall())
+        reinstall_task = asyncio.create_task(run_kakao_reinstall(require_running_identity=timed_out))
     return {"accepted": True, "operation": "kakao_reinstall", "status": job["status"]}
 
 

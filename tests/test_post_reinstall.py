@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
+from fastapi import HTTPException
 from PIL import Image
 from app import desktop_control as control, installer_flow as flow, main, reinstall
 from test_installer_automation import fake_desktop
@@ -243,11 +244,14 @@ class PostInstallWorkerTests(unittest.TestCase):
 
 
 class VerifyInstalledDesktopTests(unittest.TestCase):
-    def verify(self, states, *, stage="complete", busy=False, job_id="fixture"):
+    def verify(
+        self, states, *, stage="complete", busy=False, job_id="fixture", runtime="process_exited", grace=False,
+    ):
         with (
             patch.object(main, "read_install_mode", return_value="installed"),
             patch.object(main, "reinstall_active", return_value=busy),
-            patch.object(main, "runtime_state", return_value="process_exited"),
+            patch.object(main, "runtime_state", return_value=runtime),
+            patch.object(main, "launch_grace_elapsed", return_value=grace),
             patch.object(main, "install_progress", return_value={"stage": stage}),
             patch.object(main, "wait_for_kakao_window", AsyncMock(side_effect=states)),
             patch.object(main, "confirm_post_reinstall_notice", return_value=True) as notice,
@@ -256,6 +260,110 @@ class VerifyInstalledDesktopTests(unittest.TestCase):
         ):
             asyncio.run(main.reconcile_installed_desktop(stage, job_id, set()))
         return notice, advance, state
+
+    def test_stage_deadline_belongs_to_the_current_stage_file(self):
+        with TemporaryDirectory() as temp:
+            stage = Path(temp) / "stage"
+            stage.write_text("launching")
+            with patch.object(main, "INSTALL_STAGE_FILE", stage):
+                modified = stage.stat().st_mtime
+                with patch.object(main.time, "time", return_value=modified + main.KAKAO_LAUNCH_GRACE_SECONDS - 1):
+                    self.assertFalse(main.launch_grace_elapsed("launching"))
+                with patch.object(main.time, "time", return_value=modified + main.KAKAO_LAUNCH_GRACE_SECONDS):
+                    self.assertTrue(main.launch_grace_elapsed("launching"))
+                    self.assertFalse(main.launch_grace_elapsed("reinstall_checking_window"))
+
+    def test_timeout_retry_can_be_available_without_claiming_client_ready(self):
+        with TemporaryDirectory() as temp:
+            stage = Path(temp) / "stage"
+            stage.write_text("installed_launch_timed_out")
+            with (
+                patch.object(main, "INSTALL_STAGE_FILE", stage),
+                patch.object(main, "read_install_mode", return_value="installed"),
+                patch.object(main, "reinstall_status", return_value={"status": "complete"}),
+                patch.object(main, "restart_pending", False),
+                patch.object(main, "runtime_state", return_value="launch_timed_out"),
+            ):
+                health = main.install_progress()
+        self.assertTrue(health["reinstall_available"])
+        self.assertTrue(health["package_installed"])
+        self.assertFalse(health["client_ready"])
+        self.assertFalse(health["success"])
+
+    def test_blank_window_at_launch_deadline_allows_explicit_retry_without_claiming_exit(self):
+        notice, advance, state = self.verify(["none"], stage="launching", runtime="launching", grace=True)
+        notice.assert_not_called()
+        advance.assert_not_called()
+        state.assert_called_once_with("installed_launch_timed_out", "launch_timed_out")
+
+    def test_no_premature_timeout_or_false_success_when_window_is_absent_or_unreadable(self):
+        for observation in ("none", "unavailable"):
+            _, _, state = self.verify([observation], stage="launching", runtime="launching", grace=False)
+            state.assert_not_called()
+        _, _, state = self.verify(["unavailable"], stage="launching", runtime="launching", grace=True)
+        state.assert_called_once_with("reinstall_launch_unconfirmed", "launch_timed_out")
+        _, _, state = self.verify(
+            ["none"], stage="reinstall_launch_unconfirmed", runtime="launch_timed_out", grace=True,
+        )
+        state.assert_called_once_with("installed_launch_timed_out", "launch_timed_out")
+
+    def test_late_setup_blocks_retry_and_does_not_auto_acknowledge(self):
+        notice, advance, state = self.verify(
+            ["setup"], stage="installed_launch_timed_out", runtime="launch_timed_out", grace=True,
+        )
+        notice.assert_not_called()
+        advance.assert_not_called()
+        state.assert_called_once_with("reinstall_confirmation_required", "launch_timed_out")
+
+    def test_late_client_can_still_complete_without_reinstalling(self):
+        notice, advance, state = self.verify(
+            ["client"], stage="installed_launch_timed_out", runtime="launch_timed_out", grace=True,
+        )
+        notice.assert_not_called()
+        advance.assert_not_called()
+        state.assert_called_once_with("complete", "process_running")
+
+    def test_timed_out_post_rechecks_window_and_keeps_process_identity_requirement(self):
+        body = main.ReinstallRequest(confirm="REINSTALL_KAKAO", request_id=uuid4())
+        manager = MagicMock()
+        manager.enqueue.return_value = ({"status": "queued"}, True)
+        for observed in ("setup", "client", "unavailable", "none"):
+            with (
+                self.subTest(observed=observed),
+                patch.dict(main.os.environ, {"KAKAO_CONTAINER_MANAGED": "1"}),
+                patch.object(main, "authorize_viewer_session") as authorize,
+                patch.object(main, "reinstall_task", None),
+                patch.object(main, "restart_pending", False),
+                patch.object(main, "install_progress", return_value={"stage": "installed_launch_timed_out"}),
+                patch.object(main, "reinstall_status", return_value=None),
+                patch.object(main, "read_install_mode", return_value="installed"),
+                patch.object(main.reinstall, "instance", return_value=manager),
+                patch.object(main, "wait_for_kakao_window", AsyncMock(return_value=observed)) as probe,
+                patch.object(main, "run_kakao_reinstall", AsyncMock()) as work,
+            ):
+                manager.enqueue.reset_mock()
+                if observed != "none":
+                    with self.assertRaises(HTTPException) as result:
+                        asyncio.run(main.start_kakao_reinstall(body, "Bearer test"))
+                    self.assertEqual(result.exception.detail["code"], "reinstall_window_unconfirmed")
+                    manager.enqueue.assert_not_called()
+                    work.assert_not_awaited()
+                else:
+                    self.assertEqual(asyncio.run(main.start_kakao_reinstall(body, "Bearer test"))["status"], "queued")
+                    manager.enqueue.assert_called_once_with(str(body.request_id), "installed")
+                    work.assert_awaited_once_with(require_running_identity=True)
+                authorize.assert_called_once_with("Bearer test")
+                probe.assert_awaited_once()
+
+    def test_timed_out_retry_never_falls_back_to_weak_process_identity(self):
+        manager = MagicMock()
+        manager.work.return_value = None
+        with (
+            patch.object(main.reinstall, "instance", return_value=manager),
+            patch.object(main, "runtime_state", return_value="process_exited"),
+        ):
+            asyncio.run(main.run_kakao_reinstall(require_running_identity=True))
+        manager.work.assert_called_once_with(main.update_reinstall_status, recovery=False, expect_running=True)
 
     def test_already_installed_with_setup_still_visible_is_not_complete(self):
         notice, advance, state = self.verify(["setup", "setup", "setup"])
