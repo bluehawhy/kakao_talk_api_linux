@@ -5,6 +5,7 @@ screens fail closed.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 import hashlib
 import re
 import subprocess
@@ -251,6 +252,90 @@ def _recognized_dialog_lines(
     return active_window, text, lines
 
 
+def _is_current_user_notice(body: str) -> bool:
+    """Exact known non-destructive post-install warning, not arbitrary OK."""
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if len(lines) < 2 or _compact_text(lines[-1]) != "ok":
+        return False
+    if any(_compact_text(line) in {"cancel", "no", "yes", "retry", "abort", "ignore", "취소"} for line in lines[:-1]):
+        return False
+    text = _compact_text(" ".join(lines[:-1]))
+    return all(marker in text for marker in (
+        "kakaotalkinstallationisforthecurrentuseronly",
+        "administrator",
+        "differentuser",
+        "clickoktocontinuetheinstallation",
+    ))
+
+
+def confirm_post_reinstall_notice(desktop: DesktopControl, claim: Callable[[], bool]) -> bool:
+    """Acknowledge a single known notice only when the completed job allows it."""
+    step = "post_reinstall_current_user_notice"
+    with desktop_transaction(timeout=45):
+        window = desktop.active_window()
+        if str(window.get("title", "")).strip().casefold() != "kakaotalk setup":
+            return False
+        screenshot = desktop.recognize_screen(ocr_language="eng")
+        pages = screenshot.get("ocr", [])
+        if screenshot.get("active_window") != window or not any(
+            isinstance(page, dict) and _is_current_user_notice(str(page.get("text", ""))) for page in pages
+        ):
+            _step_log(step, "input_not_dispatched", reason="notice_not_recognized")
+            return False
+        if not claim():
+            _step_log(step, "input_not_dispatched", reason="notice_already_claimed_or_outside_reinstall")
+            return False
+        desktop.click_named_button(
+            window_title="KakaoTalk Setup", expected_window=window,
+            button_names=("OK",), ocr_language="eng", prefer_bottommost=True,
+            ocr_condition=_is_current_user_notice, installer_step=step,
+        )
+        return True
+
+
+def _confirm_finish(desktop: DesktopControl, clicked: dict, timeout: float) -> dict:
+    """Finish is terminal. Another setup window is not a successful next step."""
+    step = "installer_complete"
+    deadline = time.monotonic() + timeout
+    stable = 0
+    samples = 0
+    last = "unavailable"
+    while time.monotonic() < deadline:
+        time.sleep(min(0.75, max(0.0, deadline - time.monotonic())))
+        samples += 1
+        try:
+            observed = desktop.observe_kakao_windows()
+        except DesktopError:
+            observed = "unavailable"
+        if observed in {"client", "none"}:
+            stable += 1
+            if stable >= 2:
+                _step_log(
+                    step, "finish_observed",
+                    observation="client_window_visible" if observed == "client" else "installer_closed",
+                    stable_count=stable, sample_count=samples, click_dispatched=True,
+                )
+                return {
+                    **clicked,
+                    "next_window_title": "KakaoTalk" if observed == "client" else "",
+                    "next_screen_changed": True,
+                    "next_screen_fingerprint": "",
+                    "transition_verified": True,
+                }
+        else:
+            stable = 0
+        last = observed
+
+    _step_log(
+        step, "finish_unconfirmed", observation=last, sample_count=samples,
+        timeout_seconds=timeout, click_dispatched=True,
+    )
+    raise InstallerFlowError(
+        "Finish was clicked, but closure of the installer window was not confirmed",
+        click_dispatched=True,
+    )
+
+
 def click_and_confirm(
     desktop: DesktopControl,
     *,
@@ -309,6 +394,9 @@ def click_and_confirm(
         prefer_bottommost=prefer_bottommost,
         installer_step=step,
     )
+    if step == "installer_complete":
+        return _confirm_finish(desktop, clicked, transition_timeout)
+
     deadline = time.monotonic() + transition_timeout
     stable_state = None
     stable_observations = 0

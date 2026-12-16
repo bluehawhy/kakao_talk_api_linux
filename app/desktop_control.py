@@ -16,7 +16,7 @@ import re
 import subprocess
 import threading
 import time
-from typing import Iterator
+from typing import Callable, Iterator
 from uuid import uuid4
 
 from PIL import Image
@@ -29,6 +29,8 @@ _THREAD_LOCK = threading.RLock()
 _THREAD_STATE = threading.local()
 _KEY_SEQUENCE = re.compile(r"^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*$")
 _MAX_CLIPBOARD_BYTES = 1024 * 1024
+_SETUP_WINDOW = r"^[[:space:]]*(KakaoTalk Setup|카카오톡 설치|Installer Language)[[:space:]]*$"
+_CLIENT_WINDOW = r"^[[:space:]]*(KakaoTalk|카카오톡)[[:space:]]*$"
 
 
 class DesktopError(RuntimeError):
@@ -180,6 +182,25 @@ class DesktopControl:
             "ocr": pages,
         }
 
+    def observe_kakao_windows(self) -> str:
+        """Check setup/client presence using X11 metadata only; read no pixels."""
+        for kind, pattern in (("setup", _SETUP_WINDOW), ("client", _CLIENT_WINDOW)):
+            try:
+                result = subprocess.run(
+                    ("xdotool", "search", "--onlyvisible", "--name", pattern),
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=3, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise DesktopError("KakaoTalk window check unavailable") from exc
+            if result.returncode == 0 and result.stdout.strip() and not result.stderr:
+                return kind
+            # Exit 1 and no diagnostics means no match. A display error is
+            # not evidence that a window was closed.
+            if result.returncode != 1 or result.stderr or result.stdout.strip():
+                raise DesktopError("KakaoTalk window check unavailable")
+        return "none"
+
     def active_window(self) -> dict[str, object]:
         with desktop_transaction():
             active_error = None
@@ -284,6 +305,8 @@ class DesktopControl:
         prefer_bottommost: bool = False,
         prefer_topmost: bool = False,
         installer_step: str | None = None,
+        expected_window: dict[str, object] | None = None,
+        ocr_condition: Callable[[str], bool] | None = None,
     ) -> dict[str, object]:
         """Click OCR-detected text in a named window, with an optional safe fallback."""
         if not isinstance(window_title, str) or not window_title.strip():
@@ -310,6 +333,9 @@ class DesktopControl:
         with desktop_transaction():
             window = self.active_window()
             title = str(window["title"])
+            if expected_window is not None and window != expected_window:
+                record("input_not_dispatched", reason="unexpected_window")
+                raise DesktopError("active window changed after installer notice verification")
             if window_title.casefold() not in title.casefold():
                 record("input_not_dispatched", reason="unexpected_window")
                 raise DesktopError("active window title does not match")
@@ -332,6 +358,12 @@ class DesktopControl:
             except (OSError, ValueError) as exc:
                 record("input_not_dispatched", reason="button_ocr_failed")
                 raise DesktopError("button text recognition could not complete") from exc
+
+            if ocr_condition is not None and not any(
+                ocr_condition(str(page.get("text", ""))) for page in pages
+            ):
+                record("input_not_dispatched", reason="dialog_body_changed")
+                raise DesktopError("installer notice text changed before clicking")
 
             # Reuse the same active-window OCR and localized footer pass shown
             # to the user. This keeps button clicks aligned with the visible

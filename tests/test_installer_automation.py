@@ -51,7 +51,7 @@ class InstallerAutomationTests(unittest.TestCase):
             "카카오톡 설치 ", "카카오톡 설치가 완료되었습니다.",
             "카카오톡 설치가 완료되었습니다.\n마침",
         )
-        desktop.active_window.return_value = {"title": "카카오톡", "id": 21}
+        desktop.observe_kakao_windows.return_value = "client"
         with (
             patch.object(flow, "_screen_text", return_value="로그인") as read,
             patch.object(flow.time, "sleep"),
@@ -59,7 +59,7 @@ class InstallerAutomationTests(unittest.TestCase):
             result = flow.advance_installer(desktop)
         self.assertEqual(result["step"], "installer_complete")
         self.assertTrue(result["transition_verified"])
-        self.assertEqual(read.call_count, 2)
+        read.assert_not_called()
         desktop.click_named_button.assert_called_once()
 
     def test_no_blind_click_on_split_conflicting_or_unknown_observations(self):

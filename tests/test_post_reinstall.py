@@ -1,0 +1,178 @@
+"""Synthetic final-window scenarios only. Do not launch Wine or touch live X11."""
+
+import asyncio
+from contextlib import nullcontext
+from io import BytesIO
+from itertools import count
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
+
+from PIL import Image
+from app import desktop_control as control, installer_flow as flow, main, reinstall
+from test_installer_automation import fake_desktop
+
+
+NOTICE = (
+    "KakaoTalk installation is for the current user only.\n"
+    "Running the installer as administrator may install it for a different user "
+    "or prevent updates from working properly.\n"
+    "If possible, please run it normally. Click OK to continue the installation.\nOK"
+)
+FINISH = "카카오톡 설치가 완료되었습니다.\n마침"
+
+
+class FinishAndNoticeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(flow, "desktop_transaction", return_value=nullcontext()))
+        self.enterContext(patch.object(flow, "_step_log"))
+
+    def test_finish_never_accepts_another_setup_or_reads_client_pixels(self):
+        desktop = fake_desktop("카카오톡 설치", FINISH)
+        desktop.observe_kakao_windows.return_value = "setup"
+        clock = SimpleNamespace(monotonic=count().__next__, sleep=lambda _: None)
+        with patch.object(flow, "time", clock), patch.object(flow, "_screen_text") as pixels:
+            with self.assertRaises(flow.InstallerFlowError) as error:
+                flow.click_and_confirm(
+                    desktop, window_title="카카오톡 설치", button_names=("마침",),
+                    step="installer_complete", transition_timeout=10,
+                )
+        self.assertTrue(error.exception.click_dispatched)
+        desktop.click_named_button.assert_called_once()
+        pixels.assert_not_called()
+
+    def test_transient_blank_then_setup_is_not_closure(self):
+        desktop = fake_desktop("카카오톡 설치", FINISH)
+        desktop.observe_kakao_windows.side_effect = ["none", "setup", "none", "none"]
+        with patch.object(flow.time, "sleep"):
+            result = flow.advance_installer(desktop)
+        self.assertTrue(result["transition_verified"])
+        self.assertEqual(result["next_window_title"], "")
+        self.assertEqual(desktop.observe_kakao_windows.call_count, 4)
+
+    def test_unknown_warning_choices_and_unrelated_window_do_not_claim_or_click(self):
+        for title, body in (
+            ("KakaoTalk Setup", "Installation failed. Click OK to continue.\nOK"),
+            ("KakaoTalk Setup", NOTICE.replace("\nOK", "\nCancel\nOK")),
+            ("KakaoTalk", NOTICE),
+        ):
+            desktop = fake_desktop(title, body)
+            desktop.active_window.return_value = {"title": title, "id": 20}
+            claim = MagicMock()
+            self.assertFalse(flow.confirm_post_reinstall_notice(desktop, claim))
+            claim.assert_not_called()
+            desktop.click_named_button.assert_not_called()
+            if title == "KakaoTalk":
+                desktop.recognize_screen.assert_not_called()
+
+    def test_known_notice_requires_claim_and_passes_same_window_to_ocr_click(self):
+        desktop = fake_desktop("KakaoTalk Setup", NOTICE)
+        window = {"title": "KakaoTalk Setup", "id": 20}
+        desktop.active_window.return_value = window
+        claim = MagicMock(side_effect=[True, False])
+        self.assertTrue(flow.confirm_post_reinstall_notice(desktop, claim))
+        self.assertFalse(flow.confirm_post_reinstall_notice(desktop, claim))
+        desktop.click_named_button.assert_called_once()
+        kwargs = desktop.click_named_button.call_args.kwargs
+        self.assertEqual(kwargs["expected_window"], window)
+        self.assertEqual(kwargs["button_names"], ("OK",))
+        self.assertTrue(kwargs["ocr_condition"](NOTICE))
+        self.assertNotIn("fallback_key", kwargs)
+        self.assertNotIn("fallback_ratio", kwargs)
+
+    def test_changed_body_in_same_window_prevents_click_at_dispatch(self):
+        desktop = control.DesktopControl()
+        png = BytesIO()
+        Image.new("RGB", (350, 170), "white").save(png, format="PNG")
+        window = {"id": 2, "title": "KakaoTalk Setup"}
+        with (
+            patch.object(control, "desktop_transaction", return_value=nullcontext()),
+            patch.object(control, "_run", return_value=png.getvalue()),
+            patch.object(control, "recognize_dialog", return_value=(
+                [{"psm": 6, "text": "An unrelated setup error\nOK", "words": []}], {}, (1, 1),
+            )),
+            patch.object(desktop, "active_window", return_value=window),
+            patch.object(desktop, "window_geometry", return_value={
+                "x": 0, "y": 0, "width": 350, "height": 170,
+            }),
+            patch.object(desktop, "click") as click,
+            patch.object(desktop, "press") as press,
+        ):
+            with self.assertRaises(control.DesktopError):
+                desktop.click_named_button(
+                    window_title="KakaoTalk Setup", expected_window=window, button_names=("OK",),
+                    ocr_condition=flow._is_current_user_notice,
+                )
+            click.assert_not_called()
+            press.assert_not_called()
+
+    def test_bad_x_display_is_not_a_no_window_result(self):
+        desktop = control.DesktopControl()
+        with patch.object(control.subprocess, "run", return_value=SimpleNamespace(
+            returncode=1, stdout=b"", stderr=b"Error: Can't open display",
+        )):
+            with self.assertRaises(control.DesktopError):
+                desktop.observe_kakao_windows()
+
+
+class PostInstallWorkerTests(unittest.TestCase):
+    def run_worker(self, observations, *, confirmed=True, job_status="complete"):
+        manager = MagicMock()
+        manager.work.return_value = Path("/fixture/KakaoTalkUI.exe")
+        manager.status.return_value = {"id": "fixture", "status": job_status}
+        manager.claim_post_reinstall_notice.return_value = True
+        process = MagicMock()
+        process.wait = AsyncMock(return_value=0)
+
+        def confirm(_, claim):
+            return confirmed and claim()
+
+        with (
+            patch.object(main.reinstall, "instance", return_value=manager),
+            patch.object(main, "wait_for_kakao_window", AsyncMock(side_effect=observations)),
+            patch.object(main, "confirm_post_reinstall_notice", side_effect=confirm) as notice,
+            patch.object(main, "mark_reinstall_window") as mark,
+            patch.object(main.asyncio, "create_subprocess_exec", AsyncMock(return_value=process)) as launch,
+        ):
+            asyncio.run(main.run_kakao_reinstall())
+        return notice, mark, launch
+
+    def test_matching_setup_notice_can_be_acknowledged_without_second_launch(self):
+        notice, mark, launch = self.run_worker(["setup", "client"])
+        notice.assert_called_once()
+        launch.assert_not_called()
+        self.assertEqual(mark.call_args.args, ("complete", "process_running"))
+
+    def test_unknown_or_repeated_setup_never_causes_another_launch(self):
+        for observations, confirmed in ((["setup"], False), (["setup", "setup"], True)):
+            notice, mark, launch = self.run_worker(observations, confirmed=confirmed)
+            notice.assert_called_once()
+            launch.assert_not_called()
+            self.assertEqual(mark.call_args.args, ("reinstall_confirmation_required", "launch_unconfirmed"))
+
+    def test_failed_reinstall_does_not_authorize_a_postinstall_click(self):
+        notice, _, launch = self.run_worker(["setup"], job_status="failed")
+        notice.assert_not_called()
+        launch.assert_not_called()
+
+    def test_verified_no_window_can_launch_once_and_wait_for_client(self):
+        notice, mark, launch = self.run_worker(["none", "client"])
+        notice.assert_not_called()
+        launch.assert_awaited_once()
+        self.assertEqual(mark.call_args.args, ("complete", "process_running"))
+
+    def test_claim_is_persistent_and_only_for_completed_operation(self):
+        with TemporaryDirectory() as temp:
+            instance = reinstall.Reinstall(Path(temp) / "prefix")
+            operation = str(uuid4())
+            (instance.directory / operation).mkdir(parents=True)
+            job = {"id": operation, "slot": 0}
+            instance._save(job, "installing")
+            self.assertFalse(instance.claim_post_reinstall_notice(operation))
+            instance._save(job, "complete")
+            self.assertFalse(instance.claim_post_reinstall_notice(str(uuid4())))
+            self.assertTrue(instance.claim_post_reinstall_notice(operation))
+            self.assertFalse(reinstall.Reinstall(instance.prefix).claim_post_reinstall_notice(operation))

@@ -31,6 +31,7 @@ from app.installer_flow import (
     click_and_confirm,
     click_wine_mono_install,
     confirm_kakao_setup_warning,
+    confirm_post_reinstall_notice,
     is_installer_window,
     installer_window_kind,
 )
@@ -84,8 +85,14 @@ INSTALL_STAGES = {
     "failed_kakao_installation": (5, "카카오톡 설치 실패"),
     "reinstall_stopping": (4, "기존 카카오톡 종료 및 설치 파일 준비"),
     "reinstall_recovery_required": (5, "재설치 중단 · 기존 설치 파일 보관 중"),
+    "reinstall_checking_window": (6, "프로그램 설치됨 · 카카오톡 창 확인 중"),
+    "reinstall_confirmation_required": (6, "프로그램 설치됨 · 남은 설치 창을 확인해 주세요"),
+    "reinstall_launch_unconfirmed": (6, "프로그램 설치됨 · 카카오톡 실행 화면 확인 불가"),
 }
-VALID_STATES = {"starting", "initializing", "installing_dependencies", "wine_ready", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "resetting", "reset_failed", "install_required"}
+REINSTALL_WINDOW_STAGES = {
+    "reinstall_checking_window", "reinstall_confirmation_required", "reinstall_launch_unconfirmed",
+}
+VALID_STATES = {"starting", "initializing", "installing_dependencies", "wine_ready", "installer_missing", "downloading_installer", "installer_download_failed", "installing", "install_failed", "launching", "process_running", "process_exited", "launch_unconfirmed", "resetting", "reset_failed", "install_required"}
 DESKTOP_STATE_FILE = Path("/tmp/kakao-debug-state")
 DESKTOP_STATES = {"starting", "enabled", "stopped", "password_required", "failed", "configuration_error"}
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
@@ -214,6 +221,14 @@ async def server_installer_automation() -> None:
                 installer_log("kakao_installer", "check_failed", reason="desktop_error")
             except Exception:
                 installer_log("kakao_installer", "check_failed", reason="unexpected_error")
+        if stage in REINSTALL_WINDOW_STAGES - {"reinstall_checking_window"}:
+            # If the user cleared an installer prompt manually, only observe
+            # the desktop. Do not press buttons or attempt another launch.
+            try:
+                if await wait_for_kakao_window(samples=2, delay=0.75) == "client":
+                    mark_reinstall_window("complete", "process_running")
+            except (DesktopError, OSError):
+                pass
         await asyncio.sleep(max(1, interval - (time.monotonic() - tick_started)))
 
 
@@ -499,38 +514,82 @@ def update_reinstall_status(phase: str) -> None:
     reinstall.write_atomic(STATE_FILE, state + "\n")
 
 
+def mark_reinstall_window(stage: str, state: str) -> None:
+    reinstall.write_atomic(INSTALL_STAGE_FILE, stage + "\n")
+    reinstall.write_atomic(STATE_FILE, state + "\n")
+    installer_log("installer_complete", "post_install_window_status", stage=stage)
+
+
+async def wait_for_kakao_window(*, samples: int, delay: float = 1) -> str:
+    last = "unavailable"
+    stable = 0
+    for index in range(samples):
+        if index:
+            await asyncio.sleep(delay)
+        try:
+            observed = await asyncio.to_thread(DesktopControl().observe_kakao_windows)
+        except DesktopError:
+            observed = "unavailable"
+        stable = stable + 1 if observed == last else 1
+        last = observed
+        if observed == "client" and stable >= 2:
+            return observed
+    # A single no-window observation right after the setup closed is not
+    # enough for a separate Wine launch.
+    if stable < 2 and last in {"none", "client"}:
+        return "unavailable"
+    return last
+
+
 async def run_kakao_reinstall(*, recovery: bool = False) -> None:
     try:
+        manager = reinstall.instance()
         executable = await asyncio.to_thread(
-            reinstall.instance().work, update_reinstall_status, recovery=recovery,
+            manager.work, update_reinstall_status, recovery=recovery,
             expect_running=not recovery and runtime_state() in {"launching", "process_running"},
         )
         if executable is None:
             return
-        # The wizard can launch the verified client itself.
-        existing = await asyncio.create_subprocess_exec(
-            "xdotool", "search", "--onlyvisible", "--name", "^(KakaoTalk|카카오톡)[[:space:]]*$",
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        if await existing.wait() == 0:
-            reinstall.write_atomic(STATE_FILE, "process_running\n")
-            return
-        launched = await asyncio.create_subprocess_exec(
-            "wine", str(executable),
-            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-        )
-        reinstall.write_atomic(STATE_FILE, "process_running\n")
-        current = reinstall_status()
-        asyncio.create_task(reap_reinstalled_client(launched, current["id"] if current else None))
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        print("KAKAO_REINSTALL event=worker_or_launch_failed", flush=True)
+        print("KAKAO_REINSTALL event=worker_failed", flush=True)
+        return
 
+    async def reconcile(samples: int) -> str:
+        observed = await wait_for_kakao_window(samples=samples)
+        if observed == "setup":
+            job = manager.status()
+            if job and job["status"] == "complete":
+                try:
+                    confirmed = await asyncio.to_thread(
+                        confirm_post_reinstall_notice, DesktopControl(),
+                        lambda: manager.claim_post_reinstall_notice(job["id"]),
+                    )
+                except DesktopError:
+                    confirmed = False
+                if confirmed:
+                    return await wait_for_kakao_window(samples=10)
+        return observed
 
-async def reap_reinstalled_client(process, request_id: str | None) -> None:
-    await process.wait()
-    current = reinstall_status()
-    if current and current.get("id") == request_id and current["status"] in {"complete", "failed"}:
-        reinstall.write_atomic(STATE_FILE, "process_exited\n")
+    mark_reinstall_window("reinstall_checking_window", "launching")
+    try:
+        # The wizard can launch KakaoTalk itself. Reconcile it for several
+        # samples before considering a separate launch.
+        observed = await reconcile(samples=9)
+        if observed == "none":
+            launched = await asyncio.create_subprocess_exec(
+                "wine", str(executable),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+            asyncio.create_task(launched.wait())
+            observed = await reconcile(samples=12)
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        observed = "unavailable"
+    if observed == "client":
+        mark_reinstall_window("complete", "process_running")
+    elif observed == "setup":
+        mark_reinstall_window("reinstall_confirmation_required", "launch_unconfirmed")
+    else:
+        mark_reinstall_window("reinstall_launch_unconfirmed", "launch_unconfirmed")
 
 
 @app.post("/v1/kakao/reinstall", status_code=202)
@@ -548,6 +607,12 @@ async def start_kakao_reinstall(
         if active and active.get("id") == str(body.request_id):
             return {"accepted": True, "operation": "kakao_reinstall", "status": active["status"]}
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
+
+    if install_progress()["stage"] in REINSTALL_WINDOW_STAGES:
+        current = reinstall_status()
+        if current and current.get("id") == str(body.request_id):
+            return {"accepted": True, "operation": "kakao_reinstall", "status": current["status"]}
+        raise HTTPException(status_code=409, detail={"code": "reinstall_window_unconfirmed"})
 
     try:
         job, queued = reinstall.instance().enqueue(str(body.request_id), read_install_mode())
@@ -586,7 +651,9 @@ def install_progress() -> dict[str, object]:
         # a validated bin/KakaoTalkUI.exe or legacy KakaoTalk.exe.
         "install_mode": install_mode,
         "success": install_mode == "installed" and not busy,
-        "reinstall_available": install_mode == "installed" and not busy and not restart_pending,
+        "reinstall_available": (
+            install_mode == "installed" and not busy and not restart_pending and stage not in REINSTALL_WINDOW_STAGES
+        ),
         "reinstall_status": job_status,
         "reinstall_reason": job.get("reason") if job else None,
         "result": ("failed" if job_status == "recovery_required" else "pending" if busy else

@@ -263,6 +263,8 @@
           ? "상태: 카카오톡 재설치 중" : "상태: 카카오톡 재설치 준비 중";
       } else if (reinstallStatus === "recovery_required") {
         installationStatus.textContent = "상태: 재설치 중단 · 기존 설치 파일 보관 중";
+      } else if (["reinstall_checking_window", "reinstall_confirmation_required", "reinstall_launch_unconfirmed"].includes(installation?.stage)) {
+        installationStatus.textContent = "상태: " + installation.label;
       } else if (installed) {
         installationStatus.textContent = reinstallStatus === "failed"
           ? installation?.reinstall_reason === "client_identity_unverified"
@@ -427,6 +429,7 @@
         const messages = {
           unsupported_package_path: "표준 설치 경로의 카카오톡을 확인하지 못했습니다. 기존 데이터는 변경하지 않았습니다.",
           reinstall_busy: "이미 재설치가 진행 중이거나 복구가 필요합니다.",
+          reinstall_window_unconfirmed: "기존 설치 창이나 카카오톡 실행 상태를 먼저 확인해 주세요.",
           reinstall_not_available: "설치 완료 상태에서만 재설치할 수 있습니다.",
           retained_packages_require_review: "이전 재설치에서 보관한 파일의 확인이 필요합니다. 설치와 사용자 데이터는 변경하지 않았습니다."
         };

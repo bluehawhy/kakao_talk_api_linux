@@ -390,6 +390,27 @@ class Reinstall:
         }, "queued")
         return job, True
 
+    def claim_post_reinstall_notice(self, request_id: str) -> bool:
+        """Persist at most one automatic OK attempt for a verified reinstall."""
+        job = self.status()
+        if not job or job["id"] != request_id or job["status"] != "complete":
+            return False
+        work = self.directory / job["id"]
+        if not safe_directory(work):
+            return False
+        marker = work / "post-install-notice-attempted"
+        try:
+            fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            return False
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sync_dir(work)
+        return True
+
+
     def _installer(self) -> Path:
         if not pe_file(INSTALLER):
             temp = INSTALLER.with_suffix(".download")
