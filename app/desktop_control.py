@@ -30,7 +30,7 @@ _THREAD_STATE = threading.local()
 _KEY_SEQUENCE = re.compile(r"^[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*$")
 _MAX_CLIPBOARD_BYTES = 1024 * 1024
 _SETUP_WINDOW = r"^[[:space:]]*(KakaoTalk Setup|카카오톡 설치|Installer Language)[[:space:]]*$"
-_CLIENT_WINDOW = r"^[[:space:]]*(KakaoTalk|카카오톡)[[:space:]]*$"
+_CLIENT_WINDOW = r"^[[:space:]]*(KakaoTalk( Login)?|카카오톡( 로그인)?)[[:space:]]*$"
 
 
 class DesktopError(RuntimeError):
@@ -183,8 +183,8 @@ class DesktopControl:
         }
 
     def observe_kakao_windows(self) -> str:
-        """Check setup/client presence using X11 metadata only; read no pixels."""
-        for kind, pattern in (("setup", _SETUP_WINDOW), ("client", _CLIENT_WINDOW)):
+        """Disambiguate setup and the foreground client using X11 IDs, never pixels."""
+        def visible_ids(pattern: str) -> set[int]:
             try:
                 result = subprocess.run(
                     ("xdotool", "search", "--onlyvisible", "--name", pattern),
@@ -194,12 +194,29 @@ class DesktopControl:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise DesktopError("KakaoTalk window check unavailable") from exc
             if result.returncode == 0 and result.stdout.strip() and not result.stderr:
-                return kind
-            # Exit 1 and no diagnostics means no match. A display error is
-            # not evidence that a window was closed.
-            if result.returncode != 1 or result.stderr or result.stdout.strip():
-                raise DesktopError("KakaoTalk window check unavailable")
-        return "none"
+                try:
+                    return {_positive_int(int(value), "window_id") for value in result.stdout.split()}
+                except ValueError as exc:
+                    raise DesktopError("KakaoTalk window check returned invalid IDs") from exc
+            if result.returncode == 1 and not result.stderr and not result.stdout.strip():
+                return set()
+            raise DesktopError("KakaoTalk window check unavailable")
+
+        setup = visible_ids(_SETUP_WINDOW)
+        client = visible_ids(_CLIENT_WINDOW)
+        if not setup:
+            return "client" if client else "none"
+        if client:
+            # A mapped installer can remain behind the actual login window.
+            # Use the real X11 focus, not active_window()'s visible-area
+            # fallback, which could promote a background or unrelated window.
+            try:
+                focused = _positive_int(int(_run("xdotool", "getactivewindow", timeout=3).strip()), "window_id")
+            except (DesktopError, ValueError):
+                return "setup"
+            if focused in client and focused not in setup:
+                return "client"
+        return "setup"
 
     def active_window(self) -> dict[str, object]:
         with desktop_transaction():

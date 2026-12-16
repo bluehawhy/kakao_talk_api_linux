@@ -77,7 +77,7 @@ find_kakao_executable() (
 
 kakao_client_visible() {
   # "KakaoTalk Setup" / "카카오톡 설치" are not the running client.
-  xdotool search --onlyvisible --name '^[[:space:]]*(KakaoTalk|카카오톡)[[:space:]]*$' >/dev/null 2>&1
+  xdotool search --onlyvisible --name '^[[:space:]]*(KakaoTalk( Login)?|카카오톡( 로그인)?)[[:space:]]*$' >/dev/null 2>&1
 }
 kakao_setup_visible() {
   xdotool search --onlyvisible --name '^[[:space:]]*(KakaoTalk Setup|카카오톡 설치|Installer Language)[[:space:]]*$' >/dev/null 2>&1

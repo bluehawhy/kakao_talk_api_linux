@@ -132,6 +132,47 @@ class FinishAndNoticeTests(unittest.TestCase):
             flow.advance_installer(desktop, follow_up_attempts=attempts)
         desktop.click_named_button.assert_called_once()
 
+    @staticmethod
+    def visible_windows(ids=b""):
+        return SimpleNamespace(returncode=0 if ids else 1, stdout=ids, stderr=b"")
+
+    def test_focused_login_wins_over_background_setup(self):
+        desktop = control.DesktopControl()
+        with (
+            patch.object(control.subprocess, "run", side_effect=[
+                self.visible_windows(b"100\n"), self.visible_windows(b"200\n"),
+            ]) as search,
+            patch.object(control, "_run", return_value=b"200\n") as focus,
+            patch.object(desktop, "recognize_screen") as pixels,
+        ):
+            self.assertEqual(desktop.observe_kakao_windows(), "client")
+            self.assertIn("카카오톡( 로그인)?", search.call_args.args[0][-1])
+            focus.assert_called_once_with("xdotool", "getactivewindow", timeout=3)
+            pixels.assert_not_called()
+
+    def test_foreground_setup_and_unknown_focus_are_not_ready(self):
+        for focused in (b"100", b"300", b"bad", control.DesktopError("focus unavailable")):
+            desktop = control.DesktopControl()
+            options = {"side_effect": focused} if isinstance(focused, Exception) else {"return_value": focused}
+            with (
+                patch.object(control.subprocess, "run", side_effect=[
+                    self.visible_windows(b"100\n"), self.visible_windows(b"200\n"),
+                ]),
+                patch.object(control, "_run", **options),
+            ):
+                self.assertEqual(desktop.observe_kakao_windows(), "setup")
+
+    def test_client_without_setup_needs_no_foreground_assumption(self):
+        desktop = control.DesktopControl()
+        with (
+            patch.object(control.subprocess, "run", side_effect=[
+                self.visible_windows(), self.visible_windows(b"200\n"),
+            ]),
+            patch.object(control, "_run") as focus,
+        ):
+            self.assertEqual(desktop.observe_kakao_windows(), "client")
+            focus.assert_not_called()
+
     def test_bad_x_display_is_not_a_no_window_result(self):
         desktop = control.DesktopControl()
         with patch.object(control.subprocess, "run", return_value=SimpleNamespace(
