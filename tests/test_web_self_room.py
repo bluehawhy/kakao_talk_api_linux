@@ -97,3 +97,21 @@ class WebSelfRoomTests(unittest.TestCase):
         self.room.launcher.open.assert_not_called()
         with self.assertRaisesRegex(ClosedRoomError,"closed_room_open_unconfirmed"):
             self.room.assert_opened("owner")
+
+    def test_visible_result_is_session_bound_and_consumed_without_entering_search(self):
+        # 목적: 현재 보이는 결과의 승인은 등록자 한 명과 한 번의 열기로 제한.
+        # 방법: 검색 입력 없는 캡처를 승인해 다른 세션, 등록 세션, 재호출을 검증.
+        import hashlib
+        expected=hashlib.sha256(bytes(200*170*3)).hexdigest()
+        self.room.launcher.gui.snapshot.return_value=(expected,(30,50))
+        self.save("owner","visible")
+        self.room.launcher.prepare_query.assert_not_called()
+        self.room.launcher.open_visible.return_value=SimpleNamespace(pid=6,process_start="100")
+        with patch.object(web,"_unique_candidate",side_effect=RoomTargetError("room_not_found")):
+            with self.assertRaises(ClosedRoomError):
+                self.room.open("other",self.auth)
+            self.room.open("owner",self.auth)
+            with self.assertRaises(ClosedRoomError):
+                self.room.open("owner",self.auth)
+        self.room.launcher.open_visible.assert_called_once()
+        self.room.launcher.open.assert_not_called()

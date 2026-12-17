@@ -10,7 +10,7 @@ import time
 
 from PIL import Image
 
-from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher, Shell, shell_identity
+from app.closed_room_target import Anchor, ClosedRoomError, ClosedRoomLauncher, Shell, _validated_rect, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
 
@@ -34,7 +34,7 @@ class WebSelfRoom:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.launcher = ClosedRoomLauncher(Path("/data/wine/.kakao-web-self-room-v1"))
-        self.pending = self.entry = self.ready = self.expiry = self.opened = None
+        self.pending = self.entry = self.ready = self.expiry = self.opened = self.visible = None
 
     def _drop(self, expected):
         # Discard the only in-memory capture even if the browser walks away.
@@ -95,10 +95,19 @@ class WebSelfRoom:
             if min(w, h) <= 0 or x + w > pending.shell.width or y + h > pending.shell.height:
                 raise ValueError("area outside capture")
             expected = hashlib.sha256(pending.pixels.crop((x, y, x + w, y + h)).tobytes()).hexdigest()
+            if body.stage == "visible":
+                _validated_rect(pending.shell, body.rect, body.point, result=True)
+                anchor = Anchor(body.rect, body.point, expected)
+                actual, _ = self.launcher.gui.snapshot(pending.shell, anchor)
+                if actual != expected:
+                    raise ClosedRoomError("search_results_changed")
+                self.ready = self.opened = None
+                self.visible = (pending.owner, body.name, pending.shell, anchor, self.clock() + 180)
+                return
             self.launcher.enroll(body.stage, body.name, pending.shell, body.rect, body.point, body.clicks,
                                  expected_digest=expected, visual_readback=pending.visual_readback)
             if body.stage == "entry":
-                self.ready = self.opened = None
+                self.ready = self.opened = self.visible = None
                 self.entry = pending.owner, body.name, pending.shell
             else:
                 self.ready = self.entry
@@ -107,9 +116,13 @@ class WebSelfRoom:
     def open(self, owner, authorize):
         with desktop_transaction(timeout=3):
             authorize()
-            if not self.ready or not hmac.compare_digest(self.ready[0], _hash(owner)):
+            target = self.visible or self.ready
+            if not target or not hmac.compare_digest(target[0], _hash(owner)):
                 raise ClosedRoomError("closed_room_not_enrolled")
-            _, name, shell = self.ready
+            if self.visible and self.visible[4] <= self.clock():
+                self.visible = None
+                raise ClosedRoomError("closed_room_not_enrolled")
+            _, name, shell = target[:3]
             self.launcher.gui.guard(shell, focused=False)
             self.opened = None
             try:
@@ -119,7 +132,13 @@ class WebSelfRoom:
                     raise
             else:
                 raise ClosedRoomError("close_self_chat_first")
-            focus = self.launcher.open(name, authorize=authorize)
+            if self.visible:
+                # The independently approved visible panel is one-use.
+                anchor = self.visible[3]
+                self.visible = None
+                focus = self.launcher.open_visible(name, shell, anchor, authorize=authorize)
+            else:
+                focus = self.launcher.open(name, authorize=authorize)
             if (focus.pid, focus.process_start) != (shell.pid, shell.process_start):
                 raise ClosedRoomError("closed_room_open_unconfirmed")
             authorize()

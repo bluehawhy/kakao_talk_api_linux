@@ -382,21 +382,41 @@ class ClosedRoomLauncher:
             if final != result.digest or checked_point != point:
                 raise ClosedRoomError("search_results_changed")
             self.gui.choose(shell, point, clicks)
-            deadline = self.clock() + 4
-            for _ in range(16):
-                try:
-                    focus = self.foreground(name)
-                except RoomTargetError as exc:
-                    if exc.code != "room_not_found":
-                        raise
-                else:
-                    if focus.window == shell.id or focus.pid != shell.pid or focus.process_start != shell.process_start:
-                        raise ClosedRoomError("closed_room_open_unconfirmed")
-                    return focus
-                if self.clock() >= deadline:
-                    break
-                self.wait(.22)
-            raise ClosedRoomError("closed_room_open_unconfirmed")
+            return self._confirm_foreground(shell, name)
+
+    def _confirm_foreground(self, shell, name):
+        deadline = self.clock() + 4
+        for _ in range(16):
+            try:
+                focus = self.foreground(name)
+            except RoomTargetError as exc:
+                if exc.code != "room_not_found":
+                    raise
+            else:
+                if focus.window == shell.id or focus.pid != shell.pid or focus.process_start != shell.process_start:
+                    raise ClosedRoomError("closed_room_open_unconfirmed")
+                return focus
+            if self.clock() >= deadline:
+                break
+            self.wait(.22)
+        raise ClosedRoomError("closed_room_open_unconfirmed")
+
+    def open_visible(self, name, shell, anchor, *, authorize):
+        """Open the operator-approved result already visible in the chat tab."""
+        _key(name)
+        _validated_rect(shell, anchor.rect, anchor.point, result=True)
+        with desktop_transaction(timeout=5):
+            authorize()
+            # Deliberately do not activate any different UI, paste, or use a
+            # match from the result of a failed automatic search attempt.
+            self.gui.guard(shell)
+            point = self._wait_for_anchor(shell, anchor, 2.4, "search_results_changed")
+            authorize()
+            final, checked_point = self.gui.snapshot(shell, anchor)
+            if final != anchor.digest or checked_point != point:
+                raise ClosedRoomError("search_results_changed")
+            self.gui.choose(shell, point, 2)
+            return self._confirm_foreground(shell, name)
 
 
 def main(argv=None):

@@ -183,6 +183,7 @@
       <div class="controls">
         <button id="self-room-entry" type="button">1. 빈 검색칸 캡처</button>
         <button id="self-room-result" type="button" disabled>2. 내 방 검색 및 캡처</button>
+        <button id="self-room-visible" type="button" disabled>현재 검색 결과 등록</button>
       </div>
       <img id="self-room-shot" alt="등록할 카카오톡 메인 창" draggable="false" hidden>
       <label><input type="checkbox" id="self-room-confirm"> <span id="self-room-confirm-label">선택한 영역을 확인했어요</span></label>
@@ -972,6 +973,7 @@
         setup.disabled = open.disabled = !active || busy;
         el("entry").disabled = !active || busy;
         el("result").disabled = !active || busy || !phase || name.value !== phase;
+        el("visible").disabled = !active || busy;
         el("reset").disabled = busy || !capture;
         confirm.disabled = !capture || busy;
         name.disabled = busy || !!capture;
@@ -1020,7 +1022,7 @@
       el("reset").addEventListener("click", () => {
         points = []; confirm.checked = false; status.textContent = "영역의 왼쪽 위를 누르세요."; sync();
       });
-      for (const stage of ["entry","result"]) {
+      for (const stage of ["entry","result","visible"]) {
         el(stage).addEventListener("click", () => {
           const target = name.value;
           if (!target || !target.trim()) { status.textContent = "본인 방의 정확한 표시 이름을 입력하세요."; return; }
@@ -1069,7 +1071,9 @@
           } else {
             phase = null;
             dialog.close();
-            el("state").textContent = "등록했어요. 검색어를 지우고 채팅창을 닫은 뒤 ‘나와의 채팅 열기’를 눌러 검수하세요.";
+            el("state").textContent = c.stage === "visible"
+              ? "현재 검색 결과를 확인했어요. 검색 상태를 그대로 두고 ‘나와의 채팅 열기’를 누르세요."
+              : "등록했어요. 검색어를 지우고 채팅창을 닫은 뒤 ‘나와의 채팅 열기’를 눌러 검수하세요.";
           }
         }, status);
       });

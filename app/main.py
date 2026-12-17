@@ -1049,7 +1049,7 @@ def notification_previews(authorization: str | None = Header(default=None)):
 
 class SelfRoomPreview(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stage: Literal["entry", "result"]
+    stage: Literal["entry", "result", "visible"]
 
 
 class SelfRoomEnrollment(SelfRoomPreview):

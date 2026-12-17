@@ -194,3 +194,18 @@ class ClosedRoomTargetTests(unittest.TestCase):
             native.desktop.copy_selection.return_value="다른 방"
             with self.assertRaisesRegex(ClosedRoomError,"search_text_unverified"):
                 native.verify_query(self.shell,"ㅁㅅㅋㅋ")
+
+    def test_operator_visible_search_result_rechecks_then_opens_only_matching_room(self):
+        # 목적: 직접 검색해 표시한 결과도 선택 승인과 새 방 검증 없이는 열리지 않음.
+        # 방법: 일치한 화면과 클릭 직전에만 달라지는 화면에서 실제 선택 호출을 대조.
+        auth=Mock()
+        self.matched(self.entry.digest,self.result.digest)
+        self.assertEqual(self.launch.open_visible(self.name,self.shell,self.result,authorize=auth),self.focus)
+        self.gui.enter_query.assert_not_called()
+        self.gui.choose.assert_called_once()
+        self.gui.choose.reset_mock()
+        probes=iter([self.result.digest,self.result.digest,"e"*64])
+        self.gui.snapshot.side_effect=lambda *args: (next(probes),self.result.point)
+        with self.assertRaisesRegex(ClosedRoomError,"search_results_changed"):
+            self.launch.open_visible(self.name,self.shell,self.result,authorize=auth)
+        self.gui.choose.assert_not_called()
