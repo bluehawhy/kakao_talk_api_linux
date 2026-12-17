@@ -25,6 +25,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import chat_ocr, reinstall
+from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
 from app.internal_draft import DraftUnconfirmed
 from app.internal_self_chat_api import InternalSelfChat
 from app.internal_room_target import RoomTargetError, assert_unique_room, open_registered_room
@@ -1030,11 +1031,12 @@ class InternalNamedSend(InternalNamedRoom):
 _named_chat = NamedChat(
     ledger=NamedChatLedger(Path("/data/wine/.kakao-named-send-v1.sqlite3")),
     navigate=open_registered_room, assert_unique=assert_unique_room,
+    open_closed=ClosedRoomLauncher().open,
 )
 
 
 def _named_chat_error(exc) -> JSONResponse:
-    if isinstance(exc, (NamedChatError, RoomTargetError)):
+    if isinstance(exc, (NamedChatError, RoomTargetError, ClosedRoomError)):
         return JSONResponse({"detail": {"code": exc.code}}, status_code=exc.status, headers=NO_STORE)
     return JSONResponse({"detail": {"code": "desktop_blocked"}}, status_code=409, headers=NO_STORE)
 

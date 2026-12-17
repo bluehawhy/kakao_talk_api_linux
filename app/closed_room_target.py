@@ -1,0 +1,330 @@
+"""Opt-in launcher for a closed Kakao chat with operator-enrolled search evidence."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+import hashlib
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import time
+
+from PIL import Image
+
+from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
+from app.internal_draft import _LOCAL_DISPLAY, _proc_identity, current_focus, temporary_clipboard
+from app.internal_room_target import RoomTargetError, assert_unique_room
+
+_LAUNCH_DIR = Path("/data/wine/.kakao-closed-launch-v1")
+_MAIN_TITLES = {"카카오톡", "KakaoTalk"}
+_MAX_RECORD = 4096
+
+
+class ClosedRoomError(DesktopError):
+    _STATUS = {
+        "closed_room_not_enrolled": 404,
+        "search_control_unverified": 409,
+        "search_text_unverified": 409,
+        "search_results_changed": 409,
+        "search_client_changed": 409,
+        "closed_room_open_unconfirmed": 409,
+    }
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+        self.status = self._STATUS[code]
+
+
+@dataclass(frozen=True)
+class Shell:
+    id: int
+    pid: int
+    process_start: str
+    title: str
+    width: int
+    height: int
+
+
+@dataclass(frozen=True)
+class Anchor:
+    rect: tuple[int, int, int, int]
+    point: tuple[int, int]
+    digest: str
+
+
+def shell_identity(window_id: int, *, focused=False) -> Shell:
+    if window_id < 1 or not _LOCAL_DISPLAY.fullmatch(os.environ.get("DISPLAY", "")):
+        raise ClosedRoomError("search_client_changed")
+    try:
+        title = _run("xdotool", "getwindowname", str(window_id), timeout=1).decode("utf-8").removesuffix("\n")
+        if title not in _MAIN_TITLES:
+            raise ClosedRoomError("search_client_changed")
+        pid = int(_run("xdotool", "getwindowpid", str(window_id), timeout=1))
+        if pid < 1:
+            raise ClosedRoomError("search_client_changed")
+        start = _proc_identity(pid)
+        if focused and any(int(_run("xdotool", key, timeout=1)) != window_id
+                           for key in ("getactivewindow", "getwindowfocus")):
+            raise ClosedRoomError("search_client_changed")
+        g = DesktopControl().window_geometry(window_id)
+        return Shell(window_id, pid, start, title, g["width"], g["height"])
+    except (OSError, UnicodeError, ValueError, DesktopError):
+        raise ClosedRoomError("search_client_changed") from None
+
+
+def _key(name: str) -> str:
+    if (not isinstance(name, str) or not name.strip() or len(name) > 120 or
+            not all(c.isprintable() for c in name)):
+        raise ValueError("invalid room name")
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
+def _validated_rect(shell: Shell, rect, point, *, result: bool) -> None:
+    if (len(rect) != 4 or len(point) != 2 or
+            not all(type(x) is int for x in (*rect, *point))):
+        raise ValueError("invalid search geometry")
+    left, top, width, height = rect
+    x, y = point
+    # A result anchor must include a list panel, not just a title or avatar.
+    minimum_width = max(110, int(shell.width * .76)) if result else 45
+    if not (left >= 0 and top >= 0 and width >= minimum_width and
+            height >= (max(95, int(shell.height * .48)) if result else 12) and left + width <= shell.width and
+            top + height <= shell.height and left <= x < left + width and top <= y < top + height):
+        raise ValueError("invalid search geometry")
+    if result and (shell.width - left - width > 18 or shell.height - top - height > 85):
+        raise ValueError("cover the full visible search result pane")
+
+
+def verified_new_foreground(name):
+    try:
+        focus = current_focus()
+    except DesktopError:
+        raise RoomTargetError("room_not_found") from None
+    if focus.title != name:
+        raise RoomTargetError("room_not_found")
+    assert_unique_room(name, focus)
+    return focus
+
+
+class NativeSearch:
+    def __init__(self):
+        self.desktop = DesktopControl()
+
+    def guard(self, shell: Shell, *, focused=True):
+        if shell_identity(shell.id, focused=focused) != shell:
+            raise ClosedRoomError("search_client_changed")
+
+    def activate(self, shell: Shell):
+        self.guard(shell, focused=False)
+        self.desktop.activate_window(shell.id)
+        self.guard(shell)
+
+    def snapshot(self, shell: Shell, anchor: Anchor) -> tuple[str, tuple[int, int]]:
+        self.guard(shell)
+        payload, bounds, context = self.desktop.capture_foreground_png(expected_window_id=shell.id)
+        _, _, gx, gy, w, h = context
+        x, y, width, height = anchor.rect
+        left, top, right, bottom = gx + x, gy + y, gx + x + width, gy + y + height
+        if ((w, h) != (shell.width, shell.height) or
+                not (bounds[0] <= left < right <= bounds[2] and bounds[1] <= top < bottom <= bounds[3])):
+            raise ClosedRoomError("search_client_changed")
+        with Image.open(BytesIO(payload)) as image:
+            digest = hashlib.sha256(image.crop((left, top, right, bottom)).convert("RGB").tobytes()).hexdigest()
+        self.guard(shell)
+        return digest, (gx + anchor.point[0], gy + anchor.point[1])
+
+    def shortcut(self, shell: Shell):
+        self.guard(shell)
+        self.desktop.press("ctrl+f")
+
+    def enter_query(self, shell: Shell, point, name: str):
+        self.guard(shell)
+        self.desktop.click(*point)
+        self.guard(shell)
+        with temporary_clipboard(name.encode("utf-8")):
+            self.guard(shell)
+            self.desktop.press("ctrl+a")
+            self.guard(shell)
+            self.desktop.press("ctrl+v")
+            time.sleep(.35)
+        self.verify_query(shell, name)
+
+    def verify_query(self, shell: Shell, name: str):
+        self.guard(shell)
+        self.desktop.press("ctrl+a")
+        self.guard(shell)
+        try:
+            query = self.desktop.copy_selection(timeout=1)
+        except DesktopError:
+            raise ClosedRoomError("search_text_unverified") from None
+        self.guard(shell)
+        self.desktop.press("Right")
+        if query != name:
+            raise ClosedRoomError("search_text_unverified")
+
+    def choose(self, shell: Shell, point, count: int):
+        self.guard(shell)
+        self.desktop.click(*point)
+        if count == 2:
+            time.sleep(.065)
+            try:
+                self.guard(shell)
+            except ClosedRoomError:
+                # If the first click opened a new window, do not send the
+                # second click into that new window.
+                return
+            self.desktop.click(*point)
+
+
+class ClosedRoomLauncher:
+    def __init__(self, directory=_LAUNCH_DIR, gui=None, clock=time.monotonic, wait=time.sleep,
+                 foreground=verified_new_foreground):
+        self.directory = Path(directory)
+        self.gui = gui if gui is not None else NativeSearch()
+        self.clock, self.wait, self.foreground = clock, wait, foreground
+
+    def _file(self, name):
+        return self.directory / (_key(name) + ".json")
+
+    def _load(self, name: str):
+        try:
+            fd = os.open(self._file(name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd) as stream:
+                s = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.geteuid() or
+                        stat.S_IMODE(s.st_mode) != 0o600 or s.st_size > _MAX_RECORD):
+                    raise ValueError("untrusted enrollment")
+                return json.load(stream)
+        except (OSError, ValueError):
+            raise ClosedRoomError("closed_room_not_enrolled") from None
+
+    def _store(self, name, record):
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        saved = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=self.directory, delete=False) as f:
+                saved = f.name
+                json.dump(record, f, separators=(",", ":"))
+            os.replace(saved, self._file(name))
+        finally:
+            if saved:
+                Path(saved).unlink(missing_ok=True)
+
+    @staticmethod
+    def _anchor(shell, record, *, result):
+        anchor = Anchor(tuple(record["rect"]), tuple(record["point"]), record["digest"])
+        _validated_rect(shell, anchor.rect, anchor.point, result=result)
+        if len(anchor.digest) != 64 or not all(x in "0123456789abcdef" for x in anchor.digest):
+            raise ValueError("invalid anchor")
+        return anchor
+
+    def enroll(self, stage, name, shell: Shell, rect, point, clicks):
+        _key(name)
+        result = stage == "result"
+        _validated_rect(shell, rect, point, result=result)
+        with desktop_transaction(timeout=5):
+            if result:
+                record = self._load(name)
+                if Shell(**record["shell"]) != shell or clicks not in {1, 2}:
+                    raise ClosedRoomError("search_client_changed")
+                self.gui.verify_query(shell, name)
+            else:
+                record = {"shell": asdict(shell)}
+            anchor = Anchor(tuple(rect), tuple(point), "")
+            digest, _ = self.gui.snapshot(shell, anchor)
+            record[stage] = asdict(Anchor(anchor.rect, anchor.point, digest))
+            if result:
+                record["clicks"] = clicks
+            self._store(name, record)
+
+    def _wait_for_anchor(self, shell, anchor, seconds, error):
+        deadline = self.clock() + seconds
+        matches = 0
+        # Bounded enumeration even if the monotonic source becomes unavailable.
+        for _ in range(max(1, int(seconds * 8))):
+            actual, point = self.gui.snapshot(shell, anchor)
+            matches = matches + 1 if actual == anchor.digest else 0
+            if matches == 2:
+                return point
+            if self.clock() >= deadline:
+                break
+            self.wait(.18)
+        raise ClosedRoomError(error)
+
+    def open(self, name):
+        with desktop_transaction(timeout=5):
+            try:
+                record = self._load(name)
+                shell = Shell(**record["shell"])
+                entry = self._anchor(shell, record["entry"], result=False)
+                result = self._anchor(shell, record["result"], result=True)
+                clicks = record["clicks"]
+                if type(clicks) is not int or clicks not in {1, 2}:
+                    raise ValueError("invalid click plan")
+            except (ValueError, KeyError, TypeError):
+                raise ClosedRoomError("closed_room_not_enrolled") from None
+            self.gui.activate(shell)
+            # Ctrl+F may toggle, so open it only when the enrolled empty search
+            # control isn't already present (never press Return to pick a row).
+            seen, _ = self.gui.snapshot(shell, entry)
+            if seen != entry.digest:
+                self.gui.shortcut(shell)
+            field = self._wait_for_anchor(shell, entry, 2.4, "search_control_unverified")
+            self.gui.enter_query(shell, field, name)
+            point = self._wait_for_anchor(shell, result, 3.5, "search_results_changed")
+            # Capture again immediately before dispatch; a transient or different
+            # list (including an extra homonym) cannot pass the registered proof.
+            final, checked_point = self.gui.snapshot(shell, result)
+            if final != result.digest or checked_point != point:
+                raise ClosedRoomError("search_results_changed")
+            self.gui.choose(shell, point, clicks)
+            deadline = self.clock() + 4
+            for _ in range(16):
+                try:
+                    focus = self.foreground(name)
+                except RoomTargetError as exc:
+                    if exc.code != "room_not_found":
+                        raise
+                else:
+                    if focus.window == shell.id or focus.pid != shell.pid or focus.process_start != shell.process_start:
+                        raise ClosedRoomError("closed_room_open_unconfirmed")
+                    return focus
+                if self.clock() >= deadline:
+                    break
+                self.wait(.22)
+            raise ClosedRoomError("closed_room_open_unconfirmed")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Enroll an operator-verified Kakao search control/result.")
+    parser.add_argument("stage", choices=("entry", "result"))
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--window-id", type=lambda v: int(v, 0), required=True)
+    parser.add_argument("--rect", nargs=4, type=int, required=True, metavar=("X","Y","W","H"))
+    parser.add_argument("--point", nargs=2, type=int, required=True, metavar=("X","Y"))
+    parser.add_argument("--clicks", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--confirm-visible-unique-result", action="store_true",
+                        help="Verify the complete filtered panel and selected target; result stage only.")
+    args = parser.parse_args(argv)
+    from app.named_chat import NamedChat
+    try:
+        NamedChat._allow(args.name)
+        if args.stage == "result" and not args.confirm_visible_unique_result:
+            parser.error("result enrollment requires operator confirmation")
+        shell = shell_identity(args.window_id, focused=True)
+        ClosedRoomLauncher().enroll(args.stage, args.name, shell, args.rect, args.point, args.clicks)
+    except (DesktopError, RuntimeError, OSError, ValueError):
+        print("Search control or result enrollment was not confirmed.", file=sys.stderr)
+        return 1
+    print("Search evidence enrolled. This command did not open the chat or send any message.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

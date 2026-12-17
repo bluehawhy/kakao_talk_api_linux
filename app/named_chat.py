@@ -17,6 +17,7 @@ import sys
 import time
 
 from app.desktop_control import DesktopError, desktop_transaction
+from app.internal_room_target import RoomTargetError
 from app.internal_draft import DraftRejected, Focus, current_focus, paste_draft
 from app.internal_self_chat_api import LocalArm
 from app.internal_self_test import SendUnconfirmed, send_confirmed_draft, verify_test_draft
@@ -99,9 +100,10 @@ class Stage:
 
 
 class NamedChat:
-    def __init__(self, *, ledger: Ledger, navigate, assert_unique, arm=None, clock=time.monotonic):
+    def __init__(self, *, ledger: Ledger, navigate, assert_unique, open_closed=None, arm=None, clock=time.monotonic):
         self.ledger = ledger
         self.navigate = navigate
+        self.open_closed = open_closed
         self.assert_unique = assert_unique
         self.arm = arm if arm is not None else LocalArm(NAMED_ARM_PATH)
         self.clock = clock
@@ -132,7 +134,12 @@ class NamedChat:
             self._expire()
             if self.pending:
                 raise NamedChatError("draft_pending")
-            self.navigate(name)
+            try:
+                self.navigate(name)
+            except RoomTargetError as exc:
+                if exc.code != "room_not_found" or self.open_closed is None:
+                    raise
+                self.open_closed(name)
 
     def _expire(self):
         if self.pending and self.pending.expires <= self.clock():
