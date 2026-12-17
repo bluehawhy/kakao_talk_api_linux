@@ -25,7 +25,6 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import chat_ocr, reinstall
-from app.kakao_mcp import KakaoMcp, NO_STORE, ReadCredential
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -811,51 +810,6 @@ def installation_status(authorization: str | None = Header(default=None)) -> dic
     return {"runtime": runtime_state(), **install_progress()}
 
 
-def _dot_state():
-    metadata = install_progress()
-    allowlist = ("install_mode", "stage", "step", "steps_total", "phase", "package_installed",
-                 "client_ready", "reinstall_status", "reinstall_available", "result")
-    return {"runtime": runtime_state(), "installation": {
-        key: metadata[key] for key in allowlist if isinstance(metadata.get(key), (bool, int)) or
-        (isinstance(metadata.get(key), str) and metadata[key].isascii() and metadata[key].replace("_", "").isalnum())
-    }}
-
-
-def _dot_capture():
-    try:
-        return DesktopControl().screenshot_png()
-    except DesktopError:
-        raise ValueError("카카오톡 화면을 캡처하지 못했습니다.") from None
-
-
-dot_credential = ReadCredential(Path("/data/wine/.kakao-mcp-grant-v1.json"))
-dot_mcp = KakaoMcp(_dot_state, _dot_capture, dot_credential)
-
-
-@app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
-async def dot_mcp_endpoint(request: Request):
-    return await dot_mcp.endpoint(request)
-
-
-@app.post("/v1/desktop/dot-screen/token")
-def dot_screen_token(authorization: str | None = Header(default=None)):
-    authorize_viewer_session(authorization)
-    try:
-        return JSONResponse(dot_credential.issue(), headers=NO_STORE)
-    except OSError:
-        raise HTTPException(503, detail={"code":"screen_token_storage_unavailable"}, headers=NO_STORE) from None
-
-
-@app.post("/v1/desktop/dot-screen/revoke")
-def dot_screen_revoke(authorization: str | None = Header(default=None)):
-    authorize_viewer_session(authorization)
-    try:
-        dot_credential.revoke()
-    except OSError:
-        raise HTTPException(503, detail={"code":"screen_token_storage_unavailable"}, headers=NO_STORE) from None
-    return JSONResponse({"revoked":True}, headers=NO_STORE)
-
-
 @app.get("/v1/desktop/ocr")
 def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Read OCR text and coordinates from the virtual screen without clicking."""
@@ -867,6 +821,9 @@ def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dic
             status_code=503,
             detail={"code": "screen_ocr_failed", "message": str(exc)},
         ) from exc
+
+
+NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
 
 class ChatRegion(BaseModel):
