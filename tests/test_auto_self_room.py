@@ -168,3 +168,15 @@ class AutoSelfRoomTests(unittest.TestCase):
         self.assertTrue(379<=position[0]<=388 and 114<=position[1]<=120)
         draw.rectangle((287,41,301,55),fill=(40,40,40))
         self.assertIsNone(a.AutoSelfRoom.search_icon(a.Frame(image,90,70)))
+
+
+    def test_empty_search_reads_placeholder_and_button_in_separate_regions(self):
+        # 목적: 실제 통합검색 버튼, 닫기 X와 검색 입력칸을 혼동하지 않음.
+        # 방법: 영역별 OCR을 공급하고 입력칸과 빈 문구가 모두 맞을 때만 허용.
+        field=[self.row("채팅방,",123,86)+self.row("참여자 검색",167,87)]
+        action=[self.row("통합 검색",294,86)]
+        with patch.object(a,"_ocr",side_effect=[field,action]) as ocr:
+            self.assertEqual(a.AutoSelfRoom.search_box(self.frame),((222,161),86))
+        self.assertLess(ocr.call_args_list[0].args[1][2],ocr.call_args_list[1].args[1][0])
+        with patch.object(a,"_ocr",side_effect=[[self.row("실제 검색어",123,86)]]):
+            self.assertIsNone(a.AutoSelfRoom.search_box(self.frame))

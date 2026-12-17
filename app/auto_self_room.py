@@ -298,20 +298,27 @@ class AutoSelfRoom:
     @staticmethod
     def search_box(frame):
         w,_=frame.image.size
-        words=[x for row in _ocr(frame.image,(int(w*.19),54,w-8,119),psm=11) for x in row]
-        placeholders=[q for q in words if "채팅방" in q.text or "참여자" in q.text]
-        right=[q for q in words if q.x>=int(w*.67)]
-        buttons=[q for q in right if "통합검색" == q.text.replace(" ","")]
-        if not buttons and len(right)==2 and "".join(q.text for q in sorted(right,key=lambda x:x.x))=="통합검색":
-            buttons=[min(right,key=lambda x:x.x)]
-        if not placeholders or len(buttons)!=1:
+        # Chat search shows a light-gray "채팅방, 참여자 검색" placeholder,
+        # a darker "통합검색" button, then an X. Read them independently so
+        # the frame outline and close glyph do not become OCR characters.
+        def label(area):
+            for mode in (7,11):
+                rows=_ocr(frame.image,area,psm=mode,language="kor")
+                if len(rows)!=1:
+                    continue
+                row=sorted(rows[0],key=lambda q:q.x)
+                if row and min(q.confidence for q in row)>=48:
+                    txt="".join(q.text for q in row)
+                    return re.sub(r"[\s,·/]", "", txt),row[0]
+            return "",None
+
+        hint,field=label((int(w*.292),79,int(w*.660),105))
+        if hint not in {"채팅방참여자검색","채팅방참여자","참여자검색"}:
             return None
-        field=min(placeholders,key=lambda q:q.x)
-        btn,=buttons
-        if not (int(w*.20)<=field.x<=int(w*.55) and btn.x>=int(w*.67) and
-                abs(btn.y-field.y)<=9 and min(field.confidence,btn.confidence)>=62):
+        action,button=label((int(w*.721),79,int(w*.871),105))
+        if action!="통합검색" or abs(field.y-button.y)>9:
             return None
-        return (frame.x+field.x+8,frame.y+field.y+max(2,field.height//2)),field.y
+        return (frame.x+field.x+9,frame.y+field.y+max(2,field.height//2)),field.y
 
     @staticmethod
     def proven_result(frame, name, field_y):
