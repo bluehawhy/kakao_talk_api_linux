@@ -51,6 +51,7 @@ def upstream_for(path: str) -> str:
     if path in {
         "v1/desktop/ocr", "v1/desktop/screenshot", "v1/desktop/click", "v1/desktop/viewer-status",
         "v1/wine/install", "v1/kakao/install",
+        "v1/desktop/dot-screen/approve", "v1/desktop/dot-screen/revoke",
     }:
         return DESKTOP_URL
     if path.startswith("v1/desktop"):
@@ -62,6 +63,8 @@ def upstream_for(path: str) -> str:
 
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"])
 async def proxy_http(path: str, request: Request) -> Response:
+    if path == "internal" or path.startswith("internal/"):
+        return Response(status_code=404)
     base = upstream_for(path)
     suffix = "/" + path if path else "/"
     query = request.url.query

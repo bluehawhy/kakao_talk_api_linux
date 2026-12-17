@@ -38,6 +38,7 @@
     .screen { position: relative; min-height: 360px; height: min(64vh, 720px); background: #090b10; }
     iframe { width: 100%; height: 100%; border: 0; position: absolute; inset: 0; background: #090b10; }
     .screen-message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
+    #dot-access[hidden] { display: none; }
     .screen-message[hidden] { display: none; }
     #ocr-highlight { display:none; position:absolute; z-index:3; box-sizing:border-box; border:2px solid #00ffff; pointer-events:none; }
     .capture-dialog { width:min(96vw, 1280px); max-width:96vw; max-height:94vh; padding:12px; border:1px solid #47536c; border-radius:14px; background:#171c28; color:#eef2ff; }
@@ -132,11 +133,55 @@
       <div id="ocr-lines" class="ocr-lines"><span class="empty">아직 OCR 결과가 없습니다.</span></div>
       <p id="ocr-notice" class="notice" role="status" aria-live="polite"></p>
     </section>
+    <section id="dot-access" class="card tools" hidden aria-label="Dot 비공개 화면 조회">
+      <h2>Dot 비공개 화면 조회</h2>
+      <p>설치 상태와 현재 화면만 최대 2시간 조회할 수 있어요. 화면의 대화와 인증 정보도 보일 수 있어요.</p>
+      <div class="controls">
+        <label for="dot-request">Dot 요청 번호</label>
+        <input id="dot-request" maxlength="8" pattern="[0-9a-fA-F]{8}" autocomplete="off">
+        <button id="dot-approve" type="button">일회용 코드 발급</button>
+        <button id="dot-revoke" type="button">조회 권한 즉시 끄기</button>
+      </div>
+      <p id="dot-result" role="status" aria-live="polite"></p>
+    </section>
     <footer>OCR 인식은 텍스트와 좌표만 표시합니다. 마우스 클릭은 인식된 지원 버튼을 직접 선택하고 실행할 때만 전달됩니다.</footer>
   </main>
   <script>
     const apiBase = new URLSearchParams(location.search).get("api") || "https://api.bluewaikiki.top/kakao_talk";
     const apiOrigin = new URL(apiBase).origin;
+    const dotPanel = document.getElementById("dot-access");
+    const dotResult = document.getElementById("dot-result");
+    const dotRequest = document.getElementById("dot-request");
+    const dotAllowed = apiBase === "https://api.bluewaikiki.top/kakao_talk";
+    let dotTimer;
+    async function dotAccess(mode) {
+      const active = token;
+      if (!active || !dotAllowed) return;
+      const id = dotRequest.value.trim().toLowerCase();
+      if (mode === "approve" && !/^[0-9a-f]{8}$/.test(id)) {
+        dotResult.textContent = "Dot이 알려준 요청 번호 8자리를 입력하세요.";
+        return;
+      }
+      clearTimeout(dotTimer);
+      dotResult.textContent = "확인 중…";
+      try {
+        const result = await api("/v1/desktop/dot-screen/" + mode, {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          ...(mode === "approve" ? {body:JSON.stringify({request_id:id})} : {}),
+        });
+        if (active !== token) return;
+        if (mode === "approve") {
+          dotResult.textContent = "Dot에만 전달할 일회용 코드: " + result.otp + " (" + result.expires_in + "초)";
+          dotTimer = setTimeout(() => { dotResult.textContent = "코드가 만료됐어요."; }, result.expires_in * 1000);
+        } else {
+          dotResult.textContent = "기존 화면 조회 권한과 대기 중인 요청을 모두 껐어요.";
+        }
+      } catch (error) {
+        if (active === token) dotResult.textContent = "요청을 처리하지 못했어요. 번호와 세션 상태를 확인하세요.";
+      }
+    }
+    document.getElementById("dot-approve").addEventListener("click", () => dotAccess("approve"));
+    document.getElementById("dot-revoke").addEventListener("click", () => dotAccess("revoke"));
     const statusNode = document.getElementById("status");
     const message = document.getElementById("screen-message");
     const screenNode = document.getElementById("screen");
@@ -178,6 +223,7 @@
     function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
     function setSession(value, expiresAt) {
       token = value;
+      dotPanel.hidden = !dotAllowed;
       sessionStorage.setItem("kakaoViewerToken", value);
       sessionStorage.setItem("kakaoViewerExpiresAt", String(expiresAt));
       viewerLoginButton.textContent = "로그아웃";
@@ -193,6 +239,9 @@
     }
     function clearSession() {
       token = "";
+      dotPanel.hidden = true;
+      dotRequest.value = dotResult.textContent = "";
+      clearTimeout(dotTimer);
       sessionStorage.removeItem("kakaoViewerToken");
       sessionStorage.removeItem("kakaoViewerExpiresAt");
       viewerLoginButton.textContent = "연결";

@@ -14,14 +14,15 @@ import time
 from typing import Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, UUID4
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import reinstall
+from app.dot_screen_access import ScreenGrant
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -804,6 +805,92 @@ def health() -> dict[str, object]:
 def installation_status(authorization: str | None = Header(default=None)) -> dict[str, object]:
     authorize(authorization)
     return {"runtime": runtime_state(), **install_progress()}
+
+
+# The MCP bridge calls this process over container loopback. The public
+# gateway never proxies the internal prefix.
+screen_grant = ScreenGrant()
+_SCREEN_NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+class DotScreenApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern=r"^[a-f0-9]{8}$")
+
+
+class DotScreenRedeem(DotScreenApproval):
+    proof: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    otp: str = Field(pattern=r"^[a-f0-9]{10}$")
+
+
+def _loopback(request: Request) -> None:
+    if not request.client or request.client.host != "127.0.0.1":
+        raise HTTPException(404)
+
+
+def _screen_token(request: Request, authorization: str | None) -> str:
+    _loopback(request)
+    value = authorization or ""
+    if not value.startswith("Bearer ") or len(value) > 100 or not screen_grant.remaining(value[7:]):
+        raise HTTPException(401, detail={"code": "screen_grant_required"})
+    return value[7:]
+
+
+def _screen_json(action, *args):
+    try:
+        return JSONResponse(action(*args), headers=_SCREEN_NO_STORE)
+    except ValueError as exc:
+        raise HTTPException(409, detail={"code": str(exc)}, headers=_SCREEN_NO_STORE) from None
+
+
+@app.post("/internal/dot-screen/request")
+def dot_screen_request(request: Request):
+    _loopback(request)
+    return _screen_json(screen_grant.begin)
+
+
+@app.post("/internal/dot-screen/redeem")
+def dot_screen_redeem(data: DotScreenRedeem, request: Request):
+    _loopback(request)
+    return _screen_json(screen_grant.redeem, data.request_id, data.proof, data.otp)
+
+
+@app.post("/v1/desktop/dot-screen/approve")
+def dot_screen_approve(data: DotScreenApproval, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    return _screen_json(screen_grant.approve, data.request_id)
+
+
+@app.post("/v1/desktop/dot-screen/revoke")
+def dot_screen_revoke(authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    screen_grant.revoke()
+    return JSONResponse({"revoked": True}, headers=_SCREEN_NO_STORE)
+
+
+@app.get("/internal/dot-screen/status")
+def dot_screen_status(request: Request, authorization: str | None = Header(default=None)):
+    token = _screen_token(request, authorization)
+    metadata = install_progress()
+    return JSONResponse({"runtime": runtime_state(), "installation": {
+        key: metadata[key] for key in ("install_mode", "stage", "step", "steps_total", "phase", "package_installed",
+                                    "client_ready", "reinstall_status", "reinstall_available", "result")
+        if isinstance(metadata.get(key), (bool, int)) or
+        (isinstance(metadata.get(key), str) and metadata[key].isascii() and metadata[key].replace("_", "").isalnum())
+    }, "expires_in": screen_grant.remaining(token)}, headers=_SCREEN_NO_STORE)
+
+
+@app.get("/internal/dot-screen/screenshot")
+def dot_screen_capture(request: Request, authorization: str | None = Header(default=None)):
+    _screen_token(request, authorization)
+    try:
+        image = DesktopControl().screenshot_png()
+    except DesktopError:
+        raise HTTPException(503, detail={"code": "screen_capture_failed"}) from None
+    _screen_token(request, authorization)  # Recheck expiry/revocation after capture.
+    if len(image) > 2 * 1024 * 1024:
+        raise HTTPException(413, detail={"code": "screen_capture_too_large"})
+    return Response(image, media_type="image/png", headers=_SCREEN_NO_STORE)
 
 
 @app.get("/v1/desktop/ocr")
