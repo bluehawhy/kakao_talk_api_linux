@@ -259,6 +259,23 @@ class ClosedRoomLauncher:
             self.wait(.18)
         raise ClosedRoomError(error)
 
+    def prepare_query(self, name, shell, authorize):
+        """Enter only the enrolled name into the proven empty search control."""
+        with desktop_transaction(timeout=3):
+            try:
+                record = self._load(name)
+                if Shell(**record["shell"]) != shell:
+                    raise ClosedRoomError("search_client_changed")
+                entry = self._anchor(shell, record["entry"], result=False)
+            except (ValueError, KeyError, TypeError):
+                raise ClosedRoomError("closed_room_not_enrolled") from None
+            self._wait_for_anchor(shell, entry, 1.6, "search_control_unverified")
+            authorize()
+            exact, point = self.gui.snapshot(shell, entry)
+            if exact != entry.digest:
+                raise ClosedRoomError("search_control_unverified")
+            self.gui.enter_query(shell, point, name)
+
     def open(self, name, *, authorize=None):
         with desktop_transaction(timeout=5):
             try:

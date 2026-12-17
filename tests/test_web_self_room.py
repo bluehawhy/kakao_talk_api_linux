@@ -41,6 +41,7 @@ class WebSelfRoomTests(unittest.TestCase):
         # 방법: 두 캡처를 등록한 뒤 정확한 기존 창 부재와 동명 창을 각각 모의.
         self.save("owner","entry")
         self.save("owner","result")
+        self.room.launcher.prepare_query.assert_called_once_with("테스트방", self.shell, self.auth)
         self.room.launcher.open.return_value = SimpleNamespace(pid=6, process_start="100")
         with patch.object(web,"open_registered_room",side_effect=RoomTargetError("room_not_found")):
             self.room.open("owner",self.auth)

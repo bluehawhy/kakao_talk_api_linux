@@ -167,11 +167,11 @@
     </dialog>
     <dialog id="self-room-dialog" class="capture-dialog" aria-labelledby="self-room-title">
       <form method="dialog"><strong id="self-room-title">나와의 채팅 등록</strong><button type="submit">닫기</button></form>
-      <p>가상 화면에서 카카오톡의 채팅 탭을 열고 검색칸을 비워 두세요. ‘빈 검색칸 캡처’ 후 영역을 지정하세요. 다음으로 본인 방의 정확한 이름으로 검색하고, 검색칸에 커서를 둔 채 결과를 캡처하세요.</p>
+      <p>가상 화면에서 카카오톡의 채팅 탭을 열고 검색칸을 비워 두세요. ‘빈 검색칸 캡처’ 후 영역을 지정하세요. 다음으로 ‘내 방 검색 및 캡처’를 누르면 서버가 등록한 검색칸에 이름을 입력해요.</p>
       <label>나와의 채팅 표시 이름 <input id="self-room-name" maxlength="120" autocomplete="off"></label>
       <div class="controls">
         <button id="self-room-entry" type="button">1. 빈 검색칸 캡처</button>
-        <button id="self-room-result" type="button" disabled>2. 검색 결과 캡처</button>
+        <button id="self-room-result" type="button" disabled>2. 내 방 검색 및 캡처</button>
       </div>
       <img id="self-room-shot" alt="등록할 카카오톡 메인 창" draggable="false" hidden>
       <label><input type="checkbox" id="self-room-confirm"> <span id="self-room-confirm-label">선택한 영역을 확인했어요</span></label>
@@ -1052,7 +1052,7 @@
           drop();
           if (c.stage === "entry") {
             phase = c.name;
-            status.textContent = "빈 검색칸을 저장했어요. 이 창을 닫고 가상 화면에서 본인 방 이름을 검색한 뒤, 다시 등록 창을 열어 결과를 캡처하세요.";
+            status.textContent = "빈 검색칸을 저장했어요. ‘내 방 검색 및 캡처’를 눌러 결과를 확인하세요.";
           } else {
             phase = null;
             dialog.close();

@@ -55,6 +55,13 @@ class WebSelfRoom:
                 raise DesktopError("main window must be fully visible")
             if stage == "result" and (not self.entry or self.entry[0] != _hash(owner) or self.entry[2] != shell):
                 raise ClosedRoomError("closed_room_not_enrolled")
+            if stage == "result":
+                self.launcher.prepare_query(self.entry[1], shell, authorize)
+                # Read the final rendered result, not the pre-input frame.
+                time.sleep(.37)
+                png, result_bounds, result_context = DesktopControl().capture_foreground_png(expected_window_id=shell.id)
+                if result_bounds != bounds or result_context != context:
+                    raise ClosedRoomError("search_client_changed")
             with Image.open(BytesIO(png)) as screenshot:
                 display = screenshot.crop(bounds).convert("RGB")
             result = BytesIO()
