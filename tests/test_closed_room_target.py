@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from io import BytesIO
 import json
 from pathlib import Path
@@ -120,7 +121,7 @@ class ClosedRoomTargetTests(unittest.TestCase):
         with patch.object(native, "guard"), patch("app.closed_room_target.time.sleep"):
             native.verify_query(self.shell, self.name)
         self.assertEqual([c.args[0] for c in native.desktop.press.call_args_list],
-                         ["ctrl+a", "ctrl+a", "Right"])
+                         ["Home", "shift+End", "Home", "shift+End", "Right"])
         native.desktop.click.assert_not_called()
 
     def test_api_only_falls_back_when_room_is_closed_not_when_ambiguous(self):
@@ -156,3 +157,14 @@ class ClosedRoomTargetTests(unittest.TestCase):
         with self.assertRaisesRegex(ClosedRoomError,"search_text_unverified"):
             self.launch.open(self.name)
         self.gui.choose.assert_not_called()
+
+    def test_native_empty_query_paste_never_dispatches_global_add_friend_shortcut(self):
+        # 목적: 비어 있는 검색 입력에 붙여넣을 때 앱 단축키 Ctrl+A를 누르지 않음.
+        # 방법: 서버 클립보드와 창 확인을 모의하고 정확히 한 번 붙여넣기 검증.
+        native=NativeSearch()
+        native.desktop=Mock()
+        with patch.object(native,"guard"), patch.object(native,"verify_query") as verify, patch(
+                "app.closed_room_target.temporary_clipboard",return_value=nullcontext()), patch("app.closed_room_target.time.sleep"):
+            native.enter_query(self.shell,self.entry.point,self.name)
+        native.desktop.press.assert_called_once_with("ctrl+v")
+        verify.assert_called_once_with(self.shell,self.name)

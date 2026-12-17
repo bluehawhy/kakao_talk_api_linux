@@ -151,8 +151,8 @@ class NativeSearch:
         self.guard(shell)
         with temporary_clipboard(name.encode("utf-8")):
             self.guard(shell)
-            self.desktop.press("ctrl+a")
-            self.guard(shell)
+            # Caller proved an empty search field. Ctrl+A can invoke Kakao's
+            # global Add Friend action if a Wine edit control drops focus.
             self.desktop.press("ctrl+v")
             time.sleep(.75)  # Wine can consume the X11 clipboard after key dispatch.
         self.verify_query(shell, name)
@@ -163,7 +163,9 @@ class NativeSearch:
         mismatch = False
         for attempt in range(2):
             self.guard(shell)
-            self.desktop.press("ctrl+a")
+            self.desktop.press("Home")
+            self.guard(shell)
+            self.desktop.press("shift+End")
             time.sleep(.18 if attempt == 0 else .35)
             self.guard(shell)
             try:
