@@ -154,3 +154,17 @@ class AutoSelfRoomTests(unittest.TestCase):
         self.assertEqual(ocr.call_args.kwargs["language"],"kor")
         with patch.object(a,"_ocr",return_value=[self.row("채팅방",87,47)]):
             self.assertIsNone(a.AutoSelfRoom.header(self.frame))
+
+
+    def test_search_icon_only_accepts_toolbar_magnifier(self):
+        # 목적: 채팅방을 누르지 않고 채팅 헤더의 돋보기만 선택.
+        # 방법: 확인된 화면 위치에 동일 크기의 테두리·손잡이를 그리고, 고리 없는 버튼과 구분.
+        image=self.frame.image.copy()
+        draw=ImageDraw.Draw(image)
+        draw.ellipse((286,40,298,52),outline=(40,40,40),width=2)
+        draw.line((296,50,302,56),fill=(40,40,40),width=2)
+        position=a.AutoSelfRoom.search_icon(a.Frame(image,90,70))
+        self.assertIsNotNone(position)
+        self.assertTrue(379<=position[0]<=388 and 114<=position[1]<=120)
+        draw.rectangle((287,41,301,55),fill=(40,40,40))
+        self.assertIsNone(a.AutoSelfRoom.search_icon(a.Frame(image,90,70)))

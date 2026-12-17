@@ -150,7 +150,7 @@ class AutoSelfRoom:
         self.native.guard(shell)
         return Frame(pixels,x,y)
 
-    def click_chat_tab(self,shell,frame,point,authorize):
+    def click_chat_tab(self,shell,frame,point,authorize,*,search=False):
         gx,gy,_,_=_geometry(shell)
         if (gx,gy)!=(frame.x,frame.y):
             raise AutoSelfError("self_chat_window_unverified")
@@ -158,23 +158,24 @@ class AutoSelfRoom:
         candidates=[point]
         # A small overlay can cover part of the icon. Moving is safe; any
         # alternate click still needs a gray icon pixel and the same X window.
-        for dx,dy in ((-5,1),(4,3),(-2,5)):
+        for dx,dy in (() if search else ((-5,1),(4,3),(-2,5))):
             cx,cy=px+dx-gx,py+dy-gy
             if int(shell.width*.047)<=cx<int(shell.width*.13) and 77<=cy<=128:
                 sample=frame.image.getpixel((cx,cy))
                 if 75<=min(sample)<=183 and max(sample)-min(sample)<=20:
                     candidates.append((gx+cx,gy+cy))
+        phase="search" if search else "tab"
         for x,y in candidates:
             _run("xdotool","mousemove",str(x),str(y),timeout=.85)
             time.sleep(.13)  # Let Qt receive the motion before button-down.
             pointer,path=_pointer_path()
             if pointer!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
-                print("KAKAO_AUTO_SELF phase=tab state=pointer_unconfirmed",flush=True)
+                print(f"KAKAO_AUTO_SELF phase={phase} state=pointer_unconfirmed",flush=True)
                 raise AutoSelfError("self_chat_tab_unverified")
             if shell.id in path:
                 break
         else:
-            print(f"KAKAO_AUTO_SELF phase=tab state=pointer_window_mismatch depth={len(path)} relative_x={x-gx} relative_y={y-gy}",flush=True)
+            print(f"KAKAO_AUTO_SELF phase={phase} state=pointer_window_mismatch depth={len(path)} relative_x={x-gx} relative_y={y-gy}",flush=True)
             raise AutoSelfError("self_chat_tab_unverified")
         authorize()
         self.native.guard(shell)
@@ -183,7 +184,7 @@ class AutoSelfRoom:
             time.sleep(.095)
         finally:
             _run("xdotool","mouseup","1",timeout=.8)
-        print(f"KAKAO_AUTO_SELF phase=tab state=pointer_clicked relative_x={x-gx} relative_y={y-gy}",flush=True)
+        print(f"KAKAO_AUTO_SELF phase={phase} state=pointer_clicked relative_x={x-gx} relative_y={y-gy}",flush=True)
 
     @staticmethod
     def header(frame):
@@ -267,6 +268,36 @@ class AutoSelfRoom:
         self.native.activate(shell)
         time.sleep(.42)
         return self.frame(shell)
+
+    @staticmethod
+    def search_icon(frame):
+        """Recognize the first toolbar icon, a ring with a southeast handle."""
+        image=frame.image
+        w,_=image.size
+        # The real Chats toolbar puts search well to the left of the two
+        # speech-bubble buttons. Scope the pixel test to the search slot.
+        points=set()
+        for y in range(34,66):
+            for x in range(int(w*.708),int(w*.777)):
+                r,g,b=image.getpixel((x,y))
+                if max(r,g,b)<=147:
+                    points.add((x,y))
+        if not 28<=len(points)<=155:
+            return None
+        left,right=min(p[0] for p in points),max(p[0] for p in points)
+        top,bottom=min(p[1] for p in points),max(p[1] for p in points)
+        if not (12<=right-left<=22 and 12<=bottom-top<=22):
+            return None
+        cx,cy=(left+right-3)//2,(top+bottom-3)//2
+        # Require a white central hole and the isolated southeast handle,
+        # not just any dark element in the toolbar.
+        if any(max(image.getpixel((x,y)))<210 for x in range(cx-2,cx+3) for y in range(cy-2,cy+3)):
+            return None
+        if not any(x>=right-2 and y>=bottom-2 for x,y in points):
+            return None
+        if len({y for x,y in points if x==left})<2 or len({x for x,y in points if y==top})<2:
+            return None
+        return frame.x+cx,frame.y+cy
 
     @staticmethod
     def search_box(frame):
@@ -385,11 +416,18 @@ class AutoSelfRoom:
             print("KAKAO_AUTO_SELF phase=tab state=chat_verified",flush=True)
             box=self.search_box(before)
             if box is None:
-                authorize()
-                self.native.shortcut(shell)
-                time.sleep(.43)
-                before=self.frame(shell)
-                box=self.search_box(before)
+                icon=self.search_icon(before)
+                if icon is not None:
+                    self.click_chat_tab(shell,before,icon,authorize,search=True)
+                    time.sleep(.63)
+                    before=self.frame(shell)
+                    box=self.search_box(before)
+                else:
+                    authorize()
+                    self.native.shortcut(shell)
+                    time.sleep(.43)
+                    before=self.frame(shell)
+                    box=self.search_box(before)
             if box is None:
                 print("KAKAO_AUTO_SELF phase=search state=empty_field_unverified",flush=True)
                 raise AutoSelfError("self_chat_empty_search_unverified")
