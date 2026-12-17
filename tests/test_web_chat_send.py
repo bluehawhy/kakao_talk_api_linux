@@ -270,3 +270,36 @@ class WebChatSendTests(unittest.TestCase):
             self.assertEqual(c.get(route+"/"+req["request_id"],headers=headers).json(),
                              {"state":"blocked","delivery_verified":False})
         self.assertEqual(gateway.upstream_for(route.lstrip("/")),gateway.DESKTOP_URL)
+
+    def test_accessibility_only_smoke_never_falls_back_to_ocr(self):
+        # 목적/방법: 본인 검수 문구는 UIA 전용으로 수행. 실패해도 OCR·등록 좌표로 재시도하지 않음.
+        name = "ㅂㅌㅎㅎ"
+        text = "테스트 성공!"
+        room = Focus(42, 42, name, 5, "222")
+        uia, ocr = Mock(), Mock()
+        service = web.WebChatSend(ledger=self.db, launcher=self.launcher, auto_self=ocr, accessibility=uia)
+        req = str(uuid4())
+        auth = Mock()
+        with patch.dict("os.environ", {"KAKAO_WEB_SEND_ROOMS":f'["{name}"]',
+                                      "KAKAO_WEB_AUTO_SELF_CHAT_NAME":name}):
+            uia.open.side_effect = web.AutoSelfError("self_chat_accessibility_unverified")
+            with self.assertRaisesRegex(NamedChatError,"self_chat_accessibility_unverified"):
+                service.run(req,name,text,auth)
+            self.assertEqual(service.run(req,name,text,auth),"blocked")
+            uia.open.assert_called_once()
+            self.launcher.open.assert_not_called()
+            ocr.open.assert_not_called()
+            web.paste_draft.assert_not_called()
+            uia.send.assert_not_called()
+
+            uia.open.side_effect = None
+            uia.open.return_value = room
+            def dispatch(*args, **kwargs):
+                kwargs["before_dispatch"]()
+            uia.send.side_effect=dispatch
+            self.assertEqual(service.run(str(uuid4()),name,text,auth),"dispatched_unconfirmed")
+            uia.verify_draft.assert_called_once_with(name,room)
+            uia.send.assert_called_once()
+            web.verify_test_draft.assert_not_called()
+            self.launcher.open.assert_not_called()
+            ocr.open.assert_not_called()

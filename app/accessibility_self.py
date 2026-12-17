@@ -1,0 +1,118 @@
+"""Strictly scoped UI Automation smoke test, without OCR or coordinate clicks."""
+
+from __future__ import annotations
+
+import os
+import time
+
+from app.auto_self_room import AutoSelfError, _main_shell
+from app.closed_room_target import NativeSearch, verified_new_foreground
+from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run
+from app.internal_draft import current_focus
+from app.internal_self_test import SendUnconfirmed, TEST_MESSAGE
+from app.internal_room_target import RoomTargetError, assert_unique_room
+from app.operation_log import Event, Phase, Reason, Step, emit, phase
+
+_CODES = {
+    30: Reason.UIA_INVALID,
+    31: Reason.UIA_UNAVAILABLE,
+    32: Reason.UIA_WINDOW,
+    33: Reason.UIA_TAB,
+    34: Reason.UIA_HEADER,
+    35: Reason.UIA_SEARCH,
+    36: Reason.UIA_EDIT,
+    37: Reason.UIA_QUERY,
+    38: Reason.UIA_SELF_ROW,
+    39: Reason.UIA_INVOKE,
+    40: Reason.UIA_COMPOSER,
+    41: Reason.UIA_DRAFT,
+}
+
+
+def is_smoke_test(name, text):
+    """Do not apply experimental navigation to ordinary chats or messages."""
+    return (text == TEST_MESSAGE and name == os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")
+            and NativeSearch.unicode_keys(name))
+
+
+class AccessibilitySelf:
+    def __init__(self, *, native=None, desktop=None):
+        self.native = native if native is not None else NativeSearch()
+        self.desktop = desktop if desktop is not None else DesktopControl()
+
+    @staticmethod
+    def _call(mode, name):
+        # Native helper never returns raw UI values or screen pixels. No retry:
+        # a timeout after an Invoke/SetValue may mean it has already occurred.
+        if not is_smoke_test(name, TEST_MESSAGE):
+            raise AutoSelfError("self_chat_accessibility_unverified")
+        try:
+            _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, name, timeout=5)
+        except DesktopError as exc:
+            reason = Reason.UIA_UNAVAILABLE
+            if isinstance(exc, DesktopCommandError):
+                reason = (Reason.HELPER_TIMEOUT if exc.kind == "timeout" else
+                          _CODES.get(exc.returncode, reason))
+            emit(Step.SEARCH, Event.UIA_REJECTED, reason=reason)
+            raise AutoSelfError("self_chat_accessibility_unverified") from None
+        emit(Step.SEARCH, Event.UIA_VERIFIED)
+
+    def open(self, name, *, authorize):
+        with phase(Phase.ACTIVATE_CLIENT):
+            authorize()
+            shell = _main_shell()
+            self.native.activate(shell)
+        # Each native operation revalidates the foreground owning process.
+        for mode, stage in (
+            ("tab", Phase.UIA_TAB),
+            ("search", Phase.FIND_SEARCH_FIELD),
+            ("query", Phase.ENTER_QUERY),
+            ("open", Phase.SELECT_ROOM),
+        ):
+            with phase(stage):
+                authorize()
+                self.native.guard(shell)
+                self._call(mode, name)
+                if mode != "open":
+                    self.native.guard(shell)
+                    time.sleep(.6)
+        with phase(Phase.VERIFY_NEW_WINDOW):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                try:
+                    focus = verified_new_foreground(name)
+                except RoomTargetError as exc:
+                    if exc.code != "room_not_found":
+                        raise
+                else:
+                    if focus.window == shell.id or (focus.pid, focus.process_start) != (shell.pid, shell.process_start):
+                        break
+                    authorize()
+                    self._call("composer", name)  # Empty focused edit only.
+                    actual = current_focus()
+                    if (actual.window, actual.title, actual.pid, actual.process_start) == (
+                        focus.window, name, focus.pid, focus.process_start
+                    ):
+                        assert_unique_room(name, actual)
+                        return actual
+                    break
+                time.sleep(.2)
+            raise AutoSelfError("self_chat_native_title_unverified")
+
+    def verify_draft(self, name, focus):
+        if current_focus() != focus:
+            raise AutoSelfError("self_chat_accessibility_unverified")
+        self._call("draft", name)
+        if current_focus() != focus:
+            raise AutoSelfError("self_chat_accessibility_unverified")
+
+    def send(self, name, focus, *, before_dispatch):
+        # OCR and clipboard readback are deliberately absent. The native UIA
+        # value must exactly match the fixed test message, twice.
+        self.verify_draft(name, focus)
+        before_dispatch()
+        self.verify_draft(name, focus)
+        try:
+            self.desktop.press("Return")
+        except DesktopError:
+            raise SendUnconfirmed() from None
