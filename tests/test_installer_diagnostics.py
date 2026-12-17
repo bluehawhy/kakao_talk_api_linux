@@ -20,7 +20,8 @@ SECRET = "private-chat password=FAKE /home/private/ユーザー"
 
 def events(output):
     return [
-        json.loads(line.removeprefix("KAKAO_INSTALLER_UI "))
+        {key: value for key, value in json.loads(line.removeprefix("KAKAO_INSTALLER_UI ")).items()
+         if key not in {"flow", "trace_id", "seq", "elapsed_ms", "phase"}}
         for line in output.getvalue().splitlines()
         if line.startswith("KAKAO_INSTALLER_UI ")
     ]

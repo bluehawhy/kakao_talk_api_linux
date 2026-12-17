@@ -23,6 +23,7 @@ from uuid import uuid4
 from PIL import Image
 
 from app.installer_diagnostics import installer_log
+from app.operation_log import Phase, phase
 from app.screen_ocr import recognize_dialog
 
 _LOCK_PATH = Path("/tmp/kakao-desktop-control.lock")
@@ -61,23 +62,26 @@ def desktop_transaction(timeout: float = 15.0) -> Iterator[None]:
     if timeout <= 0:
         raise ValueError("timeout must be positive")
     deadline = time.monotonic() + timeout
-    if not _THREAD_LOCK.acquire(timeout=timeout):
-        raise DesktopLockTimeout("desktop is busy")
     depth = getattr(_THREAD_STATE, "depth", 0)
     fd = None
+    locked = False
     try:
-        if depth == 0:
-            flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-            fd = os.open(_LOCK_PATH, flags, 0o600)
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise DesktopLockTimeout("desktop is busy")
-                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
-        _THREAD_STATE.depth = depth + 1
+        with phase(Phase.DESKTOP_LOCK):
+            if not _THREAD_LOCK.acquire(timeout=timeout):
+                raise DesktopLockTimeout("desktop is busy")
+            locked = True
+            if depth == 0:
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(_LOCK_PATH, flags, 0o600)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise DesktopLockTimeout("desktop is busy")
+                        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+            _THREAD_STATE.depth = depth + 1
         try:
             yield
         finally:
@@ -87,7 +91,8 @@ def desktop_transaction(timeout: float = 15.0) -> Iterator[None]:
     finally:
         if fd is not None:
             os.close(fd)
-        _THREAD_LOCK.release()
+        if locked:
+            _THREAD_LOCK.release()
 
 
 def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> bytes:

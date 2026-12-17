@@ -13,6 +13,7 @@ import time
 
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log as _step_log
+from app.operation_log import Phase, Step, phased, traced
 
 
 class InstallerFlowError(RuntimeError):
@@ -268,6 +269,8 @@ def _is_current_user_notice(body: str) -> bool:
     ))
 
 
+@traced(Step.INSTALL)
+@phased(Phase.INSTALL_DIALOG)
 def confirm_post_reinstall_notice(desktop: DesktopControl, claim: Callable[[], bool]) -> bool:
     """Acknowledge a single known notice only when the completed job allows it."""
     step = "post_reinstall_current_user_notice"
@@ -485,6 +488,8 @@ def click_and_confirm(
     )
 
 
+@traced(Step.INSTALL)
+@phased(Phase.INSTALL_DIALOG)
 def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Click Wine Mono's Install button once using OCR, then a dialog-specific mouse fallback.
 
@@ -534,6 +539,8 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
         }
 
 
+@traced(Step.INSTALL)
+@phased(Phase.INSTALL_DIALOG)
 def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Dismiss only the warning matched by OCR title, body, and final OK line."""
     desktop = desktop or DesktopControl()
@@ -568,6 +575,8 @@ def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[s
         }
 
 
+@traced(Step.INSTALL)
+@phased(Phase.INSTALL_DIALOG)
 def advance_installer(
     desktop: DesktopControl | None = None,
     *,

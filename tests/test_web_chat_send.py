@@ -164,10 +164,27 @@ class WebChatSendTests(unittest.TestCase):
                  if row.startswith("KAKAO_OP ")]
         send_events = [row["event"] for row in steps if row["step"] == "send"]
         self.assertEqual(send_events.count("request_replay"), 1)
+        execution = [json.loads(row.removeprefix("KAKAO_TRACE ")) for row in output.splitlines()
+                     if row.startswith("KAKAO_TRACE ")]
+        starts = [row for row in execution if row["event"] == "run_started"]
+        self.assertEqual(len(starts), 2)  # Original API call and harmless replay.
+        self.assertNotEqual(starts[0]["trace_id"], starts[1]["trace_id"])
+        first_run = [row for row in execution if row["trace_id"] == starts[0]["trace_id"]]
         if error:
+            first_id = first_run[0]["trace_id"]
+            self.assertTrue(any("reason=query_not_readable" in line and f"trace_id={first_id}" in line
+                                for line in output.splitlines() if line.startswith("KAKAO_AUTO_SELF ")))
+            expected_phase = ("verify_new_window" if expected_clicks else
+                              "select_room" if not pointer_owned else "verify_query_and_result")
+            self.assertEqual(first_run[-1]["failed_phase"], expected_phase)
+            self.assertEqual(first_run[-1]["outcome"], "rejected")
+            self.assertFalse(any(row.get("phase") == "dispatch" for row in first_run))
             self.assertIn("blocked_before_dispatch", send_events)
             self.assertNotIn("dispatch_reserved", send_events)
         else:
+            self.assertIn("dispatch", [row.get("phase") for row in first_run
+                                       if row["event"] == "phase_completed"])
+            self.assertEqual(first_run[-1]["outcome"], "dispatched_unconfirmed")
             self.assertEqual(send_events, [
                 "started", "target_search", "auto_search", "target_verified",
                 "draft_paste_requested", "draft_verified", "dispatch_reserved",

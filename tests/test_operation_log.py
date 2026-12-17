@@ -48,3 +48,101 @@ class OperationLogTests(unittest.TestCase):
             self.assertEqual(auto_self_room._native_read_reason(error.exception), Reason.HELPER_TIMEOUT)
         self.assertEqual(auto_self_room._native_read_reason(
             desktop_control.DesktopError("made-up exit code 16")), Reason.HELPER_UNAVAILABLE)
+
+
+def trace_rows(output):
+    return [json.loads(row.removeprefix("KAKAO_TRACE ")) for row in output.splitlines()
+            if row.startswith("KAKAO_TRACE ")]
+
+
+class TraceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_jobs_share_nested_trace_without_crossing_requests(self):
+        # 목적: 동시에 처리되는 요청별 로그를 분리하고 중첩 검색은 전송과 같은 ID를 사용.
+        # 방법: 중첩 함수를 가진 요청을 둘 다 일시중지한 뒤 동시에 재개.
+        import asyncio
+        from app.operation_log import Outcome, Phase, conclude, phase, traced
+
+        @traced(Step.SEARCH)
+        async def search():
+            with phase(Phase.VERIFY_QUERY_AND_RESULT):
+                await asyncio.sleep(0)
+                emit(Step.SEARCH, Event.NATIVE_MATCH)
+
+        @traced(Step.SEND)
+        async def send():
+            with phase(Phase.FIND_TARGET):
+                await search()
+            conclude(Outcome.DISPATCH_UNCONFIRMED)
+
+        out = StringIO()
+        with redirect_stdout(out):
+            await asyncio.gather(send(), send())
+        groups = {}
+        for row in trace_rows(out.getvalue()):
+            groups.setdefault(row["trace_id"], []).append(row)
+        self.assertEqual(len(groups),2)
+        for group in groups.values():
+            self.assertTrue(all(row["flow"] == "send" for row in group))
+            self.assertEqual([row["event"] for row in group],
+                             ["run_started", "phase_started", "phase_started",
+                              "phase_completed", "phase_completed", "run_finished"])
+            self.assertEqual(group[-1]["outcome"],"dispatched_unconfirmed")
+            self.assertEqual(sorted(row["seq"] for row in group), [row["seq"] for row in group])
+            self.assertTrue(all(row["elapsed_ms"] >= 0 for row in group))
+
+    async def test_background_work_after_http_return_gets_new_trace(self):
+        # 목적: 설치 요청이 반환된 뒤 시작하는 백그라운드 작업에 종료된 실행 ID가 재사용되지 않음.
+        # 방법: HTTP에 해당하는 실행이 끝난 이후 이벤트로 작업을 시작.
+        import asyncio
+        from app.operation_log import Phase, phase, traced
+
+        ready = asyncio.Event()
+
+        @traced(Step.INSTALL)
+        async def worker():
+            with phase(Phase.REINSTALL_WORKER):
+                pass
+
+        async def wait_then_work():
+            await ready.wait()
+            await worker()
+
+        @traced(Step.INSTALL)
+        async def request():
+            return asyncio.create_task(wait_then_work())
+
+        out = StringIO()
+        with redirect_stdout(out):
+            job = await request()
+            ready.set()
+            await job
+        rows = trace_rows(out.getvalue())
+        self.assertEqual([row["event"] for row in rows],
+                         ["run_started","run_finished","run_started","phase_started",
+                          "phase_completed","run_finished"])
+        self.assertNotEqual(rows[0]["trace_id"], rows[-1]["trace_id"])
+
+    async def test_nested_error_preserves_deepest_phase_without_leaking_exception(self):
+        # 목적: 상위 단계도 실패하더라도 실제 중단 위치와 개인정보가 없는 요약을 남김.
+        # 방법: 중첩 검색 단계에 민감문자열이 든 예외를 던지고 최종 로그를 검사.
+        from app.operation_log import Phase, phase, traced
+
+        @traced(Step.SEARCH)
+        def open_room():
+            with phase(Phase.VERIFY_QUERY_AND_RESULT):
+                raise ValueError("private message content")
+
+        @traced(Step.SEND)
+        def send():
+            with phase(Phase.FIND_TARGET):
+                open_room()
+
+        out = StringIO()
+        with redirect_stdout(out), self.assertRaises(ValueError):
+            send()
+        rows = trace_rows(out.getvalue())
+        self.assertNotIn("private", out.getvalue())
+        self.assertEqual(rows[-1]["outcome"], "failed")
+        self.assertEqual(rows[-1]["failed_phase"], "verify_query_and_result")
+        self.assertEqual([row["phase"] for row in rows if row["event"] == "phase_failed"],
+                         ["verify_query_and_result", "find_target"])

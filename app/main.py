@@ -26,7 +26,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import chat_ocr, notice_archive, reinstall, wine_list_previews
-from app.operation_log import Event, Step, emit
+from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
 from app.internal_draft import DraftUnconfirmed
@@ -507,10 +507,12 @@ def delete_wine_traces(authorization: str | None = Header(default=None)) -> dict
 
 
 @app.post("/v1/wine/install", status_code=202)
+@traced(Step.INSTALL)
 async def start_wine_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Start Wine environment setup; KakaoTalk installation is separate."""
     global restart_pending
-    authorize_viewer_session(authorization)
+    with phase(Phase.AUTHORIZE):
+        authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
     if reinstall_in_progress():
@@ -525,13 +527,15 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
     if wine_trace_active():
         raise HTTPException(status_code=409, detail={"code": "wine_trace_active"})
     try:
-        trace_cleanup = clear_wine_trace_files()
-        write_install_mode("wine_requested")
+        with phase(Phase.SAVE_INSTALL_STATE):
+            trace_cleanup = clear_wine_trace_files()
+            write_install_mode("wine_requested")
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
     restart_pending = True
     asyncio.create_task(restart_api_process())
     emit(Step.INSTALL, Event.WINE_QUEUED)
+    conclude(Outcome.QUEUED)
     return {
         "accepted": True,
         "operation": "wine_install",
@@ -542,9 +546,11 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
 
 
 @app.post("/v1/kakao/install", status_code=202)
+@traced(Step.INSTALL)
 def start_kakao_install(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Continue with KakaoTalk only after Wine is ready."""
-    authorize_viewer_session(authorization)
+    with phase(Phase.AUTHORIZE):
+        authorize_viewer_session(authorization)
     if reinstall_in_progress():
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if read_install_mode() != "wine_ready":
@@ -553,10 +559,12 @@ def start_kakao_install(authorization: str | None = Header(default=None)) -> dic
             detail={"code": "wine_environment_not_ready", "installation": install_progress()},
         )
     try:
-        write_install_mode("kakao_requested")
+        with phase(Phase.SAVE_INSTALL_STATE):
+            write_install_mode("kakao_requested")
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
     emit(Step.INSTALL, Event.KAKAO_QUEUED)
+    conclude(Outcome.QUEUED)
     return {"accepted": True, "operation": "kakao_install", "restart_pending": False}
 
 
@@ -701,21 +709,26 @@ async def reconcile_installed_desktop(
             mark_reinstall_window("complete", "process_running")
 
 
+@traced(Step.INSTALL)
 async def run_kakao_reinstall(
     *, recovery: bool = False, require_running_identity: bool = False,
 ) -> None:
     try:
-        manager = reinstall.instance()
-        executable = await asyncio.to_thread(
-            manager.work, update_reinstall_status, recovery=recovery,
-            expect_running=not recovery and (
-                require_running_identity or runtime_state() in {"launching", "launch_timed_out", "process_running"}
-            ),
-        )
-        if executable is None:
-            return
+        with phase(Phase.REINSTALL_WORKER) as check:
+            manager = reinstall.instance()
+            executable = await asyncio.to_thread(
+                manager.work, update_reinstall_status, recovery=recovery,
+                expect_running=not recovery and (
+                    require_running_identity or runtime_state() in {"launching", "launch_timed_out", "process_running"}
+                ),
+            )
+            if executable is None:
+                check.reject(Reason.INSTALL_EXECUTABLE)
+                conclude(Outcome.INCOMPLETE)
+                return
     except (OSError, RuntimeError, subprocess.SubprocessError):
-        print("KAKAO_REINSTALL event=worker_failed", flush=True)
+        installer_log("reinstall", "worker_failed")
+        conclude(Outcome.FAILED)
         return
 
     async def reconcile(samples: int) -> str:
@@ -734,34 +747,40 @@ async def run_kakao_reinstall(
                     return await wait_for_kakao_window(samples=10)
         return observed
 
-    mark_reinstall_window("reinstall_checking_window", "launching")
-    try:
-        # The wizard can launch KakaoTalk itself. Reconcile it for several
-        # samples before considering a separate launch.
-        observed = await reconcile(samples=9)
-        if observed == "none":
-            launched = await asyncio.create_subprocess_exec(
-                "wine", str(executable),
-                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
-            )
-            asyncio.create_task(launched.wait())
-            observed = await reconcile(samples=12)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        observed = "unavailable"
-    if observed == "client":
-        mark_reinstall_window("complete", "process_running")
-    elif observed == "setup":
-        mark_reinstall_window("reinstall_confirmation_required", "launch_unconfirmed")
-    else:
-        mark_reinstall_window("reinstall_launch_unconfirmed", "launch_unconfirmed")
+    with phase(Phase.VERIFY_NEW_WINDOW) as check:
+        mark_reinstall_window("reinstall_checking_window", "launching")
+        try:
+            # The wizard can launch KakaoTalk itself. Reconcile it for several
+            # samples before considering a separate launch.
+            observed = await reconcile(samples=9)
+            if observed == "none":
+                launched = await asyncio.create_subprocess_exec(
+                    "wine", str(executable),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+                asyncio.create_task(launched.wait())
+                observed = await reconcile(samples=12)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            observed = "unavailable"
+        if observed == "client":
+            mark_reinstall_window("complete", "process_running")
+        elif observed == "setup":
+            mark_reinstall_window("reinstall_confirmation_required", "launch_unconfirmed")
+        else:
+            mark_reinstall_window("reinstall_launch_unconfirmed", "launch_unconfirmed")
 
+        if observed != "client":
+            check.reject(Reason.INSTALL_CLIENT_WINDOW)
+            conclude(Outcome.INCOMPLETE)
 
 @app.post("/v1/kakao/reinstall", status_code=202)
+@traced(Step.INSTALL)
 async def start_kakao_reinstall(
     body: ReinstallRequest, authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     global reinstall_task
-    authorize_viewer_session(authorization)
+    with phase(Phase.AUTHORIZE):
+        authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "reinstall_not_managed"})
     if restart_pending:
@@ -792,13 +811,15 @@ async def start_kakao_reinstall(
             raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
 
     try:
-        job, queued = reinstall.instance().enqueue(str(body.request_id), read_install_mode())
+        with phase(Phase.SAVE_INSTALL_STATE):
+            job, queued = reinstall.instance().enqueue(str(body.request_id), read_install_mode())
     except reinstall.ReinstallError as exc:
         raise HTTPException(status_code=409, detail={"code": str(exc)}) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=503, detail={"code": "reinstall_state_unavailable"}) from exc
     if queued:
         reinstall_task = asyncio.create_task(run_kakao_reinstall(require_running_identity=timed_out))
+        conclude(Outcome.QUEUED)
     emit(Step.INSTALL, Event.REINSTALL_QUEUED if queued else Event.REINSTALL_REPLAY)
     return {"accepted": True, "operation": "kakao_reinstall", "status": job["status"]}
 
@@ -914,6 +935,7 @@ _chat_scan_lock = Lock()
 
 
 @app.post("/v1/desktop/chat-ocr")
+@traced(Step.READ)
 def observe_chat(body: ChatObservationRequest, authorization: str | None = Header(default=None)):
     """Read candidates in an explicitly chosen foreground chat region.
 
@@ -921,7 +943,8 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
     captured screen or any text returned to the authorized viewer.
     """
     try:
-        authorize_viewer_session(authorization)
+        with phase(Phase.AUTHORIZE):
+            authorize_viewer_session(authorization)
     except HTTPException as exc:
         emit(Step.READ, Event.AUTH_REJECTED)
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
@@ -934,10 +957,12 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
         return JSONResponse({"detail": {"code": "chat_ocr_busy"}}, status_code=429, headers=NO_STORE)
     rect = (region.x, region.y, region.x + region.width, region.y + region.height)
     try:
-        crop, context = DesktopControl().capture_foreground_region(
-            rect, expected_window_id=body.window_id,
-        )
-        candidates, complete = chat_ocr.read_bubbles(crop, origin=rect[:2])
+        with phase(Phase.CAPTURE):
+            crop, context = DesktopControl().capture_foreground_region(
+                rect, expected_window_id=body.window_id,
+            )
+        with phase(Phase.OCR):
+            candidates, complete = chat_ocr.read_bubbles(crop, origin=rect[:2])
         # Viewer access can expire or be revoked while OCR is in progress.
         authorize_viewer_session(authorization)
         result = _chat_observations.frame(
@@ -945,6 +970,8 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
             complete=complete, previous=body.previous,
         )
         emit(Step.READ, Event.VALIDATED if complete else Event.INCOMPLETE)
+        if not complete:
+            conclude(Outcome.INCOMPLETE)
         return JSONResponse(result, headers=NO_STORE)
     except HTTPException as exc:
         emit(Step.READ, Event.AUTH_REJECTED)
@@ -1258,10 +1285,12 @@ _web_chat_send = WebChatSend()
 
 
 @app.post("/v1/desktop/chat-send", status_code=202)
+@traced(Step.SEND)
 def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = Header(default=None)):
     def auth():
         authorize_viewer_session(authorization)
-    auth()
+    with phase(Phase.AUTHORIZE):
+        auth()
     try:
         state = _web_chat_send.run(str(body.request_id),body.name,body.text,auth)
         return JSONResponse({"state":state,"delivery_verified":False}, status_code=202, headers=NO_STORE)
@@ -1609,13 +1638,15 @@ def session() -> dict[str, object]:
 
 
 @app.post("/v1/session/login")
+@traced(Step.LOGIN)
 def login(
     body: KakaoLoginRequest,
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     """Submit Kakao credentials to the visible login form without persisting them."""
     try:
-        authorize_viewer_session(authorization)
+        with phase(Phase.AUTHORIZE):
+            authorize_viewer_session(authorization)
     except HTTPException:
         emit(Step.LOGIN, Event.AUTH_REJECTED)
         raise
@@ -1629,70 +1660,75 @@ def login(
     control = DesktopControl()
     try:
         with desktop_transaction(timeout=45.0):
-            window = control.active_window()
-            title = str(window.get("title", "")).strip()
-            normalized_title = title.casefold()
-            if "setup" in normalized_title or not any(
-                marker in normalized_title for marker in ("kakaotalk", "카카오톡")
-            ):
-                emit(Step.LOGIN, Event.WINDOW_REJECTED)
-                raise HTTPException(
-                    status_code=409,
-                    detail={"code": "kakao_login_window_not_active", "window_title": title},
-                )
+            with phase(Phase.VERIFY_LOGIN_FORM):
+                window = control.active_window()
+                title = str(window.get("title", "")).strip()
+                normalized_title = title.casefold()
+                if "setup" in normalized_title or not any(
+                    marker in normalized_title for marker in ("kakaotalk", "카카오톡")
+                ):
+                    emit(Step.LOGIN, Event.WINDOW_REJECTED)
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "kakao_login_window_not_active", "window_title": title},
+                    )
 
-            # A running app is not proof of a login form. Check visible markers
-            # before either credential is placed in the temporary clipboard.
-            emit(Step.LOGIN, Event.WINDOW_VERIFIED)
-            observation = control.recognize_screen(ocr_language="kor")
-            pages = observation.get("ocr", [])
-            screen_text = " ".join(
-                str(page.get("text", "")) for page in pages if isinstance(page, dict)
-            )
-            normalized_screen = "".join(
-                char for char in screen_text.casefold()
-                if char.isalnum() or "가" <= char <= "힣"
-            )
-            if "로그인" not in normalized_screen or "비밀번호" not in normalized_screen:
-                emit(Step.LOGIN, Event.FORM_UNVERIFIED)
-                raise HTTPException(
-                    status_code=409,
-                    detail={"code": "kakao_login_form_not_detected"},
+                # A running app is not proof of a login form. Check visible markers
+                # before either credential is placed in the temporary clipboard.
+                emit(Step.LOGIN, Event.WINDOW_VERIFIED)
+                observation = control.recognize_screen(ocr_language="kor")
+                pages = observation.get("ocr", [])
+                screen_text = " ".join(
+                    str(page.get("text", "")) for page in pages if isinstance(page, dict)
                 )
+                normalized_screen = "".join(
+                    char for char in screen_text.casefold()
+                    if char.isalnum() or "가" <= char <= "힣"
+                )
+                if "로그인" not in normalized_screen or "비밀번호" not in normalized_screen:
+                    emit(Step.LOGIN, Event.FORM_UNVERIFIED)
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "kakao_login_form_not_detected"},
+                    )
 
-            account_anchor = next((
-                position for marker in ("카카오계정", "이메일", "전화번호")
-                if (position := _kakao_login_field_center(pages, marker)) is not None
-            ), None)
-            password_anchor = _kakao_login_field_center(pages, "비밀번호")
-            if account_anchor is None or password_anchor is None:
-                emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
-                raise HTTPException(
-                    status_code=409,
-                    detail={"code": "kakao_login_fields_not_detected"},
-                )
+                account_anchor = next((
+                    position for marker in ("카카오계정", "이메일", "전화번호")
+                    if (position := _kakao_login_field_center(pages, marker)) is not None
+                ), None)
+                password_anchor = _kakao_login_field_center(pages, "비밀번호")
+                if account_anchor is None or password_anchor is None:
+                    emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
+                    raise HTTPException(
+                        status_code=409,
+                        detail={"code": "kakao_login_fields_not_detected"},
+                    )
 
             try:
-                emit(Step.LOGIN, Event.ACCOUNT_PASTE_REQUESTED)
-                control.click(*account_anchor)
-                control.press("ctrl+a")
-                control.set_clipboard(username)
-                control.press("ctrl+v")
+                with phase(Phase.ENTER_ACCOUNT):
+                    emit(Step.LOGIN, Event.ACCOUNT_PASTE_REQUESTED)
+                    control.click(*account_anchor)
+                    control.press("ctrl+a")
+                    control.set_clipboard(username)
+                    control.press("ctrl+v")
 
-                emit(Step.LOGIN, Event.PASSWORD_PASTE_REQUESTED)
-                control.click(*password_anchor)
-                control.press("ctrl+a")
-                control.set_clipboard(password)
-                control.press("ctrl+v")
+                with phase(Phase.ENTER_PASSWORD):
+                    emit(Step.LOGIN, Event.PASSWORD_PASTE_REQUESTED)
+                    control.click(*password_anchor)
+                    control.press("ctrl+a")
+                    control.set_clipboard(password)
+                    control.press("ctrl+v")
 
-                clicked = control.click_named_button(
-                    window_title=title,
-                    button_names=("로그인",),
-                    ocr_language="kor",
-                    prefer_topmost=True,
-                )
-                # Dispatch is not login success: device approval may still be required.
-                emit(Step.LOGIN, Event.BUTTON_DISPATCHED)
+                with phase(Phase.LOGIN_BUTTON):
+                    clicked = control.click_named_button(
+                        window_title=title,
+                        button_names=("로그인",),
+                        ocr_language="kor",
+                        prefer_topmost=True,
+                    )
+                    # Dispatch is not login success: device approval may still be required.
+                    emit(Step.LOGIN, Event.BUTTON_DISPATCHED)
+                    conclude(Outcome.LOGIN_SUBMITTED)
             finally:
                 control.set_clipboard("")
     except HTTPException:

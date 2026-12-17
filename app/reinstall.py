@@ -15,6 +15,8 @@ import sys
 import time
 import uuid
 
+from app.operation_log import legacy_line
+
 
 INSTALLER = Path("/opt/installer/KakaoTalk_Setup.exe")
 INSTALLER_URL = (
@@ -225,11 +227,11 @@ def installed_package(prefix: Path, *, diagnostic: bool = False) -> Package:
             raise PackagePathError("multiple_packages" if found else "no_approved_package")
         if diagnostic:
             layout = "local_programs_qt" if found[0].slot == LOCAL_PROGRAMS_SLOT else "program_files"
-            print(f"KAKAO_REINSTALL_PATH decision=accepted layout={layout}", flush=True)
+            legacy_line(f"KAKAO_REINSTALL_PATH decision=accepted layout={layout}")
         return found[0]
     except PackagePathError as exc:
         if diagnostic:
-            print(f"KAKAO_REINSTALL_PATH decision=rejected reason={exc.reason}", flush=True)
+            legacy_line(f"KAKAO_REINSTALL_PATH decision=rejected reason={exc.reason}")
         raise
 
 
@@ -340,7 +342,7 @@ class Reinstall:
     def _save(self, job: dict, status: str, reason: str | None = None) -> dict:
         current = {**job, "status": status, "reason": reason}
         write_atomic(self.record, json.dumps(current) + "\n")
-        print(f"KAKAO_REINSTALL status={status} reason={reason or 'none'}", flush=True)
+        legacy_line(f"KAKAO_REINSTALL status={status} reason={reason or 'none'}")
         return current
 
     def _has_retained_packages(self) -> bool:
@@ -525,7 +527,7 @@ class Reinstall:
                 try:
                     self._remove_verified_backup(work)
                 except (OSError, ReinstallError):
-                    print("KAKAO_REINSTALL event=backup_cleanup_deferred", flush=True)
+                    legacy_line("KAKAO_REINSTALL event=backup_cleanup_deferred")
                 return new_install.client
         except (ReinstallError, OSError, subprocess.SubprocessError) as exc:
             reason = str(exc) if isinstance(exc, ReinstallError) else "reinstall_io_error"

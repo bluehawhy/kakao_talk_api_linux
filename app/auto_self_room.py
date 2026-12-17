@@ -15,7 +15,7 @@ from app.closed_room_target import ClosedRoomError, NativeSearch, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import _LOCAL_DISPLAY, temporary_clipboard
 from app.internal_room_target import _client_ids, _window_title
-from app.operation_log import Event, Reason, Step, emit
+from app.operation_log import Event, Phase, Reason, Step, emit, legacy_line, phase, traced
 from app.wine_list_previews import _ocr
 
 
@@ -190,12 +190,12 @@ class AutoSelfRoom:
             time.sleep(.13)  # Let Qt receive the motion before button-down.
             pointer,path=_pointer_path()
             if pointer!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
-                print(f"KAKAO_AUTO_SELF phase={phase} state=pointer_unconfirmed",flush=True)
+                legacy_line(f"KAKAO_AUTO_SELF phase={phase} state=pointer_unconfirmed")
                 raise AutoSelfError("self_chat_tab_unverified")
             if shell.id in path:
                 break
         else:
-            print(f"KAKAO_AUTO_SELF phase={phase} state=pointer_window_mismatch depth={len(path)} relative_x={x-gx} relative_y={y-gy}",flush=True)
+            legacy_line(f"KAKAO_AUTO_SELF phase={phase} state=pointer_window_mismatch depth={len(path)} relative_x={x-gx} relative_y={y-gy}")
             raise AutoSelfError("self_chat_tab_unverified")
         authorize()
         self.native.guard(shell)
@@ -204,7 +204,7 @@ class AutoSelfRoom:
             time.sleep(.095)
         finally:
             _run("xdotool","mouseup","1",timeout=.8)
-        print(f"KAKAO_AUTO_SELF phase={phase} state=pointer_clicked relative_x={x-gx} relative_y={y-gy}",flush=True)
+        legacy_line(f"KAKAO_AUTO_SELF phase={phase} state=pointer_clicked relative_x={x-gx} relative_y={y-gy}")
 
     @staticmethod
     def header(frame):
@@ -274,9 +274,9 @@ class AutoSelfRoom:
             # Only emit a fixed return code; never include raw Wine output.
             match=re.search(r"exit code (1[0-4])$",str(exc))
             result=match[1] if match else "unavailable"
-            print(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_unverified reason={result}",flush=True)
+            legacy_line(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_unverified reason={result}")
             return False
-        print(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_delivered",flush=True)
+        legacy_line(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_delivered")
         return True
 
     def wine_search_query(self,shell,frame,point,name,authorize):
@@ -292,9 +292,9 @@ class AutoSelfRoom:
         except DesktopError as exc:
             match=re.search(r"exit code (1[0-4])$",str(exc))
             result=match[1] if match else "unavailable"
-            print(f"KAKAO_AUTO_SELF phase=search state=wine_unicode_unverified reason={result}",flush=True)
+            legacy_line(f"KAKAO_AUTO_SELF phase=search state=wine_unicode_unverified reason={result}")
             raise AutoSelfError("self_chat_result_unverified") from None
-        print("KAKAO_AUTO_SELF phase=search state=wine_unicode_delivered",flush=True)
+        legacy_line("KAKAO_AUTO_SELF phase=search state=wine_unicode_delivered")
 
     def repaint(self,shell):
         # Wine may keep showing stale pixels after activating the chat tab.
@@ -367,7 +367,7 @@ class AutoSelfRoom:
         def reject(reason):
             if diagnose:
                 # Fixed phase markers only: never log the query, chat or screen.
-                print(f"KAKAO_AUTO_SELF phase=search state=proof_rejected reason={reason}",flush=True)
+                legacy_line(f"KAKAO_AUTO_SELF phase=search state=proof_rejected reason={reason}")
             return None
 
         w,h=frame.image.size
@@ -491,7 +491,7 @@ class AutoSelfRoom:
         _run("xdotool","mousemove",str(x),str(y),timeout=.85)
         pointer,path=_pointer_path()
         if pointer!=point or shell.id not in path or _geometry(shell)!=geometry:
-            print("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=result_pointer_unverified",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=result_pointer_unverified")
             raise AutoSelfError("self_chat_result_unverified")
         authorize()
         self.native.guard(shell)
@@ -504,7 +504,7 @@ class AutoSelfRoom:
             before=self.repaint(shell)
             heading=self.header(before)
         if heading is None:
-            print("KAKAO_AUTO_SELF phase=tab state=unrecognized_header",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=tab state=unrecognized_header")
             raise AutoSelfError("self_chat_tab_unverified")
         if heading[0]!="채팅":
             # One click on the verified sidebar only. Repaint if the
@@ -537,9 +537,9 @@ class AutoSelfRoom:
                     heading=self.header(before)
             if not heading or heading[0]!="채팅":
                 if self.search_box(before) is None:
-                    print("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed",flush=True)
+                    legacy_line("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed")
                     raise AutoSelfError("self_chat_tab_unverified")
-        print("KAKAO_AUTO_SELF phase=tab state=chat_verified",flush=True)
+        legacy_line("KAKAO_AUTO_SELF phase=tab state=chat_verified")
         box=self.search_box(before)
         if box is None:
             icon=self.search_icon(before)
@@ -554,7 +554,7 @@ class AutoSelfRoom:
                         before=self.frame(shell)
                         box=self.search_box(before)
             else:
-                print("KAKAO_AUTO_SELF phase=search state=icon_unverified",flush=True)
+                legacy_line("KAKAO_AUTO_SELF phase=search state=icon_unverified")
                 authorize()
                 self.native.shortcut(shell)
                 time.sleep(.43)
@@ -570,9 +570,9 @@ class AutoSelfRoom:
                 if box is not None:
                     break
         if box is None:
-            print("KAKAO_AUTO_SELF phase=search state=empty_field_unverified",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=search state=empty_field_unverified")
             raise AutoSelfError("self_chat_empty_search_unverified")
-        print("KAKAO_AUTO_SELF phase=search state=empty_field_verified",flush=True)
+        legacy_line("KAKAO_AUTO_SELF phase=search state=empty_field_verified")
         return box
 
     def _enter_search_query(self, shell, point, name, authorize):
@@ -590,7 +590,7 @@ class AutoSelfRoom:
                 self.native.guard(shell)
                 self.desktop.press(f"U{ord(ch):04X}")
                 time.sleep(.04)
-            print("KAKAO_AUTO_SELF phase=search state=unicode_keys_sent",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=search state=unicode_keys_sent")
         else:
             with temporary_clipboard(name.encode("utf-8")):
                 self.native.guard(shell)
@@ -623,11 +623,11 @@ class AutoSelfRoom:
                 native_proof={"native_query":True}
                 first=self.proven_result(fresh,name,field_y,diagnose=True,**native_proof)
         if first is None:
-            print("KAKAO_AUTO_SELF phase=search state=result_unverified",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=search state=result_unverified")
             raise AutoSelfError("self_chat_result_unverified")
         second=self.proven_result(self.frame(shell),name,field_y,**native_proof)
         if first!=second:
-            print("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=unstable_result",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=unstable_result")
             raise AutoSelfError("self_chat_result_unverified")
         authorize()
         # Recheck exactly the same pixels and client under the last focus
@@ -635,34 +635,45 @@ class AutoSelfRoom:
         last=self.frame(shell)
         if (self.proven_result(last,name,field_y,**native_proof)!=first or
                 native_proof and not self.native_query_matches(shell,last,point,field_y,name,authorize)):
-            print("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=stale_result",flush=True)
+            legacy_line("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=stale_result")
             raise AutoSelfError("self_chat_result_unverified")
         return last, first[0]
 
+    @traced(Step.SEARCH)
     def open(self, name, *, authorize):
         """Open only the sole visible verified self result; never send here."""
         with desktop_transaction(timeout=5):
-            authorize()
-            shell=_main_shell()
-            self.native.activate(shell)
-            point, field_y = self._active_search_box(shell, authorize)
-            self._enter_search_query(shell, point, name, authorize)
-            frame, result_point = self._stable_search_result(shell, point, field_y, name, authorize)
-            self.guard_result_point(shell, frame, result_point, authorize)
-            emit(Step.SEARCH, Event.ROOM_SELECTION_REQUESTED)
-            self.native.choose(shell, result_point, 2)
-            finish=time.monotonic()+3
-            while time.monotonic()<finish:
-                try:
-                    focus=verified_new_foreground(name)
-                except DesktopError as exc:
-                    if getattr(exc,"code","")!="room_not_found":
-                        raise
-                else:
-                    if focus.window==shell.id or (focus.pid,focus.process_start)!=(shell.pid,shell.process_start):
-                        break
-                    emit(Step.SEARCH, Event.TARGET_VERIFIED)
-                    return focus
-                time.sleep(.20)
-            emit(Step.SEARCH, Event.ROOM_SELECTION_UNVERIFIED)
-            raise AutoSelfError("self_chat_native_title_unverified")
+            with phase(Phase.ACTIVATE_CLIENT):
+                authorize()
+                shell = _main_shell()
+                self.native.activate(shell)
+            with phase(Phase.FIND_SEARCH_FIELD):
+                point, field_y = self._active_search_box(shell, authorize)
+            with phase(Phase.ENTER_QUERY):
+                self._enter_search_query(shell, point, name, authorize)
+            with phase(Phase.VERIFY_QUERY_AND_RESULT):
+                frame, result_point = self._stable_search_result(shell, point, field_y, name, authorize)
+            with phase(Phase.SELECT_ROOM):
+                self.guard_result_point(shell, frame, result_point, authorize)
+                emit(Step.SEARCH, Event.ROOM_SELECTION_REQUESTED)
+                self.native.choose(shell, result_point, 2)
+            with phase(Phase.VERIFY_NEW_WINDOW):
+                return self._verify_opened_room(shell, name)
+
+    def _verify_opened_room(self, shell, name):
+        """Confirm a new window with the exact title and same native process."""
+        finish=time.monotonic()+3
+        while time.monotonic()<finish:
+            try:
+                focus=verified_new_foreground(name)
+            except DesktopError as exc:
+                if getattr(exc,"code","")!="room_not_found":
+                    raise
+            else:
+                if focus.window==shell.id or (focus.pid,focus.process_start)!=(shell.pid,shell.process_start):
+                    break
+                emit(Step.SEARCH, Event.TARGET_VERIFIED)
+                return focus
+            time.sleep(.20)
+        emit(Step.SEARCH, Event.ROOM_SELECTION_UNVERIFIED)
+        raise AutoSelfError("self_chat_native_title_unverified")

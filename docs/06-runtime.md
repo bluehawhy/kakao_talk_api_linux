@@ -197,3 +197,11 @@ docker exec "$VIEWER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비
 | 안 읽은 알림 | `step=notice` | 배너 제목/배지, 채팅 탭, 정확한 방 이름(없음·낮은 신뢰도·동명), 미리보기, 행 배지, 캡처 중 화면 변경을 따로 기록합니다. 채팅방을 열거나 읽음 처리하지 않습니다. |
 
 예: `KAKAO_OP {"step":"notice","event":"rejected","reason":"row_unread_badge_missing"}`. 알림 조회 API의 `collector.last_rejected`는 배너가 사라진 뒤에도 현재 프로세스에서 가장 최근의 실패 사유와 발생 시각을 반환합니다. 로그를 추가하면서 OCR 신뢰도 기준, 전송 대상 허용 범위, 알림 보존 정책은 변경하지 않았습니다.
+
+### 한 실행에서 멈춘 단계 찾기
+
+`KAKAO_TRACE`는 작업 시작·종료(`run_started`, `run_finished`)와 각 단계의 시작·완료·거절·예외(`phase_started`, `phase_completed`, `phase_rejected`, `phase_failed`)를 남깁니다. 같은 실행의 `KAKAO_TRACE`, `KAKAO_OP`, 검색·설치 상세 로그은 서버가 새로 생성한 `trace_id`로 묶입니다. `seq`로 순서를, `elapsed_ms`로 실행 시작 후 경과 시간, `took_ms`로 단계 소요 시간을 확인할 수 있습니다. 이 ID는 클라이언트 요청 ID나 사용자·채팅방 식별자가 아닙니다.
+
+예를 들어 전송 시작 → 방 검색 → 검색어와 결과 검증 → 실패로 끝났다면, `run_finished.failed_phase=verify_query_and_result`이고 `dispatch` 단계는 시작하지 않습니다. 같은 실행의 `KAKAO_OP`에는 접근성 값 확인, `KAKAO_AUTO_SELF`에는 OCR 판정 사유가 남습니다. `dispatched_unconfirmed`와 `dispatch_unknown`은 수신 성공과 별개입니다.
+
+설치 수락과 실제 백그라운드 재설치는 별도 실행입니다. 앱 재시작이나 컨테이너 경계를 넘겨 같은 ID를 이어 붙이지 않습니다. 알림은 실제 배너를 검사할 때만 실행 로그를 남기고 대기 중에는 남기지 않습니다.

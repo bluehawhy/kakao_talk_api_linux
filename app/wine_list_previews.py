@@ -16,7 +16,7 @@ from app import notice_archive as n
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import _LOCAL_DISPLAY, _proc_identity
 from app.internal_room_target import _client_ids, _window_title
-from app.operation_log import Event, Reason, Step, emit
+from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.screen_ocr import _read
 
 
@@ -262,39 +262,57 @@ class PreviewWatch:
         if key==self.last_image or (self.last_attempt and self.last_attempt[0]==key and now-self.last_attempt[1]<7):
             return
         self.last_attempt=(key,now)
-        detected = self.read_banner(pixels)
-        event = detected.value
-        if event is None:
-            self.last_image = key
-            self._record("banner_text_unverified", detected.reason)
-            return
+        self._process_banner(win, pixels, key)
+
+    @traced(Step.NOTICE)
+    def _process_banner(self, win, pixels, key):
+        # Idle scans and throttled retries never allocate a trace. Once a
+        # banner is attempted, each check explains why it was not archived.
+        with phase(Phase.NOTICE_TITLE) as check:
+            detected = self.read_banner(pixels)
+            event = detected.value
+            if event is None:
+                self.last_image = key
+                check.reject(detected.reason)
+                conclude(Outcome.REJECTED)
+                self._record("banner_text_unverified", detected.reason)
+                return
         if event==self.last_event and event[1]!="badge":
             self.last_image = key
             return
-        first = self._list_observation(win, event[0])
-        a = first.value
-        if not a:
-            self._record("unread_preview_not_visible_or_unverified", first.reason)
-            return
-        second = self._list_observation(win, event[0])
-        if a != second.value:
-            self._record("unread_preview_changed", second.reason or Reason.NOTICE_PREVIEW_CHANGED)
-            return
-        # Recheck both pixels and identity after OCR so a replaced toast can't
-        # pair a previous header with the latest visible row.
-        final=self.banner()
-        if final is None or (final[0],final[1].tobytes())!=key:
-            self._record("banner_changed", Reason.NOTICE_BANNER_CHANGED)
-            return
-        # Avoid re-archiving the previously visible card after a service
-        # restart. Identical successive previews without a visible new event
-        # can't be reliably distinguished.
-        if not self.archive.same_latest(event[0],a):
-            self.archive.put(event[0],a)
-            self.last_saved=int(self.clock())
-            self._record("preview_saved")
-        else:
-            self._record("duplicate_preview")
+        with phase(Phase.NOTICE_ROW) as check:
+            first = self._list_observation(win, event[0])
+            a = first.value
+            if not a:
+                check.reject(first.reason)
+                conclude(Outcome.REJECTED)
+                self._record("unread_preview_not_visible_or_unverified", first.reason)
+                return
+        with phase(Phase.NOTICE_RECHECK) as check:
+            second = self._list_observation(win, event[0])
+            if a != second.value:
+                reason = second.reason or Reason.NOTICE_PREVIEW_CHANGED
+                check.reject(reason)
+                conclude(Outcome.REJECTED)
+                self._record("unread_preview_changed", reason)
+                return
+            # Recheck both pixels and identity so a replaced toast cannot
+            # pair a previous heading with the latest visible row.
+            final=self.banner()
+            if final is None or (final[0],final[1].tobytes())!=key:
+                check.reject(Reason.NOTICE_BANNER_CHANGED)
+                conclude(Outcome.REJECTED)
+                self._record("banner_changed", Reason.NOTICE_BANNER_CHANGED)
+                return
+        with phase(Phase.NOTICE_STORE):
+            # Identical successive previews without a visible new event
+            # cannot be reliably distinguished, even across a restart.
+            if not self.archive.same_latest(event[0],a):
+                self.archive.put(event[0],a)
+                self.last_saved=int(self.clock())
+                self._record("preview_saved")
+            else:
+                self._record("duplicate_preview")
         self.last_image,self.last_event = key,event
 
     def status(self):

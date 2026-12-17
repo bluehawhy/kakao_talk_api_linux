@@ -149,5 +149,12 @@ class WinePreviewTest(unittest.TestCase):
         self.assertEqual(watch.status()["state"], "waiting_banner")
         watch.archive.put.assert_not_called()
         self.assertNotIn(self.label,out.getvalue())
-        self.assertEqual([json.loads(row.removeprefix("KAKAO_OP ")) for row in out.getvalue().splitlines()],
-                         [{"step":"notice","event":"rejected","reason":"chat_list_unavailable"}])
+        logs = out.getvalue().splitlines()
+        categories = [json.loads(row.removeprefix("KAKAO_OP ")) for row in logs if row.startswith("KAKAO_OP ")]
+        self.assertEqual(len(categories), 1)
+        self.assertEqual({k: categories[0][k] for k in ("step", "event", "reason")},
+                         {"step":"notice", "event":"rejected", "reason":"chat_list_unavailable"})
+        traces = [json.loads(row.removeprefix("KAKAO_TRACE ")) for row in logs if row.startswith("KAKAO_TRACE ")]
+        finals = [row for row in traces if row["event"] == "run_finished"]
+        self.assertEqual([(row["outcome"],row["failed_phase"]) for row in finals],
+                         [("rejected","notice_row"),("rejected","notice_row")])

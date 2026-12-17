@@ -14,7 +14,7 @@ from app.internal_draft import paste_draft
 from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
 from app.internal_self_test import SendUnconfirmed, send_confirmed_draft, verify_test_draft
 from app.named_chat import Ledger, NamedChatError
-from app.operation_log import Event, Reason, Step, emit
+from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 
 
 class WebChatSend:
@@ -57,18 +57,22 @@ class WebChatSend:
             raise NamedChatError("request_not_found",404)
         return self._visible(row[1])
 
+    @traced(Step.SEND)
     def run(self,request_id,name,text,authorize):
-        if (not name or name.strip()!=name or len(name)>120 or not name.isprintable()
-                or not text.strip() or len(text)>512 or len(text.encode())>2048
-                or not all(c.isprintable() or c=="\u200d" for c in text)):
-            emit(Step.SEND, Event.INVALID_INPUT)
-            raise NamedChatError("invalid_chat_request",422)
+        with phase(Phase.VALIDATE):
+            if (not name or name.strip()!=name or len(name)>120 or not name.isprintable()
+                    or not text.strip() or len(text)>512 or len(text.encode())>2048
+                    or not all(c.isprintable() or c=="\u200d" for c in text)):
+                emit(Step.SEND, Event.INVALID_INPUT)
+                raise NamedChatError("invalid_chat_request",422)
         with desktop_transaction(timeout=5):
-            authorize()
+            with phase(Phase.AUTHORIZE):
+                authorize()
             emit(Step.SEND, Event.STARTED)
             try:
-                self._allow(name)
-                fingerprint = self._fingerprint(name,text)
+                with phase(Phase.VALIDATE):
+                    self._allow(name)
+                    fingerprint = self._fingerprint(name,text)
             except NamedChatError:
                 emit(Step.SEND, Event.BLOCKED, reason=Reason.SEND_ALLOWLIST)
                 raise
@@ -78,7 +82,14 @@ class WebChatSend:
                     emit(Step.SEND, Event.BLOCKED, reason=Reason.SEND_REPLAY_CONFLICT)
                     raise NamedChatError("request_id_payload_conflict")
                 emit(Step.SEND, Event.REPLAY)
-                return self._visible(previous[1])
+                state = self._visible(previous[1])
+                if state == "dispatch_unknown":
+                    conclude(Outcome.DISPATCH_UNKNOWN)
+                elif state == "dispatched_unconfirmed":
+                    conclude(Outcome.DISPATCH_UNCONFIRMED)
+                elif state == "blocked":
+                    conclude(Outcome.REJECTED)
+                return state
             self.ledger.begin(request_id,fingerprint)
             reserved = False
             failure = Reason.SEND_TARGET
@@ -95,44 +106,51 @@ class WebChatSend:
                 emit(Step.SEND, Event.DISPATCH_RESERVED)
 
             try:
-                emit(Step.SEND, Event.TARGET_SEARCH)
-                try:
-                    _unique_candidate(name)
-                except RoomTargetError as exc:
-                    if exc.code!="room_not_found":
-                        raise
-                else:
-                    # An exact display title is not proof of the recipient.
-                    # Require using a registered search result and fresh window.
-                    raise ClosedRoomError("close_self_chat_first")
-                try:
-                    focus=self.launcher.open(name,authorize=authorize)
-                except ClosedRoomError as exc:
-                    # Only the owner-configured self-room can derive fresh
-                    # visual search proof instead of reusing an old enrollment.
-                    if exc.code not in {"closed_room_not_enrolled","search_client_changed"} or name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME"):
-                        raise
-                    emit(Step.SEND, Event.AUTO_SEARCH)
-                    focus=self.auto_self.open(name,authorize=authorize)
+                with phase(Phase.FIND_TARGET):
+                    emit(Step.SEND, Event.TARGET_SEARCH)
+                    try:
+                        _unique_candidate(name)
+                    except RoomTargetError as exc:
+                        if exc.code!="room_not_found":
+                            raise
+                    else:
+                        # An exact display title is not proof of the recipient.
+                        # Require using a registered search result and fresh window.
+                        raise ClosedRoomError("close_self_chat_first")
+                    try:
+                        focus=self.launcher.open(name,authorize=authorize)
+                    except ClosedRoomError as exc:
+                        # Only the owner-configured self-room can derive fresh
+                        # visual search proof instead of reusing an old enrollment.
+                        if exc.code not in {"closed_room_not_enrolled","search_client_changed"} or name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME"):
+                            raise
+                        emit(Step.SEND, Event.AUTO_SEARCH)
+                        focus=self.auto_self.open(name,authorize=authorize)
                 failure = Reason.SEND_FOCUS
-                authorize()
-                assert_unique_room(name,focus)
-                emit(Step.SEND, Event.TARGET_VERIFIED)
+                with phase(Phase.VERIFY_TARGET):
+                    authorize()
+                    assert_unique_room(name,focus)
+                    emit(Step.SEND, Event.TARGET_VERIFIED)
                 failure = Reason.SEND_DRAFT
-                emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
-                paste_draft(text,window_id=focus.window,expected_title=name)
-                verify_test_draft(focus,text)
-                emit(Step.SEND, Event.DRAFT_VERIFIED)
+                with phase(Phase.PASTE_DRAFT):
+                    emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
+                    paste_draft(text,window_id=focus.window,expected_title=name)
+                with phase(Phase.VERIFY_DRAFT):
+                    verify_test_draft(focus,text)
+                    emit(Step.SEND, Event.DRAFT_VERIFIED)
                 failure = Reason.SEND_GATE
-                send_confirmed_draft(window_id=focus.window,expected_title=name,expected_focus=focus,
-                                     before_dispatch=guard_send,expected_text=text)
+                with phase(Phase.DISPATCH):
+                    send_confirmed_draft(window_id=focus.window,expected_title=name,expected_focus=focus,
+                                         before_dispatch=guard_send,expected_text=text)
             except (DesktopError,OSError,ValueError,NamedChatError) as exc:
                 uncertain=reserved or isinstance(exc,SendUnconfirmed)
                 self.ledger.change(request_id,"dispatching" if reserved else "prepared",
                                    "dispatch_unknown" if uncertain else "blocked")
                 if uncertain:
+                    conclude(Outcome.DISPATCH_UNKNOWN)
                     emit(Step.SEND, Event.DISPATCH_UNKNOWN)
                     return "dispatch_unknown"
+                conclude(Outcome.REJECTED)
                 emit(Step.SEND, Event.BLOCKED, reason=failure)
                 if isinstance(exc,AutoSelfError):
                     raise NamedChatError(exc.code) from None
@@ -140,5 +158,6 @@ class WebChatSend:
                     raise
                 raise NamedChatError("send_blocked") from None
             self.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            conclude(Outcome.DISPATCH_UNCONFIRMED)
             emit(Step.SEND, Event.DISPATCHED_UNCONFIRMED)
             return "dispatched_unconfirmed"

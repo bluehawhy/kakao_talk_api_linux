@@ -16,6 +16,7 @@ import time
 
 from PIL import Image
 
+from app.operation_log import legacy_line
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import _LOCAL_DISPLAY, _proc_identity, current_focus, temporary_clipboard
 from app.internal_room_target import RoomTargetError, assert_unique_room
@@ -185,9 +186,9 @@ class NativeSearch:
         try:
             self.verify_query(shell, name)
         except ClosedRoomError as exc:
-            print(f"KAKAO_SEARCH_INPUT method={'unicode_keys' if direct else 'clipboard'} result={exc.code}", flush=True)
+            legacy_line(f"KAKAO_SEARCH_INPUT method={'unicode_keys' if direct else 'clipboard'} result={exc.code}")
             raise
-        print(f"KAKAO_SEARCH_INPUT method={'unicode_keys' if direct else 'clipboard'} result=exact_copy", flush=True)
+        legacy_line(f"KAKAO_SEARCH_INPUT method={'unicode_keys' if direct else 'clipboard'} result=exact_copy")
 
     def verify_query(self, shell: Shell, name: str):
         # Retry reads only: the Qt field can repaint or acquire the selection
