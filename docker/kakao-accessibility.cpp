@@ -437,7 +437,8 @@ static int inspect(const Client &c) {
         BOOL off=TRUE;
         e->get_CurrentIsOffscreen(&off);
         // Inspect labels/actions only on small public navigation candidates.
-        bool nav=w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145));
+        bool top_edit=type==UIA_EditControlTypeId && y>=25 && y<=108 && h<=100;
+        bool nav=top_edit || (w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
         int label=0, supported=0, flags=0;
         UIA_HWND native=nullptr;
         DWORD actual=0;
@@ -450,9 +451,11 @@ static int inspect(const Client &c) {
         int process=0;
         if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0 && DWORD(process)==c.pid) flags|=8;
         if(nav) {
-            auto name=accessible_name(e.get());
-            label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
-            supported=actions(e.get());
+            if(!top_edit) {
+                auto name=accessible_name(e.get());
+                label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
+                supported=actions(e.get());
+            }
             POINT point{r.left+w/2,r.top+h/2};
             HWND hit=WindowFromPoint(point);
             if(hit && GetAncestor(hit,GA_ROOT)==c.hwnd) flags|=16;

@@ -55,6 +55,18 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(DesktopError,"frame_changed"):
             overlay.inspect(Mock(),self.control)
 
+    def test_only_cursor_sized_difference_inside_verified_edit_is_allowed(self):
+        # 목적/방법: 깜빡이는 커서는 허용하지만 넓은 변화와 다른 위치 변화는 차단.
+        from PIL import ImageDraw
+        first=Image.new("RGB",(400,640),"white")
+        second=first.copy()
+        data={**self.data,"rows":[[1,100,80,200,26,50004,0,1,3,0,48]]}
+        ImageDraw.Draw(second).rectangle((106,83,107,100),fill="black")
+        self.assertTrue(overlay.same_frame(first,second,data))
+        self.assertFalse(overlay.same_frame(first,second,self.data))
+        ImageDraw.Draw(second).rectangle((300,120,330,150),fill="black")
+        self.assertFalse(overlay.same_frame(first,second,data))
+
     def test_geometry_disagreement_rejects_mapping(self):
         # 목적/방법: Win32와 X11의 좌표가 크게 다르면 임의로 끼워 맞추지 않는다.
         self.geom.return_value=(100,20,400,640)

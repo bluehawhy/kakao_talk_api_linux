@@ -9,7 +9,7 @@ import base64
 from io import BytesIO
 import json
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from app.auto_self_room import _geometry
 from app.closed_room_target import shell_identity
@@ -53,6 +53,26 @@ def _crop(png, rect):
         return image.crop((x,y,x+w,y+h)).convert("RGB")
 
 
+def same_frame(first, second, data):
+    """Allow only a cursor-sized change within a verified top Edit rectangle.
+
+    Never ignore a general layout change, unread count, list row, or dialog.
+    A blinking caret can otherwise prevent every search-field observation.
+    """
+    if first.size!=second.size:
+        return False
+    delta=ImageChops.difference(first,second).getbbox()
+    if delta is None:
+        return True
+    left,top,right,bottom=delta
+    if right-left>3 or bottom-top>32 or bottom-top<6:
+        return False
+    edits=[r for r in data["rows"] if r[5]==50004 and r[7]
+           and (r[10]&48)==48 and (not r[10]&1 or (r[10]&6)==6) and 25<=r[2]<=108
+           and r[1]<=left<right<=r[1]+r[3] and r[2]<=top<bottom<=r[2]+r[4]]
+    return len(edits)==1
+
+
 def inspect(authorize, control=None):
     control = control or DesktopControl()
     # Never activate any window; the owner chooses the visible Kakao main screen.
@@ -75,7 +95,9 @@ def inspect(authorize, control=None):
         first = _crop(before, rect)
         second = _crop(control.screenshot_png(), rect)
         if (shell_identity(xid, focused=True) != shell or _geometry(shell) != g1 or
-                first.tobytes() != second.tobytes()):
+                not same_frame(first,second,data)):
+            delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
+            print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"])}, flush=True)
             raise DesktopError("accessibility_frame_changed")
         authorize()
         stream = BytesIO()

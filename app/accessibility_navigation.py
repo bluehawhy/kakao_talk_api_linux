@@ -9,7 +9,7 @@ import base64
 import os
 import time
 
-from app.accessibility_overlay import _crop, inspect
+from app.accessibility_overlay import _crop, inspect, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry
 from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
@@ -51,7 +51,7 @@ def _refresh_logical_chat(data,shell,authorize,control):
     print("KAKAO_UIA_NAVIGATION repaint: logical_chat_render_mismatch",flush=True)
     authorize()
     AutoSelfRoom(desktop=control).repaint(shell)
-    refreshed=inspect(authorize,control)
+    refreshed=_observe(authorize,control)
     return refreshed,_header(refreshed) and visually_chat(refreshed)
 
 
@@ -77,7 +77,7 @@ def _refresh_search(data,shell,authorize,control):
     print("KAKAO_UIA_NAVIGATION repaint: search_render_mismatch",flush=True)
     authorize()
     AutoSelfRoom(desktop=control).repaint(shell)
-    refreshed=inspect(authorize,control)
+    refreshed=_observe(authorize,control)
     return refreshed,_header(refreshed) and _search_edit(refreshed) and visually_empty_search(refreshed)
 
 
@@ -143,6 +143,18 @@ def _state(data, action):
     raise NavigationError("unknown_navigation")
 
 
+def _observe(authorize,control):
+    # Give the Wine tree time to settle, but retry reads only on a changing
+    # frame. Do not retry clicks, key input, or unverified ownership.
+    try:
+        return inspect(authorize,control)
+    except DesktopError as exc:
+        if str(exc)!="accessibility_frame_changed":
+            raise
+        time.sleep(.22)
+        return inspect(authorize,control)
+
+
 def navigate(action, authorize, control=None):
     control=control or DesktopControl()
     with desktop_transaction(timeout=2):
@@ -150,7 +162,7 @@ def navigate(action, authorize, control=None):
         xid=int(_run("xdotool","getactivewindow",timeout=1))
         shell=shell_identity(xid,focused=True)
         geom=_geometry(shell)
-        before=inspect(authorize,control)
+        before=_observe(authorize,control)
         if _header(before):
             before,rendered=_refresh_logical_chat(before,shell,authorize,control)
             if not rendered:
@@ -175,7 +187,7 @@ def navigate(action, authorize, control=None):
             raise NavigationError("navigation_window_changed")
         reference=_crop(base64.b64decode(before["png"]),[0,0,w,h])
         current=_crop(control.screenshot_png(),before["bounds"])
-        if reference.tobytes()!=current.tobytes():
+        if not same_frame(reference,current,before):
             raise NavigationError("navigation_frame_changed")
         if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
             raise NavigationError("navigation_window_changed")
@@ -190,7 +202,7 @@ def navigate(action, authorize, control=None):
             authorize()
             if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
                 raise NavigationError("navigation_window_changed")
-            if current.tobytes()!=_crop(control.screenshot_png(),before["bounds"]).tobytes():
+            if not same_frame(current,_crop(control.screenshot_png(),before["bounds"]),before):
                 raise NavigationError("navigation_frame_changed")
             native=NativeSearch()
             native.desktop=control
@@ -208,7 +220,7 @@ def navigate(action, authorize, control=None):
         # Never repeat a click if the result cannot be verified.
         time.sleep(.5)
         try:
-            after=inspect(authorize,control)
+            after=_observe(authorize,control)
             if _header(after):
                 after,rendered=_refresh_logical_chat(after,shell,authorize,control)
                 if not rendered:
