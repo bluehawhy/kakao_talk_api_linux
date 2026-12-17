@@ -414,6 +414,75 @@ static int probe(const Client &c) {
 }
 
 
+// Diagnostic-only: export geometry even when ownership is unverified.
+// No private labels, values, handles or raw process IDs leave this helper.
+// IDs are indices in this snapshot, never durable selectors or action targets.
+static int inspect(const Client &c) {
+    auto controls=all_controls(c);
+    int n=count(controls.get());
+    if(n<0) return 31;
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    int rows[256][11]={}, emitted=0;
+    for(int i=0;i<n;i++) {
+        auto e=at(controls.get(),i); RECT r{};
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
+        LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
+        if(x<0||y<0||w<=0||h<=0||x+w>width||y+h>height) continue;
+        CONTROLTYPEID type=0;
+        e->get_CurrentControlType(&type);
+        BOOL off=TRUE;
+        e->get_CurrentIsOffscreen(&off);
+        // Inspect labels/actions only on small public navigation candidates.
+        bool nav=w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145));
+        int label=0, supported=0, flags=0;
+        UIA_HWND native=nullptr;
+        DWORD actual=0;
+        if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native) {
+            flags|=1;
+            HWND win=reinterpret_cast<HWND>(native);
+            if(GetAncestor(win,GA_ROOT)==c.hwnd) flags|=2;
+            if(GetWindowThreadProcessId(win,&actual) && actual==c.pid) flags|=4;
+        }
+        int process=0;
+        if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0 && DWORD(process)==c.pid) flags|=8;
+        if(nav) {
+            auto name=accessible_name(e.get());
+            label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
+            supported=actions(e.get());
+            POINT point{r.left+w/2,r.top+h/2};
+            HWND hit=WindowFromPoint(point);
+            if(hit && GetAncestor(hit,GA_ROOT)==c.hwnd) flags|=16;
+            if(hit && GetWindowThreadProcessId(hit,&actual) && actual==c.pid) flags|=32;
+            IUIAutomationElement *raw=nullptr;
+            if(SUCCEEDED(c.uia->ElementFromPoint(point,&raw)) && raw) {
+                Ptr<IUIAutomationElement> under(raw);
+                BOOL equal=FALSE;
+                if(SUCCEEDED(c.uia->CompareElements(e.get(),under.get(),&equal)) && equal) flags|=64;
+            }
+            if(c.owns(e.get())) flags|=128;
+        }
+        BSTR raw=nullptr;
+        int id_present=0;
+        if(SUCCEEDED(e->get_CurrentAutomationId(&raw)) && raw && SysStringLen(raw)) id_present=1;
+        SysFreeString(raw);
+        int row[11]={i+1,int(x),int(y),int(w),int(h),int(type),int(!off),int(nav),label,supported,flags};
+        // Sign of the role is not changed; encode ID presence as independent flag.
+        if(id_present) row[10]|=256;
+        for(int j=0;j<11;j++) rows[emitted][j]=row[j];
+        ++emitted;
+    }
+    if(!c.guard()) return 32;
+    std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,\"rows\":[",
+                c.bounds.left,c.bounds.top,width,height,n);
+    for(int i=0;i<emitted;i++) {
+        std::printf("%s[",i?",":"");
+        for(int j=0;j<11;j++) std::printf("%s%d",j?",":"",rows[i][j]);
+        std::printf("]");
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
 static Ptr<IUIAutomationElement> menu_at_point(const Client &c,int zone) {
     const LONG w=c.bounds.right-c.bounds.left;
     POINT p{c.bounds.left+w*(zone==1?8:74)/100,c.bounds.top+(zone==1?109:46)};
@@ -485,6 +554,7 @@ static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
 static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
+    if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
         auto button=chat_zone(c,1);
@@ -538,7 +608,8 @@ int wmain(int argc,wchar_t **argv) {
     const wchar_t *mode=argv[1];
     bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft");
     if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
-        wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe")) return 30;
+        wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
+        wcscmp(mode,L"inspect")) return 30;
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;

@@ -119,6 +119,7 @@
       <div class="control-row screen-toolbar">
         <strong class="row-title">화면 보기</strong>
         <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
+        <button id="uia-inspect-button" type="button" disabled>접근성 요소 비교</button>
         <button id="screen-refresh-button" type="button" disabled>새로고침</button>
         <button id="fullscreen" type="button">전체화면</button>
       </div>
@@ -131,6 +132,20 @@
     <dialog id="screen-capture-dialog" class="capture-dialog" aria-label="카카오톡 화면 캡처">
       <form method="dialog"><strong>카카오톡 화면 캡처</strong><button type="submit">닫기</button></form>
       <img id="screen-capture-image" alt="현재 카카오톡 가상 화면">
+    </dialog>
+    <dialog id="uia-inspect-dialog" class="capture-dialog" aria-labelledby="uia-inspect-title">
+      <form method="dialog"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
+      <p>번호는 이 화면에서만 유효한 진단 번호입니다. 초록은 소유권 확인, 주황은 미확인 후보입니다. 행을 선택하면 해당 영역만 강조합니다.</p>
+      <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button></div>
+      <div id="uia-inspect-summary" role="status"></div>
+      <div id="uia-inspect-frame" style="position:relative;width:min(100%,640px);margin:auto">
+        <img id="uia-inspect-image" alt="접근성 요소 대조 화면" style="display:block;width:100%;height:auto">
+        <svg id="uia-inspect-svg" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></svg>
+      </div>
+      <div style="max-height:32vh;overflow:auto"><table style="width:100%;text-align:left">
+        <thead><tr><th>번호</th><th>역할</th><th>위치·크기</th><th>이름·동작</th><th>소유권·ID</th></tr></thead>
+        <tbody id="uia-inspect-rows"></tbody>
+      </table></div>
     </dialog>
     <section class="card tools" aria-label="OCR 및 버튼 선택">
       <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
@@ -726,6 +741,85 @@
     refreshStatus();
     restoreSession();
     setInterval(refreshStatus, 10000);
+  </script>
+  <script>
+    (() => {
+      const el = id => document.getElementById("uia-inspect-" + id);
+      const button=el("button"), dialog=el("dialog"), image=el("image"), svg=el("svg"), body=el("rows"), summary=el("summary");
+      let snapshot=null, url=null, seq=0, selected=null, navOnly=true, busy=false;
+      const types={50000:"버튼",50001:"달력",50002:"체크박스",50003:"콤보",50004:"입력",50005:"링크",50006:"이미지",50007:"목록 항목",50008:"목록",50009:"메뉴",50011:"메뉴 항목",50018:"탭",50019:"탭 항목",50020:"텍스트",50021:"도구 모음",50025:"사용자 정의",50026:"그룹",50029:"데이터 항목",50030:"문서",50032:"창",50033:"패널",50034:"헤더",50035:"헤더 항목"};
+      const labels=["없음","채팅","검색","기타"];
+      const clean = () => {
+        seq++; busy=false; snapshot=null; selected=null;
+        if(url) URL.revokeObjectURL(url);
+        url=null; image.removeAttribute("src"); svg.replaceChildren(); body.replaceChildren(); summary.textContent="";
+        button.disabled=!token;
+      };
+      const clearAll = () => { if(dialog.open) dialog.close(); clean(); };
+      window.addEventListener("kakao-chat-session",clearAll);
+      window.addEventListener("pagehide",clearAll);
+      screenRefreshButton.addEventListener("click",clearAll);
+      dialog.addEventListener("close",()=>{if(!dialog.open) clean();});
+      const draw = () => {
+        svg.replaceChildren(); body.replaceChildren();
+        if(!snapshot) return;
+        const rows=snapshot.rows.filter(r=>!navOnly||r[7]);
+        const ns="http://www.w3.org/2000/svg";
+        const node=(name,attrs,text)=> {
+          const n=document.createElementNS(ns,name);
+          Object.entries(attrs).forEach(([key,value])=>n.setAttribute(key,String(value)));
+          if(text!==undefined) n.textContent=text;
+          return n;
+        };
+        svg.setAttribute("viewBox","0 0 "+snapshot.bounds[2]+" "+snapshot.bounds[3]);
+        // Largest rectangles first, then smaller elements on top.
+        for(const r of [...rows].sort((a,b)=>b[3]*b[4]-a[3]*a[4])) {
+          const [id,x,y,w,h,role,visible,nav,label,action,flags]=r;
+          if(selected!==null && selected!==id) continue;
+          const color=flags&128?"#16c784":nav?"#ff9c35":"#7bc8ff";
+          svg.append(node("rect",{x,y,width:w,height:h,fill:"none",stroke:color,"stroke-width":selected===id?3:1.5,"stroke-dasharray":visible?"none":"4 3"}));
+          svg.append(node("rect",{x,y,width:Math.min(w,24),height:Math.min(h,14),fill:color,opacity:.92}));
+          svg.append(node("text",{x:x+1,y:y+Math.min(h-1,11),fill:"#101820","font-size":10,"font-weight":"bold"},String(id)));
+        }
+        for(const r of rows) {
+          const [id,x,y,w,h,role,visible,nav,label,action,flags]=r;
+          const tr=document.createElement("tr"), td=document.createElement("td"), pick=document.createElement("button");
+          pick.type="button"; pick.textContent="#"+id; pick.setAttribute("aria-pressed",String(selected===id));
+          pick.addEventListener("click",()=>{selected=selected===id?null:id;draw();});
+          td.append(pick);tr.append(td);
+          const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
+          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":""].filter(Boolean).join("/");
+          for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",flagsText||"미확인"]) {
+            const cell=document.createElement("td");cell.textContent=value;tr.append(cell);
+          }
+          body.append(tr);
+        }
+        summary.textContent="전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 메뉴 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개";
+      };
+      el("all").addEventListener("click",()=>{navOnly=false;selected=null;draw();});
+      el("nav").addEventListener("click",()=>{navOnly=true;selected=null;draw();});
+      button.addEventListener("click",async()=>{
+        if(!token||busy) return;
+        clean(); const id=seq, session=token; busy=true; button.disabled=true;
+        ocrNotice.textContent="접근성 정보를 실제 화면과 비교하고 있습니다…";
+        try {
+          const data=await api("/v1/desktop/screenshot?accessibility_overlay=true");
+          if(id!==seq||session!==token) return;
+          if(!data||!Array.isArray(data.rows)||!Array.isArray(data.bounds)||typeof data.png!=="string") throw new Error("invalid_overlay");
+          const bytes=Uint8Array.from(atob(data.png),c=>c.charCodeAt(0));
+          url=URL.createObjectURL(new Blob([bytes],{type:"image/png"}));
+          image.src=url; snapshot={rows:data.rows,bounds:data.bounds,total:data.total}; navOnly=true;
+          draw(); dialog.showModal();
+          ocrNotice.textContent="접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
+        } catch(error) {
+          if(id!==seq||session!==token) return;
+          const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다."};
+          ocrNotice.textContent=(reasons[error.code]||"접근성 화면을 확인하지 못했어요.")+" 카카오톡 메인 창을 열고 화면이 안정된 뒤 다시 시도하세요.";
+          if(/expired|session/i.test(error.code||error.message)) expireSession();
+        } finally {if(id===seq){busy=false;button.disabled=!token;}}
+      });
+      button.disabled=!token;
+    })();
   </script>
   <script>
     (() => {

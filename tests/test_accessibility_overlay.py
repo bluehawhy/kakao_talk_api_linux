@@ -1,0 +1,95 @@
+"""Read-only synthetic comparison tests; never invoke a real desktop."""
+import base64
+from contextlib import nullcontext
+from io import BytesIO
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app import accessibility_overlay as overlay, main
+from app.closed_room_target import Shell
+from app.desktop_control import DesktopError
+
+
+def picture(color):
+    out=BytesIO()
+    Image.new("RGB",(600,800),color).save(out,format="PNG")
+    return out.getvalue()
+
+
+class OverlayTests(unittest.TestCase):
+    def setUp(self):
+        self.data={"bounds":[10,20,400,640],"total":2,"rows":[
+            [1,12,40,30,30,50000,1,1,0,1,32],
+            [2,100,200,200,45,50007,1,0,0,0,256],
+        ]}
+        self.raw=json.dumps(self.data).encode()
+        self.shell=Shell(10,15,"4","카카오톡",400,640)
+        self.control=Mock()
+        self.control.screenshot_png.side_effect=[picture("red"),picture("red")]
+        self.enterContext(patch.object(overlay,"desktop_transaction",return_value=nullcontext()))
+        self.identity=self.enterContext(patch.object(overlay,"shell_identity",return_value=self.shell))
+        self.geom=self.enterContext(patch.object(overlay,"_geometry",return_value=(10,20,400,640)))
+        self.run=self.enterContext(patch.object(overlay,"_run",side_effect=lambda *args,**kwargs:self.raw if args[0]=="wine" else b"10"))
+
+    def test_snapshot_in_memory_unowned_rows_remain_diagnostics(self):
+        # 목적/방법: 미확인 후보도 표시되나 클릭·키 입력은 하지 않는지 확인한다.
+        auth=Mock()
+        result=overlay.inspect(auth,self.control)
+        self.assertEqual(result["rows"],self.data["rows"])
+        with Image.open(BytesIO(base64.b64decode(result["png"]))) as image:
+            self.assertEqual(image.size,(400,640))
+        self.assertEqual(auth.call_count,2)
+        self.control.click.assert_not_called()
+        self.control.press.assert_not_called()
+        self.assertEqual([c.args[0] for c in self.run.call_args_list],["xdotool","wine"])
+        self.assertEqual(self.run.call_args.args[2],"inspect")
+
+    def test_changed_pixels_reject_comparison(self):
+        # 목적/방법: 도중에 실제 화면이 바뀌면 잘못된 동일 프레임 비교를 반환하지 않는다.
+        self.control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        with self.assertRaisesRegex(DesktopError,"frame_changed"):
+            overlay.inspect(Mock(),self.control)
+
+    def test_geometry_disagreement_rejects_mapping(self):
+        # 목적/방법: Win32와 X11의 좌표가 크게 다르면 임의로 끼워 맞추지 않는다.
+        self.geom.return_value=(100,20,400,640)
+        with self.assertRaisesRegex(DesktopError,"geometry_mismatch"):
+            overlay.inspect(Mock(),self.control)
+
+    def test_window_switch_rejects_mapping(self):
+        # 목적/방법: 동일 프레임을 촬영했어도 다른 창/프로세스이면 반환하지 않는다.
+        self.identity.side_effect=[self.shell,Shell(11,15,"4","카카오톡",400,640)]
+        with self.assertRaisesRegex(DesktopError,"window_changed"):
+            overlay.inspect(Mock(),self.control)
+
+    def test_parser_rejects_text_and_duplicate_or_outside_geometry(self):
+        # 목적/방법: 개인 텍스트, 중복 번호, 크기 범위를 벗어난 네이티브 응답을 거부한다.
+        for value in [
+            {**self.data,"private":"text"},
+            {**self.data,"rows":[self.data["rows"][0]]*2},
+            {**self.data,"rows":[[1,390,40,30,30,50000,1,1,0,1,32]]},
+            {**self.data,"rows":[[1,12,40,30,30,50000,1,0,2,1,32]]},
+        ]:
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps(value).encode())
+
+    def test_http_uses_existing_viewer_permissions_and_no_cache(self):
+        # 목적/방법: 실제 HTTP 진단 경로가 인증 없이는 서비스에 접근하지 못하며 결과를 캐시하지 않는다.
+        client=TestClient(main.app)
+        def authorize(value):
+            if value!="Bearer fixture":
+                raise HTTPException(401,detail={"code":"viewer_session_required"})
+        with patch.object(main,"authorize_viewer_session",side_effect=authorize),patch.object(overlay,"inspect",return_value=self.data) as inspect:
+            path="/v1/desktop/screenshot?accessibility_overlay=true"
+            self.assertEqual(client.get(path).status_code,401)
+            inspect.assert_not_called()
+            r=client.get(path,headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.headers["Cache-Control"],"no-store")
+            self.assertEqual(r.json(),self.data)
+            inspect.assert_called_once()

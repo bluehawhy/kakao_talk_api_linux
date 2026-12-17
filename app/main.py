@@ -25,6 +25,7 @@ from typing import Literal
 import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
+from app import accessibility_overlay as uia_overlay
 from app import chat_ocr, notice_archive, reinstall, wine_list_previews
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
@@ -986,9 +987,21 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
 
 @app.get("/v1/desktop/screenshot")
 def capture_desktop_screenshot(authorization: str | None = Header(default=None),
-                               bind_window: bool = False) -> Response:
+                               bind_window: bool = False, accessibility_overlay: bool = False) -> Response:
     """Capture the current KakaoTalk virtual desktop without saving it."""
     authorize_viewer_session(authorization)
+    if accessibility_overlay:
+        try:
+            result = uia_overlay.inspect(lambda: authorize_viewer_session(authorization))
+            print("KAKAO_UIA_OVERLAY", {"total": result["total"], "visible_rects": len(result["rows"]),
+                  "navigation": sum(row[7] for row in result["rows"]),
+                  "owned": sum(bool(row[10] & 128) for row in result["rows"])}, flush=True)
+            return JSONResponse(result, headers=NO_STORE)
+        except (DesktopError, ValueError, OSError) as exc:
+            fixed = {"accessibility_window_changed", "accessibility_geometry_mismatch", "accessibility_frame_changed"}
+            code = str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
+            print("KAKAO_UIA_OVERLAY rejected", code, flush=True)
+            return JSONResponse({"detail": {"code": code}}, status_code=409, headers=NO_STORE)
     headers = {
         "Cache-Control": "no-store, no-cache, must-revalidate",
         "Pragma": "no-cache",
