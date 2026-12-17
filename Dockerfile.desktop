@@ -1,10 +1,14 @@
 FROM debian:bookworm-slim AS kakao-wine-input
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix g++-mingw-w64-x86-64-posix \
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/kakao-chat-tab.c /tmp/kakao-chat-tab.c
 RUN x86_64-w64-mingw32-gcc -municode -O2 -Wall -Wextra -Werror -o /kakao-chat-tab.exe /tmp/kakao-chat-tab.c -luser32 -loleacc -loleaut32 -lole32 -luuid
+# Bookworm's MinGW headers omit the UI Automation client COM interfaces.
+# Pin the same cross compiler used to verify the helper locally.
+FROM python:3.12-slim-bookworm AS kakao-uia-input
+RUN pip install --no-cache-dir ziglang==0.13.0
 COPY docker/kakao-accessibility.cpp /tmp/kakao-accessibility.cpp
-RUN x86_64-w64-mingw32-g++ -std=c++17 -municode -O2 -Wall -Wextra -Werror -static -o /kakao-accessibility.exe /tmp/kakao-accessibility.cpp -lole32 -loleaut32 -luuid -luser32
+RUN python -m ziglang c++ -std=c++17 -target x86_64-windows-gnu -municode -O2 -Wall -Wextra -Werror /tmp/kakao-accessibility.cpp -o /kakao-accessibility.exe -lole32 -loleaut32 -luuid -luser32
 
 
 FROM python:3.12-slim-bookworm
@@ -56,7 +60,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
 COPY --from=kakao-wine-input /kakao-chat-tab.exe /opt/kakao/kakao-chat-tab.exe
-COPY --from=kakao-wine-input /kakao-accessibility.exe /opt/kakao/kakao-accessibility.exe
+COPY --from=kakao-uia-input /kakao-accessibility.exe /opt/kakao/kakao-accessibility.exe
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint
 COPY --chmod=755 docker/debug-desktop.sh /usr/local/bin/debug-desktop
 USER app
