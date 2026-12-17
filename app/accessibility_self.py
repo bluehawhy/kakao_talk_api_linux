@@ -68,7 +68,7 @@ class AccessibilitySelf:
         if not is_smoke_test(name, TEST_MESSAGE):
             return
         try:
-            raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "probe", name, timeout=5)
+            raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "probe", name, timeout=15)
             if len(raw) > 4096:
                 return
             data = json.loads(raw)

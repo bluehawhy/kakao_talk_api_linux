@@ -193,12 +193,14 @@ static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int 
     const LONG w=c.bounds.right-c.bounds.left;
     for(int i=0;i<n;i++) {
         auto e=at(a.get(),i); RECT r{}; CONTROLTYPEID type=0;
-        if(!c.visible(e.get(),r) || FAILED(e->get_CurrentControlType(&type))) continue;
+        // Filter the cheap bounding rectangle first; querying every property
+        // of every descendant is slow through Wine's COM bridge.
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top;
         if(r.right-r.left>w*2/3 || r.bottom-r.top>100) continue;
         bool in_zone=zone==0?(x>=w/7 && x<w*3/5 && y>=0 && y<76 && r.bottom-r.top<=48):
                      zone==1?(x<w/7 && y>=45 && y<145):(x>=w*65/100 && y>=0 && y<76);
-        if(!in_zone) continue;
+        if(!in_zone || !c.visible(e.get(),r) || FAILED(e->get_CurrentControlType(&type))) continue;
         auto ntext=accessible_name(e.get());
         if(zone==2?!search_name(ntext.get()):!chat_name(ntext.get())) continue;
         bool matches=zone==0?(type==UIA_TextControlTypeId || type==UIA_HeaderControlTypeId ||
@@ -324,9 +326,7 @@ static bool msaa_action(const Client &c,MsMatch &m,int zone) {
            SUCCEEDED(m.object->accDoDefaultAction(child));
 }
 static Ptr<IUIAutomationElement> chat_zone(const Client &c,int zone) {
-    auto result=named_zone(c,L"채팅",zone);
-    if(!result) result=named_zone(c,L"Chats",zone);
-    return result;
+    return named_zone(c,L"채팅",zone);
 }
 static bool chat_view(const Client &c) {
     if(chat_zone(c,0)) return true;
@@ -337,44 +337,41 @@ static bool chat_view(const Client &c) {
     return tab.matches==1 && tab.selected;
 }
 static int probe(const Client &c) {
-    // Counts only. No private labels, values, coordinates or chat bodies.
-    int uia_total=-1;
-    IUIAutomationCondition *raw=nullptr;
-    if(SUCCEEDED(c.uia->CreateTrueCondition(&raw)) && raw) {
-        Ptr<IUIAutomationCondition> condition(raw);
-        IUIAutomationElementArray *items=nullptr;
-        if(SUCCEEDED(c.root->FindAll(TreeScope_Descendants,raw,&items)) && items) {
-            Ptr<IUIAutomationElementArray> owned(items);
-            int n=0;
-            if(SUCCEEDED(items->get_Length(&n)) && n>=0) uia_total=n>10000?10000:n;
-        }
-    }
-    int examined=0;
-    auto header=msaa_nav(c,0,examined);
-    auto tab=msaa_nav(c,1,examined);
-    auto search=msaa_nav(c,2,examined);
-    std::printf("{\"uia_descendants\":%d,\"uia_header\":%d,\"uia_tab\":%d,\"msaa_examined\":%d,\"msaa_header\":%d,\"msaa_tab\":%d,\"msaa_search\":%d,\"nav\":[",
-                uia_total,chat_zone(c,0)?1:0,chat_zone(c,1)?1:0,examined,header.matches,tab.matches,search.matches);
+    // One bounded pass: avoid repeated UIA traversal/COM round trips and never
+    // access values or names outside the public navigation area. MSAA counts
+    // are separately available in the preceding probe (-1 = not repeated).
     auto controls=all_controls(c);
-    int n=count(controls.get()), emitted=0;
+    int n=count(controls.get()), emitted=0, chat_headers=0, chat_tabs=0;
     LONG width=c.bounds.right-c.bounds.left;
+    int data[24][8]={};
     for(int i=0;i<n && emitted<24;i++) {
         auto e=at(controls.get(),i); RECT r{}; CONTROLTYPEID type=0; int pid=0;
-        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) ||
-           FAILED(e->get_CurrentProcessId(&pid)) || DWORD(pid)!=c.pid ||
-           FAILED(e->get_CurrentControlType(&type))) continue;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
         if(x<0||y<0||w<=0||h<=0||w>width*2/3||h>100||x+w>width||
            !(y<110||(x<width/7&&y<145))) continue;
-        // Labels classified only (0 empty, 1 chat, 2 search, 3 other).
-        auto name=accessible_name(e.get()); int label=!name?0:chat_name(name.get())?1:search_name(name.get())?2:3;
-        RECT checked{};
-        std::printf("%s[%d,%ld,%ld,%ld,%ld,%d,%d,%d]",emitted?",":"",int(type),x,y,w,h,
-                    label,actions(e.get()),c.visible(e.get(),checked)?1:0);
+        if(FAILED(e->get_CurrentProcessId(&pid)) || DWORD(pid)!=c.pid ||
+           FAILED(e->get_CurrentControlType(&type))) continue;
+        auto name=accessible_name(e.get());
+        int label=!name?0:chat_name(name.get())?1:search_name(name.get())?2:3;
+        int supported=(label==1||label==2)?actions(e.get()):0;
+        BOOL off=TRUE;
+        int visible=SUCCEEDED(e->get_CurrentIsOffscreen(&off))&&!off?1:0;
+        if(label==1 && visible && x>=width/7 && x<width*3/5 && y<76 && h<=48) ++chat_headers;
+        if(label==1 && visible && x<width/7 && y>=45 && y<145 && supported) ++chat_tabs;
+        int row[8]={int(type),int(x),int(y),int(w),int(h),label,supported,visible};
+        for(int j=0;j<8;j++) data[emitted][j]=row[j];
         ++emitted;
     }
+    if(!c.guard()) return 32;
+    std::printf("{\"uia_descendants\":%d,\"uia_header\":%d,\"uia_tab\":%d,\"msaa_examined\":-1,\"msaa_header\":-1,\"msaa_tab\":-1,\"msaa_search\":-1,\"nav\":[",
+                n,chat_headers,chat_tabs);
+    for(int i=0;i<emitted;i++) {
+        std::printf("%s[%d,%d,%d,%d,%d,%d,%d,%d]",i?",":"",
+          data[i][0],data[i][1],data[i][2],data[i][3],data[i][4],data[i][5],data[i][6],data[i][7]);
+    }
     std::printf("]}\n");
-    return c.guard()?0:32;
+    return 0;
 }
 
 static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
@@ -427,7 +424,6 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
         if(!chat_view(c)) return 34;
         if(edit(c,false)) return 0;
         auto button=named_zone(c,L"검색",2);
-        if(!button) button=named_zone(c,L"채팅 검색",2);
         if(button) return invoke(c,button.get())?0:35;
         int examined=0; auto legacy=msaa_nav(c,2,examined);
         return msaa_action(c,legacy,2)?0:35;
