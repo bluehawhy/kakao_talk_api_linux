@@ -26,6 +26,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import chat_ocr, notice_archive, reinstall
+from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
 from app.internal_draft import DraftUnconfirmed
 from app.internal_self_chat_api import InternalSelfChat
@@ -1115,6 +1116,36 @@ def _require_self_chat_loopback(request: Request, authorization: str | None) -> 
     if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
         raise HTTPException(404, detail={"code": "not_found"}, headers=NO_STORE)
     authorize(authorization)
+
+
+class ApiSelfChatRun(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID4
+
+
+_api_self_chat_check = ApiSelfChatCheck()
+
+
+@app.post("/internal/v1/self-chat/run", status_code=202)
+def run_api_self_chat(body: ApiSelfChatRun, request: Request, authorization: str | None = Header(default=None)):
+    def auth():
+        _require_self_chat_loopback(request, authorization)
+    auth()
+    try:
+        return JSONResponse(_api_self_chat_check.run(str(body.request_id), auth), status_code=202, headers=NO_STORE)
+    except (NamedChatError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.get("/v1/desktop/api-self-test/status")
+def status_api_self_chat(authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    try:
+        state = _api_self_chat_check.ledger.latest()
+    except (NamedChatError, OSError, notice_archive.sqlite3.Error):
+        return JSONResponse({"detail":{"code":"api_self_chat_status_unavailable"}}, status_code=503, headers=NO_STORE)
+    authorize_viewer_session(authorization)
+    return JSONResponse(state, headers=NO_STORE)
 
 
 @app.post("/internal/v1/self-chat/prepare")

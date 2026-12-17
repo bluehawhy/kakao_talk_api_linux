@@ -176,7 +176,15 @@
       <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
       <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
     </section>
-    <dialog id="self-room-dialog" class="capture-dialog" aria-labelledby="self-room-title">
+    <section class="card tools" aria-labelledby="api-self-status-title">
+      <div class="tools-header">
+        <h2 id="api-self-status-title">나와의 채팅 API 검수</h2>
+        <button type="button" id="api-self-status-refresh" disabled>전송 결과 보기</button>
+      </div>
+      <p class="ocr-summary">서버 API 실행 결과만 조회합니다. 여기서는 방을 열거나 메시지를 보내지 않습니다.</p>
+      <p id="api-self-status" class="notice" role="status" aria-live="polite"></p>
+    </section>
+    <dialog inert id="self-room-dialog" class="capture-dialog" aria-labelledby="self-room-title">
       <form method="dialog"><strong id="self-room-title">나와의 채팅 등록</strong><button type="submit">닫기</button></form>
       <p>가상 화면에서 카카오톡의 채팅 탭을 열고 검색칸을 비워 두세요. ‘빈 검색칸 캡처’ 후 영역을 지정하세요. 다음으로 ‘내 방 검색 및 캡처’를 누르면 서버가 등록한 검색칸에 이름을 입력해요.</p>
       <label>나와의 채팅 표시 이름 <input id="self-room-name" maxlength="120" autocomplete="off"></label>
@@ -193,7 +201,7 @@
       </div>
       <p id="self-room-status" class="notice" role="status" aria-live="polite"></p>
     </dialog>
-    <section id="self-test-panel" class="card tools" aria-labelledby="self-test-title" hidden>
+    <section id="self-test-panel" style="display:none!important" inert class="card tools" aria-labelledby="self-test-title" hidden>
       <div class="tools-header">
         <h2 id="self-test-title">나와의 채팅 전송 검수</h2>
         <div class="controls">
@@ -1176,6 +1184,37 @@
           }
         } finally {
           if (current === generation) probe.disabled = refresh.disabled = !session;
+        }
+      });
+      reset();
+    })();
+    (() => {
+      const button = document.getElementById("api-self-status-refresh");
+      const state = document.getElementById("api-self-status");
+      let generation = 0;
+      const reset = () => { generation++; button.disabled = !token; state.textContent = ""; };
+      window.addEventListener("kakao-chat-session", reset);
+      window.addEventListener("pagehide", () => { generation++; button.disabled = true; state.textContent = ""; });
+      button.addEventListener("click", async () => {
+        if (!token || button.disabled) return;
+        const run = ++generation;
+        button.disabled = true;
+        try {
+          const result = await api("/v1/desktop/api-self-test/status");
+          if (run !== generation) return;
+          state.textContent = ({
+            not_run: "아직 API 실행 기록이 없어요.",
+            not_dispatched: "아직 메시지 전송 단계에 도달하지 않았어요.",
+            blocked: "방 또는 초안 검증이 실패해 전송하지 않았어요.",
+            dispatch_unknown: "전송 여부를 확인하지 못했어요. 중복 방지를 위해 다시 보내지 마세요.",
+            dispatched_unconfirmed: "서버가 전송 동작을 한 번 실행했어요. 카카오톡 수신은 별도 확인이 필요해요.",
+          })[result.state] || "전송 결과를 확인하지 못했어요.";
+        } catch (error) {
+          if (run !== generation) return;
+          if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
+          else state.textContent = "서버 결과를 조회하지 못했어요.";
+        } finally {
+          if (run === generation) button.disabled = !token;
         }
       });
       reset();
