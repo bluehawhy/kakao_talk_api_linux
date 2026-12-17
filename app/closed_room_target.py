@@ -145,17 +145,38 @@ class NativeSearch:
         self.guard(shell)
         self.desktop.press("ctrl+f")
 
+    @staticmethod
+    def unicode_keys(name):
+        # Only simple Korean names use the clipboard-independent path. Avoid
+        # applying input-method or Unicode normalization guesses to emojis or
+        # mixing two input methods in the same search.
+        return (bool(name) and len(name) <= 32 and all(
+            0x3131 <= ord(ch) <= 0x318E or 0xAC00 <= ord(ch) <= 0xD7A3
+            for ch in name))
+
     def enter_query(self, shell: Shell, point, name: str):
         self.guard(shell)
         self.desktop.click(*point)
         self.guard(shell)
-        with temporary_clipboard(name.encode("utf-8")):
-            self.guard(shell)
-            # Caller proved an empty search field. Ctrl+A can invoke Kakao's
-            # global Add Friend action if a Wine edit control drops focus.
-            self.desktop.press("ctrl+v")
-            time.sleep(.75)  # Wine can consume the X11 clipboard after key dispatch.
-        self.verify_query(shell, name)
+        direct = self.unicode_keys(name)
+        if direct:
+            # Emit Unicode X keysyms, never shell syntax, Return, or hotkeys.
+            # The registered empty input and window identity are prerequisites.
+            for ch in name:
+                self.guard(shell)
+                self.desktop.press(f"U{ord(ch):04X}")
+            time.sleep(.5)
+        else:
+            with temporary_clipboard(name.encode("utf-8")):
+                self.guard(shell)
+                self.desktop.press("ctrl+v")
+                time.sleep(.75)
+        try:
+            self.verify_query(shell, name)
+        except ClosedRoomError as exc:
+            print(f"KAKAO_SEARCH_INPUT method={'unicode_keys' if direct else 'clipboard'} result={exc.code}", flush=True)
+            raise
+        print(f"KAKAO_SEARCH_INPUT method={'unicode_keys' if direct else 'clipboard'} result=exact_copy", flush=True)
 
     def verify_query(self, shell: Shell, name: str):
         # Retry reads only: the Qt field can repaint or acquire the selection
@@ -176,7 +197,7 @@ class NativeSearch:
             if query == name:
                 self.desktop.press("Right")
                 return
-            mismatch |= query is not None
+            mismatch |= bool(query)
         self.desktop.press("Right")
         raise ClosedRoomError("search_text_unverified" if mismatch else "search_copy_unavailable")
 

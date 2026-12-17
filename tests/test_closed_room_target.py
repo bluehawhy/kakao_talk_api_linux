@@ -168,3 +168,29 @@ class ClosedRoomTargetTests(unittest.TestCase):
             native.enter_query(self.shell,self.entry.point,self.name)
         native.desktop.press.assert_called_once_with("ctrl+v")
         verify.assert_called_once_with(self.shell,self.name)
+
+    def test_native_compatibility_jamo_search_uses_unicode_without_clipboard(self):
+        # 목적: 한글 자모 검색은 클립보드나 Enter 없이 정확한 유니코드 키만 사용.
+        # 방법: 한글 자모 4개를 입력하고 키 목록과 검색어 되읽기를 검사.
+        native=NativeSearch()
+        native.desktop=Mock()
+        name="ㅁㅅㅋㅋ"
+        with patch.object(native,"guard"), patch.object(native,"verify_query") as verified, patch(
+                "app.closed_room_target.temporary_clipboard") as clip, patch("app.closed_room_target.time.sleep"):
+            native.enter_query(self.shell,self.entry.point,name)
+        clip.assert_not_called()
+        self.assertEqual([c.args[0] for c in native.desktop.press.call_args_list],["U3141","U3145","U314B","U314B"])
+        verified.assert_called_once_with(self.shell,name)
+
+    def test_blank_copy_is_not_an_exact_name_or_a_known_other_name(self):
+        # 목적: 빈 복사 결과는 시각 검증 대상이나 실제 다른 이름은 즉시 차단.
+        # 방법: 빈 값과 다른 이름을 각각 모의해 서로 다른 실패 코드 확인.
+        native=NativeSearch()
+        native.desktop=Mock()
+        with patch.object(native,"guard"), patch("app.closed_room_target.time.sleep"):
+            native.desktop.copy_selection.return_value=""
+            with self.assertRaisesRegex(ClosedRoomError,"search_copy_unavailable"):
+                native.verify_query(self.shell,"ㅁㅅㅋㅋ")
+            native.desktop.copy_selection.return_value="다른 방"
+            with self.assertRaisesRegex(ClosedRoomError,"search_text_unverified"):
+                native.verify_query(self.shell,"ㅁㅅㅋㅋ")
