@@ -455,6 +455,15 @@ class AutoSelfRoom:
                     before=self.frame(shell)
                     box=self.search_box(before)
             if box is None:
+                # The search bar's contents can appear after Wine finishes
+                # drawing the outline. Confirm a fresh frame without another click.
+                for _ in range(2):
+                    time.sleep(.32)
+                    before=self.frame(shell)
+                    box=self.search_box(before)
+                    if box is not None:
+                        break
+            if box is None:
                 print("KAKAO_AUTO_SELF phase=search state=empty_field_unverified",flush=True)
                 raise AutoSelfError("self_chat_empty_search_unverified")
             print("KAKAO_AUTO_SELF phase=search state=empty_field_verified",flush=True)

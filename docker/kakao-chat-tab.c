@@ -80,7 +80,16 @@ int wmain(int argc, wchar_t **argv) {
         for (const wchar_t *c=argv[8];*c;c++) {
             if (GetForegroundWindow()!=foreground || !GetGUIThreadInfo(thread,&gui) || gui.hwndFocus!=focus ||
                 !GetWindowThreadProcessId(focus,&child_pid) || child_pid!=owner ||
-                !SendMessageTimeoutW(focus,WM_CHAR,(WPARAM)*c,1,flags,400,&ignored)) return 13;
+                GetAsyncKeyState(VK_CONTROL)<0 || GetAsyncKeyState(VK_MENU)<0) return 13;
+            /* SendInput emits VK_PACKET so the Qt message pump can translate
+             * the press into text; a bare WM_CHAR is ignored by this client. */
+            INPUT events[2] = {0};
+            events[0].type=events[1].type=INPUT_KEYBOARD;
+            events[0].ki.wScan=events[1].ki.wScan=(WORD)*c;
+            events[0].ki.dwFlags=KEYEVENTF_UNICODE;
+            events[1].ki.dwFlags=KEYEVENTF_UNICODE|KEYEVENTF_KEYUP;
+            if (SendInput(2,events,sizeof(events[0]))!=2) return 13;
+            Sleep(35);
         }
     }
     return 0;
