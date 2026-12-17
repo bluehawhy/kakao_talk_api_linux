@@ -127,15 +127,29 @@ def _safe_label(label):
             and "…" not in label and "..." not in label)
 
 
+def _orange_patch(image, rect, minimum):
+    # Mask white glyphs without interpreting or reconstructing the digits.
+    # The mask is only a badge check; it must not identify a room or message.
+    return sum(1 for r,g,b in image.crop(rect).getdata()
+               if r>=185 and 35<=g<=175 and b<=125 and r-g>=55 and r-b>=90)>=minimum
+
+
 def banner_text(image):
-    headings = _ocr(image,(34,5,172,36),psm=7)
-    digits = _ocr(image,(170,3,197,37),psm=7,language="eng")
-    if len(headings)!=1 or len(digits)!=1 or min(w.confidence for w in headings[0])<80:
+    # The reported Wine 200x40 banner shows an avatar on the left and an
+    # orange unread badge on the right; OCR only the intervening title.
+    if not _orange_patch(image,(168,4,198,37),26):
         return None
-    label,count = _text(headings[0]),_text(digits[0])
-    if not _safe_label(label) or not re.fullmatch(r"[1-9][0-9]{0,2}\+?",count):
+    headings = _ocr(image,(40,6,170,34),psm=7)
+    if len(headings)!=1 or min(w.confidence for w in headings[0])<70:
+        headings = _ocr(image,(39,4,171,36),psm=7,language="eng+kor")
+    if len(headings)!=1 or min(w.confidence for w in headings[0])<70:
         return None
-    return label,count
+    label = _text(headings[0])
+    if not _safe_label(label):
+        return None
+    # The text of the count is not needed to find the row. Changed banner
+    # pixels trigger a new comparison even if the number cannot be read.
+    return label,"badge"
 
 
 def _badge(image,y):
@@ -143,8 +157,7 @@ def _badge(image,y):
     # monochrome time/counter or the sidebar unread total cannot satisfy this.
     w,h = image.size
     lo,hi = max(0,y-3),min(h,y+49)
-    pixels = image.crop((int(w*.91),lo,w-2,hi)).getdata()
-    return sum(1 for r,g,b in pixels if r>=195 and 45<=g<=155 and b<=110 and r-g>=65 and r-b>=105)>=20
+    return _orange_patch(image,(int(w*.91),lo,w-2,hi),20)
 
 
 def list_preview(image,label):
@@ -209,7 +222,7 @@ class PreviewWatch:
             self.last_image = key
             self.probe_state = "banner_text_unverified"
             return
-        if event==self.last_event:
+        if event==self.last_event and event[1]!="badge":
             self.last_image = key
             return
         first=self.chat_list(win)

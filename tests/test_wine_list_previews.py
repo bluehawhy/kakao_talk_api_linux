@@ -88,3 +88,15 @@ class WinePreviewTest(unittest.TestCase):
             self.assertTrue(archive.same_latest(self.label,"two"))
             now[0]+=n.RETENTION
             self.assertFalse(archive.same_latest(self.label,"two"))
+
+    def test_banner_can_be_matched_without_reading_badge_digit(self):
+        # 목적: 작은 배지의 숫자가 OCR되지 않아도 뱃지와 정확한 방 제목으로만 검색 가능.
+        # 방법: 주황색 합성 배지와 제목 OCR만 주고 숫자 OCR 호출이 없는지 확인.
+        img=Image.new("RGB",(200,40),"white")
+        ImageDraw.Draw(img).ellipse((175,10,192,28),fill=(245,98,42))
+        with patch.object(w,"_ocr",return_value=[self.box(self.label,10,44)]) as ocr:
+            self.assertEqual(w.banner_text(img),(self.label,"badge"))
+            ocr.assert_called_once()
+        with patch.object(w,"_ocr") as ocr:
+            self.assertIsNone(w.banner_text(Image.new("RGB",(200,40),"white")))
+            ocr.assert_not_called()
