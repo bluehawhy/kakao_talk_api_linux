@@ -79,3 +79,74 @@ class ApiSelfChatCheckTests(unittest.TestCase):
             self.assertEqual(answer.json(),{"state":"dispatched_unconfirmed","delivery_verified":False})
             self.assertEqual(answer.headers["cache-control"],"no-store")
             self.assertEqual(TestClient(main.app).post(public,json=req).status_code,405)
+
+    def test_each_internal_phase_is_separate_and_only_last_sends_and_closes(self):
+        # 목적: 검색과 방 열기 및 전송을 서로 분리하고 앞 단계에 전송 부작용이 없도록 검증.
+        # 방법: 네 단계를 같은 요청 ID로 순차 호출하고 조기 전송, 최종 순서, 재호출을 확인.
+        req=str(uuid4())
+        self.launcher.select_chat.return_value=self.launcher.open.return_value
+        def send_once(**kwargs):
+            kwargs["before_dispatch"]()
+        with patch.object(run,"send_confirmed_draft",side_effect=send_once) as send, patch.object(
+                self.check,"_close_exact_window",return_value=True) as close:
+            auth=Mock()
+            with self.assertRaisesRegex(run.NamedChatError,"phase_out_of_order"):
+                self.check.step(req,"send-and-close",auth)
+            self.assertEqual(self.check.step(req,"chat-tab",auth)["state"],"chat_tab_verified")
+            self.launcher.search_chat.assert_not_called()
+            self.assertEqual(self.check.step(req,"search",auth)["state"],"result_verified")
+            self.launcher.select_chat.assert_not_called()
+            self.assertEqual(self.check.step(req,"select-room",auth)["state"],"room_open_verified")
+            send.assert_not_called()
+            close.assert_not_called()
+            outcome=self.check.step(req,"send-and-close",auth)
+            self.assertTrue(outcome["closed"])
+            self.assertFalse(outcome["delivery_verified"])
+            self.check.step(req,"send-and-close",auth)
+            send.assert_called_once()
+            close.assert_called_once()
+        self.assertEqual(self.ledger.latest()["outcome"],"window_closed")
+
+    def test_failed_search_never_selects_sends_or_closes(self):
+        # 목적: 검색어 확인 실패는 오류 단계로 남기고 이후 동작을 실행하지 않음.
+        # 방법: 검색에 실제 불일치 오류를 공급해 결과와 후속 API를 확인.
+        req=str(uuid4())
+        self.launcher.search_chat.side_effect=ClosedRoomError("search_text_unverified")
+        with patch.object(run,"send_confirmed_draft") as send:
+            self.check.step(req,"chat-tab",Mock())
+            with self.assertRaisesRegex(ClosedRoomError,"search_text_unverified"):
+                self.check.step(req,"search",Mock())
+            self.assertEqual(self.check.step(req,"select-room",Mock())["state"],"blocked")
+            send.assert_not_called()
+        self.launcher.select_chat.assert_not_called()
+        self.assertEqual(self.ledger.latest()["phase"],"search")
+        self.assertEqual(self.ledger.latest()["outcome"],"search_text_unverified")
+
+    def test_step_is_loopback_only_and_web_status_is_readonly(self):
+        # 목적: 단계별 API를 공개 프록시에서 호출할 수 없고, 상태 화면은 검수에만 사용.
+        # 방법: 내부 경로의 원격 접근 및 인증 없는 요청과 정상 내부 요청을 대비.
+        route="/internal/v1/self-chat/step"
+        body={"request_id":str(uuid4()),"phase":"chat-tab"}
+        with patch.object(main,"_api_self_chat_check",self.check):
+            self.assertEqual(TestClient(gateway.app).post(route,json=body).status_code,404)
+            local=TestClient(main.app,client=("127.0.0.1",61000))
+            self.assertEqual(local.post(route,json=body).status_code,401)
+            result=local.post(route,json=body,headers={"Authorization":"Bearer synthetic-not-a-secret"})
+            self.assertEqual(result.json()["state"],"chat_tab_verified")
+
+    def test_uncertain_send_is_never_retried_and_window_is_not_closed(self):
+        # 목적: 전송 응답이 끊기면 방을 닫거나 동일 요청으로 다시 보내지 않음.
+        # 방법: 전송 1회 예약 후 실패를 주입하고 재호출 결과 및 닫기 부작용을 확인.
+        req=str(uuid4())
+        self.launcher.select_chat.return_value=self.launcher.open.return_value
+        for phase in ("chat-tab","search","select-room"):
+            self.check.step(req,phase,Mock())
+        def uncertain(**kwargs):
+            kwargs["before_dispatch"]()
+            raise run.SendUnconfirmed()
+        with patch.object(run,"send_confirmed_draft",side_effect=uncertain) as send, patch.object(
+                self.check,"_close_exact_window") as close:
+            self.assertFalse(self.check.step(req,"send-and-close",Mock())["closed"])
+            self.assertEqual(self.check.step(req,"send-and-close",Mock())["state"],"dispatch_unknown")
+            send.assert_called_once()
+            close.assert_not_called()

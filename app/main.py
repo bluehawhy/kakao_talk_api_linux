@@ -1123,7 +1123,24 @@ class ApiSelfChatRun(BaseModel):
     request_id: UUID4
 
 
+class ApiSelfChatStep(ApiSelfChatRun):
+    phase: Literal["chat-tab", "search", "select-room", "send-and-close"]
+
+
 _api_self_chat_check = ApiSelfChatCheck()
+
+
+@app.post("/internal/v1/self-chat/step")
+def step_api_self_chat(body: ApiSelfChatStep, request: Request, authorization: str | None = Header(default=None)):
+    def auth():
+        _require_self_chat_loopback(request, authorization)
+    auth()
+    try:
+        result = _api_self_chat_check.step(str(body.request_id), body.phase, auth)
+        return JSONResponse(result, headers=NO_STORE)
+    except (NamedChatError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
 
 
 @app.post("/internal/v1/self-chat/run", status_code=202)

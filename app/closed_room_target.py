@@ -60,6 +60,16 @@ class Anchor:
     digest: str
 
 
+@dataclass(frozen=True)
+class SearchPlan:
+    shell: Shell
+    entry: Anchor
+    result: Anchor
+    clicks: int
+    visual_readback: bool
+    tab: Anchor | None = None
+
+
 def shell_identity(window_id: int, *, focused=False) -> Shell:
     if window_id < 1 or not _LOCAL_DISPLAY.fullmatch(os.environ.get("DISPLAY", "")):
         raise ClosedRoomError("search_client_changed")
@@ -282,6 +292,10 @@ class ClosedRoomLauncher:
                     record["visual_readback"] = True
                 else:
                     record.pop("visual_readback", None)
+            elif stage == "tab":
+                record = self._load(name)
+                if Shell(**record["shell"]) != shell:
+                    raise ClosedRoomError("search_client_changed")
             else:
                 record = {"shell": asdict(shell)}
             anchor = Anchor(tuple(rect), tuple(point), "")
@@ -345,7 +359,8 @@ class ClosedRoomLauncher:
                 return True
             return False
 
-    def open(self, name, *, authorize=None):
+    def prepare_chat_tab(self, name, *, authorize):
+        """Verify that the requested client is in the chat-tab search view."""
         with desktop_transaction(timeout=5):
             try:
                 record = self._load(name)
@@ -355,34 +370,56 @@ class ClosedRoomLauncher:
                 clicks = record["clicks"]
                 if type(clicks) is not int or clicks not in {1, 2}:
                     raise ValueError("invalid click plan")
+                tab = self._anchor(shell, record["tab"], result=False) if "tab" in record else None
             except (ValueError, KeyError, TypeError):
                 raise ClosedRoomError("closed_room_not_enrolled") from None
-            if authorize is not None:
-                authorize()
+            authorize()
             self.gui.activate(shell)
-            # Ctrl+F may toggle, so open it only when the enrolled empty search
-            # control isn't already present (never press Return to pick a row).
             seen, _ = self.gui.snapshot(shell, entry)
+            if seen != entry.digest and tab is not None:
+                # Only click a previously confirmed tab control in this exact
+                # client. An unverified coordinate can never switch tabs.
+                point = self._wait_for_anchor(shell, tab, 1.6, "search_control_unverified")
+                authorize()
+                exact, position = self.gui.snapshot(shell, tab)
+                if exact != tab.digest or position != point:
+                    raise ClosedRoomError("search_control_unverified")
+                self.gui.choose(shell, point, 1)
+                seen, _ = self.gui.snapshot(shell, entry)
             if seen != entry.digest:
                 self.gui.shortcut(shell)
-            field = self._wait_for_anchor(shell, entry, 2.4, "search_control_unverified")
+            self._wait_for_anchor(shell, entry, 2.4, "search_control_unverified")
+            return SearchPlan(shell, entry, result, clicks, record.get("visual_readback") is True, tab)
+
+    def search_chat(self, name, plan, *, authorize):
+        """Enter the registered search name, without selecting or opening."""
+        with desktop_transaction(timeout=5):
+            field = self._wait_for_anchor(plan.shell, plan.entry, 2.4, "search_control_unverified")
+            authorize()
             try:
-                self.gui.enter_query(shell, field, name)
+                self.gui.enter_query(plan.shell, field, name)
             except ClosedRoomError as exc:
-                if exc.code != "search_copy_unavailable" or record.get("visual_readback") is not True:
+                if exc.code != "search_copy_unavailable" or not plan.visual_readback:
                     raise
-                # No click is allowed without a byte-identical, freshly
-                # authenticated query and full list, then native title checks.
-            point = self._wait_for_anchor(shell, result, 3.5, "search_results_changed")
-            if authorize is not None:
-                authorize()
-            # Capture again immediately before dispatch; a transient or different
-            # list (including an extra homonym) cannot pass the registered proof.
-            final, checked_point = self.gui.snapshot(shell, result)
-            if final != result.digest or checked_point != point:
+            return self._wait_for_anchor(plan.shell, plan.result, 3.5, "search_results_changed")
+
+    def select_chat(self, name, plan, point, *, authorize):
+        """Use the verified search result; trust only the new exact native window."""
+        with desktop_transaction(timeout=5):
+            authorize()
+            final, checked_point = self.gui.snapshot(plan.shell, plan.result)
+            if final != plan.result.digest or checked_point != point:
                 raise ClosedRoomError("search_results_changed")
-            self.gui.choose(shell, point, clicks)
-            return self._confirm_foreground(shell, name)
+            self.gui.choose(plan.shell, point, plan.clicks)
+            return self._confirm_foreground(plan.shell, name)
+
+    def open(self, name, *, authorize=None):
+        if authorize is None:
+            authorize = lambda: None
+        with desktop_transaction(timeout=5):
+            plan = self.prepare_chat_tab(name, authorize=authorize)
+            point = self.search_chat(name, plan, authorize=authorize)
+            return self.select_chat(name, plan, point, authorize=authorize)
 
     def _confirm_foreground(self, shell, name):
         deadline = self.clock() + 4
@@ -421,7 +458,7 @@ class ClosedRoomLauncher:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Enroll an operator-verified Kakao search control/result.")
-    parser.add_argument("stage", choices=("entry", "result"))
+    parser.add_argument("stage", choices=("entry", "result", "tab"))
     parser.add_argument("--name", required=True)
     parser.add_argument("--window-id", type=lambda v: int(v, 0), required=True)
     parser.add_argument("--rect", nargs=4, type=int, required=True, metavar=("X","Y","W","H"))
@@ -429,14 +466,18 @@ def main(argv=None):
     parser.add_argument("--clicks", type=int, choices=(1, 2), default=2)
     parser.add_argument("--confirm-visible-unique-result", action="store_true",
                         help="Verify the complete filtered panel and selected target; result stage only.")
+    parser.add_argument("--confirm-chat-tab", action="store_true",
+                        help="Verify the selected region and point belong to the chat tab only.")
     args = parser.parse_args(argv)
     from app.named_chat import NamedChat
     try:
         NamedChat._allow(args.name)
         if args.stage == "result" and not args.confirm_visible_unique_result:
             parser.error("result enrollment requires operator confirmation")
+        if args.stage == "tab" and not args.confirm_chat_tab:
+            parser.error("chat tab enrollment requires operator confirmation")
         shell = shell_identity(args.window_id, focused=True)
-        ClosedRoomLauncher().enroll(args.stage, args.name, shell, args.rect, args.point, args.clicks)
+        ClosedRoomLauncher(directory=_LAUNCH_DIR).enroll(args.stage, args.name, shell, args.rect, args.point, args.clicks)
     except (DesktopError, RuntimeError, OSError, ValueError):
         print("Search control or result enrollment was not confirmed.", file=sys.stderr)
         return 1

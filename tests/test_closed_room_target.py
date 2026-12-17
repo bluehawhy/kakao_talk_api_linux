@@ -68,7 +68,7 @@ class ClosedRoomTargetTests(unittest.TestCase):
     def test_entering_search_once_and_refusing_query_or_process_changes(self):
         # 목적: 검색창을 다시 여는 동작은 1회; 검색어 되읽기나 PID가 다르면 중단.
         # 방법: 첫 빈 화면만 다르게 하고 검색 실패와 재생성된 프로세스를 각각 주입.
-        states = iter(("c"*64, self.entry.digest, self.entry.digest))
+        states = iter(("c"*64, *([self.entry.digest]*4)))
         self.gui.snapshot.side_effect = lambda shell, anchor: (next(states), anchor.point)
         self.gui.enter_query.side_effect = ClosedRoomError("search_text_unverified")
         with self.assertRaisesRegex(ClosedRoomError, "search_text_unverified"):

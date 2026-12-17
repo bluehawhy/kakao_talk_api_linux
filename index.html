@@ -1202,13 +1202,27 @@
         try {
           const result = await api("/v1/desktop/api-self-test/status");
           if (run !== generation) return;
-          state.textContent = ({
+          const phaseLabel = ({
+            "chat-tab": "채팅 탭 전환",
+            search: "채팅방 검색",
+            "select-room": "검색 결과에서 방 열기",
+            "send-and-close": "입력·전송·닫기",
+          })[result.phase];
+          const outcomeLabel = ({
+            chat_tab_verified: "채팅 탭을 확인했어요.",
+            result_verified: "검색 결과를 확인했어요. 아직 방은 열지 않았어요.",
+            room_open_verified: "지정한 방을 열었어요. 아직 전송하지 않았어요.",
+            window_closed: "서버가 전송 동작을 한 번 실행했고 창을 닫았어요. 수신은 별도 확인이 필요해요.",
+            close_unconfirmed: "서버가 전송 동작을 한 번 실행했지만 창 닫기는 확인하지 못했어요.",
+          })[result.outcome];
+          const statusLabel = ({
             not_run: "아직 API 실행 기록이 없어요.",
             not_dispatched: "아직 메시지 전송 단계에 도달하지 않았어요.",
             blocked: "방 또는 초안 검증이 실패해 전송하지 않았어요.",
             dispatch_unknown: "전송 여부를 확인하지 못했어요. 중복 방지를 위해 다시 보내지 마세요.",
             dispatched_unconfirmed: "서버가 전송 동작을 한 번 실행했어요. 카카오톡 수신은 별도 확인이 필요해요.",
           })[result.state] || "전송 결과를 확인하지 못했어요.";
+          state.textContent = (phaseLabel ? phaseLabel + " · " : "") + (outcomeLabel || statusLabel);
         } catch (error) {
           if (run !== generation) return;
           if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
