@@ -446,10 +446,22 @@ class AutoSelfRoom:
             self.native.guard(shell)
             self.desktop.click(*point)
             self.native.guard(shell)
-            with temporary_clipboard(name.encode("utf-8")):
-                self.native.guard(shell)
-                self.desktop.press("ctrl+v")
-                time.sleep(.90)
+            if NativeSearch.unicode_keys(name):
+                # Wine's Qt search edit can retain focus yet ignore Ctrl+V.
+                # Unicode keysyms avoid clipboard/IME timing for Korean-only
+                # names. Never repeat typing into an unverified edit.
+                for ch in name:
+                    authorize()
+                    self.native.guard(shell)
+                    self.desktop.press(f"U{ord(ch):04X}")
+                    time.sleep(.04)
+                print("KAKAO_AUTO_SELF phase=search state=unicode_keys_sent",flush=True)
+            else:
+                with temporary_clipboard(name.encode("utf-8")):
+                    self.native.guard(shell)
+                    self.desktop.press("ctrl+v")
+                    time.sleep(.30)
+            time.sleep(.95)
             first=self.proven_result(self.frame(shell),name,field_y)
             if first is None:
                 print("KAKAO_AUTO_SELF phase=search state=result_unverified",flush=True)

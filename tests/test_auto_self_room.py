@@ -44,8 +44,8 @@ class AutoSelfRoomTests(unittest.TestCase):
                 a,"temporary_clipboard",return_value=nullcontext()) as clipboard,patch.object(a.time,"sleep"),patch.object(
                 a,"verified_new_foreground",return_value=target):
             self.assertEqual(server.open(self.NAME,authorize=Mock()),target)
-        clipboard.assert_called_once_with(self.NAME.encode())
-        desktop.press.assert_called_once_with("ctrl+v")
+        clipboard.assert_not_called()
+        self.assertEqual([c.args[0] for c in desktop.press.call_args_list],["U3141","U3145","U314B","U314B"])
         gui.choose.assert_called_once_with(self.shell,(247,201),2)
 
     def test_changed_search_proof_stops_before_choosing(self):
