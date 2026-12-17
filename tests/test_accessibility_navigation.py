@@ -22,7 +22,7 @@ class NavigationTests(unittest.TestCase):
     def setUp(self):
         self.shell=Shell(10,20,"5","카카오톡",400,640)
         self.tab=[4,6,82,56,56,50019,0,1,1,0,48]
-        self.header=[51,68,36,244,25,50020,0,1,1,0,48]
+        self.header=[10,68,26,182,44,50018,0,1,1,0,48]
         self.before={"bounds":[0,0,400,640],"total":58,"rows":[self.tab],"png":base64.b64encode(png()).decode()}
         self.after={**self.before,"rows":[self.tab,self.header]}
         self.control=Mock()
@@ -32,6 +32,7 @@ class NavigationTests(unittest.TestCase):
         self.enterContext(patch.object(nav,"shell_identity",return_value=self.shell))
         self.enterContext(patch.object(nav,"_geometry",return_value=(0,0,400,640)))
         self.enterContext(patch.object(nav.time,"sleep"))
+        self.render=self.enterContext(patch.object(nav,"visually_chat",return_value=True))
 
     def test_fresh_label_and_role_select_dynamic_center(self):
         # 목적/방법: 번호에 의존하지 않고 정확한 탭 역할·이름·소유 창 위치를 선택해 기존 클릭 한 번 실행.
@@ -62,6 +63,24 @@ class NavigationTests(unittest.TestCase):
         # 목적/방법: 채팅 헤더가 이미 확인되면 재클릭하지 않는다.
         with patch.object(nav,"inspect",return_value=self.after):
             self.assertEqual(nav.navigate("chat_tab",Mock(),self.control)["state"],"already_verified")
+        self.control.click.assert_not_called()
+
+    def test_logical_chat_stale_render_repaints_once_no_second_click(self):
+        # 목적/방법: UIA는 채팅인데 그려진 화면이 친구면 기존 창 갱신만 한 번 실행.
+        self.render.side_effect=[False,True]
+        with patch.object(nav,"inspect",side_effect=[self.before,self.after,self.after]),patch.object(nav,"AutoSelfRoom") as room:
+            result=nav.navigate("chat_tab",Mock(),self.control)
+        self.assertEqual(result["state"],"navigation_verified")
+        room.return_value.repaint.assert_called_once_with(self.shell)
+        self.control.click.assert_called_once()
+
+    def test_stale_render_after_repaint_stops_without_search_or_repeat(self):
+        # 목적/방법: 갱신 후에도 UIA와 화면 불일치하면 후속 입력을 하지 않는다.
+        self.render.return_value=False
+        with patch.object(nav,"inspect",side_effect=[self.after,self.after]),patch.object(nav,"AutoSelfRoom") as room:
+            result=nav.navigate("search_button",Mock(),self.control)
+        self.assertEqual(result["state"],"render_unconfirmed")
+        room.return_value.repaint.assert_called_once_with(self.shell)
         self.control.click.assert_not_called()
 
     def test_changed_frame_blocks_click(self):

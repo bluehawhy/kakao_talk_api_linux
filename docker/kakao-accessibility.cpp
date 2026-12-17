@@ -203,7 +203,11 @@ static bool chat_name(BSTR n) {
     return digit||decoration;
 }
 static bool search_name(BSTR n) {
-    return same(n,L"검색")||same(n,L"채팅 검색")||same(n,L"채팅방 검색")||same(n,L"Search");
+    return same(n,L"검색")||same(n,L"검색하기")||same(n,L"검색 버튼")||
+           same(n,L"채팅 검색")||same(n,L"채팅방 검색")||same(n,L"채팅방검색")||
+           same(n,L"채팅방 검색하기")||same(n,L"채팅 검색하기")||
+           same(n,L"채팅방 찾기")||same(n,L"대화 검색")||same(n,L"채팅방 참여자 검색")||
+           same(n,L"Search")||same(n,L"Search chats")||same(n,L"Find chat");
 }
 static int actions(IUIAutomationElement *e) {
     return (pattern<IUIAutomationInvokePattern>(e,UIA_InvokePatternId,IID_IUIAutomationInvokePattern)?1:0) |
