@@ -1137,7 +1137,20 @@
           const result = await api("/v1/desktop/notification-previews");
           if (current !== generation) return;
           if (result.enabled !== true) {
-            state.textContent = "서버에서 알림 수집이 꺼져 있어요.";
+            const timestamp = result.watch?.last_observed_at;
+            if (Number.isFinite(timestamp)) {
+              const date = new Intl.DateTimeFormat("ko-KR",{dateStyle:"short",timeStyle:"medium",timeZone:"Asia/Seoul"});
+              state.textContent = "마지막 알림 감지: " + date.format(new Date(timestamp * 1000)) + " (한국시간) · 메시지 저장은 꺼져 있어요.";
+              for (const profile of (Array.isArray(result.watch.profiles) ? result.watch.profiles.slice(0,4) : [])) {
+                const item = document.createElement("li");
+                item.textContent = JSON.stringify(profile);
+                list.append(item);
+              }
+            } else {
+              state.textContent = result.watch
+                ? "상시 감지 중 · 아직 확인된 알림이 없어요. 메시지 저장은 꺼져 있어요."
+                : "서버에서 알림 수집이 꺼져 있어요.";
+            }
             return;
           }
           for (const row of (Array.isArray(result.items) ? result.items.slice(0,30) : [])) {

@@ -168,6 +168,8 @@ def authorize_viewer_session(authorization: str | None) -> None:
 
 _notice_db = notice_archive.Archive()
 _notice_task = None
+_notice_watch = None
+_notice_watch_task = None
 
 
 def _notice_config():
@@ -179,21 +181,23 @@ def _notice_config():
 
 @app.on_event("startup")
 async def start_notice_archive():
-    global _notice_task
+    global _notice_task, _notice_watch, _notice_watch_task
     if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1":
         _notice_task = asyncio.create_task(notice_archive.collect(_notice_config(), _notice_db))
+        if os.environ.get("KAKAO_NOTICE_WATCH_ENABLED") == "1":
+            _notice_watch = notice_archive.DetectionWatch()
+            _notice_watch_task = asyncio.create_task(_notice_watch.run())
 
 
 @app.on_event("shutdown")
 async def stop_notice_archive():
-    global _notice_task
-    if _notice_task is not None:
-        _notice_task.cancel()
-        try:
-            await _notice_task
-        except asyncio.CancelledError:
-            pass
-        _notice_task = None
+    global _notice_task, _notice_watch, _notice_watch_task
+    tasks = [task for task in (_notice_task, _notice_watch_task) if task is not None]
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _notice_task = _notice_watch_task = _notice_watch = None
 
 
 @app.on_event("startup")
@@ -1027,14 +1031,15 @@ async def probe_notification_previews(authorization: str | None = Header(default
 def notification_previews(authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
     config = _notice_config()
+    status = {"watch": _notice_watch.status()} if _notice_watch is not None else {}
     if config is None:
-        return JSONResponse({"enabled":False,"items":[]}, headers=NO_STORE)
+        return JSONResponse({"enabled":False,"items":[], **status}, headers=NO_STORE)
     try:
         items = _notice_db.latest(config.rooms)
     except (OSError, notice_archive.sqlite3.Error):
         return JSONResponse({"detail":{"code":"notification_archive_unavailable"}}, status_code=503, headers=NO_STORE)
     authorize_viewer_session(authorization)
-    return JSONResponse({"enabled":True,"items":items}, headers=NO_STORE)
+    return JSONResponse({"enabled":True,"items":items, **status}, headers=NO_STORE)
 
 
 class SelfRoomPreview(BaseModel):

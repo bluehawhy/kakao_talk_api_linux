@@ -136,3 +136,49 @@ class NoticeArchiveTests(unittest.TestCase):
             self.assertEqual(client.post(route,headers={"Authorization":"Bearer fixture"}).status_code,405)
             db.latest.assert_not_called()
         self.assertEqual(gateway.upstream_for(route.lstrip("/")),gateway.DESKTOP_URL)
+
+    def test_all_rooms_requires_explicit_opt_in_and_keeps_popup_guards(self):
+        # 목적: 전체 방은 명시 설정에서만 허용하고 로그인 등의 헤더는 저장하지 않음.
+        # 방법: 빈 목록, 전체 모드, 불확실한 제목과 실제로 다른 합성 방 이름을 대조.
+        env = {
+            "KAKAO_NOTICE_ARCHIVE_ENABLED": "1",
+            "KAKAO_NOTICE_PROFILE": '{"title":"","wm_class":["FixtureNotice","FixtureNotice"],"size":[320,90],"rooms":[]}',
+        }
+        with self.assertRaises(ValueError):
+            n.Config.from_env(env)
+        all_rooms = n.Config.from_env({**env, "KAKAO_NOTICE_ALL_CHATS":"1"})
+        with patch.object(n,"_read") as ocr:
+            for heading, confidence, accepted in [
+                ("방 하나🩷",96,True),("방 둘",95,True),("카카오톡 보안 인증",99,False),("방 셋",50,False),
+            ]:
+                ocr.return_value=[[Word(heading,confidence,20,5,50,10)],[Word("미리보기",96,20,40,50,10)]]
+                actual=n.recognize(Image.new("RGB",(320,90)),all_rooms)
+                self.assertEqual(actual, (heading,"미리보기") if accepted else None)
+        with tempfile.TemporaryDirectory() as tmp:
+            db=n.Archive(Path(tmp)/"notices")
+            db.put("방 하나","one")
+            db.put("방 둘","two")
+            self.assertEqual([r["label"] for r in db.latest(all_rooms.rooms)],["방 둘","방 하나"])
+            self.assertEqual(db.latest(frozenset()),[])
+
+    def test_continuous_watch_metadata_remains_available_without_archiving(self):
+        # 목적: 브라우저 검수 요청 없이도 검출 시각을 기록하고 본문 수집은 하지 않음.
+        # 방법: 합성 X11 관찰과 빈 프레임을 연속 주입한 뒤 인증 웹 GET을 검증.
+        profile={"title":"","wm_class":["FixtureNotice","FixtureNotice"],"size":[320,90]}
+        scanner=Mock(side_effect=[[profile],[]])
+        watch=n.DetectionWatch(scanner,clock=lambda:1234)
+        with patch.object(n,"desktop_transaction",return_value=nullcontext()):
+            watch.scan()
+            watch.scan()
+        def verify_auth(value):
+            if value != "Bearer fixture":
+                raise HTTPException(401)
+        client=TestClient(main.app)
+        route="/v1/desktop/notification-previews"
+        with patch.object(main,"authorize_viewer_session",side_effect=verify_auth),patch.object(main,"_notice_config",return_value=None),patch.object(main,"_notice_watch",watch),patch.object(main,"_notice_db") as db,patch.object(n,"capture") as capture:
+            self.assertEqual(client.get(route).status_code,401)
+            response=client.get(route,headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(response.json(),{"enabled":False,"items":[],"watch":{"last_observed_at":1234,"profiles":[profile]}})
+            self.assertEqual(response.headers["cache-control"],"no-store")
+            capture.assert_not_called()
+            self.assertEqual(db.mock_calls,[])

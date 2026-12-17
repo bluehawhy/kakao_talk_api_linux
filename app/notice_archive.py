@@ -34,7 +34,12 @@ class Config:
     title: str
     wm_class: tuple[str, str]
     size: tuple[int, int]
-    rooms: frozenset[str]
+    rooms: frozenset[str] | None
+
+    def accepts(self, heading: str) -> bool:
+        return bool(heading and len(heading) <= 80 and heading.isprintable()
+                    and not any(word in heading.casefold() for word in _RESERVED)
+                    and (self.rooms is None or heading in self.rooms))
 
     @classmethod
     def from_env(cls, env=None):
@@ -51,12 +56,13 @@ class Config:
                 not isinstance(wc, list) or len(wc) != 2 or not all(text(x, 80) and re.fullmatch(r"[A-Za-z0-9_. -]+",x) for x in wc) or
                 not isinstance(size, list) or len(size) != 2 or not all(type(v) is int for v in size) or
                 not 120 <= size[0] <= 560 or not 36 <= size[1] <= 220 or
-                not isinstance(rooms, list) or not 1 <= len(rooms) <= 10 or
+                not isinstance(rooms, list) or len(rooms) > 10 or
+                (not rooms and env.get("KAKAO_NOTICE_ALL_CHATS") != "1") or
                 not all(text(x, 80) and line(x) == x for x in rooms) or
                 title.casefold() in {"카카오톡", "kakaotalk"} or
                 any(word in value.casefold() for word in _RESERVED for value in [title,*rooms])):
             raise ValueError("invalid notification profile")
-        return cls(title, tuple(wc), tuple(size), frozenset(rooms))
+        return cls(title, tuple(wc), tuple(size), frozenset(rooms) if rooms else None)
 
 
 @dataclass(frozen=True)
@@ -176,7 +182,7 @@ def recognize(image: Image.Image, config: Config):
     words = [sorted(r,key=lambda w:w.x) for r in rows]
     words.sort(key=lambda r:min(w.y for w in r))
     heading = line(" ".join(w.text for w in words[0]))
-    if heading not in config.rooms or min(w.confidence for w in words[0]) < 82:
+    if not config.accepts(heading) or min(w.confidence for w in words[0]) < 82:
         return None
     parts = [line(" ".join(w.text for w in row)) for row in words[1:]]
     preview = "\n".join(parts)
@@ -235,14 +241,16 @@ class Archive:
             db.close()
 
     def latest(self, rooms):
-        if not rooms or not self.path.is_file():
+        if rooms == frozenset() or not self.path.is_file():
             return []
         db = self.connect()
         try:
             with db:
                 self._purge(db)
+                where = "" if rooms is None else " WHERE label IN (" + ",".join("?" for _ in rooms) + ")"
                 return [{"observed_at":ts,"label":name,"preview":body} for ts,name,body in db.execute(
-                    "SELECT observed_at,label,preview FROM previews WHERE label IN (" + ",".join("?" for _ in rooms) + ") ORDER BY id DESC LIMIT 30", tuple(rooms))]
+                    "SELECT observed_at,label,preview FROM previews" + where + " ORDER BY id DESC LIMIT 30",
+                    () if rooms is None else tuple(rooms))]
         finally:
             db.close()
 
@@ -265,7 +273,7 @@ class Collector:
                 data = image.tobytes()
                 if data != pixels:
                     candidate = self.ocr(image,self.config)
-                    if candidate and candidate[0] in self.config.rooms and candidate != previous:
+                    if candidate and self.config.accepts(candidate[0]) and candidate != previous:
                         self.store.put(*candidate)
                         previous = candidate
                     pixels = data
@@ -299,3 +307,28 @@ async def collect(config, archive):
             # Do not log OCR, preview text, display metadata or room names.
             pass
         await asyncio.sleep(.65 if worker else 60)
+
+
+class DetectionWatch:
+    """Monitor real notification-window metadata without reading pixels or saving text."""
+    def __init__(self, scanner=probe_native_windows, clock=time.time):
+        self.scanner, self.clock = scanner, clock
+        self.last = None
+
+    def scan(self):
+        with desktop_transaction(timeout=.15):
+            profiles = self.scanner()
+        if profiles:
+            self.last = (int(self.clock()), profiles[:4])
+
+    def status(self):
+        last = self.last
+        return {"last_observed_at": last[0] if last else None, "profiles": last[1] if last else []}
+
+    async def run(self):
+        while True:
+            try:
+                await asyncio.to_thread(self.scan)
+            except (DesktopError, OSError, ValueError):
+                pass
+            await asyncio.sleep(.5)
