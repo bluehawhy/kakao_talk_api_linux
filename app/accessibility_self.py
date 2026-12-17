@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 
@@ -11,7 +12,7 @@ from app.desktop_control import DesktopCommandError, DesktopControl, DesktopErro
 from app.internal_draft import current_focus
 from app.internal_self_test import SendUnconfirmed, TEST_MESSAGE
 from app.internal_room_target import RoomTargetError, assert_unique_room
-from app.operation_log import Event, Phase, Reason, Step, emit, phase
+from app.operation_log import Event, Phase, Reason, Step, correlation, emit, phase, _write
 
 _CODES = {
     30: Reason.UIA_INVALID,
@@ -54,8 +55,30 @@ class AccessibilitySelf:
                 reason = (Reason.HELPER_TIMEOUT if exc.kind == "timeout" else
                           _CODES.get(exc.returncode, reason))
             emit(Step.SEARCH, Event.UIA_REJECTED, reason=reason)
+            if mode in {"tab", "search", "query", "open"} and isinstance(exc, DesktopCommandError) and exc.returncode in range(33,40):
+                AccessibilitySelf._probe(name)
             raise AutoSelfError("self_chat_accessibility_unverified") from None
         emit(Step.SEARCH, Event.UIA_VERIFIED)
+
+    @staticmethod
+    def _probe(name):
+        """Read-only, numeric evidence; never pass native output directly to logs."""
+        fields = {"uia_descendants", "uia_header", "uia_tab", "msaa_examined",
+                  "msaa_header", "msaa_tab", "msaa_search"}
+        if not is_smoke_test(name, TEST_MESSAGE):
+            return
+        try:
+            raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "probe", name, timeout=5)
+            if len(raw) > 512:
+                return
+            data = json.loads(raw)
+            if not isinstance(data, dict) or set(data) != fields or not all(
+                type(x) is int and -1 <= x <= 10000 for x in data.values()
+            ):
+                return
+            _write("KAKAO_UIA_PROBE", {**data, **correlation()})
+        except (DesktopError, ValueError, TypeError):
+            return
 
     def open(self, name, *, authorize):
         with phase(Phase.ACTIVATE_CLIENT):

@@ -6,6 +6,8 @@
 #endif
 #include <windows.h>
 #include <oleauto.h>
+#include <oleacc.h>
+#include <cstdio>
 #include <uiautomationclient.h>
 #include <cwchar>
 #include <memory>
@@ -48,11 +50,9 @@ struct Client {
             current==pid && GetWindowRect(hwnd,&now) && EqualRect(&now,&bounds);
     }
     bool visible(IUIAutomationElement *e, RECT &r) const {
-        BOOL off=TRUE, enabled=FALSE, password=TRUE; int process=0;
+        BOOL off=TRUE; int process=0;
         return e && SUCCEEDED(e->get_CurrentProcessId(&process)) && DWORD(process)==pid &&
             SUCCEEDED(e->get_CurrentIsOffscreen(&off)) && !off &&
-            SUCCEEDED(e->get_CurrentIsEnabled(&enabled)) && enabled &&
-            SUCCEEDED(e->get_CurrentIsPassword(&password)) && !password &&
             SUCCEEDED(e->get_CurrentBoundingRectangle(&r)) &&
             r.left>=bounds.left && r.top>=bounds.top && r.right<=bounds.right &&
             r.bottom<=bounds.bottom && r.right>r.left && r.bottom>r.top;
@@ -105,9 +105,16 @@ static bool name_is(IUIAutomationElement *e,const wchar_t *expected) {
 }
 static bool invoke(const Client &c,IUIAutomationElement *e) {
     RECT r{};
-    if(!c.guard() || !c.visible(e,r)) return false;
+    BOOL enabled=FALSE;
+    if(!c.guard() || !c.visible(e,r) || FAILED(e->get_CurrentIsEnabled(&enabled)) || !enabled) return false;
     auto p=pattern<IUIAutomationInvokePattern>(e,UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
-    return p && c.guard() && SUCCEEDED(p->Invoke());
+    if(p) return c.guard() && SUCCEEDED(p->Invoke());
+    // A tab may expose SelectionItem or a legacy action instead of Invoke.
+    // Never call a second pattern after an attempted action fails.
+    auto selection=pattern<IUIAutomationSelectionItemPattern>(e,UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern);
+    if(selection) return c.guard() && SUCCEEDED(selection->Select());
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    return legacy && c.guard() && SUCCEEDED(legacy->DoDefaultAction());
 }
 
 // Only the precise search edit or composer region may supply a focused value.
@@ -122,7 +129,9 @@ static Ptr<IUIAutomationElement> edit(const Client &c,bool composer) {
         const LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top;
         bool in_zone=composer?(y>=h*65/100 && r.right-r.left>=w/3):
             (x>=w/5 && y>=50 && y<=108 && r.bottom-c.bounds.top<=130 && r.right-r.left>=w/8);
-        if(!in_zone) continue;
+        BOOL enabled=FALSE,password=TRUE;
+        if(!in_zone || FAILED(e->get_CurrentIsEnabled(&enabled)) || !enabled ||
+           FAILED(e->get_CurrentIsPassword(&password)) || password) continue;
         auto p=pattern<IUIAutomationValuePattern>(e.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
         BOOL ro=TRUE;
         if(!p || FAILED(p->get_CurrentIsReadOnly(&ro)) || ro) continue;
@@ -155,6 +164,154 @@ static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *name,
     }
     return found;
 }
+
+// MSAA fallback: only exact visible navigation labels in the toolbar/sidebar.
+// Read only geometry, role and known label equality; never output actual names.
+struct MsMatch {
+    Ptr<IAccessible> object;
+    LONG child=CHILDID_SELF;
+    bool selected=false;
+    int matches=0;
+};
+
+static VARIANT child_id(LONG id) {
+    VARIANT v; VariantInit(&v); V_VT(&v)=VT_I4; V_I4(&v)=id; return v;
+}
+static bool nav_label(BSTR n,int zone) {
+    if(zone==2) return same(n,L"검색")||same(n,L"채팅 검색")||same(n,L"Search");
+    return same(n,L"채팅")||same(n,L"Chats")||same(n,L"채팅 목록");
+}
+static bool nav_rect(const Client &c,LONG x,LONG y,LONG w,LONG h,int zone) {
+    if(w<=0 || h<=0 || x<c.bounds.left || y<c.bounds.top ||
+        x+w>c.bounds.right || y+h>c.bounds.bottom) return false;
+    x-=c.bounds.left; y-=c.bounds.top;
+    LONG cw=c.bounds.right-c.bounds.left;
+    if(zone==0) return x>=cw/7 && x<cw*3/5 && y<76;
+    if(zone==1) return x<cw/7 && y>=45 && y<145;
+    return x>=cw*65/100 && y<76;
+}
+
+static void scan_msaa(const Client &c,IAccessible *acc,LONG id,int zone,
+                      int depth,int &budget,int &examined,MsMatch &out) {
+    if(!acc || depth>7 || budget<=0) return;
+    --budget; ++examined;
+    VARIANT child=child_id(id),role,state;
+    VariantInit(&role); VariantInit(&state);
+    LONG x=0,y=0,w=0,h=0;
+    if(SUCCEEDED(acc->accLocation(&x,&y,&w,&h,child)) && nav_rect(c,x,y,w,h,zone) &&
+       SUCCEEDED(acc->get_accRole(child,&role)) && role.vt==VT_I4 &&
+       SUCCEEDED(acc->get_accState(child,&state)) && state.vt==VT_I4 &&
+       !(state.lVal&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE))) {
+        bool header=zone==0&&(role.lVal==ROLE_SYSTEM_STATICTEXT||role.lVal==ROLE_SYSTEM_TEXT);
+        bool action=zone!=0&&(role.lVal==ROLE_SYSTEM_PUSHBUTTON||role.lVal==ROLE_SYSTEM_PAGETAB||
+                             role.lVal==ROLE_SYSTEM_BUTTONDROPDOWN);
+        if(header||action) {
+            BSTR name=nullptr;
+            if(SUCCEEDED(acc->get_accName(child,&name))) {
+                String n(name);
+                if(nav_label(n.get(),zone)) {
+                    ++out.matches;
+                    if(out.matches==1) {
+                        acc->AddRef(); out.object.reset(acc); out.child=id;
+                        out.selected=(state.lVal&STATE_SYSTEM_SELECTED)!=0;
+                    }
+                }
+            }
+        }
+    }
+    VariantClear(&role); VariantClear(&state);
+    if(id!=CHILDID_SELF || depth==7) return;
+    LONG children=0;
+    if(FAILED(acc->get_accChildCount(&children)) || children<=0) return;
+    if(children>128) { budget=0; return; }
+    VARIANT nodes[128];
+    for(LONG i=0;i<children;i++) VariantInit(&nodes[i]);
+    LONG obtained=0;
+    if(SUCCEEDED(AccessibleChildren(acc,0,children,nodes,&obtained))) {
+        for(LONG i=0;i<obtained && budget>0;i++) {
+            auto &v=nodes[i];
+            if(v.vt==VT_DISPATCH && v.pdispVal) {
+                IAccessible *next=nullptr;
+                if(SUCCEEDED(v.pdispVal->QueryInterface(IID_IAccessible,reinterpret_cast<void **>(&next))) && next) {
+                    Ptr<IAccessible> owned(next);
+                    scan_msaa(c,next,CHILDID_SELF,zone,depth+1,budget,examined,out);
+                }
+            } else if(v.vt==VT_I4) {
+                scan_msaa(c,acc,v.lVal,zone,depth+1,budget,examined,out);
+            }
+        }
+    }
+    for(LONG i=0;i<children;i++) VariantClear(&nodes[i]);
+}
+static MsMatch msaa_nav(const Client &c,int zone,int &examined) {
+    MsMatch match;
+    IAccessible *raw=nullptr;
+    if(!c.guard() || FAILED(AccessibleObjectFromWindow(c.hwnd,OBJID_CLIENT,IID_IAccessible,
+                                                       reinterpret_cast<void **>(&raw))) || !raw) return match;
+    Ptr<IAccessible> root(raw);
+    int budget=256;
+    scan_msaa(c,raw,CHILDID_SELF,zone,0,budget,examined,match);
+    // An incomplete walk is not unique proof.
+    if(budget<=0) { match.object.reset(); match.matches=0; }
+    return match;
+}
+static bool msaa_action(const Client &c,MsMatch &m,int zone) {
+    if(m.matches!=1 || !m.object || !c.guard()) return false;
+    VARIANT child=child_id(m.child);
+    LONG x=0,y=0,w=0,h=0;
+    VARIANT role,state; VariantInit(&role); VariantInit(&state);
+    bool valid=SUCCEEDED(m.object->accLocation(&x,&y,&w,&h,child)) && nav_rect(c,x,y,w,h,zone) &&
+        SUCCEEDED(m.object->get_accRole(child,&role)) && role.vt==VT_I4 &&
+        (role.lVal==ROLE_SYSTEM_PUSHBUTTON || role.lVal==ROLE_SYSTEM_PAGETAB || role.lVal==ROLE_SYSTEM_BUTTONDROPDOWN) &&
+        SUCCEEDED(m.object->get_accState(child,&state)) && state.vt==VT_I4 &&
+        !(state.lVal&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE));
+    VariantClear(&role); VariantClear(&state);
+    if(!valid) return false;
+    BSTR label=nullptr;
+    if(FAILED(m.object->get_accName(child,&label))) return false;
+    String name(label);
+    if(!nav_label(name.get(),zone)) return false;
+    BSTR raw=nullptr;
+    if(FAILED(m.object->get_accDefaultAction(child,&raw)) || !raw) return false;
+    String action(raw);
+    return SysStringLen(action.get())>0 && c.guard() &&
+           SUCCEEDED(m.object->accDoDefaultAction(child));
+}
+static Ptr<IUIAutomationElement> chat_zone(const Client &c,int zone) {
+    auto result=named_zone(c,L"채팅",zone);
+    if(!result) result=named_zone(c,L"Chats",zone);
+    return result;
+}
+static bool chat_view(const Client &c) {
+    if(chat_zone(c,0)) return true;
+    int examined=0;
+    auto header=msaa_nav(c,0,examined);
+    if(header.matches==1) return true;
+    auto tab=msaa_nav(c,1,examined);
+    return tab.matches==1 && tab.selected;
+}
+static int probe(const Client &c) {
+    // Counts only. No private labels, values, coordinates or chat bodies.
+    int uia_total=-1;
+    IUIAutomationCondition *raw=nullptr;
+    if(SUCCEEDED(c.uia->CreateTrueCondition(&raw)) && raw) {
+        Ptr<IUIAutomationCondition> condition(raw);
+        IUIAutomationElementArray *items=nullptr;
+        if(SUCCEEDED(c.root->FindAll(TreeScope_Descendants,raw,&items)) && items) {
+            Ptr<IUIAutomationElementArray> owned(items);
+            int n=0;
+            if(SUCCEEDED(items->get_Length(&n)) && n>=0) uia_total=n>10000?10000:n;
+        }
+    }
+    int examined=0;
+    auto header=msaa_nav(c,0,examined);
+    auto tab=msaa_nav(c,1,examined);
+    auto search=msaa_nav(c,2,examined);
+    std::printf("{\"uia_descendants\":%d,\"uia_header\":%d,\"uia_tab\":%d,\"msaa_examined\":%d,\"msaa_header\":%d,\"msaa_tab\":%d,\"msaa_search\":%d}\n",
+                uia_total,chat_zone(c,0)?1:0,chat_zone(c,1)?1:0,examined,header.matches,tab.matches,search.matches);
+    return c.guard()?0:32;
+}
+
 static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
     auto titles=c.names(c.root.get(),name);
     int n=count(titles.get());
@@ -192,20 +349,26 @@ static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
 
 static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
     if(!c.guard()) return 32;
+    if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"tab")) {
-        if(named_zone(c,L"채팅",0)) return 0;
-        auto button=named_zone(c,L"채팅",1);
-        return button && invoke(c,button.get())?0:33;
+        if(chat_view(c)) return 0;
+        auto button=chat_zone(c,1);
+        if(button) return invoke(c,button.get())?0:33;
+        int examined=0;
+        auto legacy=msaa_nav(c,1,examined);
+        return msaa_action(c,legacy,1)?0:33;
     }
     if(!wcscmp(mode,L"search")) {
-        if(!named_zone(c,L"채팅",0)) return 34;
+        if(!chat_view(c)) return 34;
         if(edit(c,false)) return 0;
         auto button=named_zone(c,L"검색",2);
         if(!button) button=named_zone(c,L"채팅 검색",2);
-        return button && invoke(c,button.get())?0:35;
+        if(button) return invoke(c,button.get())?0:35;
+        int examined=0; auto legacy=msaa_nav(c,2,examined);
+        return msaa_action(c,legacy,2)?0:35;
     }
     if(!wcscmp(mode,L"query")) {
-        if(!named_zone(c,L"채팅",0)) return 34;
+        if(!chat_view(c)) return 34;
         auto e=edit(c,false);
         if(!e || !value(e.get(),L"") || !c.guard()) return 36;
         auto p=pattern<IUIAutomationValuePattern>(e.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
@@ -215,7 +378,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
         return c.guard() && value(e.get(),name)?0:37;
     }
     if(!wcscmp(mode,L"open")) {
-        if(!named_zone(c,L"채팅",0)) return 34;
+        if(!chat_view(c)) return 34;
         auto e=edit(c,false);
         if(!e || !value(e.get(),name)) return 37;
         auto row=self_row(c,name);
@@ -239,7 +402,7 @@ int wmain(int argc,wchar_t **argv) {
     const wchar_t *mode=argv[1];
     bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft");
     if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
-        wcscmp(mode,L"query") && wcscmp(mode,L"open")) return 30;
+        wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe")) return 30;
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;

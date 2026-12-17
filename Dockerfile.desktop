@@ -8,7 +8,7 @@ RUN x86_64-w64-mingw32-gcc -municode -O2 -Wall -Wextra -Werror -o /kakao-chat-ta
 FROM python:3.12-slim-bookworm AS kakao-uia-input
 RUN pip install --no-cache-dir ziglang==0.13.0
 COPY docker/kakao-accessibility.cpp /tmp/kakao-accessibility.cpp
-RUN python -m ziglang c++ -std=c++17 -target x86_64-windows-gnu -municode -O2 -Wall -Wextra -Werror /tmp/kakao-accessibility.cpp -o /kakao-accessibility.exe -lole32 -loleaut32 -luuid -luser32
+RUN python -m ziglang c++ -std=c++17 -target x86_64-windows-gnu -municode -O2 -Wall -Wextra -Werror /tmp/kakao-accessibility.cpp -o /kakao-accessibility.exe -lole32 -loleaut32 -loleacc -luuid -luser32
 
 
 FROM python:3.12-slim-bookworm

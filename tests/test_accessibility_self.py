@@ -74,3 +74,27 @@ class AccessibilitySelfTests(unittest.TestCase):
                 self.service.send(NAME,FOCUS,before_dispatch=guard)
         guard.assert_called_once()
         self.desktop.press.assert_not_called()
+
+
+    def test_failed_tab_probes_counts_without_attempting_actions(self):
+        # 목적: 접근성 탭 실패 시 읽기 전용 숫자 진단만 수행하며 OCR/전송에는 접근하지 않음.
+        from io import StringIO
+        from contextlib import redirect_stdout
+        import json
+        counts = {"uia_descendants":0,"uia_header":0,"uia_tab":0,
+                  "msaa_examined":1,"msaa_header":0,"msaa_tab":0,"msaa_search":0}
+        out=StringIO()
+        with patch.object(a,"_run",side_effect=[
+            DesktopCommandError("synthetic",kind="exit",returncode=33),json.dumps(counts).encode()
+        ]) as call, redirect_stdout(out):
+            with self.assertRaises(a.AutoSelfError):
+                self.service.open(NAME,authorize=Mock())
+        self.assertEqual([c.args[-2] for c in call.call_args_list], ["tab", "probe"])
+        self.assertIn("KAKAO_UIA_PROBE",out.getvalue())
+        self.assertNotIn(NAME,out.getvalue())
+        self.desktop.press.assert_not_called()
+        out=StringIO()
+        counts["uia_header"]="private title"
+        with patch.object(a,"_run",return_value=json.dumps(counts).encode()),redirect_stdout(out):
+            self.service._probe(NAME)
+        self.assertEqual(out.getvalue(),"")
