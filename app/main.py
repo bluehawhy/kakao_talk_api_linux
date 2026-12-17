@@ -1314,7 +1314,7 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
 
 class NavigationCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["chat_tab", "search_button"]
+    action: Literal["chat_tab", "search_button", "query_self"]
 
 
 @app.post("/v1/desktop/chat-send/navigation")
@@ -1329,7 +1329,7 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (DesktopError, ValueError, OSError) as exc:
-        allowed={"chat_view_unverified","navigation_target_unverified","navigation_window_changed","navigation_frame_changed"}
+        allowed={"chat_view_unverified","navigation_target_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified"}
         code=str(exc) if str(exc) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)

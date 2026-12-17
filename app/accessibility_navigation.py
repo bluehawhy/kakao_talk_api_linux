@@ -6,11 +6,12 @@ client coordinates can select an action. Room and message guards remain intact.
 from __future__ import annotations
 
 import base64
+import os
 import time
 
 from app.accessibility_overlay import _crop, inspect
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry
-from app.closed_room_target import shell_identity
+from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 
 
@@ -54,11 +55,59 @@ def _refresh_logical_chat(data,shell,authorize,control):
     return refreshed,_header(refreshed) and visually_chat(refreshed)
 
 
-def _search_edit(data):
+def _search_edits(data):
     width=data["bounds"][2]
-    return any(r[5]==50004 and r[7] and _hit(r) and r[1]>=width/7
-               and 25<=r[2]<=108 and r[4]<=100 and r[3]>=width/8
-               for r in data["rows"])
+    return [r for r in data["rows"] if r[5]==50004 and r[7] and _hit(r) and r[1]>=width/7
+            and 25<=r[2]<=108 and r[4]<=100 and r[3]>=width/8]
+
+
+def _search_edit(data):
+    return len(_search_edits(data))==1
+
+
+def visually_empty_search(data):
+    x,y,w,h=data["bounds"]
+    image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
+    return bool(AutoSelfRoom.search_box(Frame(image,x,y)))
+
+
+def _refresh_search(data,shell,authorize,control):
+    if visually_empty_search(data):
+        return data,True
+    print("KAKAO_UIA_NAVIGATION repaint: search_render_mismatch",flush=True)
+    authorize()
+    AutoSelfRoom(desktop=control).repaint(shell)
+    refreshed=inspect(authorize,control)
+    return refreshed,_header(refreshed) and _search_edit(refreshed) and visually_empty_search(refreshed)
+
+
+def _visual_search(data,row):
+    # Visual confirmation of exactly the accessibility-selected control.
+    # Existing search icon appearance checker never selects the click target.
+    x,y,w,h=data["bounds"]
+    if not (row[1]<=w*.743<=row[1]+row[3] and row[2]<=48<=row[2]+row[4]):
+        return False
+    image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
+    return bool(AutoSelfRoom.search_icon(Frame(image,x,y)))
+
+
+def _search_group(data):
+    # On the real Chats header the right-aligned toolbar exposes three same
+    # size Button siblings. The first is the verified magnifying glass.
+    # No row ID or absolute coordinates are reused from the inspection.
+    width=data["bounds"][2]
+    candidates=sorted([r for r in data["rows"] if r[7] and _hit(r) and r[5]==50000
+                       and r[1]>=width/2 and 26<=r[2]<70 and 24<=r[3]<=48
+                       and abs(r[3]-r[4])<=2],key=lambda row:row[1])
+    if len(candidates)!=3:
+        return []
+    a,b,c=candidates
+    if (max(r[2] for r in candidates)-min(r[2] for r in candidates)>2 or
+            max(r[3] for r in candidates)-min(r[3] for r in candidates)>2 or
+            not (0<=b[1]-a[1]-a[3]<=a[3]/3 and 0<=c[1]-b[1]-b[3]<=b[3]/3) or
+            width-c[1]-c[3] > width/8 or not _visual_search(data,a)):
+        return []
+    return [a]
 
 
 def target(data, action):
@@ -71,6 +120,12 @@ def target(data, action):
             raise NavigationError("chat_view_unverified")
         rows=[r for r in data["rows"] if r[7] and r[8]==2 and r[5]==50000 and
               r[1]>=width/7 and 26<=r[2]<76 and 12<=r[3]<=width/3]
+        if not rows:
+            rows=_search_group(data)
+    elif action=="query_self":
+        if not _header(data):
+            raise NavigationError("chat_view_unverified")
+        rows=_search_edits(data)
     else:
         raise NavigationError("unknown_navigation")
     if len(rows)!=1 or not _hit(rows[0]):
@@ -83,6 +138,8 @@ def _state(data, action):
         return _header(data)
     if action=="search_button":
         return _header(data) and _search_edit(data)
+    if action=="query_self":
+        return False
     raise NavigationError("unknown_navigation")
 
 
@@ -99,6 +156,10 @@ def navigate(action, authorize, control=None):
             if not rendered:
                 return {"state":"render_unconfirmed","action":action}
             if _state(before,action):
+                if action=="search_button":
+                    before,shown=_refresh_search(before,shell,authorize,control)
+                    if not shown:
+                        return {"state":"render_unconfirmed","action":action}
                 return {"state":"already_verified","action":action}
         row=target(before,action)
         x,y,w,h=before["bounds"]
@@ -118,6 +179,27 @@ def navigate(action, authorize, control=None):
             raise NavigationError("navigation_frame_changed")
         if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
             raise NavigationError("navigation_window_changed")
+        if action=="query_self":
+            name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
+            if not NativeSearch.unicode_keys(name):
+                raise NavigationError("self_search_not_configured")
+            # Only the rendered empty search field can be used. The selected
+            # coordinates come solely from the unique UIA Edit, never OCR.
+            if not AutoSelfRoom.search_box(Frame(current,x,y)):
+                raise NavigationError("search_empty_unverified")
+            authorize()
+            if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
+                raise NavigationError("navigation_window_changed")
+            if current.tobytes()!=_crop(control.screenshot_png(),before["bounds"]).tobytes():
+                raise NavigationError("navigation_frame_changed")
+            native=NativeSearch()
+            native.desktop=control
+            print("KAKAO_UIA_NAVIGATION dispatch query_self",flush=True)
+            try:
+                native.enter_query(shell,(px,py),name)
+            except DesktopError:
+                return {"state":"navigation_unconfirmed","action":action}
+            return {"state":"query_verified","action":action}
         print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
         try:
             control.click(px,py)
@@ -136,5 +218,12 @@ def navigate(action, authorize, control=None):
         if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
             return {"state":"navigation_unconfirmed","action":action}
         if _state(after,action):
+            if action=="search_button":
+                try:
+                    after,shown=_refresh_search(after,shell,authorize,control)
+                except (DesktopError,ValueError,OSError):
+                    shown=False
+                if not shown:
+                    return {"state":"render_unconfirmed","action":action}
             return {"state":"navigation_verified","action":action}
         return {"state":"navigation_unconfirmed","action":action}

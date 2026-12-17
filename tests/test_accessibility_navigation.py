@@ -100,6 +100,31 @@ class NavigationTests(unittest.TestCase):
                 nav.navigate("search_button",Mock(),self.control)
         self.control.click.assert_not_called()
 
+    def test_toolbar_group_and_visual_icon_selects_first_accessible_button(self):
+        # 목적/방법: 이름 없는 버튼 세 개의 접근성 역할·순서와 기존 아이콘 검증을 결합한다.
+        buttons=[[13,280,32,32,32,50000,0,1,3,0,48],
+                 [14,316,32,32,32,50000,0,1,3,0,48],
+                 [15,352,32,32,32,50000,0,1,3,0,48]]
+        data={**self.after,"rows":[*self.after["rows"],*buttons]}
+        with patch.object(nav,"_visual_search",return_value=True):
+            self.assertEqual(nav.target(data,"search_button"),buttons[0])
+            with self.assertRaisesRegex(DesktopError,"target_unverified"):
+                nav.target({**data,"rows":data["rows"][:-1]},"search_button")
+        with patch.object(nav,"_visual_search",return_value=False):
+            with self.assertRaisesRegex(DesktopError,"target_unverified"):
+                nav.target(data,"search_button")
+
+    def test_self_query_uses_only_configured_name_and_existing_input(self):
+        # 목적/방법: UIA Edit 가운데를 기존 검색 입력에 넘기고 원문 확인 후 종료한다.
+        edit=[22,115,80,140,25,50004,0,1,3,0,48]
+        data={**self.after,"rows":[*self.after["rows"],edit]}
+        name="ㅁㅅㅋㅋ"
+        with patch.dict("os.environ",{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":name}),patch.object(nav,"inspect",return_value=data),patch.object(nav.AutoSelfRoom,"search_box",return_value=(1,1)),patch.object(nav.NativeSearch,"enter_query") as enter:
+            result=nav.navigate("query_self",Mock(),self.control)
+        self.assertEqual(result["state"],"query_verified")
+        enter.assert_called_once_with(self.shell,(185,92),name)
+        self.control.press.assert_not_called()
+
     def test_auth_and_no_arbitrary_clicks(self):
         # 목적/방법: 실제 HTTP 경로에 인증, 고정 동작 열거, 임의 좌표 거부 적용.
         client=TestClient(main.app)
