@@ -25,7 +25,7 @@ from typing import Literal
 import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
-from app import chat_ocr, reinstall
+from app import chat_ocr, notice_archive, reinstall
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
 from app.internal_draft import DraftUnconfirmed
 from app.internal_self_chat_api import InternalSelfChat
@@ -164,6 +164,36 @@ def authorize_viewer_session(authorization: str | None) -> None:
         raise HTTPException(status_code=503, detail={"code": "viewer_session_validation_unavailable"}) from exc
     if response.status_code != 200:
         raise HTTPException(status_code=401, detail={"code": "viewer_session_expired"})
+
+
+_notice_db = notice_archive.Archive()
+_notice_task = None
+
+
+def _notice_config():
+    try:
+        return notice_archive.Config.from_env()
+    except (TypeError, ValueError):
+        return None
+
+
+@app.on_event("startup")
+async def start_notice_archive():
+    global _notice_task
+    if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1":
+        _notice_task = asyncio.create_task(notice_archive.collect(_notice_config(), _notice_db))
+
+
+@app.on_event("shutdown")
+async def stop_notice_archive():
+    global _notice_task
+    if _notice_task is not None:
+        _notice_task.cancel()
+        try:
+            await _notice_task
+        except asyncio.CancelledError:
+            pass
+        _notice_task = None
 
 
 @app.on_event("startup")
@@ -965,6 +995,20 @@ def send_self_test(body: SendSelfTest, authorization: str | None = Header(defaul
         return JSONResponse({"detail": {"code": "send_unconfirmed"}}, status_code=409, headers=NO_STORE)
     except (DesktopError, OSError, ValueError):
         return JSONResponse({"detail": {"code": "send_blocked"}}, status_code=409, headers=NO_STORE)
+
+
+@app.get("/v1/desktop/notification-previews")
+def notification_previews(authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    config = _notice_config()
+    if config is None:
+        return JSONResponse({"enabled":False,"items":[]}, headers=NO_STORE)
+    try:
+        items = _notice_db.latest(config.rooms)
+    except (OSError, notice_archive.sqlite3.Error):
+        return JSONResponse({"detail":{"code":"notification_archive_unavailable"}}, status_code=503, headers=NO_STORE)
+    authorize_viewer_session(authorization)
+    return JSONResponse({"enabled":True,"items":items}, headers=NO_STORE)
 
 
 class SelfRoomPreview(BaseModel):

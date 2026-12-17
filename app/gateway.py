@@ -52,6 +52,7 @@ def upstream_for(path: str) -> str:
     if path in {
         "v1/desktop/ocr", "v1/desktop/chat-ocr", "v1/desktop/screenshot", "v1/desktop/click", "v1/desktop/viewer-status",
         "v1/desktop/self-test/prepare", "v1/desktop/self-test/send",
+        "v1/desktop/notification-previews",
         "v1/desktop/self-room/preview", "v1/desktop/self-room/enroll", "v1/desktop/self-room/open",
         "v1/wine/install", "v1/kakao/install",
     }:

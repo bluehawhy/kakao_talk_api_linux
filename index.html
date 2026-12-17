@@ -53,6 +53,8 @@
     #chat-read-shot { display:block; max-width:100%; max-height:61vh; width:auto; height:auto; margin:0 auto 12px; cursor:crosshair; }
     #chat-read-coordinates input { width:5.5rem; }
     #chat-read-results { overflow-wrap:anywhere; white-space:pre-wrap; line-height:1.6; }
+    #notice-archive[hidden] { display: none; }
+    #notice-archive-list { overflow-wrap:anywhere; white-space:pre-wrap; }
     #self-test-panel[hidden] { display: none; }
     #self-room-shot { display:block; max-width:100%; max-height:61vh; width:auto; height:auto; margin:8px auto; cursor:crosshair; }
     #self-room-shot[hidden] { display: none; }
@@ -165,6 +167,15 @@
       </div>
       <p id="chat-read-pick-state" class="notice" role="status" aria-live="polite"></p>
     </dialog>
+    <section id="notice-archive" class="card tools" aria-labelledby="notice-archive-title" hidden>
+      <div class="tools-header">
+        <h2 id="notice-archive-title">안 읽은 알림 미리보기</h2>
+        <button id="notice-archive-refresh" type="button" disabled>저장 결과 보기</button>
+      </div>
+      <p class="ocr-summary">서버에 저장된 알림 미리보기만 확인합니다. 채팅을 열거나 읽음 처리하지 않습니다.</p>
+      <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
+      <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
+    </section>
     <dialog id="self-room-dialog" class="capture-dialog" aria-labelledby="self-room-title">
       <form method="dialog"><strong id="self-room-title">나와의 채팅 등록</strong><button type="submit">닫기</button></form>
       <p>가상 화면에서 카카오톡의 채팅 탭을 열고 검색칸을 비워 두세요. ‘빈 검색칸 캡처’ 후 영역을 지정하세요. 다음으로 ‘내 방 검색 및 캡처’를 누르면 서버가 등록한 검색칸에 이름을 입력해요.</p>
@@ -1074,6 +1085,55 @@
         }, el("state"));
       });
       sync();
+    })();
+  </script>
+  <script>
+    (() => {
+      const el = key => document.getElementById("notice-archive" + (key ? "-" + key : ""));
+      const panel = el(""), refresh = el("refresh"), state = el("state"), list = el("list");
+      let session = "", generation = 0;
+      function reset() {
+        generation++;
+        panel.hidden = !session;
+        refresh.disabled = !session;
+        list.replaceChildren();
+        state.textContent = "";
+      }
+      window.addEventListener("kakao-chat-session", () => { session = token; reset(); });
+      window.addEventListener("pagehide", () => { session = ""; reset(); });
+      refresh.addEventListener("click", async () => {
+        if (!session || refresh.disabled) return;
+        const current = ++generation;
+        refresh.disabled = true;
+        list.replaceChildren();
+        state.textContent = "서버에 저장된 미리보기를 확인 중…";
+        try {
+          const result = await api("/v1/desktop/notification-previews");
+          if (current !== generation) return;
+          if (result.enabled !== true) {
+            state.textContent = "서버에서 알림 수집이 꺼져 있어요.";
+            return;
+          }
+          for (const row of (Array.isArray(result.items) ? result.items.slice(0,30) : [])) {
+            if (typeof row.label !== "string" || typeof row.preview !== "string" || !Number.isFinite(row.observed_at)) continue;
+            const item = document.createElement("li"), title = document.createElement("strong"), text = document.createElement("p");
+            const date = new Intl.DateTimeFormat("ko-KR",{dateStyle:"short",timeStyle:"short",timeZone:"Asia/Seoul"});
+            title.textContent = row.label + " · " + date.format(new Date(row.observed_at * 1000)) + " (한국시간)";
+            text.textContent = row.preview;
+            item.append(title,text);
+            list.append(item);
+          }
+          state.textContent = list.childElementCount ? "최대 최근 30건 · 알림에 표시된 내용만 저장돼요." : "저장된 알림이 없어요.";
+        } catch (error) {
+          if (current === generation) {
+            if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
+            else state.textContent = "저장 결과를 가져오지 못했어요.";
+          }
+        } finally {
+          if (current === generation) refresh.disabled = !session;
+        }
+      });
+      reset();
     })();
   </script>
 </body>
