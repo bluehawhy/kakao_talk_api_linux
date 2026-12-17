@@ -26,9 +26,10 @@ class AutoSelfError(DesktopError):
 
 
 def _query(text):
-    # Korean compatibility jamo can arrive in shaped or decomposed form from
-    # Qt/Tesseract. Don't remove punctuation or allow fuzzy matches.
-    return unicodedata.normalize("NFKC",text).replace(" ","")
+    # Canonically equivalent Unicode is allowed only in visual OCR evidence.
+    # Keep spacing, case, punctuation and compatibility forms distinct; the
+    # newly opened native title is still compared with the exact original.
+    return unicodedata.normalize("NFC",text)
 
 
 def _text(row):
@@ -313,78 +314,167 @@ class AutoSelfRoom:
         return frame.x+cx,frame.y+cy
 
     @staticmethod
+    def _search_label(frame, area):
+        for mode in (7,11):
+            rows=_ocr(frame.image,area,psm=mode,language="kor")
+            if len(rows)!=1:
+                continue
+            row=sorted(rows[0],key=lambda q:q.x)
+            if row and min(q.confidence for q in row)>=48:
+                txt="".join(q.text for q in row)
+                return re.sub(r"[\s,·/]", "", txt),row[0]
+        return "",None
+
+    @staticmethod
+    def search_action(frame):
+        w,_=frame.image.size
+        action,button=AutoSelfRoom._search_label(frame,(int(w*.721),79,int(w*.871),105))
+        return button.y if action=="통합검색" and button is not None else None
+
+    @staticmethod
     def search_box(frame):
         w,_=frame.image.size
-        # Chat search shows a light-gray "채팅방, 참여자 검색" placeholder,
-        # a darker "통합검색" button, then an X. Read them independently so
-        # the frame outline and close glyph do not become OCR characters.
-        def label(area):
-            for mode in (7,11):
-                rows=_ocr(frame.image,area,psm=mode,language="kor")
-                if len(rows)!=1:
-                    continue
-                row=sorted(rows[0],key=lambda q:q.x)
-                if row and min(q.confidence for q in row)>=48:
-                    txt="".join(q.text for q in row)
-                    return re.sub(r"[\s,·/]", "", txt),row[0]
-            return "",None
-
-        hint,field=label((int(w*.292),79,int(w*.660),105))
+        # Read the placeholder and search action separately, not as a row.
+        hint,field=AutoSelfRoom._search_label(frame,(int(w*.292),79,int(w*.660),105))
         if hint not in {"채팅방참여자검색","채팅방참여자","참여자검색"}:
             return None
-        action,button=label((int(w*.721),79,int(w*.871),105))
-        if action!="통합검색" or abs(field.y-button.y)>9:
+        action_y=AutoSelfRoom.search_action(frame)
+        if action_y is None or abs(field.y-action_y)>9:
             return None
         return (frame.x+field.x+9,frame.y+field.y+max(2,field.height//2)),field.y
 
     @staticmethod
-    def proven_result(frame, name, field_y):
+    def proven_result(frame, name, field_y, *, diagnose=False, native_query=False):
+        def reject(reason):
+            if diagnose:
+                # Fixed phase markers only: never log the query, chat or screen.
+                print(f"KAKAO_AUTO_SELF phase=search state=proof_rejected reason={reason}",flush=True)
+            return None
+
         w,h=frame.image.size
-        query_rows=_ocr(frame.image,(int(w*.25),max(50,field_y-7),int(w*.68),field_y+22),psm=7)
-        if (len(query_rows)!=1 or _query(_text(query_rows[0]))!=_query(name)
-                or min(x.confidence for x in query_rows[0])<59):
-            return None
-        top, bottom=field_y+23,min(h-112,field_y+122)
+        if type(field_y) is not int or not 75<=field_y<=104:
+            return reject("query_geometry")
+        query_area=(int(w*.25),field_y-7,int(w*.68),field_y+22)
+        if not (0<=query_area[0]<query_area[2]<=w and 0<=query_area[1]<query_area[3]<=h):
+            return reject("query_geometry")
+        top,bottom=field_y+23,min(h-112,field_y+122)
         if bottom-top<46:
-            return None
-        rows=_ocr(frame.image,(int(w*.31),top,int(w*.92),bottom),psm=11)
-        # Require KakaoTalk's own "나" badge, not a fuzzy match on the visible
-        # title. The exact X11 title is checked anew after opening.
-        matches=[]
-        for row in rows:
-            candidates=sorted(row,key=lambda x:x.x)
-            label_words=candidates[1:] if candidates[0].text.strip()=="나" else candidates
-            if not label_words or _query(_text(label_words))!=_query(name):
-                continue
-            if min(x.confidence for x in label_words)<59:
-                continue
-            badge_verified=(label_words!=candidates and candidates[0].confidence>=55)
-            if not badge_verified:
-                # The tiny light glyph in the dark "나" badge may be omitted
-                # by OCR of the mostly-white list. Read the isolated badge
-                # with inverse contrast rather than treating a dark dot as proof.
-                x,y=label_words[0].x,label_words[0].y
-                if x-24<int(w*.27):
+            return reject("result_geometry")
+
+        expected=_query(name)
+        korean=NativeSearch.unicode_keys(name)
+        def read_query(psm,language):
+            rows=[row for row in _ocr(frame.image,query_area,psm=psm,language=language) if row]
+            if len(rows)!=1:
+                return "query_not_readable"
+            if min(x.confidence for x in rows[0])<59:
+                return "query_low_confidence"
+            return None if _query(_text(rows[0]))==expected else "query_mismatch"
+
+        query_error=None if native_query else read_query(7,"kor+eng")
+        # A single raw Korean word is an alternate layout, not a relaxed
+        # matcher. A confident non-matching query always stops this frame.
+        if korean and query_error in {"query_not_readable","query_low_confidence"}:
+            query_error=read_query(8,"kor")
+        if query_error:
+            return reject(query_error)
+
+        results_area=(int(w*.31),top,int(w*.92),bottom)
+        def exact_rows(language):
+            detected=[]
+            for row in _ocr(frame.image,results_area,psm=11,language=language):
+                if not row:
                     continue
-                badge=ImageOps.invert(frame.image.convert("RGB"))
-                proof=_ocr(badge,(x-24,max(top,y-4),x-4,y+16),psm=10,language="kor")
-                badge_verified=(len(proof)==1 and _text(proof[0])=="나" and min(q.confidence for q in proof[0])>=55)
-            if badge_verified:
-                matches.append(label_words)
+                words=sorted(row,key=lambda x:x.x)
+                if _query(_text(words))==expected:
+                    detected.append((words,None))
+                elif (len(words)>1 and words[0].text=="나" and
+                      _query(_text(words[1:]))==expected):
+                    detected.append((words[1:],words[0]))
+            return detected
+        matches=exact_rows("kor+eng")
+        if not matches and korean:
+            matches=exact_rows("kor")
+        if not matches:
+            return reject("exact_row_not_readable")
+        # A second identical label is ambiguous even if only one badge read
+        # succeeds. In particular, do not let a low-confidence peer vanish.
         if len(matches)!=1:
-            return None
-        line,=matches
+            return reject("ambiguous_exact_rows")
+        (line,inline),=matches
+        if min(x.confidence for x in line)<59:
+            return reject("exact_row_low_confidence")
         row_y=min(x.y for x in line)
-        if not top+2<=row_y<=top+50:
-            return None
+        x,y=line[0].x,line[0].y
+        if (not top+2<=row_y<=top+50 or
+                not int(w*.32)<=x<int(w*.80) or
+                any(abs(word.y-row_y)>10 for word in line)):
+            return reject("result_row_geometry")
+
+        def isolated_badge(word):
+            # The badge must be a standalone glyph immediately before the
+            # label, in the same line, with no overlap or embedded title text.
+            return (word.text=="나" and word.confidence>=55 and
+                    abs(word.y-y)<=7 and 3<=word.width<=22 and
+                    4<=word.height<=23 and 0<=x-word.x-word.width<=17)
+
+        badge_verified=inline is not None and isolated_badge(inline)
+        if not badge_verified and x-24>=int(w*.27):
+            # A partly recognized tiny badge gets one independent, tightly
+            # cropped read. Try the observed light-on-dark glyph, not a
+            # pixel-color shortcut or an unlabelled avatar.
+            badge=ImageOps.invert(frame.image.convert("RGB"))
+            proof=_ocr(badge,(x-24,max(top,y-4),x-4,min(bottom,y+16)),psm=10,language="kor")
+            badge_verified=(len(proof)==1 and len(proof[0])==1 and
+                            isolated_badge(proof[0][0]))
+        if not badge_verified:
+            return reject("self_badge_unverified")
         # Reject additional rows even if their text didn't OCR. Search has a
         # blank list below the only self row; potential other rows fail closed.
         blank=frame.image.crop((int(w*.2),row_y+53,w-6,h-111)).convert("L")
         total=blank.width*blank.height
         if total<1500 or sum(blank.histogram()[:184])/total>.006:
-            return None
+            return reject("extra_pixels_or_rows")
         proof=frame.image.crop((int(w*.19),top,w-6,min(h-110,row_y+53))).tobytes()
         return (frame.x+line[0].x+3,frame.y+row_y+4),proof
+
+    def native_query_matches(self,shell,frame,point,field_y,name,authorize):
+        """Prove the exact text of the current focused search field, read-only."""
+        action_y=self.search_action(frame)
+        if (not NativeSearch.unicode_keys(name) or action_y is None or
+                abs(field_y-action_y)>9 or not 78<=point[1]-frame.y<=108):
+            return False
+        if _geometry(shell)!=(frame.x,frame.y,*frame.image.size):
+            return False
+        authorize()
+        self.native.guard(shell)
+        try:
+            _run("wine","/opt/kakao/kakao-chat-tab.exe",*map(str,(*point,frame.x,frame.y,shell.width,shell.height)),
+                 "verify",name,timeout=2.0)
+        except DesktopError as exc:
+            reason="value_mismatch" if re.search(r"exit code 16$",str(exc)) else "unavailable"
+            print(f"KAKAO_AUTO_SELF phase=search state=native_query_unverified reason={reason}",flush=True)
+            return False
+        self.native.guard(shell)
+        print("KAKAO_AUTO_SELF phase=search state=native_query_exact",flush=True)
+        return True
+
+    def guard_result_point(self,shell,frame,point,authorize):
+        """Viewport ownership immediately before the guarded room click."""
+        x,y=point
+        geometry=(frame.x,frame.y,*frame.image.size)
+        if (not (frame.x<=x<frame.x+frame.image.width and
+                 frame.y<=y<frame.y+frame.image.height) or _geometry(shell)!=geometry):
+            raise AutoSelfError("self_chat_result_unverified")
+        authorize()
+        self.native.guard(shell)
+        _run("xdotool","mousemove",str(x),str(y),timeout=.85)
+        pointer,path=_pointer_path()
+        if pointer!=point or shell.id not in path or _geometry(shell)!=geometry:
+            print("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=result_pointer_unverified",flush=True)
+            raise AutoSelfError("self_chat_result_unverified")
+        authorize()
+        self.native.guard(shell)
 
     def open(self, name, *, authorize):
         """Open only the sole visible verified self result; never send here."""
@@ -500,16 +590,32 @@ class AutoSelfRoom:
                     time.sleep(.85)
                     first=self.proven_result(self.frame(shell),name,field_y)
             if first is None:
+                # Let the native result list repaint once more, without
+                # typing again or opening anything on a partial OCR match.
+                time.sleep(.32)
+                first=self.proven_result(self.frame(shell),name,field_y,diagnose=True)
+            native_proof={}
+            if first is None:
+                fresh=self.frame(shell)
+                if self.native_query_matches(shell,fresh,point,field_y,name,authorize):
+                    native_proof={"native_query":True}
+                    first=self.proven_result(fresh,name,field_y,diagnose=True,**native_proof)
+            if first is None:
                 print("KAKAO_AUTO_SELF phase=search state=result_unverified",flush=True)
                 raise AutoSelfError("self_chat_result_unverified")
-            second=self.proven_result(self.frame(shell),name,field_y)
+            second=self.proven_result(self.frame(shell),name,field_y,**native_proof)
             if first!=second:
+                print("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=unstable_result",flush=True)
                 raise AutoSelfError("self_chat_result_unverified")
             authorize()
             # Recheck exactly the same pixels and client under the last focus
             # guard before dispatch. A redraw is a stop, not permission to guess.
-            if self.proven_result(self.frame(shell),name,field_y)!=first:
+            last=self.frame(shell)
+            if (self.proven_result(last,name,field_y,**native_proof)!=first or
+                    native_proof and not self.native_query_matches(shell,last,point,field_y,name,authorize)):
+                print("KAKAO_AUTO_SELF phase=search state=proof_rejected reason=stale_result",flush=True)
                 raise AutoSelfError("self_chat_result_unverified")
+            self.guard_result_point(shell,last,first[0],authorize)
             self.native.choose(shell,first[0],2)
             finish=time.monotonic()+3
             while time.monotonic()<finish:
