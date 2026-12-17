@@ -54,6 +54,7 @@
     #chat-read-coordinates input { width:5.5rem; }
     #chat-read-results { overflow-wrap:anywhere; white-space:pre-wrap; line-height:1.6; }
     #self-test-panel[hidden] { display: none; }
+    #self-room-shot[hidden] { display: none; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
     .tools { padding: 16px; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -163,22 +164,51 @@
       </div>
       <p id="chat-read-pick-state" class="notice" role="status" aria-live="polite"></p>
     </dialog>
+    <dialog id="self-room-dialog" class="capture-dialog" aria-labelledby="self-room-title">
+      <form method="dialog"><strong id="self-room-title">나와의 채팅 등록</strong><button type="submit">닫기</button></form>
+      <p>가상 화면에서 카카오톡의 채팅 탭을 열고 검색칸을 비워 두세요. ‘빈 검색칸 캡처’ 후 영역을 지정하세요. 다음으로 본인 방의 정확한 이름으로 검색하고, 검색칸에 커서를 둔 채 결과를 캡처하세요.</p>
+      <label>나와의 채팅 표시 이름 <input id="self-room-name" maxlength="120" autocomplete="off"></label>
+      <div class="controls">
+        <button id="self-room-entry" type="button">1. 빈 검색칸 캡처</button>
+        <button id="self-room-result" type="button" disabled>2. 검색 결과 캡처</button>
+      </div>
+      <img id="self-room-shot" alt="등록할 카카오톡 메인 창" draggable="false" hidden>
+      <label><input type="checkbox" id="self-room-confirm"> <span id="self-room-confirm-label">선택한 영역을 확인했어요</span></label>
+      <div class="controls">
+        <button id="self-room-reset" type="button">영역 다시 선택</button>
+        <button id="self-room-save" type="button" disabled>선택 저장</button>
+      </div>
+      <p id="self-room-status" class="notice" role="status" aria-live="polite"></p>
+    </dialog>
     <section id="self-test-panel" class="card tools" aria-labelledby="self-test-title" hidden>
       <div class="tools-header">
         <h2 id="self-test-title">나와의 채팅 전송 검수</h2>
         <div class="controls">
+          <button id="self-room-setup" type="button" disabled>내 방 등록</button>
+          <button id="self-room-open" type="button" disabled>나와의 채팅 열기</button>
           <button id="self-test-prepare" type="button" disabled>테스트 초안 입력</button>
           <button id="self-test-send" type="button" disabled>테스트 성공! 보내기</button>
         </div>
       </div>
       <p class="ocr-summary">카카오톡 내 프로필에서 ‘나와의 채팅’을 열고, 비어 있는 작성란을 클릭하세요. 문구는 서버 안에서 입력하며 다른 메시지는 전송할 수 없습니다.</p>
+      <p id="self-room-state" class="notice" role="status" aria-live="polite"></p>
       <label><input type="checkbox" id="self-test-confirm"> 나와의 채팅과 작성란을 확인했어요</label>
       <p id="self-test-state" class="notice" role="status" aria-live="polite"></p>
     </section>
     <footer>OCR 인식은 텍스트와 좌표만 표시합니다. 마우스 클릭은 인식된 지원 버튼을 직접 선택하고 실행할 때만 전달됩니다.</footer>
   </main>
   <script>
-    const apiBase = new URLSearchParams(location.search).get("api") || "https://api.bluewaikiki.top/kakao_talk";
+    const apiBase = (() => {
+      const production = "https://api.bluewaikiki.top/kakao_talk";
+      const loopback = new Set(["localhost", "127.0.0.1", "[::1]"]);
+      if (!loopback.has(location.hostname)) return production;
+      try {
+        const candidate = new URL(new URLSearchParams(location.search).get("api") || production);
+        return loopback.has(candidate.hostname) && ["http:", "https:"].includes(candidate.protocol) &&
+          !candidate.username && !candidate.password && !candidate.search && !candidate.hash
+          ? candidate.href.replace(/\/$/, "") : production;
+      } catch (_) { return production; }
+    })();
     const apiOrigin = new URL(apiBase).origin;
     const statusNode = document.getElementById("status");
     const message = document.getElementById("screen-message");
@@ -865,6 +895,7 @@
         if (!confirm.checked && ticket) invalidate("전송을 취소했어요. 작성란에 남은 테스트 초안을 확인해 주세요.");
         sync();
       });
+      window.addEventListener("kakao-self-room-opening", () => invalidate("방을 여는 중이에요. 열린 방과 작성란을 다시 확인하세요."));
       prepare.addEventListener("click", async () => {
         if (prepare.disabled) return;
         const requestVersion = ++version;
@@ -908,6 +939,138 @@
         } finally {
           if (requestVersion === version) { ticket = null; busy = false; sync(); }
         }
+      });
+      sync();
+    })();
+  </script>
+  <script>
+    (() => {
+      const el = (part) => document.getElementById("self-room-" + part);
+      const dialog = el("dialog"), shot = el("shot"), name = el("name"), confirm = el("confirm");
+      const setup = el("setup"), open = el("open"), save = el("save"), status = el("status");
+      let capture = null, points = [], phase = null, busy = false, epoch = 0, active = false;
+      const drop = () => {
+        capture = null;
+        points = [];
+        confirm.checked = false;
+        shot.hidden = true;
+        shot.removeAttribute("src");
+      };
+      const sync = () => {
+        setup.disabled = open.disabled = !active || busy;
+        el("entry").disabled = !active || busy;
+        el("result").disabled = !active || busy || !phase || name.value !== phase;
+        el("reset").disabled = busy || !capture;
+        confirm.disabled = !capture || busy;
+        name.disabled = busy || !!capture;
+        save.disabled = !active || busy || !capture || points.length !== 3 || !confirm.checked;
+      };
+      const call = (operation, body) => api("/v1/desktop/self-room/" + operation, {
+        method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(body)
+      });
+      const errorText = (error) => ({
+        closed_room_not_enrolled: "먼저 ‘내 방 등록’에서 빈 검색칸과 본인 방 검색 결과를 지정하세요.",
+        search_control_unverified: "검색칸이나 캡처가 달라졌어요. 검색칸을 비우고 다시 확인하세요.",
+        search_results_changed: "검색 결과가 달라졌어요. 원하는 방 하나만 보이는지 확인하고 다시 등록하세요.",
+        search_text_unverified: "검색칸의 이름이 일치하지 않아요. 검색칸에 커서를 두고 다시 시도하세요.",
+        search_client_changed: "카카오톡 창이 바뀌었어요. 창을 다시 확인하고 등록하세요.",
+        room_ambiguous: "같은 이름의 채팅이 둘 이상이라 열지 않았어요.",
+        closed_room_open_unconfirmed: "카카오톡에서 해당 방이 열린 것을 확인하지 못했어요."
+      }[error.code] || "카카오톡 메인 창과 선택한 영역을 확인한 뒤 다시 시도하세요.");
+      async function run(fn, target) {
+        if (!active || busy) return;
+        const version = ++epoch;
+        const valid = () => active && epoch === version;
+        busy = true; sync();
+        try { await fn(valid); }
+        catch (error) {
+          if (valid()) {
+            if (error.code === "viewer_session_expired" || error.code === "viewer_session_required") expireSession();
+            else target.textContent = errorText(error);
+          }
+        } finally {
+          if (valid()) { busy = false; sync(); }
+        }
+      }
+      const resetSession = () => {
+        epoch++; busy = false; phase = null; name.value = ""; drop();
+        if (dialog.open) dialog.close();
+        sync();
+      };
+      window.addEventListener("kakao-chat-session", () => { active = !!token; resetSession(); });
+      window.addEventListener("pagehide", () => { active = false; resetSession(); });
+      setup.addEventListener("click", () => { if (active && !dialog.open) dialog.showModal(); });
+      dialog.addEventListener("close", () => { drop(); sync(); });
+      confirm.addEventListener("change", sync);
+      name.addEventListener("input", sync);
+      el("reset").addEventListener("click", () => {
+        points = []; confirm.checked = false; status.textContent = "영역의 왼쪽 위를 누르세요."; sync();
+      });
+      for (const stage of ["entry","result"]) {
+        el(stage).addEventListener("click", () => {
+          const target = name.value;
+          if (!target || !target.trim()) { status.textContent = "본인 방의 정확한 표시 이름을 입력하세요."; return; }
+          run(async (valid) => {
+            drop();
+            status.textContent = "카카오톡 메인 창을 확인하는 중…";
+            const r = await call("preview", {stage});
+            if (!valid() || !dialog.open) return;
+            if (typeof r.ticket !== "string" || typeof r.png !== "string") throw new Error();
+            capture = {stage, name:target, ticket:r.ticket};
+            el("confirm-label").textContent = stage === "entry" ? "선택한 영역은 비어 있는 검색칸이에요" : "검색 결과가 내 방 하나뿐이며 전체 목록이 보입니다";
+            shot.src = "data:image/png;base64," + r.png;
+            shot.hidden = false;
+            const what = stage === "entry" ? "빈 검색칸" : "검색 결과 목록 전체";
+            status.textContent = what + "의 왼쪽 위, 오른쪽 아래, 클릭할 위치 순으로 누르세요.";
+          }, status);
+        });
+      }
+      shot.addEventListener("click", (event) => {
+        if (!capture || busy || !shot.naturalWidth || !shot.naturalHeight || points.length === 3) return;
+        const box = shot.getBoundingClientRect();
+        const point = [Math.floor((event.clientX-box.left)*shot.naturalWidth/box.width),
+                       Math.floor((event.clientY-box.top)*shot.naturalHeight/box.height)];
+        if (!point.every(Number.isSafeInteger) || point[0] < 0 || point[1] < 0 ||
+            point[0] >= shot.naturalWidth || point[1] >= shot.naturalHeight) return;
+        points.push(point);
+        status.textContent = ["오른쪽 아래를 누르세요.", "검색칸 또는 본인 방 행에서 클릭할 지점을 누르세요.",
+          "선택을 확인하고 저장하세요. 잘못 선택했다면 영역을 다시 지정할 수 있어요."][points.length-1];
+        sync();
+      });
+      save.addEventListener("click", () => {
+        if (save.disabled) return;
+        const c = capture;
+        const [[x,y],[right,bottom],point] = points;
+        if (right <= x || bottom <= y || point[0] < x || point[0] >= right || point[1] < y || point[1] >= bottom) {
+          status.textContent = "영역과 클릭 위치를 다시 선택하세요."; return;
+        }
+        run(async (valid) => {
+          const r = await call("enroll", {...c, rect:[x,y,right-x,bottom-y],point,clicks:2,confirm:true});
+          if (!valid()) return;
+          if (r.state !== "enrolled") throw new Error();
+          drop();
+          if (c.stage === "entry") {
+            phase = c.name;
+            status.textContent = "빈 검색칸을 저장했어요. 이 창을 닫고 가상 화면에서 본인 방 이름을 검색한 뒤, 다시 등록 창을 열어 결과를 캡처하세요.";
+          } else {
+            phase = null;
+            dialog.close();
+            el("state").textContent = "등록했어요. 검색어를 지우고 채팅창을 닫은 뒤 ‘나와의 채팅 열기’를 눌러 검수하세요.";
+          }
+        }, status);
+      });
+      open.addEventListener("click", () => {
+        if (!document.getElementById("self-test-send").disabled) {
+          el("state").textContent = "준비한 초안을 보내거나 취소한 뒤 방을 여세요."; return;
+        }
+        run(async (valid) => {
+        window.dispatchEvent(new Event("kakao-self-room-opening"));
+        el("state").textContent = "서버에서 등록된 내 방을 여는 중…";
+        const r = await call("open", {});
+        if (!valid()) return;
+        if (r.state !== "foreground_verified") throw new Error();
+        el("state").textContent = "대화창을 열었어요. 화면에서 내 방과 빈 작성란을 확인한 뒤 테스트 초안을 입력하세요.";
+        }, el("state"));
       });
       sync();
     })();

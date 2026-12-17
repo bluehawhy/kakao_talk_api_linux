@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import httpx
 import os
@@ -32,6 +33,7 @@ from app.internal_room_target import RoomTargetError, assert_unique_room, open_r
 from app.named_chat import Ledger as NamedChatLedger, NamedChat, NamedChatError
 from app.internal_self_test import SendUnconfirmed
 from app.self_test_control import SelfChatCheck
+from app.web_self_room import WebSelfRoom
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -851,7 +853,7 @@ class ChatObservationRequest(BaseModel):
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
     path = request.scope.get("path", "")
-    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
+    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
                             status_code=422, headers=NO_STORE)
@@ -963,6 +965,55 @@ def send_self_test(body: SendSelfTest, authorization: str | None = Header(defaul
         return JSONResponse({"detail": {"code": "send_unconfirmed"}}, status_code=409, headers=NO_STORE)
     except (DesktopError, OSError, ValueError):
         return JSONResponse({"detail": {"code": "send_blocked"}}, status_code=409, headers=NO_STORE)
+
+
+class SelfRoomPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    stage: Literal["entry", "result"]
+
+
+class SelfRoomEnrollment(SelfRoomPreview):
+    name: StrictStr = Field(min_length=1, max_length=120)
+    ticket: StrictStr = Field(min_length=32, max_length=32)
+    rect: tuple[StrictInt, StrictInt, StrictInt, StrictInt]
+    point: tuple[StrictInt, StrictInt]
+    clicks: Literal[1, 2]
+    confirm: StrictBool
+
+
+_web_self_room = WebSelfRoom()
+
+
+@app.post("/v1/desktop/self-room/preview")
+def preview_web_self_room(body: SelfRoomPreview, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    try:
+        ticket, png = _web_self_room.preview(authorization, body.stage, lambda: authorize_viewer_session(authorization))
+        return JSONResponse({"ticket": ticket, "png": base64.b64encode(png).decode("ascii")}, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/v1/desktop/self-room/enroll")
+def enroll_web_self_room(body: SelfRoomEnrollment, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    if not body.confirm or any(not 0 <= n <= 8192 for n in (*body.rect, *body.point)):
+        return JSONResponse({"detail":{"code":"invalid_chat_request"}}, status_code=422, headers=NO_STORE)
+    try:
+        _web_self_room.enroll(authorization, body, lambda: authorize_viewer_session(authorization))
+        return JSONResponse({"state":"enrolled"}, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/v1/desktop/self-room/open")
+def open_web_self_room(authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    try:
+        _web_self_room.open(authorization, lambda: authorize_viewer_session(authorization))
+        return JSONResponse({"state":"foreground_verified"}, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
 
 
 class InternalSelfChatPrepare(BaseModel):

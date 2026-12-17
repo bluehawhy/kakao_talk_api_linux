@@ -1,0 +1,113 @@
+"""Viewer-only enrollment of one operator-confirmed self-chat, never a send API."""
+from dataclasses import dataclass
+import hashlib
+import hmac
+from io import BytesIO
+from pathlib import Path
+import secrets
+from threading import Timer
+import time
+
+from PIL import Image
+
+from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher, Shell, shell_identity
+from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
+from app.internal_room_target import RoomTargetError, open_registered_room
+
+
+@dataclass(frozen=True)
+class Preview:
+    owner: bytes
+    ticket: bytes
+    stage: str
+    shell: Shell
+    pixels: Image.Image
+    until: float
+
+
+def _hash(text):
+    return hashlib.sha256(text.encode()).digest()
+
+
+class WebSelfRoom:
+    def __init__(self, clock=time.monotonic):
+        self.clock = clock
+        self.launcher = ClosedRoomLauncher(Path("/data/wine/.kakao-web-self-room-v1"))
+        self.pending = self.entry = self.ready = self.expiry = None
+
+    def _drop(self, expected):
+        # Discard the only in-memory capture even if the browser walks away.
+        try:
+            with desktop_transaction(timeout=30):
+                if self.pending and self.pending.ticket == expected:
+                    self.pending = None
+        except DesktopError:
+            # Expired evidence is still rejected on its next access.
+            pass
+
+    def preview(self, owner, stage, authorize):
+        with desktop_transaction(timeout=3):
+            authorize()
+            png, bounds, context = DesktopControl().capture_foreground_png()
+            shell = shell_identity(context[0], focused=True)
+            _, _, x, y, w, h = context
+            if bounds != (x, y, x + w, y + h) or min(w, h) <= 0 or w * h > 2_500_000:
+                raise DesktopError("main window must be fully visible")
+            if stage == "result" and (not self.entry or self.entry[0] != _hash(owner) or self.entry[2] != shell):
+                raise ClosedRoomError("closed_room_not_enrolled")
+            with Image.open(BytesIO(png)) as screenshot:
+                display = screenshot.crop(bounds).convert("RGB")
+            result = BytesIO()
+            display.save(result, format="PNG")
+            authorize()
+            ticket = secrets.token_urlsafe(24)
+            self.pending = Preview(_hash(owner), _hash(ticket), stage, shell, display, self.clock() + 180)
+            if self.expiry:
+                self.expiry.cancel()
+            expiry = self.expiry = Timer(180, self._drop, args=(self.pending.ticket,))
+            expiry.daemon = True
+            expiry.start()
+            return ticket, result.getvalue()
+
+    def enroll(self, owner, body, authorize):
+        with desktop_transaction(timeout=3):
+            authorize()
+            pending = self.pending
+            if (not pending or pending.stage != body.stage or pending.until <= self.clock() or
+                    not hmac.compare_digest(pending.owner, _hash(owner)) or
+                    not hmac.compare_digest(pending.ticket, _hash(body.ticket))):
+                raise ClosedRoomError("search_control_unverified")
+            self.pending = None
+            if self.expiry:
+                self.expiry.cancel()
+            if body.stage == "result" and self.entry != (pending.owner, body.name, pending.shell):
+                raise ClosedRoomError("closed_room_not_enrolled")
+            x, y, w, h = body.rect
+            if min(w, h) <= 0 or x + w > pending.shell.width or y + h > pending.shell.height:
+                raise ValueError("area outside capture")
+            expected = hashlib.sha256(pending.pixels.crop((x, y, x + w, y + h)).tobytes()).hexdigest()
+            self.launcher.enroll(body.stage, body.name, pending.shell, body.rect, body.point, body.clicks,
+                                 expected_digest=expected)
+            if body.stage == "entry":
+                self.ready = None
+                self.entry = pending.owner, body.name, pending.shell
+            else:
+                self.ready = self.entry
+                self.entry = None
+
+    def open(self, owner, authorize):
+        with desktop_transaction(timeout=3):
+            authorize()
+            if not self.ready or not hmac.compare_digest(self.ready[0], _hash(owner)):
+                raise ClosedRoomError("closed_room_not_enrolled")
+            _, name, shell = self.ready
+            self.launcher.gui.guard(shell, focused=False)
+            try:
+                focus = open_registered_room(name)
+            except RoomTargetError as exc:
+                if exc.code != "room_not_found":
+                    raise
+                focus = self.launcher.open(name, authorize=authorize)
+            if (focus.pid, focus.process_start) != (shell.pid, shell.process_start):
+                raise ClosedRoomError("closed_room_open_unconfirmed")
+            authorize()

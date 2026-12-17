@@ -224,7 +224,7 @@ class ClosedRoomLauncher:
             raise ValueError("invalid anchor")
         return anchor
 
-    def enroll(self, stage, name, shell: Shell, rect, point, clicks):
+    def enroll(self, stage, name, shell: Shell, rect, point, clicks, *, expected_digest=None):
         _key(name)
         result = stage == "result"
         _validated_rect(shell, rect, point, result=result)
@@ -238,6 +238,8 @@ class ClosedRoomLauncher:
                 record = {"shell": asdict(shell)}
             anchor = Anchor(tuple(rect), tuple(point), "")
             digest, _ = self.gui.snapshot(shell, anchor)
+            if expected_digest is not None and digest != expected_digest:
+                raise ClosedRoomError("search_results_changed" if result else "search_control_unverified")
             record[stage] = asdict(Anchor(anchor.rect, anchor.point, digest))
             if result:
                 record["clicks"] = clicks
@@ -257,7 +259,7 @@ class ClosedRoomLauncher:
             self.wait(.18)
         raise ClosedRoomError(error)
 
-    def open(self, name):
+    def open(self, name, *, authorize=None):
         with desktop_transaction(timeout=5):
             try:
                 record = self._load(name)
@@ -269,6 +271,8 @@ class ClosedRoomLauncher:
                     raise ValueError("invalid click plan")
             except (ValueError, KeyError, TypeError):
                 raise ClosedRoomError("closed_room_not_enrolled") from None
+            if authorize is not None:
+                authorize()
             self.gui.activate(shell)
             # Ctrl+F may toggle, so open it only when the enrolled empty search
             # control isn't already present (never press Return to pick a row).
@@ -278,6 +282,8 @@ class ClosedRoomLauncher:
             field = self._wait_for_anchor(shell, entry, 2.4, "search_control_unverified")
             self.gui.enter_query(shell, field, name)
             point = self._wait_for_anchor(shell, result, 3.5, "search_results_changed")
+            if authorize is not None:
+                authorize()
             # Capture again immediately before dispatch; a transient or different
             # list (including an extra homonym) cannot pass the registered proof.
             final, checked_point = self.gui.snapshot(shell, result)
