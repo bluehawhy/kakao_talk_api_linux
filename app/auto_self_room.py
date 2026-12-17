@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from io import BytesIO
+import re
 import time
 import unicodedata
 
@@ -39,6 +40,21 @@ class Frame:
     y: int
 
 
+def _geometry(shell):
+    # Openbox reparents Wine windows; use xwininfo's root-relative *client*
+    # coordinates, not the parent-relative offsets of an X11 decoration.
+    output = _run("xwininfo", "-id", hex(shell.id), "-stats", timeout=.85).decode("ascii", errors="replace")
+    values = []
+    for field in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"):
+        found = re.findall(r"^\s*" + field + r":\s*(-?\d+)\s*$", output, re.M)
+        if len(found) != 1:
+            raise AutoSelfError("self_chat_window_unverified")
+        values.append(int(found[0]))
+    if values[2:] != [shell.width, shell.height] or not re.search(r"^\s*Map State: IsViewable\s*$", output, re.M):
+        raise AutoSelfError("self_chat_window_unverified")
+    return tuple(values)
+
+
 def _main_shell():
     cutoff = time.monotonic() + 2.2
     candidates=[]
@@ -63,14 +79,37 @@ class AutoSelfRoom:
 
     def frame(self, shell):
         self.native.guard(shell)
-        png,bounds,context=self.desktop.capture_foreground_png(expected_window_id=shell.id)
-        _,_,x,y,w,h=context
-        if bounds!=(x,y,x+w,y+h) or (w,h)!=(shell.width,shell.height):
+        x,y,w,h=_geometry(shell)
+        png=self.desktop.screenshot_png()
+        if _geometry(shell)!=(x,y,w,h):
             raise AutoSelfError("self_chat_window_unverified")
         with Image.open(BytesIO(png)) as pic:
-            pixels=pic.crop(bounds).convert("RGB")
+            if not (0<=x<x+w<=pic.width and 0<=y<y+h<=pic.height):
+                raise AutoSelfError("self_chat_window_unverified")
+            pixels=pic.crop((x,y,x+w,y+h)).convert("RGB")
         self.native.guard(shell)
         return Frame(pixels,x,y)
+
+    def click_chat_tab(self,shell,frame,point,authorize):
+        gx,gy,_,_=_geometry(shell)
+        if (gx,gy)!=(frame.x,frame.y):
+            raise AutoSelfError("self_chat_window_unverified")
+        x,y=point
+        _run("xdotool","mousemove",str(x),str(y),timeout=.85)
+        time.sleep(.13)  # Let Qt receive the motion before button-down.
+        state=_run("xdotool","getmouselocation","--shell",timeout=.85)
+        coordinates=tuple(int(v) for v in re.findall(rb"^[XY]=(-?\d+)$",state,re.M))
+        if coordinates!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
+            print("KAKAO_AUTO_SELF phase=tab state=pointer_unconfirmed",flush=True)
+            raise AutoSelfError("self_chat_tab_unverified")
+        authorize()
+        self.native.guard(shell)
+        try:
+            _run("xdotool","mousedown","1",timeout=.8)
+            time.sleep(.095)
+        finally:
+            _run("xdotool","mouseup","1",timeout=.8)
+        print("KAKAO_AUTO_SELF phase=tab state=pointer_clicked",flush=True)
 
     @staticmethod
     def header(frame):
@@ -98,8 +137,9 @@ class AutoSelfRoom:
                     colored.append((x,y))
         if len(colored)>=24:
             left=min(x for x,_ in colored)
-            cy=(min(y for _,y in colored)+max(y for _,y in colored))//2
-            point=(left-3,cy+8)
+            # The orange badge overlays the top right of the bubble.
+            # Aim below its bottom edge, on the bubble body, not the badge.
+            point=(left-2,max(y for _,y in colored)+3)
         else:
             point=(int(w*.086),heading_y+64)
         if not (int(w*.047)<=point[0]<int(w*.13) and 77<=point[1]<=128):
@@ -205,7 +245,7 @@ class AutoSelfRoom:
                 point=self.chat_button(before,heading[1])
                 authorize()
                 self.native.guard(shell)
-                self.desktop.click(*point)
+                self.click_chat_tab(shell,before,point,authorize)
                 time.sleep(.54)
                 before=self.frame(shell)
                 heading=self.header(before)
@@ -227,6 +267,7 @@ class AutoSelfRoom:
                 if not heading or heading[0]!="채팅":
                     print("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed",flush=True)
                     raise AutoSelfError("self_chat_tab_unverified")
+            print("KAKAO_AUTO_SELF phase=tab state=chat_verified",flush=True)
             box=self.search_box(before)
             if box is None:
                 authorize()
@@ -235,7 +276,9 @@ class AutoSelfRoom:
                 before=self.frame(shell)
                 box=self.search_box(before)
             if box is None:
+                print("KAKAO_AUTO_SELF phase=search state=empty_field_unverified",flush=True)
                 raise AutoSelfError("self_chat_empty_search_unverified")
+            print("KAKAO_AUTO_SELF phase=search state=empty_field_verified",flush=True)
             point,field_y=box
             authorize()
             self.native.guard(shell)
@@ -247,6 +290,7 @@ class AutoSelfRoom:
                 time.sleep(.90)
             first=self.proven_result(self.frame(shell),name,field_y)
             if first is None:
+                print("KAKAO_AUTO_SELF phase=search state=result_unverified",flush=True)
                 raise AutoSelfError("self_chat_result_unverified")
             second=self.proven_result(self.frame(shell),name,field_y)
             if first!=second:

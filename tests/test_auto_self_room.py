@@ -71,10 +71,11 @@ class AutoSelfRoomTests(unittest.TestCase):
         frame=a.Frame(image,90,70)
         with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
                 server,"frame",return_value=frame),patch.object(server,"header",side_effect=[("친구",40),("친구",40),("채팅",40)]),patch.object(
-                server,"repaint",return_value=frame) as repaint,patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"):
+                server,"repaint",return_value=frame) as repaint,patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"),patch.object(server,"click_chat_tab") as click:
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
                 server.open(self.NAME,authorize=Mock())
-        desktop.click.assert_called_once_with(122,171)
+        click.assert_called_once()
+        self.assertEqual(click.call_args.args[:3],(self.shell,frame,(123,175)))
         repaint.assert_called_once_with(self.shell)
         gui.choose.assert_not_called()
 
@@ -85,8 +86,35 @@ class AutoSelfRoomTests(unittest.TestCase):
         server=a.AutoSelfRoom(desktop=desktop,native=gui)
         with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
                 server,"frame",return_value=self.frame),patch.object(server,"header",side_effect=[("친구",40),("친구",40),("친구",40),("채팅",40)]),patch.object(
-                server,"repaint",return_value=self.frame),patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"):
+                server,"repaint",return_value=self.frame),patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"),patch.object(server,"click_chat_tab"):
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
                 server.open(self.NAME,authorize=Mock())
         desktop.press.assert_called_once_with("ctrl+Tab")
         gui.choose.assert_not_called()
+
+
+    def test_click_holds_button_only_after_verified_root_position(self):
+        # 목적: 창 테두리에 영향받지 않고 실제 마우스 위치를 확인한 다음 버튼을 누름.
+        # 방법: X11 위치 일치/불일치를 모의하고 누름/해제 횟수 및 중단 확인.
+        gui,desktop=Mock(),Mock()
+        server=a.AutoSelfRoom(desktop=desktop,native=gui)
+        point=(122,173)
+        for y in (173,151):
+            with self.subTest(y=y),patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_run",side_effect=[b"",f"X=122\nY={y}\nSCREEN=0\n".encode(),b"",b""]) as run:
+                if y==173:
+                    server.click_chat_tab(self.shell,self.frame,point,Mock())
+                    self.assertEqual([c.args[1] for c in run.call_args_list],["mousemove","getmouselocation","mousedown","mouseup"])
+                else:
+                    with self.assertRaisesRegex(a.AutoSelfError,"self_chat_tab_unverified"):
+                        server.click_chat_tab(self.shell,self.frame,point,Mock())
+                    self.assertEqual(run.call_count,2)
+
+    def test_geometry_is_client_root_not_relative_to_openbox_frame(self):
+        # 목적: 재배치된 Wine 창도 X11 절대 좌표를 사용하고 보이지 않는 창은 거부.
+        # 방법: 다른 부모 상대 좌표를 섞고 지도 상태를 바꾼 합성 xwininfo 검사.
+        info=b"  Absolute upper-left X: 90\n  Absolute upper-left Y: 70\n  Relative upper-left X: 2\n  Relative upper-left Y: 22\n  Width: 400\n  Height: 640\n  Map State: IsViewable\n"
+        with patch.object(a,"_run",return_value=info):
+            self.assertEqual(a._geometry(self.shell),(90,70,400,640))
+        with patch.object(a,"_run",return_value=info.replace(b"IsViewable",b"IsUnmapped")):
+            with self.assertRaisesRegex(a.AutoSelfError,"self_chat_window_unverified"):
+                a._geometry(self.shell)
