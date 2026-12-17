@@ -1,0 +1,98 @@
+"""Synthetic UIA selection and existing server input; no real desktop clicks."""
+import base64
+from contextlib import nullcontext
+from io import BytesIO
+import unittest
+from unittest.mock import Mock,patch
+from PIL import Image
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from app import accessibility_navigation as nav, main
+from app.closed_room_target import Shell
+from app.desktop_control import DesktopError
+
+
+def png():
+    out=BytesIO()
+    Image.new("RGB",(400,640),"red").save(out,format="PNG")
+    return out.getvalue()
+
+
+class NavigationTests(unittest.TestCase):
+    def setUp(self):
+        self.shell=Shell(10,20,"5","카카오톡",400,640)
+        self.tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        self.header=[51,68,36,244,25,50020,0,1,1,0,48]
+        self.before={"bounds":[0,0,400,640],"total":58,"rows":[self.tab],"png":base64.b64encode(png()).decode()}
+        self.after={**self.before,"rows":[self.tab,self.header]}
+        self.control=Mock()
+        self.control.screenshot_png.return_value=png()
+        self.enterContext(patch.object(nav,"desktop_transaction",return_value=nullcontext()))
+        self.enterContext(patch.object(nav,"_run",return_value=b"10"))
+        self.enterContext(patch.object(nav,"shell_identity",return_value=self.shell))
+        self.enterContext(patch.object(nav,"_geometry",return_value=(0,0,400,640)))
+        self.enterContext(patch.object(nav.time,"sleep"))
+
+    def test_fresh_label_and_role_select_dynamic_center(self):
+        # 목적/방법: 번호에 의존하지 않고 정확한 탭 역할·이름·소유 창 위치를 선택해 기존 클릭 한 번 실행.
+        with patch.object(nav,"inspect",side_effect=[self.before,self.after]):
+            result=nav.navigate("chat_tab",Mock(),self.control)
+        self.assertEqual(result["state"],"navigation_verified")
+        self.control.click.assert_called_once_with(34,110)
+        self.control.press.assert_not_called()
+
+    def test_unconfirmed_after_click_never_repeats(self):
+        # 목적/방법: 화면 변화가 확인되지 않으면 재시도나 전송을 하지 않는다.
+        with patch.object(nav,"inspect",side_effect=[self.before,self.before]):
+            result=nav.navigate("chat_tab",Mock(),self.control)
+        self.assertEqual(result["state"],"navigation_unconfirmed")
+        self.control.click.assert_called_once()
+        self.control.press.assert_not_called()
+
+    def test_ambiguous_or_foreign_hit_rejected(self):
+        # 목적/방법: 동명이거나 Win32 소유 창 증거가 없으면 입력 금지.
+        duplicate=[5,*self.tab[1:]]
+        for rows in [[self.tab,duplicate],[[*self.tab[:-1],16]],[[*self.tab[:-1],49]]]:
+            with patch.object(nav,"inspect",return_value={**self.before,"rows":rows}):
+                with self.assertRaisesRegex(DesktopError,"target_unverified"):
+                    nav.navigate("chat_tab",Mock(),self.control)
+        self.control.click.assert_not_called()
+
+    def test_already_at_chat_has_no_side_effect(self):
+        # 목적/방법: 채팅 헤더가 이미 확인되면 재클릭하지 않는다.
+        with patch.object(nav,"inspect",return_value=self.after):
+            self.assertEqual(nav.navigate("chat_tab",Mock(),self.control)["state"],"already_verified")
+        self.control.click.assert_not_called()
+
+    def test_changed_frame_blocks_click(self):
+        # 목적/방법: 진단 결과와 실제 클릭 직전 픽셀이 다르면 중단.
+        changed=BytesIO()
+        Image.new("RGB",(400,640),"blue").save(changed,format="PNG")
+        self.control.screenshot_png.return_value=changed.getvalue()
+        with patch.object(nav,"inspect",return_value=self.before):
+            with self.assertRaisesRegex(DesktopError,"frame_changed"):
+                nav.navigate("chat_tab",Mock(),self.control)
+        self.control.click.assert_not_called()
+
+    def test_search_requires_confirmed_chat_header(self):
+        # 목적/방법: 친구 탭 등의 검색 버튼은 채팅 검색으로 취급하지 않는다.
+        with patch.object(nav,"inspect",return_value=self.before):
+            with self.assertRaisesRegex(DesktopError,"chat_view_unverified"):
+                nav.navigate("search_button",Mock(),self.control)
+        self.control.click.assert_not_called()
+
+    def test_auth_and_no_arbitrary_clicks(self):
+        # 목적/방법: 실제 HTTP 경로에 인증, 고정 동작 열거, 임의 좌표 거부 적용.
+        client=TestClient(main.app)
+        path="/v1/desktop/chat-send/navigation"
+        def auth(value):
+            if value!="Bearer valid":
+                raise HTTPException(401)
+        with patch.object(main,"authorize_viewer_session",side_effect=auth),patch.object(nav,"navigate",return_value={"state":"navigation_verified","action":"chat_tab"}) as call:
+            self.assertEqual(client.post(path,json={"action":"chat_tab"}).status_code,401)
+            headers={"Authorization":"Bearer valid"}
+            for body in [{"action":"chat_tab","x":1},{"action":"send"}]:
+                self.assertEqual(client.post(path,headers=headers,json=body).status_code,422)
+            call.assert_not_called()
+            self.assertEqual(client.post(path,headers=headers,json={"action":"chat_tab"}).status_code,200)
+            call.assert_called_once()

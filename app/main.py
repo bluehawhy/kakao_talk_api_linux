@@ -26,6 +26,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import accessibility_overlay as uia_overlay
+from app import accessibility_navigation as uia_navigation
 from app import chat_ocr, notice_archive, reinstall, wine_list_previews
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
@@ -1309,6 +1310,29 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
         return JSONResponse({"state":state,"delivery_verified":False}, status_code=202, headers=NO_STORE)
     except (NamedChatError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
+
+
+class NavigationCheckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["chat_tab", "search_button"]
+
+
+@app.post("/v1/desktop/chat-send/navigation")
+def check_accessibility_navigation(body: NavigationCheckRequest,
+                                   authorization: str | None = Header(default=None)):
+    """Fixed public-menu operations only; no target coordinates, rooms or messages."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        result = uia_navigation.navigate(body.action, auth)
+        print("KAKAO_UIA_NAVIGATION", result, flush=True)
+        return JSONResponse(result, headers=NO_STORE)
+    except (DesktopError, ValueError, OSError) as exc:
+        allowed={"chat_view_unverified","navigation_target_unverified","navigation_window_changed","navigation_frame_changed"}
+        code=str(exc) if str(exc) in allowed else "navigation_unavailable"
+        print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
+        return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)
 
 
 @app.get("/v1/desktop/chat-send/{request_id}")

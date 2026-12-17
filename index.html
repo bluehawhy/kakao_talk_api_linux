@@ -120,6 +120,8 @@
         <strong class="row-title">화면 보기</strong>
         <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
         <button id="uia-inspect-button" type="button" disabled>접근성 요소 비교</button>
+        <button id="uia-nav-chat" type="button" disabled>채팅 탭 이동 테스트</button>
+        <button id="uia-nav-search" type="button" disabled>검색 열기 테스트</button>
         <button id="screen-refresh-button" type="button" disabled>새로고침</button>
         <button id="fullscreen" type="button">전체화면</button>
       </div>
@@ -741,6 +743,32 @@
     refreshStatus();
     restoreSession();
     setInterval(refreshStatus, 10000);
+  </script>
+  <script>
+    (() => {
+      const chat=document.getElementById("uia-nav-chat"), search=document.getElementById("uia-nav-search");
+      let busy=false, sequence=0;
+      const sync=()=>{chat.disabled=search.disabled=!token||busy;};
+      window.addEventListener("kakao-chat-session",()=>{sequence++;busy=false;sync();});
+      const run=async(action)=>{
+        if(!token||busy) return;
+        const session=token,id=++sequence;
+        busy=true;sync();
+        ocrNotice.textContent="서버에서 접근성 요소를 다시 확인하고 이동합니다…";
+        try {
+          const result=await api("/v1/desktop/chat-send/navigation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
+          if(id!==sequence||token!==session) return;
+          ocrNotice.textContent=result.state==="navigation_verified"?"접근성으로 식별한 메뉴로 이동했습니다.":result.state==="already_verified"?"이미 원하는 화면입니다.":"클릭 후 화면 검증을 완료하지 못했습니다. 자동 재시도하지 않습니다.";
+        } catch(error) {
+          if(id!==sequence||token!==session) return;
+          ocrNotice.textContent="메뉴 이동을 확인하지 못했습니다: "+(error.code||"navigation_unavailable");
+          if(/expired|session/i.test(error.code||error.message)) expireSession();
+        } finally {if(id===sequence){busy=false;sync();}}
+      };
+      chat.addEventListener("click",()=>run("chat_tab"));
+      search.addEventListener("click",()=>run("search_button"));
+      sync();
+    })();
   </script>
   <script>
     (() => {
