@@ -9,7 +9,7 @@ import unicodedata
 from PIL import Image, ImageOps
 
 from app.closed_room_target import ClosedRoomError, NativeSearch, shell_identity, verified_new_foreground
-from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
+from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import temporary_clipboard
 from app.internal_room_target import _client_ids, _window_title
 from app.wine_list_previews import _ocr
@@ -75,12 +75,48 @@ class AutoSelfRoom:
     @staticmethod
     def header(frame):
         w,_=frame.image.size
-        rows=_ocr(frame.image,(int(w*.17),12,int(w*.52),67),psm=7)
-        for row in rows:
-            label=_text(row).strip(" ▼▾")
-            if label in {"친구","채팅"} and min(x.confidence for x in row)>=73:
-                return label, min(x.y for x in row)
+        for mode in (7,11):
+            rows=_ocr(frame.image,(int(w*.17),10,int(w*.56),77),psm=mode)
+            for row in rows:
+                label=_text(row).strip(" ▼▾")
+                if label in {"친구","채팅"} and min(x.confidence for x in row)>=68:
+                    return label, min(x.y for x in row)
         return None
+
+    @staticmethod
+    def chat_button(frame, heading_y):
+        # A visible unread counter distinguishes the second sidebar button.
+        # It narrows the point to the icon just below/left of the badge.
+        image=frame.image
+        w,_=image.size
+        top,bottom=max(70,heading_y+40),min(136,heading_y+87)
+        colored=[]
+        for y in range(top,bottom):
+            for x in range(int(w*.065),int(w*.156)):
+                r,g,b=image.getpixel((x,y))
+                if r>=204 and 35<=g<=170 and b<=112 and r-g>=62 and r-b>=90:
+                    colored.append((x,y))
+        if len(colored)>=24:
+            left=min(x for x,_ in colored)
+            cy=(min(y for _,y in colored)+max(y for _,y in colored))//2
+            point=(left-3,cy+8)
+        else:
+            point=(int(w*.086),heading_y+64)
+        if not (int(w*.047)<=point[0]<int(w*.13) and 77<=point[1]<=128):
+            raise AutoSelfError("self_chat_tab_unverified")
+        return frame.x+point[0],frame.y+point[1]
+
+    def repaint(self,shell):
+        # Wine may keep showing stale pixels after activating the chat tab.
+        # A controlled unmap/remap of this exact native main window requests
+        # a full repaint without touching a chat row or another window.
+        self.native.guard(shell)
+        _run("xdotool","windowminimize",str(shell.id),timeout=.65)
+        time.sleep(.22)
+        self.native.guard(shell,focused=False)
+        self.native.activate(shell)
+        time.sleep(.42)
+        return self.frame(shell)
 
     @staticmethod
     def search_box(frame):
@@ -158,19 +194,26 @@ class AutoSelfRoom:
             before=self.frame(shell)
             heading=self.header(before)
             if heading is None:
+                before=self.repaint(shell)
+                heading=self.header(before)
+            if heading is None:
+                print("KAKAO_AUTO_SELF phase=tab state=unrecognized_header",flush=True)
                 raise AutoSelfError("self_chat_tab_unverified")
             if heading[0]!="채팅":
-                # The second sidebar control is navigation, never a contact
-                # row. Verify the expected chat header after one attempt.
-                y=heading[1]+54
-                if not 65<=y<=113:
-                    raise AutoSelfError("self_chat_tab_unverified")
+                # One click on the verified sidebar only. Repaint if the
+                # post-click frame still looks like the preceding tab.
+                point=self.chat_button(before,heading[1])
+                authorize()
                 self.native.guard(shell)
-                self.desktop.click(before.x+int(shell.width*.082), before.y+y)
-                time.sleep(.46)
+                self.desktop.click(*point)
+                time.sleep(.54)
                 before=self.frame(shell)
                 heading=self.header(before)
                 if not heading or heading[0]!="채팅":
+                    before=self.repaint(shell)
+                    heading=self.header(before)
+                if not heading or heading[0]!="채팅":
+                    print("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed",flush=True)
                     raise AutoSelfError("self_chat_tab_unverified")
             box=self.search_box(before)
             if box is None:

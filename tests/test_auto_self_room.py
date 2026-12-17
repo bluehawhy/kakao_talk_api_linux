@@ -60,3 +60,20 @@ class AutoSelfRoomTests(unittest.TestCase):
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_result_unverified"):
                 server.open(self.NAME,authorize=Mock())
         gui.choose.assert_not_called()
+
+    def test_chat_tab_stale_frame_repaint_never_clicks_a_contact(self):
+        # 목적: 안 읽음 배지 기준 채팅 탭만 클릭하고 오래된 화면은 네이티브 화면 갱신 후 재확인.
+        # 방법: 친구-친구-채팅 순서의 합성 헤더와 흐림을 주입해 원래의 좌표와 1회만 클릭하는지 검사.
+        gui,desktop=Mock(),Mock()
+        server=a.AutoSelfRoom(desktop=desktop,native=gui)
+        image=self.frame.image.copy()
+        ImageDraw.Draw(image).ellipse((35,84,56,102),fill=(248,92,45))
+        frame=a.Frame(image,90,70)
+        with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
+                server,"frame",return_value=frame),patch.object(server,"header",side_effect=[("친구",40),("친구",40),("채팅",40)]),patch.object(
+                server,"repaint",return_value=frame) as repaint,patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"):
+            with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
+                server.open(self.NAME,authorize=Mock())
+        desktop.click.assert_called_once_with(122,171)
+        repaint.assert_called_once_with(self.shell)
+        gui.choose.assert_not_called()
