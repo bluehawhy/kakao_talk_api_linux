@@ -4,7 +4,14 @@
     "kakao-private-screen": {
       "type": "streamable-http",
       "url": "https://api.bluewaikiki.top/kakao_talk/mcp",
-      "extensions": {"com.openai": {"auth": {"type": "none"}}}
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "api_key",
+            "headerScheme": "bearer"
+          }
+        }
+      }
     }
   }
 }

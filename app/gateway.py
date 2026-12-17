@@ -51,7 +51,7 @@ def upstream_for(path: str) -> str:
     if path in {
         "v1/desktop/ocr", "v1/desktop/screenshot", "v1/desktop/click", "v1/desktop/viewer-status",
         "v1/wine/install", "v1/kakao/install",
-        "v1/desktop/dot-screen/approve", "v1/desktop/dot-screen/revoke",
+        "v1/desktop/dot-screen/token", "v1/desktop/dot-screen/revoke",
     }:
         return DESKTOP_URL
     if path.startswith("v1/desktop"):

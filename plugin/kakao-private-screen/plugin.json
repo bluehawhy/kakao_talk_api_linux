@@ -1,15 +1,23 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "kakao-private-screen",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Owner-approved read-only access to KakaoTalk virtual desktop status and a single current screen capture.",
-  "author": {"name": "Blue Waikiki"},
-  "extensions": {"com.openai": {"interface": {
-    "displayName": "카카오톡 비공개 화면",
-    "shortDescription": "승인 후 카카오톡 화면 조회",
-    "longDescription": "카카오톡 가상 데스크톱에서 승인한 뒤 최대 2시간 동안 설치 상태와 화면을 읽기 전용으로 확인합니다.",
-    "developerName": "Blue Waikiki",
-    "category": "Productivity",
-    "capabilities": ["Interactive"]
-  }}}
+  "author": {
+    "name": "Blue Waikiki"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "카카오톡 비공개 화면",
+        "shortDescription": "승인 후 카카오톡 화면 조회",
+        "longDescription": "카카오톡 웹에서 발급한 7일 토큰으로 가상 데스크톱의 설치 상태와 화면을 읽기 전용으로 확인합니다.",
+        "developerName": "Blue Waikiki",
+        "category": "Productivity",
+        "capabilities": [
+          "Interactive"
+        ]
+      }
+    }
+  }
 }

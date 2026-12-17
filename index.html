@@ -38,7 +38,7 @@
     .screen { position: relative; min-height: 360px; height: min(64vh, 720px); background: #090b10; }
     iframe { width: 100%; height: 100%; border: 0; position: absolute; inset: 0; background: #090b10; }
     .screen-message { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; gap: 9px; padding: 24px; text-align: center; color: #dbe4f5; background: #090b10; }
-    #dot-access[hidden] { display: none; }
+    #dot-access[hidden], #dot-key-box[hidden] { display: none; }
     .screen-message[hidden] { display: none; }
     #ocr-highlight { display:none; position:absolute; z-index:3; box-sizing:border-box; border:2px solid #00ffff; pointer-events:none; }
     .capture-dialog { width:min(96vw, 1280px); max-width:96vw; max-height:94vh; padding:12px; border:1px solid #47536c; border-radius:14px; background:#171c28; color:#eef2ff; }
@@ -135,12 +135,16 @@
     </section>
     <section id="dot-access" class="card tools" hidden aria-label="Dot 비공개 화면 조회">
       <h2>Dot 비공개 화면 조회</h2>
-      <p>설치 상태와 현재 화면만 최대 2시간 조회할 수 있어요. 화면의 대화와 인증 정보도 보일 수 있어요.</p>
+      <p>설치 상태와 현재 화면만 7일간 조회할 수 있어요. 새 토큰을 발급하면 기존 토큰은 즉시 무효가 됩니다.</p>
+      <p>토큰을 채팅으로 보내지 말고, 카카오톡 MCP 플러그인의 보안 연결 화면에만 입력하세요.</p>
       <div class="controls">
-        <label for="dot-request">Dot 요청 번호</label>
-        <input id="dot-request" maxlength="16" pattern="[0-9a-fA-F]{16}" autocomplete="off">
-        <button id="dot-approve" type="button">일회용 코드 발급</button>
+        <button id="dot-issue" type="button">7일 조회 토큰 발급</button>
         <button id="dot-revoke" type="button">조회 권한 즉시 끄기</button>
+      </div>
+      <div id="dot-key-box" class="controls" hidden>
+        <label for="dot-key">조회 토큰</label>
+        <input id="dot-key" type="text" readonly autocomplete="off" spellcheck="false">
+        <button id="dot-copy" type="button">토큰 복사</button>
       </div>
       <p id="dot-result" role="status" aria-live="polite"></p>
     </section>
@@ -151,37 +155,53 @@
     const apiOrigin = new URL(apiBase).origin;
     const dotPanel = document.getElementById("dot-access");
     const dotResult = document.getElementById("dot-result");
-    const dotRequest = document.getElementById("dot-request");
+    const dotKeyBox = document.getElementById("dot-key-box");
+    const dotKey = document.getElementById("dot-key");
+    const dotIssue = document.getElementById("dot-issue");
+    const dotRevoke = document.getElementById("dot-revoke");
     const dotAllowed = apiBase === "https://api.bluewaikiki.top/kakao_talk";
     let dotTimer;
+    function clearDotKey() {
+      clearTimeout(dotTimer);
+      dotKey.value = "";
+      dotKeyBox.hidden = true;
+    }
     async function dotAccess(mode) {
       const active = token;
       if (!active || !dotAllowed) return;
-      const id = dotRequest.value.trim().toLowerCase();
-      if (mode === "approve" && !/^[0-9a-f]{16}$/.test(id)) {
-        dotResult.textContent = "Dot이 알려준 요청 번호 16자리를 입력하세요.";
-        return;
-      }
-      clearTimeout(dotTimer);
+      if (mode === "token" && !window.confirm("7일 조회 토큰을 발급할까요? 기존 토큰은 무효가 됩니다.")) return;
+      dotIssue.disabled = dotRevoke.disabled = true;
+      clearDotKey();
       dotResult.textContent = "확인 중…";
       try {
-        const result = await api("/v1/desktop/dot-screen/" + mode, {
-          method:"POST", headers:{"Content-Type":"application/json"},
-          ...(mode === "approve" ? {body:JSON.stringify({request_id:id})} : {}),
-        });
+        const result = await api("/v1/desktop/dot-screen/" + mode, {method:"POST"});
         if (active !== token) return;
-        if (mode === "approve") {
-          dotResult.textContent = "Dot에만 전달할 일회용 코드: " + result.otp + " (" + result.expires_in + "초)";
-          dotTimer = setTimeout(() => { dotResult.textContent = "코드가 만료됐어요."; }, result.expires_in * 1000);
+        if (mode === "token") {
+          dotKey.value = result.token;
+          dotKeyBox.hidden = false;
+          dotResult.textContent = "복사해 플러그인 연결 화면에만 넣으세요. 이 화면에서는 1분 후 숨겨져요.";
+          dotTimer = setTimeout(clearDotKey, 60000);
         } else {
-          dotResult.textContent = "기존 화면 조회 권한과 대기 중인 요청을 모두 껐어요.";
+          dotResult.textContent = "조회 권한을 껐어요.";
         }
-      } catch (error) {
-        if (active === token) dotResult.textContent = "요청을 처리하지 못했어요. 번호와 세션 상태를 확인하세요.";
+      } catch (_) {
+        if (active === token) dotResult.textContent = "처리하지 못했어요. 세션과 서버 상태를 확인하세요.";
+      } finally {
+        dotIssue.disabled = dotRevoke.disabled = false;
       }
     }
-    document.getElementById("dot-approve").addEventListener("click", () => dotAccess("approve"));
-    document.getElementById("dot-revoke").addEventListener("click", () => dotAccess("revoke"));
+    dotIssue.addEventListener("click", () => dotAccess("token"));
+    dotRevoke.addEventListener("click", () => dotAccess("revoke"));
+    document.getElementById("dot-copy").addEventListener("click", async () => {
+      if (!dotKey.value) return;
+      try {
+        await navigator.clipboard.writeText(dotKey.value);
+        clearDotKey();
+        dotResult.textContent = "복사했어요. 플러그인 연결 화면에만 붙여 넣으세요.";
+      } catch (_) {
+        dotKey.select();
+      }
+    });
     const statusNode = document.getElementById("status");
     const message = document.getElementById("screen-message");
     const screenNode = document.getElementById("screen");
@@ -240,8 +260,8 @@
     function clearSession() {
       token = "";
       dotPanel.hidden = true;
-      dotRequest.value = dotResult.textContent = "";
-      clearTimeout(dotTimer);
+      dotResult.textContent = "";
+      clearDotKey();
       sessionStorage.removeItem("kakaoViewerToken");
       sessionStorage.removeItem("kakaoViewerExpiresAt");
       viewerLoginButton.textContent = "연결";

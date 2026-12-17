@@ -19,10 +19,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
+from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import reinstall
-from app.kakao_mcp import KakaoMcp, NO_STORE
+from app.kakao_mcp import KakaoMcp, NO_STORE, ReadCredential
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -824,12 +824,8 @@ def _dot_capture():
         raise ValueError("카카오톡 화면을 캡처하지 못했습니다.") from None
 
 
-dot_mcp = KakaoMcp(_dot_state, _dot_capture)
-
-
-class DotScreenApproval(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    request_id: str = Field(pattern=r"^[a-f0-9]{16}$")
+dot_credential = ReadCredential(Path("/data/wine/.kakao-mcp-grant-v1.json"))
+dot_mcp = KakaoMcp(_dot_state, _dot_capture, dot_credential)
 
 
 @app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
@@ -837,19 +833,22 @@ async def dot_mcp_endpoint(request: Request):
     return await dot_mcp.endpoint(request)
 
 
-@app.post("/v1/desktop/dot-screen/approve")
-def dot_screen_approve(data: DotScreenApproval, authorization: str | None = Header(default=None)):
+@app.post("/v1/desktop/dot-screen/token")
+def dot_screen_token(authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
     try:
-        return JSONResponse(dot_mcp.approve(data.request_id), headers=NO_STORE)
-    except ValueError:
-        raise HTTPException(409, detail={"code":"screen_approval_already_issued"}, headers=NO_STORE) from None
+        return JSONResponse(dot_credential.issue(), headers=NO_STORE)
+    except OSError:
+        raise HTTPException(503, detail={"code":"screen_token_storage_unavailable"}, headers=NO_STORE) from None
 
 
 @app.post("/v1/desktop/dot-screen/revoke")
 def dot_screen_revoke(authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
-    dot_mcp.revoke()
+    try:
+        dot_credential.revoke()
+    except OSError:
+        raise HTTPException(503, detail={"code":"screen_token_storage_unavailable"}, headers=NO_STORE) from None
     return JSONResponse({"revoked":True}, headers=NO_STORE)
 
 
