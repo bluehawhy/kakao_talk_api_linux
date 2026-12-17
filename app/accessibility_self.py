@@ -75,6 +75,7 @@ class AccessibilitySelf:
             if not isinstance(data, dict):
                 return
             nav = data.pop("nav", [])
+            counts = data.pop("counts", [])
             if set(data) != fields or not all(type(x) is int and -1 <= x <= 10000 for x in data.values()):
                 return
             if not isinstance(nav, list) or len(nav) > 24 or not all(
@@ -82,6 +83,10 @@ class AccessibilitySelf:
                 and row[5] <= 3 and row[6] <= 7 and row[7] <= 1 for row in nav
             ):
                 return
+            if counts:
+                if not isinstance(counts,list) or len(counts)!=6 or not all(type(x) is int and 0<=x<=256 for x in counts):
+                    return
+                data["counts"] = counts
             if nav:
                 data["nav"] = nav
             _write("KAKAO_UIA_PROBE", {**data, **correlation()})

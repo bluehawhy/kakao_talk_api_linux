@@ -49,10 +49,21 @@ struct Client {
         return GetForegroundWindow()==hwnd && owner(hwnd,current,title) &&
             current==pid && GetWindowRect(hwnd,&now) && EqualRect(&now,&bounds);
     }
+    bool owns(IUIAutomationElement *e) const {
+        int process=0;
+        if(!e) return false;
+        if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0) return DWORD(process)==pid;
+        // Some Wine proxy elements do not report their provider PID. Accept
+        // only a concrete native HWND that belongs to the same foreground root.
+        UIA_HWND native=nullptr;
+        DWORD actual=0;
+        if(FAILED(e->get_CurrentNativeWindowHandle(&native)) || !native) return false;
+        HWND win=reinterpret_cast<HWND>(native);
+        return GetAncestor(win,GA_ROOT)==hwnd && GetWindowThreadProcessId(win,&actual) && actual==pid;
+    }
     bool visible(IUIAutomationElement *e, RECT &r) const {
-        BOOL off=TRUE; int process=0;
-        return e && SUCCEEDED(e->get_CurrentProcessId(&process)) && DWORD(process)==pid &&
-            SUCCEEDED(e->get_CurrentIsOffscreen(&off)) && !off &&
+        BOOL off=TRUE;
+        return owns(e) && SUCCEEDED(e->get_CurrentIsOffscreen(&off)) && !off &&
             SUCCEEDED(e->get_CurrentBoundingRectangle(&r)) &&
             r.left>=bounds.left && r.top>=bounds.top && r.right<=bounds.right &&
             r.bottom<=bounds.bottom && r.right>r.left && r.bottom>r.top;
@@ -344,14 +355,21 @@ static int probe(const Client &c) {
     int n=count(controls.get()), emitted=0, chat_headers=0, chat_tabs=0;
     LONG width=c.bounds.right-c.bounds.left;
     int data[24][8]={};
+    int rect_ok=0, positive=0, within=0, zone=0, owned=0, typed=0;
     for(int i=0;i<n && emitted<24;i++) {
-        auto e=at(controls.get(),i); RECT r{}; CONTROLTYPEID type=0; int pid=0;
+        auto e=at(controls.get(),i); RECT r{}; CONTROLTYPEID type=0;
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
+        ++rect_ok;
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
+        if(w>0&&h>0) ++positive;
+        if(x>=0&&y>=0&&x+w<=width&&y+h<=c.bounds.bottom-c.bounds.top) ++within;
         if(x<0||y<0||w<=0||h<=0||w>width*2/3||h>100||x+w>width||
            !(y<110||(x<width/7&&y<145))) continue;
-        if(FAILED(e->get_CurrentProcessId(&pid)) || DWORD(pid)!=c.pid ||
-           FAILED(e->get_CurrentControlType(&type))) continue;
+        ++zone;
+        if(!c.owns(e.get())) continue;
+        ++owned;
+        if(FAILED(e->get_CurrentControlType(&type))) continue;
+        ++typed;
         auto name=accessible_name(e.get());
         int label=!name?0:chat_name(name.get())?1:search_name(name.get())?2:3;
         int supported=(label==1||label==2)?actions(e.get()):0;
@@ -370,8 +388,42 @@ static int probe(const Client &c) {
         std::printf("%s[%d,%d,%d,%d,%d,%d,%d,%d]",i?",":"",
           data[i][0],data[i][1],data[i][2],data[i][3],data[i][4],data[i][5],data[i][6],data[i][7]);
     }
-    std::printf("]}\n");
+    std::printf("],\"counts\":[%d,%d,%d,%d,%d,%d]}\n",rect_ok,positive,within,zone,owned,typed);
     return 0;
+}
+
+
+static Ptr<IUIAutomationElement> menu_at_point(const Client &c,int zone) {
+    const LONG w=c.bounds.right-c.bounds.left;
+    POINT p{c.bounds.left+w*(zone==1?8:74)/100,c.bounds.top+(zone==1?109:46)};
+    DWORD pid=0;
+    HWND hit=WindowFromPoint(p);
+    if(!c.guard() || !hit || GetAncestor(hit,GA_ROOT)!=c.hwnd ||
+       !GetWindowThreadProcessId(hit,&pid) || pid!=c.pid) return {};
+    IUIAutomationElement *raw=nullptr;
+    if(FAILED(c.uia->ElementFromPoint(p,&raw)) || !raw) return {};
+    auto e=Ptr<IUIAutomationElement>(raw);
+    if(!c.owns(e.get()) || !c.guard()) return {};
+    auto name=accessible_name(e.get());
+    CONTROLTYPEID t=0; BOOL enabled=FALSE;
+    if((zone==1?!chat_name(name.get()):!search_name(name.get())) ||
+       FAILED(e->get_CurrentControlType(&t)) ||
+       !(t==UIA_ButtonControlTypeId || t==UIA_TabItemControlTypeId ||
+         t==UIA_CustomControlTypeId || t==UIA_PaneControlTypeId) ||
+       FAILED(e->get_CurrentIsEnabled(&enabled)) || !enabled || !actions(e.get())) return {};
+    return e;
+}
+static bool point_action(const Client &c,int zone) {
+    auto e=menu_at_point(c,zone);
+    if(!e || !c.guard()) return false;
+    // No coordinate clicks. Invoke a specifically verified accessible
+    // control, never an arbitrary element at the calibrated point.
+    auto i=pattern<IUIAutomationInvokePattern>(e.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+    if(i) return c.guard() && SUCCEEDED(i->Invoke());
+    auto selection=pattern<IUIAutomationSelectionItemPattern>(e.get(),UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern);
+    if(selection) return c.guard() && SUCCEEDED(selection->Select());
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    return legacy && c.guard() && SUCCEEDED(legacy->DoDefaultAction());
 }
 
 static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
@@ -418,7 +470,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
         if(button) return invoke(c,button.get())?0:33;
         int examined=0;
         auto legacy=msaa_nav(c,1,examined);
-        return msaa_action(c,legacy,1)?0:33;
+        if(legacy.matches==1) return msaa_action(c,legacy,1)?0:33;
+        return point_action(c,1)?0:33;
     }
     if(!wcscmp(mode,L"search")) {
         if(!chat_view(c)) return 34;
@@ -426,7 +479,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
         auto button=named_zone(c,L"검색",2);
         if(button) return invoke(c,button.get())?0:35;
         int examined=0; auto legacy=msaa_nav(c,2,examined);
-        return msaa_action(c,legacy,2)?0:35;
+        if(legacy.matches==1) return msaa_action(c,legacy,2)?0:35;
+        return point_action(c,2)?0:35;
     }
     if(!wcscmp(mode,L"query")) {
         if(!chat_view(c)) return 34;
