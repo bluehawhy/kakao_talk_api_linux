@@ -80,17 +80,18 @@ class AutoSelfRoomTests(unittest.TestCase):
         repaint.assert_called_once_with(self.shell)
         gui.choose.assert_not_called()
 
-    def test_single_navigation_shortcut_only_after_confirmed_friend_view(self):
-        # 목적: 마우스 탭 전환 실패 후에도 검색이나 메세지 전송 대신 탭 전환 키만 한 번 사용.
-        # 방법: 오래된 친구 프레임 뒤 단축키가 채팅 헤더를 보여주는 상황을 모의.
+    def test_native_wine_click_only_after_confirmed_friend_view(self):
+        # 목적: 마우스 탭 전환 실패 후에도 검색이나 메시지 전송 대신 Wine 탭 전환 한 번만 시도.
+        # 방법: 오래된 친구 프레임 뒤 Wine 입력이 채팅 헤더를 보여주는 상황을 모의.
         gui,desktop=Mock(),Mock()
         server=a.AutoSelfRoom(desktop=desktop,native=gui)
         with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
                 server,"frame",return_value=self.frame),patch.object(server,"header",side_effect=[("친구",40),("친구",40),("친구",40),("채팅",40)]),patch.object(
-                server,"repaint",return_value=self.frame),patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"),patch.object(server,"click_chat_tab"):
+                server,"repaint",return_value=self.frame),patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"),patch.object(server,"click_chat_tab"),patch.object(server,"wine_chat_tab",return_value=True) as wine:
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
                 server.open(self.NAME,authorize=Mock())
-        desktop.press.assert_called_once_with("ctrl+Tab")
+        desktop.press.assert_not_called()
+        wine.assert_called_once()
         gui.choose.assert_not_called()
 
 
@@ -131,3 +132,14 @@ class AutoSelfRoomTests(unittest.TestCase):
         with patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_pointer_path",side_effect=[((122,173),(1,2,7)),((117,174),(1,2,4,8))]),patch.object(a,"_run",return_value=b"") as run:
             server.click_chat_tab(self.shell,frame,(122,173),Mock())
         self.assertEqual([c.args[1] for c in run.call_args_list],["mousemove","mousemove","mousedown","mouseup"])
+
+
+    def test_native_click_fails_closed_on_win32_hit_test_error(self):
+        # 목적: Wine 프로세스/창/클릭 위치가 다르면 후속 입력을 하지 않음.
+        # 방법: Wine 도우미의 hit-test 오류를 강제하고 실패 여부와 명령 인자 확인.
+        gui=Mock()
+        server=a.AutoSelfRoom(desktop=Mock(),native=gui)
+        with patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a,"_run",side_effect=a.DesktopError("wine /helper failed with exit code 12")) as cmd:
+            self.assertFalse(server.wine_chat_tab(self.shell,self.frame,(122,175),Mock()))
+        gui.guard.assert_called_once_with(self.shell)
+        cmd.assert_called_once_with("wine","/opt/kakao/kakao-chat-tab.exe","122","175","90","70","400","640",timeout=3.0)

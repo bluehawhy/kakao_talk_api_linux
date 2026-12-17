@@ -1,0 +1,62 @@
+/* Wine-side, chat-navigation-only fallback. Never types or sends a message. */
+#define _WIN32_WINNT 0x0601
+#include <windows.h>
+#include <stdlib.h>
+#include <wchar.h>
+
+static int number(const wchar_t *text, int min, int max, int *out) {
+    wchar_t *end = NULL;
+    long value = wcstol(text, &end, 10);
+    if (end == text || *end || value < min || value > max) return 0;
+    *out = (int)value;
+    return 1;
+}
+
+static int own_kakao_client(HWND window, DWORD *pid) {
+    wchar_t title[32], path[1024];
+    DWORD size = ARRAYSIZE(path);
+    if (!GetWindowTextW(window, title, ARRAYSIZE(title)) ||
+        (wcscmp(title, L"KakaoTalk") && wcscmp(title, L"\xCE74\xCE74\xC624\xD1A1"))) return 0;
+    if (!GetWindowThreadProcessId(window, pid) || !*pid) return 0;
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *pid);
+    if (!handle) return 0;
+    int ok = QueryFullProcessImageNameW(handle, 0, path, &size);
+    CloseHandle(handle);
+    if (!ok) return 0;
+    const wchar_t *base = wcsrchr(path, L'\\');
+    return base && (!_wcsicmp(base + 1, L"KakaoTalkUI.exe") ||
+                    !_wcsicmp(base + 1, L"KakaoTalk.exe"));
+}
+
+int wmain(int argc, wchar_t **argv) {
+    int x, y, sx, sy, width, height;
+    if (argc != 7 || !number(argv[1], 0, 3000, &x) || !number(argv[2], 0, 3000, &y) ||
+        !number(argv[3], 0, 3000, &sx) || !number(argv[4], 0, 3000, &sy) ||
+        !number(argv[5], 300, 500, &width) || !number(argv[6], 460, 900, &height) ||
+        (x - sx) * 100 < width * 4 || (x - sx) * 100 > width * 13 ||
+        y - sy < 77 || y - sy > 128) return 10;
+    SetProcessDPIAware();
+    POINT p = {x, y};
+    HWND foreground = GetForegroundWindow();
+    DWORD owner, child_pid;
+    RECT rect;
+    if (!foreground || !own_kakao_client(foreground, &owner) ||
+        !GetWindowRect(foreground, &rect) ||
+        abs(rect.left - sx) > 20 || abs(rect.top - sy) > 20 ||
+        abs(rect.right - rect.left - width) > 30 ||
+        abs(rect.bottom - rect.top - height) > 38) return 11;
+    HWND hit = WindowFromPoint(p);
+    if (!hit || GetAncestor(hit, GA_ROOT) != foreground ||
+        !GetWindowThreadProcessId(hit, &child_pid) || child_pid != owner ||
+        !ScreenToClient(hit, &p) || !GetClientRect(hit, &rect) || !PtInRect(&rect, p) ||
+        GetForegroundWindow() != foreground) return 12;
+
+    DWORD_PTR ignored;
+    const LPARAM coordinates = MAKELPARAM(p.x, p.y);
+    const UINT flags = SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT;
+    if (!SendMessageTimeoutW(hit, WM_LBUTTONDOWN, MK_LBUTTON, coordinates, flags, 400, &ignored)) return 13;
+    /* Release the same button on the same guarded HWND, never a new window. */
+    if (!IsWindow(hit) || !GetWindowThreadProcessId(hit, &child_pid) || child_pid != owner ||
+        !SendMessageTimeoutW(hit, WM_LBUTTONUP, 0, coordinates, flags, 400, &ignored)) return 14;
+    return 0;
+}

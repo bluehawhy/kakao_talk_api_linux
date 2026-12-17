@@ -233,6 +233,25 @@ class AutoSelfRoom:
             raise AutoSelfError("self_chat_tab_unverified")
         return frame.x+point[0],frame.y+point[1]
 
+    def wine_chat_tab(self,shell,frame,point,authorize):
+        # The X11 pointer can be on the correct surface without the Wine
+        # application acting on XTest. Deliver only a guarded tab click
+        # through the authenticated client's native Win32 message loop.
+        if _geometry(shell)[:2]!=(frame.x,frame.y):
+            raise AutoSelfError("self_chat_window_unverified")
+        authorize()
+        self.native.guard(shell)
+        try:
+            _run("wine","/opt/kakao/kakao-chat-tab.exe",*map(str,(*point,frame.x,frame.y,shell.width,shell.height)),timeout=3.0)
+        except DesktopError as exc:
+            # Only emit a fixed return code; never include raw Wine output.
+            match=re.search(r"exit code (1[0-4])$",str(exc))
+            result=match[1] if match else "unavailable"
+            print(f"KAKAO_AUTO_SELF phase=tab state=wine_input_unverified reason={result}",flush=True)
+            return False
+        print("KAKAO_AUTO_SELF phase=tab state=wine_input_delivered",flush=True)
+        return True
+
     def repaint(self,shell):
         # Wine may keep showing stale pixels after activating the chat tab.
         # A controlled unmap/remap of this exact native main window requests
@@ -340,16 +359,12 @@ class AutoSelfRoom:
                     before=self.repaint(shell)
                     heading=self.header(before)
                 if heading and heading[0]=="친구":
-                    # Try only one navigation shortcut after the confirmed
-                    # friend tab remains. This never selects a chat or sends.
-                    authorize()
-                    self.native.guard(shell)
-                    self.desktop.press("ctrl+Tab")
-                    time.sleep(.55)
-                    before=self.frame(shell)
-                    heading=self.header(before)
-                    if not heading or heading[0]!="채팅":
-                        before=self.repaint(shell)
+                    # Use a different input mechanism only on a fresh
+                    # confirmed Friends view with the same verified icon.
+                    point=self.chat_button(before,heading[1])
+                    if self.wine_chat_tab(shell,before,point,authorize):
+                        time.sleep(.55)
+                        before=self.frame(shell)
                         heading=self.header(before)
                 if not heading or heading[0]!="채팅":
                     if self.search_box(before) is None:
