@@ -67,6 +67,7 @@ class AutoSelfRoomTests(unittest.TestCase):
         gui,desktop=Mock(),Mock()
         server=a.AutoSelfRoom(desktop=desktop,native=gui)
         image=self.frame.image.copy()
+        ImageDraw.Draw(image).rectangle((28,99,34,105),fill=(140,140,140))
         ImageDraw.Draw(image).ellipse((35,84,56,102),fill=(248,92,45))
         frame=a.Frame(image,90,70)
         with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
@@ -75,7 +76,7 @@ class AutoSelfRoomTests(unittest.TestCase):
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
                 server.open(self.NAME,authorize=Mock())
         click.assert_called_once()
-        self.assertEqual(click.call_args.args[:3],(self.shell,frame,(123,175)))
+        self.assertEqual(click.call_args.args[:3],(self.shell,frame,(121,172)))
         repaint.assert_called_once_with(self.shell)
         gui.choose.assert_not_called()
 
@@ -99,9 +100,9 @@ class AutoSelfRoomTests(unittest.TestCase):
         gui,desktop=Mock(),Mock()
         server=a.AutoSelfRoom(desktop=desktop,native=gui)
         point=(122,173)
-        for y in (173,151):
-            with self.subTest(y=y),patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_run",side_effect=[b"",f"X=122\nY={y}\nSCREEN=0\n".encode(),b"",b""]) as run:
-                if y==173:
+        for y,window in ((173,4),(151,4),(173,7)):
+            with self.subTest(y=y,window=window),patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_run",side_effect=[b"",f"X=122\nY={y}\nSCREEN=0\nWINDOW={window}\n".encode(),b"",b""]) as run:
+                if (y,window)==(173,4):
                     server.click_chat_tab(self.shell,self.frame,point,Mock())
                     self.assertEqual([c.args[1] for c in run.call_args_list],["mousemove","getmouselocation","mousedown","mouseup"])
                 else:

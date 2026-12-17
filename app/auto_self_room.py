@@ -98,8 +98,11 @@ class AutoSelfRoom:
         _run("xdotool","mousemove",str(x),str(y),timeout=.85)
         time.sleep(.13)  # Let Qt receive the motion before button-down.
         state=_run("xdotool","getmouselocation","--shell",timeout=.85)
-        coordinates=tuple(int(v) for v in re.findall(rb"^[XY]=(-?\d+)$",state,re.M))
-        if coordinates!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
+        pointer={key:int(value) for key,value in re.findall(rb"^(X|Y|WINDOW)=(-?\d+)$",state,re.M)}
+        if pointer.get(b"WINDOW")!=shell.id:
+            print("KAKAO_AUTO_SELF phase=tab state=pointer_window_mismatch",flush=True)
+            raise AutoSelfError("self_chat_tab_unverified")
+        if (pointer.get(b"X"),pointer.get(b"Y"))!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
             print("KAKAO_AUTO_SELF phase=tab state=pointer_unconfirmed",flush=True)
             raise AutoSelfError("self_chat_tab_unverified")
         authorize()
@@ -109,7 +112,7 @@ class AutoSelfRoom:
             time.sleep(.095)
         finally:
             _run("xdotool","mouseup","1",timeout=.8)
-        print("KAKAO_AUTO_SELF phase=tab state=pointer_clicked",flush=True)
+        print(f"KAKAO_AUTO_SELF phase=tab state=pointer_clicked relative_x={x-gx} relative_y={y-gy}",flush=True)
 
     @staticmethod
     def header(frame):
@@ -137,9 +140,22 @@ class AutoSelfRoom:
                     colored.append((x,y))
         if len(colored)>=24:
             left=min(x for x,_ in colored)
-            # The orange badge overlays the top right of the bubble.
-            # Aim below its bottom edge, on the bubble body, not the badge.
-            point=(left-2,max(y for _,y in colored)+3)
+            badge_bottom=max(y for _,y in colored)
+            # An unread badge alone isn't the interactive target. Locate the
+            # actual gray bubble pixels just below/left of that overlay.
+            bubble=[]
+            for y in range(badge_bottom-8,badge_bottom+14):
+                for x in range(max(int(w*.047),left-15),min(int(w*.13),left+8)):
+                    r,g,b=image.getpixel((x,y))
+                    if 75<=min(r,g,b)<=183 and max(r,g,b)-min(r,g,b)<=20:
+                        bubble.append((x,y))
+            if len(bubble)<20:
+                raise AutoSelfError("self_chat_tab_unverified")
+            px=sum(x for x,_ in bubble)//len(bubble)
+            py=sum(y for _,y in bubble)//len(bubble)
+            # If the color-weighted center lands on the count, use the nearest
+            # real gray pixel rather than firing into the overlapping badge.
+            point=min(bubble,key=lambda p:(p[0]-px)**2+(p[1]-py)**2)
         else:
             point=(int(w*.086),heading_y+64)
         if not (int(w*.047)<=point[0]<int(w*.13) and 77<=point[1]<=128):
@@ -265,8 +281,9 @@ class AutoSelfRoom:
                         before=self.repaint(shell)
                         heading=self.header(before)
                 if not heading or heading[0]!="채팅":
-                    print("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed",flush=True)
-                    raise AutoSelfError("self_chat_tab_unverified")
+                    if self.search_box(before) is None:
+                        print("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed",flush=True)
+                        raise AutoSelfError("self_chat_tab_unverified")
             print("KAKAO_AUTO_SELF phase=tab state=chat_verified",flush=True)
             box=self.search_box(before)
             if box is None:
