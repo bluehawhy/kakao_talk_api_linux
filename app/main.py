@@ -35,6 +35,7 @@ from app.named_chat import Ledger as NamedChatLedger, NamedChat, NamedChatError
 from app.internal_self_test import SendUnconfirmed
 from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
+from app.web_chat_send import WebChatSend
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -896,7 +897,7 @@ class ChatObservationRequest(BaseModel):
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
     path = request.scope.get("path", "")
-    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
+    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/", "/v1/desktop/chat-send")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
                             status_code=422, headers=NO_STORE)
@@ -1229,6 +1230,38 @@ def _named_chat_error(exc) -> JSONResponse:
     if isinstance(exc, (NamedChatError, RoomTargetError, ClosedRoomError)):
         return JSONResponse({"detail": {"code": exc.code}}, status_code=exc.status, headers=NO_STORE)
     return JSONResponse({"detail": {"code": "desktop_blocked"}}, status_code=409, headers=NO_STORE)
+
+
+class WebChatSendRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID4
+    name: StrictStr = Field(min_length=1,max_length=120)
+    text: StrictStr = Field(min_length=1,max_length=512)
+
+
+_web_chat_send = WebChatSend()
+
+
+@app.post("/v1/desktop/chat-send", status_code=202)
+def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        state = _web_chat_send.run(str(body.request_id),body.name,body.text,auth)
+        return JSONResponse({"state":state,"delivery_verified":False}, status_code=202, headers=NO_STORE)
+    except (NamedChatError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.get("/v1/desktop/chat-send/{request_id}")
+def status_web_named_chat(request_id: UUID4, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    try:
+        state = _web_chat_send.status(str(request_id))
+    except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+    return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
 
 
 @app.post("/internal/v1/chat/open")

@@ -1,0 +1,109 @@
+"""Viewer-authenticated, opt-in web delivery to a verified Kakao room."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+
+from app.closed_room_target import API_SELF_CHAT_LAUNCH_DIR, ClosedRoomError, ClosedRoomLauncher
+from app.desktop_control import DesktopError, desktop_transaction
+from app.internal_draft import paste_draft
+from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
+from app.internal_self_test import SendUnconfirmed, send_confirmed_draft, verify_test_draft
+from app.named_chat import Ledger, NamedChatError
+
+
+class WebChatSend:
+    def __init__(self, *, ledger=None, launcher=None):
+        self.ledger = ledger if ledger is not None else Ledger(Path("/data/wine/.kakao-web-send-v1.sqlite3"))
+        self.launcher = launcher if launcher is not None else ClosedRoomLauncher(API_SELF_CHAT_LAUNCH_DIR)
+
+    @staticmethod
+    def _allow(name):
+        try:
+            allowed = json.loads(os.environ.get("KAKAO_WEB_SEND_ROOMS", "[]"))
+        except (TypeError, ValueError):
+            raise NamedChatError("web_send_not_configured",503) from None
+        if (not isinstance(allowed,list) or not allowed or len(allowed)>10 or
+                not all(isinstance(x,str) and x and x.isprintable() for x in allowed)):
+            raise NamedChatError("web_send_not_configured",503)
+        if name not in allowed:
+            raise NamedChatError("chat_not_allowed",403)
+
+    @staticmethod
+    def _fingerprint(name,text):
+        secret = os.environ.get("KAKAO_CONTROL_TOKEN","")
+        if len(secret)<12:
+            raise NamedChatError("web_send_not_configured",503)
+        payload = json.dumps([name,text], ensure_ascii=False, separators=(",",":")).encode()
+        return hmac.new(secret.encode(),payload,hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _visible(state):
+        if state == "dispatching":
+            return "dispatch_unknown"
+        if state == "prepared":
+            return "not_dispatched"
+        return state
+
+    def status(self, request_id):
+        row = self.ledger.read(request_id)
+        if row is None:
+            raise NamedChatError("request_not_found",404)
+        return self._visible(row[1])
+
+    def run(self,request_id,name,text,authorize):
+        if (not name or name.strip()!=name or len(name)>120 or not name.isprintable()
+                or not text.strip() or len(text)>512 or len(text.encode())>2048
+                or not all(c.isprintable() or c=="\u200d" for c in text)):
+            raise NamedChatError("invalid_chat_request",422)
+        with desktop_transaction(timeout=5):
+            authorize()
+            self._allow(name)
+            fingerprint = self._fingerprint(name,text)
+            previous = self.ledger.read(request_id)
+            if previous:
+                if not hmac.compare_digest(fingerprint,previous[0]):
+                    raise NamedChatError("request_id_payload_conflict")
+                return self._visible(previous[1])
+            self.ledger.begin(request_id,fingerprint)
+            reserved = False
+
+            def guard_send():
+                nonlocal reserved
+                authorize()
+                self._allow(name)
+                assert_unique_room(name,focus)
+                self.ledger.change(request_id,"prepared","dispatching")
+                reserved = True
+
+            try:
+                try:
+                    _unique_candidate(name)
+                except RoomTargetError as exc:
+                    if exc.code!="room_not_found":
+                        raise
+                else:
+                    # An exact display title is not proof of the recipient.
+                    # Require using a registered search result and fresh window.
+                    raise ClosedRoomError("close_self_chat_first")
+                focus=self.launcher.open(name,authorize=authorize)
+                authorize()
+                assert_unique_room(name,focus)
+                paste_draft(text,window_id=focus.window,expected_title=name)
+                verify_test_draft(focus,text)
+                send_confirmed_draft(window_id=focus.window,expected_title=name,expected_focus=focus,
+                                     before_dispatch=guard_send,expected_text=text)
+            except (DesktopError,OSError,ValueError,NamedChatError) as exc:
+                uncertain=reserved or isinstance(exc,SendUnconfirmed)
+                self.ledger.change(request_id,"dispatching" if reserved else "prepared",
+                                   "dispatch_unknown" if uncertain else "blocked")
+                if uncertain:
+                    return "dispatch_unknown"
+                if isinstance(exc,(ClosedRoomError,RoomTargetError,NamedChatError)):
+                    raise
+                raise NamedChatError("send_blocked") from None
+            self.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            return "dispatched_unconfirmed"

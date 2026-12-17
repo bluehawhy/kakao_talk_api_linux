@@ -176,6 +176,17 @@
       <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
       <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
     </section>
+    <section class="card tools" aria-labelledby="web-chat-send-title">
+      <h2 id="web-chat-send-title">카카오톡 메시지 전송</h2>
+      <form id="web-chat-send-form" class="controls">
+        <label>채팅방 <input id="web-chat-send-room" name="room" maxlength="120" autocomplete="off" required disabled></label>
+        <label>메시지 <input id="web-chat-send-text" name="message" maxlength="512" autocomplete="off" required disabled></label>
+        <button id="web-chat-send-button" type="submit" disabled>전송</button>
+        <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
+      </form>
+      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 등록된 방 이름과 서버 검색 결과가 일치해야 전송합니다.</p>
+      <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
+    </section>
     <section class="card tools" aria-labelledby="api-self-status-title">
       <div class="tools-header">
         <h2 id="api-self-status-title">나와의 채팅 API 검수</h2>
@@ -1274,6 +1285,93 @@
         }
       });
       reset();
+    })();
+    (() => {
+      const el = (id) => document.getElementById("web-chat-send-" + id);
+      const form = el("form"), room = el("room"), body = el("text"), send = el("button"),
+            check = el("status-button"), line = el("status");
+      const key = "kakao-web-send-pending-v1";
+      const get = () => { try { return sessionStorage.getItem(key); } catch { return null; } };
+      let request = get(), busy = false, version = 0;
+      const remember = (v) => {
+        request = v;
+        try { if (v) sessionStorage.setItem(key,v); else sessionStorage.removeItem(key); } catch {}
+      };
+      const sync = () => {
+        room.disabled = body.disabled = send.disabled = !token || busy || !!request;
+        check.hidden = !request;
+        check.disabled = !token || busy;
+      };
+      const confirmation = (data) => {
+        const final = data.state === "dispatched_unconfirmed" || data.state === "blocked";
+        if (final) remember(null);
+        if (data.state === "dispatched_unconfirmed") body.value = "";
+        line.textContent = ({
+          dispatched_unconfirmed: "서버가 전송 동작을 한 번 실행했어요. 카카오톡에서 수신을 확인해 주세요.",
+          blocked: "서버가 방 또는 메시지를 확인하지 못해 보내지 않았어요.",
+          dispatch_unknown: "전송 여부를 확인하지 못했어요. 중복 방지를 위해 카카오톡에서 먼저 확인해 주세요.",
+          not_dispatched: "아직 전송 완료가 확인되지 않았어요. 잠시 후 결과를 다시 확인해 주세요.",
+        })[data.state] || "전송 결과를 확인하지 못했어요.";
+      };
+      window.addEventListener("kakao-chat-session", () => {
+        version++; busy = false; room.value = body.value = ""; line.textContent = ""; sync();
+      });
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!token || busy || request || !form.reportValidity()) return;
+        const name = room.value, text = body.value;
+        if (!name.trim() || name.trim() !== name || !text.trim()) {
+          line.textContent = "정확한 채팅방 이름과 보낼 메시지를 입력하세요.";
+          return;
+        }
+        const attempt = ++version;
+        remember(crypto.randomUUID());
+        busy = true; sync();
+        line.textContent = "서버에서 채팅방과 메시지를 확인하는 중이에요.";
+        try {
+          const data = await api("/v1/desktop/chat-send", {
+            method:"POST", headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({request_id:request,name,text})
+          });
+          if (attempt === version) confirmation(data);
+        } catch(error) {
+          if (attempt !== version) return;
+          const stops = {
+            chat_not_allowed: "서버에 전송 대상으로 등록되지 않은 채팅방이에요.",
+            closed_room_not_enrolled: "서버에 검증된 채팅방 검색 정보가 없어 보내지 않았어요.",
+            close_self_chat_first: "이미 열린 대화창이 있어 보내지 않았어요. 닫힌 방에서 정확한 대상 확인이 필요해요.",
+            room_ambiguous: "같은 이름의 후보가 여러 개라 보내지 않았어요.",
+            search_text_unverified: "검색어를 확인하지 못해 보내지 않았어요.",
+            search_copy_unavailable: "검색어를 읽지 못해 보내지 않았어요.",
+            search_control_unverified: "채팅 검색칸을 확인하지 못해 보내지 않았어요.",
+            search_results_changed: "검색 결과가 등록한 화면과 달라 보내지 않았어요.",
+            search_client_changed: "카카오톡 창이 달라져 보내지 않았어요.",
+            closed_room_open_unconfirmed: "정확한 채팅방이 열렸는지 확인되지 않아 보내지 않았어요.",
+            send_blocked: "메시지 입력 결과가 정확히 확인되지 않아 보내지 않았어요.",
+            web_send_not_configured: "서버에서 웹 메시지 전송을 설정하지 않았어요.",
+            invalid_chat_request: "채팅방 이름과 메시지 형식을 확인해 주세요.",
+          };
+          if (Object.hasOwn(stops,error.code)) { remember(null); line.textContent=stops[error.code]; }
+          else if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
+          else line.textContent="결과가 불확실해요. 다시 보내지 말고 전송 결과를 조회해 주세요.";
+        } finally { if(attempt===version){busy=false;sync();} }
+      });
+      check.addEventListener("click",async () => {
+        if (!token || busy || !request) return;
+        const attempt=++version;
+        busy=true;sync();
+        try {
+          const data=await api("/v1/desktop/chat-send/" + encodeURIComponent(request));
+          if(attempt===version)confirmation(data);
+        } catch(error) {
+          if(attempt!==version)return;
+          if(error.code==="request_not_found"){
+            line.textContent="서버에서 요청 기록을 찾지 못했어요. 카카오톡에서 먼저 확인해 주세요.";
+          } else if(["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
+          else line.textContent="전송 결과를 가져오지 못했어요. 다시 보내지 마세요.";
+        } finally { if(attempt===version){busy=false;sync();} }
+      });
+      sync();
     })();
   </script>
 </body>
