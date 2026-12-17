@@ -186,7 +186,8 @@ async def start_notice_archive():
     if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1":
         _notice_task = asyncio.create_task(notice_archive.collect(_notice_config(), _notice_db))
         if os.environ.get("KAKAO_NOTICE_WATCH_ENABLED") == "1":
-            _notice_watch = notice_archive.DetectionWatch()
+            _notice_watch = notice_archive.DetectionWatch(
+                diagnostic=notice_archive.popup_diagnostics, path=notice_archive._DIAG_FILE)
             _notice_watch_task = asyncio.create_task(_notice_watch.run())
 
 

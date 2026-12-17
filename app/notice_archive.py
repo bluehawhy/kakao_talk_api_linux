@@ -9,6 +9,7 @@ import os
 import re
 import sqlite3
 import stat
+import tempfile
 import time
 from pathlib import Path
 
@@ -309,21 +310,145 @@ async def collect(config, archive):
         await asyncio.sleep(.65 if worker else 60)
 
 
+_POPUP_GEOMETRY = re.compile(r"^ {5,16}(0x[0-9a-f]+) .*? (\d+)x(\d+)[+-]\d+[+-]\d+", re.M)
+_POPUP_OWNER = re.compile(r"^_NET_WM_PID\(CARDINAL\) = ([1-9][0-9]*)$", re.M)
+_POPUP_TYPE = re.compile(r"^_NET_WM_WINDOW_TYPE\(ATOM\) = ([A-Z0-9_ ,]+)$", re.M)
+_POPUP_UID_CLASSES = {"kakaotalk", "kakaotalk.exe", "kakaotalkui", "kakaotalkui.exe"}
+_DIAG_STATUS = {"verified", "wine_type_missing", "wine_type_other", "owner_unverified", "native_gate_rejected"}
+_DIAG_FILE = DIRECTORY / "watch-diagnostics.json"
+
+
+def popup_diagnostics():
+    """Classify small visible Wine windows without saving a title or pixels."""
+    if not _LOCAL_DISPLAY.fullmatch(os.environ.get("DISPLAY","")):
+        return []
+    tree = _run("xwininfo", "-root", "-tree", timeout=.65).decode("utf-8", errors="replace")
+    if len(tree) > 240_000:
+        return []
+    results = []
+    deadline = time.monotonic() + .8
+    seen = set()
+    for xid, w, h in _POPUP_GEOMETRY.findall(tree):
+        if time.monotonic() >= deadline or len(seen) >= 16:
+            break
+        if not (112 <= int(w) <= 560 and 18 <= int(h) <= 220) or xid in seen:
+            continue
+        seen.add(xid)
+        try:
+            props = _run("xprop","-id",xid,"WM_CLASS","_NET_WM_PID","_NET_WM_WINDOW_TYPE",timeout=.2).decode()
+            pid = _POPUP_OWNER.search(props)
+            cls = re.search(r'^WM_CLASS\(STRING\) = "([^"\\]+)", "([^"\\]+)"$', props, re.M)
+            kind = _POPUP_TYPE.search(props)
+            if not pid and not (cls and any(label.casefold() in _POPUP_UID_CLASSES for label in cls.groups())):
+                continue
+            if pid:
+                try:
+                    _proc_identity(int(pid[1]))
+                except (DesktopError, OSError, ValueError, IndexError):
+                    continue
+            details = _run("xwininfo","-id",xid,timeout=.2).decode("ascii",errors="replace")
+            if not re.search(r"^\s*Map State: IsViewable\s*$",details,re.M):
+                continue
+            override = bool(re.search(r"^\s*Override Redirect State: yes\s*$",details,re.M|re.I))
+            if not pid:
+                reason = "owner_unverified"
+            elif not kind:
+                reason = "wine_type_missing"
+            elif kind[1] != "_NET_WM_WINDOW_TYPE_NOTIFICATION":
+                reason = "wine_type_other"
+            else:
+                # This path must not turn a candidate into a verified
+                # notification. The existing native probe owns that decision.
+                reason = "native_gate_rejected"
+            results.append({"reason":reason,"size":[int(w),int(h)],"override_redirect":override,
+                            "owned":bool(pid)})
+        except (DesktopError, OSError, ValueError, UnicodeError):
+            continue
+    return results[:6]
+
+
+def _diag_read(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as source:
+            st = os.fstat(source.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                    or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size > 4096):
+                return None
+            item = json.load(source)
+        if (type(item) is not dict or type(item.get("at")) is not int
+                or not 0 <= time.time() - item["at"] <= RETENTION
+                or type(item.get("candidates")) is not list):
+            return None
+        rows = []
+        for row in item["candidates"][:6]:
+            if not isinstance(row,dict):
+                continue
+            size = row.get("size")
+            if (row.get("reason") in _DIAG_STATUS and isinstance(size,list)
+                    and len(size) == 2 and all(type(v) is int and 0 < v <= 600 for v in size)):
+                rows.append({"reason":row["reason"],"size":size,
+                             "owned":row.get("owned") is True,"override_redirect":row.get("override_redirect") is True})
+        return {"at":item["at"],"candidates":rows}
+    except (OSError,TypeError,ValueError):
+        return None
+
+
+def _diag_write(path, safe):
+    parent = path.parent
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    st = parent.lstat()
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700):
+        raise OSError("invalid diagnostic directory")
+    name = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w",dir=parent,delete=False) as stream:
+            name = stream.name
+            json.dump(safe,stream,separators=(",",":"))
+        os.replace(name,path)
+    finally:
+        if name:
+            Path(name).unlink(missing_ok=True)
+
+
 class DetectionWatch:
-    """Monitor real notification-window metadata without reading pixels or saving text."""
-    def __init__(self, scanner=probe_native_windows, clock=time.time):
+    """Monitor window metadata; never capture pixels or persist titles."""
+    def __init__(self, scanner=probe_native_windows, clock=time.time, *, diagnostic=None, path=None):
         self.scanner, self.clock = scanner, clock
+        self.diagnostic, self.path = diagnostic, path
         self.last = None
+        self.last_diagnostic = _diag_read(path) if path is not None else None
+        self.next_diagnostic = 0
+        self.last_written = 0
 
     def scan(self):
         with desktop_transaction(timeout=.15):
             profiles = self.scanner()
+        now = int(self.clock())
         if profiles:
-            self.last = (int(self.clock()), profiles[:4])
+            self.last = (now, profiles[:4])
+        if self.diagnostic is None or now < self.next_diagnostic:
+            return
+        self.next_diagnostic = now + 2
+        rows = self.diagnostic()
+        if profiles:
+            rows = [{"reason":"verified","size":p["size"],"override_redirect":False,"owned":True}
+                    for p in profiles[:4]] + rows
+        if not rows:
+            return
+        rows = rows[:6]
+        prior = self.last_diagnostic
+        self.last_diagnostic = {"at":now,"candidates":rows}
+        if self.path is not None and (not prior or prior["candidates"] != rows or now-self.last_written >= 30):
+            _diag_write(self.path,self.last_diagnostic)
+            self.last_written = now
 
     def status(self):
         last = self.last
-        return {"last_observed_at": last[0] if last else None, "profiles": last[1] if last else []}
+        result = {"last_observed_at": last[0] if last else None, "profiles": last[1] if last else []}
+        if self.diagnostic is not None:
+            result["diagnostic"] = self.last_diagnostic
+        return result
 
     async def run(self):
         while True:

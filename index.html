@@ -1165,6 +1165,25 @@
                 ? "상시 감지 중 · 아직 확인된 알림이 없어요. 메시지 저장은 꺼져 있어요."
                 : "서버에서 알림 수집이 꺼져 있어요.";
             }
+            const diag = result.watch?.diagnostic;
+            if (Array.isArray(diag?.candidates) && diag.candidates.length) {
+              const labels = {
+                verified: "알림으로 확인된 창",
+                wine_type_missing: "카카오톡 소유 창 · 알림 유형 없음",
+                wine_type_other: "카카오톡 소유 창 · 다른 유형",
+                owner_unverified: "소유 프로세스를 확인하지 못한 창",
+                native_gate_rejected: "알림 유형이지만 기존 검증을 통과하지 못한 창",
+              };
+              const date = new Intl.DateTimeFormat("ko-KR",{dateStyle:"short",timeStyle:"medium",timeZone:"Asia/Seoul"});
+              if (Number.isFinite(diag.at)) state.textContent += " 창 진단: " + date.format(new Date(diag.at * 1000)) + " (한국시간).";
+              for (const row of diag.candidates.slice(0,6)) {
+                if (!Object.hasOwn(labels,row?.reason) || !Array.isArray(row.size)
+                    || row.size.length !== 2 || !row.size.every(Number.isInteger)) continue;
+                const item = document.createElement("li");
+                item.textContent = labels[row.reason] + " · " + row.size.join("×");
+                list.append(item);
+              }
+            }
             return;
           }
           for (const row of (Array.isArray(result.items) ? result.items.slice(0,30) : [])) {

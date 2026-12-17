@@ -182,3 +182,34 @@ class NoticeArchiveTests(unittest.TestCase):
             self.assertEqual(response.headers["cache-control"],"no-store")
             capture.assert_not_called()
             self.assertEqual(db.mock_calls,[])
+
+    def test_untyped_wine_popup_diagnostic_is_not_a_stored_message(self):
+        # 목적: 기존 알림 유형이 없는 Wine 창도 원인만 확인하고, 이름·본문은 읽거나 기록하지 않음.
+        # 방법: 합성 X11 창 두 개 중 확인된 카카오 프로세스만 진단 레코드에 남는지 검사.
+        tree=b'     0xb "fixture title": () 170x34+5+12 +5+12\n     0xc "other": () 150x24+0+0 +0+0\n'
+        def out(*args,**kwargs):
+            if args[:3]==("xwininfo","-root","-tree"):
+                return tree
+            if args[0]=="xprop":
+                return b'_NET_WM_PID(CARDINAL) = 19\n' if args[2]=="0xb" else b'_NET_WM_PID(CARDINAL) = 20\n'
+            if args[:3]==("xwininfo","-id","0xb"):
+                return b'  Map State: IsViewable\n  Override Redirect State: yes\n'
+            raise AssertionError("unexpected X11 call")
+        def owner(pid):
+            if pid!=19:
+                raise n.DesktopError("not Kakao")
+            return "5"
+        with patch.dict(n.os.environ,{"DISPLAY":":99"}), patch.object(n,"_run",side_effect=out),patch.object(n,"_proc_identity",side_effect=owner):
+            rows=n.popup_diagnostics()
+        self.assertEqual(rows,[{"reason":"wine_type_missing","size":[170,34],"override_redirect":True,"owned":True}])
+        with tempfile.TemporaryDirectory() as directory:
+            path=Path(directory)/"private"/"watch.json"
+            with patch.object(n,"desktop_transaction",return_value=nullcontext()),patch.object(n,"capture") as capture:
+                watch=n.DetectionWatch(lambda:[],diagnostic=lambda:rows,path=path)
+                watch.scan()
+                self.assertIsNone(watch.status()["last_observed_at"])
+                capture.assert_not_called()
+            self.assertEqual(path.stat().st_mode & 0o777,0o600)
+            self.assertNotIn("fixture title",path.read_text())
+            reused=n.DetectionWatch(lambda:[],diagnostic=lambda:[],path=path)
+            self.assertEqual(reused.status()["diagnostic"]["candidates"],rows)
