@@ -68,7 +68,21 @@ def _search_edit(data):
 def visually_empty_search(data):
     x,y,w,h=data["bounds"]
     image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
-    return bool(AutoSelfRoom.search_box(Frame(image,x,y)))
+    edits=_search_edits(data)
+    if len(edits)!=1:
+        return False
+    row=edits[0]
+    if row[10]&1024:
+        return False
+    if row[10]&512:
+        return True
+    # The accessible input's own rectangle is more precise than the old
+    # hard-coded OCR region. Verify the public placeholder only; never choose
+    # the target from OCR or output any OCR text.
+    left,top,width,height=row[1:5]
+    area=(max(0,left-2),max(0,top-5),min(w,left+width+2),min(h,top+height+5))
+    label,_=AutoSelfRoom._search_label(Frame(image,x,y),area)
+    return label in {"채팅방참여자검색","채팅방참여자","참여자검색"} or bool(AutoSelfRoom.search_box(Frame(image,x,y)))
 
 
 def _refresh_search(data,shell,authorize,control):
@@ -197,7 +211,7 @@ def navigate(action, authorize, control=None):
                 raise NavigationError("self_search_not_configured")
             # Only the rendered empty search field can be used. The selected
             # coordinates come solely from the unique UIA Edit, never OCR.
-            if not AutoSelfRoom.search_box(Frame(current,x,y)):
+            if not visually_empty_search(before):
                 raise NavigationError("search_empty_unverified")
             authorize()
             if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:

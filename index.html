@@ -818,7 +818,7 @@
           pick.addEventListener("click",()=>{selected=selected===id?null:id;draw();});
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
-          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":""].filter(Boolean).join("/");
+          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":""].filter(Boolean).join("/");
           for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",flagsText||"미확인"]) {
             const cell=document.createElement("td");cell.textContent=value;tr.append(cell);
           }

@@ -79,6 +79,15 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaisesRegex(DesktopError,"window_changed"):
             overlay.inspect(Mock(),self.control)
 
+    def test_value_classification_only_for_edit_no_raw_text(self):
+        # 목적/방법: 값 존재 여부만 Edit에 허용하며 서로 모순되는 플래그는 거부한다.
+        edit=[1,100,80,200,26,50004,0,1,0,0,48|512]
+        data={**self.data,"rows":[edit]}
+        self.assertEqual(overlay.parse(json.dumps(data).encode()),data)
+        edit[-1]=48|512|1024
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(data).encode())
+
     def test_parser_rejects_text_and_duplicate_or_outside_geometry(self):
         # 목적/방법: 개인 텍스트, 중복 번호, 크기 범위를 벗어난 네이티브 응답을 거부한다.
         for value in [

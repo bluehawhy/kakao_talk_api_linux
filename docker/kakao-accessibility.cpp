@@ -455,6 +455,14 @@ static int inspect(const Client &c) {
                 auto name=accessible_name(e.get());
                 label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
                 supported=actions(e.get());
+            } else {
+                // Property access can work without an actionable ValuePattern.
+                // Only report empty/nonempty, never the value itself. Ignore
+                // provider defaults so unsupported is never mistaken for empty.
+                VARIANT v; VariantInit(&v);
+                if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&v)) &&
+                   V_VT(&v)==VT_BSTR) flags|=SysStringLen(V_BSTR(&v))?1024:512;
+                VariantClear(&v);
             }
             POINT point{r.left+w/2,r.top+h/2};
             HWND hit=WindowFromPoint(point);
