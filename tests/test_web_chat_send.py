@@ -1,4 +1,6 @@
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, redirect_stdout
+from io import StringIO
+import json
 from unittest.mock import Mock, patch
 from pathlib import Path
 import tempfile
@@ -11,7 +13,7 @@ from PIL import Image
 
 from app import auto_self_room as auto, gateway, main, web_chat_send as web
 from app.closed_room_target import ClosedRoomError, Shell
-from app.desktop_control import DesktopError
+from app.desktop_control import DesktopCommandError
 from app.internal_draft import Focus
 from app.internal_room_target import RoomTargetError
 from app.internal_self_test import SendUnconfirmed
@@ -106,7 +108,7 @@ class WebChatSendTests(unittest.TestCase):
                 self.assertEqual(args[-2:], ("verify", name))
                 code = next(remaining)
                 if code is not None:
-                    raise DesktopError(f"read failed with exit code {code}")
+                    raise DesktopCommandError("synthetic return code", kind="exit", returncode=code)
             else:
                 self.assertEqual(args, ("xdotool", "mousemove", "247", "201"))
             return b""
@@ -122,6 +124,7 @@ class WebChatSendTests(unittest.TestCase):
         req = {"request_id": str(uuid4()), "name": name, "text": self.TEXT}
         route = "/v1/desktop/chat-send"
         with ExitStack() as stack:
+            trace = stack.enter_context(redirect_stdout(StringIO()))
             def mock(obj, attr, **kw):
                 return stack.enter_context(patch.object(obj, attr, **kw))
 
@@ -152,6 +155,24 @@ class WebChatSendTests(unittest.TestCase):
             first = client.post(route, json=req, headers=headers)
             replay = client.post(route, json=req, headers=headers)
             status = client.get(f"{route}/{req['request_id']}", headers=headers)
+
+        # The same production entry point must log only categories.
+        output = trace.getvalue()
+        for private in (name, self.TEXT, req["request_id"], "Bearer fixture"):
+            self.assertNotIn(private, output)
+        steps = [json.loads(row.removeprefix("KAKAO_OP ")) for row in output.splitlines()
+                 if row.startswith("KAKAO_OP ")]
+        send_events = [row["event"] for row in steps if row["step"] == "send"]
+        self.assertEqual(send_events.count("request_replay"), 1)
+        if error:
+            self.assertIn("blocked_before_dispatch", send_events)
+            self.assertNotIn("dispatch_reserved", send_events)
+        else:
+            self.assertEqual(send_events, [
+                "started", "target_search", "auto_search", "target_verified",
+                "draft_paste_requested", "draft_verified", "dispatch_reserved",
+                "dispatched_unconfirmed", "started", "request_replay",
+            ])
 
         state = "blocked" if error else "dispatched_unconfirmed"
         result = {"state": state, "delivery_verified": False}

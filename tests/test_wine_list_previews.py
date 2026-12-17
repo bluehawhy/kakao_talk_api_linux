@@ -1,4 +1,6 @@
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -7,6 +9,7 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 from app import wine_list_previews as w, notice_archive as n
 from app.screen_ocr import Word
+from app.operation_log import Reason
 
 
 class WinePreviewTest(unittest.TestCase):
@@ -22,14 +25,14 @@ class WinePreviewTest(unittest.TestCase):
         img=Image.new("RGB",(400,640),"white")
         ocr=[self.box(self.label,150),self.box("합성 미리보기",171)]
         with patch.object(w,"_ocr",side_effect=[[self.box("채팅",30)],ocr]):
-            self.assertIsNone(w.list_preview(img,self.label))
+            self.assertIsNone(w.list_preview(img,self.label).value)
         ImageDraw.Draw(img).ellipse((369,165,384,181),fill=(248,98,42))
         with patch.object(w,"_ocr",side_effect=[[self.box("채팅",30)],ocr]):
-            self.assertEqual(w.list_preview(img,self.label),"합성 미리보기")
+            self.assertEqual(w.list_preview(img,self.label).value,"합성 미리보기")
         with patch.object(w,"_ocr",return_value=[self.box("친구",30)]):
-            self.assertIsNone(w.list_preview(img,self.label))
+            self.assertIsNone(w.list_preview(img,self.label).value)
         with patch.object(w,"_ocr",side_effect=[[self.box("채팅",30)],ocr+[self.box(self.label,320)]]):
-            self.assertIsNone(w.list_preview(img,self.label))
+            self.assertIsNone(w.list_preview(img,self.label).value)
 
     def test_matching_stable_banner_and_list_are_saved_no_input(self):
         # 목적: 같은 제목의 안정적 안 읽은 미리보기만 보존하고 중복 저장하지 않음.
@@ -37,8 +40,8 @@ class WinePreviewTest(unittest.TestCase):
         shot=Image.new("RGB",(200,40),"white")
         png=Image.new("RGB",(400,640),"white")
         watch=w.PreviewWatch(Mock(),banner=Mock(return_value=(self.window,shot)),
-                             chat_list=Mock(return_value=png),read_banner=Mock(return_value=(self.label,"1")),
-                             read_list=Mock(return_value="합성 미리보기"),clock=lambda:100)
+                             chat_list=Mock(return_value=png),read_banner=Mock(return_value=w.Observation((self.label,"1"))),
+                             read_list=Mock(return_value=w.Observation("합성 미리보기")),clock=lambda:100)
         watch.archive.same_latest.return_value=False
         watch.tick()
         watch.tick()
@@ -52,12 +55,12 @@ class WinePreviewTest(unittest.TestCase):
         shot=Image.new("RGB",(200,40),"white")
         base=Mock(return_value=Image.new("RGB",(400,640)))
         watch=w.PreviewWatch(Mock(),banner=Mock(return_value=(self.window,shot)),chat_list=base,
-                             read_banner=lambda _: (self.label,"1"),read_list=Mock(side_effect=["old","new"]))
+                             read_banner=lambda _: w.Observation((self.label,"1")),read_list=Mock(side_effect=[w.Observation("old"),w.Observation("new")]))
         watch.tick()
         watch.archive.put.assert_not_called()
         replace=w.Candidate(43,9,"100",(200,40),540,760)
         watch=w.PreviewWatch(Mock(),banner=Mock(side_effect=[(self.window,shot),(replace,shot)]),chat_list=base,
-                             read_banner=lambda _: (self.label,"1"),read_list=lambda *_:"preview")
+                             read_banner=lambda _: w.Observation((self.label,"1")),read_list=lambda *_:w.Observation("preview"))
         watch.tick()
         watch.archive.put.assert_not_called()
         self.assertEqual(watch.status()["state"],"banner_changed")
@@ -95,8 +98,56 @@ class WinePreviewTest(unittest.TestCase):
         img=Image.new("RGB",(200,40),"white")
         ImageDraw.Draw(img).ellipse((175,10,192,28),fill=(245,98,42))
         with patch.object(w,"_ocr",return_value=[self.box(self.label,10,44)]) as ocr:
-            self.assertEqual(w.banner_text(img),(self.label,"badge"))
+            self.assertEqual(w.banner_text(img).value,(self.label,"badge"))
             ocr.assert_called_once()
         with patch.object(w,"_ocr") as ocr:
-            self.assertIsNone(w.banner_text(Image.new("RGB",(200,40),"white")))
+            self.assertEqual(w.banner_text(Image.new("RGB",(200,40),"white")).reason, Reason.NOTICE_BANNER_BADGE)
             ocr.assert_not_called()
+
+    def test_list_rejection_reasons_are_distinct_without_changing_thresholds(self):
+        # 목적: 직전 운영 로그에서 하나로 표시된 채팅 탭·방 이름·미리보기·배지 실패를 구분.
+        # 방법: 실제 OCR 대신 픽셀·단어·신뢰도를 합성해 각 탈락 사유를 검증.
+        image = Image.new("RGB", (400, 640), "white")
+        hi = self.box(self.label, 150)
+        low = [Word(self.label, 79, 120, 150, 65, 11)]
+        preview = self.box("합성 미리보기", 171)
+        low_preview = [Word("합성 미리보기", 69, 120, 171, 65, 11)]
+        fixtures = (
+            ("친구", [], Reason.NOTICE_LIST_HEADER),
+            ("채팅", [], Reason.NOTICE_ROOM_MISSING),
+            ("채팅", [low], Reason.NOTICE_ROOM_CONFIDENCE),
+            ("채팅", [hi, self.box(self.label, 290)], Reason.NOTICE_ROOM_AMBIGUOUS),
+            ("채팅", [hi], Reason.NOTICE_PREVIEW_MISSING),
+            ("채팅", [hi, self.box("합성 미리보기", 202)], Reason.NOTICE_PREVIEW_LAYOUT),
+            ("채팅", [hi, low_preview], Reason.NOTICE_PREVIEW_CONFIDENCE),
+            ("채팅", [hi, preview], Reason.NOTICE_LIST_BADGE),
+        )
+        for tab, rows, reason in fixtures:
+            with self.subTest(reason=reason), patch.object(
+                w, "_ocr", side_effect=[[self.box(tab, 30)], rows]
+            ):
+                observation = w.list_preview(image, self.label)
+                self.assertEqual((observation.value, observation.reason), (None, reason))
+
+    def test_safe_reason_remains_after_banner_disappears_and_no_repeat_spam(self):
+        # 목적: 방 이름과 메시지 없이 실패 단계를 남기고 배너가 사라져도 최근 실패를 조회.
+        # 방법: 10초 간격으로 같은 배너를 두 번 관측한 뒤 빈 화면을 주입.
+        now = [100]
+        shot = Image.new("RGB", (200, 40), "white")
+        watch = w.PreviewWatch(
+            Mock(), banner=Mock(side_effect=[(self.window,shot), (self.window,shot), None]),
+            chat_list=Mock(return_value=None), read_banner=Mock(return_value=w.Observation((self.label,"badge"))),
+            clock=lambda: now[0],
+        )
+        out = StringIO()
+        with redirect_stdout(out):
+            watch.tick()
+            now[0] = 110
+            watch.tick()
+            watch.tick()
+        self.assertEqual(watch.status()["last_rejected"], {"reason":"chat_list_unavailable", "at":110})
+        self.assertEqual(watch.status()["state"], "waiting_banner")
+        watch.archive.put.assert_not_called()
+        self.assertNotIn(self.label,out.getvalue())
+        self.assertEqual([json.loads(row.removeprefix("KAKAO_OP ")) for row in out.getvalue().splitlines()],
+                         [{"step":"notice","event":"rejected","reason":"chat_list_unavailable"}])

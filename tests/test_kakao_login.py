@@ -2,6 +2,7 @@
 
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
+import json
 import unittest
 from unittest.mock import MagicMock, call, patch
 
@@ -81,8 +82,13 @@ class KakaoLoginTests(unittest.TestCase):
             call(self.payload["username"]), call(self.payload["password"]), call(""),
         ])
         self.desktop.click_named_button.assert_called_once()
-        for value in self.payload.values():
+        for value in (*self.payload.values(), self.headers["Authorization"]):
             self.assertNotIn(value, trace.getvalue() + response.text)
+        logs = [json.loads(row.removeprefix("KAKAO_OP ")) for row in trace.getvalue().splitlines()
+                if row.startswith("KAKAO_OP ")]
+        self.assertEqual([row["event"] for row in logs if row["step"] == "login"],
+                         ["started", "window_verified", "account_paste_requested",
+                          "password_paste_requested", "button_dispatched"])
         with (
             patch.object(main, "runtime_state", return_value="process_running"),
             patch.object(main, "install_progress", return_value={"client_ready": True}),
@@ -94,8 +100,11 @@ class KakaoLoginTests(unittest.TestCase):
         # 목적: 최종 버튼을 누르지 못해도 임시 클립보드를 비우고 성공을 반환하지 않습니다.
         # 방법: OCR에서 로그인 버튼을 찾지 못한 상황을 모의해 POST 응답과 청소를 확인합니다.
         self.desktop.click_named_button.side_effect = DesktopError("fixture: login control not found")
-        with redirect_stdout(StringIO()):
+        with redirect_stdout(StringIO()) as trace:
             response = self.client.post("/v1/session/login", json=self.payload, headers=self.headers)
+        self.assertIn('"event":"input_failed"', trace.getvalue())
+        self.assertNotIn("fixture: login control not found", trace.getvalue())
+        self.assertNotIn('"event":"button_dispatched"', trace.getvalue())
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["detail"]["code"], "kakao_login_input_failed")
         self.assertEqual(self.desktop.set_clipboard.call_args, call(""))

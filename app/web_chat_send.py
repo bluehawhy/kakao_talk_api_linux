@@ -14,6 +14,7 @@ from app.internal_draft import paste_draft
 from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
 from app.internal_self_test import SendUnconfirmed, send_confirmed_draft, verify_test_draft
 from app.named_chat import Ledger, NamedChatError
+from app.operation_log import Event, Reason, Step, emit
 
 
 class WebChatSend:
@@ -60,28 +61,41 @@ class WebChatSend:
         if (not name or name.strip()!=name or len(name)>120 or not name.isprintable()
                 or not text.strip() or len(text)>512 or len(text.encode())>2048
                 or not all(c.isprintable() or c=="\u200d" for c in text)):
+            emit(Step.SEND, Event.INVALID_INPUT)
             raise NamedChatError("invalid_chat_request",422)
         with desktop_transaction(timeout=5):
             authorize()
-            self._allow(name)
-            fingerprint = self._fingerprint(name,text)
+            emit(Step.SEND, Event.STARTED)
+            try:
+                self._allow(name)
+                fingerprint = self._fingerprint(name,text)
+            except NamedChatError:
+                emit(Step.SEND, Event.BLOCKED, reason=Reason.SEND_ALLOWLIST)
+                raise
             previous = self.ledger.read(request_id)
             if previous:
                 if not hmac.compare_digest(fingerprint,previous[0]):
+                    emit(Step.SEND, Event.BLOCKED, reason=Reason.SEND_REPLAY_CONFLICT)
                     raise NamedChatError("request_id_payload_conflict")
+                emit(Step.SEND, Event.REPLAY)
                 return self._visible(previous[1])
             self.ledger.begin(request_id,fingerprint)
             reserved = False
+            failure = Reason.SEND_TARGET
 
             def guard_send():
+                # Reserve before emitting the input event. If anything fails
+                # afterwards, callers must check delivery rather than resend.
                 nonlocal reserved
                 authorize()
                 self._allow(name)
                 assert_unique_room(name,focus)
                 self.ledger.change(request_id,"prepared","dispatching")
                 reserved = True
+                emit(Step.SEND, Event.DISPATCH_RESERVED)
 
             try:
+                emit(Step.SEND, Event.TARGET_SEARCH)
                 try:
                     _unique_candidate(name)
                 except RoomTargetError as exc:
@@ -98,11 +112,18 @@ class WebChatSend:
                     # visual search proof instead of reusing an old enrollment.
                     if exc.code not in {"closed_room_not_enrolled","search_client_changed"} or name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME"):
                         raise
+                    emit(Step.SEND, Event.AUTO_SEARCH)
                     focus=self.auto_self.open(name,authorize=authorize)
+                failure = Reason.SEND_FOCUS
                 authorize()
                 assert_unique_room(name,focus)
+                emit(Step.SEND, Event.TARGET_VERIFIED)
+                failure = Reason.SEND_DRAFT
+                emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
                 paste_draft(text,window_id=focus.window,expected_title=name)
                 verify_test_draft(focus,text)
+                emit(Step.SEND, Event.DRAFT_VERIFIED)
+                failure = Reason.SEND_GATE
                 send_confirmed_draft(window_id=focus.window,expected_title=name,expected_focus=focus,
                                      before_dispatch=guard_send,expected_text=text)
             except (DesktopError,OSError,ValueError,NamedChatError) as exc:
@@ -110,11 +131,14 @@ class WebChatSend:
                 self.ledger.change(request_id,"dispatching" if reserved else "prepared",
                                    "dispatch_unknown" if uncertain else "blocked")
                 if uncertain:
+                    emit(Step.SEND, Event.DISPATCH_UNKNOWN)
                     return "dispatch_unknown"
+                emit(Step.SEND, Event.BLOCKED, reason=failure)
                 if isinstance(exc,AutoSelfError):
                     raise NamedChatError(exc.code) from None
                 if isinstance(exc,(ClosedRoomError,RoomTargetError,NamedChatError)):
                     raise
                 raise NamedChatError("send_blocked") from None
             self.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            emit(Step.SEND, Event.DISPATCHED_UNCONFIRMED)
             return "dispatched_unconfirmed"

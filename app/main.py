@@ -26,6 +26,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import chat_ocr, notice_archive, reinstall, wine_list_previews
+from app.operation_log import Event, Step, emit
 from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
 from app.internal_draft import DraftUnconfirmed
@@ -245,7 +246,8 @@ async def server_installer_automation() -> None:
     wine_mono_click_sent = False
     follow_up_attempts: set[tuple[int, str]] = set()
     prior_reinstall_id: str | None = None
-    print(f"Server installer automation started; OCR interval={interval}s.", flush=True)
+    installer_log("worker", "started", ocr_interval_seconds=interval)
+    emit(Step.INSTALL, Event.WORKER_READY)
     while True:
         tick_started = time.monotonic()
         stage = install_progress()["stage"]
@@ -529,6 +531,7 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
     restart_pending = True
     asyncio.create_task(restart_api_process())
+    emit(Step.INSTALL, Event.WINE_QUEUED)
     return {
         "accepted": True,
         "operation": "wine_install",
@@ -553,6 +556,7 @@ def start_kakao_install(authorization: str | None = Header(default=None)) -> dic
         write_install_mode("kakao_requested")
     except OSError as exc:
         raise HTTPException(status_code=503, detail={"code": "installation_state_unavailable"}) from exc
+    emit(Step.INSTALL, Event.KAKAO_QUEUED)
     return {"accepted": True, "operation": "kakao_install", "restart_pending": False}
 
 
@@ -795,6 +799,7 @@ async def start_kakao_reinstall(
         raise HTTPException(status_code=503, detail={"code": "reinstall_state_unavailable"}) from exc
     if queued:
         reinstall_task = asyncio.create_task(run_kakao_reinstall(require_running_identity=timed_out))
+    emit(Step.INSTALL, Event.REINSTALL_QUEUED if queued else Event.REINSTALL_REPLAY)
     return {"accepted": True, "operation": "kakao_reinstall", "status": job["status"]}
 
 
@@ -910,15 +915,22 @@ _chat_scan_lock = Lock()
 
 @app.post("/v1/desktop/chat-ocr")
 def observe_chat(body: ChatObservationRequest, authorization: str | None = Header(default=None)):
-    """Read candidates in an explicitly chosen foreground chat region."""
+    """Read candidates in an explicitly chosen foreground chat region.
+
+    OCR may be incomplete. Diagnostics record only completeness, never the
+    captured screen or any text returned to the authorized viewer.
+    """
     try:
         authorize_viewer_session(authorization)
     except HTTPException as exc:
+        emit(Step.READ, Event.AUTH_REJECTED)
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
     region = body.region
     if region.width * region.height > chat_ocr.MAX_AREA:
+        emit(Step.READ, Event.INVALID_INPUT)
         return JSONResponse({"detail": {"code": "invalid_chat_region"}}, status_code=422, headers=NO_STORE)
     if not _chat_scan_lock.acquire(blocking=False):
+        emit(Step.READ, Event.BUSY)
         return JSONResponse({"detail": {"code": "chat_ocr_busy"}}, status_code=429, headers=NO_STORE)
     rect = (region.x, region.y, region.x + region.width, region.y + region.height)
     try:
@@ -932,10 +944,13 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
             viewer_key=authorization, context=context, candidates=candidates,
             complete=complete, previous=body.previous,
         )
+        emit(Step.READ, Event.VALIDATED if complete else Event.INCOMPLETE)
         return JSONResponse(result, headers=NO_STORE)
     except HTTPException as exc:
+        emit(Step.READ, Event.AUTH_REJECTED)
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
     except (DesktopError, ValueError, OSError):
+        emit(Step.READ, Event.UNAVAILABLE)
         return JSONResponse({"detail": {"code": "chat_region_unavailable"}},
                             status_code=409, headers=NO_STORE)
     finally:
@@ -1599,10 +1614,16 @@ def login(
     authorization: str | None = Header(default=None),
 ) -> dict[str, object]:
     """Submit Kakao credentials to the visible login form without persisting them."""
-    authorize_viewer_session(authorization)
+    try:
+        authorize_viewer_session(authorization)
+    except HTTPException:
+        emit(Step.LOGIN, Event.AUTH_REJECTED)
+        raise
+    emit(Step.LOGIN, Event.STARTED)
     username = body.username.strip()
     password = body.password
     if not username or len(username) > 254 or not password or len(password) > 256:
+        emit(Step.LOGIN, Event.INVALID_INPUT)
         raise HTTPException(status_code=400, detail={"code": "invalid_login_fields"})
 
     control = DesktopControl()
@@ -1614,11 +1635,15 @@ def login(
             if "setup" in normalized_title or not any(
                 marker in normalized_title for marker in ("kakaotalk", "카카오톡")
             ):
+                emit(Step.LOGIN, Event.WINDOW_REJECTED)
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "kakao_login_window_not_active", "window_title": title},
                 )
 
+            # A running app is not proof of a login form. Check visible markers
+            # before either credential is placed in the temporary clipboard.
+            emit(Step.LOGIN, Event.WINDOW_VERIFIED)
             observation = control.recognize_screen(ocr_language="kor")
             pages = observation.get("ocr", [])
             screen_text = " ".join(
@@ -1629,6 +1654,7 @@ def login(
                 if char.isalnum() or "가" <= char <= "힣"
             )
             if "로그인" not in normalized_screen or "비밀번호" not in normalized_screen:
+                emit(Step.LOGIN, Event.FORM_UNVERIFIED)
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "kakao_login_form_not_detected"},
@@ -1640,41 +1666,39 @@ def login(
             ), None)
             password_anchor = _kakao_login_field_center(pages, "비밀번호")
             if account_anchor is None or password_anchor is None:
+                emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
                 raise HTTPException(
                     status_code=409,
                     detail={"code": "kakao_login_fields_not_detected"},
                 )
 
             try:
-                print("Kakao login automation: account field located; typing credentials.", flush=True)
+                emit(Step.LOGIN, Event.ACCOUNT_PASTE_REQUESTED)
                 control.click(*account_anchor)
                 control.press("ctrl+a")
                 control.set_clipboard(username)
                 control.press("ctrl+v")
 
-                print("Kakao login automation: password field located; typing password.", flush=True)
+                emit(Step.LOGIN, Event.PASSWORD_PASTE_REQUESTED)
                 control.click(*password_anchor)
                 control.press("ctrl+a")
                 control.set_clipboard(password)
                 control.press("ctrl+v")
 
-                print("Kakao login automation: locating the credential Login button.", flush=True)
                 clicked = control.click_named_button(
                     window_title=title,
                     button_names=("로그인",),
                     ocr_language="kor",
                     prefer_topmost=True,
                 )
-                print(
-                    "Kakao login automation: Login button clicked "
-                    f"button={clicked['button_name']!r} confidence={clicked['confidence']}.",
-                    flush=True,
-                )
+                # Dispatch is not login success: device approval may still be required.
+                emit(Step.LOGIN, Event.BUTTON_DISPATCHED)
             finally:
                 control.set_clipboard("")
     except HTTPException:
         raise
     except DesktopError as exc:
+        emit(Step.LOGIN, Event.INPUT_FAILED)
         raise HTTPException(
             status_code=503,
             detail={"code": "kakao_login_input_failed", "message": str(exc)},

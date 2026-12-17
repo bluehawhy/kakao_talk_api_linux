@@ -1,4 +1,6 @@
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
+from io import StringIO
+import json
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -188,7 +190,7 @@ class AutoSelfRoomTests(unittest.TestCase):
         with patch.object(server,"search_action",return_value=None), patch.object(a,"_run") as run:
             self.assertFalse(server.native_query_matches(self.shell,self.frame,point,80,self.NAME,Mock()))
             run.assert_not_called()
-        for error in (None,a.DesktopError("read failed with exit code 16")):
+        for error in (None,a.DesktopCommandError("synthetic", kind="exit", returncode=16)):
             with self.subTest(error=error), patch.object(server,"search_action",return_value=80), patch.object(
                     a,"_geometry",return_value=(90,70,400,640)),patch.object(a,"_run",side_effect=error) as run:
                 self.assertEqual(server.native_query_matches(self.shell,self.frame,point,80,self.NAME,Mock()),error is None)

@@ -41,7 +41,7 @@ static int exact_search_value(HWND focus, POINT point, RECT root, int width,
     VARIANT child, role, state;
     BSTR value = NULL;
     LONG x, y, w, h;
-    int result = 15; /* accessibility not available or not the search field */
+    int result = 17; /* no accessible object for the focused control */
     VariantInit(&child);
     VariantInit(&role);
     VariantInit(&state);
@@ -57,17 +57,21 @@ static int exact_search_value(HWND focus, POINT point, RECT root, int width,
         object = acc;
         IAccessible_AddRef(object);
     } else goto done;
+    result = 18; /* object is not a plain text edit */
     if (FAILED(IAccessible_get_accRole(object, child, &role)) || V_VT(&role) != VT_I4 ||
-        V_I4(&role) != ROLE_SYSTEM_TEXT ||
-        FAILED(IAccessible_get_accState(object, child, &state)) || V_VT(&state) != VT_I4 ||
+        V_I4(&role) != ROLE_SYSTEM_TEXT) goto done;
+    result = 19; /* edit has no usable focus/visibility */
+    if (FAILED(IAccessible_get_accState(object, child, &state)) || V_VT(&state) != VT_I4 ||
         !(V_I4(&state) & STATE_SYSTEM_FOCUSED) ||
         (V_I4(&state) & (STATE_SYSTEM_PROTECTED | STATE_SYSTEM_UNAVAILABLE |
-                        STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_READONLY)) ||
-        FAILED(IAccessible_accLocation(object, &x, &y, &w, &h, child))) goto done;
+                        STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_READONLY))) goto done;
+    result = 20; /* control is not in the guarded search rectangle */
+    if (FAILED(IAccessible_accLocation(object, &x, &y, &w, &h, child))) goto done;
     if (w < width / 8 || w > width / 2 || h < 13 || h > 43 ||
         x < root.left + width / 5 || x + w > root.left + width * 74 / 100 ||
         y < root.top + 59 || y+h > root.top+120 ||
         point.x < x || point.x >= x+w || point.y < y || point.y >= y+h) goto done;
+    result = 21; /* no readable value */
     if (FAILED(IAccessible_get_accValue(object, child, &value)) || !value) goto done;
     const size_t length = wcslen(expected);
     result = SysStringLen(value) == length && !wmemcmp(expected, value, length) ? 0 : 16;

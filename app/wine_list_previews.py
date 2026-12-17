@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import time
+from typing import Generic, TypeVar
 
 from PIL import Image, ImageOps
 
@@ -15,6 +16,7 @@ from app import notice_archive as n
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import _LOCAL_DISPLAY, _proc_identity
 from app.internal_room_target import _client_ids, _window_title
+from app.operation_log import Event, Reason, Step, emit
 from app.screen_ocr import _read
 
 
@@ -134,22 +136,33 @@ def _orange_patch(image, rect, minimum):
                if r>=185 and 35<=g<=175 and b<=125 and r-g>=55 and r-b>=90)>=minimum
 
 
-def banner_text(image):
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Observation(Generic[T]):
+    """Sensitive OCR value stays in memory; only a fixed reason can be logged."""
+
+    value: T | None = None
+    reason: Reason | None = None
+
+def banner_text(image) -> Observation[tuple[str, str]]:
     # The reported Wine 200x40 banner shows an avatar on the left and an
     # orange unread badge on the right; OCR only the intervening title.
     if not _orange_patch(image,(168,4,198,37),26):
-        return None
+        return Observation(reason=Reason.NOTICE_BANNER_BADGE)
     headings = _ocr(image,(40,6,170,34),psm=7)
     if len(headings)!=1 or min(w.confidence for w in headings[0])<70:
         headings = _ocr(image,(39,4,171,36),psm=7,language="eng+kor")
     if len(headings)!=1 or min(w.confidence for w in headings[0])<70:
-        return None
+        return Observation(reason=Reason.NOTICE_BANNER_TITLE)
     label = _text(headings[0])
     if not _safe_label(label):
-        return None
+        return Observation(reason=Reason.NOTICE_BANNER_LABEL)
     # The text of the count is not needed to find the row. Changed banner
     # pixels trigger a new comparison even if the number cannot be read.
-    return label,"badge"
+    return Observation((label, "badge"))
 
 
 def _badge(image,y):
@@ -160,32 +173,42 @@ def _badge(image,y):
     return _orange_patch(image,(int(w*.91),lo,w-2,hi),20)
 
 
-def list_preview(image,label):
+def list_preview(image, label) -> Observation[str]:
+    """Match the existing unread row without selecting it or opening a room."""
     w,h = image.size
     headers = _ocr(image,(int(w*.17),0,int(w*.57),min(76,h)),psm=11)
     if not any(_text(row).rstrip("▼▾").strip()=="채팅" and min(x.confidence for x in row)>=73 for row in headers):
-        return None
+        return Observation(reason=Reason.NOTICE_LIST_HEADER)
     area = _ocr(image,(int(w*.29),min(90,int(h*.15)),int(w*.88),int(h*.88)),psm=11,seconds=3.3)
     rows = sorted((row for row in area if row),key=lambda r:min(x.y for x in r))
-    matches = [i for i,row in enumerate(rows) if _text(row)==label and min(x.confidence for x in row)>=80]
-    if len(matches)!=1:
-        return None
+    exact = [i for i, row in enumerate(rows) if _text(row) == label]
+    if not exact:
+        return Observation(reason=Reason.NOTICE_ROOM_MISSING)
+    matches = [i for i in exact if min(x.confidence for x in rows[i]) >= 80]
+    if not matches:
+        return Observation(reason=Reason.NOTICE_ROOM_CONFIDENCE)
+    if len(matches) != 1:
+        return Observation(reason=Reason.NOTICE_ROOM_AMBIGUOUS)
     i, = matches
     head = rows[i]
     if i+1>=len(rows):
-        return None
+        return Observation(reason=Reason.NOTICE_PREVIEW_MISSING)
     detail = rows[i+1]
     y, next_y = min(x.y for x in head),min(x.y for x in detail)
-    if not (10<=next_y-y<=32) or min(x.confidence for x in detail)<70 or not _badge(image,y):
-        return None
-    # Labels and previews begin on the same inset. Don't associate a date or
-    # the next card's heading with an unread room.
+    if not 10<=next_y-y<=32:
+        return Observation(reason=Reason.NOTICE_PREVIEW_LAYOUT)
+    if min(x.confidence for x in detail)<70:
+        return Observation(reason=Reason.NOTICE_PREVIEW_CONFIDENCE)
+    if not _badge(image,y):
+        return Observation(reason=Reason.NOTICE_LIST_BADGE)
+    # Require the same text inset so the next row or a time label cannot be
+    # mistaken for this unread room's preview.
     if abs(min(x.x for x in head)-min(x.x for x in detail))>int(w*.075):
-        return None
+        return Observation(reason=Reason.NOTICE_PREVIEW_LAYOUT)
     preview = _text(detail)
     if not preview or len(preview)>400 or not preview.isprintable() or preview==label:
-        return None
-    return preview
+        return Observation(reason=Reason.NOTICE_PREVIEW_INVALID)
+    return Observation(preview)
 
 
 class PreviewWatch:
@@ -198,7 +221,29 @@ class PreviewWatch:
         self.last_image = None
         self.last_attempt = None
         self.probe_state = "waiting_banner"
+        self.last_reason = None
+        self.last_rejected = None
         self.misses = 0
+
+    def _record(self, state, reason: Reason | None = None):
+        # Preserve the most recent failure across idle scans. Log state changes
+        # only (no heartbeat spam, no recognized text, no per-room keys).
+        if (state, reason) != (self.probe_state, self.last_reason):
+            if reason is not None:
+                emit(Step.NOTICE, Event.REJECTED, reason=reason)
+            elif state == "preview_saved":
+                emit(Step.NOTICE, Event.SAVED)
+            elif state == "duplicate_preview":
+                emit(Step.NOTICE, Event.DUPLICATE)
+        if reason is not None:
+            self.last_rejected = {"reason": reason.value, "at": int(self.clock())}
+        self.probe_state, self.last_reason = state, reason
+
+    def _list_observation(self, win, label) -> Observation[str]:
+        image = self.chat_list(win)
+        if image is None:
+            return Observation(reason=Reason.NOTICE_LIST_MISSING)
+        return self.read_list(image, label)
 
     def tick(self):
         sample = self.banner()
@@ -206,7 +251,7 @@ class PreviewWatch:
             self.misses += 1
             if self.misses>=2:
                 self.last_image = self.last_event = self.last_attempt = None
-            self.probe_state = "waiting_banner"
+            self._record("waiting_banner")
             return
         self.misses = 0
         win,pixels=sample
@@ -217,29 +262,29 @@ class PreviewWatch:
         if key==self.last_image or (self.last_attempt and self.last_attempt[0]==key and now-self.last_attempt[1]<7):
             return
         self.last_attempt=(key,now)
-        event=self.read_banner(pixels)
+        detected = self.read_banner(pixels)
+        event = detected.value
         if event is None:
             self.last_image = key
-            self.probe_state = "banner_text_unverified"
+            self._record("banner_text_unverified", detected.reason)
             return
         if event==self.last_event and event[1]!="badge":
             self.last_image = key
             return
-        first=self.chat_list(win)
-        a=self.read_list(first,event[0]) if first is not None else None
+        first = self._list_observation(win, event[0])
+        a = first.value
         if not a:
-            self.probe_state = "unread_preview_not_visible_or_unverified"
+            self._record("unread_preview_not_visible_or_unverified", first.reason)
             return
-        second=self.chat_list(win)
-        b=self.read_list(second,event[0]) if second is not None else None
-        if a!=b:
-            self.probe_state = "unread_preview_changed"
+        second = self._list_observation(win, event[0])
+        if a != second.value:
+            self._record("unread_preview_changed", second.reason or Reason.NOTICE_PREVIEW_CHANGED)
             return
         # Recheck both pixels and identity after OCR so a replaced toast can't
         # pair a previous header with the latest visible row.
         final=self.banner()
         if final is None or (final[0],final[1].tobytes())!=key:
-            self.probe_state = "banner_changed"
+            self._record("banner_changed", Reason.NOTICE_BANNER_CHANGED)
             return
         # Avoid re-archiving the previously visible card after a service
         # restart. Identical successive previews without a visible new event
@@ -247,18 +292,19 @@ class PreviewWatch:
         if not self.archive.same_latest(event[0],a):
             self.archive.put(event[0],a)
             self.last_saved=int(self.clock())
-            self.probe_state = "preview_saved"
+            self._record("preview_saved")
         else:
-            self.probe_state = "duplicate_preview"
+            self._record("duplicate_preview")
         self.last_image,self.last_event = key,event
 
     def status(self):
-        return {"source":"wine_list","state":self.probe_state,"last_saved_at":self.last_saved}
+        return {"source": "wine_list", "state": self.probe_state,
+                "last_saved_at": self.last_saved, "last_rejected": self.last_rejected}
 
     async def run(self):
         while True:
             try:
                 await asyncio.to_thread(self.tick)
             except (DesktopError, OSError, ValueError, sqlite3.Error, IndexError):
-                self.probe_state = "view_unavailable"
+                self._record("view_unavailable", Reason.NOTICE_WORKER)
             await asyncio.sleep(1.1)

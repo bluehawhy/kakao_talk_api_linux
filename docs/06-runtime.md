@@ -182,3 +182,18 @@ docker exec "$VIEWER" sh -c 'test -s /data/settings/.debug-vnc-pass && echo "비
 설치 창과 로그인 창이 함께 남으면 실제 X11 포커스가 확인된 카카오톡 창에
 있을 때만 로그인 창을 우선한다. 설치 창이 앞에 있거나 포커스가 불명확하면
 계속 설치 확인 상태로 둔다. 창 판정에 로그인 화면 OCR은 사용하지 않는다.
+
+## 운영 로그: 동작별 실패 확인
+
+`kakao-desktop` 로그에서 `KAKAO_OP`를 필터하면 JSON으로 된 `step`, `event`, 선택 필드인 `reason`을 확인할 수 있습니다. 각 필드는 고정 코드만 허용합니다. 채팅방 이름, 메시지, 화면·OCR 원문, 로그인 정보, 인증 토큰, 요청 ID와 실제 예외 메시지는 이 로그에 쓰지 않습니다.
+
+| 단계 | 볼 로그 | 판정 기준 |
+| --- | --- | --- |
+| 설치·재설치 | `step=install`, 기존 `KAKAO_INSTALL_DISCOVERY` / `KAKAO_INSTALLER_UI` / `KAKAO_REINSTALL` | 작업 수락·설치창 클릭·실행 확인은 서로 다른 상태입니다. |
+| 로그인 | `step=login` | 창·로그인 표식·입력란 확인 후 계정/비밀번호 입력을 요청합니다. `button_dispatched`는 버튼 입력이지 계정 인증 성공이 아닙니다. |
+| 방 검색 | `step=search`, 기존 `KAKAO_AUTO_SELF`의 OCR 사유 | Win32 값 확인 실패를 전경 창·키보드 포커스·접근성 객체·컨트롤 종류/상태·위치·값 없음/불일치·시간 초과로 나눕니다. 검색어가 정확해도 방 이름과 '나' 배지, 새 창을 따로 검증합니다. |
+| 대화 읽기 | `step=read` | OCR 검증 완료, 불완전, 권한 부족, 읽기 중, 화면 사용 불가를 구분합니다. |
+| 메시지 전송 (웹에서 호출하는 서버 API) | `step=send` | 대상 탐색 → 새 창 확인 → 본문 확인 → 1회 전송 예약을 구분합니다. `dispatched_unconfirmed`는 수신 확인이 아니며, `dispatch_unknown`이면 같은 요청을 재전송하지 않습니다. |
+| 안 읽은 알림 | `step=notice` | 배너 제목/배지, 채팅 탭, 정확한 방 이름(없음·낮은 신뢰도·동명), 미리보기, 행 배지, 캡처 중 화면 변경을 따로 기록합니다. 채팅방을 열거나 읽음 처리하지 않습니다. |
+
+예: `KAKAO_OP {"step":"notice","event":"rejected","reason":"row_unread_badge_missing"}`. 알림 조회 API의 `collector.last_rejected`는 배너가 사라진 뒤에도 현재 프로세스에서 가장 최근의 실패 사유와 발생 시각을 반환합니다. 로그를 추가하면서 OCR 신뢰도 기준, 전송 대상 허용 범위, 알림 보존 정책은 변경하지 않았습니다.

@@ -38,6 +38,15 @@ class DesktopError(RuntimeError):
     """An action failed or could not be verified."""
 
 
+class DesktopCommandError(DesktopError):
+    """Fixed metadata for callers; never interrogate command output for errors."""
+
+    def __init__(self, message: str, *, kind: str, returncode: int | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.returncode = returncode
+
+
 class DesktopLockTimeout(DesktopError):
     """Another automation operation held the desktop lock too long."""
 
@@ -97,11 +106,12 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> 
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        raise DesktopError(f"{operation} timed out after {timeout:.1f}s") from exc
+        raise DesktopCommandError(f"{operation} timed out after {timeout:.1f}s", kind="timeout") from exc
     except OSError as exc:
-        raise DesktopError(f"{operation} is unavailable") from exc
+        raise DesktopCommandError(f"{operation} is unavailable", kind="unavailable") from exc
     if result.returncode:
-        raise DesktopError(f"{operation} failed with exit code {result.returncode}")
+        raise DesktopCommandError(f"{operation} failed with exit code {result.returncode}",
+                                  kind="exit", returncode=result.returncode)
     return result.stdout or b""
 
 
