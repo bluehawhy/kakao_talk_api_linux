@@ -259,6 +259,23 @@ class AutoSelfRoom:
         print(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_delivered",flush=True)
         return True
 
+    def wine_search_query(self,shell,frame,point,name,authorize):
+        if not NativeSearch.unicode_keys(name) or self.search_box(frame) is None:
+            raise AutoSelfError("self_chat_empty_search_unverified")
+        if _geometry(shell)[:2]!=(frame.x,frame.y):
+            raise AutoSelfError("self_chat_window_unverified")
+        authorize()
+        self.native.guard(shell)
+        try:
+            _run("wine","/opt/kakao/kakao-chat-tab.exe",*map(str,(*point,frame.x,frame.y,shell.width,shell.height)),
+                 "query",name,timeout=4.5)
+        except DesktopError as exc:
+            match=re.search(r"exit code (1[0-4])$",str(exc))
+            result=match[1] if match else "unavailable"
+            print(f"KAKAO_AUTO_SELF phase=search state=wine_unicode_unverified reason={result}",flush=True)
+            raise AutoSelfError("self_chat_result_unverified") from None
+        print("KAKAO_AUTO_SELF phase=search state=wine_unicode_delivered",flush=True)
+
     def repaint(self,shell):
         # Wine may keep showing stale pixels after activating the chat tab.
         # A controlled unmap/remap of this exact native main window requests
@@ -462,7 +479,17 @@ class AutoSelfRoom:
                     self.desktop.press("ctrl+v")
                     time.sleep(.30)
             time.sleep(.95)
-            first=self.proven_result(self.frame(shell),name,field_y)
+            after=self.frame(shell)
+            first=self.proven_result(after,name,field_y)
+            # Only retry using Win32 if the first input demonstrably left the
+            # same empty field. Never append on an unknown or wrong query.
+            if first is None and NativeSearch.unicode_keys(name):
+                empty_now=self.search_box(after)
+                if empty_now is not None:
+                    point,field_y=empty_now
+                    self.wine_search_query(shell,after,point,name,authorize)
+                    time.sleep(.85)
+                    first=self.proven_result(self.frame(shell),name,field_y)
             if first is None:
                 print("KAKAO_AUTO_SELF phase=search state=result_unverified",flush=True)
                 raise AutoSelfError("self_chat_result_unverified")

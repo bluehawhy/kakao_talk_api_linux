@@ -180,3 +180,13 @@ class AutoSelfRoomTests(unittest.TestCase):
         self.assertLess(ocr.call_args_list[0].args[1][2],ocr.call_args_list[1].args[1][0])
         with patch.object(a,"_ocr",side_effect=[[self.row("실제 검색어",123,86)]]):
             self.assertIsNone(a.AutoSelfRoom.search_box(self.frame))
+
+
+    def test_wine_query_cannot_type_if_the_edit_is_not_proven_empty(self):
+        # 목적: 이미 입력된 검색어 또는 다른 필드에는 Wine 문자 입력을 절대 추가하지 않음.
+        # 방법: 빈 검색칸 확인 실패를 주입하고 Wine 도우미 미호출 검증.
+        server=a.AutoSelfRoom(desktop=Mock(),native=Mock())
+        with patch.object(server,"search_box",return_value=None),patch.object(a,"_run") as run:
+            with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
+                server.wine_search_query(self.shell,self.frame,(205,160),self.NAME,Mock())
+        run.assert_not_called()

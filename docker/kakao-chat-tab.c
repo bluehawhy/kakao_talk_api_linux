@@ -1,4 +1,4 @@
-/* Wine-side, chat-navigation-only fallback. Never types or sends a message. */
+/* Wine-side chat navigation and search input only. Never sends a message. */
 #define _WIN32_WINNT 0x0601
 #include <windows.h>
 #include <stdlib.h>
@@ -31,12 +31,22 @@ static int own_kakao_client(HWND window, DWORD *pid) {
 int wmain(int argc, wchar_t **argv) {
     int x, y, sx, sy, width, height;
     int search = argc == 8 && !wcscmp(argv[7], L"search");
-    if ((argc != 7 && !search) || !number(argv[1], 0, 3000, &x) || !number(argv[2], 0, 3000, &y) ||
+    int query = argc == 9 && !wcscmp(argv[7], L"query");
+    if ((argc != 7 && !search && !query) || !number(argv[1], 0, 3000, &x) || !number(argv[2], 0, 3000, &y) ||
         !number(argv[3], 0, 3000, &sx) || !number(argv[4], 0, 3000, &sy) ||
         !number(argv[5], 300, 500, &width) || !number(argv[6], 460, 900, &height)) return 10;
     const int px = (x - sx) * 100, y_offset = y - sy;
-    if (search ? (px < width * 71 || px > width * 78 || y_offset < 38 || y_offset > 58)
-               : (px < width * 4 || px > width * 13 || y_offset < 77 || y_offset > 128)) return 10;
+    if (search && (px < width * 71 || px > width * 78 || y_offset < 38 || y_offset > 58)) return 10;
+    if (query && (px < width * 29 || px > width * 64 || y_offset < 78 || y_offset > 108)) return 10;
+    if (!search && !query && (px < width * 4 || px > width * 13 || y_offset < 77 || y_offset > 128)) return 10;
+    if (query) {
+        const size_t len = wcslen(argv[8]);
+        if (!len || len > 32) return 10;
+        for (size_t i=0;i<len;i++) {
+            unsigned ch = (unsigned)argv[8][i];
+            if (!((ch>=0x3131 && ch<=0x318e) || (ch>=0xac00 && ch<=0xd7a3))) return 10;
+        }
+    }
     SetProcessDPIAware();
     POINT p = {x, y};
     HWND foreground = GetForegroundWindow();
@@ -60,5 +70,18 @@ int wmain(int argc, wchar_t **argv) {
     /* Release the same button on the same guarded HWND, never a new window. */
     if (!IsWindow(hit) || !GetWindowThreadProcessId(hit, &child_pid) || child_pid != owner ||
         !SendMessageTimeoutW(hit, WM_LBUTTONUP, 0, coordinates, flags, 400, &ignored)) return 14;
+    if (query) {
+        const DWORD thread=GetWindowThreadProcessId(foreground, NULL);
+        GUITHREADINFO gui = {0};
+        gui.cbSize=sizeof(gui);
+        if (!thread || !GetGUIThreadInfo(thread,&gui) || !gui.hwndFocus ||
+            GetAncestor(gui.hwndFocus,GA_ROOT)!=foreground) return 12;
+        const HWND focus=gui.hwndFocus;
+        for (const wchar_t *c=argv[8];*c;c++) {
+            if (GetForegroundWindow()!=foreground || !GetGUIThreadInfo(thread,&gui) || gui.hwndFocus!=focus ||
+                !GetWindowThreadProcessId(focus,&child_pid) || child_pid!=owner ||
+                !SendMessageTimeoutW(focus,WM_CHAR,(WPARAM)*c,1,flags,400,&ignored)) return 13;
+        }
+    }
     return 0;
 }
