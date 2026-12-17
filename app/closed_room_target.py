@@ -166,11 +166,11 @@ class NativeSearch:
             0x3131 <= ord(ch) <= 0x318E or 0xAC00 <= ord(ch) <= 0xD7A3
             for ch in name))
 
-    def enter_query(self, shell: Shell, point, name: str):
+    def enter_query(self, shell: Shell, point, name: str, *, force_clipboard=False):
         self.guard(shell)
         self.desktop.click(*point)
         self.guard(shell)
-        direct = self.unicode_keys(name)
+        direct = self.unicode_keys(name) and not force_clipboard
         if direct:
             # Emit Unicode X keysyms, never shell syntax, Return, or hotkeys.
             # The registered empty input and window identity are prerequisites.

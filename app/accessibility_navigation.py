@@ -208,7 +208,7 @@ def navigate(action, authorize, control=None):
             native.desktop=control
             print("KAKAO_UIA_NAVIGATION dispatch query_self",flush=True)
             try:
-                native.enter_query(shell,(px,py),name)
+                native.enter_query(shell,(px,py),name,force_clipboard=True)
             except DesktopError:
                 return {"state":"navigation_unconfirmed","action":action}
             return {"state":"query_verified","action":action}

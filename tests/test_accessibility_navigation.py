@@ -122,7 +122,7 @@ class NavigationTests(unittest.TestCase):
         with patch.dict("os.environ",{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":name}),patch.object(nav,"inspect",return_value=data),patch.object(nav.AutoSelfRoom,"search_box",return_value=(1,1)),patch.object(nav.NativeSearch,"enter_query") as enter:
             result=nav.navigate("query_self",Mock(),self.control)
         self.assertEqual(result["state"],"query_verified")
-        enter.assert_called_once_with(self.shell,(185,92),name)
+        enter.assert_called_once_with(self.shell,(185,92),name,force_clipboard=True)
         self.control.press.assert_not_called()
 
     def test_auth_and_no_arbitrary_clicks(self):

@@ -182,6 +182,18 @@ class ClosedRoomTargetTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in native.desktop.press.call_args_list],["U3141","U3145","U314B","U314B"])
         verified.assert_called_once_with(self.shell,name)
 
+    def test_explicit_clipboard_jamo_uses_existing_single_paste(self):
+        # 목적/방법: 접근성으로 선택한 한글 자모 입력칸에 기존 클립보드 경로를 강제한다.
+        native=NativeSearch()
+        native.desktop=Mock()
+        name="ㅁㅅㅋㅋ"
+        with patch.object(native,"guard"),patch.object(native,"verify_query") as verify,patch(
+                "app.closed_room_target.temporary_clipboard",return_value=nullcontext()) as clip,patch("app.closed_room_target.time.sleep"):
+            native.enter_query(self.shell,self.entry.point,name,force_clipboard=True)
+        clip.assert_called_once_with(name.encode("utf-8"))
+        native.desktop.press.assert_called_once_with("ctrl+v")
+        verify.assert_called_once_with(self.shell,name)
+
     def test_blank_copy_is_not_an_exact_name_or_a_known_other_name(self):
         # 목적: 빈 복사 결과는 시각 검증 대상이나 실제 다른 이름은 즉시 차단.
         # 방법: 빈 값과 다른 이름을 각각 모의해 서로 다른 실패 코드 확인.
