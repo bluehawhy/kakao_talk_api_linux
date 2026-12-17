@@ -110,6 +110,19 @@ class ClosedRoomTargetTests(unittest.TestCase):
         self.assertEqual(point,(205,160))
         self.assertEqual(guard.call_count,2)
 
+    def test_native_query_retries_read_only_for_delayed_wine_clipboard(self):
+        # 목적: 지연된 복사 응답만 재확인하고 새 입력이나 전송 키는 누르지 않음.
+        # 방법: 첫 복사를 시간 초과로 만들고 두 번째에 정확한 문구만 제공.
+        from app.desktop_control import DesktopError
+        native = NativeSearch()
+        native.desktop = Mock()
+        native.desktop.copy_selection.side_effect = [DesktopError("timeout"), self.name]
+        with patch.object(native, "guard"), patch("app.closed_room_target.time.sleep"):
+            native.verify_query(self.shell, self.name)
+        self.assertEqual([c.args[0] for c in native.desktop.press.call_args_list],
+                         ["ctrl+a", "ctrl+a", "Right"])
+        native.desktop.click.assert_not_called()
+
     def test_api_only_falls_back_when_room_is_closed_not_when_ambiguous(self):
         # 목적: 동명 또는 위험한 활성 창이면 등록된 클릭 경로로 우회하지 않음.
         # 방법: 네이티브 후보의 미발견과 중복 예외를 각각 주입해 분기 확인.

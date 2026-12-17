@@ -152,21 +152,27 @@ class NativeSearch:
             self.desktop.press("ctrl+a")
             self.guard(shell)
             self.desktop.press("ctrl+v")
-            time.sleep(.35)
+            time.sleep(.75)  # Wine can consume the X11 clipboard after key dispatch.
         self.verify_query(shell, name)
 
     def verify_query(self, shell: Shell, name: str):
-        self.guard(shell)
-        self.desktop.press("ctrl+a")
-        self.guard(shell)
-        try:
-            query = self.desktop.copy_selection(timeout=1)
-        except DesktopError:
-            raise ClosedRoomError("search_text_unverified") from None
-        self.guard(shell)
+        # Retry reads only: the Qt field can repaint or acquire the selection
+        # after key dispatch. Never retype, click a result, or accept a mismatch.
+        for attempt in range(2):
+            self.guard(shell)
+            self.desktop.press("ctrl+a")
+            time.sleep(.18 if attempt == 0 else .35)
+            self.guard(shell)
+            try:
+                query = self.desktop.copy_selection(timeout=1.5)
+            except DesktopError:
+                query = None
+            self.guard(shell)
+            if query == name:
+                self.desktop.press("Right")
+                return
         self.desktop.press("Right")
-        if query != name:
-            raise ClosedRoomError("search_text_unverified")
+        raise ClosedRoomError("search_text_unverified")
 
     def choose(self, shell: Shell, point, count: int):
         self.guard(shell)
@@ -269,7 +275,16 @@ class ClosedRoomLauncher:
                 entry = self._anchor(shell, record["entry"], result=False)
             except (ValueError, KeyError, TypeError):
                 raise ClosedRoomError("closed_room_not_enrolled") from None
-            self._wait_for_anchor(shell, entry, 1.6, "search_control_unverified")
+            try:
+                self._wait_for_anchor(shell, entry, 1.6, "search_control_unverified")
+            except ClosedRoomError as exc:
+                if exc.code != "search_control_unverified":
+                    raise
+                # A prior paste might have worked after its first read timed
+                # out. Reuse only an exact freshly copied query; no new input.
+                authorize()
+                self.gui.verify_query(shell, name)
+                return
             authorize()
             exact, point = self.gui.snapshot(shell, entry)
             if exact != entry.digest:
