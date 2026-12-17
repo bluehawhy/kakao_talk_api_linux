@@ -108,6 +108,48 @@ def identify(xid: int, config: Config) -> Window | None:
         return None
 
 
+def probe_native_windows():
+    """Read metadata only. No pixels, OCR, activation, or persistent writes."""
+    if not _LOCAL_DISPLAY.fullmatch(os.environ.get("DISPLAY","")):
+        return []
+    # Windows tagged as notifications by the X11 window manager only. Search
+    # visible top-level candidates; verify owner, process, type and geometry.
+    try:
+        ids = _run("xdotool","search","--onlyvisible","--maxdepth","3","--limit","65","--name",".*",timeout=.6).decode("ascii").split()
+    except (DesktopError, UnicodeError):
+        return []
+    if len(ids) > 64 or not all(v.isascii() and v.isdecimal() for v in ids):
+        return []
+    found = []
+    deadline = time.monotonic() + .7
+    for xid in dict.fromkeys(ids):
+        if time.monotonic() > deadline:
+            break
+        try:
+            win = int(xid)
+            props = _run("xprop","-id",hex(win),"WM_CLASS","_NET_WM_WINDOW_TYPE",timeout=.18).decode()
+            if not re.search(r"^_NET_WM_WINDOW_TYPE\(ATOM\) = _NET_WM_WINDOW_TYPE_NOTIFICATION$",props,re.M):
+                continue
+            match = re.search(r'^WM_CLASS\(STRING\) = "([A-Za-z0-9_. -]{1,80})", "([A-Za-z0-9_. -]{1,80})"$',props,re.M)
+            if not match:
+                continue
+            title = _run("xdotool","getwindowname",xid,timeout=.25).decode().removesuffix("\n")
+            if (len(title)>100 or (title and not title.isprintable()) or
+                title.casefold() in {"카카오톡","kakaotalk"} or
+                any(term in title.casefold() for term in _RESERVED)):
+                continue
+            geo = DesktopControl().window_geometry(win)
+            size = geo["width"],geo["height"]
+            if not (120<=size[0]<=560 and 36<=size[1]<=220):
+                continue
+            candidate = Config(title,match.groups(),size,frozenset())
+            if identify(win,candidate) is not None:
+                found.append({"title":title,"wm_class":list(candidate.wm_class),"size":list(size)})
+        except (DesktopError,OSError,ValueError,UnicodeError):
+            continue
+    return found[:4]
+
+
 def capture(window: Window, config: Config) -> Image.Image:
     # Capture this window ID only, never a whole desktop or a foreground chat.
     # ImageMagick is invoked without a shell, with a bounded verified XID.

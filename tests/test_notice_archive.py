@@ -99,6 +99,27 @@ class NoticeArchiveTests(unittest.TestCase):
             with store.connect() as db:
                 self.assertEqual(db.execute("select count(*) from previews").fetchone()[0],0)
 
+    def test_probe_reports_metadata_without_storage(self):
+        # 목적: 인증된 검수만 메타데이터를 반환하고 알림 DB나 이미지 캡처는 하지 않음.
+        # 방법: 실제 POST에 허용 세션을 주입하고 저장/캡처 호출이 없음을 확인.
+        profile = {"title":"","wm_class":["FixtureNotice","FixtureNotice"],"size":[320,90]}
+        route = "/v1/desktop/notification-previews/probe"
+        client = TestClient(main.app)
+        def verify(v):
+            if v != "Bearer fixture":
+                raise HTTPException(401)
+        with patch.object(main,"authorize_viewer_session",side_effect=verify),patch.object(
+                main,"desktop_transaction",return_value=nullcontext()),patch.object(
+                n,"probe_native_windows",return_value=[profile]) as probe,patch.object(
+                main,"_notice_db") as db,patch.object(n,"capture") as cap:
+            self.assertEqual(client.post(route).status_code,401)
+            r = client.post(route,headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(r.json(),{"state":"observed","profiles":[profile]})
+            self.assertEqual(r.headers["cache-control"],"no-store")
+            self.assertEqual(db.mock_calls,[])
+            cap.assert_not_called()
+            probe.assert_called_once()
+
     def test_http_requires_viewer_and_never_exposes_disabled_data(self):
         # 목적: 웹은 인증된 조회만 허용하고 미설정이면 데이터를 열지 않음.
         # 방법: ASGI에서 토큰 없는 GET, 인증 GET, POST 거부와 라우팅을 확인.

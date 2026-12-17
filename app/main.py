@@ -997,6 +997,32 @@ def send_self_test(body: SendSelfTest, authorization: str | None = Header(defaul
         return JSONResponse({"detail": {"code": "send_blocked"}}, status_code=409, headers=NO_STORE)
 
 
+_notice_probe_busy = asyncio.Lock()
+
+
+@app.post("/v1/desktop/notification-previews/probe")
+async def probe_notification_previews(authorization: str | None = Header(default=None)):
+    await asyncio.to_thread(authorize_viewer_session, authorization)
+    if _notice_probe_busy.locked():
+        return JSONResponse({"detail":{"code":"notification_probe_busy"}}, status_code=409, headers=NO_STORE)
+    async with _notice_probe_busy:
+        end = time.monotonic() + 19
+        while time.monotonic() < end:
+            try:
+                def scan():
+                    with desktop_transaction(timeout=.15):
+                        return notice_archive.probe_native_windows()
+                result = await asyncio.to_thread(scan)
+            except (DesktopError, OSError, ValueError):
+                result = []
+            if result:
+                await asyncio.to_thread(authorize_viewer_session, authorization)
+                return JSONResponse({"state":"observed","profiles":result},headers=NO_STORE)
+            await asyncio.sleep(.30)
+        await asyncio.to_thread(authorize_viewer_session, authorization)
+        return JSONResponse({"state":"not_observed","profiles":[]},headers=NO_STORE)
+
+
 @app.get("/v1/desktop/notification-previews")
 def notification_previews(authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
