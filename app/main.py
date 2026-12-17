@@ -26,6 +26,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 
 from app import chat_ocr, reinstall
 from app.internal_draft import DraftUnconfirmed
+from app.internal_self_chat_api import InternalSelfChat
+from app.internal_room_target import RoomTargetError, assert_unique_room, open_registered_room
+from app.named_chat import Ledger as NamedChatLedger, NamedChat, NamedChatError
 from app.internal_self_test import SendUnconfirmed
 from app.self_test_control import SelfChatCheck
 from app.settings import InvalidSettings, load_settings, update_desktop
@@ -846,7 +849,8 @@ class ChatObservationRequest(BaseModel):
 
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
-    if request.scope.get("path") in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
+    path = request.scope.get("path", "")
+    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
                             status_code=422, headers=NO_STORE)
@@ -958,6 +962,126 @@ def send_self_test(body: SendSelfTest, authorization: str | None = Header(defaul
         return JSONResponse({"detail": {"code": "send_unconfirmed"}}, status_code=409, headers=NO_STORE)
     except (DesktopError, OSError, ValueError):
         return JSONResponse({"detail": {"code": "send_blocked"}}, status_code=409, headers=NO_STORE)
+
+
+class InternalSelfChatPrepare(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    arm: StrictStr = Field(min_length=32, max_length=64)
+    text: StrictStr = Field(min_length=1, max_length=512)
+
+
+class InternalSelfChatSend(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticket: StrictStr = Field(min_length=32, max_length=64)
+    text: StrictStr = Field(min_length=1, max_length=512)
+
+
+_internal_self_chat = InternalSelfChat()
+
+
+def _require_self_chat_loopback(request: Request, authorization: str | None) -> None:
+    if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+        raise HTTPException(404, detail={"code": "not_found"}, headers=NO_STORE)
+    authorize(authorization)
+
+
+@app.post("/internal/v1/self-chat/prepare")
+def prepare_internal_self_chat(body: InternalSelfChatPrepare, request: Request,
+                               authorization: str | None = Header(default=None)):
+    _require_self_chat_loopback(request, authorization)
+    try:
+        ticket = _internal_self_chat.prepare(body.arm, body.text)
+        return JSONResponse({"state": "draft_verified", "ticket": ticket}, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError):
+        return JSONResponse({"detail": {"code": "prep_blocked_or_unconfirmed"}}, status_code=409, headers=NO_STORE)
+
+
+@app.post("/internal/v1/self-chat/send", status_code=202)
+def send_internal_self_chat(body: InternalSelfChatSend, request: Request,
+                            authorization: str | None = Header(default=None)):
+    _require_self_chat_loopback(request, authorization)
+    try:
+        _internal_self_chat.send(body.ticket, body.text)
+        return JSONResponse({"state": "send_dispatched", "delivery_verified": False},
+                            status_code=202, headers=NO_STORE)
+    except SendUnconfirmed:
+        return JSONResponse({"detail": {"code": "send_unconfirmed_do_not_retry"}}, status_code=409, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError):
+        return JSONResponse({"detail": {"code": "send_blocked"}}, status_code=409, headers=NO_STORE)
+
+
+class InternalNamedRoom(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: StrictStr = Field(min_length=1, max_length=120)
+
+
+class InternalNamedPrepare(InternalNamedRoom):
+    request_id: UUID4
+    text: StrictStr = Field(min_length=1, max_length=512)
+    arm: StrictStr = Field(min_length=32, max_length=64)
+
+
+class InternalNamedSend(InternalNamedRoom):
+    request_id: UUID4
+    text: StrictStr = Field(min_length=1, max_length=512)
+    ticket: StrictStr = Field(min_length=32, max_length=64)
+
+
+_named_chat = NamedChat(
+    ledger=NamedChatLedger(Path("/data/wine/.kakao-named-send-v1.sqlite3")),
+    navigate=open_registered_room, assert_unique=assert_unique_room,
+)
+
+
+def _named_chat_error(exc) -> JSONResponse:
+    if isinstance(exc, (NamedChatError, RoomTargetError)):
+        return JSONResponse({"detail": {"code": exc.code}}, status_code=exc.status, headers=NO_STORE)
+    return JSONResponse({"detail": {"code": "desktop_blocked"}}, status_code=409, headers=NO_STORE)
+
+
+@app.post("/internal/v1/chat/open")
+def open_internal_named_chat(body: InternalNamedRoom, request: Request,
+                             authorization: str | None = Header(default=None)):
+    _require_self_chat_loopback(request, authorization)
+    try:
+        _named_chat.open(body.name)
+        return JSONResponse({"state": "foreground_verified"}, headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/internal/v1/chat/prepare")
+def prepare_internal_named_chat(body: InternalNamedPrepare, request: Request,
+                                authorization: str | None = Header(default=None)):
+    _require_self_chat_loopback(request, authorization)
+    try:
+        ticket = _named_chat.prepare(str(body.request_id), body.name, body.text, body.arm)
+        return JSONResponse({"state": "draft_verified", "ticket": ticket}, headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/internal/v1/chat/send")
+def send_internal_named_chat(body: InternalNamedSend, request: Request,
+                             authorization: str | None = Header(default=None)):
+    _require_self_chat_loopback(request, authorization)
+    try:
+        state = _named_chat.send(str(body.request_id), body.name, body.text, body.ticket)
+        code = 202 if state in {"dispatched_unconfirmed", "dispatch_unknown"} else 409
+        return JSONResponse({"state": state, "delivery_verified": False}, status_code=code, headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.get("/internal/v1/chat/requests/{request_id}")
+def status_internal_named_chat(request_id: UUID4, request: Request,
+                               authorization: str | None = Header(default=None)):
+    _require_self_chat_loopback(request, authorization)
+    try:
+        state = _named_chat.status(str(request_id))
+        return JSONResponse({"state": state, "delivery_verified": False}, headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
 
 
 @app.post("/v1/desktop/click")

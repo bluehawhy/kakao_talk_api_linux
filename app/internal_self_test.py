@@ -15,7 +15,7 @@ class SendUnconfirmed(DesktopError):
     """The single send action may have occurred. Do not automatically retry."""
 
 
-def verify_test_draft(before) -> None:
+def verify_test_draft(before, expected_text: str = TEST_MESSAGE) -> None:
     """Confirm the exact fixed draft; release its selection without pressing Enter."""
     control = DesktopControl()
     if current_focus() != before:
@@ -30,14 +30,14 @@ def verify_test_draft(before) -> None:
     if current_focus() != before:
         raise DraftRejected("focus_changed_after_copy")
     control.press("Right")
-    if draft != TEST_MESSAGE:
+    if draft != expected_text:
         raise DraftRejected("draft_does_not_exactly_match")
     if current_focus() != before:
         raise DraftRejected("focus_changed_after_comparison")
 
 
 def send_confirmed_draft(*, window_id: int, expected_title: str,
-                         expected_focus=None, before_dispatch=None) -> None:
+                         expected_focus=None, before_dispatch=None, expected_text: str = TEST_MESSAGE) -> None:
     """Only send the fixed text after reading it back from the composer.
 
     The operator must have opened the self-chat via KakaoTalk's self-chat menu
@@ -48,7 +48,7 @@ def send_confirmed_draft(*, window_id: int, expected_title: str,
         if (before.window != window_id or before.title != expected_title or
                 (expected_focus is not None and before != expected_focus)):
             raise DraftRejected("wrong_window")
-        verify_test_draft(before)
+        verify_test_draft(before, expected_text)
         if before_dispatch is not None:
             before_dispatch()
         if current_focus() != before:
