@@ -238,7 +238,7 @@ class AutoSelfRoom:
             raise AutoSelfError("self_chat_tab_unverified")
         return frame.x+point[0],frame.y+point[1]
 
-    def wine_chat_tab(self,shell,frame,point,authorize):
+    def wine_chat_tab(self,shell,frame,point,authorize,*,search=False):
         # The X11 pointer can be on the correct surface without the Wine
         # application acting on XTest. Deliver only a guarded tab click
         # through the authenticated client's native Win32 message loop.
@@ -246,15 +246,17 @@ class AutoSelfRoom:
             raise AutoSelfError("self_chat_window_unverified")
         authorize()
         self.native.guard(shell)
+        phase="search" if search else "tab"
+        mode=("search",) if search else ()
         try:
-            _run("wine","/opt/kakao/kakao-chat-tab.exe",*map(str,(*point,frame.x,frame.y,shell.width,shell.height)),timeout=3.0)
+            _run("wine","/opt/kakao/kakao-chat-tab.exe",*map(str,(*point,frame.x,frame.y,shell.width,shell.height)),*mode,timeout=3.0)
         except DesktopError as exc:
             # Only emit a fixed return code; never include raw Wine output.
             match=re.search(r"exit code (1[0-4])$",str(exc))
             result=match[1] if match else "unavailable"
-            print(f"KAKAO_AUTO_SELF phase=tab state=wine_input_unverified reason={result}",flush=True)
+            print(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_unverified reason={result}",flush=True)
             return False
-        print("KAKAO_AUTO_SELF phase=tab state=wine_input_delivered",flush=True)
+        print(f"KAKAO_AUTO_SELF phase={phase} state=wine_input_delivered",flush=True)
         return True
 
     def repaint(self,shell):
@@ -274,28 +276,22 @@ class AutoSelfRoom:
         """Recognize the first toolbar icon, a ring with a southeast handle."""
         image=frame.image
         w,_=image.size
-        # The real Chats toolbar puts search well to the left of the two
-        # speech-bubble buttons. Scope the pixel test to the search slot.
-        points=set()
-        for y in range(34,66):
-            for x in range(int(w*.708),int(w*.777)):
-                r,g,b=image.getpixel((x,y))
-                if max(r,g,b)<=147:
-                    points.add((x,y))
-        if not 28<=len(points)<=155:
+        # Confirm a dark icon near the observed search slot; the other
+        # toolbar buttons are well outside it. Avoid assuming the thin
+        # antialiased circle has its darkest pixels at any exact endpoint.
+        left,right=int(w*.703),int(w*.785)
+        points=[(x,y) for y in range(32,69) for x in range(left,right)
+                if max(image.getpixel((x,y)))<=173]
+        if not 20<=len(points)<=190:
             return None
-        left,right=min(p[0] for p in points),max(p[0] for p in points)
-        top,bottom=min(p[1] for p in points),max(p[1] for p in points)
-        if not (12<=right-left<=22 and 12<=bottom-top<=22):
+        lx,rx=min(x for x,_ in points),max(x for x,_ in points)
+        ly,ry=min(y for _,y in points),max(y for _,y in points)
+        if not (9<=rx-lx<=25 and 9<=ry-ly<=25):
             return None
-        cx,cy=(left+right-3)//2,(top+bottom-3)//2
-        # Require a white central hole and the isolated southeast handle,
-        # not just any dark element in the toolbar.
-        if any(max(image.getpixel((x,y)))<210 for x in range(cx-2,cx+3) for y in range(cy-2,cy+3)):
+        cx,cy=(lx+rx-3)//2,(ly+ry-3)//2
+        if not (int(w*.718)<=cx<=int(w*.770) and 39<=cy<=57):
             return None
-        if not any(x>=right-2 and y>=bottom-2 for x,y in points):
-            return None
-        if len({y for x,y in points if x==left})<2 or len({x for x,y in points if y==top})<2:
+        if min(image.getpixel((cx,cy)))<200:
             return None
         return frame.x+cx,frame.y+cy
 
@@ -422,7 +418,13 @@ class AutoSelfRoom:
                     time.sleep(.63)
                     before=self.frame(shell)
                     box=self.search_box(before)
+                    if box is None and self.header(before) and self.search_icon(before)==icon:
+                        if self.wine_chat_tab(shell,before,icon,authorize,search=True):
+                            time.sleep(.55)
+                            before=self.frame(shell)
+                            box=self.search_box(before)
                 else:
+                    print("KAKAO_AUTO_SELF phase=search state=icon_unverified",flush=True)
                     authorize()
                     self.native.shortcut(shell)
                     time.sleep(.43)

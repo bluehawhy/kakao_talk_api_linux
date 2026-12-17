@@ -30,11 +30,13 @@ static int own_kakao_client(HWND window, DWORD *pid) {
 
 int wmain(int argc, wchar_t **argv) {
     int x, y, sx, sy, width, height;
-    if (argc != 7 || !number(argv[1], 0, 3000, &x) || !number(argv[2], 0, 3000, &y) ||
+    int search = argc == 8 && !wcscmp(argv[7], L"search");
+    if ((argc != 7 && !search) || !number(argv[1], 0, 3000, &x) || !number(argv[2], 0, 3000, &y) ||
         !number(argv[3], 0, 3000, &sx) || !number(argv[4], 0, 3000, &sy) ||
-        !number(argv[5], 300, 500, &width) || !number(argv[6], 460, 900, &height) ||
-        (x - sx) * 100 < width * 4 || (x - sx) * 100 > width * 13 ||
-        y - sy < 77 || y - sy > 128) return 10;
+        !number(argv[5], 300, 500, &width) || !number(argv[6], 460, 900, &height)) return 10;
+    const int px = (x - sx) * 100, y_offset = y - sy;
+    if (search ? (px < width * 71 || px > width * 78 || y_offset < 38 || y_offset > 58)
+               : (px < width * 4 || px > width * 13 || y_offset < 77 || y_offset > 128)) return 10;
     SetProcessDPIAware();
     POINT p = {x, y};
     HWND foreground = GetForegroundWindow();
