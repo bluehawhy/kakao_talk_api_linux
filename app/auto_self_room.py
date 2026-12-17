@@ -212,6 +212,18 @@ class AutoSelfRoom:
                 if not heading or heading[0]!="채팅":
                     before=self.repaint(shell)
                     heading=self.header(before)
+                if heading and heading[0]=="친구":
+                    # Try only one navigation shortcut after the confirmed
+                    # friend tab remains. This never selects a chat or sends.
+                    authorize()
+                    self.native.guard(shell)
+                    self.desktop.press("ctrl+Tab")
+                    time.sleep(.55)
+                    before=self.frame(shell)
+                    heading=self.header(before)
+                    if not heading or heading[0]!="채팅":
+                        before=self.repaint(shell)
+                        heading=self.header(before)
                 if not heading or heading[0]!="채팅":
                     print("KAKAO_AUTO_SELF phase=tab state=switch_unconfirmed",flush=True)
                     raise AutoSelfError("self_chat_tab_unverified")

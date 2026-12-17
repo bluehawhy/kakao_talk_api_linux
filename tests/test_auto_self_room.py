@@ -77,3 +77,16 @@ class AutoSelfRoomTests(unittest.TestCase):
         desktop.click.assert_called_once_with(122,171)
         repaint.assert_called_once_with(self.shell)
         gui.choose.assert_not_called()
+
+    def test_single_navigation_shortcut_only_after_confirmed_friend_view(self):
+        # 목적: 마우스 탭 전환 실패 후에도 검색이나 메세지 전송 대신 탭 전환 키만 한 번 사용.
+        # 방법: 오래된 친구 프레임 뒤 단축키가 채팅 헤더를 보여주는 상황을 모의.
+        gui,desktop=Mock(),Mock()
+        server=a.AutoSelfRoom(desktop=desktop,native=gui)
+        with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
+                server,"frame",return_value=self.frame),patch.object(server,"header",side_effect=[("친구",40),("친구",40),("친구",40),("채팅",40)]),patch.object(
+                server,"repaint",return_value=self.frame),patch.object(server,"search_box",return_value=None),patch.object(a.time,"sleep"):
+            with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
+                server.open(self.NAME,authorize=Mock())
+        desktop.press.assert_called_once_with("ctrl+Tab")
+        gui.choose.assert_not_called()
