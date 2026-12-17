@@ -61,8 +61,8 @@ class AutoSelfRoomTests(unittest.TestCase):
                 server.open(self.NAME,authorize=Mock())
         gui.choose.assert_not_called()
 
-    def test_chat_tab_stale_frame_repaint_never_clicks_a_contact(self):
-        # 목적: 안 읽음 배지 기준 채팅 탭만 클릭하고 오래된 화면은 네이티브 화면 갱신 후 재확인.
+    def test_chat_tab_late_frame_never_clicks_a_contact(self):
+        # 목적: 안 읽음 배지 기준 채팅 탭만 클릭하고 오래된 화면은 다음 프레임에서 재확인.
         # 방법: 친구-친구-채팅 순서의 합성 헤더와 흐림을 주입해 원래의 좌표와 1회만 클릭하는지 검사.
         gui,desktop=Mock(),Mock()
         server=a.AutoSelfRoom(desktop=desktop,native=gui)
@@ -77,7 +77,7 @@ class AutoSelfRoomTests(unittest.TestCase):
                 server.open(self.NAME,authorize=Mock())
         click.assert_called_once()
         self.assertEqual(click.call_args.args[:3],(self.shell,frame,(121,172)))
-        repaint.assert_called_once_with(self.shell)
+        repaint.assert_not_called()
         gui.choose.assert_not_called()
 
     def test_native_wine_click_only_after_confirmed_friend_view(self):
@@ -143,3 +143,14 @@ class AutoSelfRoomTests(unittest.TestCase):
             self.assertFalse(server.wine_chat_tab(self.shell,self.frame,(122,175),Mock()))
         gui.guard.assert_called_once_with(self.shell)
         cmd.assert_called_once_with("wine","/opt/kakao/kakao-chat-tab.exe","122","175","90","70","400","640",timeout=3.0)
+
+
+    def test_header_reads_only_korean_glyphs_before_dropdown(self):
+        # 목적: 채팅 제목 옆의 삼각형이 OCR 문자가 되어도 채팅 탭을 구분.
+        # 방법: 실제 배치에 맞춰 좁은 두 글자 영역과 한국어 OCR 호출을 확인.
+        with patch.object(a,"_ocr",return_value=[self.row("채 팅 ▾",87,47)]) as ocr:
+            self.assertEqual(a.AutoSelfRoom.header(self.frame),("채팅",47))
+        self.assertEqual(ocr.call_args.args[1],(74,26,124,72))
+        self.assertEqual(ocr.call_args.kwargs["language"],"kor")
+        with patch.object(a,"_ocr",return_value=[self.row("채팅방",87,47)]):
+            self.assertIsNone(a.AutoSelfRoom.header(self.frame))

@@ -188,11 +188,15 @@ class AutoSelfRoom:
     @staticmethod
     def header(frame):
         w,_=frame.image.size
-        for mode in (7,11):
-            rows=_ocr(frame.image,(int(w*.17),10,int(w*.56),77),psm=mode)
+        # In the actual Chats view the dropdown triangle sits just after
+        # 채팅; OCR of the full heading often includes it in the same word.
+        # Read the two glyphs on their own; never infer Chats from a badge.
+        regions=((int(w*.185),26,int(w*.310),72),(int(w*.17),10,int(w*.56),77))
+        for area,mode,language in ((regions[0],7,"kor"),(regions[0],8,"kor"),(regions[1],11,"kor+eng")):
+            rows=_ocr(frame.image,area,psm=mode,language=language)
             for row in rows:
-                label=_text(row).strip(" ▼▾")
-                if label in {"친구","채팅"} and min(x.confidence for x in row)>=68:
+                label=_text(row).strip(" ▼▾▸▿▴-–").replace(" ","")
+                if label in {"친구","채팅"} and min(x.confidence for x in row)>=60:
                     return label, min(x.y for x in row)
         return None
 
@@ -356,8 +360,16 @@ class AutoSelfRoom:
                 before=self.frame(shell)
                 heading=self.header(before)
                 if not heading or heading[0]!="채팅":
-                    before=self.repaint(shell)
-                    heading=self.header(before)
+                    # Wine may expose the new view on a later frame; give it
+                    # a second capture before minimizing it for a repaint.
+                    time.sleep(.34)
+                    late=self.frame(shell)
+                    label=self.header(late)
+                    if label:
+                        before,heading=late,label
+                    elif not heading:
+                        before=self.repaint(shell)
+                        heading=self.header(before)
                 if heading and heading[0]=="친구":
                     # Use a different input mechanism only on a fresh
                     # confirmed Friends view with the same verified icon.
