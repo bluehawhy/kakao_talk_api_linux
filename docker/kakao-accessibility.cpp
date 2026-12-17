@@ -50,16 +50,37 @@ struct Client {
             current==pid && GetWindowRect(hwnd,&now) && EqualRect(&now,&bounds);
     }
     bool owns(IUIAutomationElement *e) const {
-        int process=0;
-        if(!e) return false;
-        if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0) return DWORD(process)==pid;
-        // Some Wine proxy elements do not report their provider PID. Accept
-        // only a concrete native HWND that belongs to the same foreground root.
+        if(!e || !guard()) return false;
+        // Wine's proxy can report a PID from a different identity namespace.
+        // A concrete HWND is stronger evidence: use Win32 ownership directly
+        // and reject a contradictory handle, even if the UIA PID matches.
         UIA_HWND native=nullptr;
         DWORD actual=0;
-        if(FAILED(e->get_CurrentNativeWindowHandle(&native)) || !native) return false;
-        HWND win=reinterpret_cast<HWND>(native);
-        return GetAncestor(win,GA_ROOT)==hwnd && GetWindowThreadProcessId(win,&actual) && actual==pid;
+        if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native) {
+            HWND win=reinterpret_cast<HWND>(native);
+            return GetAncestor(win,GA_ROOT)==hwnd &&
+                   GetWindowThreadProcessId(win,&actual) && actual==pid;
+        }
+        int process=0;
+        if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0 && DWORD(process)==pid) return true;
+
+        // Windowless UIA elements have no HWND. Independently prove the
+        // actual Win32 hit at the reported center is in this foreground root,
+        // then confirm the exact same UIA element occupies that point.
+        // This is a read-only hit test, never a coordinate click.
+        RECT r{};
+        if(FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+           r.left<bounds.left || r.top<bounds.top || r.right>bounds.right ||
+           r.bottom>bounds.bottom || r.right<=r.left || r.bottom<=r.top) return false;
+        POINT p{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+        HWND hit=WindowFromPoint(p);
+        if(!hit || GetAncestor(hit,GA_ROOT)!=hwnd ||
+           !GetWindowThreadProcessId(hit,&actual) || actual!=pid) return false;
+        IUIAutomationElement *raw=nullptr;
+        if(FAILED(uia->ElementFromPoint(p,&raw)) || !raw) return false;
+        Ptr<IUIAutomationElement> under(raw);
+        BOOL same_element=FALSE;
+        return guard() && SUCCEEDED(uia->CompareElements(e,under.get(),&same_element)) && same_element;
     }
     bool visible(IUIAutomationElement *e, RECT &r) const {
         BOOL off=TRUE;

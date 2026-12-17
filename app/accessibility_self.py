@@ -48,7 +48,7 @@ class AccessibilitySelf:
         if not is_smoke_test(name, TEST_MESSAGE):
             raise AutoSelfError("self_chat_accessibility_unverified")
         try:
-            _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, name, timeout=5)
+            _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, name, timeout=10)
         except DesktopError as exc:
             reason = Reason.UIA_UNAVAILABLE
             if isinstance(exc, DesktopCommandError):
