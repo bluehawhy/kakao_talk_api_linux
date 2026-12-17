@@ -12,7 +12,6 @@ import shutil
 import subprocess
 import time
 from threading import Lock
-from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -21,10 +20,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from typing import Literal
 import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import chat_ocr, reinstall
+from app.internal_draft import DraftUnconfirmed
+from app.internal_self_test import SendUnconfirmed
+from app.self_test_control import SelfChatCheck
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -843,7 +846,7 @@ class ChatObservationRequest(BaseModel):
 
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
-    if request.scope.get("path") == "/v1/desktop/chat-ocr":
+    if request.scope.get("path") in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
                             status_code=422, headers=NO_STORE)
@@ -915,6 +918,46 @@ def capture_desktop_screenshot(authorization: str | None = Header(default=None),
             detail={"code": "screen_capture_failed", "message": str(exc)},
         ) from exc
     return Response(content=image, media_type="image/png", headers=headers)
+
+
+class PrepareSelfTest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm_self_chat: StrictBool
+
+
+class SendSelfTest(PrepareSelfTest):
+    ticket: StrictStr = Field(min_length=30, max_length=60)
+
+
+_self_chat_check = SelfChatCheck()
+
+
+@app.post("/v1/desktop/self-test/prepare")
+def prepare_self_test(body: PrepareSelfTest, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    if body.confirm_self_chat is not True:
+        return JSONResponse({"detail": {"code": "self_chat_confirmation_required"}}, status_code=422, headers=NO_STORE)
+    try:
+        ticket = _self_chat_check.prepare(authorization, lambda: authorize_viewer_session(authorization))
+        return JSONResponse({"state": "draft_verified", "ticket": ticket}, headers=NO_STORE)
+    except DraftUnconfirmed:
+        return JSONResponse({"detail": {"code": "draft_unconfirmed"}}, status_code=409, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError):
+        return JSONResponse({"detail": {"code": "draft_not_ready"}}, status_code=409, headers=NO_STORE)
+
+
+@app.post("/v1/desktop/self-test/send")
+def send_self_test(body: SendSelfTest, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    if body.confirm_self_chat is not True:
+        return JSONResponse({"detail": {"code": "self_chat_confirmation_required"}}, status_code=422, headers=NO_STORE)
+    try:
+        _self_chat_check.send(authorization, body.ticket, lambda: authorize_viewer_session(authorization))
+        return JSONResponse({"state": "send_dispatched"}, headers=NO_STORE)
+    except SendUnconfirmed:
+        return JSONResponse({"detail": {"code": "send_unconfirmed"}}, status_code=409, headers=NO_STORE)
+    except (DesktopError, OSError, ValueError):
+        return JSONResponse({"detail": {"code": "send_blocked"}}, status_code=409, headers=NO_STORE)
 
 
 @app.post("/v1/desktop/click")

@@ -53,6 +53,7 @@
     #chat-read-shot { display:block; max-width:100%; max-height:61vh; width:auto; height:auto; margin:0 auto 12px; cursor:crosshair; }
     #chat-read-coordinates input { width:5.5rem; }
     #chat-read-results { overflow-wrap:anywhere; white-space:pre-wrap; line-height:1.6; }
+    #self-test-panel[hidden] { display: none; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
     .tools { padding: 16px; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -162,6 +163,18 @@
       </div>
       <p id="chat-read-pick-state" class="notice" role="status" aria-live="polite"></p>
     </dialog>
+    <section id="self-test-panel" class="card tools" aria-labelledby="self-test-title" hidden>
+      <div class="tools-header">
+        <h2 id="self-test-title">나와의 채팅 전송 검수</h2>
+        <div class="controls">
+          <button id="self-test-prepare" type="button" disabled>테스트 초안 입력</button>
+          <button id="self-test-send" type="button" disabled>테스트 성공! 보내기</button>
+        </div>
+      </div>
+      <p class="ocr-summary">카카오톡 내 프로필에서 ‘나와의 채팅’을 열고, 비어 있는 작성란을 클릭하세요. 문구는 서버 안에서 입력하며 다른 메시지는 전송할 수 없습니다.</p>
+      <label><input type="checkbox" id="self-test-confirm"> 나와의 채팅과 작성란을 확인했어요</label>
+      <p id="self-test-state" class="notice" role="status" aria-live="polite"></p>
+    </section>
     <footer>OCR 인식은 텍스트와 좌표만 표시합니다. 마우스 클릭은 인식된 지원 버튼을 직접 선택하고 실행할 때만 전달됩니다.</footer>
   </main>
   <script>
@@ -807,6 +820,93 @@
           }
         } finally {
           if (id === sequence) { busy = false; sync(); }
+        }
+      });
+      sync();
+    })();
+  </script>
+  <script>
+    (() => {
+      const el = (key) => document.getElementById("self-test-" + key);
+      const panel = el("panel"), confirm = el("confirm"), prepare = el("prepare");
+      const send = el("send"), state = el("state");
+      let ticket = null, busy = false, version = 0, session = "", timer, finished = false;
+      const sync = () => {
+        panel.hidden = !session;
+        confirm.disabled = busy || finished;
+        prepare.disabled = !session || !confirm.checked || busy || !!ticket || finished;
+        send.disabled = !session || !confirm.checked || busy || !ticket || finished;
+      };
+      function invalidate(message) {
+        version++;
+        ticket = null;
+        busy = false;
+        clearTimeout(timer);
+        confirm.checked = false;
+        state.textContent = message;
+        sync();
+      }
+      function start(kind) {
+        return api("/v1/desktop/self-test/" + kind, {
+          method: "POST", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(kind === "prepare" ? {confirm_self_chat:true} : {confirm_self_chat:true, ticket})
+        });
+      }
+      window.addEventListener("kakao-chat-session", () => {
+        session = token;
+        finished = false;
+        invalidate("");
+      });
+      window.addEventListener("pagehide", () => { session = ""; invalidate(""); });
+      screenRefreshButton.addEventListener("click", () => {
+        if (session) invalidate("연결을 다시 열었어요. 초안과 방을 다시 확인해 주세요.");
+      });
+      confirm.addEventListener("change", () => {
+        if (!confirm.checked && ticket) invalidate("전송을 취소했어요. 작성란에 남은 테스트 초안을 확인해 주세요.");
+        sync();
+      });
+      prepare.addEventListener("click", async () => {
+        if (prepare.disabled) return;
+        const requestVersion = ++version;
+        busy = true;
+        state.textContent = "서버에서 테스트 초안을 입력하고 확인하는 중…";
+        sync();
+        try {
+          const response = await start("prepare");
+          if (requestVersion !== version) return;
+          if (response.state !== "draft_verified" || typeof response.ticket !== "string") throw new Error();
+          ticket = response.ticket;
+          state.textContent = "작성란의 문구를 확인했어요. 카카오톡 화면에서 나와의 채팅이 맞는지 확인하고 보내기를 누르세요.";
+          timer = setTimeout(() => invalidate("90초가 지났어요. 작성란의 초안을 확인해 주세요."), 90000);
+        } catch (error) {
+          if (requestVersion === version) {
+            if (error.code === "viewer_session_expired") expireSession();
+            else invalidate("초안 확인에 실패했어요. 다시 입력하기 전에 방과 작성란을 확인해 주세요.");
+          }
+        } finally {
+          if (requestVersion === version) { busy = false; sync(); }
+        }
+      });
+      send.addEventListener("click", async () => {
+        if (send.disabled) return;
+        const requestVersion = ++version;
+        busy = true;
+        finished = true;
+        clearTimeout(timer);
+        sync();
+        state.textContent = "서버에서 확인한 문구를 한 번만 전송하는 중…";
+        try {
+          const response = await start("send");
+          if (requestVersion !== version) return;
+          if (response.state !== "send_dispatched") throw new Error();
+          state.textContent = "전송 키를 한 번 눌렀어요. 카카오톡에서 새 말풍선을 확인해 주세요.";
+        } catch (error) {
+          if (requestVersion === version) {
+            if (error.code === "viewer_session_expired") expireSession();
+            else state.textContent = "전송 여부를 확인하지 못했어요. 말풍선을 확인하기 전에는 다시 시도하지 마세요.";
+          }
+        } finally {
+          if (requestVersion === version) { ticket = null; busy = false; sync(); }
         }
       });
       sync();
