@@ -279,9 +279,21 @@ def health() -> dict[str, str]:
 
 
 @app.get("/viewer/{asset_path:path}")
-def viewer_asset(asset_path: str) -> FileResponse:
+def viewer_asset(asset_path: str) -> Response:
     if asset_path == "managed.html":
         return HTMLResponse(_managed_viewer_html(), headers={"Cache-Control": "no-store"})
+    if asset_path == "managed-client.js":
+        return FileResponse(
+            Path(__file__).with_name("viewer_client.js"), media_type="text/javascript",
+            headers={"Cache-Control": "no-store"},
+        )
+    if asset_path == "managed-vnc.html":
+        # Keep the packaged UI and apply our bridge only to the managed view.
+        html = (NOVNC / "vnc.html").read_text(encoding="utf-8")
+        if "</head>" not in html:
+            raise HTTPException(status_code=503, detail="viewer_client_unavailable")
+        html = html.replace("</head>", '<script type="module" src="managed-client.js"></script></head>', 1)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
     asset = (NOVNC / asset_path).resolve()
     if not asset.is_relative_to(NOVNC) or not asset.is_file():
         raise HTTPException(status_code=404, detail="Not Found")
@@ -289,63 +301,8 @@ def viewer_asset(asset_path: str) -> FileResponse:
 
 
 def _managed_viewer_html() -> str:
-    return r'''<!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<style>html,body{margin:0;width:100%;height:100%;background:#090b10;color:#dbe4f5;font:14px system-ui}#state{position:absolute;z-index:2;left:12px;top:12px;padding:8px 11px;border-radius:8px;background:#171c28dd;color:#dbe4f5}iframe{width:100%;height:100%;border:0}</style></head>
-<body><div id="state">세션 연결 대기 중</div><iframe id="vnc" title="카카오톡 가상 데스크톱"></iframe>
-<script>
-(() => {
-  const allowedParent = new URLSearchParams(location.search).get("parentOrigin") || new URL(document.referrer).origin;
-  const base = location.pathname.replace(/\/viewer\/managed\.html$/, "");
-  const state = document.getElementById("state");
-  const vnc = document.getElementById("vnc");
-  let token = "";
-  let password = "";
-  let lastSubmit = 0;
-  let timer = null;
-  const status = (text) => { state.textContent = text; parent.postMessage({type:"kakao-viewer-state", text}, allowedParent); };
-  async function connect(sessionToken) {
-    token = sessionToken;
-    status("VNC 세션 확인 중");
-    const response = await fetch(base + "/v1/desktop/session/credentials", {
-      headers: {Authorization: "Bearer " + token}, cache: "no-store"
-    });
-    if (!response.ok) throw new Error("로그인 세션이 만료됐습니다. 다시 로그인하세요.");
-    const result = await response.json();
-    password = result.vnc_password;
-    const path = base.replace(/^\//, "") + "/viewer/websockify";
-    vnc.src = base + "/viewer/vnc.html?autoconnect=true&resize=scale&path=" + encodeURIComponent(path);
-    status("가상 화면 연결 중");
-    clearInterval(timer);
-    timer = setInterval(() => {
-      try {
-        const doc = vnc.contentDocument;
-        const field = doc && doc.getElementById("noVNC_password_input");
-        const button = doc && doc.getElementById("noVNC_credentials_button");
-        if (field && button && Date.now() - lastSubmit > 1500) {
-          field.value = password;
-          field.dispatchEvent(new Event("input", {bubbles:true}));
-          button.click();
-          lastSubmit = Date.now();
-          status("VNC 비밀번호 입력 완료");
-        }
-      } catch (_) {}
-      if (Date.now() >= Number(result.expires_at) * 1000) {
-        clearInterval(timer);
-        password = "";
-        token = "";
-        vnc.src = "about:blank";
-        status("1시간 세션이 만료됐습니다. 다시 로그인하세요.");
-      }
-    }, 400);
-  }
-  window.addEventListener("message", (event) => {
-    if (event.origin !== allowedParent || event.source !== parent || event.data?.type !== "kakao-viewer-session") return;
-    connect(String(event.data.token || "")).catch((error) => status(error.message || "화면 연결에 실패했습니다."));
-  });
-  window.addEventListener("pagehide", () => { password = ""; token = ""; clearInterval(timer); });
-})();
-</script></body></html>'''
+    return Path(__file__).with_name("viewer_managed.html").read_text(encoding="utf-8")
+
 
 @app.websocket("/websockify")
 async def websockify(websocket: WebSocket) -> None:

@@ -49,6 +49,11 @@
     #confirm-reinstall { background:#7b292f; border-color:#bd6068; }
     .capture-dialog form { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
     #screen-capture-image { display:block; max-width:100%; max-height:82vh; width:auto; height:auto; margin:auto; object-fit:contain; background:#090b10; }
+    #chat-read-panel[hidden], #chat-read-results[hidden] { display: none; }
+    #chat-read-title small { color:#9aa6bd; font-size:12px; }
+    #chat-read-shot { display:block; max-width:100%; max-height:61vh; width:auto; height:auto; margin:0 auto 12px; cursor:crosshair; }
+    #chat-read-coordinates input { width:5.5rem; }
+    #chat-read-results { overflow-wrap:anywhere; white-space:pre-wrap; line-height:1.6; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
     .tools { padding: 16px; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
@@ -133,6 +138,31 @@
       <div id="ocr-lines" class="ocr-lines"><span class="empty">아직 OCR 결과가 없습니다.</span></div>
       <p id="ocr-notice" class="notice" role="status" aria-live="polite"></p>
     </section>
+    <section id="chat-read-panel" class="card tools" aria-labelledby="chat-read-title" hidden>
+      <div class="tools-header"><h2 id="chat-read-title">대화 읽기 <small>베타</small></h2>
+        <div class="controls">
+          <button id="chat-read-prepare" type="button">말풍선 영역 지정</button>
+          <button id="chat-read-run" type="button" disabled>대화 읽기</button>
+          <button id="chat-read-reset" type="button" disabled>기준 초기화</button>
+        </div>
+      </div>
+      <p class="ocr-summary">방을 열고 맨 아래로 이동한 뒤 말풍선 영역만 지정하세요. 목록·제목·입력칸은 제외하세요. 방을 바꾸거나 화면을 스크롤했다면 기준을 초기화하세요.</p>
+      <p id="chat-read-state" class="notice" role="status" aria-live="polite">읽기는 화면을 클릭하거나 메시지를 보내지 않습니다.</p>
+      <ol id="chat-read-results" aria-label="인식한 말풍선" hidden></ol>
+    </section>
+    <dialog id="chat-read-dialog" class="capture-dialog" aria-labelledby="chat-read-pick-title">
+      <form method="dialog"><strong id="chat-read-pick-title">말풍선 영역 지정</strong><button type="submit">닫기</button></form>
+      <p>화면에서 영역의 왼쪽 위와 오른쪽 아래를 차례로 누르거나, 아래에 좌표를 직접 입력하세요.</p>
+      <img id="chat-read-shot" alt="영역 지정용 카카오톡 화면" draggable="false">
+      <div class="controls" id="chat-read-coordinates">
+        <label>왼쪽 <input id="chat-read-x" type="number" aria-label="왼쪽 좌표" min="0" step="1"></label>
+        <label>위 <input id="chat-read-y" type="number" aria-label="위 좌표" min="0" step="1"></label>
+        <label>너비 <input id="chat-read-width" type="number" aria-label="영역 너비" min="1" step="1"></label>
+        <label>높이 <input id="chat-read-height" type="number" aria-label="영역 높이" min="1" step="1"></label>
+        <button id="chat-read-apply" type="button">영역 사용</button>
+      </div>
+      <p id="chat-read-pick-state" class="notice" role="status" aria-live="polite"></p>
+    </dialog>
     <section id="dot-access" class="card tools" hidden aria-label="Dot 비공개 화면 조회">
       <h2>Dot 비공개 화면 조회</h2>
       <p>설치 상태와 현재 화면만 7일간 조회할 수 있어요. 새 토큰을 발급하면 기존 토큰은 즉시 무효가 됩니다.</p>
@@ -233,6 +263,7 @@
     let selectedWord = null;
     let selectedOcrWord = null;
     let latestOcr = null;
+    let lastViewerRefresh = 0;
     let expiryTimer = null;
     let screenCaptureUrl = null;
     let installation = null;
@@ -243,6 +274,7 @@
     function screenMessage(heading, description) { messageTitle.textContent = heading; messageDetail.textContent = description; message.hidden = false; }
     function setSession(value, expiresAt) {
       token = value;
+      window.dispatchEvent(new Event("kakao-chat-session"));
       dotPanel.hidden = !dotAllowed;
       sessionStorage.setItem("kakaoViewerToken", value);
       sessionStorage.setItem("kakaoViewerExpiresAt", String(expiresAt));
@@ -259,6 +291,7 @@
     }
     function clearSession() {
       token = "";
+      window.dispatchEvent(new Event("kakao-chat-session"));
       dotPanel.hidden = true;
       dotResult.textContent = "";
       clearDotKey();
@@ -269,6 +302,12 @@
       passwordInput.required = true;
       ocrButton.disabled = true;
       copyOcrButton.disabled = true;
+      latestOcr = selectedWord = selectedOcrWord = null;
+      updateOcrHighlight(null);
+      ocrSummary.textContent = "로그인하면 OCR 인식 버튼을 사용할 수 있습니다.";
+      ocrFullText.textContent = "아직 인식 결과가 없습니다.";
+      ocrLines.replaceChildren();
+      ocrNotice.textContent = "";
       screenCaptureButton.disabled = true;
       screenRefreshButton.disabled = true;
       installButton.disabled = true;
@@ -287,23 +326,40 @@
       clearSession();
       screenMessage("세션이 만료됐습니다.", "비밀번호를 다시 입력해 주세요.");
     }
-    function connectViewer() {
+    function connectViewer({refresh = false} = {}) {
+      if (!token) return;
+      if (refresh && frame) {
+        frame.remove();
+        frame = null;
+        // Screen-derived coordinates belong to the old connection.
+        selectedWord = null;
+        selectedOcrWord = null;
+        latestOcr = null;
+        ocrFullText.textContent = "";
+        ocrSummary.textContent = "";
+        ocrLines.replaceChildren();
+        ocrNotice.textContent = "";
+        copyOcrButton.disabled = true;
+        clickButton.disabled = true;
+        updateOcrHighlight(null);
+      }
       if (!frame) {
-        frame = document.createElement("iframe");
-        frame.title = "카카오톡 가상 데스크톱";
-        frame.allow = "fullscreen";
+        const next = document.createElement("iframe");
+        next.title = "카카오톡 가상 데스크톱";
+        next.allow = "fullscreen";
         const viewerUrl = new URL(apiBase + "/viewer/managed.html");
         viewerUrl.searchParams.set("parentOrigin", location.origin);
-        frame.src = viewerUrl.toString();
-        frame.addEventListener("load", () => {
-          if (token) frame.contentWindow.postMessage({type:"kakao-viewer-session", token}, apiOrigin);
+        next.src = viewerUrl.toString();
+        frame = next;
+        next.addEventListener("load", () => {
+          if (token && frame === next) next.contentWindow.postMessage({type:"kakao-viewer-session", token}, apiOrigin);
         });
-        document.getElementById("screen").appendChild(frame);
+        screenNode.appendChild(next);
       } else {
         frame.contentWindow.postMessage({type:"kakao-viewer-session", token}, apiOrigin);
       }
       message.hidden = true;
-      status("ready", "로그인됨 · 화면 연결 중");
+      status("wait", refresh ? "화면 다시 연결 중" : "로그인됨 · 화면 연결 중");
     }
     async function api(path, options = {}) {
       const response = await fetch(apiBase + path, {...options, cache:"no-store", headers:{...(options.headers || {}), Authorization:"Bearer " + token}});
@@ -519,11 +575,13 @@
       }
     }
     screenCaptureButton.addEventListener("click", async () => {
+      const requestToken = token;
+      if (!requestToken) return;
       screenCaptureButton.disabled = true;
       ocrNotice.textContent = "카카오톡 화면을 캡처하고 있습니다…";
       try {
         const response = await fetch(apiBase + "/v1/desktop/screenshot", {
-          headers: {Authorization:"Bearer " + token},
+          headers: {Authorization:"Bearer " + requestToken},
           cache: "no-store",
         });
         if (!response.ok) {
@@ -531,29 +589,40 @@
           throw new Error(detail.detail?.message || detail.detail?.code || "화면 캡처에 실패했습니다.");
         }
         const image = await response.blob();
+        if (requestToken !== token) return;
         if (screenCaptureUrl) URL.revokeObjectURL(screenCaptureUrl);
         screenCaptureUrl = URL.createObjectURL(image);
         screenCaptureImage.src = screenCaptureUrl;
         if (!screenCaptureDialog.open) screenCaptureDialog.showModal();
         ocrNotice.textContent = "현재 카카오톡 화면을 캡처했습니다.";
       } catch (error) {
+        if (requestToken !== token) return;
         ocrNotice.textContent = error.message;
         if (/expired|session/i.test(error.message)) expireSession();
       } finally {
-        screenCaptureButton.disabled = !token;
+        if (requestToken === token) screenCaptureButton.disabled = false;
       }
     });
+    screenCaptureDialog.addEventListener("close", () => {
+      if (screenCaptureDialog.open) return;
+      if (screenCaptureUrl) URL.revokeObjectURL(screenCaptureUrl);
+      screenCaptureUrl = null;
+      screenCaptureImage.removeAttribute("src");
+    });
     screenRefreshButton.addEventListener("click", () => {
-      if (!token) return;
-      if (!frame) { connectViewer(); return; }
-      status("wait", "화면 새로고침 중");
-      frame.src = frame.src;
+      if (!token || Date.now() - lastViewerRefresh < 750) return;
+      lastViewerRefresh = Date.now();
+      connectViewer({refresh: true});
     });
     ocrButton.addEventListener("click", async () => {
+      const requestToken = token;
+      if (!requestToken) return;
       ocrButton.disabled = true;
       ocrNotice.textContent = "화면을 인식하고 있습니다…";
       try {
-        latestOcr = await api("/v1/desktop/ocr");
+        const result = await api("/v1/desktop/ocr");
+        if (requestToken !== token) return;
+        latestOcr = result;
         const mode = document.getElementById("psm").value;
         const automatic = latestOcr.ocr.find(item => item.psm === latestOcr.ocr_selection?.psm) || latestOcr.ocr[0];
         const manual = latestOcr.ocr.find(item => item.psm === Number(mode));
@@ -562,8 +631,8 @@
         ocrNotice.textContent = mode !== "auto" && !manual
           ? "이 화면에서 선택한 방식의 결과를 얻지 못해 자동 인식 결과를 표시합니다."
           : page.words.length ? "" : "글자를 인식하지 못했습니다.";
-      } catch (error) { ocrNotice.textContent = error.message; if (/expired|session/i.test(error.message)) expireSession(); }
-      finally { ocrButton.disabled = !token; }
+      } catch (error) { if (requestToken !== token) return; ocrNotice.textContent = error.message; if (/expired|session/i.test(error.message)) expireSession(); }
+      finally { if (requestToken === token) ocrButton.disabled = false; }
     });
     copyOcrButton.addEventListener("click", async () => {
       const text = ocrFullText.textContent.trim();
@@ -608,8 +677,25 @@
     });
     window.addEventListener("message", event => {
       if (event.origin !== apiOrigin || event.source !== frame?.contentWindow || event.data?.type !== "kakao-viewer-state") return;
-      if (event.data.text.includes("연결 완료") || event.data.text.includes("비밀번호 입력 완료")) status("ready", "화면 연결됨 · 1시간 세션");
-      else if (event.data.text.includes("실패") || event.data.text.includes("만료")) status("error", event.data.text);
+      const info = event.data;
+      switch (info.phase) {
+        case "ready": status("ready", "화면 연결됨 · 1시간 세션"); return;
+        case "quiet": status("ready", "화면 연결됨 · 최근 갱신 없음"); return;
+        case "frame_pending": status("wait", "연결됨 · 첫 화면 대기"); return;
+        case "retrying": status("wait", "화면 다시 연결 중"); return;
+        case "authenticating":
+        case "connecting": status("wait", "화면 연결 중"); return;
+        case "expired": expireSession(); return;
+        case "disconnected": status("error", "화면 연결 끊김 · 새로고침 가능"); return;
+        case "security_failed": status("error", "화면 연결 인증 실패 · 다시 로그인"); return;
+        case "viewer_unavailable": status("error", "가상 화면 연결 실패 · 새로고침 가능"); return;
+      }
+      // During rolling deployment the old frame can still send legacy text.
+      // Entering a password is not evidence that the connection succeeded.
+      if (typeof info.text !== "string") return;
+      if (info.text.includes("연결 완료")) status("ready", "화면 연결됨 · 1시간 세션");
+      else if (info.text.includes("만료")) expireSession();
+      else if (info.text.includes("실패")) status("error", "가상 화면 연결 실패 · 새로고침 가능");
     });
     async function restoreSession() {
       try {
@@ -634,6 +720,166 @@
     refreshStatus();
     restoreSession();
     setInterval(refreshStatus, 10000);
+  </script>
+  <script>
+    (() => {
+      const el = (s) => document.getElementById("chat-read-" + s);
+      const panel = el("panel"), dialog = el("dialog"), shot = el("shot");
+      const prepare = el("prepare"), run = el("run"), reset = el("reset");
+      const state = el("state"), output = el("results"), pickState = el("pick-state");
+      const axes = ["x", "y", "width", "height"];
+      const coords = Object.fromEntries(axes.map((axis) => [axis, el(axis)]));
+      let selection = null, first = null, checkpoint = null, snapshot = null;
+      let attachment = null, sequence = 0, busy = false, session = "";
+      const clearOutput = () => { output.replaceChildren(); output.hidden = true; };
+      const sync = () => {
+        panel.hidden = !session;
+        prepare.disabled = !session || busy;
+        run.disabled = !session || busy || !selection;
+        reset.disabled = !session || (!busy && !selection);
+      };
+      const clearSnapshot = () => {
+        first = snapshot = null;
+        axes.forEach((axis) => { coords[axis].value = ""; });
+        shot.removeAttribute("src");
+        if (attachment) URL.revokeObjectURL(attachment);
+        attachment = null;
+      };
+      const invalidate = (message, dropSelection = true) => {
+        sequence++;
+        busy = false;
+        checkpoint = null;
+        if (dropSelection) selection = null;
+        if (dialog.open) dialog.close();
+        clearSnapshot();
+        clearOutput();
+        state.textContent = message;
+        sync();
+      };
+      window.addEventListener("kakao-chat-session", () => {
+        session = token;
+        invalidate("읽기는 화면을 클릭하거나 메시지를 보내지 않습니다.");
+      });
+      window.addEventListener("pagehide", () => {
+        session = "";
+        invalidate("");
+      });
+      screenRefreshButton.addEventListener("click", () => {
+        if (session) invalidate("화면을 다시 연결한 뒤 영역을 지정하세요.");
+      });
+      dialog.addEventListener("close", clearSnapshot);
+      prepare.addEventListener("click", async () => {
+        invalidate("현재 화면을 가져오는 중…");
+        const id = sequence;
+        busy = true;
+        sync();
+        try {
+          const response = await fetch(apiBase + "/v1/desktop/screenshot?bind_window=true", {
+            cache: "no-store", headers: {Authorization: "Bearer " + session}
+          });
+          if (id !== sequence) return;
+          if (!response.ok) throw new Error("snapshot_unavailable");
+          const windowId = Number(response.headers.get("X-Kakao-Window-Id"));
+          if (!Number.isSafeInteger(windowId) || windowId <= 0) throw new Error("window_unbound");
+          const win = (response.headers.get("X-Kakao-Window-Region") || "").split(",").map(Number);
+          if (win.length !== 4 || !win.every(Number.isSafeInteger) ||
+              win[0] < 0 || win[1] < 0 || win[2] <= 0 || win[3] <= 0) throw new Error("window_unbound");
+          const png = await response.blob();
+          if (id !== sequence) return;
+          attachment = URL.createObjectURL(png);
+          shot.src = attachment;
+          snapshot = {windowId, windowRegion: win};
+          pickState.textContent = "왼쪽 위를 먼저 누르세요.";
+          dialog.showModal();
+          state.textContent = "말풍선 영역을 지정하세요.";
+        } catch (_) {
+          if (id === sequence) state.textContent = "활성 대화방 화면을 확인할 수 없어요. 방을 다시 열고 시도하세요.";
+        } finally {
+          if (id === sequence) { busy = false; sync(); }
+        }
+      });
+      shot.addEventListener("click", (event) => {
+        if (!snapshot || !shot.naturalWidth || !shot.naturalHeight) return;
+        const bounds = shot.getBoundingClientRect();
+        if (!bounds.width || !bounds.height) return;
+        const point = [
+          Math.max(0, Math.min(shot.naturalWidth, Math.round((event.clientX - bounds.left) * shot.naturalWidth / bounds.width))),
+          Math.max(0, Math.min(shot.naturalHeight, Math.round((event.clientY - bounds.top) * shot.naturalHeight / bounds.height)))
+        ];
+        if (!first) { first = point; pickState.textContent = "이제 오른쪽 아래를 누르세요."; return; }
+        const values = [first[0], first[1], point[0] - first[0], point[1] - first[1]];
+        first = null;
+        if (values[2] <= 0 || values[3] <= 0) {
+          pickState.textContent = "왼쪽 위, 오른쪽 아래 순서로 다시 누르세요.";
+          axes.forEach((axis) => { coords[axis].value = ""; });
+          return;
+        }
+        axes.forEach((axis, i) => { coords[axis].value = String(values[i]); });
+        pickState.textContent = "좌표를 확인하고 ‘영역 사용’을 누르세요.";
+      });
+      el("apply").addEventListener("click", () => {
+        if (!snapshot || !shot.naturalWidth || !shot.naturalHeight) return;
+        const region = Object.fromEntries(axes.map((axis) => [axis, coords[axis].valueAsNumber]));
+        if (!Object.values(region).every(Number.isSafeInteger) || region.x < 0 || region.y < 0 ||
+            region.width < 120 || region.height < 80 || region.width > 1200 || region.height > 1000 ||
+            region.width * region.height > 800000 || region.x + region.width > shot.naturalWidth ||
+            region.y + region.height > shot.naturalHeight) {
+          pickState.textContent = "화면 안에서 120×80 픽셀 이상인 말풍선 영역을 지정하세요.";
+          return;
+        }
+        const [x, y, width, height] = snapshot.windowRegion;
+        if (region.x < x || region.y < y || region.x + region.width > x + width ||
+            region.y + region.height > y + height) {
+          pickState.textContent = "활성 창 안에 있는 말풍선만 선택하세요.";
+          return;
+        }
+        selection = {...snapshot, region};
+        dialog.close();
+        clearSnapshot();
+        state.textContent = "영역을 지정했어요. 첫 읽기는 기준을 잡고, 다음 읽기부터 변경을 비교합니다.";
+        sync();
+      });
+      reset.addEventListener("click", () => invalidate("기준을 지웠어요. 같은 방이라면 다시 읽고, 방이 바뀌었다면 영역을 다시 지정하세요.", false));
+      run.addEventListener("click", async () => {
+        if (!session || !selection || busy) return;
+        const id = ++sequence;
+        busy = true;
+        clearOutput();
+        sync();
+        state.textContent = "말풍선을 읽는 중…";
+        try {
+          const result = await api("/v1/desktop/chat-ocr", {
+            method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({region: selection.region, window_id: selection.windowId, previous: checkpoint})
+          });
+          if (id !== sequence) return;
+          checkpoint = typeof result.observation === "string" ? result.observation : null;
+          const rows = result.state === "appended" ? result.new_candidates : ["baseline", "uncertain"].includes(result.state) ? result.candidates : [];
+          for (const row of (Array.isArray(rows) ? rows : [])) {
+            if (typeof row.text !== "string") continue;
+            const item = document.createElement("li");
+            item.textContent = row.text;
+            output.appendChild(item);
+          }
+          output.hidden = !output.childElementCount;
+          state.textContent = {
+            baseline: "현재 보이는 후보를 기준으로 잡았어요. 아직 새 메시지로 세지 않아요.",
+            unchanged: "확인 가능한 변경이 없어요.",
+            appended: "새로 보이는 말풍선 후보예요. 새로 도착한 메시지인지 화면에서 확인하세요.",
+            uncertain: "말풍선 후보만 표시합니다. 새 메시지 여부는 확실하지 않아요. 맨 아래에서 기준을 다시 잡아주세요."
+          }[result.state] || "읽기 결과를 확인할 수 없어요.";
+        } catch (error) {
+          if (id === sequence) {
+            if (error.code === "chat_ocr_busy") state.textContent = "다른 읽기 작업이 진행 중이에요. 잠시 뒤 다시 읽어 주세요.";
+            else if (error.code === "viewer_session_expired") expireSession();
+            else invalidate("대화창이나 세션이 바뀌었거나 읽기에 실패했어요. 방과 영역을 다시 확인하세요.");
+          }
+        } finally {
+          if (id === sequence) { busy = false; sync(); }
+        }
+      });
+      sync();
+    })();
   </script>
 </body>
 </html>

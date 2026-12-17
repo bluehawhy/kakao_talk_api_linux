@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import hashlib
 from io import BytesIO
 import os
 from pathlib import Path
@@ -128,6 +129,45 @@ class DesktopControl:
             if not data.startswith(b"\x89PNG\r\n\x1a\n"):
                 raise DesktopError("screen capture did not return PNG data")
             return data
+
+    def capture_foreground_png(self, *, expected_window_id=None):
+        """Bind existing screenshot access to the real foreground, without input."""
+        def context():
+            # Unlike generic desktop OCR, don't guess the focus from titled windows.
+            window_id = _positive_int(int(_run("xdotool", "getactivewindow", timeout=2).strip()), "window_id")
+            title = _run("xdotool", "getwindowname", str(window_id), timeout=2)
+            if not title.strip() or (expected_window_id is not None and window_id != expected_window_id):
+                raise DesktopError("foreground window unavailable")
+            return window_id, title, self.window_geometry(window_id)
+
+        with desktop_transaction(timeout=2.0):
+            try:
+                window_id, title, geometry = context()
+                png = self.screenshot_png()
+                if context() != (window_id, title, geometry):
+                    raise DesktopError("foreground window changed during capture")
+                gx, gy, w, h = (geometry[key] for key in ("x", "y", "width", "height"))
+                with Image.open(BytesIO(png)) as image:
+                    bounds = max(0, gx), max(0, gy), min(image.width, gx + w), min(image.height, gy + h)
+                if bounds[2] <= bounds[0] or bounds[3] <= bounds[1]:
+                    raise DesktopError("foreground window outside screen")
+            except (ValueError, OSError) as exc:
+                raise DesktopError("foreground capture failed") from exc
+        # Appearance and title are not used as Kakao room identity.
+        return png, bounds, (window_id, hashlib.sha256(title).hexdigest(), gx, gy, w, h)
+
+    def capture_foreground_region(self, rect, *, expected_window_id=None):
+        """Read exactly a visible in-window rectangle from a bound frame."""
+        png, bounds, context = self.capture_foreground_png(expected_window_id=expected_window_id)
+        left, top, right, bottom = rect
+        if not (bounds[0] <= left < right <= bounds[2] and bounds[1] <= top < bottom <= bounds[3]):
+            raise DesktopError("region outside foreground window")
+        try:
+            with Image.open(BytesIO(png)) as image:
+                crop = image.crop(rect).convert("RGB")
+        except (ValueError, OSError) as exc:
+            raise DesktopError("foreground crop failed") from exc
+        return crop, (*context, *rect)
 
     def recognize_screen(self, *, ocr_language: str | None = None) -> dict[str, object]:
         """Read window text and keep word boxes in virtual screen coordinates."""

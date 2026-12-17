@@ -11,17 +11,20 @@ import signal
 import shutil
 import subprocess
 import time
+from threading import Lock
 from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 import websockets
-from pydantic import BaseModel, ConfigDict, StrictBool, StrictInt, StrictStr, UUID4
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
-from app import reinstall
+from app import chat_ocr, reinstall
 from app.kakao_mcp import KakaoMcp, NO_STORE, ReadCredential
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
@@ -44,6 +47,7 @@ app.add_middleware(
     allow_origins=["https://app.bluewaikiki.top"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
+    expose_headers=["X-Kakao-Window-Id", "X-Kakao-Window-Region"],
 )
 
 @app.middleware("http")
@@ -865,26 +869,95 @@ def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dic
         ) from exc
 
 
+class ChatRegion(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    x: StrictInt = Field(ge=0, le=16384)
+    y: StrictInt = Field(ge=0, le=16384)
+    width: StrictInt = Field(ge=chat_ocr.MIN_WIDTH, le=chat_ocr.MAX_WIDTH)
+    height: StrictInt = Field(ge=chat_ocr.MIN_HEIGHT, le=chat_ocr.MAX_HEIGHT)
+
+
+class ChatObservationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    region: ChatRegion
+    previous: StrictStr | None = Field(default=None, max_length=chat_ocr.TOKEN_LIMIT)
+    window_id: StrictInt | None = Field(default=None, ge=1, le=2**32 - 1)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validate_chat_observation(request: Request, exc: RequestValidationError):
+    if request.scope.get("path") == "/v1/desktop/chat-ocr":
+        # Do not echo bearer-adjacent tokens or unexpected strings from the body.
+        return JSONResponse({"detail": {"code": "invalid_chat_request"}},
+                            status_code=422, headers=NO_STORE)
+    return await request_validation_exception_handler(request, exc)
+
+
+_chat_observations = chat_ocr.Observations()
+_chat_scan_lock = Lock()
+
+
+@app.post("/v1/desktop/chat-ocr")
+def observe_chat(body: ChatObservationRequest, authorization: str | None = Header(default=None)):
+    """Read candidates in an explicitly chosen foreground chat region."""
+    try:
+        authorize_viewer_session(authorization)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
+    region = body.region
+    if region.width * region.height > chat_ocr.MAX_AREA:
+        return JSONResponse({"detail": {"code": "invalid_chat_region"}}, status_code=422, headers=NO_STORE)
+    if not _chat_scan_lock.acquire(blocking=False):
+        return JSONResponse({"detail": {"code": "chat_ocr_busy"}}, status_code=429, headers=NO_STORE)
+    rect = (region.x, region.y, region.x + region.width, region.y + region.height)
+    try:
+        crop, context = DesktopControl().capture_foreground_region(
+            rect, expected_window_id=body.window_id,
+        )
+        candidates, complete = chat_ocr.read_bubbles(crop, origin=rect[:2])
+        # Viewer access can expire or be revoked while OCR is in progress.
+        authorize_viewer_session(authorization)
+        result = _chat_observations.frame(
+            viewer_key=authorization, context=context, candidates=candidates,
+            complete=complete, previous=body.previous,
+        )
+        return JSONResponse(result, headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
+    except (DesktopError, ValueError, OSError):
+        return JSONResponse({"detail": {"code": "chat_region_unavailable"}},
+                            status_code=409, headers=NO_STORE)
+    finally:
+        _chat_scan_lock.release()
+
+
 @app.get("/v1/desktop/screenshot")
-def capture_desktop_screenshot(authorization: str | None = Header(default=None)) -> Response:
+def capture_desktop_screenshot(authorization: str | None = Header(default=None),
+                               bind_window: bool = False) -> Response:
     """Capture the current KakaoTalk virtual desktop without saving it."""
     authorize_viewer_session(authorization)
+    headers = {
+        "Cache-Control": "no-store, no-cache, must-revalidate",
+        "Pragma": "no-cache",
+        "X-Content-Type-Options": "nosniff",
+    }
     try:
-        image = DesktopControl().screenshot_png()
+        control = DesktopControl()
+        if bind_window is True:
+            image, (left, top, right, bottom), context = control.capture_foreground_png()
+            authorize_viewer_session(authorization)
+            headers["X-Kakao-Window-Id"] = str(context[0])
+            headers["X-Kakao-Window-Region"] = f"{left},{top},{right - left},{bottom - top}"
+        else:
+            image = control.screenshot_png()
     except DesktopError as exc:
+        if bind_window is True:
+            return JSONResponse({"detail": {"code": "chat_region_unavailable"}}, status_code=409, headers=NO_STORE)
         raise HTTPException(
             status_code=503,
             detail={"code": "screen_capture_failed", "message": str(exc)},
         ) from exc
-    return Response(
-        content=image,
-        media_type="image/png",
-        headers={
-            "Cache-Control": "no-store, no-cache, must-revalidate",
-            "Pragma": "no-cache",
-            "X-Content-Type-Options": "nosniff",
-        },
-    )
+    return Response(content=image, media_type="image/png", headers=headers)
 
 
 @app.post("/v1/desktop/click")

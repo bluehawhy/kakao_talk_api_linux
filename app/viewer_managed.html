@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>html,body{margin:0;width:100%;height:100%;background:#090b10;color:#dbe4f5;font:14px system-ui}#state{position:absolute;z-index:2;left:12px;top:12px;max-width:calc(100% - 48px);padding:8px 11px;border-radius:8px;background:#171c28ee;color:#dbe4f5;pointer-events:none}iframe{display:block;width:100%;height:100%;border:0}</style></head>
+<body><div id="state" role="status" aria-live="polite">세션 연결 대기 중</div>
+<script>
+(() => {
+  const query = new URLSearchParams(location.search);
+  let allowedParent;
+  try { allowedParent = new URL(query.get("parentOrigin") || document.referrer).origin; }
+  catch (_) { return; }
+  const base = location.pathname.replace(/\/viewer\/managed\.html$/, "");
+  const state = document.getElementById("state");
+  const messages = {
+    authenticating: "화면 연결 세션 확인 중",
+    connecting: "가상 화면 연결 중",
+    retrying: "연결이 끊겨 다시 연결하는 중",
+    frame_pending: "서버에 연결됐어요. 첫 화면을 기다리고 있어요.",
+    ready: "화면 연결 완료",
+    quiet: "최근 화면 갱신 없음 · 화면 변화가 없으면 정상이에요.",
+    disconnected: "화면 연결이 끊겼어요. 새로고침으로 다시 연결해 주세요.",
+    viewer_unavailable: "서버 화면 연결에 실패했어요. 잠시 뒤 새로고침해 주세요.",
+    security_failed: "가상 화면이 연결 인증을 거부했어요. 다시 로그인해 주세요.",
+    expired: "1시간 세션이 만료됐어요. 다시 로그인해 주세요.",
+  };
+  let frame = null;
+  let token = "";
+  let pendingPassword = "";
+  let phase = "";
+  let expiresAt = 0;
+  let deadline = null;
+  let expiryTimer = null;
+  let retryTimer = null;
+  let request = null;
+  let epoch = 0;
+  let lastFrameAt = 0;
+  let retryLeft = 0;
+  const show = (next) => {
+    if (next === phase) return;
+    phase = next;
+    state.textContent = messages[next];
+    state.hidden = next === "ready" || next === "quiet";
+    parent.postMessage({type:"kakao-viewer-state", phase: next, text: messages[next]}, allowedParent);
+  };
+
+  function clearFrame() {
+    pendingPassword = "";
+    clearTimeout(deadline);
+    if (frame) { frame.remove(); frame = null; }
+  }
+
+  function expire() {
+    epoch += 1;
+    token = "";
+    expiresAt = 0;
+    request?.abort();
+    clearTimeout(retryTimer);
+    clearTimeout(expiryTimer);
+    clearFrame();
+    show("expired");
+  }
+
+  function connectionLost() {
+    if (!token || phase === "security_failed" || phase === "expired") return;
+    clearFrame();
+    if (Date.now() >= expiresAt) { expire(); return; }
+    if (retryLeft > 0 && navigator.onLine) {
+      retryLeft -= 1;
+      show("retrying");
+      retryTimer = setTimeout(() => connect(token), 1500);
+    } else {
+      show("disconnected");
+    }
+  }
+
+  async function connect(sessionToken) {
+    const current = ++epoch;
+    clearTimeout(retryTimer);
+    clearFrame();
+    request?.abort();
+    const controller = new AbortController();
+    request = controller;
+    token = sessionToken;
+    show("authenticating");
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const response = await fetch(base + "/v1/desktop/session/credentials", {
+        headers: {Authorization: "Bearer " + token}, cache: "no-store",
+        signal: controller.signal,
+      });
+      if (current !== epoch) return;
+      if (response.status === 401) { expire(); return; }
+      if (!response.ok) { show("viewer_unavailable"); return; }
+      const result = await response.json();
+      if (current !== epoch) return;
+      expiresAt = Number(result.expires_at) * 1000;
+      if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) { expire(); return; }
+      if (typeof result.vnc_password !== "string" || !result.vnc_password) {
+        show("viewer_unavailable");
+        return;
+      }
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(expire, expiresAt - Date.now());
+      pendingPassword = result.vnc_password;
+
+      const url = new URL(base + "/viewer/managed-vnc.html", location.origin);
+      url.searchParams.set("autoconnect", "false");
+      url.searchParams.set("reconnect", "false"); // Wrapper owns the bounded reconnect.
+      url.searchParams.set("resize", "scale");
+      // Explicit values override the stock UI's previously saved settings.
+      url.searchParams.set("host", location.hostname);
+      url.searchParams.set("port", location.port || (location.protocol === "https:" ? "443" : "80"));
+      url.searchParams.set("encrypt", location.protocol === "https:" ? "true" : "false");
+      url.searchParams.set("path", base.replace(/^\//, "") + "/viewer/websockify");
+
+      frame = document.createElement("iframe");
+      frame.title = "카카오톡 가상 데스크톱";
+      frame.allowFullscreen = true;
+      frame.src = url.href;
+      document.body.appendChild(frame);
+      lastFrameAt = 0;
+      show("connecting");
+      deadline = setTimeout(connectionLost, 16000);
+    } catch (_) {
+      if (current === epoch) show("viewer_unavailable");
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  window.addEventListener("message", event => {
+    if (event.source === parent && event.origin === allowedParent &&
+        event.data?.type === "kakao-viewer-session") {
+      const next = typeof event.data.token === "string" ? event.data.token : "";
+      if (!next || (next === token && (frame || ["authenticating", "retrying"].includes(phase)))) return;
+      retryLeft = 1;
+      void connect(next);
+      return;
+    }
+    if (!frame || event.origin !== location.origin ||
+        event.source !== frame.contentWindow || event.data?.type !== "kakao-vnc-event") return;
+    switch (event.data.phase) {
+      case "boot":
+        if (!pendingPassword) return;
+        frame.contentWindow.postMessage({type:"kakao-vnc-start", password:pendingPassword}, location.origin);
+        pendingPassword = "";
+        break;
+      case "connected":
+        if (phase !== "connecting") return;
+        clearTimeout(deadline);
+        deadline = setTimeout(connectionLost, 16000);
+        show("frame_pending");
+        break;
+      case "frame":
+        if (!["frame_pending", "ready", "quiet"].includes(phase)) return;
+        if (phase === "frame_pending") clearTimeout(deadline);
+        lastFrameAt = Date.now();
+        show("ready");
+        break;
+      case "credentials_required":
+      case "security_failed":
+        clearFrame();
+        show("security_failed");
+        break;
+      case "closed":
+        retryLeft = 0;
+        clearFrame();
+        show("disconnected");
+        break;
+      case "disconnected":
+      case "failed":
+        connectionLost();
+        break;
+    }
+  });
+
+  // A stationary chat renders few frames. Inactivity is advice, not a
+  // connection failure, and never triggers a reload or reads screen content.
+  setInterval(() => {
+    if (phase === "ready" && lastFrameAt && Date.now() - lastFrameAt >= 30000) show("quiet");
+  }, 1000);
+
+  window.addEventListener("online", () => {
+    if (phase === "disconnected" && token && retryLeft > 0 && Date.now() < expiresAt) {
+      retryLeft -= 1;
+      void connect(token);
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    epoch += 1;
+    request?.abort();
+    token = "";
+    clearTimeout(retryTimer);
+    clearTimeout(expiryTimer);
+    clearFrame();
+  });
+})();
+</script></body></html>
