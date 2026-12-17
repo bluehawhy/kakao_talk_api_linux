@@ -138,7 +138,7 @@
       <p>설치 상태와 현재 화면만 최대 2시간 조회할 수 있어요. 화면의 대화와 인증 정보도 보일 수 있어요.</p>
       <div class="controls">
         <label for="dot-request">Dot 요청 번호</label>
-        <input id="dot-request" maxlength="8" pattern="[0-9a-fA-F]{8}" autocomplete="off">
+        <input id="dot-request" maxlength="16" pattern="[0-9a-fA-F]{16}" autocomplete="off">
         <button id="dot-approve" type="button">일회용 코드 발급</button>
         <button id="dot-revoke" type="button">조회 권한 즉시 끄기</button>
       </div>
@@ -158,8 +158,8 @@
       const active = token;
       if (!active || !dotAllowed) return;
       const id = dotRequest.value.trim().toLowerCase();
-      if (mode === "approve" && !/^[0-9a-f]{8}$/.test(id)) {
-        dotResult.textContent = "Dot이 알려준 요청 번호 8자리를 입력하세요.";
+      if (mode === "approve" && !/^[0-9a-f]{16}$/.test(id)) {
+        dotResult.textContent = "Dot이 알려준 요청 번호 16자리를 입력하세요.";
         return;
       }
       clearTimeout(dotTimer);
