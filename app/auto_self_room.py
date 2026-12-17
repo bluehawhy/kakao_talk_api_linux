@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ctypes
+import os
 from io import BytesIO
 import re
 import time
@@ -11,7 +13,7 @@ from PIL import Image, ImageOps
 
 from app.closed_room_target import ClosedRoomError, NativeSearch, shell_identity, verified_new_foreground
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
-from app.internal_draft import temporary_clipboard
+from app.internal_draft import _LOCAL_DISPLAY, temporary_clipboard
 from app.internal_room_target import _client_ids, _window_title
 from app.wine_list_previews import _ocr
 
@@ -55,6 +57,64 @@ def _geometry(shell):
     return tuple(values)
 
 
+def _pointer_path():
+    """Follow the actual root->child pointer path, including WM decorations."""
+    display=os.environ.get("DISPLAY","")
+    if not _LOCAL_DISPLAY.fullmatch(display):
+        raise AutoSelfError("self_chat_window_unverified")
+    try:
+        lib=ctypes.CDLL("libX11.so.6")
+    except OSError:
+        raise AutoSelfError("self_chat_window_unverified") from None
+    dpy=ctypes.c_void_p
+    xid=ctypes.c_ulong
+    integer=ctypes.c_int
+    out_xid=ctypes.POINTER(xid)
+    out_int=ctypes.POINTER(integer)
+    lib.XOpenDisplay.argtypes=[ctypes.c_char_p]
+    lib.XOpenDisplay.restype=dpy
+    lib.XCloseDisplay.argtypes=[dpy]
+    lib.XGrabServer.argtypes=[dpy]
+    lib.XUngrabServer.argtypes=[dpy]
+    lib.XDefaultRootWindow.argtypes=[dpy]
+    lib.XDefaultRootWindow.restype=xid
+    lib.XQueryPointer.argtypes=[dpy,xid,out_xid,out_xid,out_int,out_int,out_int,out_int,
+                               ctypes.POINTER(ctypes.c_uint)]
+    lib.XQueryPointer.restype=integer
+    with desktop_transaction(timeout=1):
+        connection=lib.XOpenDisplay(display.encode("ascii"))
+        if not connection:
+            raise AutoSelfError("self_chat_window_unverified")
+        try:
+            lib.XGrabServer(connection)
+            window=lib.XDefaultRootWindow(connection)
+            path=[]
+            point=None
+            for _ in range(16):
+                root,child=xid(),xid()
+                x,y,wx,wy=(integer() for _ in range(4))
+                state=ctypes.c_uint()
+                # A disappearing child can raise a default Xlib protocol error
+                # and terminate the hosting Python process. Only query windows
+                # under the server grab; always ungrab before returning.
+                if not lib.XQueryPointer(connection,window,ctypes.byref(root),ctypes.byref(child),
+                                         ctypes.byref(x),ctypes.byref(y),ctypes.byref(wx),ctypes.byref(wy),ctypes.byref(state)):
+                    break
+                if point not in (None,(x.value,y.value)):
+                    break
+                point=(x.value,y.value)
+                path.append(window)
+                if not child.value:
+                    return point,tuple(path)
+                if child.value in path:
+                    break
+                window=child.value
+        finally:
+            lib.XUngrabServer(connection)
+            lib.XCloseDisplay(connection)
+    raise AutoSelfError("self_chat_tab_unverified")
+
+
 def _main_shell():
     cutoff = time.monotonic() + 2.2
     candidates=[]
@@ -94,16 +154,27 @@ class AutoSelfRoom:
         gx,gy,_,_=_geometry(shell)
         if (gx,gy)!=(frame.x,frame.y):
             raise AutoSelfError("self_chat_window_unverified")
-        x,y=point
-        _run("xdotool","mousemove",str(x),str(y),timeout=.85)
-        time.sleep(.13)  # Let Qt receive the motion before button-down.
-        state=_run("xdotool","getmouselocation","--shell",timeout=.85)
-        pointer={key:int(value) for key,value in re.findall(rb"^(X|Y|WINDOW)=(-?\d+)$",state,re.M)}
-        if pointer.get(b"WINDOW")!=shell.id:
-            print("KAKAO_AUTO_SELF phase=tab state=pointer_window_mismatch",flush=True)
-            raise AutoSelfError("self_chat_tab_unverified")
-        if (pointer.get(b"X"),pointer.get(b"Y"))!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
-            print("KAKAO_AUTO_SELF phase=tab state=pointer_unconfirmed",flush=True)
+        px,py=point
+        candidates=[point]
+        # A small overlay can cover part of the icon. Moving is safe; any
+        # alternate click still needs a gray icon pixel and the same X window.
+        for dx,dy in ((-5,1),(4,3),(-2,5)):
+            cx,cy=px+dx-gx,py+dy-gy
+            if int(shell.width*.047)<=cx<int(shell.width*.13) and 77<=cy<=128:
+                sample=frame.image.getpixel((cx,cy))
+                if 75<=min(sample)<=183 and max(sample)-min(sample)<=20:
+                    candidates.append((gx+cx,gy+cy))
+        for x,y in candidates:
+            _run("xdotool","mousemove",str(x),str(y),timeout=.85)
+            time.sleep(.13)  # Let Qt receive the motion before button-down.
+            pointer,path=_pointer_path()
+            if pointer!=(x,y) or _geometry(shell)[:2]!=(gx,gy):
+                print("KAKAO_AUTO_SELF phase=tab state=pointer_unconfirmed",flush=True)
+                raise AutoSelfError("self_chat_tab_unverified")
+            if shell.id in path:
+                break
+        else:
+            print(f"KAKAO_AUTO_SELF phase=tab state=pointer_window_mismatch depth={len(path)} relative_x={x-gx} relative_y={y-gy}",flush=True)
             raise AutoSelfError("self_chat_tab_unverified")
         authorize()
         self.native.guard(shell)

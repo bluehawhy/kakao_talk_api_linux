@@ -101,14 +101,14 @@ class AutoSelfRoomTests(unittest.TestCase):
         server=a.AutoSelfRoom(desktop=desktop,native=gui)
         point=(122,173)
         for y,window in ((173,4),(151,4),(173,7)):
-            with self.subTest(y=y,window=window),patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_run",side_effect=[b"",f"X=122\nY={y}\nSCREEN=0\nWINDOW={window}\n".encode(),b"",b""]) as run:
+            with self.subTest(y=y,window=window),patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_pointer_path",return_value=((122,y),(1,2,window,8))),patch.object(a,"_run",return_value=b"") as run:
                 if (y,window)==(173,4):
                     server.click_chat_tab(self.shell,self.frame,point,Mock())
-                    self.assertEqual([c.args[1] for c in run.call_args_list],["mousemove","getmouselocation","mousedown","mouseup"])
+                    self.assertEqual([c.args[1] for c in run.call_args_list],["mousemove","mousedown","mouseup"])
                 else:
                     with self.assertRaisesRegex(a.AutoSelfError,"self_chat_tab_unverified"):
                         server.click_chat_tab(self.shell,self.frame,point,Mock())
-                    self.assertEqual(run.call_count,2)
+                    self.assertEqual(run.call_count,1)
 
     def test_geometry_is_client_root_not_relative_to_openbox_frame(self):
         # 목적: 재배치된 Wine 창도 X11 절대 좌표를 사용하고 보이지 않는 창은 거부.
@@ -119,3 +119,15 @@ class AutoSelfRoomTests(unittest.TestCase):
         with patch.object(a,"_run",return_value=info.replace(b"IsViewable",b"IsUnmapped")):
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_window_unverified"):
                 a._geometry(self.shell)
+
+
+    def test_click_uses_visible_icon_pixel_when_original_pixel_is_occluded(self):
+        # 목적: 다른 창이 가린 좌표를 클릭하지 않고 같은 아이콘의 노출 부분만 선택.
+        # 방법: 첫 점은 다른 창, 두 번째 회색 점은 카카오 창의 하위 경로를 돌려준다.
+        image=self.frame.image.copy()
+        image.putpixel((27,104),(145,145,145))
+        frame=a.Frame(image,90,70)
+        server=a.AutoSelfRoom(desktop=Mock(),native=Mock())
+        with patch.object(a,"_geometry",return_value=(90,70,400,640)),patch.object(a.time,"sleep"),patch.object(a,"_pointer_path",side_effect=[((122,173),(1,2,7)),((117,174),(1,2,4,8))]),patch.object(a,"_run",return_value=b"") as run:
+            server.click_chat_tab(self.shell,frame,(122,173),Mock())
+        self.assertEqual([c.args[1] for c in run.call_args_list],["mousemove","mousemove","mousedown","mouseup"])
