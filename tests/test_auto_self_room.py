@@ -1,0 +1,62 @@
+from contextlib import nullcontext
+import unittest
+from unittest.mock import Mock, patch
+
+from PIL import Image, ImageDraw
+from app import auto_self_room as a
+from app.closed_room_target import Shell
+from app.internal_draft import Focus
+from app.screen_ocr import Word
+
+
+class AutoSelfRoomTests(unittest.TestCase):
+    NAME="ㅁㅅㅋㅋ"
+    shell=Shell(4,17,"100","카카오톡",400,640)
+    frame=a.Frame(Image.new("RGB",(400,640),"white"),90,70)
+    def row(self,t,x,y):
+        return [Word(t,91,x,y,18,11)]
+
+    def test_proof_requires_exact_query_badge_and_only_row(self):
+        # 목적: 다른 검색어, 나 표시 없음, 추가 후보가 있으면 방 행을 클릭할 수 없음.
+        # 방법: 합성 OCR과 여분의 행 픽셀을 각각 공급하여 정확한 단일 항목만 서명.
+        f=a.Frame(self.frame.image.copy(),90,70)
+        query=[self.row(self.NAME,130,80)]
+        right=[self.row("나",130,127)+self.row(self.NAME,154,127)]
+        with patch.object(a,"_ocr",side_effect=[query,right]):
+            self.assertEqual(a.AutoSelfRoom.proven_result(f,self.NAME,80)[0],(247,201))
+        with patch.object(a,"_ocr",return_value=[self.row("다른 방",130,80)]):
+            self.assertIsNone(a.AutoSelfRoom.proven_result(f,self.NAME,80))
+        with patch.object(a,"_ocr",side_effect=[query,[self.row(self.NAME,156,127)],[]]):
+            self.assertIsNone(a.AutoSelfRoom.proven_result(f,self.NAME,80))
+        ImageDraw.Draw(f.image).rectangle((80,220,280,245),fill="black")
+        with patch.object(a,"_ocr",side_effect=[query,right]):
+            self.assertIsNone(a.AutoSelfRoom.proven_result(f,self.NAME,80))
+
+    def test_only_server_inputs_and_new_native_self_window_verified(self):
+        # 목적: 서버가 검색어를 입력하고 새 창을 확인하지만 메시지 입력/전송은 하지 않음.
+        # 방법: 합성 빈 검색칸·안정 결과·정확한 네이티브 새 창으로 클릭 1회 절차 검증.
+        gui,desktop=Mock(),Mock()
+        server=a.AutoSelfRoom(desktop=desktop,native=gui)
+        target=Focus(8,8,self.NAME,17,"100")
+        with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
+                server,"frame",return_value=self.frame),patch.object(server,"header",return_value=("채팅",44)),patch.object(
+                server,"search_box",return_value=((260,155),80)),patch.object(server,"proven_result",return_value=((247,201),b"panel")),patch.object(
+                a,"temporary_clipboard",return_value=nullcontext()) as clipboard,patch.object(a.time,"sleep"),patch.object(
+                a,"verified_new_foreground",return_value=target):
+            self.assertEqual(server.open(self.NAME,authorize=Mock()),target)
+        clipboard.assert_called_once_with(self.NAME.encode())
+        desktop.press.assert_called_once_with("ctrl+v")
+        gui.choose.assert_called_once_with(self.shell,(247,201),2)
+
+    def test_changed_search_proof_stops_before_choosing(self):
+        # 목적: 검색 결과가 클릭 직전에 바뀌면 일치했던 전 프레임을 재사용하지 않음.
+        # 방법: 동일한 두 프레임과 마지막 불일치 프레임을 제공하고 클릭 여부를 검사.
+        gui,desktop=Mock(),Mock()
+        server=a.AutoSelfRoom(desktop=desktop,native=gui)
+        with patch.object(a,"desktop_transaction",return_value=nullcontext()),patch.object(a,"_main_shell",return_value=self.shell),patch.object(
+                server,"frame",return_value=self.frame),patch.object(server,"header",return_value=("채팅",44)),patch.object(
+                server,"search_box",return_value=((260,155),80)),patch.object(server,"proven_result",side_effect=[((247,201),b"panel"),((247,201),b"panel"),None]),patch.object(
+                a,"temporary_clipboard",return_value=nullcontext()),patch.object(a.time,"sleep"):
+            with self.assertRaisesRegex(a.AutoSelfError,"self_chat_result_unverified"):
+                server.open(self.NAME,authorize=Mock())
+        gui.choose.assert_not_called()

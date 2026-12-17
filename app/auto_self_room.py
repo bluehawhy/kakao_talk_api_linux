@@ -1,0 +1,217 @@
+"""Conservative one-session self-room search without replaying stale coordinates."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from io import BytesIO
+import time
+import unicodedata
+
+from PIL import Image, ImageOps
+
+from app.closed_room_target import ClosedRoomError, NativeSearch, shell_identity, verified_new_foreground
+from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
+from app.internal_draft import temporary_clipboard
+from app.internal_room_target import _client_ids, _window_title
+from app.wine_list_previews import _ocr
+
+
+class AutoSelfError(DesktopError):
+    def __init__(self, code):
+        self.code = code
+        self.status = 409
+        super().__init__(code)
+
+
+def _query(text):
+    # Korean compatibility jamo can arrive in shaped or decomposed form from
+    # Qt/Tesseract. Don't remove punctuation or allow fuzzy matches.
+    return unicodedata.normalize("NFKC",text).replace(" ","")
+
+
+def _text(row):
+    return " ".join(w.text for w in sorted(row,key=lambda w:w.x))
+
+
+@dataclass(frozen=True)
+class Frame:
+    image: Image.Image
+    x: int
+    y: int
+
+
+def _main_shell():
+    cutoff = time.monotonic() + 2.2
+    candidates=[]
+    for xid in _client_ids(cutoff):
+        if _window_title(xid,cutoff) in {"카카오톡","KakaoTalk"}:
+            try:
+                candidates.append(shell_identity(xid))
+            except ClosedRoomError:
+                continue
+    if len(candidates)!=1:
+        raise AutoSelfError("self_chat_window_unverified")
+    shell,=candidates
+    if not (300<=shell.width<=500 and 460<=shell.height<=900):
+        raise AutoSelfError("self_chat_window_unverified")
+    return shell
+
+
+class AutoSelfRoom:
+    def __init__(self, *, desktop=None, native=None):
+        self.desktop=desktop if desktop is not None else DesktopControl()
+        self.native=native if native is not None else NativeSearch()
+
+    def frame(self, shell):
+        self.native.guard(shell)
+        png,bounds,context=self.desktop.capture_foreground_png(expected_window_id=shell.id)
+        _,_,x,y,w,h=context
+        if bounds!=(x,y,x+w,y+h) or (w,h)!=(shell.width,shell.height):
+            raise AutoSelfError("self_chat_window_unverified")
+        with Image.open(BytesIO(png)) as pic:
+            pixels=pic.crop(bounds).convert("RGB")
+        self.native.guard(shell)
+        return Frame(pixels,x,y)
+
+    @staticmethod
+    def header(frame):
+        w,_=frame.image.size
+        rows=_ocr(frame.image,(int(w*.17),12,int(w*.52),67),psm=7)
+        for row in rows:
+            label=_text(row).strip(" ▼▾")
+            if label in {"친구","채팅"} and min(x.confidence for x in row)>=73:
+                return label, min(x.y for x in row)
+        return None
+
+    @staticmethod
+    def search_box(frame):
+        w,_=frame.image.size
+        words=[x for row in _ocr(frame.image,(int(w*.19),54,w-8,119),psm=11) for x in row]
+        placeholders=[q for q in words if "채팅방" in q.text or "참여자" in q.text]
+        right=[q for q in words if q.x>=int(w*.67)]
+        buttons=[q for q in right if "통합검색" == q.text.replace(" ","")]
+        if not buttons and len(right)==2 and "".join(q.text for q in sorted(right,key=lambda x:x.x))=="통합검색":
+            buttons=[min(right,key=lambda x:x.x)]
+        if not placeholders or len(buttons)!=1:
+            return None
+        field=min(placeholders,key=lambda q:q.x)
+        btn,=buttons
+        if not (int(w*.20)<=field.x<=int(w*.55) and btn.x>=int(w*.67) and
+                abs(btn.y-field.y)<=9 and min(field.confidence,btn.confidence)>=62):
+            return None
+        return (frame.x+field.x+8,frame.y+field.y+max(2,field.height//2)),field.y
+
+    @staticmethod
+    def proven_result(frame, name, field_y):
+        w,h=frame.image.size
+        query_rows=_ocr(frame.image,(int(w*.25),max(50,field_y-7),int(w*.68),field_y+22),psm=7)
+        if (len(query_rows)!=1 or _query(_text(query_rows[0]))!=_query(name)
+                or min(x.confidence for x in query_rows[0])<59):
+            return None
+        top, bottom=field_y+23,min(h-112,field_y+122)
+        if bottom-top<46:
+            return None
+        rows=_ocr(frame.image,(int(w*.31),top,int(w*.92),bottom),psm=11)
+        # Require KakaoTalk's own "나" badge, not a fuzzy match on the visible
+        # title. The exact X11 title is checked anew after opening.
+        matches=[]
+        for row in rows:
+            candidates=sorted(row,key=lambda x:x.x)
+            label_words=candidates[1:] if candidates[0].text.strip()=="나" else candidates
+            if not label_words or _query(_text(label_words))!=_query(name):
+                continue
+            if min(x.confidence for x in label_words)<59:
+                continue
+            badge_verified=(label_words!=candidates and candidates[0].confidence>=55)
+            if not badge_verified:
+                # The tiny light glyph in the dark "나" badge may be omitted
+                # by OCR of the mostly-white list. Read the isolated badge
+                # with inverse contrast rather than treating a dark dot as proof.
+                x,y=label_words[0].x,label_words[0].y
+                if x-24<int(w*.27):
+                    continue
+                badge=ImageOps.invert(frame.image.convert("RGB"))
+                proof=_ocr(badge,(x-24,max(top,y-4),x-4,y+16),psm=10,language="kor")
+                badge_verified=(len(proof)==1 and _text(proof[0])=="나" and min(q.confidence for q in proof[0])>=55)
+            if badge_verified:
+                matches.append(label_words)
+        if len(matches)!=1:
+            return None
+        line,=matches
+        row_y=min(x.y for x in line)
+        if not top+2<=row_y<=top+50:
+            return None
+        # Reject additional rows even if their text didn't OCR. Search has a
+        # blank list below the only self row; potential other rows fail closed.
+        blank=frame.image.crop((int(w*.2),row_y+53,w-6,h-111)).convert("L")
+        total=blank.width*blank.height
+        if total<1500 or sum(blank.histogram()[:184])/total>.006:
+            return None
+        proof=frame.image.crop((int(w*.19),top,w-6,min(h-110,row_y+53))).tobytes()
+        return (frame.x+line[0].x+3,frame.y+row_y+4),proof
+
+    def open(self, name, *, authorize):
+        """Open only the sole visible verified self result; never send here."""
+        with desktop_transaction(timeout=5):
+            authorize()
+            shell=_main_shell()
+            self.native.activate(shell)
+            before=self.frame(shell)
+            heading=self.header(before)
+            if heading is None:
+                raise AutoSelfError("self_chat_tab_unverified")
+            if heading[0]!="채팅":
+                # The second sidebar control is navigation, never a contact
+                # row. Verify the expected chat header after one attempt.
+                y=heading[1]+54
+                if not 65<=y<=113:
+                    raise AutoSelfError("self_chat_tab_unverified")
+                self.native.guard(shell)
+                self.desktop.click(before.x+int(shell.width*.082), before.y+y)
+                time.sleep(.46)
+                before=self.frame(shell)
+                heading=self.header(before)
+                if not heading or heading[0]!="채팅":
+                    raise AutoSelfError("self_chat_tab_unverified")
+            box=self.search_box(before)
+            if box is None:
+                authorize()
+                self.native.shortcut(shell)
+                time.sleep(.43)
+                before=self.frame(shell)
+                box=self.search_box(before)
+            if box is None:
+                raise AutoSelfError("self_chat_empty_search_unverified")
+            point,field_y=box
+            authorize()
+            self.native.guard(shell)
+            self.desktop.click(*point)
+            self.native.guard(shell)
+            with temporary_clipboard(name.encode("utf-8")):
+                self.native.guard(shell)
+                self.desktop.press("ctrl+v")
+                time.sleep(.90)
+            first=self.proven_result(self.frame(shell),name,field_y)
+            if first is None:
+                raise AutoSelfError("self_chat_result_unverified")
+            second=self.proven_result(self.frame(shell),name,field_y)
+            if first!=second:
+                raise AutoSelfError("self_chat_result_unverified")
+            authorize()
+            # Recheck exactly the same pixels and client under the last focus
+            # guard before dispatch. A redraw is a stop, not permission to guess.
+            if self.proven_result(self.frame(shell),name,field_y)!=first:
+                raise AutoSelfError("self_chat_result_unverified")
+            self.native.choose(shell,first[0],2)
+            finish=time.monotonic()+3
+            while time.monotonic()<finish:
+                try:
+                    focus=verified_new_foreground(name)
+                except DesktopError as exc:
+                    if getattr(exc,"code","")!="room_not_found":
+                        raise
+                else:
+                    if focus.window==shell.id or (focus.pid,focus.process_start)!=(shell.pid,shell.process_start):
+                        break
+                    return focus
+                time.sleep(.20)
+            raise AutoSelfError("self_chat_native_title_unverified")

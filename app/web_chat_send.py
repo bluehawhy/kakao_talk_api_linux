@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 
+from app.auto_self_room import AutoSelfError, AutoSelfRoom
 from app.closed_room_target import API_SELF_CHAT_LAUNCH_DIR, ClosedRoomError, ClosedRoomLauncher
 from app.desktop_control import DesktopError, desktop_transaction
 from app.internal_draft import paste_draft
@@ -16,9 +17,10 @@ from app.named_chat import Ledger, NamedChatError
 
 
 class WebChatSend:
-    def __init__(self, *, ledger=None, launcher=None):
+    def __init__(self, *, ledger=None, launcher=None, auto_self=None):
         self.ledger = ledger if ledger is not None else Ledger(Path("/data/wine/.kakao-web-send-v1.sqlite3"))
         self.launcher = launcher if launcher is not None else ClosedRoomLauncher(API_SELF_CHAT_LAUNCH_DIR)
+        self.auto_self = auto_self if auto_self is not None else AutoSelfRoom()
 
     @staticmethod
     def _allow(name):
@@ -89,7 +91,14 @@ class WebChatSend:
                     # An exact display title is not proof of the recipient.
                     # Require using a registered search result and fresh window.
                     raise ClosedRoomError("close_self_chat_first")
-                focus=self.launcher.open(name,authorize=authorize)
+                try:
+                    focus=self.launcher.open(name,authorize=authorize)
+                except ClosedRoomError as exc:
+                    # Only the owner-configured self-room can derive fresh
+                    # visual search proof instead of reusing an old enrollment.
+                    if exc.code not in {"closed_room_not_enrolled","search_client_changed"} or name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME"):
+                        raise
+                    focus=self.auto_self.open(name,authorize=authorize)
                 authorize()
                 assert_unique_room(name,focus)
                 paste_draft(text,window_id=focus.window,expected_title=name)
@@ -102,6 +111,8 @@ class WebChatSend:
                                    "dispatch_unknown" if uncertain else "blocked")
                 if uncertain:
                     return "dispatch_unknown"
+                if isinstance(exc,AutoSelfError):
+                    raise NamedChatError(exc.code) from None
                 if isinstance(exc,(ClosedRoomError,RoomTargetError,NamedChatError)):
                     raise
                 raise NamedChatError("send_blocked") from None
