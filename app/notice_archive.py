@@ -241,6 +241,20 @@ class Archive:
         finally:
             db.close()
 
+    def same_latest(self, label, preview):
+        if not self.path.is_file():
+            return False
+        db = self.connect()
+        try:
+            with db:
+                row = db.execute(
+                    "SELECT preview FROM previews WHERE label=? AND observed_at>? ORDER BY id DESC LIMIT 1",
+                    (label,int(self.clock()-RETENTION)),
+                ).fetchone()
+            return bool(row and row[0] == preview)
+        finally:
+            db.close()
+
     def latest(self, rooms):
         if rooms == frozenset() or not self.path.is_file():
             return []

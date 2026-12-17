@@ -21,6 +21,7 @@ from app.internal_draft import _LOCAL_DISPLAY, _proc_identity, current_focus, te
 from app.internal_room_target import RoomTargetError, assert_unique_room
 
 _LAUNCH_DIR = Path("/data/wine/.kakao-closed-launch-v1")
+API_SELF_CHAT_LAUNCH_DIR = Path("/data/wine/.kakao-web-self-room-v1")
 _MAIN_TITLES = {"카카오톡", "KakaoTalk"}
 _MAX_RECORD = 4096
 
@@ -460,6 +461,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Enroll an operator-verified Kakao search control/result.")
     parser.add_argument("stage", choices=("entry", "result", "tab"))
     parser.add_argument("--name", required=True)
+    parser.add_argument("--profile", choices=("named-chat","api-self-chat"), default="named-chat")
     parser.add_argument("--window-id", type=lambda v: int(v, 0), required=True)
     parser.add_argument("--rect", nargs=4, type=int, required=True, metavar=("X","Y","W","H"))
     parser.add_argument("--point", nargs=2, type=int, required=True, metavar=("X","Y"))
@@ -471,13 +473,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     from app.named_chat import NamedChat
     try:
-        NamedChat._allow(args.name)
+        if args.profile == "api-self-chat":
+            if os.environ.get("KAKAO_API_SELF_CHAT_NAME") != args.name:
+                parser.error("use the configured API self-chat target")
+            directory = API_SELF_CHAT_LAUNCH_DIR
+        else:
+            NamedChat._allow(args.name)
+            directory = _LAUNCH_DIR
         if args.stage == "result" and not args.confirm_visible_unique_result:
             parser.error("result enrollment requires operator confirmation")
         if args.stage == "tab" and not args.confirm_chat_tab:
             parser.error("chat tab enrollment requires operator confirmation")
         shell = shell_identity(args.window_id, focused=True)
-        ClosedRoomLauncher(directory=_LAUNCH_DIR).enroll(args.stage, args.name, shell, args.rect, args.point, args.clicks)
+        ClosedRoomLauncher(directory=directory).enroll(args.stage, args.name, shell, args.rect, args.point, args.clicks)
     except (DesktopError, RuntimeError, OSError, ValueError):
         print("Search control or result enrollment was not confirmed.", file=sys.stderr)
         return 1

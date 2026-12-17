@@ -76,7 +76,7 @@ class ApiSelfChatCheckTests(unittest.TestCase):
             self.assertEqual(local.post(route,json=req,headers={"Authorization":"Bearer synthetic-not-a-secret"}).status_code,202)
             public="/v1/desktop/api-self-test/status"
             answer=TestClient(main.app).get(public)
-            self.assertEqual(answer.json(),{"state":"dispatched_unconfirmed","delivery_verified":False})
+            self.assertEqual(answer.json(),{"state":"dispatched_unconfirmed","delivery_verified":False,"readiness":"anchors_unconfirmed"})
             self.assertEqual(answer.headers["cache-control"],"no-store")
             self.assertEqual(TestClient(main.app).post(public,json=req).status_code,405)
 
@@ -150,3 +150,14 @@ class ApiSelfChatCheckTests(unittest.TestCase):
             self.assertEqual(self.check.step(req,"send-and-close",Mock())["state"],"dispatch_unknown")
             send.assert_called_once()
             close.assert_not_called()
+
+
+    def test_readiness_does_not_open_or_send(self):
+        # 목적: 설정과 등록 상태만 읽고 전송이나 GUI 변경은 하지 않음.
+        # 방법: 대상 미설정과 등록 누락을 주입하여 상태만 반환하는지 확인.
+        with patch.dict("os.environ",{"KAKAO_API_SELF_CHAT_NAME":""}):
+            self.assertEqual(self.check.readiness(),"target_not_configured")
+        self.launcher._load.side_effect=ClosedRoomError("closed_room_not_enrolled")
+        self.assertEqual(self.check.readiness(),"anchors_not_enrolled")
+        self.launcher.open.assert_not_called()
+        self.launcher.gui.activate.assert_not_called()

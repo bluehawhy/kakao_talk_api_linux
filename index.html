@@ -1195,7 +1195,22 @@
             item.append(title,text);
             list.append(item);
           }
-          state.textContent = list.childElementCount ? "최대 최근 30건 · 알림에 표시된 내용만 저장돼요." : "저장된 알림이 없어요.";
+          const collectorStates = {
+            waiting_banner: "새 알림 배너 대기 중",
+            banner_text_unverified: "배너의 방 이름 또는 개수를 확인하지 못했어요.",
+            unread_preview_not_visible_or_unverified: "채팅 목록에서 같은 방의 안 읽은 미리보기가 확인되지 않았어요.",
+            unread_preview_changed: "채팅 목록이 바뀌어 이번 미리보기는 저장하지 않았어요.",
+            banner_changed: "확인 중 배너가 바뀌어 이번 미리보기는 저장하지 않았어요.",
+            preview_saved: "채팅 목록에서 확인한 안 읽은 미리보기를 저장했어요.",
+            duplicate_preview: "이미 저장한 미리보기와 같아요.",
+            view_unavailable: "서버에서 채팅 목록을 확인할 수 없어요.",
+          };
+          const running = result.collector?.source === "wine_list";
+          const status = running && Object.hasOwn(collectorStates,result.collector?.state) ? collectorStates[result.collector.state] : "";
+          const summary = list.childElementCount
+            ? (running ? "최근 30건 · 화면에 보인 마지막 메시지 미리보기만 저장돼요." : "최대 최근 30건 · 알림에 표시된 내용만 저장돼요.")
+            : "아직 저장된 미리보기가 없어요.";
+          state.textContent = status ? status + " · " + summary : summary;
         } catch (error) {
           if (current === generation) {
             if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
@@ -1241,7 +1256,15 @@
             dispatch_unknown: "전송 여부를 확인하지 못했어요. 중복 방지를 위해 다시 보내지 마세요.",
             dispatched_unconfirmed: "서버가 전송 동작을 한 번 실행했어요. 카카오톡 수신은 별도 확인이 필요해요.",
           })[result.state] || "전송 결과를 확인하지 못했어요.";
-          state.textContent = (phaseLabel ? phaseLabel + " · " : "") + (outcomeLabel || statusLabel);
+          const readiness = ({
+            target_not_configured: "서버의 검수 대상 방이 아직 설정되지 않았어요.",
+            anchors_not_enrolled: "검증된 검색 화면이 아직 등록되지 않았어요.",
+            anchors_stale: "저장된 검색 화면이 현재 카카오톡 창과 달라요.",
+            tab_not_enrolled: "채팅 탭 전환 위치가 아직 등록되지 않았어요.",
+            anchors_unconfirmed: "서버의 검색 화면 등록을 확인하지 못했어요.",
+          })[result.readiness];
+          state.textContent = (phaseLabel ? phaseLabel + " · " : "") + (outcomeLabel || statusLabel)
+            + (readiness ? " " + readiness : "");
         } catch (error) {
           if (run !== generation) return;
           if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();

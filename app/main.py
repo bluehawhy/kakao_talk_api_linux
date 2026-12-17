@@ -25,7 +25,7 @@ from typing import Literal
 import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
-from app import chat_ocr, notice_archive, reinstall
+from app import chat_ocr, notice_archive, reinstall, wine_list_previews
 from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
 from app.internal_draft import DraftUnconfirmed
@@ -171,6 +171,8 @@ _notice_db = notice_archive.Archive()
 _notice_task = None
 _notice_watch = None
 _notice_watch_task = None
+_notice_list = None
+_notice_list_task = None
 
 
 def _notice_config():
@@ -182,9 +184,14 @@ def _notice_config():
 
 @app.on_event("startup")
 async def start_notice_archive():
-    global _notice_task, _notice_watch, _notice_watch_task
+    global _notice_task, _notice_watch, _notice_watch_task, _notice_list, _notice_list_task
     if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1":
-        _notice_task = asyncio.create_task(notice_archive.collect(_notice_config(), _notice_db))
+        list_enabled = os.environ.get("KAKAO_NOTICE_LIST_ENABLED") == "1"
+        # Use one storage source at a time; diagnostics remain independent.
+        _notice_task = asyncio.create_task(notice_archive.collect(None if list_enabled else _notice_config(), _notice_db))
+        if list_enabled:
+            _notice_list = wine_list_previews.PreviewWatch(_notice_db)
+            _notice_list_task = asyncio.create_task(_notice_list.run())
         if os.environ.get("KAKAO_NOTICE_WATCH_ENABLED") == "1":
             _notice_watch = notice_archive.DetectionWatch(
                 diagnostic=notice_archive.popup_diagnostics, path=notice_archive._DIAG_FILE)
@@ -193,13 +200,13 @@ async def start_notice_archive():
 
 @app.on_event("shutdown")
 async def stop_notice_archive():
-    global _notice_task, _notice_watch, _notice_watch_task
-    tasks = [task for task in (_notice_task, _notice_watch_task) if task is not None]
+    global _notice_task, _notice_watch, _notice_watch_task, _notice_list, _notice_list_task
+    tasks = [task for task in (_notice_task, _notice_watch_task, _notice_list_task) if task is not None]
     for task in tasks:
         task.cancel()
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
-    _notice_task = _notice_watch_task = _notice_watch = None
+    _notice_task = _notice_watch_task = _notice_watch = _notice_list_task = _notice_list = None
 
 
 @app.on_event("startup")
@@ -1039,10 +1046,13 @@ def notification_previews(authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
     config = _notice_config()
     status = {"watch": _notice_watch.status()} if _notice_watch is not None else {}
-    if config is None:
+    collector = _notice_list
+    if collector is not None:
+        status["collector"] = collector.status()
+    if config is None and collector is None:
         return JSONResponse({"enabled":False,"items":[], **status}, headers=NO_STORE)
     try:
-        items = _notice_db.latest(config.rooms)
+        items = _notice_db.latest(None if collector is not None else config.rooms)
     except (OSError, notice_archive.sqlite3.Error):
         return JSONResponse({"detail":{"code":"notification_archive_unavailable"}}, status_code=503, headers=NO_STORE)
     authorize_viewer_session(authorization)
@@ -1159,7 +1169,7 @@ def run_api_self_chat(body: ApiSelfChatRun, request: Request, authorization: str
 def status_api_self_chat(authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
     try:
-        state = _api_self_chat_check.ledger.latest()
+        state = {**_api_self_chat_check.ledger.latest(),"readiness":_api_self_chat_check.readiness()}
     except (NamedChatError, OSError, notice_archive.sqlite3.Error):
         return JSONResponse({"detail":{"code":"api_self_chat_status_unavailable"}}, status_code=503, headers=NO_STORE)
     authorize_viewer_session(authorization)

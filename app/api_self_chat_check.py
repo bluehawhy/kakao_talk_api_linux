@@ -9,7 +9,7 @@ import time
 import os
 from pathlib import Path
 
-from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
+from app.closed_room_target import API_SELF_CHAT_LAUNCH_DIR, ClosedRoomError, ClosedRoomLauncher, Shell
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.internal_draft import paste_draft
 from app.internal_room_target import RoomTargetError, _unique_candidate, _validate_name, assert_unique_room
@@ -76,8 +76,28 @@ class ApiSelfChatCheck:
         self.ledger = ledger if ledger is not None else StatusLedger(_ROOT / ".kakao-api-self-chat-v1.sqlite3")
         # Reuse a verified native-click enrollment; do not accept manual visible
         # panels, an already opened room, or coordinates from the HTTP caller.
-        self.launcher = launcher if launcher is not None else ClosedRoomLauncher(_ROOT / ".kakao-web-self-room-v1")
+        self.launcher = launcher if launcher is not None else ClosedRoomLauncher(API_SELF_CHAT_LAUNCH_DIR)
         self.pending = None
+
+    def readiness(self):
+        name = os.environ.get("KAKAO_API_SELF_CHAT_NAME", "")
+        if not name:
+            return "target_not_configured"
+        try:
+            with desktop_transaction(timeout=.25):
+                record = self.launcher._load(name)
+                shell = Shell(**record["shell"])
+                self.launcher._anchor(shell, record["entry"], result=False)
+                self.launcher._anchor(shell, record["result"], result=True)
+                self.launcher.gui.guard(shell, focused=False)
+                if "tab" not in record:
+                    return "tab_not_enrolled"
+                self.launcher._anchor(shell, record["tab"], result=False)
+            return "ready"
+        except ClosedRoomError as exc:
+            return "anchors_not_enrolled" if exc.code=="closed_room_not_enrolled" else "anchors_stale"
+        except (DesktopError,OSError,ValueError,TypeError,KeyError):
+            return "anchors_unconfirmed"
 
     @staticmethod
     def configured_target():
