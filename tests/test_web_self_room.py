@@ -41,14 +41,14 @@ class WebSelfRoomTests(unittest.TestCase):
         # 방법: 두 캡처를 등록한 뒤 정확한 기존 창 부재와 동명 창을 각각 모의.
         self.save("owner","entry")
         self.save("owner","result")
-        self.room.launcher.prepare_query.assert_called_once_with("테스트방", self.shell, self.auth)
+        self.room.launcher.prepare_query.assert_called_once_with("테스트방", self.shell, self.auth, visual_preview=True)
         self.room.launcher.open.return_value = SimpleNamespace(pid=6, process_start="100")
-        with patch.object(web,"open_registered_room",side_effect=RoomTargetError("room_not_found")):
+        with patch.object(web,"_unique_candidate",side_effect=RoomTargetError("room_not_found")):
             self.room.open("owner",self.auth)
             self.room.launcher.open.assert_called_once_with("테스트방",authorize=self.auth)
             with self.assertRaises(ClosedRoomError):
                 self.room.open("other",self.auth)
-        with patch.object(web,"open_registered_room",side_effect=RoomTargetError("room_ambiguous")):
+        with patch.object(web,"_unique_candidate",side_effect=RoomTargetError("room_ambiguous")):
             with self.assertRaises(RoomTargetError):
                 self.room.open("owner",self.auth)
             self.assertEqual(self.room.launcher.open.call_count,1)
@@ -85,3 +85,15 @@ class WebSelfRoomTests(unittest.TestCase):
             self.assertEqual(gateway.upstream_for(route.strip("/")+"/"+part),gateway.DESKTOP_URL)
         self.assertEqual(gateway.upstream_for("v1/desktop/self-room/send"),gateway.VIEWER_CONTROL_URL)
         self.assertEqual(proxy.post("/internal/v1/chat/open").status_code,404)
+
+    def test_no_existing_window_shortcut_or_unverified_send_target(self):
+        # 목적: 기존 방을 앞으로 가져오는 것으로 검색 테스트를 통과시키지 않음.
+        # 방법: 기존 창을 반환한 다음에는 새 검색도, 전송 대상 승인도 없는지 확인.
+        self.save("owner","entry")
+        self.save("owner","result")
+        with patch.object(web,"_unique_candidate",return_value=object()):
+            with self.assertRaisesRegex(ClosedRoomError,"close_self_chat_first"):
+                self.room.open("owner",self.auth)
+        self.room.launcher.open.assert_not_called()
+        with self.assertRaisesRegex(ClosedRoomError,"closed_room_open_unconfirmed"):
+            self.room.assert_opened("owner")

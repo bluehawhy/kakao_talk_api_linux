@@ -973,13 +973,18 @@ class SendSelfTest(PrepareSelfTest):
 _self_chat_check = SelfChatCheck()
 
 
+def authorize_searched_self_chat(authorization):
+    authorize_viewer_session(authorization)
+    _web_self_room.assert_opened(authorization)
+
+
 @app.post("/v1/desktop/self-test/prepare")
 def prepare_self_test(body: PrepareSelfTest, authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
     if body.confirm_self_chat is not True:
         return JSONResponse({"detail": {"code": "self_chat_confirmation_required"}}, status_code=422, headers=NO_STORE)
     try:
-        ticket = _self_chat_check.prepare(authorization, lambda: authorize_viewer_session(authorization))
+        ticket = _self_chat_check.prepare(authorization, lambda: authorize_searched_self_chat(authorization))
         return JSONResponse({"state": "draft_verified", "ticket": ticket}, headers=NO_STORE)
     except DraftUnconfirmed:
         return JSONResponse({"detail": {"code": "draft_unconfirmed"}}, status_code=409, headers=NO_STORE)
@@ -993,7 +998,7 @@ def send_self_test(body: SendSelfTest, authorization: str | None = Header(defaul
     if body.confirm_self_chat is not True:
         return JSONResponse({"detail": {"code": "self_chat_confirmation_required"}}, status_code=422, headers=NO_STORE)
     try:
-        _self_chat_check.send(authorization, body.ticket, lambda: authorize_viewer_session(authorization))
+        _self_chat_check.send(authorization, body.ticket, lambda: authorize_searched_self_chat(authorization))
         return JSONResponse({"state": "send_dispatched"}, headers=NO_STORE)
     except SendUnconfirmed:
         return JSONResponse({"detail": {"code": "send_unconfirmed"}}, status_code=409, headers=NO_STORE)

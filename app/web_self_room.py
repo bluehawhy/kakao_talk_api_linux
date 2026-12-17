@@ -12,7 +12,7 @@ from PIL import Image
 
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher, Shell, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
-from app.internal_room_target import RoomTargetError, open_registered_room
+from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,7 @@ class Preview:
     shell: Shell
     pixels: Image.Image
     until: float
+    visual_readback: bool = False
 
 
 def _hash(text):
@@ -33,7 +34,7 @@ class WebSelfRoom:
     def __init__(self, clock=time.monotonic):
         self.clock = clock
         self.launcher = ClosedRoomLauncher(Path("/data/wine/.kakao-web-self-room-v1"))
-        self.pending = self.entry = self.ready = self.expiry = None
+        self.pending = self.entry = self.ready = self.expiry = self.opened = None
 
     def _drop(self, expected):
         # Discard the only in-memory capture even if the browser walks away.
@@ -55,8 +56,9 @@ class WebSelfRoom:
                 raise DesktopError("main window must be fully visible")
             if stage == "result" and (not self.entry or self.entry[0] != _hash(owner) or self.entry[2] != shell):
                 raise ClosedRoomError("closed_room_not_enrolled")
+            visual_readback = False
             if stage == "result":
-                self.launcher.prepare_query(self.entry[1], shell, authorize)
+                visual_readback = self.launcher.prepare_query(self.entry[1], shell, authorize, visual_preview=True) is True
                 # Read the final rendered result, not the pre-input frame.
                 time.sleep(.37)
                 png, result_bounds, result_context = DesktopControl().capture_foreground_png(expected_window_id=shell.id)
@@ -68,7 +70,7 @@ class WebSelfRoom:
             display.save(result, format="PNG")
             authorize()
             ticket = secrets.token_urlsafe(24)
-            self.pending = Preview(_hash(owner), _hash(ticket), stage, shell, display, self.clock() + 180)
+            self.pending = Preview(_hash(owner), _hash(ticket), stage, shell, display, self.clock() + 180, visual_readback)
             if self.expiry:
                 self.expiry.cancel()
             expiry = self.expiry = Timer(180, self._drop, args=(self.pending.ticket,))
@@ -94,9 +96,9 @@ class WebSelfRoom:
                 raise ValueError("area outside capture")
             expected = hashlib.sha256(pending.pixels.crop((x, y, x + w, y + h)).tobytes()).hexdigest()
             self.launcher.enroll(body.stage, body.name, pending.shell, body.rect, body.point, body.clicks,
-                                 expected_digest=expected)
+                                 expected_digest=expected, visual_readback=pending.visual_readback)
             if body.stage == "entry":
-                self.ready = None
+                self.ready = self.opened = None
                 self.entry = pending.owner, body.name, pending.shell
             else:
                 self.ready = self.entry
@@ -109,12 +111,23 @@ class WebSelfRoom:
                 raise ClosedRoomError("closed_room_not_enrolled")
             _, name, shell = self.ready
             self.launcher.gui.guard(shell, focused=False)
+            self.opened = None
             try:
-                focus = open_registered_room(name)
+                _unique_candidate(name)
             except RoomTargetError as exc:
                 if exc.code != "room_not_found":
                     raise
-                focus = self.launcher.open(name, authorize=authorize)
+            else:
+                raise ClosedRoomError("close_self_chat_first")
+            focus = self.launcher.open(name, authorize=authorize)
             if (focus.pid, focus.process_start) != (shell.pid, shell.process_start):
                 raise ClosedRoomError("closed_room_open_unconfirmed")
             authorize()
+            self.opened = _hash(owner), name, focus
+
+    def assert_opened(self, owner):
+        with desktop_transaction(timeout=3):
+            if not self.opened or not hmac.compare_digest(self.opened[0], _hash(owner)):
+                raise ClosedRoomError("closed_room_open_unconfirmed")
+            _, name, focus = self.opened
+            assert_unique_room(name, focus)

@@ -30,9 +30,11 @@ class ClosedRoomError(DesktopError):
         "closed_room_not_enrolled": 404,
         "search_control_unverified": 409,
         "search_text_unverified": 409,
+        "search_copy_unavailable": 409,
         "search_results_changed": 409,
         "search_client_changed": 409,
         "closed_room_open_unconfirmed": 409,
+        "close_self_chat_first": 409,
     }
 
     def __init__(self, code: str):
@@ -158,6 +160,7 @@ class NativeSearch:
     def verify_query(self, shell: Shell, name: str):
         # Retry reads only: the Qt field can repaint or acquire the selection
         # after key dispatch. Never retype, click a result, or accept a mismatch.
+        mismatch = False
         for attempt in range(2):
             self.guard(shell)
             self.desktop.press("ctrl+a")
@@ -171,8 +174,9 @@ class NativeSearch:
             if query == name:
                 self.desktop.press("Right")
                 return
+            mismatch |= query is not None
         self.desktop.press("Right")
-        raise ClosedRoomError("search_text_unverified")
+        raise ClosedRoomError("search_text_unverified" if mismatch else "search_copy_unavailable")
 
     def choose(self, shell: Shell, point, count: int):
         self.guard(shell)
@@ -230,7 +234,7 @@ class ClosedRoomLauncher:
             raise ValueError("invalid anchor")
         return anchor
 
-    def enroll(self, stage, name, shell: Shell, rect, point, clicks, *, expected_digest=None):
+    def enroll(self, stage, name, shell: Shell, rect, point, clicks, *, expected_digest=None, visual_readback=False):
         _key(name)
         result = stage == "result"
         _validated_rect(shell, rect, point, result=result)
@@ -239,7 +243,22 @@ class ClosedRoomLauncher:
                 record = self._load(name)
                 if Shell(**record["shell"]) != shell or clicks not in {1, 2}:
                     raise ClosedRoomError("search_client_changed")
-                self.gui.verify_query(shell, name)
+                try:
+                    self.gui.verify_query(shell, name)
+                except ClosedRoomError as exc:
+                    if exc.code != "search_copy_unavailable" or not visual_readback:
+                        raise
+                    # The authenticated preview must cover BOTH the full query
+                    # and the list, not merely the selected result's row.
+                    entry = self._anchor(shell, record["entry"], result=False)
+                    ex, ey, ew, eh = entry.rect
+                    x, y, w, h = rect
+                    if (expected_digest is None or not (x <= ex and y <= ey and
+                            x + w >= ex + ew and y + h >= ey + eh and point[1] >= ey + eh)):
+                        raise ClosedRoomError("search_control_unverified")
+                    record["visual_readback"] = True
+                else:
+                    record.pop("visual_readback", None)
             else:
                 record = {"shell": asdict(shell)}
             anchor = Anchor(tuple(rect), tuple(point), "")
@@ -265,7 +284,7 @@ class ClosedRoomLauncher:
             self.wait(.18)
         raise ClosedRoomError(error)
 
-    def prepare_query(self, name, shell, authorize):
+    def prepare_query(self, name, shell, authorize, *, visual_preview=False):
         """Enter only the enrolled name into the proven empty search control."""
         with desktop_transaction(timeout=3):
             try:
@@ -283,13 +302,25 @@ class ClosedRoomLauncher:
                 # A prior paste might have worked after its first read timed
                 # out. Reuse only an exact freshly copied query; no new input.
                 authorize()
-                self.gui.verify_query(shell, name)
-                return
+                try:
+                    self.gui.verify_query(shell, name)
+                except ClosedRoomError as error:
+                    if not visual_preview or error.code != "search_copy_unavailable":
+                        raise
+                    # Already pasted by an earlier server attempt; preview only.
+                    return True
+                return False
             authorize()
             exact, point = self.gui.snapshot(shell, entry)
             if exact != entry.digest:
                 raise ClosedRoomError("search_control_unverified")
-            self.gui.enter_query(shell, point, name)
+            try:
+                self.gui.enter_query(shell, point, name)
+            except ClosedRoomError as error:
+                if not visual_preview or error.code != "search_copy_unavailable":
+                    raise
+                return True
+            return False
 
     def open(self, name, *, authorize=None):
         with desktop_transaction(timeout=5):
@@ -312,7 +343,13 @@ class ClosedRoomLauncher:
             if seen != entry.digest:
                 self.gui.shortcut(shell)
             field = self._wait_for_anchor(shell, entry, 2.4, "search_control_unverified")
-            self.gui.enter_query(shell, field, name)
+            try:
+                self.gui.enter_query(shell, field, name)
+            except ClosedRoomError as exc:
+                if exc.code != "search_copy_unavailable" or record.get("visual_readback") is not True:
+                    raise
+                # No click is allowed without a byte-identical, freshly
+                # authenticated query and full list, then native title checks.
             point = self._wait_for_anchor(shell, result, 3.5, "search_results_changed")
             if authorize is not None:
                 authorize()

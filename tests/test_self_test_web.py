@@ -82,3 +82,17 @@ class SelfTestWebTests(unittest.TestCase):
             self.assertEqual(res.json(), {"state":"send_dispatched"})
         self.assertEqual(service.prepare.call_count, 1)
         self.assertEqual(service.send.call_count, 1)
+
+    def test_prepare_blocks_without_verified_search_room(self):
+        # 목적: 검색으로 연 방을 증명하지 못하면 이전 수동 전송 시연 경로를 재사용하지 않음.
+        # 방법: 인증과 확인 체크는 성공시켜도 검색 결과 검증 실패 때 붙여넣기 금지.
+        from app.closed_room_target import ClosedRoomError
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"), patch.object(
+                main._web_self_room,"assert_opened",
+                side_effect=ClosedRoomError("closed_room_open_unconfirmed")), patch.object(test,"paste_draft") as paste, patch.object(
+                test,"desktop_transaction",return_value=nullcontext()):
+            route="/v1/desktop/self-test/prepare"
+            result=client.post(route,json={"confirm_self_chat":True},headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(result.status_code,409)
+            paste.assert_not_called()

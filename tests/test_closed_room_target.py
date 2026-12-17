@@ -135,3 +135,24 @@ class ClosedRoomTargetTests(unittest.TestCase):
             with self.assertRaisesRegex(RoomTargetError,"room_ambiguous"):
                 named.open(self.name)
         closed.assert_called_once()
+
+    def test_visual_proof_requires_full_panel_and_never_overrides_exact_mismatch(self):
+        # 목적: 복사 불능에서만 검색어와 전체 결과의 시각 증거로 진행.
+        # 방법: 검색어가 빠진 선택, 정상 전체 영역, 실제 문자열 불일치 순으로 검증.
+        unavailable=ClosedRoomError("search_copy_unavailable")
+        self.gui.verify_query.side_effect=unavailable
+        with self.assertRaisesRegex(ClosedRoomError,"search_control_unverified"):
+            self.launch.enroll("result",self.name,self.shell,self.result.rect,self.result.point,2,
+                               expected_digest=self.result.digest,visual_readback=True)
+        complete=Anchor((45,42,355,556),self.result.point,self.result.digest)
+        self.matched(self.entry.digest,complete.digest)
+        self.launch.enroll("result",self.name,self.shell,complete.rect,complete.point,2,
+                           expected_digest=complete.digest,visual_readback=True)
+        self.gui.enter_query.side_effect=unavailable
+        self.assertEqual(self.launch.open(self.name),self.focus)
+        self.gui.choose.assert_called_once()
+        self.gui.choose.reset_mock()
+        self.gui.enter_query.side_effect=ClosedRoomError("search_text_unverified")
+        with self.assertRaisesRegex(ClosedRoomError,"search_text_unverified"):
+            self.launch.open(self.name)
+        self.gui.choose.assert_not_called()

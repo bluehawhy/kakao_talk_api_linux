@@ -202,7 +202,7 @@
           <button id="self-test-send" type="button" disabled>테스트 성공! 보내기</button>
         </div>
       </div>
-      <p class="ocr-summary">카카오톡 내 프로필에서 ‘나와의 채팅’을 열고, 비어 있는 작성란을 클릭하세요. 문구는 서버 안에서 입력하며 다른 메시지는 전송할 수 없습니다.</p>
+      <p class="ocr-summary">등록한 방을 닫고 채팅 탭에서 ‘나와의 채팅 열기’로 다시 연 뒤, 비어 있는 작성란을 확인하세요. 문구는 서버 안에서 입력하며 다른 메시지는 전송할 수 없습니다.</p>
       <p id="self-room-state" class="notice" role="status" aria-live="polite"></p>
       <label><input type="checkbox" id="self-test-confirm"> 나와의 채팅과 작성란을 확인했어요</label>
       <p id="self-test-state" class="notice" role="status" aria-live="polite"></p>
@@ -984,6 +984,8 @@
         closed_room_not_enrolled: "먼저 ‘내 방 등록’에서 빈 검색칸과 본인 방 검색 결과를 지정하세요.",
         search_control_unverified: "검색칸이나 캡처가 달라졌어요. 검색칸을 비우고 다시 확인하세요.",
         search_results_changed: "검색 결과가 달라졌어요. 원하는 방 하나만 보이는지 확인하고 다시 등록하세요.",
+        search_copy_unavailable: "카카오톡에서 검색어를 복사하지 못했어요. 검색어와 전체 목록을 함께 등록하세요.",
+        close_self_chat_first: "이미 열린 방을 닫고 채팅 탭에서 다시 시도하세요.",
         search_text_unverified: "검색칸의 이름이 일치하지 않아요. 검색칸에 커서를 두고 다시 시도하세요.",
         search_client_changed: "카카오톡 창이 바뀌었어요. 창을 다시 확인하고 등록하세요.",
         room_ambiguous: "같은 이름의 채팅이 둘 이상이라 열지 않았어요.",
@@ -1029,10 +1031,10 @@
             if (!valid() || !dialog.open) return;
             if (typeof r.ticket !== "string" || typeof r.png !== "string") throw new Error();
             capture = {stage, name:target, ticket:r.ticket};
-            el("confirm-label").textContent = stage === "entry" ? "선택한 영역은 비어 있는 검색칸이에요" : "검색 결과가 내 방 하나뿐이며 전체 목록이 보입니다";
+            el("confirm-label").textContent = stage === "entry" ? "선택한 영역은 비어 있는 검색칸이에요" : "표시된 검색어가 정확하고, 결과 목록 전체에 내 방 하나만 있어요";
             shot.src = "data:image/png;base64," + r.png;
             shot.hidden = false;
-            const what = stage === "entry" ? "빈 검색칸" : "검색 결과 목록 전체";
+            const what = stage === "entry" ? "빈 검색칸" : "검색어와 결과 목록 전체를 포함한 영역";
             status.textContent = what + "의 왼쪽 위, 오른쪽 아래, 클릭할 위치 순으로 누르세요.";
           }, status);
         });
