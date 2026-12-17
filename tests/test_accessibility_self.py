@@ -98,3 +98,18 @@ class AccessibilitySelfTests(unittest.TestCase):
         with patch.object(a,"_run",return_value=json.dumps(counts).encode()),redirect_stdout(out):
             self.service._probe(NAME)
         self.assertEqual(out.getvalue(),"")
+
+    def test_navigation_metadata_never_logs_raw_control_name(self):
+        # 목적: 메뉴 위치와 유형만 기록하고 이름 필드의 원문은 거부.
+        from io import StringIO
+        from contextlib import redirect_stdout
+        import json
+        counts={"uia_descendants":58,"uia_header":0,"uia_tab":0,
+                "msaa_examined":3,"msaa_header":0,"msaa_tab":0,"msaa_search":0}
+        valid=[50000,10,80,32,32,1,4,1]
+        for row, should_log in ((valid,True),([*valid[:5],"private",4,1],False)):
+            out=StringIO()
+            with patch.object(a,"_run",return_value=json.dumps({**counts,"nav":[row]}).encode()),redirect_stdout(out):
+                self.service._probe(NAME)
+            self.assertEqual("KAKAO_UIA_PROBE" in out.getvalue(),should_log)
+            self.assertNotIn("private",out.getvalue())

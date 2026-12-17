@@ -69,13 +69,21 @@ class AccessibilitySelf:
             return
         try:
             raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "probe", name, timeout=5)
-            if len(raw) > 512:
+            if len(raw) > 4096:
                 return
             data = json.loads(raw)
-            if not isinstance(data, dict) or set(data) != fields or not all(
-                type(x) is int and -1 <= x <= 10000 for x in data.values()
+            if not isinstance(data, dict):
+                return
+            nav = data.pop("nav", [])
+            if set(data) != fields or not all(type(x) is int and -1 <= x <= 10000 for x in data.values()):
+                return
+            if not isinstance(nav, list) or len(nav) > 24 or not all(
+                isinstance(row,list) and len(row)==8 and all(type(x) is int and 0 <= x <= 100000 for x in row)
+                and row[5] <= 3 and row[6] <= 7 and row[7] <= 1 for row in nav
             ):
                 return
+            if nav:
+                data["nav"] = nav
             _write("KAKAO_UIA_PROBE", {**data, **correlation()})
         except (DesktopError, ValueError, TypeError):
             return

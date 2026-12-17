@@ -144,22 +144,68 @@ static bool focus_is(IUIAutomationElement *e) {
     BOOL b=FALSE;
     return e && SUCCEEDED(e->get_CurrentHasKeyboardFocus(&b)) && b;
 }
-static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *name,int zone) {
-    auto a=c.names(c.root.get(),name);
+// Native UIA can expose a name through LegacyIAccessible even when the
+// UIA Name is empty. Never substitute a different non-empty name.
+static String accessible_name(IUIAutomationElement *e) {
+    BSTR raw=nullptr;
+    if(SUCCEEDED(e->get_CurrentName(&raw)) && raw && SysStringLen(raw))
+        return String(raw);
+    SysFreeString(raw); raw=nullptr;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    if(legacy && SUCCEEDED(legacy->get_CurrentName(&raw))) return String(raw);
+    SysFreeString(raw); return {};
+}
+
+static bool chat_name(BSTR n) {
+    if(!n || SysStringLen(n)!=wcslen(n)) return false;
+    if(same(n,L"채팅") || same(n,L"채팅 탭") || same(n,L"채팅 목록") ||
+       same(n,L"채팅목록") || same(n,L"Chats") || same(n,L"Chat")) return true;
+    // An unread-count suffix can be part of a tab's accessible name.
+    if(wcsncmp(n,L"채팅",2)) return false;
+    bool digit=false, decoration=false;
+    for(const wchar_t *p=n+2;*p;p++) {
+        if(*p>=L'0' && *p<=L'9') digit=true;
+        else if(*p==L'▼'||*p==L'▾') decoration=true;
+        else if(*p!=L' ' && *p!=L'(' && *p!=L')') return false;
+    }
+    return digit||decoration;
+}
+static bool search_name(BSTR n) {
+    return same(n,L"검색")||same(n,L"채팅 검색")||same(n,L"채팅방 검색")||same(n,L"Search");
+}
+static int actions(IUIAutomationElement *e) {
+    return (pattern<IUIAutomationInvokePattern>(e,UIA_InvokePatternId,IID_IUIAutomationInvokePattern)?1:0) |
+           (pattern<IUIAutomationSelectionItemPattern>(e,UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern)?2:0) |
+           (pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern)?4:0);
+}
+static Ptr<IUIAutomationElementArray> all_controls(const Client &c) {
+    IUIAutomationCondition *raw=nullptr;
+    if(FAILED(c.uia->CreateTrueCondition(&raw)) || !raw) return {};
+    Ptr<IUIAutomationCondition> condition(raw);
+    IUIAutomationElementArray *items=nullptr;
+    if(FAILED(c.root->FindAll(TreeScope_Descendants,raw,&items))) return {};
+    return Ptr<IUIAutomationElementArray>(items);
+}
+static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int zone) {
+    auto a=all_controls(c);
     const int n=count(a.get());
     Ptr<IUIAutomationElement> found;
     const LONG w=c.bounds.right-c.bounds.left;
     for(int i=0;i<n;i++) {
         auto e=at(a.get(),i); RECT r{}; CONTROLTYPEID type=0;
-        if(!c.visible(e.get(),r) || !name_is(e.get(),name) ||
-           FAILED(e->get_CurrentControlType(&type))) continue;
+        if(!c.visible(e.get(),r) || FAILED(e->get_CurrentControlType(&type))) continue;
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top;
-        bool matches=false;
-        if(zone==0) matches=(x>=w/7 && x<w*3/5 && y>=0 && y<76 &&
-                             (type==UIA_TextControlTypeId || type==UIA_HeaderControlTypeId));
-        if(zone==1) matches=(x<w/7 && y>=50 && y<145 &&
-                             (type==UIA_ButtonControlTypeId || type==UIA_TabItemControlTypeId));
-        if(zone==2) matches=(x>=w*65/100 && y>=0 && y<76 && type==UIA_ButtonControlTypeId);
+        if(r.right-r.left>w*2/3 || r.bottom-r.top>100) continue;
+        bool in_zone=zone==0?(x>=w/7 && x<w*3/5 && y>=0 && y<76 && r.bottom-r.top<=48):
+                     zone==1?(x<w/7 && y>=45 && y<145):(x>=w*65/100 && y>=0 && y<76);
+        if(!in_zone) continue;
+        auto ntext=accessible_name(e.get());
+        if(zone==2?!search_name(ntext.get()):!chat_name(ntext.get())) continue;
+        bool matches=zone==0?(type==UIA_TextControlTypeId || type==UIA_HeaderControlTypeId ||
+            type==UIA_HeaderItemControlTypeId || type==UIA_CustomControlTypeId || type==UIA_PaneControlTypeId):
+            (type==UIA_ButtonControlTypeId || type==UIA_TabItemControlTypeId ||
+             type==UIA_CustomControlTypeId || type==UIA_ListItemControlTypeId || type==UIA_PaneControlTypeId) &&
+             actions(e.get());
         if(matches) { if(found) return {}; found=std::move(e); }
     }
     return found;
@@ -307,8 +353,27 @@ static int probe(const Client &c) {
     auto header=msaa_nav(c,0,examined);
     auto tab=msaa_nav(c,1,examined);
     auto search=msaa_nav(c,2,examined);
-    std::printf("{\"uia_descendants\":%d,\"uia_header\":%d,\"uia_tab\":%d,\"msaa_examined\":%d,\"msaa_header\":%d,\"msaa_tab\":%d,\"msaa_search\":%d}\n",
+    std::printf("{\"uia_descendants\":%d,\"uia_header\":%d,\"uia_tab\":%d,\"msaa_examined\":%d,\"msaa_header\":%d,\"msaa_tab\":%d,\"msaa_search\":%d,\"nav\":[",
                 uia_total,chat_zone(c,0)?1:0,chat_zone(c,1)?1:0,examined,header.matches,tab.matches,search.matches);
+    auto controls=all_controls(c);
+    int n=count(controls.get()), emitted=0;
+    LONG width=c.bounds.right-c.bounds.left;
+    for(int i=0;i<n && emitted<24;i++) {
+        auto e=at(controls.get(),i); RECT r{}; CONTROLTYPEID type=0; int pid=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+           FAILED(e->get_CurrentProcessId(&pid)) || DWORD(pid)!=c.pid ||
+           FAILED(e->get_CurrentControlType(&type))) continue;
+        LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
+        if(x<0||y<0||w<=0||h<=0||w>width*2/3||h>100||x+w>width||
+           !(y<110||(x<width/7&&y<145))) continue;
+        // Labels classified only (0 empty, 1 chat, 2 search, 3 other).
+        auto name=accessible_name(e.get()); int label=!name?0:chat_name(name.get())?1:search_name(name.get())?2:3;
+        RECT checked{};
+        std::printf("%s[%d,%ld,%ld,%ld,%ld,%d,%d,%d]",emitted?",":"",int(type),x,y,w,h,
+                    label,actions(e.get()),c.visible(e.get(),checked)?1:0);
+        ++emitted;
+    }
+    std::printf("]}\n");
     return c.guard()?0:32;
 }
 
