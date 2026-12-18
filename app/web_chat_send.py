@@ -56,7 +56,7 @@ class WebChatSend:
         return self._visible(row[1])
 
     @traced(Step.SEND)
-    def run(self,request_id,name,text,authorize):
+    def run(self,request_id,name,text,authorize,*,uia_only=False):
         with phase(Phase.VALIDATE):
             if (not name or name.strip()!=name or len(name)>120 or not name.isprintable()
                     or not text.strip() or len(text)>512 or len(text.encode())>2048
@@ -107,7 +107,7 @@ class WebChatSend:
                 with phase(Phase.FIND_TARGET):
                     emit(Step.SEND, Event.TARGET_SEARCH)
                     emit(Step.SEND, Event.AUTO_SEARCH)
-                    focus=self.hybrid.open(name,authorize=authorize)
+                    focus=(self.hybrid.open_accessibility if uia_only else self.hybrid.open)(name,authorize=authorize)
                 failure = Reason.SEND_FOCUS
                 with phase(Phase.VERIFY_TARGET):
                     authorize()
@@ -116,13 +116,13 @@ class WebChatSend:
                 failure = Reason.SEND_DRAFT
                 with phase(Phase.PASTE_DRAFT):
                     emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
-                    self.hybrid.paste(focus,text,authorize=authorize)
+                    (self.hybrid.paste_accessibility if uia_only else self.hybrid.paste)(focus,text,authorize=authorize)
                 with phase(Phase.VERIFY_DRAFT):
-                    self.hybrid.verify(focus,text,authorize=authorize)
+                    (self.hybrid.verify_accessibility if uia_only else self.hybrid.verify)(focus,text,authorize=authorize)
                     emit(Step.SEND, Event.DRAFT_VERIFIED)
                 failure = Reason.SEND_GATE
                 with phase(Phase.DISPATCH):
-                    self.hybrid.send(focus,text,authorize=authorize,before_dispatch=guard_send)
+                    (self.hybrid.send_accessibility if uia_only else self.hybrid.send)(focus,text,authorize=authorize,before_dispatch=guard_send)
             except (DesktopError,OSError,ValueError,NamedChatError) as exc:
                 uncertain=reserved or isinstance(exc,SendUnconfirmed)
                 self.ledger.change(request_id,"dispatching" if reserved else "prepared",

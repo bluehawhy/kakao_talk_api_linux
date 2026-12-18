@@ -211,6 +211,7 @@
         <label>메시지 <input id="web-chat-send-text" name="message" maxlength="512" autocomplete="off" required disabled></label>
         <button id="web-chat-send-button" type="submit" disabled>전송</button>
         <button id="web-chat-review-button" type="button" disabled>단계별 검증 전송</button>
+        <label><input id="web-chat-uia-only" type="checkbox"> 접근성만 검증 (OCR 금지)</label>
         <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
       </form>
       <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 허용된 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
@@ -1555,13 +1556,16 @@
         try {
           const data = await api("/v1/desktop/chat-send", {
             method:"POST", headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({request_id:request,name,text})
+            body:JSON.stringify({request_id:request,name,text,uia_only:document.getElementById("web-chat-uia-only").checked})
           });
           if (attempt === version) confirmation(data);
         } catch(error) {
           if (attempt !== version) return;
           const stops = {
             chat_not_allowed: "서버에 전송 대상으로 등록되지 않은 채팅방이에요.",
+            strict_uia_room_unverified: "접근성 트리만으로 검색 결과의 유일한 정확한 방 이름을 확인하지 못했습니다.",
+            strict_uia_empty_unverified: "접근성 트리에서 빈 입력칸 값을 확인하지 못했습니다. 입력하지 않았습니다.",
+            strict_uia_draft_unverified: "접근성 트리로 정확한 본문을 읽지 못했습니다. 전송하지 않았습니다.",
             hybrid_control_unverified: "접근성 채팅 탭·검색 요소를 확인하지 못해 보내지 않았어요.",
             hybrid_search_empty_unverified: "비어 있는 검색칸을 확인하지 못해 보내지 않았어요.",
             hybrid_query_unverified: "입력한 검색어의 정확한 값을 확인하지 못해 보내지 않았어요.",

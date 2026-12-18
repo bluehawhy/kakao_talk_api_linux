@@ -189,6 +189,34 @@ static String accessible_name(IUIAutomationElement *e) {
     SysFreeString(raw); return {};
 }
 
+// Read UIA Value, then accessibility fallback providers; never OCR.
+static String accessible_value(IUIAutomationElement *e) {
+    VARIANT property; VariantInit(&property);
+    if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&property)) &&
+       V_VT(&property)==VT_BSTR && V_BSTR(&property)) {
+        String value(SysAllocStringLen(V_BSTR(&property),SysStringLen(V_BSTR(&property))));
+        VariantClear(&property);
+        if(value) return value;
+    } else VariantClear(&property);
+    BSTR raw=nullptr;
+    auto modern=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    if(modern && SUCCEEDED(modern->get_CurrentValue(&raw)) && raw) return String(raw);
+    SysFreeString(raw); raw=nullptr;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    if(legacy && SUCCEEDED(legacy->get_CurrentValue(&raw)) && raw && SysStringLen(raw)) return String(raw);
+    SysFreeString(raw); raw=nullptr;
+    auto text=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+    if(text) {
+        IUIAutomationTextRange *range_raw=nullptr;
+        if(SUCCEEDED(text->get_DocumentRange(&range_raw)) && range_raw) {
+            Ptr<IUIAutomationTextRange> range(range_raw);
+            if(SUCCEEDED(range->GetText(2048,&raw)) && raw) return String(raw);
+            SysFreeString(raw);
+        }
+    }
+    return {};
+}
+
 static bool chat_name(BSTR n) {
     if(!n || SysStringLen(n)!=wcslen(n)) return false;
     if(same(n,L"채팅") || same(n,L"채팅 탭") || same(n,L"채팅 목록") ||
@@ -528,14 +556,12 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 // Property access can work without an actionable ValuePattern.
                 // Only report empty/nonempty, never the value itself. Ignore
                 // provider defaults so unsupported is never mistaken for empty.
-                VARIANT v; VariantInit(&v);
-                if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&v)) &&
-                   V_VT(&v)==VT_BSTR) {
-                    flags|=SysStringLen(V_BSTR(&v))?1024:512;
+                auto actual_value=accessible_value(e.get());
+                if(actual_value) {
+                    flags|=SysStringLen(actual_value.get())?1024:512;
                     const wchar_t *expected=room?expected_text:self_name;
-                    if(expected && same(V_BSTR(&v),expected)) flags|=16384;
+                    if(expected && same(actual_value.get(),expected)) flags|=16384;
                 }
-                VariantClear(&v);
             }
             POINT point{r.left+w/2,r.top+h/2};
             HWND hit=WindowFromPoint(point);

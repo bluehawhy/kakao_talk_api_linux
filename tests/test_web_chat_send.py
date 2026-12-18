@@ -77,6 +77,20 @@ class WebChatSendTests(unittest.TestCase):
         self.hybrid.send.assert_not_called()
         self.assertEqual(self.service.status(req),"blocked")
 
+    def test_accessibility_only_never_falls_back_to_ocr_workflow(self):
+        # 목적: 접근성 전용 검수 모드에서 읽기 실패 시 OCR 경로로 우회하지 않는다.
+        # 방법: 접근성 검증 실패를 주입하고 일반 open/paste/send를 호출하지 않음 확인.
+        self.hybrid.open_accessibility.return_value=Focus(42,42,"ㅂㅌㅎㅎ",5,"222")
+        self.hybrid.paste_accessibility.side_effect=NamedChatError("strict_uia_empty_unverified",409)
+        req=str(uuid4())
+        with self.assertRaisesRegex(NamedChatError,"strict_uia_empty_unverified"):
+            self.service.run(req,"ㅂㅌㅎㅎ","테스트 성공!",Mock(),uia_only=True)
+        self.hybrid.open.assert_not_called()
+        self.hybrid.paste.assert_not_called()
+        self.hybrid.send_accessibility.assert_not_called()
+        self.hybrid.send.assert_not_called()
+        self.assertEqual(self.service.status(req),"blocked")
+
     def test_uncertain_dispatch_never_retries(self):
         # 목적: Enter 직후 오류가 나도 중복 발송을 막는다.
         # 방법: 예약 후 예외가 발생한 요청을 다시 실행한다.

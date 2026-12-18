@@ -155,7 +155,7 @@ class HybridRoom:
         self.desktop.click(x+a+w//2,y+b+h//2)
         self._guard_shell(shell)
 
-    def prepare_search(self,name,*,authorize):
+    def prepare_search(self,name,*,authorize,strict=False):
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
             shell=_main_shell()
@@ -167,7 +167,10 @@ class HybridRoom:
                 self._click_main(shell,data,r,authorize)
                 time.sleep(.5)
                 data=self._observe(authorize,name)
-            data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop)
+            if strict:
+                rendered=nav._header(data)
+            else:
+                data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop)
             if not rendered or not nav._header(data):
                 _reject("hybrid_control_unverified")
         with phase(Phase.FIND_SEARCH_FIELD):
@@ -175,7 +178,7 @@ class HybridRoom:
             # The exact owned UIA Edit is sufficient to replace the old query.
             # No OCR of a pale placeholder is required. Never do this in a room.
             if not nav._search_edit(data):
-                self._click_main(shell,data,nav.target(data,"search_button"),authorize)
+                self._click_main(shell,data,nav.target(data,"search_button",visual=not strict),authorize)
                 time.sleep(.45)
                 data=self._observe(authorize,name)
             if not nav._search_edit(data):
@@ -194,18 +197,19 @@ class HybridRoom:
                 self.desktop.press("ctrl+v")
                 time.sleep(.75)
             copied=False
-            try:
-                self.native.verify_query(shell,name)
-                copied=True
-            except DesktopError:
-                pass  # A fixed OCR check follows; never retype.
+            if not strict:
+                try:
+                    self.native.verify_query(shell,name)
+                    copied=True
+                except DesktopError:
+                    pass  # A fixed OCR check follows; never retype.
             authorize()
             AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
             data=self._observe(authorize,name)
             if not nav._header(data) or not nav._search_edit(data):
                 _reject("hybrid_control_unverified")
             query_uia=bool(nav.target(data,"query_self")[10]&16384)
-            search_reads=set() if query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
+            search_reads=set() if strict or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
             query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
             print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
         return shell,data,query_verified
@@ -216,6 +220,17 @@ class HybridRoom:
         # read it, independently verified unique result+native title suffices.
         row=_row(data,name)
         return self.select_open(shell,data,row,name,authorize=authorize)
+
+    def open_accessibility(self,name,*,authorize):
+        shell,data,query_verified=self.prepare_search(name,authorize=authorize,strict=True)
+        candidates=result_rows(data)
+        exact=[r for r in candidates if r[10]&2048]
+        print("KAKAO_STRICT_UIA result_rows",len(candidates),"exact",len(exact),"query",query_verified,flush=True)
+        # A unique UIA exact result and exact native title independently prove
+        # the target, even when Wine does not expose the search input value.
+        if len(candidates)!=1 or len(exact)!=1:
+            _reject("strict_uia_room_unverified")
+        return self.select_open(shell,data,exact[0],name,authorize=authorize)
 
     def select_open(self,shell,data,row,name,*,authorize):
         with phase(Phase.SELECT_ROOM):
@@ -339,6 +354,40 @@ class HybridRoom:
         self._guard_room(focus,authorize)
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
+
+    def paste_accessibility(self,focus,text,*,authorize):
+        data,row,image=self._snapshot_room(focus,authorize,text)
+        print("KAKAO_STRICT_UIA empty_value",bool(row[10]&512),
+              "name_values",sum(bool(x[10]&32768) for x in data["rows"]),flush=True)
+        if not row[10]&512:
+            _reject("strict_uia_empty_unverified")
+        self._click_composer(focus,data,row,image,authorize)
+        paste_draft(text,window_id=focus.window,expected_title=focus.title)
+        self._repaint(focus,authorize)
+
+    def verify_accessibility(self,focus,text,*,authorize):
+        data,row,image=self._snapshot_room(focus,authorize,text)
+        print("KAKAO_STRICT_UIA draft_exact",bool(row[10]&16384),flush=True)
+        if not row[10]&16384:
+            _reject("strict_uia_draft_unverified")
+        return data,row,image
+
+    def send_accessibility(self,focus,text,*,authorize,before_dispatch):
+        data,row,image=self.verify_accessibility(focus,text,authorize=authorize)
+        self._click_composer(focus,data,row,image,authorize)
+        self.verify_accessibility(focus,text,authorize=authorize)
+        before_dispatch()
+        try:
+            self._guard_room(focus,authorize)
+            self.desktop.press("Return")
+        except DesktopError:
+            raise SendUnconfirmed() from None
+        try:
+            self._repaint(focus,authorize)
+            after,_,_=self._snapshot_room(focus,authorize,text)
+            print("KAKAO_STRICT_UIA chat_exact",sum(bool(x[10]&32768 and x[10]&16384) for x in after["rows"]),flush=True)
+        except (DesktopError,NamedChatError,ValueError,OSError):
+            pass
 
     def paste(self,focus,text,*,authorize):
         data,row,image=self._snapshot_room(focus,authorize)

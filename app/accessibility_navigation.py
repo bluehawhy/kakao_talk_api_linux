@@ -109,7 +109,7 @@ def _visual_search(data,row):
     return bool(AutoSelfRoom.search_icon(Frame(image,x,y)))
 
 
-def _search_group(data):
+def _search_group(data, *, visual=True):
     # On the real Chats header the right-aligned toolbar exposes three same
     # size Button siblings. The first is the verified magnifying glass.
     # No row ID or absolute coordinates are reused from the inspection.
@@ -123,12 +123,12 @@ def _search_group(data):
     if (max(r[2] for r in candidates)-min(r[2] for r in candidates)>2 or
             max(r[3] for r in candidates)-min(r[3] for r in candidates)>2 or
             not (0<=b[1]-a[1]-a[3]<=a[3]/3 and 0<=c[1]-b[1]-b[3]<=b[3]/3) or
-            width-c[1]-c[3] > width/8 or not _visual_search(data,a)):
+            width-c[1]-c[3] > width/8 or (visual and not _visual_search(data,a))):
         return []
     return [a]
 
 
-def target(data, action):
+def target(data, action, *, visual=True):
     width=data["bounds"][2]
     if action=="chat_tab":
         rows=[r for r in data["rows"] if r[7] and r[8]==1 and r[5]==50019 and
@@ -139,7 +139,7 @@ def target(data, action):
         rows=[r for r in data["rows"] if r[7] and r[8]==2 and r[5]==50000 and
               r[1]>=width/7 and 26<=r[2]<76 and 12<=r[3]<=width/3]
         if not rows:
-            rows=_search_group(data)
+            rows=_search_group(data,visual=visual)
     elif action=="query_self":
         if not _header(data):
             raise NavigationError("chat_view_unverified")

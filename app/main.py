@@ -1304,6 +1304,7 @@ class WebChatSendRequest(BaseModel):
     request_id: UUID4
     name: StrictStr = Field(min_length=1,max_length=120)
     text: StrictStr = Field(min_length=1,max_length=512)
+    uia_only: bool = False
 
 
 _web_chat_send = WebChatSend()
@@ -1317,7 +1318,7 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
     with phase(Phase.AUTHORIZE):
         auth()
     try:
-        state = _web_chat_send.run(str(body.request_id),body.name,body.text,auth)
+        state = _web_chat_send.run(str(body.request_id),body.name,body.text,auth,uia_only=body.uia_only)
         return JSONResponse({"state":state,"delivery_verified":False}, status_code=202, headers=NO_STORE)
     except (NamedChatError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)

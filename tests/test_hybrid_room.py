@@ -67,6 +67,16 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(h,"_ocr_names",return_value={"다른 단체방"}):
             self.assertEqual(h._row(snapshot(target,row(2)),"합성방"),target)
 
+    def test_strict_room_requires_exact_accessible_name_without_ocr(self):
+        # 목적: 접근성 전용 경로에선 이름 미확인 행을 OCR로 보완하지 않는다.
+        # 방법: 구조 요소만 있고 정확한 Name이 없는 후보를 제공.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data=snapshot(row())
+        with patch.object(room,"prepare_search",return_value=(Mock(),data,False)),patch.object(h,"_ocr_names") as ocr,patch.object(room,"select_open") as select:
+            with self.assertRaisesRegex(NamedChatError,"strict_uia_room_unverified"):
+                room.open_accessibility("합성방",authorize=Mock())
+            ocr.assert_not_called();select.assert_not_called()
+
     def test_nonowned_row_never_selected(self):
         # 목적: 다른 창이 가린 위치를 클릭하지 않는다.
         # 방법: hit root/PID가 없는 행을 주입.
