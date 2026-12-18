@@ -39,11 +39,12 @@ def parse(raw):
         idx,x,y,w,h,role,visible,nav,label,actions,flags = row
         if (idx in ids or not 1 <= idx <= total or w < 1 or h < 1 or
                 x+w > bounds[2] or y+h > bounds[3] or role > 100000 or
-                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 65535 or
-                (not nav and (label or actions or flags & 65264)) or
+                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 131071 or
+                (not nav and (label or actions or flags & 130800)) or
                 (label==4)!=(bool(flags&2048)) or (label==5)!=(bool(flags&8192)) or
                 (flags&8192 and role not in {50007,50029}) or
                 (flags&6144 and (role not in {50007,50029} or label!=4)) or
+                (flags&65536 and (not flags&2048 or role not in {50007,50029} or label!=4)) or
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
