@@ -136,6 +136,28 @@ class NavigationTests(unittest.TestCase):
         with patch.object(nav.AutoSelfRoom,"_search_label",return_value=("채팅방참여자검색",None)):
             self.assertTrue(nav.visually_empty_search(data))
 
+    def test_visual_ticket_bound_to_session_field_and_single_use(self):
+        # 목적/방법: 운영자 시각 확인 토큰은 같은 세션·입력칸·픽셀에서 단 한 번만 사용 가능.
+        edit=[22,115,80,140,25,50004,0,1,0,0,48]
+        data={**self.after,"rows":[*self.after["rows"],edit]}
+        token=nav.issue_visual_ticket(data,"Bearer A")
+        self.assertTrue(token)
+        self.assertFalse(nav.consume_visual_ticket(token,"Bearer B",data,edit,self.shell))
+        self.assertFalse(nav.consume_visual_ticket(token,"Bearer A",data,edit,self.shell))
+        token=nav.issue_visual_ticket(data,"Bearer A")
+        self.assertTrue(nav.consume_visual_ticket(token,"Bearer A",data,edit,self.shell))
+        self.assertFalse(nav.consume_visual_ticket(token,"Bearer A",data,edit,self.shell))
+        token=nav.issue_visual_ticket(data,"Bearer A")
+        changed=BytesIO()
+        Image.new("RGB",(400,640),"blue").save(changed,format="PNG")
+        self.assertFalse(nav.consume_visual_ticket(token,"Bearer A",{**data,"png":base64.b64encode(changed.getvalue()).decode()},edit,self.shell))
+
+    def test_visual_proof_does_not_allow_nonempty_value(self):
+        # 목적/방법: 실제 값 있음이 제공되면 시각 승인 토큰 자체를 발급하지 않는다.
+        edit=[22,115,80,140,25,50004,0,1,0,0,48|1024]
+        data={**self.after,"rows":[*self.after["rows"],edit]}
+        self.assertIsNone(nav.issue_visual_ticket(data,"Bearer A"))
+
     def test_auth_and_no_arbitrary_clicks(self):
         # 목적/방법: 실제 HTTP 경로에 인증, 고정 동작 열거, 임의 좌표 거부 적용.
         client=TestClient(main.app)

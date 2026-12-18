@@ -994,6 +994,9 @@ def capture_desktop_screenshot(authorization: str | None = Header(default=None),
     if accessibility_overlay:
         try:
             result = uia_overlay.inspect(lambda: authorize_viewer_session(authorization))
+            ticket = uia_navigation.issue_visual_ticket(result, authorization)
+            if ticket:
+                result["visual_ticket"] = ticket
             print("KAKAO_UIA_OVERLAY", {"total": result["total"], "visible_rects": len(result["rows"]),
                   "navigation": sum(row[7] for row in result["rows"]),
                   "owned": sum(bool(row[10] & 128) for row in result["rows"])}, flush=True)
@@ -1315,6 +1318,7 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
 class NavigationCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["chat_tab", "search_button", "query_self"]
+    visual_ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
 
 
 @app.post("/v1/desktop/chat-send/navigation")
@@ -1325,11 +1329,13 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         authorize_viewer_session(authorization)
     auth()
     try:
-        result = uia_navigation.navigate(body.action, auth)
+        if body.visual_ticket is not None and body.action!="query_self":
+            return JSONResponse({"detail":{"code":"visual_ticket_invalid"}}, status_code=422, headers=NO_STORE)
+        result = uia_navigation.navigate(body.action, auth, visual_ticket=body.visual_ticket, authorization=authorization)
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (DesktopError, ValueError, OSError) as exc:
-        allowed={"chat_view_unverified","navigation_target_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed"}
+        allowed={"chat_view_unverified","navigation_target_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid"}
         code=str(exc) if str(exc) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)

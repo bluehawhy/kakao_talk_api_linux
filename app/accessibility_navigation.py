@@ -8,6 +8,10 @@ from __future__ import annotations
 import base64
 import os
 import time
+import hashlib
+import secrets
+from threading import Lock
+from PIL import ImageChops
 
 from app.accessibility_overlay import _crop, inspect, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry
@@ -157,6 +161,59 @@ def _state(data, action):
     raise NavigationError("unknown_navigation")
 
 
+# A one-use, viewer-session-bound proof lets the operator visually verify an
+# empty search field when Wine supplies no Value property and OCR cannot read
+# the placeholder. Store only the cropped edit pixels, never a chat list.
+_tickets={}
+_ticket_lock=Lock()
+
+
+def _edit_crop(data,row):
+    x,y,w,h=data["bounds"]
+    image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
+    return image.crop((row[1],row[2],row[1]+row[3],row[2]+row[4]))
+
+
+def issue_visual_ticket(data,authorization):
+    edits=_search_edits(data)
+    if not authorization or not _header(data) or len(edits)!=1 or edits[0][10]&1024:
+        return None
+    try:
+        xid=int(_run("xdotool","getactivewindow",timeout=1))
+        shell=shell_identity(xid,focused=True)
+        crop=_edit_crop(data,edits[0])
+    except (DesktopError,ValueError,OSError):
+        return None
+    token=secrets.token_urlsafe(24)
+    now=time.monotonic()
+    with _ticket_lock:
+        for k,v in list(_tickets.items()):
+            if v[0]<now:
+                del _tickets[k]
+        while len(_tickets)>=8:
+            del _tickets[next(iter(_tickets))]
+        _tickets[token]=(now+60,hashlib.sha256(authorization.encode()).digest(),
+                         shell,tuple(data["bounds"]),tuple(edits[0][1:6]),crop)
+    return token
+
+
+def consume_visual_ticket(token,authorization,data,row,shell):
+    with _ticket_lock:
+        record=_tickets.pop(token,None)
+    if record is None or not authorization:
+        return False
+    expiry,session,expected,rect,field,crop=record
+    if (expiry<time.monotonic() or session!=hashlib.sha256(authorization.encode()).digest()
+            or shell!=expected or tuple(data["bounds"])!=rect or tuple(row[1:6])!=field or row[10]&1024):
+        return False
+    current=_edit_crop(data,row)
+    if current.size!=crop.size:
+        return False
+    delta=ImageChops.difference(crop,current).getbbox()
+    # A caret is the only tolerated change in the confirmed exact field.
+    return delta is None or (delta[2]-delta[0]<=3 and 6<=delta[3]-delta[1]<=32)
+
+
 def _observe(authorize,control):
     # Give the Wine tree time to settle, but retry reads only on a changing
     # frame. Do not retry clicks, key input, or unverified ownership.
@@ -169,7 +226,7 @@ def _observe(authorize,control):
         return inspect(authorize,control)
 
 
-def navigate(action, authorize, control=None):
+def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None):
     control=control or DesktopControl()
     with desktop_transaction(timeout=2):
         authorize()
@@ -211,7 +268,13 @@ def navigate(action, authorize, control=None):
                 raise NavigationError("self_search_not_configured")
             # Only the rendered empty search field can be used. The selected
             # coordinates come solely from the unique UIA Edit, never OCR.
-            if not visually_empty_search(before):
+            empty_verified=visually_empty_search(before)
+            if visual_ticket is not None:
+                visual_verified=consume_visual_ticket(visual_ticket,authorization,before,row,shell)
+                if not visual_verified:
+                    raise NavigationError("visual_ticket_invalid")
+                empty_verified=True
+            if not empty_verified:
                 raise NavigationError("search_empty_unverified")
             authorize()
             if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
