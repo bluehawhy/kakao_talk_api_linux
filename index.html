@@ -1623,6 +1623,7 @@
           if(data.state==="review_room"){
             prompt.textContent="검색어와 정확히 같은 방 이름을 확인하세요. 같은 이름이 두 개이거나 하나라도 구분할 수 없으면 닫으세요.";
             showImage(data.query_png,"실제 입력된 채팅방 검색어");
+            const queryEvidence=document.createElement("p");queryEvidence.textContent=data.query_uia?"접근성 검색어 값 정확히 일치":"접근성 검색어 값 미확인";images.append(queryEvidence);
             for(const candidate of data.candidates){
               showImage(candidate.png,"검색 결과 후보 "+(candidate.index+1)+" 제목");
               const evidence=document.createElement("p");evidence.textContent=candidate.uia_exact?"접근성 이름 정확히 일치":"접근성 이름 미확인";images.append(evidence);
@@ -1643,7 +1644,10 @@
           } else {
             confirmation(data);
             status.textContent=line.textContent;activeReview=null;
-            if(data.state==="dispatched_unconfirmed")prompt.textContent="전송 키를 한 번 실행했습니다. 실제 말풍선을 확인해 주세요.";
+            if(data.state==="dispatched_unconfirmed"){
+              prompt.textContent="전송 키를 한 번 실행했습니다. 실제 말풍선을 확인해 주세요.";
+              if(typeof data.chat_values==="number")status.textContent+=" · 접근성 말풍선 후보 "+data.chat_values+"개, 정확한 본문 일치 "+data.chat_exact_matches+"개";
+            }
           }
         } catch(error){
           if(activeReview!==state)return;

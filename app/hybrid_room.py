@@ -171,23 +171,24 @@ class HybridRoom:
             if not rendered or not nav._header(data):
                 _reject("hybrid_control_unverified")
         with phase(Phase.FIND_SEARCH_FIELD):
-            # A prior search can be closed via Esc only on the verified main
-            # window. Do not overwrite a chat input or enter a second query.
-            if nav._search_edit(data) and not nav.visually_empty_search(data):
-                self._guard_shell(shell)
-                self.desktop.press("Escape")
-                time.sleep(.35)
-                data=self._observe(authorize,name)
+            # Unlike a message composer, search text is a disposable filter.
+            # The exact owned UIA Edit is sufficient to replace the old query.
+            # No OCR of a pale placeholder is required. Never do this in a room.
             if not nav._search_edit(data):
                 self._click_main(shell,data,nav.target(data,"search_button"),authorize)
                 time.sleep(.45)
                 data=self._observe(authorize,name)
-            data,empty=nav._refresh_search(data,shell,authorize,self.desktop)
-            if not empty or not nav._search_edit(data):
-                _reject("hybrid_search_empty_unverified")
+            if not nav._search_edit(data):
+                authorize()
+                AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
+                data=self._observe(authorize,name)
+            if not nav._header(data) or not nav._search_edit(data):
+                _reject("hybrid_control_unverified")
             row=nav.target(data,"query_self")
         with phase(Phase.ENTER_QUERY):
             self._click_main(shell,data,row,authorize)
+            self._guard_shell(shell)
+            self.desktop.press("ctrl+a")
             with temporary_clipboard(name.encode("utf-8")):
                 self._guard_shell(shell)
                 self.desktop.press("ctrl+v")

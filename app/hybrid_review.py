@@ -76,6 +76,7 @@ class HybridReview:
                 r.update(shell=shell,data=data,rows=rows)
                 return self._issue(r,"review_room",
                     query_png=png(img.crop(_rect(nav.target(data,"query_self")))),
+                    query_uia=bool(nav.target(data,"query_self")[10]&16384),
                     candidates=[{"index":i,"png":png(img.crop(title_rect(row))),"uia_exact":bool(row[10]&2048)} for i,row in enumerate(rows)])
             except Exception:
                 self._block(r)
@@ -125,6 +126,7 @@ class HybridReview:
                 if row[10]&512:
                     _reject("hybrid_draft_unverified")
                 r["composer"]=(data,row,image)
+                r["chat_matches_before"]=sum(bool(x[10]&32768 and x[10]&16384) for x in data["rows"])
                 return self._issue(r,"review_draft",composer_png=png(image),
                     uia_exact=bool(row[10]&16384),chat_values=sum(bool(x[10]&32768) for x in data["rows"]))
             except Exception:
@@ -156,8 +158,14 @@ class HybridReview:
                 self._block(r)
                 raise
             self.service.ledger.change(r["request_id"],"dispatching","dispatched_unconfirmed")
+            result={"state":"dispatched_unconfirmed"}
             try:
                 h._repaint(focus,authorize)
-            except DesktopError:
+                after,_,_=h._snapshot_room(focus,authorize,r["text"])
+                result["chat_values"]=sum(bool(x[10]&32768) for x in after["rows"])
+                result["chat_exact_matches"]=sum(bool(x[10]&32768 and x[10]&16384) for x in after["rows"])
+                result["chat_new_exact"]=result["chat_exact_matches"]>r.get("chat_matches_before",0)
+                print("KAKAO_HYBRID_REVIEW after_dispatch",result["chat_values"],result["chat_exact_matches"],flush=True)
+            except (DesktopError,NamedChatError,ValueError,OSError,KeyError):
                 pass
-            return {"state":"dispatched_unconfirmed"}
+            return result

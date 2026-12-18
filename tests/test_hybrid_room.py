@@ -3,6 +3,8 @@ import base64
 from io import BytesIO
 import unittest
 from unittest.mock import Mock, patch
+from contextlib import nullcontext
+from app.closed_room_target import Shell
 
 from PIL import Image
 
@@ -70,6 +72,19 @@ class HybridRoomTests(unittest.TestCase):
         # 방법: hit root/PID가 없는 행을 주입.
         with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
             h._row(snapshot(row(flags=8192)),"합성방")
+
+    def test_search_replaces_verified_edit_without_placeholder_ocr(self):
+        # 목적: UIA로 식별된 검색 입력칸에서는 흐린 빈칸 OCR에 의존하지 않는다.
+        # 방법: 값 미지원 Edit를 모의하고 검색어 교체, 붙여넣기, 화면 재확인을 검증.
+        desktop,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=desktop,native=native)
+        shell=Shell(1,2,"3","카카오톡",400,640)
+        edit=[1,122,83,164,19,50004,1,1,0,0,48]
+        data=snapshot(edit)
+        with patch.object(h,"_main_shell",return_value=shell),patch.object(room,"_observe",return_value=data),patch.object(room,"_click_main") as click,patch.object(room,"_guard_shell"),patch.object(h.nav,"_header",return_value=True),patch.object(h.nav,"_refresh_logical_chat",return_value=(data,True)),patch.object(h.nav,"_search_edit",return_value=True),patch.object(h.nav,"target",return_value=edit),patch.object(h,"temporary_clipboard",return_value=nullcontext()),patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+            self.assertTrue(room.prepare_search("합성방",authorize=Mock())[2])
+            click.assert_called_once()
+            self.assertEqual([c.args[0] for c in desktop.press.call_args_list],["ctrl+a","ctrl+v"])
 
     def test_nonempty_composer_blocks_paste(self):
         # 목적: 기존 초안을 덮거나 합쳐 보내지 않는다.
