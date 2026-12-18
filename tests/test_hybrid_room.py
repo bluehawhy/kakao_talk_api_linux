@@ -96,6 +96,19 @@ class HybridRoomTests(unittest.TestCase):
             click.assert_called_once()
             self.assertEqual([c.args[0] for c in desktop.press.call_args_list],["ctrl+a","ctrl+v"])
 
+    def test_strict_unnamed_search_uses_shortcut_not_ocr(self):
+        # 목적: 접근성 이름이 없는 검색 버튼 대신 검증된 메인 창 단축키 사용.
+        # 방법: 검색 Edit가 처음엔 없고 단축키 후 나타나는 UIA 트리 모의.
+        desktop,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=desktop,native=native)
+        shell=Shell(1,2,"3","카카오톡",400,640)
+        edit=[1,122,83,164,19,50004,1,1,0,0,48|16384]
+        before=snapshot();after=snapshot(edit)
+        with patch.object(h,"_main_shell",return_value=shell),patch.object(room,"_observe",side_effect=[before,after,after]),patch.object(room,"_click_main"),patch.object(room,"_guard_shell"),patch.object(h.nav,"_header",return_value=True),patch.object(h.nav,"_search_edit",side_effect=lambda data:bool(data["rows"])),patch.object(h.nav,"target",return_value=edit),patch.object(h,"temporary_clipboard",return_value=nullcontext()),patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"),patch.object(h,"_ocr_names") as ocr:
+            self.assertTrue(room.prepare_search("합성방",authorize=Mock(),strict=True)[2])
+            native.shortcut.assert_called_once_with(shell)
+            ocr.assert_not_called()
+
     def test_nonempty_composer_blocks_paste(self):
         # 목적: 기존 초안을 덮거나 합쳐 보내지 않는다.
         # 방법: 접근성 비어있지 않음 flag의 composer 모의.
