@@ -14,7 +14,7 @@ function fixture(response,clipboard=async value=>{}) {
   const nodes={},get=n=>nodes[n]??=new Node(),requests=[],copied=[];
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
-    api:async path=>{requests.push(path);return response()},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
+    api:async (path,options)=>{requests.push(path);return response(options)},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
   vm.runInNewContext(script,world);
   return {requests,copied,el:n=>get("uia-tree-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
@@ -48,4 +48,18 @@ test("snapshot errors and clipboard restrictions fail safely",async()=>{
   const g=fixture(()=>tree,async()=>{throw Error("denied")});g.session("token");
   await g.el("button").fire("click");await g.el("copy").fire("click");
   assert.equal(g.el("json").selected,true);assert.match(g.el("status").textContent,/직접 복사/);
+});
+
+test("search diagnostics sends only the query and displays count and raw tree",async()=>{
+  // 목적/방법: 검색어 외 메시지나 전송 요청 없이 UIA 개수를 조회하고 트리 전체를 제공한다.
+  const f=fixture(options=>{
+    assert.equal(options.method,"POST");
+    assert.deepEqual(JSON.parse(options.body),{query:"이"});
+    return {count:1,candidate_rows:2,query_uia_verified:false,tree};
+  });
+  f.session("token");f.el("query").value="이";await f.el("search").fire("click");
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/search-count"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),tree);
+  assert.match(f.el("status").textContent,/검색 결과 행 1개/);
+  assert.match(f.el("status").textContent,/검색어 UIA 값 미확인/);
 });
