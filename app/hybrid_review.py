@@ -2,7 +2,7 @@
 
 The operator sees only cropped search/title/composer pixels. Every confirmation
 is one-use, session-bound, and rechecked against the exact same pixels before a
-server-side action. Applies identically to all allowlisted room names.
+server-side action. Applies identically to all exact room names in an authenticated viewer session.
 """
 from __future__ import annotations
 import base64
@@ -62,7 +62,6 @@ class HybridReview:
             raise NamedChatError("invalid_chat_request",422)
         with desktop_transaction(timeout=5):
             authorize()
-            self.service._allow(name)
             fp=self.service._fingerprint(name,text)
             if self.service.ledger.read(request_id):
                 _reject("hybrid_review_expired")
@@ -87,7 +86,6 @@ class HybridReview:
             r=self._take(session,token,"review_room")
             try:
                 authorize()
-                self.service._allow(r["name"])
                 if type(index) is not int or not 0<=index<len(r["rows"]):
                     _reject("hybrid_result_unverified")
                 h=self.service.hybrid
@@ -111,7 +109,7 @@ class HybridReview:
         with desktop_transaction(timeout=5):
             r=self._take(session,token,"review_empty")
             try:
-                authorize();self.service._allow(r["name"])
+                authorize()
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
@@ -138,7 +136,7 @@ class HybridReview:
         with desktop_transaction(timeout=5):
             r=self._take(session,token,"review_empty")
             try:
-                authorize();self.service._allow(r["name"])
+                authorize()
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
@@ -158,7 +156,7 @@ class HybridReview:
             r=self._take(session,token,"review_draft")
             reserved=False
             try:
-                authorize();self.service._allow(r["name"])
+                authorize()
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
