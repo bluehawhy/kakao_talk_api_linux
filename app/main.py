@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 
 from app import accessibility_overlay as uia_overlay
 from app import accessibility_navigation as uia_navigation
+from app.accessibility_self_hybrid import HybridSelf
 from app import chat_ocr, notice_archive, reinstall, wine_list_previews
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
@@ -997,6 +998,12 @@ def capture_desktop_screenshot(authorization: str | None = Header(default=None),
             ticket = uia_navigation.issue_visual_ticket(result, authorization)
             if ticket:
                 result["visual_ticket"] = ticket
+            try:
+                open_ticket = _uia_self.preview_open(authorization,result)
+            except (DesktopError,ValueError,OSError):
+                open_ticket = None
+            if open_ticket:
+                result["self_open_ticket"] = open_ticket
             print("KAKAO_UIA_OVERLAY", {"total": result["total"], "visible_rects": len(result["rows"]),
                   "navigation": sum(row[7] for row in result["rows"]),
                   "owned": sum(bool(row[10] & 128) for row in result["rows"])}, flush=True)
@@ -1339,6 +1346,45 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         code=str(exc) if str(exc) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)
+
+
+_uia_self=HybridSelf()
+
+
+class HybridSelfRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["open","preview_draft","draft","preview_send","send"]
+    ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
+    request_id: UUID4 | None = None
+
+
+@app.post("/v1/desktop/chat-send/hybrid-self")
+def hybrid_self_test(body: HybridSelfRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        if body.action=="open" and body.ticket:
+            result=_uia_self.open(authorization,body.ticket,auth)
+        elif body.action in {"preview_draft","preview_send"} and body.ticket is None:
+            result=_uia_self.preview_composer(authorization,auth,body.action.removeprefix("preview_"))
+        elif body.action=="draft" and body.ticket:
+            result=_uia_self.draft(authorization,body.ticket,auth)
+        elif body.action=="send" and body.ticket and body.request_id:
+            result=_uia_self.send(authorization,body.ticket,str(body.request_id),auth)
+        else:
+            return JSONResponse({"detail":{"code":"invalid_self_stage"}},status_code=422,headers=NO_STORE)
+        print("KAKAO_UIA_SELF",body.action,result.get("state","preview"),flush=True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError) as exc:
+        code=str(exc)
+        if code not in {"self_ticket_invalid","self_result_unverified","close_existing_self_room",
+                        "self_window_unverified","self_open_proof_required","self_composer_unverified",
+                        "self_composer_changed","self_composer_not_empty","self_composer_empty",
+                        "self_draft_already_attempted","self_draft_proof_required","self_not_configured"}:
+            code="self_operation_unavailable"
+        print("KAKAO_UIA_SELF rejected",body.action,code,flush=True)
+        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
 
 
 @app.get("/v1/desktop/chat-send/{request_id}")

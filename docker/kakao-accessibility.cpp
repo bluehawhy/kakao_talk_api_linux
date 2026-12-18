@@ -421,7 +421,7 @@ static int probe(const Client &c) {
 // Diagnostic-only: export geometry even when ownership is unverified.
 // No private labels, values, handles or raw process IDs leave this helper.
 // IDs are indices in this snapshot, never durable selectors or action targets.
-static int inspect(const Client &c) {
+static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false) {
     auto controls=all_controls(c);
     int n=count(controls.get());
     if(n<0) return 31;
@@ -437,8 +437,28 @@ static int inspect(const Client &c) {
         BOOL off=TRUE;
         e->get_CurrentIsOffscreen(&off);
         // Inspect labels/actions only on small public navigation candidates.
-        bool top_edit=type==UIA_EditControlTypeId && y>=25 && y<=108 && h<=100;
-        bool nav=top_edit || (w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
+        bool top_edit=type==UIA_EditControlTypeId &&
+            ((!room && y>=25 && y<=108 && h<=100) ||
+             (room && y>=height*65/100 && w>=width/3));
+        bool self_candidate=false, self_badge=false;
+        if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
+           x>=width/7 && y>=110 && w>=width/3 && h<=110) {
+            // Compare only the owner's configured name. Never expose other
+            // chat names, messages, or composite descriptions.
+            wchar_t combined[40]{};
+            swprintf(combined,ARRAYSIZE(combined),L"나 %ls",self_name);
+            auto name=accessible_name(e.get());
+            bool combined_match=same(name.get(),combined);
+            auto titles=c.names(e.get(),self_name);
+            auto combined_titles=c.names(e.get(),combined);
+            auto badges=c.names(e.get(),L"나");
+            int exact=count(titles.get()), prefixed=count(combined_titles.get());
+            self_candidate=same(name.get(),self_name)||combined_match||exact==1||prefixed==1;
+            // Even a visible self row is not usable if subtree labels conflict.
+            if(exact>1||prefixed>1) self_candidate=false;
+            self_badge=combined_match||prefixed==1||count(badges.get())==1;
+        }
+        bool nav=top_edit || self_candidate || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
         int label=0, supported=0, flags=0;
         UIA_HWND native=nullptr;
         DWORD actual=0;
@@ -451,7 +471,11 @@ static int inspect(const Client &c) {
         int process=0;
         if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0 && DWORD(process)==c.pid) flags|=8;
         if(nav) {
-            if(!top_edit) {
+            if(self_candidate) {
+                label=4;
+                flags|=2048;
+                if(self_badge) flags|=4096;
+            } else if(!top_edit) {
                 auto name=accessible_name(e.get());
                 label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
                 supported=actions(e.get());
@@ -570,6 +594,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
+    if(!wcscmp(mode,L"inspect_owner")) return inspect(c,name);
+    if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
         auto button=chat_zone(c,1);
@@ -621,10 +647,10 @@ int wmain(int argc,wchar_t **argv) {
     for(const wchar_t *p=argv[2]; *p;p++)
         if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     const wchar_t *mode=argv[1];
-    bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft");
+    bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room");
     if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"inspect")) return 30;
+        wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_owner")) return 30;
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;

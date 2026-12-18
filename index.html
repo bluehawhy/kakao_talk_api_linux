@@ -123,6 +123,8 @@
         <button id="uia-nav-chat" type="button" disabled>채팅 탭 이동 테스트</button>
         <button id="uia-nav-search" type="button" disabled>검색 열기 테스트</button>
         <button id="uia-nav-query" type="button" disabled>본인 방 검색 입력 테스트</button>
+        <button id="uia-hybrid-draft" type="button" disabled>본인 방 메시지 입력 검증</button>
+        <button id="uia-hybrid-send" type="button" disabled>본인 방 메시지 전송 검증</button>
         <button id="screen-refresh-button" type="button" disabled>새로고침</button>
         <button id="fullscreen" type="button">전체화면</button>
       </div>
@@ -139,7 +141,8 @@
     <dialog id="uia-inspect-dialog" class="capture-dialog" aria-labelledby="uia-inspect-title">
       <form method="dialog"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
       <p>번호는 이 화면에서만 유효한 진단 번호입니다. 초록은 소유권 확인, 주황은 미확인 후보입니다. 행을 선택하면 해당 영역만 강조합니다.</p>
-      <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button><button id="uia-inspect-confirm-empty" type="button" hidden>이 검색창이 빈 것을 확인하고 본인 방 입력</button></div>
+      <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button><button id="uia-inspect-confirm-empty" type="button" hidden>이 검색창이 빈 것을 확인하고 본인 방 입력</button>
+      <button id="uia-inspect-open" type="button" hidden>본인 방(나 표식) 확인하고 열기</button></div>
       <div id="uia-inspect-summary" role="status"></div>
       <div id="uia-inspect-frame" style="position:relative;width:min(100%,640px);margin:auto">
         <img id="uia-inspect-image" alt="접근성 요소 대조 화면" style="display:block;width:100%;height:auto">
@@ -149,6 +152,13 @@
         <thead><tr><th>번호</th><th>역할</th><th>위치·크기</th><th>이름·동작</th><th>소유권·ID</th></tr></thead>
         <tbody id="uia-inspect-rows"></tbody>
       </table></div>
+    </dialog>
+    <dialog id="uia-hybrid-dialog" class="capture-dialog" aria-label="본인 채팅 메시지 검증">
+      <form method="dialog"><strong>본인 채팅의 입력칸 검증</strong><button type="submit">닫기</button></form>
+      <p id="uia-hybrid-prompt"></p>
+      <img id="uia-hybrid-image" alt="본인 채팅 입력칸" style="width:min(100%,640px);display:block;margin:auto">
+      <button id="uia-hybrid-confirm" type="button" disabled>확인</button>
+      <p id="uia-hybrid-result" role="status"></p>
     </dialog>
     <section class="card tools" aria-label="OCR 및 버튼 선택">
       <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
@@ -777,11 +787,12 @@
       const el = id => document.getElementById("uia-inspect-" + id);
       const button=el("button"), dialog=el("dialog"), image=el("image"), svg=el("svg"), body=el("rows"), summary=el("summary");
       let snapshot=null, url=null, seq=0, selected=null, navOnly=true, busy=false, visualTicket=null;
-      const confirmEmpty=el("confirm-empty");
+      const confirmEmpty=el("confirm-empty"), openSelf=el("open");
+      let openTicket=null;
       const types={50000:"버튼",50001:"달력",50002:"체크박스",50003:"콤보",50004:"입력",50005:"링크",50006:"이미지",50007:"목록 항목",50008:"목록",50009:"메뉴",50011:"메뉴 항목",50018:"탭",50019:"탭 항목",50020:"텍스트",50021:"도구 모음",50025:"사용자 정의",50026:"그룹",50029:"데이터 항목",50030:"문서",50032:"창",50033:"패널",50034:"헤더",50035:"헤더 항목"};
-      const labels=["없음","채팅","검색","기타"];
+      const labels=["없음","채팅","검색","기타","본인 방 이름 일치"];
       const clean = () => {
-        seq++; busy=false; snapshot=null; selected=null; visualTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true;
+        seq++; busy=false; snapshot=null; selected=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
         if(url) URL.revokeObjectURL(url);
         url=null; image.removeAttribute("src"); svg.replaceChildren(); body.replaceChildren(); summary.textContent="";
         button.disabled=!token;
@@ -819,7 +830,7 @@
           pick.addEventListener("click",()=>{selected=selected===id?null:id;draw();});
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
-          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":""].filter(Boolean).join("/");
+          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"본인 이름":"",flags&4096?"나 표식":""].filter(Boolean).join("/");
           for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",flagsText||"미확인"]) {
             const cell=document.createElement("td");cell.textContent=value;tr.append(cell);
           }
@@ -827,6 +838,22 @@
         }
         summary.textContent="전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 메뉴 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개";
       };
+      openSelf.addEventListener("click",async()=>{
+        if(!token||!openTicket||busy) return;
+        const proof=openTicket,session=token,id=seq;
+        openTicket=null;openSelf.disabled=true;busy=true;
+        summary.textContent="동일한 본인 방을 다시 확인하고 열고 있습니다…";
+        try {
+          const result=await api("/v1/desktop/chat-send/hybrid-self",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"open",ticket:proof})});
+          if(id!==seq||session!==token) return;
+          summary.textContent=result.state==="self_opened"?"본인 채팅방 열기 확인 완료.":"본인 채팅방 열기 미확인.";
+          ocrNotice.textContent=summary.textContent;
+        } catch(error) {
+          if(id!==seq||session!==token) return;
+          summary.textContent="본인 방 열기 차단: "+(error.code||"self_operation_unavailable");
+          ocrNotice.textContent=summary.textContent;
+        } finally {if(id===seq)busy=false;}
+      });
       confirmEmpty.addEventListener("click",async()=>{
         if(!token||!visualTicket||busy) return;
         const proof=visualTicket, session=token;
@@ -860,6 +887,8 @@
           image.src=url; snapshot={rows:data.rows,bounds:data.bounds,total:data.total}; navOnly=true;
           visualTicket=typeof data.visual_ticket==="string"?data.visual_ticket:null;
           confirmEmpty.hidden=!visualTicket;confirmEmpty.disabled=!visualTicket;
+          openTicket=typeof data.self_open_ticket==="string"?data.self_open_ticket:null;
+          openSelf.hidden=!openTicket;openSelf.disabled=!openTicket;
           draw(); dialog.showModal();
           ocrNotice.textContent="접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
         } catch(error) {
@@ -870,6 +899,45 @@
         } finally {if(id===seq){busy=false;button.disabled=!token;}}
       });
       button.disabled=!token;
+    })();
+  </script>
+  <script>
+    (() => {
+      const el=n=>document.getElementById("uia-hybrid-"+n);
+      const draft=el("draft"),send=el("send"),dialog=el("dialog"),image=el("image"),confirm=el("confirm"),result=el("result"),prompt=el("prompt");
+      let proof=null,stage=null,url=null,busy=false,sequence=0;
+      const clear=()=>{sequence++;proof=null;stage=null;busy=false;if(url)URL.revokeObjectURL(url);url=null;image.removeAttribute("src");confirm.disabled=true;draft.disabled=send.disabled=!token;};
+      window.addEventListener("kakao-chat-session",()=>{if(dialog.open)dialog.close();clear();});
+      window.addEventListener("pagehide",clear);dialog.addEventListener("close",clear);
+      const preview=async(kind)=>{
+        if(!token||busy) return; clear();busy=true;draft.disabled=send.disabled=true;
+        const id=sequence,session=token;
+        try {
+          const data=await api("/v1/desktop/chat-send/hybrid-self",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"preview_"+kind})});
+          if(id!==sequence||session!==token) return;
+          url=URL.createObjectURL(new Blob([Uint8Array.from(atob(data.png),c=>c.charCodeAt(0))],{type:"image/png"}));image.src=url;
+          proof=data.ticket;stage=kind;confirm.disabled=false;
+          prompt.textContent=kind==="draft"?"이 본인 방의 입력칸에 기존 문구가 없는지 확인해 주세요.":"본인 방에 ‘테스트 성공!’만 정확히 입력된 것을 확인해 주세요.";
+          confirm.textContent=kind==="draft"?"빈 입력칸 확인 후 테스트 성공! 입력":"테스트 성공! 확인 후 한 번 전송";
+          result.textContent="";dialog.showModal();
+        }catch(error){if(id===sequence)ocrNotice.textContent="본인 방 검사 차단: "+(error.code||"self_operation_unavailable");}
+        finally{if(id===sequence){busy=false;draft.disabled=send.disabled=!token;}}
+      };
+      draft.addEventListener("click",()=>preview("draft"));send.addEventListener("click",()=>preview("send"));
+      confirm.addEventListener("click",async()=>{
+        if(!token||!proof||busy)return;
+        const ticket=proof,kind=stage,id=sequence,session=token;proof=null;confirm.disabled=true;busy=true;
+        const body={action:kind,ticket};
+        if(kind==="send")body.request_id=crypto.randomUUID();
+        try{
+          const data=await api("/v1/desktop/chat-send/hybrid-self",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+          if(id!==sequence||session!==token)return;
+          result.textContent=data.state==="draft_dispatched"?"입력 실행 완료. 전송하지 않았습니다.":data.state==="dispatched_unconfirmed"?"전송 키를 한 번 실행했습니다. 실제 말풍선 확인이 필요합니다.":"결과 미확인. 다시 전송하지 마세요.";
+          ocrNotice.textContent=result.textContent;
+        }catch(error){if(id===sequence){result.textContent="동작 확인 실패: "+(error.code||"self_operation_unavailable");ocrNotice.textContent=result.textContent;}}
+        finally{if(id===sequence)busy=false;}
+      });
+      clear();
     })();
   </script>
   <script>

@@ -8,11 +8,12 @@ from __future__ import annotations
 import base64
 from io import BytesIO
 import json
+import os
 
 from PIL import Image, ImageChops
 
 from app.auto_self_room import _geometry
-from app.closed_room_target import shell_identity
+from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
@@ -38,8 +39,10 @@ def parse(raw):
         idx,x,y,w,h,role,visible,nav,label,actions,flags = row
         if (idx in ids or not 1 <= idx <= total or w < 1 or h < 1 or
                 x+w > bounds[2] or y+h > bounds[3] or role > 100000 or
-                visible > 1 or nav > 1 or label > 3 or actions > 7 or flags > 2047 or
-                (not nav and (label or actions or flags & 1776)) or
+                visible > 1 or nav > 1 or label > 4 or actions > 7 or flags > 8191 or
+                (not nav and (label or actions or flags & 7920)) or
+                (label==4)!=(bool(flags&2048)) or
+                (flags&6144 and (role not in {50007,50029} or label!=4)) or
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
@@ -84,7 +87,9 @@ def inspect(authorize, control=None):
         shell = shell_identity(xid, focused=True)
         g1 = _geometry(shell)
         before = control.screenshot_png()
-        data = parse(_run("wine", "/opt/kakao/kakao-accessibility.exe", "inspect", "가", timeout=16))
+        owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
+        args=("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가")
+        data = parse(_run("wine", "/opt/kakao/kakao-accessibility.exe", *args, timeout=16))
         g2 = _geometry(shell)
         if shell_identity(xid, focused=True) != shell or g1 != g2:
             raise DesktopError("accessibility_window_changed")
