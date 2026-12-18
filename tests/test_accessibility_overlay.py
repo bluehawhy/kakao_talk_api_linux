@@ -97,6 +97,15 @@ class OverlayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 overlay.parse(json.dumps({**data,"rows":[invalid]}).encode())
 
+    def test_name_shape_diagnostic_rejects_raw_strings_and_unowned_ids(self):
+        # 목적/방법: 목록 후보의 숫자형 구분자 데이터만 허용하고 원문이나 다른 행의 값은 거부한다.
+        row=[1,82,114,304,70,50007,0,1,4,0,48|2048]
+        data={**self.data,"rows":[row],"name_evidence":[[1,6,0,0,0,0,0]]}
+        self.assertEqual(overlay.parse(json.dumps(data).encode()),data)
+        for bad in ([[1,"raw private label",0,0,0,0,0]], [[2,6,0,0,0,0,0]], [[1,13,0,0,0,0,0]]):
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps({**data,"name_evidence":bad}).encode())
+
     def test_parser_rejects_text_and_duplicate_or_outside_geometry(self):
         # 목적/방법: 개인 텍스트, 중복 번호, 크기 범위를 벗어난 네이티브 응답을 거부한다.
         for value in [
