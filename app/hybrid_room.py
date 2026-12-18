@@ -284,7 +284,7 @@ class HybridRoom:
             _reject("hybrid_window_unverified")
         assert_unique_room(focus.title,focus)
 
-    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None):
+    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False):
         self._guard_room(focus,authorize)
         geo=self.desktop.window_geometry(focus.window)
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
@@ -294,40 +294,92 @@ class HybridRoom:
         data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16))
         rect=data["bounds"]
         if any(abs(a-b)>16 for a,b in zip(rect,g1)) or _geometry(shell)!=g1:
+            print("KAKAO_HYBRID composer_rejected window_geometry",flush=True)
             _reject("hybrid_window_unverified")
-        def edits(snapshot):
-            return [r for r in snapshot["rows"] if r[5]==50004 and r[7] and
-                    r[2]>=rect[3]*.65 and r[3]>=rect[2]/3 and nav._hit(r)]
-        rows=edits(data)
-        # The diagnostic Text/Document tree can differ from the normal room
-        # tree after Qt repaints. Retry a read-only ordinary UIA inspection.
+        data["native_geometry"]=g1
+
+        def edits(snapshot,probe):
+            # Count sequential rejection reasons, not names, content or UI coordinates.
+            all_edits=[r for r in snapshot["rows"] if r[5]==50004]
+            nav_edits=[r for r in all_edits if r[7]]
+            lower=[r for r in nav_edits if r[2]>=rect[3]*.65]
+            wide=[r for r in lower if r[3]>=rect[2]/3]
+            owned=[r for r in wide if nav._hit(r)]
+            print("KAKAO_HYBRID composer_probe",probe,"rows",len(snapshot["rows"]),
+                  "edit",len(all_edits),"navigation_rejected",len(all_edits)-len(nav_edits),
+                  "position_rejected",len(nav_edits)-len(lower),"width_rejected",len(lower)-len(wide),
+                  "ownership_rejected",len(wide)-len(owned),"qualified",len(owned),
+                  "regions",len({tuple(r[1:6]) for r in owned}),flush=True)
+            return owned
+        rows=edits(data,"message" if expected_text is not None else "room")
+        probes=[data]
         if len(rows)!=1 and expected_text is not None:
             ordinary=parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16))
             if ordinary["bounds"]==rect:
-                rows=edits(ordinary)
+                probes.append(ordinary)
+                rows=edits(ordinary,"room_retry")
                 if len(rows)==1:
                     data["rows"] += rows
-        if len(rows)>1:
-            _reject("hybrid_composer_unverified")
-        if not rows and fallback is not None:
+            else:
+                print("KAKAO_HYBRID composer_rejected retry_bounds_changed",flush=True)
+                _reject("hybrid_window_unverified")
+
+        # Prior geometry is bound to the same verified native room and request.
+        # Do not infer a new input rectangle from OCR, or adopt a moved control.
+        if fallback is not None:
             old,old_row,_=fallback
-            # Only reuse the exact previous UIA Edit of this same request,
-            # same foreground process/window and identical geometry. The
-            # current cropped pixels must be reviewed again before input.
-            if old["bounds"]!=rect or old_row[5]!=50004 or not nav._hit(old_row):
+            if (old["bounds"]!=rect or old.get("native_geometry")!=g1 or
+                    old_row[5]!=50004 or not nav._hit(old_row)):
+                print("KAKAO_HYBRID composer_rejected prior_geometry_changed",flush=True)
                 _reject("hybrid_composer_unverified")
-            row=list(old_row)
-            row[10]&=~(512|1024|16384)
-            data["prior_geometry"]=True
-            print("KAKAO_HYBRID composer_prior_geometry",flush=True)
+            # A concrete contradictory hit is not the same as a missing provider.
+            if any(r[5]==50004 and r[1:6]==old_row[1:6] and r[7] and not nav._hit(r)
+                   for probe in probes for r in probe["rows"]):
+                print("KAKAO_HYBRID composer_rejected prior_ownership_conflict",flush=True)
+                _reject("hybrid_composer_unverified")
+            pinned=[r for r in rows if r[1:6]==old_row[1:6]]
+            if rows and not pinned:
+                print("KAKAO_HYBRID composer_rejected prior_region_missing",flush=True)
+                _reject("hybrid_composer_unverified")
+            if len(rows)==1 and len(pinned)==1:
+                row=pinned[0]
+            else:
+                # Qt/Wine can omit or duplicate the Edit after a repaint.
+                # When a prior exact region is still valid, re-read ONLY that
+                # region and require fresh OCR/clipboard or visual approval.
+                # Never recycle the old value/name flags as proof of current text.
+                row=list(old_row)
+                row[10]&=~(512|1024|16384)
+                data["prior_geometry"]=True
+                print("KAKAO_HYBRID composer_prior_geometry",
+                      "qualified",len(rows),"pinned",len(pinned),flush=True)
         elif len(rows)==1:
             row=rows[0]
+        elif allow_equivalent and rows and len({tuple(r[1:6]) for r in rows})==1:
+            # A duplicated provider node at exactly the same rectangle is not
+            # a second physical input. Conflicting value evidence is unsafe.
+            empty=any(r[10]&512 for r in rows)
+            nonempty=any(r[10]&1024 for r in rows)
+            if empty and nonempty:
+                print("KAKAO_HYBRID composer_rejected conflicting_values",flush=True)
+                _reject("hybrid_composer_unverified")
+            row=list(rows[0])
+            row[10]&=~(512|1024|16384)
+            if all(r[10]&512 for r in rows):
+                row[10]|=512
+            if nonempty:
+                row[10]|=1024
+            if all(r[10]&16384 for r in rows):
+                row[10]|=16384
+            print("KAKAO_HYBRID composer_equivalent_region",len(rows),flush=True)
         else:
+            print("KAKAO_HYBRID composer_rejected","ambiguous" if rows else "missing",flush=True)
             _reject("hybrid_composer_unverified")
         first=_crop(before,rect).crop(_rect(row))
         second=_crop(self.desktop.screenshot_png(),rect).crop(_rect(row))
         self._guard_room(focus,authorize)
         if _geometry(shell)!=g1 or not _same_pixels(first,second):
+            print("KAKAO_HYBRID composer_rejected unstable_frame",flush=True)
             _reject("hybrid_frame_changed")
         return data,row,second
 
@@ -399,34 +451,52 @@ class HybridRoom:
             pass
 
     def paste(self,focus,text,*,authorize):
-        data,row,image=self._snapshot_room(focus,authorize)
+        data,row,image=self._snapshot_room(focus,authorize,allow_equivalent=True)
         if row[10]&1024 or (not row[10]&512 and not _exact_ocr(image,(0,0,*image.size),"메시지 입력")):
+            print("KAKAO_HYBRID composer_rejected nonempty_before_paste",flush=True)
             _reject("hybrid_composer_not_empty")
         self._click_composer(focus,data,row,image,authorize)
         paste_draft(text,window_id=focus.window,expected_title=focus.title)
+        print("KAKAO_HYBRID composer_paste_completed",flush=True)
         self._repaint(focus,authorize)
+        return data,row,image
 
-    def verify(self,focus,text,*,authorize):
-        data,row,image=self._snapshot_room(focus,authorize,text)
+    def verify(self,focus,text,*,authorize,fallback=None):
+        data,row,image=self._snapshot_room(focus,authorize,text,fallback=fallback)
         if row[10]&512:
+            print("KAKAO_HYBRID composer_rejected empty_after_paste",flush=True)
             _reject("hybrid_draft_unverified")
         if row[10]&16384:
             print("KAKAO_HYBRID draft_uia_exact",flush=True)
             return data,row,image
-        # Exact clipboard readback is preferred. OCR independently proves the
-        # actual rendered composer when Wine offers no text readback.
+        # Only the UIA-pinned input box is read. If the provider disappeared or
+        # became ambiguous, verify the exact cropped text instead of guessing.
+        if data.get("prior_geometry"):
+            exact=_exact_ocr(image,(0,0,*image.size),text)
+            print("KAKAO_HYBRID composer_crop_ocr_exact",exact,flush=True)
+            if not exact:
+                _reject("hybrid_draft_unverified")
+            return data,row,image
         self._click_composer(focus,data,row,image,authorize)
         try:
             verify_test_draft(focus,text)
+            print("KAKAO_HYBRID composer_clipboard_exact True",flush=True)
         except DesktopError:
-            data,row,image=self._snapshot_room(focus,authorize)
-            if not _exact_ocr(image,(0,0,*image.size),text):
+            data,row,image=self._snapshot_room(focus,authorize,text,fallback=(data,row,image))
+            exact=_exact_ocr(image,(0,0,*image.size),text)
+            print("KAKAO_HYBRID composer_crop_ocr_exact",exact,flush=True)
+            if not exact:
                 _reject("hybrid_draft_unverified")
+            return data,row,image
         self._guard_room(focus,authorize)
-        return self._snapshot_room(focus,authorize)
+        new_data,new_row,new_image=self._snapshot_room(focus,authorize,text,fallback=(data,row,image))
+        if not _same_pixels(image,new_image):
+            print("KAKAO_HYBRID composer_rejected draft_changed_after_readback",flush=True)
+            _reject("hybrid_frame_changed")
+        return new_data,new_row,new_image
 
-    def send(self,focus,text,*,authorize,before_dispatch):
-        data,row,image=self.verify(focus,text,authorize=authorize)
+    def send(self,focus,text,*,authorize,before_dispatch,fallback=None):
+        data,row,image=self.verify(focus,text,authorize=authorize,fallback=fallback)
         self._click_composer(focus,data,row,image,authorize)
         before_dispatch()
         try:

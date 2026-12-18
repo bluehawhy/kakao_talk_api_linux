@@ -98,13 +98,19 @@ class WebChatSend:
                 failure = Reason.SEND_DRAFT
                 with phase(Phase.PASTE_DRAFT):
                     emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
-                    (self.hybrid.paste_accessibility if uia_only else self.hybrid.paste)(focus,text,authorize=authorize)
+                    composer=(self.hybrid.paste_accessibility if uia_only else self.hybrid.paste)(focus,text,authorize=authorize)
                 with phase(Phase.VERIFY_DRAFT):
-                    (self.hybrid.verify_accessibility if uia_only else self.hybrid.verify)(focus,text,authorize=authorize)
+                    if uia_only:
+                        self.hybrid.verify_accessibility(focus,text,authorize=authorize)
+                    else:
+                        composer=self.hybrid.verify(focus,text,authorize=authorize,fallback=composer)
                     emit(Step.SEND, Event.DRAFT_VERIFIED)
                 failure = Reason.SEND_GATE
                 with phase(Phase.DISPATCH):
-                    (self.hybrid.send_accessibility if uia_only else self.hybrid.send)(focus,text,authorize=authorize,before_dispatch=guard_send)
+                    if uia_only:
+                        self.hybrid.send_accessibility(focus,text,authorize=authorize,before_dispatch=guard_send)
+                    else:
+                        self.hybrid.send(focus,text,authorize=authorize,before_dispatch=guard_send,fallback=composer)
             except (DesktopError,OSError,ValueError,NamedChatError) as exc:
                 uncertain=reserved or isinstance(exc,SendUnconfirmed)
                 self.ledger.change(request_id,"dispatching" if reserved else "prepared",

@@ -14,7 +14,7 @@ from threading import Lock
 
 from app.accessibility_overlay import same_frame, _crop
 from app.desktop_control import desktop_transaction, DesktopError
-from app.hybrid_room import _image, _rect, title_rect, result_rows, _same_pixels, _reject
+from app.hybrid_room import _image, _rect, title_rect, result_rows, _same_pixels, _reject, _exact_ocr
 from app import accessibility_navigation as nav
 from app.internal_draft import paste_draft
 from app.named_chat import NamedChatError
@@ -41,6 +41,7 @@ class HybridReview:
             while len(self.pending)>=8:
                 del self.pending[next(iter(self.pending))]
             self.pending[token]={**record,"stage":stage,"expires":time.monotonic()+120}
+        self._log(record,stage,"ready")
         return {"state":stage,"ticket":token,**response}
 
     def _take(self,session,token,stage):
@@ -52,7 +53,14 @@ class HybridReview:
             del self.pending[token]
             return r
 
-    def _block(self,r):
+    def _log(self,r,stage,outcome):
+        # Correlate stages of one request without logging the room, message or ticket.
+        correlation=hashlib.sha256(r["request_id"].encode()).hexdigest()[:12]
+        print("KAKAO_HYBRID_REVIEW trace",correlation,stage,outcome,flush=True)
+
+    def _block(self,r,stage,exc):
+        reason=exc.code if isinstance(exc,NamedChatError) else type(exc).__name__
+        self._log(r,stage,reason)
         self.service.ledger.change(r["request_id"],"prepared","blocked")
 
     def start(self,session,request_id,name,text,authorize):
@@ -77,8 +85,8 @@ class HybridReview:
                     query_png=png(img.crop(_rect(nav.target(data,"query_self")))),
                     query_uia=bool(nav.target(data,"query_self")[10]&16384),
                     candidates=[{"index":i,"png":png(img.crop(title_rect(row))),"uia_exact":bool(row[10]&65536)} for i,row in enumerate(rows)])
-            except Exception:
-                self._block(r)
+            except Exception as exc:
+                self._block(r,"start",exc)
                 raise
 
     def open(self,session,token,index,authorize):
@@ -94,15 +102,15 @@ class HybridReview:
                 if row not in result_rows(data) or data["bounds"]!=r["data"]["bounds"] or not same_frame(_image(r["data"]),_image(data),data):
                     _reject("hybrid_frame_changed")
                 focus=h.select_open(r["shell"],data,row,r["name"],authorize=authorize)
-                data,row,image=h._snapshot_room(focus,authorize,r["text"])
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],allow_equivalent=True)
                 r.update(focus=focus,composer=(data,row,image))
                 r.pop("rows",None);r.pop("data",None);r.pop("shell",None)
                 # Existing text must never be overwritten. An operator may
                 # instead verify the exact requested text, without retyping.
                 return self._issue(r,"review_empty",composer_png=png(image),
                     empty_allowed=not bool(row[10]&1024),existing_allowed=not bool(row[10]&512))
-            except Exception:
-                self._block(r)
+            except Exception as exc:
+                self._block(r,"open",exc)
                 raise
 
     def draft(self,session,token,authorize):
@@ -113,13 +121,18 @@ class HybridReview:
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
-                data,row,image=h._snapshot_room(focus,authorize)
+                data,row,image=h._snapshot_room(focus,authorize,fallback=r["composer"])
                 if row[10]&1024 or data["bounds"]!=old["bounds"] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
                     _reject("hybrid_frame_changed")
                 h._click_composer(focus,data,row,image,authorize)
                 paste_draft(r["text"],window_id=focus.window,expected_title=focus.title)
+                self._log(r,"draft","paste_completed")
                 h._repaint(focus,authorize)
                 data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=(old,old_row,old_image))
+                if data.get("prior_geometry"):
+                    # Visual review remains available when OCR is inconclusive.
+                    exact=_exact_ocr(image,(0,0,*image.size),r["text"])
+                    self._log(r,"draft","crop_ocr_exact" if exact else "crop_ocr_unconfirmed")
                 print("KAKAO_HYBRID_REVIEW draft_uia_exact",bool(row[10]&16384),
                       "chat_values",sum(bool(x[10]&32768) for x in data["rows"]),flush=True)
                 if row[10]&512:
@@ -128,8 +141,8 @@ class HybridReview:
                 r["chat_matches_before"]=sum(bool(x[10]&32768 and x[10]&16384) for x in data["rows"])
                 return self._issue(r,"review_draft",composer_png=png(image),
                     uia_exact=bool(row[10]&16384),chat_values=sum(bool(x[10]&32768) for x in data["rows"]))
-            except Exception:
-                self._block(r)
+            except Exception as exc:
+                self._block(r,"draft",exc)
                 raise
 
     def existing(self,session,token,authorize):
@@ -147,8 +160,8 @@ class HybridReview:
                 r["chat_matches_before"]=sum(bool(x[10]&32768 and x[10]&16384) for x in data["rows"])
                 return self._issue(r,"review_draft",composer_png=png(image),
                     uia_exact=bool(row[10]&16384),chat_values=sum(bool(x[10]&32768) for x in data["rows"]))
-            except Exception:
-                self._block(r)
+            except Exception as exc:
+                self._block(r,"existing",exc)
                 raise
 
     def send(self,session,token,authorize):
@@ -169,11 +182,12 @@ class HybridReview:
                 reserved=True
                 h._guard_room(focus,authorize)
                 h.desktop.press("Return")
-            except Exception:
+                self._log(r,"send","return_dispatched_once")
+            except Exception as exc:
                 if reserved:
                     self.service.ledger.change(r["request_id"],"dispatching","dispatch_unknown")
                     return {"state":"dispatch_unknown"}
-                self._block(r)
+                self._block(r,"send",exc)
                 raise
             self.service.ledger.change(r["request_id"],"dispatching","dispatched_unconfirmed")
             result={"state":"dispatched_unconfirmed"}

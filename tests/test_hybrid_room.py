@@ -1,5 +1,6 @@
 """QA of shared UIA geometry and exact OCR verification."""
 import base64
+import json
 from io import BytesIO
 import unittest
 from unittest.mock import Mock, patch
@@ -146,3 +147,103 @@ class HybridRoomTests(unittest.TestCase):
             with self.assertRaisesRegex(NamedChatError,"hybrid_draft_unverified"):
                 room.send(focus,"합성",authorize=Mock(),before_dispatch=guard)
             guard.assert_not_called();control.press.assert_not_called()
+
+    def _inspect_composer(self, rows, *, fallback=None, expected="합성 문구", allow_equivalent=False,
+                          retry_rows=None, native=(0,0,400,640)):
+        control=Mock()
+        control.window_geometry.return_value={"width":400,"height":640}
+        control.screenshot_png.return_value=base64.b64decode(snapshot()["png"])
+        room=h.HybridRoom(desktop=control,native=Mock())
+        focus=Focus(42,42,"합성방",5,"22")
+        def raw(values):
+            return json.dumps({"bounds":[0,0,400,640],"total":max([r[0] for r in values],default=0),
+                               "rows":values}).encode()
+        values=[raw(rows),raw(rows if retry_rows is None else retry_rows)]
+        with patch.object(room,"_guard_room"),patch.object(h,"_geometry",return_value=native),patch.object(h,"_run",side_effect=values):
+            return room._snapshot_room(focus,Mock(),expected,fallback=fallback,
+                                       allow_equivalent=allow_equivalent)
+
+    def _prior_composer(self):
+        edit=[1,10,500,350,100,50004,1,1,0,0,48|512]
+        return {"bounds":[0,0,400,640],"native_geometry":(0,0,400,640)},edit,Image.new("RGB",(350,100),"white")
+
+    def test_repaint_two_edits_keeps_only_prior_exact_region(self):
+        # 목적: 작성 직후 Qt/Wine이 재노출하는 추가 Edit 때문에 전송 검증이 멈추지 않는다.
+        # 방법: 이전 작성란과 다른 Edit를 반환시키고 이전 위치만 유지하며 오래된 값 플래그는 제거되는지 확인.
+        old=self._prior_composer()
+        first=[1,10,500,350,100,50004,1,1,0,0,48|1024|16384]
+        second=[2,10,535,350,70,50004,1,1,0,0,48]
+        data,row,image=self._inspect_composer([first,second],fallback=old)
+        self.assertTrue(data["prior_geometry"])
+        self.assertEqual(row[1:6],old[1][1:6])
+        self.assertEqual(row[10]& (512|1024|16384),0)
+        self.assertEqual(image.size,(350,100))
+
+    def test_missing_provider_reuses_prior_only_in_same_native_geometry(self):
+        # 목적: 작성란 누락이 발생하더라도 이전에 검증한 같은 창 좌표만 재사용한다.
+        # 방법: 빈 UIA 트리와 동일/다른 실제 창 위치를 각각 모의한다.
+        old=self._prior_composer()
+        data,row,_=self._inspect_composer([],fallback=old)
+        self.assertTrue(data["prior_geometry"])
+        self.assertEqual(row[1:6],old[1][1:6])
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([],fallback=old,native=(2,0,400,640))
+
+    def test_changed_input_region_never_reuses_prior(self):
+        # 목적: 창 크기는 그대로지만 작성란 위치가 바뀌면 기존 위치로 입력하지 않음.
+        # 방법: 새로운 위치의 단독 Edit를 생성하고 검증 오류를 확인.
+        moved=[1,10,510,350,90,50004,1,1,0,0,48|1024]
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([moved],fallback=self._prior_composer())
+
+    def test_duplicate_provider_nodes_same_rect_review_only(self):
+        # 목적: 완전히 같은 물리 입력칸 중복은 일반 검증만 허용하고 상충 값은 차단한다.
+        # 방법: 동일한 사각형에 서로 다른 ID/값 증거가 있는 UIA 행을 제공한다.
+        one=[1,10,500,350,100,50004,1,1,0,0,48|1024]
+        two=[2,*one[1:]]
+        data,row,_=self._inspect_composer([one,two],allow_equivalent=True)
+        self.assertTrue(row[10]&1024)
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([one,two])
+        two[10]=48|512
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([one,two],allow_equivalent=True)
+
+    def test_retry_logs_distinguish_missing_ambiguous_and_rejected(self):
+        # 목적: 실패 원인 파악을 위해 비공개 본문 대신 해당 단계별 후보 수만 기록한다.
+        # 방법: 불충분한 소유권의 Edit를 주입하고 stdout을 확인.
+        from contextlib import redirect_stdout
+        from io import StringIO
+        bad=[1,10,500,350,100,50004,1,1,0,0,16]
+        logs=StringIO()
+        with redirect_stdout(logs),self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([bad])
+        self.assertIn("ownership_rejected 1 qualified 0",logs.getvalue())
+        self.assertIn("room_retry",logs.getvalue())
+        self.assertIn("composer_rejected missing",logs.getvalue())
+        self.assertNotIn("합성 문구",logs.getvalue())
+
+    def test_prior_crop_ocr_exact_required_before_dispatch(self):
+        # 목적: 이전 위치의 UIA 값은 전송 근거가 되지 않으며 현재 크롭 OCR의 완전 일치가 필수.
+        # 방법: 이전 좌표 기반 새 작성란을 모의하고 불일치 시 Enter와 예약이 없는지 확인.
+        control=Mock()
+        room=h.HybridRoom(desktop=control,native=Mock())
+        focus=Focus(42,42,"합성방",5,"22")
+        data,row,img=self._prior_composer()
+        data["prior_geometry"]=True
+        row[10]=48
+        with patch.object(room,"_snapshot_room",return_value=(data,row,img)),patch.object(h,"_exact_ocr",return_value=False),patch.object(room,"_click_composer") as click:
+            gate=Mock()
+            with self.assertRaisesRegex(NamedChatError,"hybrid_draft_unverified"):
+                room.send(focus,"합성 문구",authorize=Mock(),before_dispatch=gate,fallback=(data,row,img))
+            gate.assert_not_called();click.assert_not_called();control.press.assert_not_called()
+        with patch.object(room,"_snapshot_room",return_value=(data,row,img)),patch.object(h,"_exact_ocr",return_value=True) as ocr:
+            self.assertEqual(room.verify(focus,"합성 문구",authorize=Mock(),fallback=(data,row,img)),(data,row,img))
+            ocr.assert_called_once_with(img,(0,0,350,100),"합성 문구")
+
+    def test_contradictory_hit_at_prior_region_blocks_even_if_retry_missing(self):
+        # 목적: 기존 영역의 UIA 소유권 실패는 단순 미노출로 처리하지 않는다.
+        # 방법: 같은 좌표의 소유권 불일치 후 재조회가 빈 경우에도 차단되는지 확인.
+        bad=list(self._prior_composer()[1]);bad[10]=16
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([bad],retry_rows=[],fallback=self._prior_composer())

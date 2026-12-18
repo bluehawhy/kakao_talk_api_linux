@@ -63,3 +63,28 @@ class HybridReviewTests(unittest.TestCase):
         with self.assertRaisesRegex(NamedChatError,"hybrid_review_expired"):
             self.review.send("owner",proof,Mock())
         self.service.hybrid.desktop.press.assert_called_once()
+
+    def test_post_paste_pinned_crop_is_reviewed_before_send(self):
+        # 목적: 입력 후 UIA 중복으로 떨어진 값 플래그는 승인되지 않은 전송으로 이어지지 않는다.
+        # 방법: 안전한 초기 작성란, 재탐색 후 동일 위치의 픽셀을 반환하고 단계 토큰과 전송 횟수를 확인.
+        data,row,img=self.rec["composer"]
+        data["rows"]=[row]
+        empty=list(row);empty[10]=512|48
+        changed=Image.new("RGB",img.size,"gray")
+        prior_data={**data,"prior_geometry":True}
+        new_row=list(row);new_row[10]=48
+        self.rec["composer"]=(data,empty,img)
+        self.service.hybrid._snapshot_room.side_effect=[(data,empty,img),(prior_data,new_row,changed)]
+        ticket=self.review._issue(self.rec,"review_empty")["ticket"]
+        with patch.object(r,"paste_draft") as paste,patch.object(r,"_exact_ocr",return_value=False) as ocr:
+            result=self.review.draft("owner",ticket,Mock())
+        paste.assert_called_once()
+        ocr.assert_called_once_with(changed,(0,0,350,100),"합성 문구")
+        self.assertEqual(result["state"],"review_draft")
+        self.assertFalse(result["uia_exact"])
+        self.service.hybrid.desktop.press.assert_not_called()
+        self.assertEqual(self.service.hybrid._snapshot_room.call_args.kwargs["fallback"],(data,empty,img))
+        self.service.hybrid._snapshot_room.side_effect=None
+        self.service.hybrid._snapshot_room.return_value=(prior_data,new_row,changed)
+        self.assertEqual(self.review.send("owner",result["ticket"],Mock())["state"],"dispatched_unconfirmed")
+        self.service.hybrid.desktop.press.assert_called_once_with("Return")
