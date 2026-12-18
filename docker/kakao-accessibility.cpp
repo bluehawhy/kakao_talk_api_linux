@@ -465,6 +465,35 @@ static bool self_prefix(BSTR value,const wchar_t *expected,bool &badge) {
     return true;
 }
 
+// Privacy-preserving shape only: report the boundary immediately after the
+// requested title, never the row's label, suffix, message or unrelated text.
+// 0=missing, 1=exact, 2=line break, 3=tab, 4=comma, 5=colon,
+// 6=space, 7=open paren, 8=close paren, 9=middle dot, 10=pipe,
+// 11=other continuation, 12=not a prefix. A badge is separately indicated.
+static int name_shape(BSTR actual,const wchar_t *expected,bool &badge) {
+    badge=false;
+    if(!actual || !SysStringLen(actual) || !expected || !*expected) return 0;
+    if(same(actual,expected)) return 1;
+    const wchar_t *p=actual;
+    size_t n=SysStringLen(actual), len=wcslen(expected);
+    if(n>=2 && p[0]==L'나' && p[1]==L' ') {
+        p+=2; n-=2; badge=true;
+    }
+    if(n<len || wmemcmp(p,expected,len)!=0) return 12;
+    if(n==len) return 1;
+    switch(p[len]) {
+        case L'\r': case L'\n': return 2;
+        case L'\t': return 3;
+        case L',': return 4;
+        case L':': return 5;
+        case L'(': return 7;
+        case L')': return 8;
+        case L'·': return 9;
+        case L'|': return 10;
+        default: return iswspace(p[len])?6:11;
+    }
+}
+
 // Read MSAA at the UIA element's actual center only when the native role,
 // rectangle, window root and process all agree. No input or raw text output.
 static String msaa_read_at(const Client &c,const RECT &r,bool list_item) {
@@ -507,6 +536,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     if(n<0) return 31;
     const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
     int rows[256][11]={}, emitted=0;
+    int evidence[256][7]={}, evidence_count=0;
     for(int i=0;i<n;i++) {
         auto e=at(controls.get(),i); RECT r{};
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
@@ -521,6 +551,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             ((!room && y>=25 && y<=108 && h<=100) ||
              (room && y>=height*65/100 && w>=width/3));
         bool self_candidate=false, self_badge=false, structural_self=false, full_name=false;
+        int direct_shape=0, legacy_shape=0, exact_children=-1;
+        bool direct_badge=false, legacy_badge=false, title_child_exact=false;
         if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
            x>=width/7 && y>=110 && w>=width/3 && h<=110) {
             // Compare only the owner's configured name. Never expose other
@@ -528,11 +560,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             wchar_t combined[128]{};
             swprintf(combined,ARRAYSIZE(combined),L"나 %ls",self_name);
             auto name=accessible_name(e.get());
+            direct_shape=name_shape(name.get(),self_name,direct_badge);
             bool combined_match=same(name.get(),combined);
             auto titles=c.names(e.get(),self_name);
             auto combined_titles=c.names(e.get(),combined);
             auto badges=c.names(e.get(),L"나");
             int exact=count(titles.get()), prefixed=count(combined_titles.get());
+            exact_children=exact;
             self_badge=combined_match||prefixed==1||count(badges.get())==1;
             self_candidate=same(name.get(),self_name)||combined_match||exact==1||prefixed==1||
                            self_prefix(name.get(),self_name,self_badge);
@@ -549,11 +583,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                    tr.left>=r.left && tr.right<=r.right && tr.top>=r.top &&
                    tr.bottom<=r.top+h/2 && tr.right>tr.left && tr.bottom>tr.top) {
                     auto actual_title=accessible_name(title.get());
-                    full_name=same(actual_title.get(),self_name);
+                    title_child_exact=same(actual_title.get(),self_name);
+                    full_name=title_child_exact;
                 }
             }
             if(!full_name && exact<=1 && prefixed<=1) {
                 auto msaa=msaa_read_at(c,r,true);
+                legacy_shape=name_shape(msaa.get(),self_name,legacy_badge);
                 full_name=same(msaa.get(),self_name);
                 self_candidate=self_candidate||full_name||same(msaa.get(),combined)||
                     self_prefix(msaa.get(),self_name,self_badge);
@@ -639,6 +675,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         int row[11]={i+1,int(x),int(y),int(w),int(h),int(type),int(!off),int(nav),label,supported,flags};
         // Sign of the role is not changed; encode ID presence as independent flag.
         if(id_present) row[10]|=256;
+        // Limit diagnostics to matching candidates owned by the current window.
+        if(self_candidate && (flags&48)==48) {
+            int ev[7]={i+1,direct_shape,legacy_shape,exact_children,
+                      int(title_child_exact),int(direct_badge),int(legacy_badge)};
+            for(int j=0;j<7;j++) evidence[evidence_count][j]=ev[j];
+            ++evidence_count;
+        }
         for(int j=0;j<11;j++) rows[emitted][j]=row[j];
         ++emitted;
     }
@@ -648,6 +691,12 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     for(int i=0;i<emitted;i++) {
         std::printf("%s[",i?",":"");
         for(int j=0;j<11;j++) std::printf("%s%d",j?",":"",rows[i][j]);
+        std::printf("]");
+    }
+    std::printf("],\"name_evidence\":[");
+    for(int i=0;i<evidence_count;i++) {
+        std::printf("%s[",i?",":"");
+        for(int j=0;j<7;j++) std::printf("%s%d",j?",":"",evidence[i][j]);
         std::printf("]");
     }
     std::printf("]}\n");
