@@ -33,7 +33,6 @@ def _owner():
     name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
     if not NativeSearch.unicode_keys(name):
         raise DesktopError("self_not_configured")
-    WebChatSend._allow(name)
     return name
 
 
