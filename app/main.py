@@ -1373,12 +1373,15 @@ def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | Non
             width=data["bounds"][2]
             candidates=[r for r in data["rows"] if r[5] in {50007,50029}
                         and r[1]>=width/7 and r[2]>=110 and r[3]>=width/3 and r[4]<=110]
-            count=sum(bool(uia_navigation._hit(r) and r[8] in {4,5}) for r in candidates)
+            verified=[r for r in candidates if uia_navigation._hit(r) and r[8] in {4,5}]
+            count=len(verified)
+            full_match_ids=[r[0] for r in verified if r[10]&65536]
+            prefix_only_ids=[r[0] for r in verified if r[10]&2048 and not r[10]&65536]
             snapshot={k:data[k] for k in ("bounds","total","rows")}
             print("KAKAO_UIA_SEARCH_COUNT", {"rows":count,"candidate_rows":len(candidates),
-                  "query_uia_verified":query_verified},flush=True)
+                  "query_uia_verified":query_verified,"full_match_count":len(full_match_ids),"candidate_only_count":len(prefix_only_ids)},flush=True)
             return JSONResponse({"count":count,"candidate_rows":len(candidates),
-                                 "query_uia_verified":query_verified,"tree":snapshot},headers=NO_STORE)
+                                 "query_uia_verified":query_verified,"full_match_ids":full_match_ids,"candidate_only_ids":prefix_only_ids,"tree":snapshot},headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
