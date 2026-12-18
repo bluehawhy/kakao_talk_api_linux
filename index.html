@@ -216,7 +216,9 @@
       </form>
       <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 허용된 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
-      <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button></div>
+      <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
+        <label>검색어 <input id="uia-tree-query" maxlength="32" autocomplete="off" placeholder="검색 결과 개수 확인" disabled></label>
+        <button id="uia-tree-search" type="button" disabled>UIA 검색 개수</button></div>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
         <p class="ocr-summary">현재 카카오톡 창의 접근성 서버 응답(bounds, total, rows)을 가공하지 않고 표시합니다. 화면 이미지와 동작 승인 토큰은 포함하지 않습니다. 이름·입력값 원문은 기존 수집 형식에 포함되지 않습니다.</p>
@@ -805,26 +807,28 @@
     (() => {
       const el = id => document.getElementById("uia-tree-" + id);
       const button = el("button"), dialog = el("dialog"), output = el("json"),
-            copy = el("copy"), state = el("status");
+            copy = el("copy"), state = el("status"), query = el("query"), search = el("search");
       let generation = 0, busy = false;
       // Never retain a previous session's diagnostics, including a late response.
       const reset = () => {
         generation++; busy = false; output.value = ""; copy.disabled = true;
-        state.textContent = ""; button.disabled = !token;
+        state.textContent = ""; button.disabled = search.disabled = query.disabled = !token;
       };
-      const close = () => { if (dialog.open) dialog.close(); reset(); };
+      const close = () => { if (dialog.open) dialog.close(); reset(); query.value = ""; };
       window.addEventListener("kakao-chat-session", close);
       window.addEventListener("pagehide", close);
       screenRefreshButton.addEventListener("click", close);
       dialog.addEventListener("close", () => { if (!dialog.open) reset(); });
-      button.addEventListener("click", async () => {
+      const inspect = async (searchQuery) => {
         if (!token || busy) return;
         reset();
         const run = generation, session = token;
-        busy = true; button.disabled = true;
-        dialog.showModal(); state.textContent = "현재 UIA 트리를 읽는 중…";
+        busy = true; button.disabled = search.disabled = true;
+        dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : "현재 UIA 트리를 읽는 중…";
         try {
-          const data = await api("/v1/desktop/screenshot?accessibility_overlay=true");
+          const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
+            await api("/v1/desktop/screenshot?accessibility_overlay=true");
+          const data = searchQuery ? result.tree : result;
           if (run !== generation || session !== token || !dialog.open) return;
           if (!Array.isArray(data.bounds) || !Number.isInteger(data.total) ||
               !Array.isArray(data.rows)) throw new Error("invalid_overlay");
@@ -832,15 +836,20 @@
           // or the one-use action tickets attached by the existing overlay API.
           output.value = JSON.stringify({bounds:data.bounds,total:data.total,rows:data.rows}, null, 2);
           copy.disabled = false;
-          state.textContent = "전체 " + data.total + "개 · 제공된 행 " + data.rows.length + "개";
+          state.textContent = searchQuery ?
+            "접근성 검증된 검색 결과 행 " + result.count + "개 (전체 후보 " + result.candidate_rows + "개) · " +
+            (result.query_uia_verified ? "검색어 UIA 일치" : "검색어 UIA 값 미확인") :
+            "전체 " + data.total + "개 · 제공된 행 " + data.rows.length + "개";
         } catch (error) {
           if (run !== generation || session !== token || !dialog.open) return;
           if (/expired|session/i.test(error.code || error.message)) expireSession();
           else state.textContent = "UIA 트리를 읽지 못했습니다: " + (error.code || "accessibility_snapshot_unavailable");
         } finally {
-          if (run === generation) { busy = false; button.disabled = !token; }
+          if (run === generation) { busy = false; button.disabled = search.disabled = !token; }
         }
-      });
+      };
+      button.addEventListener("click", () => inspect(null));
+      search.addEventListener("click", () => { if (query.value.trim()) return inspect(query.value); });
       copy.addEventListener("click", async () => {
         if (!token || !dialog.open || !output.value) return;
         const run = generation, session = token;
