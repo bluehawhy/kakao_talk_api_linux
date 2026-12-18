@@ -69,7 +69,7 @@ class HybridSelfTests(unittest.TestCase):
 
     def test_send_requires_own_draft_and_single_use_ticket(self):
         # 목적/방법: 테스트 문구의 시각 확인 토큰은 확정된 본인 방과 기존 입력에만 연결된다.
-        with patch.object(self.service,"_room_snapshot",return_value=(self.room,self.room_data,self.composer)),patch.object(self.service,"_focus",return_value=self.room),patch.object(h.WebChatSend,"_fingerprint",return_value="fixed"):
+        with patch.object(self.service,"_room_snapshot",return_value=(self.room,self.room_data,self.composer)),patch.object(self.service,"_focus",return_value=self.room),patch.object(h.WebChatSend,"_fingerprint",return_value="fixed"),patch.object(self.service,"repaint_room"):
             with self.assertRaisesRegex(DesktopError,"draft_proof_required"):
                 self.service.preview_composer(self.session,Mock(),"send")
             self.service.drafted=(h._hash(self.session),self.room)
@@ -80,6 +80,14 @@ class HybridSelfTests(unittest.TestCase):
             self.ledger.read.return_value=("fixed","dispatched_unconfirmed")
             self.assertEqual(self.service.send(self.session,ticket,"id",Mock())["state"],"dispatched_unconfirmed")
             self.control.press.assert_called_once()
+
+    def test_repaint_preserves_exact_room_identity(self):
+        # 목적/방법: 실제 입력이 보이지 않을 때 동일 창만 최소화·복원하고 추가 입력은 하지 않는다.
+        with patch.object(self.service,"_focus",return_value=self.room),patch.object(h,"_unique_candidate",return_value=self.room),patch.object(h,"_run") as run,patch.object(h.time,"sleep"):
+            self.service.repaint_room(self.session,Mock())
+        run.assert_called_once_with("xdotool","windowminimize",str(self.room.window),timeout=1)
+        self.control.activate_window.assert_called_once_with(self.room.window)
+        self.control.press.assert_not_called()
 
     def test_nonempty_composer_blocks_draft(self):
         # 목적/방법: 다른 초안이 보이는 값이면 새로운 테스트 문구를 덮어쓰지 않는다.

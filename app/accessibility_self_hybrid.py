@@ -172,6 +172,22 @@ class HybridSelf:
         assert_unique_room(name,focus)
         return focus
 
+    def repaint_room(self,session,authorize):
+        """Request full repaint of the same verified room without typing."""
+        authorize()
+        focus=self._focus(session)
+        _run("xdotool","windowminimize",str(focus.window),timeout=1)
+        time.sleep(.22)
+        # Minimized window cannot have focus; exact managed-window identity is
+        # independently enumerated before restoring only that window.
+        if _unique_candidate(focus.title)!=focus:
+            raise DesktopError("self_window_unverified")
+        DesktopControl().activate_window(focus.window)
+        time.sleep(.55)
+        authorize()
+        if self._focus(session)!=focus:
+            raise DesktopError("self_window_unverified")
+
     def _room_snapshot(self,session,authorize):
         authorize()
         focus=self._focus(session)
@@ -233,6 +249,13 @@ class HybridSelf:
             self._focus(session)
             self.drafted=(_hash(session),focus)
             paste_draft(TEST_MESSAGE,window_id=focus.window,expected_title=focus.title)
+            # The prior self-search proved Wine can update its internal state
+            # while retaining stale pixels. Repaint the exact room before visual
+            # readback; never issue a second paste.
+            try:
+                self.repaint_room(session,authorize)
+            except DesktopError:
+                return {"state":"draft_render_unconfirmed"}
             return {"state":"draft_dispatched"}
 
     def send(self,session,token,request_id,authorize):
@@ -281,4 +304,9 @@ class HybridSelf:
                 self.ledger.change(request_id,"dispatching","dispatch_unknown")
                 return {"state":"dispatch_unknown"}
             self.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            # Rendering is only for delivery verification; never retry Enter.
+            try:
+                self.repaint_room(session,authorize)
+            except DesktopError:
+                pass
             return {"state":"dispatched_unconfirmed"}

@@ -932,7 +932,7 @@
         try{
           const data=await api("/v1/desktop/chat-send/hybrid-self",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
           if(id!==sequence||session!==token)return;
-          result.textContent=data.state==="draft_dispatched"?"입력 실행 완료. 전송하지 않았습니다.":data.state==="dispatched_unconfirmed"?"전송 키를 한 번 실행했습니다. 실제 말풍선 확인이 필요합니다.":"결과 미확인. 다시 전송하지 마세요.";
+          result.textContent=data.state==="draft_dispatched"?"입력 실행 완료. 전송하지 않았습니다.":data.state==="draft_render_unconfirmed"?"입력은 요청했지만 화면 갱신을 확인하지 못했습니다. 다시 입력하지 마세요.":data.state==="dispatched_unconfirmed"?"전송 키를 한 번 실행했습니다. 실제 말풍선 확인이 필요합니다.":"결과 미확인. 다시 전송하지 마세요.";
           ocrNotice.textContent=result.textContent;
         }catch(error){if(id===sequence){result.textContent="동작 확인 실패: "+(error.code||"self_operation_unavailable");ocrNotice.textContent=result.textContent;}}
         finally{if(id===sequence)busy=false;}
