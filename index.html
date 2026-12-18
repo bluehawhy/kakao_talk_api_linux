@@ -214,7 +214,7 @@
         <label><input id="web-chat-uia-only" type="checkbox"> 접근성만 검증 (OCR 금지)</label>
         <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
       </form>
-      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 허용된 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
+      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 입력한 정확한 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
       <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
         <label>검색어 <input id="uia-tree-query" maxlength="32" autocomplete="off" placeholder="검색 결과 개수 확인" disabled></label>
@@ -1634,7 +1634,6 @@
         } catch(error) {
           if (attempt !== version) return;
           const stops = {
-            chat_not_allowed: "서버에 전송 대상으로 등록되지 않은 채팅방이에요.",
             strict_uia_search_unverified: "접근성 트리에서 검색 입력칸을 확인하지 못해 보내지 않았습니다.",
             strict_uia_room_unverified: "접근성 트리만으로 검색 결과의 유일한 정확한 방 이름을 확인하지 못했습니다.",
             strict_uia_empty_unverified: "접근성 트리에서 빈 입력칸 값을 확인하지 못했습니다. 입력하지 않았습니다.",
