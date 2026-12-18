@@ -22,18 +22,6 @@ class WebChatSend:
         self.hybrid = hybrid if hybrid is not None else HybridRoom()
 
     @staticmethod
-    def _allow(name):
-        try:
-            allowed = json.loads(os.environ.get("KAKAO_WEB_SEND_ROOMS", "[]"))
-        except (TypeError, ValueError):
-            raise NamedChatError("web_send_not_configured",503) from None
-        if (not isinstance(allowed,list) or not allowed or len(allowed)>10 or
-                not all(isinstance(x,str) and x and x.isprintable() for x in allowed)):
-            raise NamedChatError("web_send_not_configured",503)
-        if name not in allowed:
-            raise NamedChatError("chat_not_allowed",403)
-
-    @staticmethod
     def _fingerprint(name,text):
         secret = os.environ.get("KAKAO_CONTROL_TOKEN","")
         if len(secret)<12:
@@ -67,13 +55,8 @@ class WebChatSend:
             with phase(Phase.AUTHORIZE):
                 authorize()
             emit(Step.SEND, Event.STARTED)
-            try:
-                with phase(Phase.VALIDATE):
-                    self._allow(name)
-                    fingerprint = self._fingerprint(name,text)
-            except NamedChatError:
-                emit(Step.SEND, Event.BLOCKED, reason=Reason.SEND_ALLOWLIST)
-                raise
+            with phase(Phase.VALIDATE):
+                fingerprint = self._fingerprint(name,text)
             previous = self.ledger.read(request_id)
             if previous:
                 if not hmac.compare_digest(fingerprint,previous[0]):
@@ -97,7 +80,6 @@ class WebChatSend:
                 # afterwards, callers must check delivery rather than resend.
                 nonlocal reserved
                 authorize()
-                self._allow(name)
                 assert_unique_room(name,focus)
                 self.ledger.change(request_id,"prepared","dispatching")
                 reserved = True
