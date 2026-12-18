@@ -76,7 +76,7 @@ class HybridReview:
                 return self._issue(r,"review_room",
                     query_png=png(img.crop(_rect(nav.target(data,"query_self")))),
                     query_uia=bool(nav.target(data,"query_self")[10]&16384),
-                    candidates=[{"index":i,"png":png(img.crop(title_rect(row))),"uia_exact":bool(row[10]&2048)} for i,row in enumerate(rows)])
+                    candidates=[{"index":i,"png":png(img.crop(title_rect(row))),"uia_exact":bool(row[10]&65536)} for i,row in enumerate(rows)])
             except Exception:
                 self._block(r)
                 raise
