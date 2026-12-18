@@ -1377,7 +1377,7 @@ def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | Non
             count=len(verified)
             full_match_ids=[r[0] for r in verified if r[10]&65536]
             prefix_only_ids=[r[0] for r in verified if r[10]&2048 and not r[10]&65536]
-            snapshot={k:data[k] for k in ("bounds","total","rows")}
+            snapshot={k:data[k] for k in ("bounds","total","rows","name_evidence") if k in data}
             print("KAKAO_UIA_SEARCH_COUNT", {"rows":count,"candidate_rows":len(candidates),
                   "query_uia_verified":query_verified,"full_match_count":len(full_match_ids),"candidate_only_count":len(prefix_only_ids)},flush=True)
             return JSONResponse({"count":count,"candidate_rows":len(candidates),
