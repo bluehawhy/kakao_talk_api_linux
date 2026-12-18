@@ -107,16 +107,17 @@ def _row(data, name):
     img=_image(data)
     matched=[]
     unresolved=False
-    print("KAKAO_HYBRID result_rows",len(rows),"uia_exact",sum(bool(r[10]&2048) for r in rows),flush=True)
+    print("KAKAO_HYBRID result_rows",len(rows),"uia_exact",sum(bool(r[10]&65536) for r in rows),flush=True)
     for row in rows:
-        exact=bool(row[10]&2048)
+        exact=bool(row[10]&65536)
         if exact:
             matched.append(row)
             continue
         reads=_ocr_names(img,title_rect(row))
         if not reads:
             unresolved=True
-        elif any(_name_match(read,name,self_badge=True) for read in reads):
+        elif any(read == _norm(name) or
+                 (bool(row[10]&4096) and read == "나 " + _norm(name)) for read in reads):
             matched.append(row)
     if len(matched)>1:
         _reject("room_ambiguous")
@@ -232,7 +233,7 @@ class HybridRoom:
     def open_accessibility(self,name,*,authorize):
         shell,data,query_verified=self.prepare_search(name,authorize=authorize,strict=True)
         candidates=result_rows(data)
-        exact=[r for r in candidates if r[10]&2048]
+        exact=[r for r in candidates if r[10]&65536]
         print("KAKAO_STRICT_UIA result_rows",len(candidates),"exact",len(exact),"query",query_verified,flush=True)
         # A unique UIA exact result and exact native title independently prove
         # the target, even when Wine does not expose the search input value.
