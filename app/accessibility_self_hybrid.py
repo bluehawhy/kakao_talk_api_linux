@@ -44,7 +44,18 @@ def _hash(session):
 def _candidate(data):
     rows=[r for r in data["rows"] if r[8]==4 and r[5] in {50007,50029}
           and r[10]&2048 and nav._hit(r)]
-    return rows[0] if len(rows)==1 else None
+    if len(rows)==1:
+        return rows[0]
+    if rows:
+        return None
+    # Only unnamed accessible results can use the visual self-badge proof,
+    # and only if the whole visible result list contains exactly one row.
+    width=data["bounds"][2]
+    visible=[r for r in data["rows"] if r[5] in {50007,50029} and
+             r[1]>=width/7 and r[2]>=110 and r[3]>=width/3 and r[4]<=110]
+    if len(visible)==1 and visible[0][8]==5 and visible[0][10]&8192 and nav._hit(visible[0]):
+        return visible[0]
+    return None
 
 
 def _area(data,row):
@@ -98,7 +109,7 @@ class HybridSelf:
         if not row or not nav._header(data) or not nav._search_edit(data):
             return None
         name=_owner()
-        if not row[10]&2048 or not name:
+        if not row[10]&(2048|8192) or not name:
             return None
         xid=int(_run("xdotool","getactivewindow",timeout=1))
         shell=shell_identity(xid,focused=True)

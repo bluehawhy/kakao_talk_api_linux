@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <uiautomationclient.h>
 #include <cwchar>
+#include <cwctype>
 #include <memory>
 
 template<class T> struct Release { void operator()(T *p) const { if(p) p->Release(); } };
@@ -418,6 +419,24 @@ static int probe(const Client &c) {
 }
 
 
+static bool self_delimiter(wchar_t ch) {
+    return !ch || iswspace(ch) || ch==L',' || ch==L':' || ch==L'·' || ch==L'|' || ch==L'(' || ch==L')';
+}
+static bool self_prefix(BSTR value,const wchar_t *expected,bool &badge) {
+    if(!value || !expected) return false;
+    const wchar_t *p=value;
+    while(iswspace(*p)) ++p;
+    // Match the exact name at the start of a composite accessibility row, or
+    // a distinct self badge followed by the exact name. Never substring-match
+    // a name appearing elsewhere among chat participants or message content.
+    bool own_badge=false;
+    if(*p==L'나') { ++p; while(iswspace(*p)) ++p; own_badge=true; }
+    size_t len=wcslen(expected);
+    if(wcsncmp(p,expected,len)!=0 || !self_delimiter(p[len])) return false;
+    badge=badge||own_badge;
+    return true;
+}
+
 // Diagnostic-only: export geometry even when ownership is unverified.
 // No private labels, values, handles or raw process IDs leave this helper.
 // IDs are indices in this snapshot, never durable selectors or action targets.
@@ -440,7 +459,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         bool top_edit=type==UIA_EditControlTypeId &&
             ((!room && y>=25 && y<=108 && h<=100) ||
              (room && y>=height*65/100 && w>=width/3));
-        bool self_candidate=false, self_badge=false;
+        bool self_candidate=false, self_badge=false, structural_self=false;
         if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
            x>=width/7 && y>=110 && w>=width/3 && h<=110) {
             // Compare only the owner's configured name. Never expose other
@@ -453,12 +472,16 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             auto combined_titles=c.names(e.get(),combined);
             auto badges=c.names(e.get(),L"나");
             int exact=count(titles.get()), prefixed=count(combined_titles.get());
-            self_candidate=same(name.get(),self_name)||combined_match||exact==1||prefixed==1;
+            self_badge=combined_match||prefixed==1||count(badges.get())==1;
+            self_candidate=same(name.get(),self_name)||combined_match||exact==1||prefixed==1||
+                           self_prefix(name.get(),self_name,self_badge);
             // Even a visible self row is not usable if subtree labels conflict.
             if(exact>1||prefixed>1) self_candidate=false;
-            self_badge=combined_match||prefixed==1||count(badges.get())==1;
+            structural_self=!self_candidate && exact<=1 && prefixed<=1 &&
+                (!name||!SysStringLen(name.get())||same(name.get(),L"ListItem")||
+                 same(name.get(),L"목록 항목")||same(name.get(),L"채팅방"));
         }
-        bool nav=top_edit || self_candidate || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
+        bool nav=top_edit || self_candidate || structural_self || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
         int label=0, supported=0, flags=0;
         UIA_HWND native=nullptr;
         DWORD actual=0;
@@ -475,6 +498,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 label=4;
                 flags|=2048;
                 if(self_badge) flags|=4096;
+            } else if(structural_self) {
+                label=5;
+                flags|=8192;
             } else if(!top_edit) {
                 auto name=accessible_name(e.get());
                 label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;

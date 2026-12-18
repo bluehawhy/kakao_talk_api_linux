@@ -51,6 +51,14 @@ class HybridSelfTests(unittest.TestCase):
         self.assertIsNone(self.service.preview_open(self.session,{**self.data,"rows":[other,self.edit,self.header]}))
         self.assertIsNone(self.service.preview_open(self.session,{**self.data,"rows":[self.row,[21,*self.row[1:]],self.edit,self.header]}))
 
+    def test_single_unnamed_accessible_row_requires_visual_ticket(self):
+        # 목적/방법: 이름 미제공의 유일한 목록행에 한해 시각 확인 토큰을 발급한다.
+        row=[20,82,158,304,70,50007,0,1,5,0,48|8192]
+        data={**self.data,"rows":[row,self.edit,self.header]}
+        self.assertTrue(self.service.preview_open(self.session,data))
+        other=[21,82,228,304,70,50007,0,0,0,0,0]
+        self.assertIsNone(self.service.preview_open(self.session,{**data,"rows":[row,other,self.edit,self.header]}))
+
     def test_open_uses_verified_owner_row_then_new_exact_window(self):
         # 목적/방법: 접근성 후보에서 계산한 위치를 기존 서버 더블클릭에 넘기고 새 창을 검증한다.
         token=self.service.preview_open(self.session,self.data)
