@@ -520,7 +520,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         bool top_edit=type==UIA_EditControlTypeId &&
             ((!room && y>=25 && y<=108 && h<=100) ||
              (room && y>=height*65/100 && w>=width/3));
-        bool self_candidate=false, self_badge=false, structural_self=false;
+        bool self_candidate=false, self_badge=false, structural_self=false, full_name=false;
         if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
            x>=width/7 && y>=110 && w>=width/3 && h<=110) {
             // Compare only the owner's configured name. Never expose other
@@ -536,13 +536,30 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             self_badge=combined_match||prefixed==1||count(badges.get())==1;
             self_candidate=same(name.get(),self_name)||combined_match||exact==1||prefixed==1||
                            self_prefix(name.get(),self_name,self_badge);
-            if(!self_candidate && exact<=1 && prefixed<=1) {
+            // Independent strict equality: compare the returned title, not
+            // the requested prefix. Never accept extra spaces, brackets, or emoji.
+            // An exact descendant must be a distinct text label in the row's
+            // title zone; a matching participant or message preview is not proof.
+            full_name=same(name.get(),self_name);
+            if(!full_name && exact==1) {
+                auto title=at(titles.get(),0); RECT tr{}; CONTROLTYPEID kind=0;
+                if(title && SUCCEEDED(title->get_CurrentControlType(&kind)) &&
+                   kind==UIA_TextControlTypeId &&
+                   SUCCEEDED(title->get_CurrentBoundingRectangle(&tr)) &&
+                   tr.left>=r.left && tr.right<=r.right && tr.top>=r.top &&
+                   tr.bottom<=r.top+h/2 && tr.right>tr.left && tr.bottom>tr.top) {
+                    auto actual_title=accessible_name(title.get());
+                    full_name=same(actual_title.get(),self_name);
+                }
+            }
+            if(!full_name && exact<=1 && prefixed<=1) {
                 auto msaa=msaa_read_at(c,r,true);
-                self_candidate=same(msaa.get(),self_name)||same(msaa.get(),combined)||
+                full_name=same(msaa.get(),self_name);
+                self_candidate=self_candidate||full_name||same(msaa.get(),combined)||
                     self_prefix(msaa.get(),self_name,self_badge);
             }
             // Even a visible self row is not usable if subtree labels conflict.
-            if(exact>1||prefixed>1) self_candidate=false;
+            if(exact>1||prefixed>1) {self_candidate=false;full_name=false;}
             // The Wine list item can expose a composite preview instead of any
             // room title. A structural-only row is never an automatic name
             // match: the operator must see the exact self badge and name in
@@ -569,6 +586,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             if(self_candidate) {
                 label=4;
                 flags|=2048;
+                if(full_name) flags|=65536;
                 if(self_badge) flags|=4096;
             } else if(structural_self) {
                 label=5;
@@ -763,7 +781,7 @@ int wmain(int argc,wchar_t **argv) {
     if(message_mode!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     // Generic names are permitted only for read-only observations. The Python
-    // caller verifies the allowlist and owns all input and send actions.
+    // caller verifies the authenticated session and owns all input and send actions.
     bool generic=!wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
