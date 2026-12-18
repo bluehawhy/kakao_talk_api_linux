@@ -16,8 +16,8 @@ from PIL import ImageChops
 
 from app import accessibility_navigation as nav
 from app.accessibility_overlay import inspect, parse, _crop, same_frame
-from app.auto_self_room import AutoSelfRoom, _geometry, _main_shell, _pointer_path
-from app.closed_room_target import NativeSearch, Shell, shell_identity, verified_new_foreground
+from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path
+from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, shell_identity, verified_new_foreground
 from app.desktop_control import DesktopError, DesktopControl, _run
 from app.internal_draft import current_focus, paste_draft, temporary_clipboard
 from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
@@ -86,10 +86,19 @@ def _same_pixels(first, second):
     return delta is None or (delta[2]-delta[0]<=3 and 6<=delta[3]-delta[1]<=32)
 
 
+def candidate_result_rows(data):
+    width,height,rail,top,_=nav._layout(data)
+    edits=nav._search_edits(data)
+    # Search results must be below the currently observed search field.
+    # A fixed list row height is inappropriate on scaled displays.
+    result_top=max(100,edits[0][2]+edits[0][4]) if len(edits)==1 else 110
+    return [r for r in data["rows"] if r[5] in {50007,50029}
+            and r[1]>=rail and r[2]>=result_top and r[3]>=width/3
+            and r[4]<=max(110,min(160,height*.18))]
+
+
 def result_rows(data):
-    width=data["bounds"][2]
-    rows=[r for r in data["rows"] if r[5] in {50007,50029}
-          and r[1]>=width/7 and r[2]>=110 and r[3]>=width/3 and r[4]<=110]
+    rows=candidate_result_rows(data)
     if not rows or len(rows)>12 or any(not nav._hit(r) or r[8] not in {4,5} for r in rows):
         _reject("hybrid_result_unverified")
     return rows
@@ -131,37 +140,113 @@ class HybridRoom:
         self.desktop=desktop or DesktopControl()
         self.native=native or NativeSearch()
 
-    def _guard_shell(self,shell):
-        self.native.guard(shell)
-        return _geometry(shell)
+    @staticmethod
+    def _same_client(a,b):
+        return (a.id,a.pid,a.process_start,a.title)==(b.id,b.pid,b.process_start,b.title)
+
+    def _guard_shell(self,shell,data=None):
+        try:
+            self.native.guard(shell)
+            geom=_geometry(shell)
+        except (ClosedRoomError,AutoSelfError):
+            # Resize and focus loss have different consequences. Retry only
+            # when independent ownership and current keyboard focus agree.
+            fresh=shell_identity(shell.id,focused=True)
+            if self._same_client(fresh,shell) and (fresh.width,fresh.height)!=(shell.width,shell.height):
+                print("KAKAO_HYBRID geometry_rejected client_resized",
+                      (shell.width,shell.height),(fresh.width,fresh.height),flush=True)
+                _reject("hybrid_window_geometry_changed")
+            raise
+        if data is not None:
+            if data.get("_native_shell")!=shell:
+                observed=data.get("_native_shell")
+                if isinstance(observed,Shell) and self._same_client(observed,shell):
+                    print("KAKAO_HYBRID geometry_rejected snapshot_resized",flush=True)
+                    _reject("hybrid_window_geometry_changed")
+                _reject("hybrid_window_unverified")
+            if tuple(data["_native_geometry"])!=geom:
+                print("KAKAO_HYBRID geometry_rejected snapshot_moved",data["_native_geometry"],geom,flush=True)
+                _reject("hybrid_window_geometry_changed")
+        return geom
 
     def _observe(self,authorize,name):
         for attempt in range(2):
             try:
-                return inspect(authorize,self.desktop,target_name=name)
+                return inspect(authorize,self.desktop,target_name=name,native_context=True)
             except DesktopError as exc:
-                if str(exc)!="accessibility_frame_changed" or attempt:
+                if str(exc) not in {"accessibility_frame_changed","accessibility_window_changed","accessibility_geometry_mismatch"} or attempt:
                     raise
+                print("KAKAO_HYBRID geometry_read_retry",str(exc),flush=True)
                 time.sleep(.25)
 
-    def _click_main(self,shell,data,row,authorize):
+    def _main_target(self,shell,data,row,authorize):
         authorize()
-        self._guard_shell(shell)
+        geom=self._guard_shell(shell,data)
         if not nav._hit(row):
             _reject("hybrid_control_unverified")
         if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
             _reject("hybrid_frame_changed")
         x,y,_,_=data["bounds"]
         a,b,w,h=row[1:5]
-        self.desktop.click(x+a+w//2,y+b+h//2)
-        self._guard_shell(shell)
+        point=(x+a+w//2,y+b+h//2)
+        gx,gy,gw,gh=geom
+        if not (gx<=point[0]<gx+gw and gy<=point[1]<gy+gh):
+            _reject("hybrid_control_unverified")
+        # An absolute point can become stale between the screenshot and input.
+        # Recheck geometry and actual pointer ancestry before any click.
+        _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+        actual,path=_pointer_path()
+        self._guard_shell(shell,data)
+        if actual!=point or shell.id not in path:
+            print("KAKAO_HYBRID geometry_rejected pointer_owner",flush=True)
+            _reject("hybrid_control_unverified")
+        return point
+
+    def _click_main(self,shell,data,row,authorize):
+        point=self._main_target(shell,data,row,authorize)
+        self.desktop.click(*point)
+        self._guard_shell(shell,data)
 
     def prepare_search(self,name,*,authorize,strict=False):
+        # The search filter is replaceable. Recover once after a verified
+        # move/resize of the same main window, never after opening a room or
+        # pasting/sending a message.
+        authorize()
+        shell=_main_shell(adaptive=True)
+        for attempt in range(2):
+            try:
+                return self._prepare_search_once(shell,name,authorize=authorize,strict=strict)
+            except (NamedChatError,DesktopError) as exc:
+                if attempt:
+                    raise
+                reason=getattr(exc,"code",str(exc))
+                if reason not in {"hybrid_window_geometry_changed","search_client_changed",
+                                  "self_chat_window_unverified","accessibility_window_changed",
+                                  "accessibility_geometry_mismatch"}:
+                    raise
+                fresh=shell_identity(shell.id,focused=True)
+                if not self._same_client(fresh,shell):
+                    raise
+                resized=(fresh.width,fresh.height)!=(shell.width,shell.height)
+                if not resized and reason not in {"hybrid_window_geometry_changed",
+                        "accessibility_window_changed","accessibility_geometry_mismatch"}:
+                    raise
+                time.sleep(.30)
+                stable=shell_identity(shell.id,focused=True)
+                first=_geometry(stable)
+                time.sleep(.15)
+                if stable!=fresh or _geometry(stable)!=first:
+                    print("KAKAO_HYBRID geometry_rejected still_moving",flush=True)
+                    _reject("hybrid_window_geometry_changed")
+                shell=stable
+                print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
+
+    def _prepare_search_once(self,shell,name,*,authorize,strict=False):
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
-            shell=_main_shell()
             self.native.activate(shell)
             data=self._observe(authorize,name)
+            self._guard_shell(shell,data)
         with phase(Phase.UIA_TAB):
             if not nav._header(data):
                 r=nav.target(data,"chat_tab")
@@ -171,7 +256,8 @@ class HybridRoom:
             if strict:
                 rendered=nav._header(data)
             else:
-                data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop)
+                data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop,
+                    observer=lambda:self._observe(authorize,name))
             if not rendered or not nav._header(data):
                 _reject("hybrid_control_unverified")
         with phase(Phase.FIND_SEARCH_FIELD):
@@ -184,10 +270,19 @@ class HybridRoom:
                     # chat pane changes width. The documented search shortcut
                     # only runs in the already verified native Chats window.
                     authorize()
-                    self._guard_shell(shell)
+                    self._guard_shell(shell,data)
                     self.native.shortcut(shell)
                 else:
-                    self._click_main(shell,data,nav.target(data,"search_button"),authorize)
+                    try:
+                        button=nav.target(data,"search_button")
+                    except nav.NavigationError:
+                        # The toolbar shifts with the window width. Use the
+                        # verified Chats shortcut, not guessed pixel locations.
+                        self._guard_shell(shell,data)
+                        self.native.shortcut(shell)
+                        print("KAKAO_HYBRID search_shortcut toolbar_unverified",flush=True)
+                    else:
+                        self._click_main(shell,data,button,authorize)
                 time.sleep(.45)
                 data=self._observe(authorize,name)
             if not nav._search_edit(data):
@@ -199,12 +294,13 @@ class HybridRoom:
             row=nav.target(data,"query_self")
         with phase(Phase.ENTER_QUERY):
             self._click_main(shell,data,row,authorize)
-            self._guard_shell(shell)
+            self._guard_shell(shell,data)
             self.desktop.press("ctrl+a")
             with temporary_clipboard(name.encode("utf-8")):
-                self._guard_shell(shell)
+                self._guard_shell(shell,data)
                 self.desktop.press("ctrl+v")
                 time.sleep(.75)
+            self._guard_shell(shell,data)
             copied=False
             if not strict:
                 try:
@@ -217,6 +313,7 @@ class HybridRoom:
             data=self._observe(authorize,name)
             if not nav._header(data) or not nav._search_edit(data):
                 _reject("hybrid_control_unverified")
+            self._guard_shell(shell,data)
             query_uia=bool(nav.target(data,"query_self")[10]&16384)
             search_reads=set() if strict or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
             query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
@@ -253,13 +350,21 @@ class HybridRoom:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            authorize()
-            self._guard_shell(shell)
-            if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
-                _reject("hybrid_frame_changed")
-            x,y,_,_=data["bounds"]
-            a,b,w,h=row[1:5]
-            self.native.choose(shell,(x+a+w//2,y+b+h//2),2)
+            point=self._main_target(shell,data,row,authorize)
+            self.desktop.click(*point)
+            time.sleep(.065)
+            try:
+                # Recheck only after first click. If it already opened the
+                # exact room, do not click twice into the new window.
+                self._guard_shell(shell,data)
+            except ClosedRoomError:
+                pass
+            else:
+                actual,path=_pointer_path()
+                if actual!=point or shell.id not in path:
+                    _reject("hybrid_control_unverified")
+                self._guard_shell(shell,data)
+                self.desktop.click(*point)
         with phase(Phase.VERIFY_NEW_WINDOW):
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
@@ -284,7 +389,7 @@ class HybridRoom:
             _reject("hybrid_window_unverified")
         assert_unique_room(focus.title,focus)
 
-    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False):
+    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False,allow_rebind=False):
         self._guard_room(focus,authorize)
         geo=self.desktop.window_geometry(focus.window)
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
@@ -328,31 +433,40 @@ class HybridRoom:
         # Do not infer a new input rectangle from OCR, or adopt a moved control.
         if fallback is not None:
             old,old_row,_=fallback
-            if (old["bounds"]!=rect or old.get("native_geometry")!=g1 or
-                    old_row[5]!=50004 or not nav._hit(old_row)):
+            if old_row[5]!=50004 or not nav._hit(old_row):
+                _reject("hybrid_composer_unverified")
+            changed=old["bounds"]!=rect or old.get("native_geometry")!=g1
+            if changed and allow_rebind and len(rows)==1:
+                # A new owned Edit in the same exact native room is fresh
+                # evidence, not permission to scale or reuse the prior point.
+                row=rows[0]
+                data["geometry_rebound"]=True
+                print("KAKAO_HYBRID composer_geometry_rebound",flush=True)
+            elif changed:
                 print("KAKAO_HYBRID composer_rejected prior_geometry_changed",flush=True)
                 _reject("hybrid_composer_unverified")
-            # A concrete contradictory hit is not the same as a missing provider.
-            if any(r[5]==50004 and r[1:6]==old_row[1:6] and r[7] and not nav._hit(r)
-                   for probe in probes for r in probe["rows"]):
-                print("KAKAO_HYBRID composer_rejected prior_ownership_conflict",flush=True)
-                _reject("hybrid_composer_unverified")
-            pinned=[r for r in rows if r[1:6]==old_row[1:6]]
-            if rows and not pinned:
-                print("KAKAO_HYBRID composer_rejected prior_region_missing",flush=True)
-                _reject("hybrid_composer_unverified")
-            if len(rows)==1 and len(pinned)==1:
-                row=pinned[0]
             else:
-                # Qt/Wine can omit or duplicate the Edit after a repaint.
-                # When a prior exact region is still valid, re-read ONLY that
-                # region and require fresh OCR/clipboard or visual approval.
-                # Never recycle the old value/name flags as proof of current text.
-                row=list(old_row)
-                row[10]&=~(512|1024|16384)
-                data["prior_geometry"]=True
-                print("KAKAO_HYBRID composer_prior_geometry",
-                      "qualified",len(rows),"pinned",len(pinned),flush=True)
+                # A concrete contradictory hit is not the same as a missing provider.
+                if any(r[5]==50004 and r[1:6]==old_row[1:6] and r[7] and not nav._hit(r)
+                       for probe in probes for r in probe["rows"]):
+                    print("KAKAO_HYBRID composer_rejected prior_ownership_conflict",flush=True)
+                    _reject("hybrid_composer_unverified")
+                pinned=[r for r in rows if r[1:6]==old_row[1:6]]
+                if rows and not pinned:
+                    print("KAKAO_HYBRID composer_rejected prior_region_missing",flush=True)
+                    _reject("hybrid_composer_unverified")
+                if len(rows)==1 and len(pinned)==1:
+                    row=pinned[0]
+                else:
+                    # Qt/Wine can omit or duplicate the Edit after a repaint.
+                    # When a prior exact region is still valid, re-read ONLY that
+                    # region and require fresh OCR/clipboard or visual approval.
+                    # Never recycle the old value/name flags as proof of current text.
+                    row=list(old_row)
+                    row[10]&=~(512|1024|16384)
+                    data["prior_geometry"]=True
+                    print("KAKAO_HYBRID composer_prior_geometry",
+                          "qualified",len(rows),"pinned",len(pinned),flush=True)
         elif len(rows)==1:
             row=rows[0]
         elif allow_equivalent and rows and len({tuple(r[1:6]) for r in rows})==1:
@@ -393,26 +507,33 @@ class HybridRoom:
         time.sleep(.55)
         self._guard_room(focus,authorize)
 
-    def _click_composer(self,focus,data,row,image,authorize):
+    def _guard_composer_geometry(self,focus,data,authorize):
         self._guard_room(focus,authorize)
+        geo=self.desktop.window_geometry(focus.window)
+        shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
+        if _geometry(shell)!=data.get("native_geometry"):
+            print("KAKAO_HYBRID composer_rejected moved_before_action",flush=True)
+            _reject("hybrid_window_geometry_changed")
+
+    def _click_composer(self,focus,data,row,image,authorize):
+        self._guard_composer_geometry(focus,data,authorize)
         current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
         if not _same_pixels(image,current):
             _reject("hybrid_frame_changed")
         x,y,_,_=data["bounds"]
         a,b,w,h=row[1:5]
         point=(x+a+w//2,y+b+h//2)
-        if data.get("prior_geometry"):
-            # The pinned UIA element is temporarily absent; recheck the real
-            # pointer root and foreground before using its same rectangle.
-            _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
-            actual,path=_pointer_path()
-            if actual!=point or focus.window not in path:
-                _reject("hybrid_composer_unverified")
-            self._guard_room(focus,authorize)
-            if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
-                _reject("hybrid_frame_changed")
+        # Even an accessible Edit may move after a successful probe.
+        # Validate the real current pointer root before dispatching input.
+        _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+        actual,path=_pointer_path()
+        if actual!=point or focus.window not in path:
+            _reject("hybrid_composer_unverified")
+        self._guard_composer_geometry(focus,data,authorize)
+        if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
+            _reject("hybrid_frame_changed")
         self.desktop.click(*point)
-        self._guard_room(focus,authorize)
+        self._guard_composer_geometry(focus,data,authorize)
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
 
@@ -436,10 +557,13 @@ class HybridRoom:
     def send_accessibility(self,focus,text,*,authorize,before_dispatch):
         data,row,image=self.verify_accessibility(focus,text,authorize=authorize)
         self._click_composer(focus,data,row,image,authorize)
-        self.verify_accessibility(focus,text,authorize=authorize)
+        current,verified_row,verified_image=self.verify_accessibility(focus,text,authorize=authorize)
+        if current["native_geometry"]!=data["native_geometry"] or verified_row[1:6]!=row[1:6] or not _same_pixels(image,verified_image):
+            _reject("hybrid_frame_changed")
+        self._guard_composer_geometry(focus,current,authorize)
         before_dispatch()
         try:
-            self._guard_room(focus,authorize)
+            self._guard_composer_geometry(focus,current,authorize)
             self.desktop.press("Return")
         except DesktopError:
             raise SendUnconfirmed() from None
@@ -462,7 +586,7 @@ class HybridRoom:
         return data,row,image
 
     def verify(self,focus,text,*,authorize,fallback=None):
-        data,row,image=self._snapshot_room(focus,authorize,text,fallback=fallback)
+        data,row,image=self._snapshot_room(focus,authorize,text,fallback=fallback,allow_rebind=True)
         if row[10]&512:
             print("KAKAO_HYBRID composer_rejected empty_after_paste",flush=True)
             _reject("hybrid_draft_unverified")
@@ -482,14 +606,14 @@ class HybridRoom:
             verify_test_draft(focus,text)
             print("KAKAO_HYBRID composer_clipboard_exact True",flush=True)
         except DesktopError:
-            data,row,image=self._snapshot_room(focus,authorize,text,fallback=(data,row,image))
+            data,row,image=self._snapshot_room(focus,authorize,text,fallback=(data,row,image),allow_rebind=True)
             exact=_exact_ocr(image,(0,0,*image.size),text)
             print("KAKAO_HYBRID composer_crop_ocr_exact",exact,flush=True)
             if not exact:
                 _reject("hybrid_draft_unverified")
             return data,row,image
         self._guard_room(focus,authorize)
-        new_data,new_row,new_image=self._snapshot_room(focus,authorize,text,fallback=(data,row,image))
+        new_data,new_row,new_image=self._snapshot_room(focus,authorize,text,fallback=(data,row,image),allow_rebind=True)
         if not _same_pixels(image,new_image):
             print("KAKAO_HYBRID composer_rejected draft_changed_after_readback",flush=True)
             _reject("hybrid_frame_changed")
@@ -500,7 +624,7 @@ class HybridRoom:
         self._click_composer(focus,data,row,image,authorize)
         before_dispatch()
         try:
-            self._guard_room(focus,authorize)
+            self._guard_composer_geometry(focus,data,authorize)
             if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
                 raise SendUnconfirmed()
             self.desktop.press("Return")

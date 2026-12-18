@@ -132,3 +132,23 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(r.headers["Cache-Control"],"no-store")
             self.assertEqual(r.json(),self.data)
             inspect.assert_called_once()
+
+    def test_native_geometry_context_is_internal_opt_in(self):
+        # 목적: 입력 경로는 X11 원래 위치를 캡처하지만 공개 UIA 진단은 네이티브 핸들을 제공하지 않는다.
+        # 방법: 비공개 플래그를 호출해 위치 및 같은 창 증거를 검증.
+        result=overlay.inspect(Mock(),self.control,native_context=True)
+        self.assertEqual(result["_native_shell"],self.shell)
+        self.assertEqual(result["_native_geometry"],(10,20,400,640))
+
+    def test_resized_search_caret_allows_only_verified_edit(self):
+        # 목적: 높이가 커진 창의 검색 입력칸에서도 커서 깜빡임만 허용한다.
+        # 방법: 높이 790의 현재 Edit 내부 2x19 픽셀 변화와 외부 변화를 대조.
+        from PIL import ImageDraw
+        first=Image.new("RGB",(580,790),"white")
+        second=first.copy()
+        data={"bounds":[0,0,580,790],"rows":[[1,100,130,200,26,50004,0,1,3,0,48]]}
+        ImageDraw.Draw(second).rectangle((106,133,107,151),fill="black")
+        self.assertTrue(overlay.same_frame(first,second,data))
+        third=first.copy()
+        ImageDraw.Draw(third).rectangle((10,133,11,151),fill="black")
+        self.assertFalse(overlay.same_frame(first,third,data))

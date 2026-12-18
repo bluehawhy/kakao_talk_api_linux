@@ -99,7 +99,7 @@ class HybridReview:
                 h=self.service.hybrid
                 data=h._observe(authorize,r["name"])
                 row=r["rows"][index]
-                if row not in result_rows(data) or data["bounds"]!=r["data"]["bounds"] or not same_frame(_image(r["data"]),_image(data),data):
+                if row not in result_rows(data) or data["bounds"][2:]!=r["data"]["bounds"][2:] or not same_frame(_image(r["data"]),_image(data),data):
                     _reject("hybrid_frame_changed")
                 focus=h.select_open(r["shell"],data,row,r["name"],authorize=authorize)
                 data,row,image=h._snapshot_room(focus,authorize,r["text"],allow_equivalent=True)
@@ -121,14 +121,14 @@ class HybridReview:
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
-                data,row,image=h._snapshot_room(focus,authorize,fallback=r["composer"])
-                if row[10]&1024 or data["bounds"]!=old["bounds"] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
+                data,row,image=h._snapshot_room(focus,authorize,fallback=r["composer"],allow_rebind=True)
+                if row[10]&1024 or data["bounds"][2:]!=old["bounds"][2:] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
                     _reject("hybrid_frame_changed")
                 h._click_composer(focus,data,row,image,authorize)
                 paste_draft(r["text"],window_id=focus.window,expected_title=focus.title)
                 self._log(r,"draft","paste_completed")
                 h._repaint(focus,authorize)
-                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=(old,old_row,old_image))
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=(old,old_row,old_image),allow_rebind=True)
                 if data.get("prior_geometry"):
                     # Visual review remains available when OCR is inconclusive.
                     exact=_exact_ocr(image,(0,0,*image.size),r["text"])
@@ -153,8 +153,8 @@ class HybridReview:
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
-                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"])
-                if row[10]&512 or data["bounds"]!=old["bounds"] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"],allow_rebind=True)
+                if row[10]&512 or data["bounds"][2:]!=old["bounds"][2:] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
                     _reject("hybrid_frame_changed")
                 r["composer"]=(data,row,image)
                 r["chat_matches_before"]=sum(bool(x[10]&32768 and x[10]&16384) for x in data["rows"])
@@ -173,14 +173,14 @@ class HybridReview:
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
-                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"])
-                if row[10]&512 or data["bounds"]!=old["bounds"] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"],allow_rebind=True)
+                if row[10]&512 or data["bounds"][2:]!=old["bounds"][2:] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
                     _reject("hybrid_frame_changed")
                 h._click_composer(focus,data,row,image,authorize)
                 h._guard_room(focus,authorize)
                 self.service.ledger.change(r["request_id"],"prepared","dispatching")
                 reserved=True
-                h._guard_room(focus,authorize)
+                h._guard_composer_geometry(focus,data,authorize)
                 h.desktop.press("Return")
                 self._log(r,"send","return_dispatched_once")
             except Exception as exc:
@@ -193,7 +193,7 @@ class HybridReview:
             result={"state":"dispatched_unconfirmed"}
             try:
                 h._repaint(focus,authorize)
-                after,_,_=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"])
+                after,_,_=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"],allow_rebind=True)
                 result["chat_values"]=sum(bool(x[10]&32768) for x in after["rows"])
                 result["chat_exact_matches"]=sum(bool(x[10]&32768 and x[10]&16384) for x in after["rows"])
                 result["chat_new_exact"]=result["chat_exact_matches"]>r.get("chat_matches_before",0)

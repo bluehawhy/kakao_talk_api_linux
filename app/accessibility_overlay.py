@@ -86,13 +86,14 @@ def same_frame(first, second, data):
     left,top,right,bottom=delta
     if right-left>3 or bottom-top>32 or bottom-top<6:
         return False
+    search_top=max(108,min(156,data["bounds"][3]*.18))
     edits=[r for r in data["rows"] if r[5]==50004 and r[7]
-           and (r[10]&48)==48 and (not r[10]&1 or (r[10]&6)==6) and 25<=r[2]<=108
+           and (r[10]&48)==48 and (not r[10]&1 or (r[10]&6)==6) and 25<=r[2]<=search_top
            and r[1]<=left<right<=r[1]+r[3] and r[2]<=top<bottom<=r[2]+r[4]]
     return len(edits)==1
 
 
-def inspect(authorize, control=None, *, target_name=None):
+def inspect(authorize, control=None, *, target_name=None, native_context=False):
     control = control or DesktopControl()
     # Never activate any window; the owner chooses the visible Kakao main screen.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
@@ -125,4 +126,9 @@ def inspect(authorize, control=None, *, target_name=None):
         stream = BytesIO()
         second.save(stream, format="PNG")
         data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
+        if native_context:
+            # Internal action proof only. The public diagnostic never receives
+            # native window handles, process identifiers or internal geometry.
+            data["_native_shell"]=shell
+            data["_native_geometry"]=g1
         return data

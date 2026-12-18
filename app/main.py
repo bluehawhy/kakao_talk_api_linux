@@ -41,6 +41,7 @@ from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.hybrid_review import HybridReview
+from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -1370,9 +1371,7 @@ def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | Non
             auth()
             # Count only the accessible list/data items; a virtualized list may
             # expose fewer than the complete result set. Do not select rows.
-            width=data["bounds"][2]
-            candidates=[r for r in data["rows"] if r[5] in {50007,50029}
-                        and r[1]>=width/7 and r[2]>=110 and r[3]>=width/3 and r[4]<=110]
+            candidates=candidate_result_rows(data)
             verified=[r for r in candidates if uia_navigation._hit(r) and r[8] in {4,5}]
             count=len(verified)
             full_match_ids=[r[0] for r in verified if r[10]&65536]

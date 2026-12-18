@@ -149,7 +149,7 @@ class HybridRoomTests(unittest.TestCase):
             guard.assert_not_called();control.press.assert_not_called()
 
     def _inspect_composer(self, rows, *, fallback=None, expected="합성 문구", allow_equivalent=False,
-                          retry_rows=None, native=(0,0,400,640)):
+                          retry_rows=None, native=(0,0,400,640), allow_rebind=False):
         control=Mock()
         control.window_geometry.return_value={"width":400,"height":640}
         control.screenshot_png.return_value=base64.b64decode(snapshot()["png"])
@@ -161,7 +161,7 @@ class HybridRoomTests(unittest.TestCase):
         values=[raw(rows),raw(rows if retry_rows is None else retry_rows)]
         with patch.object(room,"_guard_room"),patch.object(h,"_geometry",return_value=native),patch.object(h,"_run",side_effect=values):
             return room._snapshot_room(focus,Mock(),expected,fallback=fallback,
-                                       allow_equivalent=allow_equivalent)
+                                       allow_equivalent=allow_equivalent,allow_rebind=allow_rebind)
 
     def _prior_composer(self):
         edit=[1,10,500,350,100,50004,1,1,0,0,48|512]
@@ -247,3 +247,93 @@ class HybridRoomTests(unittest.TestCase):
         bad=list(self._prior_composer()[1]);bad[10]=16
         with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
             self._inspect_composer([bad],retry_rows=[],fallback=self._prior_composer())
+
+    def test_resized_main_frame_uses_fresh_ui_rect_not_old_screen_point(self):
+        # 목적: 기존 440,80/400x640과 다른 0,0/408x674 및 화면 비율에서 실제 UIA 중심을 사용.
+        # 방법: 동일한 상대 요소를 두 창 좌표에 놓고 포인터 소유권 및 클릭 위치를 모의.
+        for x,y,w,height in ((440,80,400,640),(0,0,408,674),(120,50,580,730)):
+            with self.subTest(bounds=(x,y,w,height)):
+                control=Mock();room=h.HybridRoom(desktop=control,native=Mock())
+                shell=Shell(42,9,"10","카카오톡",w,height)
+                edit=[1,122,83,164,19,50004,1,1,0,0,48]
+                pixels=BytesIO();Image.new("RGB",(w,height),"white").save(pixels,format="PNG")
+                screen=BytesIO();Image.new("RGB",(1280,900),"white").save(screen,format="PNG")
+                data={"bounds":[x,y,w,height],"rows":[edit],
+                      "_native_shell":shell,"_native_geometry":(x,y,w,height),
+                      "png":base64.b64encode(pixels.getvalue()).decode()}
+                control.screenshot_png.return_value=screen.getvalue()
+                point=(x+204,y+92)
+                with patch.object(h,"_geometry",return_value=(x,y,w,height)),patch.object(h,"_run"),patch.object(h,"_pointer_path",return_value=(point,[1,42])):
+                    room._click_main(shell,data,edit,Mock())
+                control.click.assert_called_once_with(*point)
+
+    def test_main_snapshot_move_blocks_before_pointer_or_click(self):
+        # 목적: 창이 이동하면 동일한 픽셀처럼 보이더라도 낡은 절대 좌표로 동작하지 않는다.
+        # 방법: X11 위치만 달라진 상태를 주입하고 명령 미실행을 확인.
+        control=Mock();room=h.HybridRoom(desktop=control,native=Mock())
+        shell=Shell(42,9,"10","카카오톡",400,640)
+        edit=[1,122,83,164,19,50004,1,1,0,0,48]
+        data={**snapshot(edit),"_native_shell":shell,"_native_geometry":(440,80,400,640)}
+        with patch.object(h,"_geometry",return_value=(0,0,400,640)),patch.object(h,"_run") as run:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_window_geometry_changed"):
+                room._click_main(shell,data,edit,Mock())
+            run.assert_not_called()
+            control.click.assert_not_called()
+
+    def test_search_retries_once_only_for_same_resized_client(self):
+        # 목적: 같은 프로세스·창의 실제 크기 변경이면 검색만 재개하되 새 프로세스에는 재시도 금지.
+        # 방법: 기존 창 크기 오류, 안정된 새 geometry, 다른 PID 경우를 주입.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        original=Shell(42,9,"10","카카오톡",400,640)
+        resized=Shell(42,9,"10","카카오톡",408,674)
+        other=Shell(42,10,"11","카카오톡",408,674)
+        for candidate,allowed in ((resized,True),(other,False)):
+            with self.subTest(allowed=allowed),patch.object(h,"_main_shell",return_value=original),patch.object(h,"shell_identity",return_value=candidate),patch.object(h,"_geometry",return_value=(0,0,408,674)),patch.object(h.time,"sleep"),patch.object(room,"_prepare_search_once",side_effect=[NamedChatError("hybrid_window_geometry_changed"),(resized,{},True)]) as once:
+                if allowed:
+                    self.assertEqual(room.prepare_search("합성방",authorize=Mock())[0],resized)
+                    self.assertEqual([call.args[0] for call in once.call_args_list],[original,resized])
+                else:
+                    with self.assertRaisesRegex(NamedChatError,"hybrid_window_geometry_changed"):
+                        room.prepare_search("합성방",authorize=Mock())
+                    once.assert_called_once()
+
+    def test_shifted_toolbar_can_use_verified_chat_shortcut(self):
+        # 목적: 창 비율에 따라 검색 아이콘 위치가 변해도 임의 좌표가 아닌 검증된 Ctrl+F만 사용.
+        # 방법: 일반 검색에서 아이콘 탐색 실패와 새 Edit 조회를 모의하고 단축키 한 번만 확인.
+        control,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=control,native=native)
+        shell=Shell(1,2,"3","카카오톡",408,674)
+        edit=[1,122,83,164,19,50004,1,1,0,0,48]
+        before=snapshot();after=snapshot(edit)
+        def target(data,action):
+            if action=="search_button":
+                raise h.nav.NavigationError("navigation_target_unverified")
+            return edit
+        with patch.object(h,"_main_shell",return_value=shell),patch.object(room,"_observe",side_effect=[before,after,after]),patch.object(room,"_guard_shell"),patch.object(room,"_click_main"),patch.object(h.nav,"_header",return_value=True),patch.object(h.nav,"_refresh_logical_chat",return_value=(before,True)),patch.object(h.nav,"_search_edit",side_effect=lambda data:bool(data["rows"])),patch.object(h.nav,"target",side_effect=target),patch.object(h,"temporary_clipboard",return_value=nullcontext()),patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+            self.assertTrue(room.prepare_search("합성방",authorize=Mock())[2])
+            native.shortcut.assert_called_once_with(shell)
+            self.assertEqual([c.args[0] for c in control.press.call_args_list],["ctrl+a","ctrl+v"])
+
+    def test_rebind_only_fresh_current_edit_after_move(self):
+        # 목적: 이동 후 검증된 새 Edit가 있는 경우만 메시지 크롭 재검증. 미노출 시 기존 좌표 사용 금지.
+        # 방법: 새 창 위치에 현재 Edit가 1개 또는 0개인 경우를 모의.
+        old=self._prior_composer()
+        fresh=[1,10,510,350,90,50004,1,1,0,0,48|1024]
+        data,row,_=self._inspect_composer([fresh],fallback=old,native=(2,0,400,640),allow_rebind=True)
+        self.assertTrue(data["geometry_rebound"])
+        self.assertEqual(row,fresh)
+        self.assertFalse(data.get("prior_geometry",False))
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([],fallback=old,native=(2,0,400,640),allow_rebind=True)
+
+    def test_composer_move_after_review_prevents_click(self):
+        # 목적: 입력/전송 직전 창 이동을 검출하고 클릭·Enter를 막는다.
+        # 방법: 같은 제목/프로세스지만 새 X 좌표를 반환시켜 위치 검증만 실패하도록 한다.
+        control=Mock();room=h.HybridRoom(desktop=control,native=Mock())
+        focus=Focus(42,42,"합성방",9,"10")
+        data,row,img=self._prior_composer()
+        control.window_geometry.return_value={"width":400,"height":640}
+        with patch.object(room,"_guard_room"),patch.object(h,"_geometry",return_value=(20,0,400,640)),patch.object(h,"_run") as run:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_window_geometry_changed"):
+                room._click_composer(focus,data,row,img,Mock())
+            run.assert_not_called();control.click.assert_not_called();control.press.assert_not_called()

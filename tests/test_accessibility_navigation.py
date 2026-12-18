@@ -173,3 +173,16 @@ class NavigationTests(unittest.TestCase):
             call.assert_not_called()
             self.assertEqual(client.post(path,headers=headers,json={"action":"chat_tab"}).status_code,200)
             call.assert_called_once()
+
+    def test_scaled_window_uses_actual_header_search_and_list_regions(self):
+        # 목적: 창 이동 및 가로/세로 크기 변경은 상대 요소의 의미와 소유권을 유지해야 한다.
+        # 방법: 408x674와 더 넓은 580x790에 고정폭 사이드바와 내려간 검색 UIA 행을 제공.
+        from app.hybrid_room import candidate_result_rows
+        for width,height in ((408,674),(580,790)):
+            header=[1,68,30,182,48,50018,0,1,1,0,48]
+            edit=[2,124,106,width-200,25,50004,0,1,0,0,48]
+            candidate=[3,82,145,width-96,70,50007,0,1,5,0,48|8192]
+            data={"bounds":[0,0,width,height],"rows":[header,edit,candidate]}
+            self.assertTrue(nav._header(data))
+            self.assertEqual(nav.target(data,"query_self"),edit)
+            self.assertEqual(candidate_result_rows(data),[candidate])

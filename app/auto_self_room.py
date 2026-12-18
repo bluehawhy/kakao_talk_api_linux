@@ -135,7 +135,7 @@ def _pointer_path():
     raise AutoSelfError("self_chat_tab_unverified")
 
 
-def _main_shell():
+def _main_shell(*,adaptive=False):
     cutoff = time.monotonic() + 2.2
     candidates=[]
     for xid in _client_ids(cutoff):
@@ -147,7 +147,12 @@ def _main_shell():
     if len(candidates)!=1:
         raise AutoSelfError("self_chat_window_unverified")
     shell,=candidates
-    if not (300<=shell.width<=500 and 460<=shell.height<=900):
+    # Actual geometry is verified again for every input. Permit a resized
+    # Kakao pane inside the virtual desktop, not only the original 400x640.
+    legal=(300<=shell.width<=1600 and 460<=shell.height<=1600
+           and .25<=shell.width/shell.height<=2.5) if adaptive else (
+           300<=shell.width<=500 and 460<=shell.height<=900)
+    if not legal:
         raise AutoSelfError("self_chat_window_unverified")
     return shell
 

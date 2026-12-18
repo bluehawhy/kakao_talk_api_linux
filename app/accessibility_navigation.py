@@ -30,22 +30,46 @@ def _hit(row):
     return (flags & 48) == 48 and (not flags & 1 or (flags & 6)==6)
 
 
+def _layout(data):
+    # Kakao controls have a fixed logical minimum size, while the list pane
+    # grows with the window. Expand bounded relative bands on resize instead
+    # of scaling the input coordinates (always take those from UIA).
+    _,_,width,height=data["bounds"]
+    return (width,height,min(width/7,68),max(76,min(112,height*.125)),
+            max(108,min(156,height*.18)))
+
+
+def _header_rows(data):
+    width,height,rail,top,_=_layout(data)
+    return [r for r in data["rows"] if r[7] and r[8]==1 and _hit(r)
+            and r[5] in {50018,50019,50020,50025,50033,50034,50035}
+            and rail<=r[1]<width*3/5 and 0<=r[2]<top
+            and r[4]<=max(48,min(68,height*.08))]
+
+
 def _header(data):
-    width=data["bounds"][2]
-    return any(r[7] and r[8]==1 and _hit(r) and r[5] in {50018,50019,50020,50025,50033,50034,50035}
-               and width/7<=r[1]<width*3/5 and 0<=r[2]<76 and r[4]<=48
-               for r in data["rows"])
+    return bool(_header_rows(data))
 
 
 def visually_chat(data):
     """Verify only the public rendered heading, not OCR-based target selection."""
     x,y,w,h=data["bounds"]
     image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
+    # The actual heading control maintains its own geometry when the pane
+    # grows. Crop the smallest owned heading first, rather than assuming the
+    # title moves proportionally with the width of the entire window.
+    rows=sorted(_header_rows(data),key=lambda r:r[3]*r[4])
+    for row in rows[:3]:
+        a,b,rw,rh=row[1:5]
+        label,_=AutoSelfRoom._search_label(Frame(image,x,y),
+            (max(0,a-2),max(0,b-2),min(w,a+rw+2),min(h,b+rh+2)))
+        if label.strip("▼▾▸▿▴-–")=="채팅":
+            return True
     heading=AutoSelfRoom.header(Frame(image,x,y))
     return bool(heading and heading[0]=="채팅")
 
 
-def _refresh_logical_chat(data,shell,authorize,control):
+def _refresh_logical_chat(data,shell,authorize,control,*,observer=None):
     # A stale Friends surface may coexist with a valid Chats UIA tree in Wine.
     # Repaint once, never click the tab a second time and never assume success.
     if not _header(data):
@@ -55,14 +79,14 @@ def _refresh_logical_chat(data,shell,authorize,control):
     print("KAKAO_UIA_NAVIGATION repaint: logical_chat_render_mismatch",flush=True)
     authorize()
     AutoSelfRoom(desktop=control).repaint(shell)
-    refreshed=_observe(authorize,control)
+    refreshed=observer() if observer is not None else _observe(authorize,control)
     return refreshed,_header(refreshed) and visually_chat(refreshed)
 
 
 def _search_edits(data):
-    width=data["bounds"][2]
-    return [r for r in data["rows"] if r[5]==50004 and r[7] and _hit(r) and r[1]>=width/7
-            and 25<=r[2]<=108 and r[4]<=100 and r[3]>=width/8]
+    width,height,rail,top,search_top=_layout(data)
+    return [r for r in data["rows"] if r[5]==50004 and r[7] and _hit(r) and r[1]>=rail
+            and 25<=r[2]<=search_top and r[4]<=max(100,min(130,height*.16)) and r[3]>=min(width/8,120)]
 
 
 def _search_edit(data):
@@ -113,9 +137,9 @@ def _search_group(data, *, visual=True):
     # On the real Chats header the right-aligned toolbar exposes three same
     # size Button siblings. The first is the verified magnifying glass.
     # No row ID or absolute coordinates are reused from the inspection.
-    width=data["bounds"][2]
+    width,height,rail,top,_=_layout(data)
     candidates=sorted([r for r in data["rows"] if r[7] and _hit(r) and r[5]==50000
-                       and r[1]>=width/2 and 26<=r[2]<70 and 24<=r[3]<=48
+                       and r[1]>=width/2 and 26<=r[2]<top and 24<=r[3]<=max(48,min(64,height*.08))
                        and abs(r[3]-r[4])<=2],key=lambda row:row[1])
     if len(candidates)!=3:
         return []
@@ -129,15 +153,15 @@ def _search_group(data, *, visual=True):
 
 
 def target(data, action, *, visual=True):
-    width=data["bounds"][2]
+    width,height,rail,top,_=_layout(data)
     if action=="chat_tab":
         rows=[r for r in data["rows"] if r[7] and r[8]==1 and r[5]==50019 and
-              r[1]<width/7 and 0<=r[2]<145 and r[3]<=width/3]
+              r[1]<rail and 0<=r[2]<max(145,min(200,height*.23)) and r[3]<=width/3]
     elif action=="search_button":
         if not _header(data):
             raise NavigationError("chat_view_unverified")
         rows=[r for r in data["rows"] if r[7] and r[8]==2 and r[5]==50000 and
-              r[1]>=width/7 and 26<=r[2]<76 and 12<=r[3]<=width/3]
+              r[1]>=rail and 26<=r[2]<top and 12<=r[3]<=width/3]
         if not rows:
             rows=_search_group(data,visual=visual)
     elif action=="query_self":
