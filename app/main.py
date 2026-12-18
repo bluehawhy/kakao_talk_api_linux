@@ -1350,6 +1350,39 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)
 
 
+class UiaSearchCountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: StrictStr = Field(min_length=1,max_length=32)
+
+
+@app.post("/v1/desktop/chat-send/search-count")
+def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | None = Header(default=None)):
+    """Search only: no selection, opening, message composition, or dispatch."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    if not body.query.isprintable() or not body.query.strip():
+        return JSONResponse({"detail":{"code":"invalid_search_query"}},status_code=422,headers=NO_STORE)
+    try:
+        with desktop_transaction(timeout=5):
+            hybrid=_web_chat_send.hybrid
+            _,data,query_verified=hybrid.prepare_search(body.query,authorize=auth,strict=True)
+            auth()
+            # Count only the accessible list/data items; a virtualized list may
+            # expose fewer than the complete result set. Do not select rows.
+            width=data["bounds"][2]
+            candidates=[r for r in data["rows"] if r[5] in {50007,50029}
+                        and r[1]>=width/7 and r[2]>=110 and r[3]>=width/3 and r[4]<=110]
+            count=sum(bool(uia_navigation._hit(r) and r[8] in {4,5}) for r in candidates)
+            snapshot={k:data[k] for k in ("bounds","total","rows")}
+            print("KAKAO_UIA_SEARCH_COUNT", {"rows":count,"candidate_rows":len(candidates),
+                  "query_uia_verified":query_verified},flush=True)
+            return JSONResponse({"count":count,"candidate_rows":len(candidates),
+                                 "query_uia_verified":query_verified,"tree":snapshot},headers=NO_STORE)
+    except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
 _uia_self=HybridSelf()
 
 
