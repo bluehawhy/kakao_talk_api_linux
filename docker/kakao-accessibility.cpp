@@ -465,6 +465,39 @@ static bool self_prefix(BSTR value,const wchar_t *expected,bool &badge) {
     return true;
 }
 
+// Read MSAA at the UIA element's actual center only when the native role,
+// rectangle, window root and process all agree. No input or raw text output.
+static String msaa_read_at(const Client &c,const RECT &r,bool list_item) {
+    POINT p{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    HWND hit=WindowFromPoint(p); DWORD pid=0;
+    if(!c.guard() || !hit || GetAncestor(hit,GA_ROOT)!=c.hwnd ||
+       !GetWindowThreadProcessId(hit,&pid) || pid!=c.pid) return {};
+    IAccessible *raw=nullptr; VARIANT child,role,state;
+    VariantInit(&child); VariantInit(&role); VariantInit(&state);
+    if(FAILED(AccessibleObjectFromPoint(p,&raw,&child)) || !raw) {
+        if(raw) raw->Release();
+        VariantClear(&child); return {};
+    }
+    Ptr<IAccessible> acc(raw);
+    LONG x=0,y=0,w=0,h=0;
+    bool ok=SUCCEEDED(acc->get_accRole(child,&role)) && V_VT(&role)==VT_I4 &&
+        (list_item?V_I4(&role)==ROLE_SYSTEM_LISTITEM:V_I4(&role)==ROLE_SYSTEM_TEXT) &&
+        SUCCEEDED(acc->get_accState(child,&state)) && V_VT(&state)==VT_I4 &&
+        !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE)) &&
+        (list_item || !(V_I4(&state)&STATE_SYSTEM_READONLY)) &&
+        SUCCEEDED(acc->accLocation(&x,&y,&w,&h,child)) && w>0 && h>0 &&
+        x>=r.left-5 && y>=r.top-5 && x+w<=r.right+5 && y+h<=r.bottom+5 &&
+        p.x>=x && p.x<x+w && p.y>=y && p.y<y+h && c.guard();
+    BSTR value=nullptr;
+    if(ok) {
+        HRESULT hr=list_item?acc->get_accName(child,&value):acc->get_accValue(child,&value);
+        if(FAILED(hr)) { SysFreeString(value); value=nullptr; }
+    }
+    VariantClear(&state); VariantClear(&role); VariantClear(&child);
+    if(!c.guard()) { SysFreeString(value); return {}; }
+    return String(value);
+}
+
 // Diagnostic-only: export geometry even when ownership is unverified.
 // No private labels, values, handles or raw process IDs leave this helper.
 // IDs are indices in this snapshot, never durable selectors or action targets.
@@ -503,6 +536,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             self_badge=combined_match||prefixed==1||count(badges.get())==1;
             self_candidate=same(name.get(),self_name)||combined_match||exact==1||prefixed==1||
                            self_prefix(name.get(),self_name,self_badge);
+            if(!self_candidate && exact<=1 && prefixed<=1) {
+                auto msaa=msaa_read_at(c,r,true);
+                self_candidate=same(msaa.get(),self_name)||same(msaa.get(),combined)||
+                    self_prefix(msaa.get(),self_name,self_badge);
+            }
             // Even a visible self row is not usable if subtree labels conflict.
             if(exact>1||prefixed>1) self_candidate=false;
             // The Wine list item can expose a composite preview instead of any
@@ -557,6 +595,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 // Only report empty/nonempty, never the value itself. Ignore
                 // provider defaults so unsupported is never mistaken for empty.
                 auto actual_value=accessible_value(e.get());
+                if(!actual_value) actual_value=msaa_read_at(c,r,false);
                 if(actual_value) {
                     flags|=SysStringLen(actual_value.get())?1024:512;
                     const wchar_t *expected=room?expected_text:self_name;
