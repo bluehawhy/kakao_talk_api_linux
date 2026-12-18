@@ -10,6 +10,7 @@ import base64
 import time
 from io import BytesIO
 import unicodedata
+import os
 
 from PIL import ImageChops
 
@@ -34,11 +35,32 @@ def _norm(value):
     return unicodedata.normalize("NFC", value)
 
 
+def _ocr_names(image, rect):
+    reads=set()
+    for mode,lang in ((7,"kor+eng"),(7,"kor"),(6,"kor+eng")):
+        rows=[r for r in _ocr(image,rect,psm=mode,language=lang,seconds=3.0) if r]
+        if len(rows)==1 and min(w.confidence for w in rows[0])>=55:
+            reads.add(_norm(" ".join(w.text for w in sorted(rows[0],key=lambda w:w.x))))
+    return reads
+
+def _name_match(observed, expected, *, self_badge=False):
+    expected=_norm(expected)
+    candidates={observed}
+    # OCR splits Hangul/punctuation into artificial words. For a name with
+    # no spaces, tolerate only spacing, never letter or punctuation changes.
+    if not any(c.isspace() for c in expected):
+        candidates.add("".join(observed.split()))
+    if self_badge and observed.startswith("나 "):
+        candidates.add(observed[2:])
+        if not any(c.isspace() for c in expected):
+            candidates.add("".join(observed[2:].split()))
+    return expected in candidates
+
 def _exact_ocr(image, rect, expected, *, self_badge=False):
     """Read only this accessible element. Never use OCR coordinates for input."""
     expected = _norm(expected)
-    for mode in (7, 6, 11):
-        rows = [row for row in _ocr(image, rect, psm=mode) if row]
+    for mode,lang in ((7,"kor+eng"),(7,"kor"),(6,"kor+eng"),(11,"kor+eng")):
+        rows = [row for row in _ocr(image, rect, psm=mode, language=lang, seconds=3.0) if row]
         if not rows or min(word.confidence for row in rows for word in row) < 55:
             continue
         lines = [" ".join(w.text for w in sorted(row, key=lambda w: w.x)) for row in rows]
@@ -64,25 +86,43 @@ def _same_pixels(first, second):
     return delta is None or (delta[2]-delta[0]<=3 and 6<=delta[3]-delta[1]<=32)
 
 
-def _row(data, name):
-    # Uniqueness uses all structural rows, not just successfully read labels.
+def result_rows(data):
     width=data["bounds"][2]
     rows=[r for r in data["rows"] if r[5] in {50007,50029}
           and r[1]>=width/7 and r[2]>=110 and r[3]>=width/3 and r[4]<=110]
-    if len(rows)!=1:
-        _reject("room_ambiguous" if rows else "hybrid_result_unverified")
-    row=rows[0]
-    if not nav._hit(row) or row[8] not in {4,5}:
+    if not rows or len(rows)>12 or any(not nav._hit(r) or r[8] not in {4,5} for r in rows):
         _reject("hybrid_result_unverified")
+    return rows
+
+
+def title_rect(row):
     x,y,right,bottom=_rect(row)
-    # The title occupies the upper part of one ListItem (the lower line is
-    # the preview). Read that area only, not a private message preview.
+    # Exclude avatar, message preview and right-aligned time/unread badge.
+    return (x+min(45,(right-x)//5), y+4,
+            right-min(55,(right-x)//6), min(bottom,y+max(30,(bottom-y)//2)))
+
+
+def _row(data, name):
+    rows=result_rows(data)
     img=_image(data)
-    title=(x+min(45,(right-x)//5),y,right,min(bottom,y+max(26,(bottom-y)//2)))
-    exact = bool(row[10]&2048)
-    if not exact and not _exact_ocr(img,title,name,self_badge=True):
+    matched=[]
+    unresolved=False
+    print("KAKAO_HYBRID result_rows",len(rows),"uia_exact",sum(bool(r[10]&2048) for r in rows),flush=True)
+    for row in rows:
+        exact=bool(row[10]&2048)
+        if exact:
+            matched.append(row)
+            continue
+        reads=_ocr_names(img,title_rect(row))
+        if not reads:
+            unresolved=True
+        elif any(_name_match(read,name,self_badge=True) for read in reads):
+            matched.append(row)
+    if len(matched)>1:
+        _reject("room_ambiguous")
+    if len(matched)!=1 or unresolved:
         _reject("hybrid_result_unverified")
-    return row
+    return matched[0]
 
 
 class HybridRoom:
@@ -115,7 +155,7 @@ class HybridRoom:
         self.desktop.click(x+a+w//2,y+b+h//2)
         self._guard_shell(shell)
 
-    def open(self,name,*,authorize):
+    def prepare_search(self,name,*,authorize):
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
             shell=_main_shell()
@@ -163,10 +203,23 @@ class HybridRoom:
             data=self._observe(authorize,name)
             if not nav._header(data) or not nav._search_edit(data):
                 _reject("hybrid_control_unverified")
-            if not copied and not _exact_ocr(_image(data),_rect(nav.target(data,"query_self")),name):
-                _reject("hybrid_query_unverified")
+            query_uia=bool(nav.target(data,"query_self")[10]&16384)
+            search_reads=set() if query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
+            query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
+            print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
+        return shell,data,query_verified
+
+    def open(self,name,*,authorize):
+        shell,data,query_verified=self.prepare_search(name,authorize=authorize)
+        # The search string is a filter, not the identity. If OCR cannot
+        # read it, independently verified unique result+native title suffices.
+        row=_row(data,name)
+        return self.select_open(shell,data,row,name,authorize=authorize)
+
+    def select_open(self,shell,data,row,name,*,authorize):
         with phase(Phase.SELECT_ROOM):
-            row=_row(data,name)
+            if row not in result_rows(data):
+                _reject("hybrid_result_unverified")
             # No pre-existing same-title window is treated as proof of identity.
             # If already open, fail closed; use the search result on a fresh room.
             try:
@@ -205,13 +258,14 @@ class HybridRoom:
             _reject("hybrid_window_unverified")
         assert_unique_room(focus.title,focus)
 
-    def _snapshot_room(self,focus,authorize):
+    def _snapshot_room(self,focus,authorize,expected_text=None):
         self._guard_room(focus,authorize)
         geo=self.desktop.window_geometry(focus.window)
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
         g1=_geometry(shell)
         before=self.desktop.screenshot_png()
-        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16))
+        args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
+        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16))
         rect=data["bounds"]
         if any(abs(a-b)>16 for a,b in zip(rect,g1)) or _geometry(shell)!=g1:
             _reject("hybrid_window_unverified")
@@ -258,9 +312,12 @@ class HybridRoom:
         self._repaint(focus,authorize)
 
     def verify(self,focus,text,*,authorize):
-        data,row,image=self._snapshot_room(focus,authorize)
+        data,row,image=self._snapshot_room(focus,authorize,text)
         if row[10]&512:
             _reject("hybrid_draft_unverified")
+        if row[10]&16384:
+            print("KAKAO_HYBRID draft_uia_exact",flush=True)
+            return data,row,image
         # Exact clipboard readback is preferred. OCR independently proves the
         # actual rendered composer when Wine offers no text readback.
         self._click_composer(focus,data,row,image,authorize)

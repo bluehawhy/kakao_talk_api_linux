@@ -440,7 +440,7 @@ static bool self_prefix(BSTR value,const wchar_t *expected,bool &badge) {
 // Diagnostic-only: export geometry even when ownership is unverified.
 // No private labels, values, handles or raw process IDs leave this helper.
 // IDs are indices in this snapshot, never durable selectors or action targets.
-static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false) {
+static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,const wchar_t *expected_text=nullptr) {
     auto controls=all_controls(c);
     int n=count(controls.get());
     if(n<0) return 31;
@@ -483,7 +483,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             // the stable screenshot before accepting its one-use ticket.
             structural_self=!self_candidate && exact<=1 && prefixed<=1;
         }
-        bool nav=top_edit || self_candidate || structural_self || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
+        // Read-only evidence of chat contents; do not expose actual private values.
+        bool chat_value=room && expected_text && y>=76 && y+h<=height*65/100 &&
+                        (type==UIA_TextControlTypeId || type==UIA_ListItemControlTypeId ||
+                         type==UIA_DataItemControlTypeId || type==UIA_DocumentControlTypeId);
+        bool nav=top_edit || chat_value || self_candidate || structural_self || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
         int label=0, supported=0, flags=0;
         UIA_HWND native=nullptr;
         DWORD actual=0;
@@ -503,6 +507,19 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             } else if(structural_self) {
                 label=5;
                 flags|=8192;
+            } else if(chat_value) {
+                auto name=accessible_name(e.get());
+                if(name && SysStringLen(name.get())) {
+                    flags|=32768;
+                    if(same(name.get(),expected_text)) flags|=16384;
+                }
+                VARIANT v; VariantInit(&v);
+                if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&v)) &&
+                   V_VT(&v)==VT_BSTR && V_BSTR(&v) && SysStringLen(V_BSTR(&v))) {
+                    flags|=32768;
+                    if(same(V_BSTR(&v),expected_text)) flags|=16384;
+                }
+                VariantClear(&v);
             } else if(!top_edit) {
                 auto name=accessible_name(e.get());
                 label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
@@ -513,7 +530,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 // provider defaults so unsupported is never mistaken for empty.
                 VARIANT v; VariantInit(&v);
                 if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&v)) &&
-                   V_VT(&v)==VT_BSTR) flags|=SysStringLen(V_BSTR(&v))?1024:512;
+                   V_VT(&v)==VT_BSTR) {
+                    flags|=SysStringLen(V_BSTR(&v))?1024:512;
+                    const wchar_t *expected=room?expected_text:self_name;
+                    if(expected && same(V_BSTR(&v),expected)) flags|=16384;
+                }
                 VariantClear(&v);
             }
             POINT point{r.left+w/2,r.top+h/2};
@@ -618,12 +639,13 @@ static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
     return {};
 }
 
-static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
+static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
+    if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
         auto button=chat_zone(c,1);
@@ -670,18 +692,21 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
 }
 
 int wmain(int argc,wchar_t **argv) {
-    if(argc!=3 || !*argv[2]) return 30;
+    if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
+    bool message_mode=!wcscmp(mode,L"inspect_message");
+    if(message_mode!=(argc==4)) return 30;
+    if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     // Generic names are permitted only for read-only observations. The Python
     // caller verifies the allowlist and owns all input and send actions.
-    bool generic=!wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room");
+    bool generic=!wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room");
+    bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
@@ -697,7 +722,7 @@ int wmain(int argc,wchar_t **argv) {
         IUIAutomationElement *root=nullptr;
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
-            result=act(c,mode,argv[2]);
+            result=act(c,mode,argv[2],message_mode?argv[3]:nullptr);
         }
     }
     c.root.reset();

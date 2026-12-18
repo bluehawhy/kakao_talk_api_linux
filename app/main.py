@@ -40,6 +40,7 @@ from app.internal_self_test import SendUnconfirmed
 from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
+from app.hybrid_review import HybridReview
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.installer_diagnostics import installer_log
@@ -1385,6 +1386,41 @@ def hybrid_self_test(body: HybridSelfRequest, authorization: str | None = Header
             code="self_operation_unavailable"
         print("KAKAO_UIA_SELF rejected",body.action,code,flush=True)
         return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
+
+
+_hybrid_review=HybridReview(_web_chat_send)
+
+
+class HybridReviewRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    action: Literal["start","open","draft","send"]
+    request_id: UUID4 | None = None
+    name: StrictStr | None = Field(default=None,min_length=1,max_length=120)
+    text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
+    ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
+    index: int | None = Field(default=None,ge=0,le=11)
+
+
+@app.post("/v1/desktop/chat-send/review")
+def review_hybrid_named_chat(body: HybridReviewRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        if body.action=="start" and body.request_id and body.name and body.text and not body.ticket:
+            result=_hybrid_review.start(authorization,str(body.request_id),body.name,body.text,auth)
+        elif body.action=="open" and body.ticket and body.index is not None:
+            result=_hybrid_review.open(authorization,body.ticket,body.index,auth)
+        elif body.action=="draft" and body.ticket:
+            result=_hybrid_review.draft(authorization,body.ticket,auth)
+        elif body.action=="send" and body.ticket:
+            result=_hybrid_review.send(authorization,body.ticket,auth)
+        else:
+            raise NamedChatError("invalid_chat_request",422)
+        print("KAKAO_HYBRID_REVIEW",body.action,result.get("state"),flush=True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
 
 
 @app.get("/v1/desktop/chat-send/{request_id}")

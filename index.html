@@ -210,10 +210,20 @@
         <label>채팅방 <input id="web-chat-send-room" name="room" maxlength="120" autocomplete="off" required disabled></label>
         <label>메시지 <input id="web-chat-send-text" name="message" maxlength="512" autocomplete="off" required disabled></label>
         <button id="web-chat-send-button" type="submit" disabled>전송</button>
+        <button id="web-chat-review-button" type="button" disabled>단계별 검증 전송</button>
         <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
       </form>
-      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 등록된 방 이름과 서버 검색 결과가 일치해야 전송합니다.</p>
+      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 허용된 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
+      <dialog id="web-chat-review-dialog" aria-label="채팅방 공통 전송 검증" class="capture-dialog">
+        <div class="capture-head"><strong>채팅방 공통 전송 검증</strong>
+          <button id="web-chat-review-close" type="button">닫기</button></div>
+        <p id="web-chat-review-prompt"></p>
+        <div id="web-chat-review-target"></div>
+        <div id="web-chat-review-images"></div>
+        <button id="web-chat-review-confirm" type="button" hidden disabled>확인</button>
+        <p id="web-chat-review-status" role="status"></p>
+      </dialog>
     </section>
     <section class="card tools" aria-labelledby="api-self-status-title">
       <div class="tools-header">
@@ -1503,6 +1513,7 @@
       const el = (id) => document.getElementById("web-chat-send-" + id);
       const form = el("form"), room = el("room"), body = el("text"), send = el("button"),
             check = el("status-button"), line = el("status");
+      const review = document.getElementById("web-chat-review-button");
       const key = "kakao-web-send-pending-v1";
       const get = () => { try { return sessionStorage.getItem(key); } catch { return null; } };
       let request = get(), busy = false, version = 0;
@@ -1511,7 +1522,7 @@
         try { if (v) sessionStorage.setItem(key,v); else sessionStorage.removeItem(key); } catch {}
       };
       const sync = () => {
-        room.disabled = body.disabled = send.disabled = !token || busy || !!request;
+        room.disabled = body.disabled = send.disabled = review.disabled = !token || busy || !!request;
         check.hidden = !request;
         check.disabled = !token || busy;
       };
@@ -1583,6 +1594,84 @@
           else line.textContent="결과가 불확실해요. 다시 보내지 말고 전송 결과를 조회해 주세요.";
         } finally { if(attempt===version){busy=false;sync();} }
       });
+
+      const rv = id => document.getElementById("web-chat-review-" + id);
+      const dialog = rv("dialog"), prompt = rv("prompt"), target = rv("target"),
+            images = rv("images"), confirm = rv("confirm"), status = rv("status");
+      let activeReview = null;
+      const showImage = (value, alt) => {
+        if (typeof value !== "string" || !/^[A-Za-z0-9+/=]+$/.test(value)) throw Error("invalid image");
+        const img = document.createElement("img");
+        img.src = "data:image/png;base64," + value;
+        img.alt = alt;
+        img.style.cssText = "display:block;max-width:100%;margin:8px auto;image-rendering:auto";
+        images.append(img);
+      };
+      const reviewStep = async (action, extra = {}) => {
+        if (!activeReview || busy || !token) return;
+        busy = true; sync(); confirm.disabled = true;
+        status.textContent = "서버에서 검증 중…";
+        images.querySelectorAll("button").forEach(b=>b.disabled=true);
+        const state=activeReview;
+        try {
+          const args = action === "start" ? {action,request_id:state.id,name:state.name,text:state.text} :
+            {action,ticket:state.ticket,...extra};
+          const data = await api("/v1/desktop/chat-send/review", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(args)});
+          if(activeReview!==state)return;
+          images.replaceChildren(); status.textContent=""; confirm.hidden=true;
+          state.ticket=data.ticket;
+          if(data.state==="review_room"){
+            prompt.textContent="검색어와 정확히 같은 방 이름을 확인하세요. 같은 이름이 두 개이거나 하나라도 구분할 수 없으면 닫으세요.";
+            showImage(data.query_png,"실제 입력된 채팅방 검색어");
+            for(const candidate of data.candidates){
+              showImage(candidate.png,"검색 결과 후보 "+(candidate.index+1)+" 제목");
+              const evidence=document.createElement("p");evidence.textContent=candidate.uia_exact?"접근성 이름 정확히 일치":"접근성 이름 미확인";images.append(evidence);
+              const b=document.createElement("button");
+              b.type="button";b.textContent="후보 "+(candidate.index+1)+" 확인 후 열기";
+              b.addEventListener("click",()=>reviewStep("open",{index:candidate.index}));
+              images.append(b);
+            }
+          } else if(data.state==="review_empty"){
+            prompt.textContent="정확한 채팅방의 메시지 입력칸이 비어 있는지 확인하세요.";
+            showImage(data.composer_png,"실제 빈 입력칸");confirm.hidden=false;
+            confirm.textContent="빈 입력칸 확인 후 입력";confirm.onclick=()=>reviewStep("draft");
+          } else if(data.state==="review_draft"){
+            prompt.textContent="아래 표시된 입력 내용이 요청 문구와 정확히 동일한지 확인하세요.";
+            showImage(data.composer_png,"실제 입력된 메시지");
+            status.textContent=(data.uia_exact?"접근성 본문 정확히 일치":"접근성 본문 미확인")+" · 말풍선 영역 읽기 가능 요소 "+(data.chat_values||0)+"개";confirm.hidden=false;
+            confirm.textContent="정확한 메시지 확인 후 한 번 전송";confirm.onclick=()=>reviewStep("send");
+          } else {
+            confirmation(data);
+            status.textContent=line.textContent;activeReview=null;
+            if(data.state==="dispatched_unconfirmed")prompt.textContent="전송 키를 한 번 실행했습니다. 실제 말풍선을 확인해 주세요.";
+          }
+        } catch(error){
+          if(activeReview!==state)return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return}
+          status.textContent="검증 중단: "+(error.code||"결과 미확인");
+          // The server records every start; never silently re-send an uncertain final action.
+          if(action!=="send" && error.code && error.code!=="request_not_found")remember(null);
+          activeReview=null;
+        } finally {busy=false;sync();confirm.disabled=false}
+      };
+      review.addEventListener("click",()=>{
+        if(!token||busy||request||!form.reportValidity())return;
+        const name=room.value,text=body.value;
+        if(!name.trim()||name.trim()!==name||!text.trim())return;
+        const id=crypto.randomUUID();
+        activeReview={id,name,text,ticket:null};remember(id);
+        target.textContent="대상: "+name+" / 메시지: "+text;
+        prompt.textContent="공통 접근성 검색";
+        images.replaceChildren();confirm.hidden=true;status.textContent="";
+        dialog.showModal();
+        reviewStep("start");
+      });
+      rv("close").addEventListener("click",()=>{
+        if(busy)return;
+        if(activeReview){activeReview=null;remember(null)}
+        dialog.close();sync();
+      });
+      dialog.addEventListener("cancel",event=>{event.preventDefault();rv("close").click()});
       check.addEventListener("click",async () => {
         if (!token || busy || !request) return;
         const attempt=++version;
