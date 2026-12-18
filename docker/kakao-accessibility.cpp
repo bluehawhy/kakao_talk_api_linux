@@ -477,9 +477,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                            self_prefix(name.get(),self_name,self_badge);
             // Even a visible self row is not usable if subtree labels conflict.
             if(exact>1||prefixed>1) self_candidate=false;
-            structural_self=!self_candidate && exact<=1 && prefixed<=1 &&
-                (!name||!SysStringLen(name.get())||same(name.get(),L"ListItem")||
-                 same(name.get(),L"목록 항목")||same(name.get(),L"채팅방"));
+            // The Wine list item can expose a composite preview instead of any
+            // room title. A structural-only row is never an automatic name
+            // match: the operator must see the exact self badge and name in
+            // the stable screenshot before accepting its one-use ticket.
+            structural_self=!self_candidate && exact<=1 && prefixed<=1;
         }
         bool nav=top_edit || self_candidate || structural_self || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
         int label=0, supported=0, flags=0;

@@ -142,7 +142,7 @@
       <form method="dialog"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
       <p>번호는 이 화면에서만 유효한 진단 번호입니다. 초록은 소유권 확인, 주황은 미확인 후보입니다. 행을 선택하면 해당 영역만 강조합니다.</p>
       <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button><button id="uia-inspect-confirm-empty" type="button" hidden>이 검색창이 빈 것을 확인하고 본인 방 입력</button>
-      <button id="uia-inspect-open" type="button" hidden>본인 방(나 표식) 확인하고 열기</button></div>
+      <button id="uia-inspect-open" type="button" hidden>본인 방(나 표식·이름) 확인하고 열기</button></div>
       <div id="uia-inspect-summary" role="status"></div>
       <div id="uia-inspect-frame" style="position:relative;width:min(100%,640px);margin:auto">
         <img id="uia-inspect-image" alt="접근성 요소 대조 화면" style="display:block;width:100%;height:auto">
@@ -790,7 +790,7 @@
       const confirmEmpty=el("confirm-empty"), openSelf=el("open");
       let openTicket=null;
       const types={50000:"버튼",50001:"달력",50002:"체크박스",50003:"콤보",50004:"입력",50005:"링크",50006:"이미지",50007:"목록 항목",50008:"목록",50009:"메뉴",50011:"메뉴 항목",50018:"탭",50019:"탭 항목",50020:"텍스트",50021:"도구 모음",50025:"사용자 정의",50026:"그룹",50029:"데이터 항목",50030:"문서",50032:"창",50033:"패널",50034:"헤더",50035:"헤더 항목"};
-      const labels=["없음","채팅","검색","기타","본인 방 이름 일치","이름 미제공 목록 행"];
+      const labels=["없음","채팅","검색","기타","본인 방 이름 일치","이름 시각 대조 필요"];
       const clean = () => {
         seq++; busy=false; snapshot=null; selected=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
         if(url) URL.revokeObjectURL(url);
