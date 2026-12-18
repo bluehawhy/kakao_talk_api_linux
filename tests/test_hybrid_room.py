@@ -48,7 +48,7 @@ class HybridRoomTests(unittest.TestCase):
     def test_duplicate_rows_even_if_only_one_exact_block(self):
         # 목적: 동명 또는 추가 후보를 자동 선택하지 않는다.
         # 방법: 두 행 중 하나만 정확한 UIA 제목일 때도 차단한다.
-        d=snapshot(row(flags=2048|48,label=4),row(2))
+        d=snapshot(row(flags=2048|65536|48,label=4),row(2))
         with patch.object(h,"_ocr_names",return_value={"합성방"}):
             with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):
                 h._row(d,"합성방")
@@ -56,14 +56,14 @@ class HybridRoomTests(unittest.TestCase):
     def test_exact_uia_supports_emoji_not_blind_ocr_guess(self):
         # 목적: OCR이 이모지를 못 읽어도 정확한 접근성 이름으로 검증 가능.
         # 방법: UIA에서 정확한 이름 flag가 반환된 경우에만 허용.
-        target=row(flags=2048|48,label=4)
+        target=row(flags=2048|65536|48,label=4)
         with patch.object(h,"_exact_ocr",return_value=False):
             self.assertEqual(h._row(snapshot(target),"합성🩷"),target)
 
     def test_distinct_participant_search_result_can_be_disambiguated(self):
         # 목적: 참여자 검색에서 다른 제목의 단체방은 정확한 대상과 구분한다.
         # 방법: 한 행만 접근성 제목 일치, 다른 행은 명백한 OCR 이름으로 구별한다.
-        target=row(flags=2048|48,label=4)
+        target=row(flags=2048|65536|48,label=4)
         with patch.object(h,"_ocr_names",return_value={"다른 단체방"}):
             self.assertEqual(h._row(snapshot(target,row(2)),"합성방"),target)
 
@@ -76,6 +76,20 @@ class HybridRoomTests(unittest.TestCase):
             with self.assertRaisesRegex(NamedChatError,"strict_uia_room_unverified"):
                 room.open_accessibility("합성방",authorize=Mock())
             ocr.assert_not_called();select.assert_not_called()
+
+    def test_prefix_candidate_is_not_exact_name(self):
+        # 목적/방법: 앞부분만 일치하는 기존 2048 플래그는 접근성 전용 전송 근거가 되지 않는다.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data=snapshot(row(flags=2048|48,label=4))
+        with patch.object(room,"prepare_search",return_value=(Mock(),data,False)),patch.object(room,"select_open") as select:
+            with self.assertRaisesRegex(NamedChatError,"strict_uia_room_unverified"):
+                room.open_accessibility("합성방",authorize=Mock())
+            select.assert_not_called()
+        # 기존 후보 플래그가 있어도 OCR의 공백/괄호/이모지가 다르면 자동 선택하지 않는다.
+        for actual in ("합성 방", "합성방(다른 이름)", "합성방🩷"):
+            with patch.object(h,"_ocr_names",return_value={actual}):
+                with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                    h._row(data,"합성방")
 
     def test_nonowned_row_never_selected(self):
         # 목적: 다른 창이 가린 위치를 클릭하지 않는다.
