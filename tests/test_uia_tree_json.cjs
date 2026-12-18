@@ -18,7 +18,7 @@ function fixture(response,clipboard=async value=>{}) {
   vm.runInNewContext(script,world);
   return {requests,copied,el:n=>get("uia-tree-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
-const tree={bounds:[1,2,400,600],total:3,rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
+const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
 test("authenticated viewer exposes all original UIA rows without image or tickets",async()=>{
   // 목적/방법: 기존 API를 조회하고 원형 숫자 배열을 모두 표시·복사하되 이미지와 전송 승인 토큰은 제외한다.
   const f=fixture(()=>({...tree,png:"private-png",visual_ticket:"ticket",self_open_ticket:"ticket"}));
