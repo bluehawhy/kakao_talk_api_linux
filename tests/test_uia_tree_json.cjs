@@ -1,0 +1,51 @@
+const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
+const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
+const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('document.getElementById("uia-tree-"'));
+class Node {
+  constructor(){this.events={};this.value="";this.open=false}
+  addEventListener(n,f){this.events[n]=f}
+  fire(n){return this.events[n]?.()}
+  showModal(){this.open=true}
+  close(){this.open=false;this.fire("close")}
+  focus(){this.focused=true}
+  select(){this.selected=true}
+}
+function fixture(response,clipboard=async value=>{}) {
+  const nodes={},get=n=>nodes[n]??=new Node(),requests=[],copied=[];
+  const world={window:new Node(),screenRefreshButton:new Node(),token:"",
+    document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
+    api:async path=>{requests.push(path);return response()},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
+  vm.runInNewContext(script,world);
+  return {requests,copied,el:n=>get("uia-tree-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+}
+const tree={bounds:[1,2,400,600],total:3,rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
+test("authenticated viewer exposes all original UIA rows without image or tickets",async()=>{
+  // 목적/방법: 기존 API를 조회하고 원형 숫자 배열을 모두 표시·복사하되 이미지와 전송 승인 토큰은 제외한다.
+  const f=fixture(()=>({...tree,png:"private-png",visual_ticket:"ticket",self_open_ticket:"ticket"}));
+  assert.equal(f.el("button").disabled,true);
+  await f.el("button").fire("click");assert.equal(f.requests.length,0);
+  f.session("token");await f.el("button").fire("click");
+  assert.deepEqual(f.requests,["/v1/desktop/screenshot?accessibility_overlay=true"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),tree);
+  assert.equal(f.el("dialog").open,true);
+  await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),tree);
+  f.el("dialog").close();assert.equal(f.el("json").value,"");assert.equal(f.el("copy").disabled,true);
+});
+test("logout or dialog closure invalidates outstanding snapshots",async()=>{
+  // 목적/방법: 세션 종료 또는 모달 닫기 후 늦게 도착한 응답에 원본 데이터가 남지 않도록 검증한다.
+  for (const action of ["logout","close"]) {
+    let resolve;const f=fixture(()=>new Promise(r=>resolve=r));f.session("token");
+    const pending=f.el("button").fire("click");
+    if(action==="logout")f.session("");else f.el("dialog").close();
+    resolve(tree);await pending;assert.equal(f.el("json").value,"");assert.equal(f.el("copy").disabled,true);
+  }
+});
+test("snapshot errors and clipboard restrictions fail safely",async()=>{
+  // 목적/방법: 조회 실패 시 복사 금지, 복사 권한 제한 시 직접 선택 복사를 안내한다.
+  const f=fixture(()=>{throw Object.assign(new Error("failed"),{code:"accessibility_window_changed"})});
+  f.session("token");await f.el("button").fire("click");
+  assert.match(f.el("status").textContent,/accessibility_window_changed/);assert.equal(f.el("copy").disabled,true);
+  const g=fixture(()=>tree,async()=>{throw Error("denied")});g.session("token");
+  await g.el("button").fire("click");await g.el("copy").fire("click");
+  assert.equal(g.el("json").selected,true);assert.match(g.el("status").textContent,/직접 복사/);
+});
