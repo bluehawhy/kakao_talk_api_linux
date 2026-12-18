@@ -71,6 +71,38 @@
     .empty { color:#9aa6bd; font-size:14px; padding:8px 0; }
     .notice { color:#cbd5e1; font-size:13px; min-height:20px; }
     .account-login input { flex-basis:180px; }
+    /* 전송·알림 중심으로 정리하고 저빈도 기능은 네이티브 details로 접는다. */
+    .fold > summary { display:flex; align-items:center; gap:12px; padding:16px; cursor:pointer; list-style:none; font-weight:700; }
+    .fold > summary::-webkit-details-marker { display:none; }
+    .fold > summary::after { content:"▾"; margin-left:auto; color:#a8b1c7; transition:transform .15s; }
+    .fold[open] > summary::after { transform:rotate(180deg); }
+    .fold > summary small { font-size:12px; color:#a8b1c7; font-weight:400; }
+    .fold > summary:focus-visible { outline:2px solid #60a5fa; outline-offset:-3px; border-radius:16px; }
+    .fold-content { border-top:1px solid #30394d; padding:12px; }
+    .fold-content > .card { margin:0 0 12px; border-radius:12px; box-shadow:none; }
+    .fold-content > .card:last-child { margin-bottom:0; }
+    .send-form { display:grid; grid-template-columns:minmax(160px,1fr) minmax(220px,2fr); gap:12px; margin-top:14px; align-items:end; }
+    .send-field { display:grid; gap:6px; color:#cbd5e1; font-size:14px; }
+    .send-field input { width:100%; min-width:0; }
+    .send-actions, .send-option, #web-chat-send-status-button { grid-column:1/-1; }
+    .send-option { color:#a8b1c7; font-size:13px; display:flex; align-items:center; gap:6px; }
+    #web-chat-send-button { background:#e7c54c; border-color:#e7c54c; color:#1b2028; font-weight:700; min-width:84px; }
+    #web-chat-send-button:enabled:hover { background:#f6d96f; }
+    #web-chat-send-status-button { justify-self:start; }
+    .diagnostic-controls { margin:12px 0; }
+    .notice-diagnostic { font-size:13px; color:#cbd5e1; margin:10px 0; }
+    .notice-diagnostic summary { cursor:pointer; padding:4px 0; }
+    .notice-diagnostic button { margin-top:6px; }
+    @media (max-width:620px) {
+      .send-form { grid-template-columns:minmax(0,1fr); gap:10px; }
+      .fold > summary { flex-wrap:wrap; gap:6px; }
+      .fold > summary small { flex-basis:100%; order:3; }
+      .control-row { flex-wrap:wrap; white-space:normal; overflow-x:visible; }
+      .control-row > input { flex:1 1 160px; width:auto; }
+      .control-row .row-status { white-space:normal; overflow:visible; }
+      .fold-content .controls > label { max-width:100%; }
+      .fold-content .controls input, .fold-content .controls select { max-width:100%; }
+    }
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
     @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
   </style>
@@ -78,7 +110,7 @@
 <body>
   <main>
     <header>
-      <div><h1>카카오톡 가상 데스크톱</h1><p class="subtitle">화면을 보고 OCR 텍스트와 버튼 위치를 확인합니다.</p></div>
+      <div><h1>카카오톡 가상 데스크톱</h1><p class="subtitle">서버에서 카카오톡 메시지를 전송하고 알림을 확인합니다.</p></div>
       <div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div>
     </header>
     <section class="card" id="login-card" aria-label="가상 데스크톱 연결">
@@ -89,13 +121,136 @@
         <button type="submit" id="viewer-login-button">연결</button>
       </form>
     </section>
-    <section class="card" aria-label="카카오톡 설치">
-      <div class="control-row">
-        <strong class="row-title">설치</strong>
-        <button id="install-button" type="button" aria-describedby="installation-status" disabled>설치</button>
-        <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
-      </div>
+    <section class="card tools" aria-labelledby="web-chat-send-title">
+      <h2 id="web-chat-send-title">카카오톡 메시지 전송</h2>
+      <form id="web-chat-send-form" class="send-form">
+        <label class="send-field">채팅방 <input id="web-chat-send-room" name="room" maxlength="120" autocomplete="off" required disabled></label>
+        <label class="send-field message-field">메시지 <input id="web-chat-send-text" name="message" maxlength="512" autocomplete="off" required disabled></label>
+        <div class="send-actions controls">
+          <button id="web-chat-send-button" type="submit" disabled>전송</button>
+          <button id="web-chat-review-button" type="button" disabled>단계별 검증 전송</button>
+        </div>
+        <label class="send-option"><input id="web-chat-uia-only" type="checkbox"> 접근성만 검증 (OCR 금지)</label>
+        <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
+      </form>
+      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 입력한 정확한 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
+      <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
     </section>
+    <section id="notice-archive" class="card tools" aria-labelledby="notice-archive-title" hidden>
+      <div class="tools-header">
+        <h2 id="notice-archive-title">안 읽은 알림 미리보기</h2>
+        <div class="controls"><button id="notice-archive-refresh" type="button" disabled>저장 결과 보기</button></div>
+      </div>
+      <details class="notice-diagnostic"><summary>알림 감지 진단</summary><button id="notice-archive-probe" type="button" disabled>알림 감지 테스트</button></details>
+      <p class="ocr-summary">서버에 저장된 알림 미리보기만 확인합니다. 채팅을 열거나 읽음 처리하지 않습니다.</p>
+      <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
+      <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
+    </section>
+    <details class="card fold" id="screen-panel">
+      <summary><span>화면 보기</span><small>캡처 · 새로고침 · 전체화면</small></summary>
+      <div class="fold-content">
+        <section class="card" aria-label="가상 데스크톱 화면">
+          <div class="control-row screen-toolbar">
+            <strong class="row-title">화면 보기</strong>
+            <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
+            <button id="screen-refresh-button" type="button" disabled>새로고침</button>
+            <button id="fullscreen" type="button">전체화면</button>
+          </div>
+          <div class="screen-label">화면 표시</div>
+          <div id="screen" class="screen">
+            <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
+            <div id="ocr-highlight" aria-hidden="true"></div>
+          </div>
+        </section>
+      </div>
+    </details>
+    <details class="card fold" id="settings-panel">
+      <summary><span>카카오톡 설정</span><small>설치 · 재설치 · 계정 로그인</small></summary>
+      <div class="fold-content">
+        <section class="card" aria-label="카카오톡 설치">
+          <div class="control-row">
+            <strong class="row-title">설치</strong>
+            <button id="install-button" type="button" aria-describedby="installation-status" disabled>설치</button>
+            <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
+          </div>
+        </section>
+        <section class="card" aria-label="카카오톡 계정 로그인">
+          <form class="control-row account-login" id="kakao-login-form">
+            <strong class="row-title">카카오톡 로그인</strong>
+            <label class="sr-only" for="kakao-account">아이디</label>
+            <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
+            <label class="sr-only" for="kakao-password">비밀번호</label>
+            <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
+            <button id="kakao-login-button" type="submit" disabled>로그인</button>
+            <span id="kakao-login-notice" class="sr-only" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
+          </form>
+        </section>
+      </div>
+    </details>
+    <details class="card fold" id="diagnostics-panel">
+      <summary><span>개발자 도구</span><small>UIA · OCR · 단계별 테스트</small></summary>
+      <div class="fold-content">
+        <section class="card tools" aria-label="접근성 진단">
+          <h2>접근성 진단</h2>
+          <div class="controls diagnostic-controls">
+            <button id="uia-inspect-button" type="button" disabled>접근성 요소 비교</button>
+            <button id="uia-nav-chat" type="button" disabled>채팅 탭 이동 테스트</button>
+            <button id="uia-nav-search" type="button" disabled>검색 열기 테스트</button>
+            <button id="uia-nav-query" type="button" disabled>본인 방 검색 입력 테스트</button>
+            <button id="uia-hybrid-draft" type="button" disabled>본인 방 메시지 입력 검증</button>
+            <button id="uia-hybrid-send" type="button" disabled>본인 방 메시지 전송 검증</button>
+          </div>
+          <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
+            <label>검색어 <input id="uia-tree-query" maxlength="32" autocomplete="off" placeholder="검색 결과 개수 확인" disabled></label>
+            <button id="uia-tree-search" type="button" disabled>UIA 검색 개수</button></div>
+        </section>
+        <section class="card tools" aria-label="OCR 및 버튼 선택">
+          <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
+            <label for="psm">인식 방식</label><select id="psm"><option value="auto">자동 선택</option><option value="7">줄 단위 인식</option><option value="6">일반 문단 (PSM 6)</option><option value="11">흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
+            <button id="ocr-button" type="button" disabled>OCR 인식</button><button id="copy-ocr-button" type="button" disabled>OCR 복사</button><button id="click-button" type="button" disabled>선택한 버튼 클릭</button>
+          </div></div>
+          <p id="ocr-summary" class="ocr-summary">로그인하면 OCR 인식 버튼을 사용할 수 있습니다.</p>
+          <pre id="ocr-full-text" class="ocr-full-text" aria-label="인식한 전체 텍스트">아직 인식 결과가 없습니다.</pre>
+          <div id="ocr-lines" class="ocr-lines"><span class="empty">아직 OCR 결과가 없습니다.</span></div>
+          <p id="ocr-notice" class="notice" role="status" aria-live="polite"></p>
+        </section>
+        <section id="chat-read-panel" class="card tools" aria-labelledby="chat-read-title" hidden>
+          <div class="tools-header"><h2 id="chat-read-title">대화 읽기 <small>베타</small></h2>
+            <div class="controls">
+              <button id="chat-read-prepare" type="button">말풍선 영역 지정</button>
+              <button id="chat-read-run" type="button" disabled>대화 읽기</button>
+              <button id="chat-read-reset" type="button" disabled>기준 초기화</button>
+            </div>
+          </div>
+          <p class="ocr-summary">방을 열고 맨 아래로 이동한 뒤 말풍선 영역만 지정하세요. 목록·제목·입력칸은 제외하세요. 방을 바꾸거나 화면을 스크롤했다면 기준을 초기화하세요.</p>
+          <p id="chat-read-state" class="notice" role="status" aria-live="polite">읽기는 화면을 클릭하거나 메시지를 보내지 않습니다.</p>
+          <ol id="chat-read-results" aria-label="인식한 말풍선" hidden></ol>
+        </section>
+        <section class="card tools" aria-labelledby="api-self-status-title">
+          <div class="tools-header">
+            <h2 id="api-self-status-title">나와의 채팅 API 검수</h2>
+            <button type="button" id="api-self-status-refresh" disabled>전송 결과 보기</button>
+          </div>
+          <p class="ocr-summary">서버 API 실행 결과만 조회합니다. 여기서는 방을 열거나 메시지를 보내지 않습니다.</p>
+          <p id="api-self-status" class="notice" role="status" aria-live="polite"></p>
+        </section>
+        <section id="self-test-panel" style="display:none!important" inert class="card tools" aria-labelledby="self-test-title" hidden>
+          <div class="tools-header">
+            <h2 id="self-test-title">나와의 채팅 전송 검수</h2>
+            <div class="controls">
+              <button id="self-room-setup" type="button" disabled>내 방 등록</button>
+              <button id="self-room-open" type="button" disabled>나와의 채팅 열기</button>
+              <button id="self-test-prepare" type="button" disabled>테스트 초안 입력</button>
+              <button id="self-test-send" type="button" disabled>테스트 성공! 보내기</button>
+            </div>
+          </div>
+          <p class="ocr-summary">등록한 방을 닫고 채팅 탭에서 ‘나와의 채팅 열기’로 다시 연 뒤, 비어 있는 작성란을 확인하세요. 문구는 서버 안에서 입력하며 다른 메시지는 전송할 수 없습니다.</p>
+          <p id="self-room-state" class="notice" role="status" aria-live="polite"></p>
+          <label><input type="checkbox" id="self-test-confirm"> 나와의 채팅과 작성란을 확인했어요</label>
+          <p id="self-test-state" class="notice" role="status" aria-live="polite"></p>
+        </section>
+      </div>
+    </details>
     <dialog id="reinstall-dialog" class="reinstall-dialog" aria-labelledby="reinstall-title" aria-describedby="reinstall-description">
       <h2 id="reinstall-title">카카오톡을 재설치할까요?</h2>
       <p id="reinstall-description">카카오톡을 닫고 기존 프로그램을 새 설치로 교체합니다. Wine과 사용자 데이터는 지우지 않지만, 설치 후 로그인이나 PC 인증이 다시 필요할 수 있습니다.</p>
@@ -104,36 +259,6 @@
         <button id="confirm-reinstall" value="confirm">재설치</button>
       </form>
     </dialog>
-    <section class="card" aria-label="카카오톡 계정 로그인">
-      <form class="control-row account-login" id="kakao-login-form">
-        <strong class="row-title">카카오톡 로그인</strong>
-        <label class="sr-only" for="kakao-account">아이디</label>
-        <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
-        <label class="sr-only" for="kakao-password">비밀번호</label>
-        <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
-        <button id="kakao-login-button" type="submit" disabled>로그인</button>
-        <span id="kakao-login-notice" class="sr-only" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
-      </form>
-    </section>
-    <section class="card" aria-label="가상 데스크톱 화면">
-      <div class="control-row screen-toolbar">
-        <strong class="row-title">화면 보기</strong>
-        <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
-        <button id="uia-inspect-button" type="button" disabled>접근성 요소 비교</button>
-        <button id="uia-nav-chat" type="button" disabled>채팅 탭 이동 테스트</button>
-        <button id="uia-nav-search" type="button" disabled>검색 열기 테스트</button>
-        <button id="uia-nav-query" type="button" disabled>본인 방 검색 입력 테스트</button>
-        <button id="uia-hybrid-draft" type="button" disabled>본인 방 메시지 입력 검증</button>
-        <button id="uia-hybrid-send" type="button" disabled>본인 방 메시지 전송 검증</button>
-        <button id="screen-refresh-button" type="button" disabled>새로고침</button>
-        <button id="fullscreen" type="button">전체화면</button>
-      </div>
-      <div class="screen-label">화면 표시</div>
-      <div id="screen" class="screen">
-        <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
-        <div id="ocr-highlight" aria-hidden="true"></div>
-      </div>
-    </section>
     <dialog id="screen-capture-dialog" class="capture-dialog" aria-label="카카오톡 화면 캡처">
       <form method="dialog"><strong>카카오톡 화면 캡처</strong><button type="submit">닫기</button></form>
       <img id="screen-capture-image" alt="현재 카카오톡 가상 화면">
@@ -160,28 +285,6 @@
       <button id="uia-hybrid-confirm" type="button" disabled>확인</button>
       <p id="uia-hybrid-result" role="status"></p>
     </dialog>
-    <section class="card tools" aria-label="OCR 및 버튼 선택">
-      <div class="tools-header"><h2>화면 OCR</h2><div class="controls">
-        <label for="psm">인식 방식</label><select id="psm"><option value="auto">자동 선택</option><option value="7">줄 단위 인식</option><option value="6">일반 문단 (PSM 6)</option><option value="11">흩어진 글자 (PSM 11)</option><option value="12">희소 텍스트 (PSM 12)</option></select>
-        <button id="ocr-button" type="button" disabled>OCR 인식</button><button id="copy-ocr-button" type="button" disabled>OCR 복사</button><button id="click-button" type="button" disabled>선택한 버튼 클릭</button>
-      </div></div>
-      <p id="ocr-summary" class="ocr-summary">로그인하면 OCR 인식 버튼을 사용할 수 있습니다.</p>
-      <pre id="ocr-full-text" class="ocr-full-text" aria-label="인식한 전체 텍스트">아직 인식 결과가 없습니다.</pre>
-      <div id="ocr-lines" class="ocr-lines"><span class="empty">아직 OCR 결과가 없습니다.</span></div>
-      <p id="ocr-notice" class="notice" role="status" aria-live="polite"></p>
-    </section>
-    <section id="chat-read-panel" class="card tools" aria-labelledby="chat-read-title" hidden>
-      <div class="tools-header"><h2 id="chat-read-title">대화 읽기 <small>베타</small></h2>
-        <div class="controls">
-          <button id="chat-read-prepare" type="button">말풍선 영역 지정</button>
-          <button id="chat-read-run" type="button" disabled>대화 읽기</button>
-          <button id="chat-read-reset" type="button" disabled>기준 초기화</button>
-        </div>
-      </div>
-      <p class="ocr-summary">방을 열고 맨 아래로 이동한 뒤 말풍선 영역만 지정하세요. 목록·제목·입력칸은 제외하세요. 방을 바꾸거나 화면을 스크롤했다면 기준을 초기화하세요.</p>
-      <p id="chat-read-state" class="notice" role="status" aria-live="polite">읽기는 화면을 클릭하거나 메시지를 보내지 않습니다.</p>
-      <ol id="chat-read-results" aria-label="인식한 말풍선" hidden></ol>
-    </section>
     <dialog id="chat-read-dialog" class="capture-dialog" aria-labelledby="chat-read-pick-title">
       <form method="dialog"><strong id="chat-read-pick-title">말풍선 영역 지정</strong><button type="submit">닫기</button></form>
       <p>화면에서 영역의 왼쪽 위와 오른쪽 아래를 차례로 누르거나, 아래에 좌표를 직접 입력하세요.</p>
@@ -195,30 +298,6 @@
       </div>
       <p id="chat-read-pick-state" class="notice" role="status" aria-live="polite"></p>
     </dialog>
-    <section id="notice-archive" class="card tools" aria-labelledby="notice-archive-title" hidden>
-      <div class="tools-header">
-        <h2 id="notice-archive-title">안 읽은 알림 미리보기</h2>
-        <div class="controls"><button id="notice-archive-refresh" type="button" disabled>저장 결과 보기</button> <button id="notice-archive-probe" type="button" disabled>알림 감지 테스트</button></div>
-      </div>
-      <p class="ocr-summary">서버에 저장된 알림 미리보기만 확인합니다. 채팅을 열거나 읽음 처리하지 않습니다.</p>
-      <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
-      <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
-    </section>
-    <section class="card tools" aria-labelledby="web-chat-send-title">
-      <h2 id="web-chat-send-title">카카오톡 메시지 전송</h2>
-      <form id="web-chat-send-form" class="controls">
-        <label>채팅방 <input id="web-chat-send-room" name="room" maxlength="120" autocomplete="off" required disabled></label>
-        <label>메시지 <input id="web-chat-send-text" name="message" maxlength="512" autocomplete="off" required disabled></label>
-        <button id="web-chat-send-button" type="submit" disabled>전송</button>
-        <button id="web-chat-review-button" type="button" disabled>단계별 검증 전송</button>
-        <label><input id="web-chat-uia-only" type="checkbox"> 접근성만 검증 (OCR 금지)</label>
-        <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
-      </form>
-      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 입력한 정확한 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
-      <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
-      <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
-        <label>검색어 <input id="uia-tree-query" maxlength="32" autocomplete="off" placeholder="검색 결과 개수 확인" disabled></label>
-        <button id="uia-tree-search" type="button" disabled>UIA 검색 개수</button></div>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
         <p class="ocr-summary">현재 카카오톡 창의 접근성 서버 응답(bounds, total, rows)을 가공하지 않고 표시합니다. 화면 이미지와 동작 승인 토큰은 포함하지 않습니다. 이름·입력값 원문은 포함하지 않고, 이름의 뒤쪽 구분자 유형(name_evidence)만 추가로 제공합니다.</p>
@@ -235,15 +314,6 @@
         <button id="web-chat-review-confirm" type="button" hidden disabled>확인</button>
         <p id="web-chat-review-status" role="status"></p>
       </dialog>
-    </section>
-    <section class="card tools" aria-labelledby="api-self-status-title">
-      <div class="tools-header">
-        <h2 id="api-self-status-title">나와의 채팅 API 검수</h2>
-        <button type="button" id="api-self-status-refresh" disabled>전송 결과 보기</button>
-      </div>
-      <p class="ocr-summary">서버 API 실행 결과만 조회합니다. 여기서는 방을 열거나 메시지를 보내지 않습니다.</p>
-      <p id="api-self-status" class="notice" role="status" aria-live="polite"></p>
-    </section>
     <dialog inert id="self-room-dialog" class="capture-dialog" aria-labelledby="self-room-title">
       <form method="dialog"><strong id="self-room-title">나와의 채팅 등록</strong><button type="submit">닫기</button></form>
       <p>가상 화면에서 카카오톡의 채팅 탭을 열고 검색칸을 비워 두세요. ‘빈 검색칸 캡처’ 후 영역을 지정하세요. 다음으로 ‘내 방 검색 및 캡처’를 누르면 서버가 등록한 검색칸에 이름을 입력해요.</p>
@@ -261,22 +331,7 @@
       </div>
       <p id="self-room-status" class="notice" role="status" aria-live="polite"></p>
     </dialog>
-    <section id="self-test-panel" style="display:none!important" inert class="card tools" aria-labelledby="self-test-title" hidden>
-      <div class="tools-header">
-        <h2 id="self-test-title">나와의 채팅 전송 검수</h2>
-        <div class="controls">
-          <button id="self-room-setup" type="button" disabled>내 방 등록</button>
-          <button id="self-room-open" type="button" disabled>나와의 채팅 열기</button>
-          <button id="self-test-prepare" type="button" disabled>테스트 초안 입력</button>
-          <button id="self-test-send" type="button" disabled>테스트 성공! 보내기</button>
-        </div>
-      </div>
-      <p class="ocr-summary">등록한 방을 닫고 채팅 탭에서 ‘나와의 채팅 열기’로 다시 연 뒤, 비어 있는 작성란을 확인하세요. 문구는 서버 안에서 입력하며 다른 메시지는 전송할 수 없습니다.</p>
-      <p id="self-room-state" class="notice" role="status" aria-live="polite"></p>
-      <label><input type="checkbox" id="self-test-confirm"> 나와의 채팅과 작성란을 확인했어요</label>
-      <p id="self-test-state" class="notice" role="status" aria-live="polite"></p>
-    </section>
-    <footer>OCR 인식은 텍스트와 좌표만 표시합니다. 마우스 클릭은 인식된 지원 버튼을 직접 선택하고 실행할 때만 전달됩니다.</footer>
+    <footer>입력과 전송은 서버에서 실행됩니다. 화면 보기는 동작 검수용입니다.</footer>
   </main>
   <script>
     const apiBase = (() => {
@@ -534,6 +589,8 @@
             : null;
           clickButton.disabled = !selectedWord;
           ocrNotice.textContent = `화면 위치 표시: “${word.text}” · x${word.box.x}, y${word.box.y}`;
+          // OCR 좌표를 직접 검수할 때만 접힌 화면을 펼친다.
+          document.getElementById("screen-panel").open = true;
           screenNode.scrollIntoView({behavior:"smooth", block:"center"});
         });
         ocrLines.append(button);

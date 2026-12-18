@@ -1,0 +1,41 @@
+const test = require("node:test"), assert = require("node:assert/strict"), fs = require("node:fs");
+const html = fs.readFileSync(new URL("../index.html", `file://${__filename}`), "utf8");
+const markup = html.split("<script>")[0];
+
+function fold(id) {
+  const pattern = new RegExp('<details\\b([^>]*\\bid="'+id+'"[^>]*)>([\\s\\S]*?)</details>');
+  const match = markup.match(pattern);
+  assert.ok(match, id + "는 details로 존재해야 한다");
+  assert.doesNotMatch(match[1], /\bopen(?:\s|=|$)/);
+  return match[2];
+}
+function hasId(text, id) { assert.ok(text.includes('id="'+id+'"'), id); }
+
+test("main send and notice remain outside collapsible tools", () => {
+  // 목적/방법: 서버 연결·일반 전송·단계별 전송·알림 조회를 기본 화면에서 이용할 수 있는지 확인한다.
+  const head = markup.slice(0, markup.indexOf('id="screen-panel"'));
+  for (const id of ["viewer-login-form","web-chat-send-room","web-chat-send-text","web-chat-send-button",
+    "web-chat-review-button","web-chat-send-status","notice-archive-refresh"]) hasId(head,id);
+  assert.ok(head.indexOf('id="web-chat-send-form"') < head.indexOf('id="notice-archive"'));
+  assert.match(head, /<details class="notice-diagnostic"><summary>알림 감지 진단<\/summary><button id="notice-archive-probe"/);
+});
+
+test("viewer, settings and developer tools start collapsed, with all existing controls",() => {
+  // 목적/방법: 화면과 설정·개발자 도구는 기본 접힘이며 기존 실제 버튼들이 해당 영역에 남는지 확인한다.
+  const viewer=fold("screen-panel"), settings=fold("settings-panel"), dev=fold("diagnostics-panel");
+  for (const id of ["screen","screen-capture-button","screen-refresh-button","fullscreen"]) hasId(viewer,id);
+  for (const id of ["install-button","kakao-login-form"]) hasId(settings,id);
+  for (const id of ["uia-tree-button","uia-tree-search","uia-inspect-button","uia-nav-chat",
+    "uia-nav-search","uia-nav-query","uia-hybrid-draft","uia-hybrid-send","ocr-button","chat-read-panel",
+    "api-self-status-refresh"]) hasId(dev,id);
+  assert.match(dev, /id="self-test-panel" style="display:none!important" inert/);
+});
+
+test("dialog targets remain independent and every element ID is unique",() => {
+  // 목적/방법: 닫힌 details에 모달이 갇혀 검증이 멈추지 않으며 모든 JS 대상 ID가 유일한지 확인한다.
+  const after=markup.slice(markup.indexOf('id="diagnostics-panel"'));
+  const ids=[...markup.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
+  assert.equal(ids.length,new Set(ids).size);
+  for (const id of ["screen-capture-dialog","uia-tree-dialog","web-chat-review-dialog","reinstall-dialog"])
+    assert.ok(after.indexOf('id="'+id+'"') > after.indexOf("</details>"));
+});
