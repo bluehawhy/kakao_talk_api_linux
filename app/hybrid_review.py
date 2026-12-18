@@ -96,12 +96,13 @@ class HybridReview:
                 if row not in result_rows(data) or data["bounds"]!=r["data"]["bounds"] or not same_frame(_image(r["data"]),_image(data),data):
                     _reject("hybrid_frame_changed")
                 focus=h.select_open(r["shell"],data,row,r["name"],authorize=authorize)
-                data,row,image=h._snapshot_room(focus,authorize)
-                if row[10]&1024:
-                    _reject("hybrid_composer_not_empty")
+                data,row,image=h._snapshot_room(focus,authorize,r["text"])
                 r.update(focus=focus,composer=(data,row,image))
                 r.pop("rows",None);r.pop("data",None);r.pop("shell",None)
-                return self._issue(r,"review_empty",composer_png=png(image))
+                # Existing text must never be overwritten. An operator may
+                # instead verify the exact requested text, without retyping.
+                return self._issue(r,"review_empty",composer_png=png(image),
+                    empty_allowed=not bool(row[10]&1024),existing_allowed=not bool(row[10]&512))
             except Exception:
                 self._block(r)
                 raise
@@ -120,11 +121,30 @@ class HybridReview:
                 h._click_composer(focus,data,row,image,authorize)
                 paste_draft(r["text"],window_id=focus.window,expected_title=focus.title)
                 h._repaint(focus,authorize)
-                data,row,image=h._snapshot_room(focus,authorize,r["text"])
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=(old,old_row,old_image))
                 print("KAKAO_HYBRID_REVIEW draft_uia_exact",bool(row[10]&16384),
                       "chat_values",sum(bool(x[10]&32768) for x in data["rows"]),flush=True)
                 if row[10]&512:
                     _reject("hybrid_draft_unverified")
+                r["composer"]=(data,row,image)
+                r["chat_matches_before"]=sum(bool(x[10]&32768 and x[10]&16384) for x in data["rows"])
+                return self._issue(r,"review_draft",composer_png=png(image),
+                    uia_exact=bool(row[10]&16384),chat_values=sum(bool(x[10]&32768) for x in data["rows"]))
+            except Exception:
+                self._block(r)
+                raise
+
+    def existing(self,session,token,authorize):
+        with desktop_transaction(timeout=5):
+            r=self._take(session,token,"review_empty")
+            try:
+                authorize();self.service._allow(r["name"])
+                h=self.service.hybrid
+                focus=r["focus"]
+                old,old_row,old_image=r["composer"]
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"])
+                if row[10]&512 or data["bounds"]!=old["bounds"] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
+                    _reject("hybrid_frame_changed")
                 r["composer"]=(data,row,image)
                 r["chat_matches_before"]=sum(bool(x[10]&32768 and x[10]&16384) for x in data["rows"])
                 return self._issue(r,"review_draft",composer_png=png(image),
@@ -142,7 +162,7 @@ class HybridReview:
                 h=self.service.hybrid
                 focus=r["focus"]
                 old,old_row,old_image=r["composer"]
-                data,row,image=h._snapshot_room(focus,authorize)
+                data,row,image=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"])
                 if row[10]&512 or data["bounds"]!=old["bounds"] or row[1:6]!=old_row[1:6] or not _same_pixels(old_image,image):
                     _reject("hybrid_frame_changed")
                 h._click_composer(focus,data,row,image,authorize)
@@ -161,7 +181,7 @@ class HybridReview:
             result={"state":"dispatched_unconfirmed"}
             try:
                 h._repaint(focus,authorize)
-                after,_,_=h._snapshot_room(focus,authorize,r["text"])
+                after,_,_=h._snapshot_room(focus,authorize,r["text"],fallback=r["composer"])
                 result["chat_values"]=sum(bool(x[10]&32768) for x in after["rows"])
                 result["chat_exact_matches"]=sum(bool(x[10]&32768 and x[10]&16384) for x in after["rows"])
                 result["chat_new_exact"]=result["chat_exact_matches"]>r.get("chat_matches_before",0)

@@ -1634,8 +1634,13 @@
             }
           } else if(data.state==="review_empty"){
             prompt.textContent="정확한 채팅방의 메시지 입력칸이 비어 있는지 확인하세요.";
-            showImage(data.composer_png,"실제 빈 입력칸");confirm.hidden=false;
+            showImage(data.composer_png,"실제 작성란");confirm.hidden=!data.empty_allowed;
             confirm.textContent="빈 입력칸 확인 후 입력";confirm.onclick=()=>reviewStep("draft");
+            if(data.existing_allowed){
+              const existing=document.createElement("button");existing.type="button";
+              existing.textContent="기존 입력이 요청 문구와 정확히 같음";
+              existing.onclick=()=>reviewStep("existing");images.append(existing);
+            }
           } else if(data.state==="review_draft"){
             prompt.textContent="아래 표시된 입력 내용이 요청 문구와 정확히 동일한지 확인하세요.";
             showImage(data.composer_png,"실제 입력된 메시지");

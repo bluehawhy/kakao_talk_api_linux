@@ -1393,7 +1393,7 @@ _hybrid_review=HybridReview(_web_chat_send)
 
 class HybridReviewRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
-    action: Literal["start","open","draft","send"]
+    action: Literal["start","open","draft","existing","send"]
     request_id: UUID4 | None = None
     name: StrictStr | None = Field(default=None,min_length=1,max_length=120)
     text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
@@ -1413,6 +1413,8 @@ def review_hybrid_named_chat(body: HybridReviewRequest, authorization: str | Non
             result=_hybrid_review.open(authorization,body.ticket,body.index,auth)
         elif body.action=="draft" and body.ticket:
             result=_hybrid_review.draft(authorization,body.ticket,auth)
+        elif body.action=="existing" and body.ticket:
+            result=_hybrid_review.existing(authorization,body.ticket,auth)
         elif body.action=="send" and body.ticket:
             result=_hybrid_review.send(authorization,body.ticket,auth)
         else:

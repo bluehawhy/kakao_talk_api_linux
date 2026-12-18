@@ -40,6 +40,17 @@ class HybridReviewTests(unittest.TestCase):
             self.review.send("owner",proof,Mock())
         self.service.hybrid.desktop.press.assert_not_called()
 
+    def test_existing_draft_is_not_pasted_twice(self):
+        # 목적: 앞선 요청에서 남아 있는 정확한 초안을 새로 붙이지 않는다.
+        # 방법: 화면·대상 동일한 기존 초안을 확인 후 실제 paste 미호출 검사.
+        proof=self.review._issue(self.rec,"review_empty")["ticket"]
+        data,row,img=self.rec["composer"];data["rows"]=[row]
+        with patch.object(r,"paste_draft") as paste:
+            response=self.review.existing("owner",proof,Mock())
+            self.assertEqual(response["state"],"review_draft")
+            paste.assert_not_called()
+            self.service.hybrid.desktop.press.assert_not_called()
+
     def test_send_reserved_once_and_uncertain_is_not_retried(self):
         # 목적: Enter 한 번 예약하고 불명확한 결과에서도 중복 전송 금지.
         # 방법: 입력 직후 오류 후 같은 승인 토큰을 다시 요청.

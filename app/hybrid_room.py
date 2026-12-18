@@ -16,7 +16,7 @@ from PIL import ImageChops
 
 from app import accessibility_navigation as nav
 from app.accessibility_overlay import inspect, parse, _crop, same_frame
-from app.auto_self_room import AutoSelfRoom, _geometry, _main_shell
+from app.auto_self_room import AutoSelfRoom, _geometry, _main_shell, _pointer_path
 from app.closed_room_target import NativeSearch, Shell, shell_identity, verified_new_foreground
 from app.desktop_control import DesktopError, DesktopControl, _run
 from app.internal_draft import current_focus, paste_draft, temporary_clipboard
@@ -221,15 +221,14 @@ class HybridRoom:
         with phase(Phase.SELECT_ROOM):
             if row not in result_rows(data):
                 _reject("hybrid_result_unverified")
-            # No pre-existing same-title window is treated as proof of identity.
-            # If already open, fail closed; use the search result on a fresh room.
+            # A fresh, verified search selection is required even for an
+            # existing window. Duplicate native titles remain a hard block.
+            prior=None
             try:
-                _unique_candidate(name)
+                prior=_unique_candidate(name)
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            else:
-                _reject("close_self_chat_first")
             authorize()
             self._guard_shell(shell)
             if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
@@ -248,6 +247,8 @@ class HybridRoom:
                 else:
                     if focus.window==shell.id or (focus.pid,focus.process_start)!=(shell.pid,shell.process_start):
                         _reject("hybrid_window_unverified")
+                    if prior is not None and prior!=focus:
+                        _reject("hybrid_window_unverified")
                     self._guard_room(focus,authorize)
                     return focus
                 time.sleep(.15)
@@ -259,7 +260,7 @@ class HybridRoom:
             _reject("hybrid_window_unverified")
         assert_unique_room(focus.title,focus)
 
-    def _snapshot_room(self,focus,authorize,expected_text=None):
+    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None):
         self._guard_room(focus,authorize)
         geo=self.desktop.window_geometry(focus.window)
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
@@ -270,11 +271,35 @@ class HybridRoom:
         rect=data["bounds"]
         if any(abs(a-b)>16 for a,b in zip(rect,g1)) or _geometry(shell)!=g1:
             _reject("hybrid_window_unverified")
-        rows=[r for r in data["rows"] if r[5]==50004 and r[7] and
-              r[2]>=rect[3]*.65 and r[3]>=rect[2]/3 and nav._hit(r)]
-        if len(rows)!=1:
+        def edits(snapshot):
+            return [r for r in snapshot["rows"] if r[5]==50004 and r[7] and
+                    r[2]>=rect[3]*.65 and r[3]>=rect[2]/3 and nav._hit(r)]
+        rows=edits(data)
+        # The diagnostic Text/Document tree can differ from the normal room
+        # tree after Qt repaints. Retry a read-only ordinary UIA inspection.
+        if len(rows)!=1 and expected_text is not None:
+            ordinary=parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16))
+            if ordinary["bounds"]==rect:
+                rows=edits(ordinary)
+                if len(rows)==1:
+                    data["rows"] += rows
+        if len(rows)>1:
             _reject("hybrid_composer_unverified")
-        row=rows[0]
+        if not rows and fallback is not None:
+            old,old_row,_=fallback
+            # Only reuse the exact previous UIA Edit of this same request,
+            # same foreground process/window and identical geometry. The
+            # current cropped pixels must be reviewed again before input.
+            if old["bounds"]!=rect or old_row[5]!=50004 or not nav._hit(old_row):
+                _reject("hybrid_composer_unverified")
+            row=list(old_row)
+            row[10]&=~(512|1024|16384)
+            data["prior_geometry"]=True
+            print("KAKAO_HYBRID composer_prior_geometry",flush=True)
+        elif len(rows)==1:
+            row=rows[0]
+        else:
+            _reject("hybrid_composer_unverified")
         first=_crop(before,rect).crop(_rect(row))
         second=_crop(self.desktop.screenshot_png(),rect).crop(_rect(row))
         self._guard_room(focus,authorize)
@@ -299,7 +324,18 @@ class HybridRoom:
             _reject("hybrid_frame_changed")
         x,y,_,_=data["bounds"]
         a,b,w,h=row[1:5]
-        self.desktop.click(x+a+w//2,y+b+h//2)
+        point=(x+a+w//2,y+b+h//2)
+        if data.get("prior_geometry"):
+            # The pinned UIA element is temporarily absent; recheck the real
+            # pointer root and foreground before using its same rectangle.
+            _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+            actual,path=_pointer_path()
+            if actual!=point or focus.window not in path:
+                _reject("hybrid_composer_unverified")
+            self._guard_room(focus,authorize)
+            if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
+                _reject("hybrid_frame_changed")
+        self.desktop.click(*point)
         self._guard_room(focus,authorize)
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
