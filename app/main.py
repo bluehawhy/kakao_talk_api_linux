@@ -15,7 +15,7 @@ import time
 from threading import Lock
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 from app import accessibility_overlay as uia_overlay
 from app import accessibility_navigation as uia_navigation
 from app.accessibility_self_hybrid import HybridSelf
-from app import chat_ocr, notice_archive, reinstall, wine_list_previews
+from app import chat_ocr, message_history, notice_archive, reinstall, wine_list_previews
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
@@ -928,7 +928,7 @@ class ChatObservationRequest(BaseModel):
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
     path = request.scope.get("path", "")
-    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/", "/v1/desktop/chat-send")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
+    if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/", "/v1/desktop/chat-send", "/v1/desktop/chat-history")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
                             status_code=422, headers=NO_STORE)
@@ -1037,6 +1037,81 @@ def capture_desktop_screenshot(authorization: str | None = Header(default=None),
             detail={"code": "screen_capture_failed", "message": str(exc)},
         ) from exc
     return Response(content=image, media_type="image/png", headers=headers)
+
+
+class HistoryRoomRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: StrictStr = Field(min_length=1, max_length=120)
+
+
+class HistorySyncRequest(HistoryRoomRequest):
+    request_id: UUID4
+    confirm_read: StrictBool
+
+
+class HistoryLatestRequest(HistoryRoomRequest):
+    limit: StrictInt = Field(default=10, ge=1, le=100)
+
+
+_message_history = message_history.Service()
+
+
+def _history_room_name(name):
+    if name.strip() != name or not name or not all(ch.isprintable() or ch == "\u200d" for ch in name):
+        raise message_history.HistoryError("invalid_chat_request", 422)
+    return name
+
+
+def _history_error(exc):
+    if isinstance(exc, message_history.HistoryError):
+        return JSONResponse({"detail":{"code":exc.code}}, status_code=exc.status,headers=NO_STORE)
+    return JSONResponse({"detail":{"code":"history_archive_unavailable"}},status_code=503,headers=NO_STORE)
+
+
+@app.post("/v1/desktop/chat-history/sync", status_code=202)
+def sync_received_history(body: HistorySyncRequest, background: BackgroundTasks,
+                          authorization: str | None = Header(default=None)):
+    """Only an explicit authenticated POST can open a room, scroll or save."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    if body.confirm_read is not True:
+        return JSONResponse({"detail":{"code":"history_read_confirmation_required"}},status_code=422,headers=NO_STORE)
+    try:
+        room=_history_room_name(body.name)
+        request_id=str(body.request_id)
+        state,created=_message_history.archive.start(request_id,room)
+        if created:
+            background.add_task(_message_history.sync,request_id,room,auth)
+        else:
+            state=_message_history.archive.status(request_id)["state"]
+        return JSONResponse({"state":state,"request_id":request_id},status_code=202,headers=NO_STORE)
+    except (message_history.HistoryError,OSError,message_history.sqlite3.Error) as exc:
+        return _history_error(exc)
+
+
+@app.post("/v1/desktop/chat-history/latest")
+def latest_received_history(body: HistoryLatestRequest, authorization: str | None = Header(default=None)):
+    """Database-only result. No automatic capture or navigation."""
+    authorize_viewer_session(authorization)
+    try:
+        room=_history_room_name(body.name)
+        rows=_message_history.archive.latest(room,body.limit)
+        authorize_viewer_session(authorization)
+        return JSONResponse({"items":rows},headers=NO_STORE)
+    except (message_history.HistoryError,OSError,message_history.sqlite3.Error) as exc:
+        return _history_error(exc)
+
+
+@app.get("/v1/desktop/chat-history/{request_id}")
+def received_history_status(request_id: UUID4, authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    try:
+        result=_message_history.archive.status(str(request_id))
+        authorize_viewer_session(authorization)
+        return JSONResponse(result,headers=NO_STORE)
+    except (message_history.HistoryError,OSError,message_history.sqlite3.Error) as exc:
+        return _history_error(exc)
 
 
 class PrepareSelfTest(BaseModel):

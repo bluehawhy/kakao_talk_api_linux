@@ -49,7 +49,7 @@ async def strip_public_api_prefix(request: Request, call_next):
 
 
 def upstream_for(path: str) -> str:
-    if path == "v1/desktop/chat-send" or path.startswith("v1/desktop/chat-send/"):
+    if path in {"v1/desktop/chat-send", "v1/desktop/chat-history"} or path.startswith(("v1/desktop/chat-send/", "v1/desktop/chat-history/")):
         return DESKTOP_URL
     if path in {
         "v1/desktop/ocr", "v1/desktop/chat-ocr", "v1/desktop/screenshot", "v1/desktop/click", "v1/desktop/viewer-status",

@@ -1,0 +1,407 @@
+"""Explicit, owner-authenticated one-room received-message synchronization.
+
+Never run as a notification watcher. Read only bounded, stable conversation
+viewports. Persist only incoming text and non-content fingerprints in the
+private Wine data volume; never screenshots, outgoing text or auth tokens.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import math
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import time
+import unicodedata
+from threading import Lock
+from contextlib import contextmanager
+
+from PIL import Image, ImageChops, ImageOps
+
+from app import chat_ocr
+from app.accessibility_overlay import _crop
+from app.auto_self_room import _geometry, _pointer_path
+from app.closed_room_target import Shell
+from app.desktop_control import DesktopError, desktop_transaction, _run
+from app.hybrid_room import HybridRoom
+from app.internal_room_target import RoomTargetError, open_registered_room
+from app.named_chat import NamedChatError
+from app.operation_log import Step, Event, Outcome, Phase, conclude, emit, phase, traced
+
+MAX_PAGES = 16
+MAX_BUBBLES = 160
+FALLBACK_COUNT = 10
+ANCHOR_COUNT = 4
+MAX_SECONDS = 110
+MAX_TEXT = 4000
+
+
+class HistoryError(DesktopError):
+    def __init__(self, code, status=409):
+        self.code, self.status = code, status
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class BubbleFrame:
+    side: str
+    key: str
+    y: int
+    crop: Image.Image | None = None
+
+
+def view_bubbles(image, *, scrolling=False):
+    """Collect crop fingerprints without OCR. Outgoing bubbles are only
+    volatile overlap evidence, not persisted or converted to text.
+    """
+    if not (chat_ocr.MIN_WIDTH <= image.width <= chat_ocr.MAX_WIDTH
+            and chat_ocr.MIN_HEIGHT <= image.height <= chat_ocr.MAX_HEIGHT
+            and image.width * image.height <= chat_ocr.MAX_AREA):
+        raise HistoryError("history_region_unverified")
+    # The supported Kakao light-theme conversation background is blue-gray.
+    # Refuse dialogs, generic white panes and unverified alternate themes.
+    pixels = list(image.resize((12, 16)).convert("RGB").getdata())
+    blue = sum(1 for r,g,b in pixels if b > r + 10 and g >= r + 3 and 90 <= r <= 215)
+    if blue < 20:
+        raise HistoryError("history_theme_unverified")
+    boxes, incomplete = chat_ocr._bubble_boxes(image, scrolling=scrolling, history=True)
+    if incomplete:
+        raise HistoryError("history_visible_bubbles_incomplete")
+    if not boxes:
+        raise HistoryError("history_no_text_bubbles")
+    result = []
+    for box in boxes:
+        crop = image.crop(box.rect).convert("RGB")
+        digest = hashlib.sha256(f"{box.side}:{crop.width}:{crop.height}:".encode() + crop.tobytes()).hexdigest()
+        result.append(BubbleFrame(box.side, digest, box.rect[1], crop if box.side=="left" else None))
+    return result
+
+
+def merge_older(older, newer_page, all_newer):
+    """Require a unique overlapping segment and consistent upward scrolling.
+    Two identical texts are separate messages, never set-deduplicated.
+    """
+    old_keys = [(x.side,x.key) for x in older]
+    new_keys = [(x.side,x.key) for x in newer_page]
+    candidates = []
+    for k in range(2, min(len(older),len(newer_page))+1):
+        if old_keys[-k:] != new_keys[:k]:
+            continue
+        shifts = [a.y-b.y for a,b in zip(older[-k:],newer_page[:k])]
+        if min(shifts)>0 and max(shifts)-min(shifts)<=2:
+            candidates.append(k)
+    if len(candidates)!=1:
+        raise HistoryError("history_scroll_overlap_unverified")
+    k=candidates[0]
+    return older[:-k]+all_newer
+
+
+def received(items):
+    return [x for x in items if x.side=="left"]
+
+
+def anchor_index(items, tail):
+    """Return the unique end position of the saved chronological tail.
+    A repeated sequence is ambiguous, never guessed from text alone.
+    """
+    if not tail:
+        return None
+    keys=[x.key for x in items]
+    pattern=tail[-ANCHOR_COUNT:]
+    matches=[i+len(pattern) for i in range(len(keys)-len(pattern)+1) if keys[i:i+len(pattern)]==pattern]
+    return matches[0] if len(matches)==1 else None
+
+
+def select_new(items, tail, known, *, exhausted):
+    incoming=received(items)
+    pos=anchor_index(incoming,tail)
+    if pos is not None:
+        return "incremental",incoming[pos:]
+    # Initial sync or a missing anchor has an explicit latest-10 fallback.
+    # If the observed fallback intersects previously saved fingerprints,
+    # its ordering is uncertain; do not silently duplicate or discard.
+    if not exhausted:
+        return None
+    if tail and (set(known)&{x.key for x in incoming[-FALLBACK_COUNT:]}):
+        raise HistoryError("history_anchor_ambiguous")
+    return ("fallback_gap" if tail else "initial"),incoming[-FALLBACK_COUNT:]
+
+
+def decode_received(item, deadline):
+    """OCR only selected received bubbles; a bad read blocks the commit."""
+    if item.side!="left" or item.crop is None:
+        raise HistoryError("history_content_unverified")
+    crop=item.crop
+    if min(crop.size)<=6 or time.monotonic() >= deadline-.1:
+        raise HistoryError("history_content_unverified")
+    body=crop.crop((3,3,crop.width-3,crop.height-3)).convert("L")
+    body=ImageOps.autocontrast(body,cutoff=1).resize((body.width*3,body.height*3),Image.Resampling.LANCZOS)
+    rows=chat_ocr._read(body,language="kor+eng",psm=6,origin=(0,0),scale=(3,3),border=16,deadline=min(deadline,time.monotonic()+5))
+    words=[w for row in rows for w in row]
+    if not words:
+        raise HistoryError("history_content_unverified")
+    confidence=sum(w.confidence for w in words)/len(words)
+    text="\n".join(" ".join(w.text for w in row) for row in chat_ocr._reading_order(words))
+    if not math.isfinite(confidence) or confidence<65 or not text.strip() or len(text)>MAX_TEXT:
+        raise HistoryError("history_content_unverified")
+    return item.key,text,round(confidence,1)
+
+
+class Archive:
+    """Private local SQLite archive. A sync and its receipt commit atomically."""
+    def __init__(self,directory=Path("/data/wine/.kakao-received-history-v1"),clock=time.time):
+        self.directory=Path(directory)
+        self.path=self.directory/"received.sqlite3"
+        self.clock=clock
+
+    @contextmanager
+    def connect(self):
+        self.directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+        st=self.directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o700:
+            raise HistoryError("history_archive_permissions",503)
+        fd=os.open(self.path,os.O_CREAT|os.O_NOFOLLOW|os.O_NONBLOCK|os.O_RDWR,0o600)
+        try:
+            st=os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.geteuid() or stat.S_IMODE(st.st_mode)!=0o600:
+                raise HistoryError("history_archive_permissions",503)
+        finally:
+            os.close(fd)
+        db=sqlite3.connect(self.path,timeout=2)
+        try:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("CREATE TABLE IF NOT EXISTS syncs (request_id TEXT PRIMARY KEY, room TEXT NOT NULL, status TEXT NOT NULL, mode TEXT, reason TEXT, saved INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, room TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, confidence REAL NOT NULL, observed_at INTEGER NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS messages_room ON messages(room,id)")
+            db.commit()
+            yield db
+        finally:
+            db.close()
+
+    def start(self,request_id,room):
+        with self.connect() as db,db:
+            row=db.execute("SELECT room,status FROM syncs WHERE request_id=?",(request_id,)).fetchone()
+            if row:
+                if row[0]!=room:
+                    raise HistoryError("history_request_conflict")
+                return row[1],False
+            db.execute("INSERT INTO syncs(request_id,room,status,started_at) VALUES(?,?,?,?)",(request_id,room,"running",int(self.clock())))
+            return "running",True
+
+    def tail(self,room):
+        with self.connect() as db:
+            rows=db.execute("SELECT fingerprint FROM messages WHERE room=? ORDER BY id DESC LIMIT 200",(room,)).fetchall()
+            # A fallback gap is a new segment; context across the gap did not
+            # appear consecutively in Kakao, so never require it as an anchor.
+            gap=db.execute("SELECT MAX(m.id) FROM messages m JOIN syncs s ON s.request_id=m.request_id WHERE m.room=? AND s.mode='fallback_gap'",(room,)).fetchone()[0]
+            start=0
+            if gap is not None:
+                start=db.execute("SELECT MIN(id) FROM messages WHERE request_id=(SELECT request_id FROM messages WHERE id=?)",(gap,)).fetchone()[0]
+            tail=db.execute("SELECT fingerprint FROM messages WHERE room=? AND id>=? ORDER BY id DESC LIMIT ?",(room,start,ANCHOR_COUNT)).fetchall()
+        return [r[0] for r in reversed(tail)],[r[0] for r in rows]
+
+    def finish(self,request_id,room,mode,rows,authorize):
+        with self.connect() as db,db:
+            # Auth can expire during OCR; no message is written unless still valid.
+            authorize()
+            row=db.execute("SELECT room,status FROM syncs WHERE request_id=?",(request_id,)).fetchone()
+            if row!=(room,"running"):
+                raise HistoryError("history_request_conflict")
+            if mode=="fallback_gap":
+                previous=db.execute("SELECT body FROM messages WHERE room=? ORDER BY id DESC LIMIT 200",(room,)).fetchall()
+                normalized=lambda text: "".join(unicodedata.normalize("NFC",text).split())
+                if {normalized(t) for (t,) in previous} & {normalized(t) for _,t,_ in rows}:
+                    raise HistoryError("history_anchor_ambiguous")
+            now=int(self.clock())
+            db.executemany("INSERT INTO messages(room,request_id,fingerprint,body,confidence,observed_at) VALUES(?,?,?,?,?,?)",
+                           [(room,request_id,k,t,c,now) for k,t,c in rows])
+            db.execute("UPDATE syncs SET status='complete',mode=?,saved=? WHERE request_id=?",(mode,len(rows),request_id))
+
+    def fail(self,request_id,reason):
+        with self.connect() as db,db:
+            db.execute("UPDATE syncs SET status='blocked',reason=? WHERE request_id=? AND status='running'",(reason,request_id))
+
+    def status(self,request_id):
+        with self.connect() as db:
+            row=db.execute("SELECT status,mode,reason,saved,started_at FROM syncs WHERE request_id=?",(request_id,)).fetchone()
+            if row is None:
+                raise HistoryError("history_request_not_found",404)
+            if row[0]=="running" and self.clock()-row[4]>MAX_SECONDS+60:
+                with db:
+                    db.execute("UPDATE syncs SET status='blocked',reason='history_interrupted' WHERE request_id=? AND status='running'",(request_id,))
+                return {"state":"blocked","mode":None,"reason":"history_interrupted","saved":0}
+            return {"state":row[0],"mode":row[1],"reason":row[2],"saved":row[3]}
+
+    def latest(self,room,limit=10):
+        with self.connect() as db:
+            rows=db.execute("SELECT id,body,confidence,observed_at FROM messages WHERE room=? ORDER BY id DESC LIMIT ?",(room,limit)).fetchall()
+        return [{"id":i,"text":t,"ocr_confidence":c,"observed_at":a} for i,t,c,a in reversed(rows)]
+
+
+def history_region(data,composer):
+    """Derive a conversation-only crop from live UIA composer geometry.
+    Never use absolute screen coordinates, the search list or the composer.
+    """
+    x,y,w,h=data["bounds"]
+    actual=data["native_geometry"]
+    if any(abs(a-b)>4 for a,b in zip(data["bounds"],actual)):
+        raise HistoryError("history_region_unverified")
+    bottom=composer[2]-5
+    top=max(72,min(112,int(h*.13)))
+    # Prefer a list/document viewport wholly above the verified composer.
+    candidates=[]
+    for row in data["rows"]:
+        _,rx,ry,rw,rh,role,visible,*_=row
+        if role in {50008,50030} and visible and rw>=w*.7 and ry>=40 and ry<=top+30 and ry+rh<=composer[2]+3 and rh>=h*.35:
+            candidates.append((rx,ry,rx+rw,ry+rh))
+    unique=set(candidates)
+    if len(unique)>1:
+        raise HistoryError("history_region_ambiguous")
+    if unique:
+        l,t,r,b=unique.pop()
+        rect=(x+l,y+max(t,top),x+r,y+min(b,bottom))
+    else:
+        # Some Wine providers expose the Edit but not the list. The bounded
+        # crop is checked against the actual conversation palette before OCR.
+        rect=(x+2,y+top,x+w-2,y+bottom)
+    if rect[2]-rect[0]<120 or rect[3]-rect[1]<80:
+        raise HistoryError("history_region_unverified")
+    return rect
+
+
+class Reader:
+    def __init__(self,hybrid=None):
+        self.hybrid=hybrid or HybridRoom()
+        self.desktop=self.hybrid.desktop
+
+    def scan(self,room,tail,known,authorize,deadline):
+        with desktop_transaction(timeout=3):
+            authorize()
+            try:
+                focus=open_registered_room(room)
+            except RoomTargetError as exc:
+                if exc.code!="room_not_found":
+                    raise
+                # An explicitly requested room may be opened; the ordinary
+                # exact-title and unique-candidate checks still apply.
+                focus=self.hybrid.open(room,authorize=authorize)
+            with phase(Phase.HISTORY_REGION):
+                data,composer,_=self.hybrid._snapshot_room(focus,authorize,allow_equivalent=True)
+                rect=history_region(data,composer)
+            x,y,w,h=data["native_geometry"]
+            shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,w,h)
+            def guard():
+                if time.monotonic() >= deadline:
+                    raise HistoryError("history_deadline")
+                self.hybrid._guard_room(focus,authorize)
+                if _geometry(shell)!=(x,y,w,h):
+                    raise HistoryError("history_window_changed")
+            def capture():
+                guard()
+                crop=_crop(self.desktop.screenshot_png(),(rect[0],rect[1],rect[2]-rect[0],rect[3]-rect[1]))
+                guard()
+                return crop
+            def scroll(direction,steps):
+                guard()
+                # Wheel at a verified point inside this same room only.
+                point=((rect[0]+rect[2])//2,(rect[1]+rect[3])//2)
+                _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+                actual,path=_pointer_path()
+                if actual!=point or focus.window not in path:
+                    raise HistoryError("history_pointer_unverified")
+                guard()
+                self.desktop.scroll(direction,steps=steps)
+                time.sleep(.25)
+                return capture()
+            def same(a,b):
+                return a.size==b.size and ImageChops.difference(a,b).getbbox() is None
+            # Settle at bottom, using scroll only; never issue keyboard or
+            # clipboard input. Two stable down-scroll observations are required.
+            page=capture(); steady=0
+            for _ in range(8):
+                next_page=scroll("down",8)
+                steady=steady+1 if same(page,next_page) else 0
+                page=next_page
+                if steady>=2: break
+            else: raise HistoryError("history_bottom_unverified")
+            latest=page
+            prior=view_bubbles(page)
+            all_items=prior
+            selection=None
+            for index in range(MAX_PAGES):
+                selection=select_new(all_items,tail,known,exhausted=not tail and len(received(all_items))>=FALLBACK_COUNT)
+                if selection is not None: break
+                if len(all_items)>=MAX_BUBBLES or index==MAX_PAGES-1:
+                    selection=select_new(all_items,tail,known,exhausted=True)
+                    break
+                older_image=scroll("up",1)
+                if same(page,older_image):
+                    # Check the same endpoint once more; an unstable frame is not a top.
+                    if not same(older_image,scroll("up",1)):
+                        raise HistoryError("history_scroll_unstable")
+                    selection=select_new(all_items,tail,known,exhausted=True)
+                    break
+                older=view_bubbles(older_image,scrolling=True)
+                all_items=merge_older(older,prior,all_items)
+                if len(all_items)>MAX_BUBBLES:
+                    selection=select_new(all_items,tail,known,exhausted=True)
+                    break
+                page,prior=older_image,older
+            if selection is None:
+                raise HistoryError("history_anchor_unverified")
+            mode,selected=selection
+            if len(selected)>MAX_BUBBLES:
+                raise HistoryError("history_limit")
+            # Return to bottom before storage; verify exact room again and
+            # reject any concurrent change to the captured newest viewport.
+            for _ in range(MAX_PAGES+2):
+                final=scroll("down",8)
+                if same(final,latest):
+                    break
+            else: raise HistoryError("history_latest_changed")
+            with phase(Phase.OCR):
+                rows=[decode_received(item,deadline) for item in selected]
+            if not same(capture(),latest):
+                raise HistoryError("history_latest_changed")
+            guard()
+            return mode,rows
+
+
+class Service:
+    def __init__(self,archive=None,reader=None):
+        self.archive=archive or Archive()
+        self.reader=reader or Reader()
+        self.lock=Lock()
+
+    @traced(Step.READ)
+    def sync(self,request_id,room,authorize):
+        """Called only from explicit authenticated POST. Serialize desktop use."""
+        if not self.lock.acquire(blocking=False):
+            self.archive.fail(request_id,"history_busy")
+            emit(Step.READ,Event.BUSY)
+            conclude(Outcome.REJECTED)
+            return
+        try:
+            with phase(Phase.AUTHORIZE):
+                authorize()
+            with phase(Phase.HISTORY_BASELINE):
+                tail,known=self.archive.tail(room)
+            with phase(Phase.HISTORY_SCAN):
+                mode,rows=self.reader.scan(room,tail,known,authorize,time.monotonic()+MAX_SECONDS)
+            with phase(Phase.HISTORY_STORE):
+                self.archive.finish(request_id,room,mode,rows,authorize)
+            emit(Step.READ,Event.SAVED)
+            print("KAKAO_HISTORY saved",len(rows),"mode",mode,flush=True)
+        except (HistoryError,NamedChatError,RoomTargetError) as exc:
+            self.archive.fail(request_id,exc.code)
+            conclude(Outcome.REJECTED)
+            print("KAKAO_HISTORY blocked",exc.code,flush=True)
+        except Exception:
+            # No raw exceptions, room name, text or request identifiers in logs.
+            self.archive.fail(request_id,"history_unavailable")
+            conclude(Outcome.REJECTED)
+            print("KAKAO_HISTORY blocked history_unavailable",flush=True)
+        finally:
+            self.lock.release()

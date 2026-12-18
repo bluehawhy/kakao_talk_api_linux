@@ -54,7 +54,9 @@
     #chat-read-coordinates input { width:5.5rem; }
     #chat-read-results { overflow-wrap:anywhere; white-space:pre-wrap; line-height:1.6; }
     #notice-archive[hidden] { display: none; }
-    #notice-archive-list { overflow-wrap:anywhere; white-space:pre-wrap; }
+    #notice-archive-list, #history-results { overflow-wrap:anywhere; white-space:pre-wrap; }
+    #history-results li { margin:8px 0; }
+    #history-form input { max-width:100%; }
     #self-test-panel[hidden] { display: none; }
     #self-room-shot { display:block; max-width:100%; max-height:61vh; width:auto; height:auto; margin:8px auto; cursor:crosshair; }
     #self-room-shot[hidden] { display: none; }
@@ -135,6 +137,17 @@
       </form>
       <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 입력한 정확한 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
+    </section>
+    <section class="card tools" aria-labelledby="history-title">
+      <h2 id="history-title">받은 메시지 저장</h2>
+      <form id="history-form" class="controls diagnostic-controls">
+        <label>채팅방 <input id="history-room" maxlength="120" autocomplete="off" required disabled></label>
+        <button id="history-sync" type="submit" disabled>받은 메시지 가져오기</button>
+        <button id="history-latest" type="button" disabled>저장 결과 보기</button>
+      </form>
+      <p class="ocr-summary">요청할 때만 마지막 저장 지점 이후의 받은 메시지를 저장합니다. 저장 기준을 찾지 못하면 최근 받은 메시지 최대 10개를 확인합니다. 채팅방을 열면 읽음으로 표시될 수 있으며 OCR이 불확실하면 저장하지 않습니다.</p>
+      <p id="history-status" class="notice" role="status" aria-live="polite"></p>
+      <ol id="history-results" aria-label="저장된 받은 메시지"></ol>
     </section>
     <section id="notice-archive" class="card tools" aria-labelledby="notice-archive-title" hidden>
       <div class="tools-header">
@@ -1835,6 +1848,101 @@
         } finally { if(attempt===version){busy=false;sync();} }
       });
       sync();
+    })();
+  </script>
+  <script>
+    (() => {
+      const el = key => document.getElementById("history-" + key);
+      const form=el("form"), room=el("room"), sync=el("sync"),
+        latest=el("latest"), line=el("status"), results=el("results");
+      let generation=0, busy=false, pending=null, timer=null;
+      const reset=()=>{ generation++; busy=false; clearTimeout(timer); timer=null; pending=null;
+        room.value=""; line.textContent=""; results.replaceChildren(); update(); };
+      function update(){
+        room.disabled=!token||busy||!!pending;
+        sync.disabled=!token||busy||!!pending;
+        latest.disabled=!token||busy||!!pending;
+      }
+      function errorText(code){
+        return ({
+          history_anchor_ambiguous:"저장 기준이 모호하여 중복 방지를 위해 저장하지 않았어요.",
+          history_scroll_overlap_unverified:"스크롤 전후의 말풍선이 정확히 연결되지 않아 저장하지 않았어요.",
+          history_content_unverified:"받은 메시지를 정확히 읽지 못해 저장하지 않았어요.",
+          history_latest_changed:"확인하는 중 새 메시지 또는 화면 변화가 있어 저장하지 않았어요.",
+          history_busy:"다른 메시지 저장 작업이 진행 중이에요.",
+          history_interrupted:"저장 작업이 중단됐어요. 다시 요청할 수 있습니다.",
+          history_region_unverified:"대화 영역을 확인하지 못했어요.",
+          history_no_text_bubbles:"확인할 수 있는 텍스트 말풍선이 없어요.",
+        })[code] || "메시지 저장을 완료하지 못했어요 ("+String(code||"unknown")+")";
+      }
+      async function finishStatus(version){
+        if (!token||version!==generation||!pending) return;
+        try {
+          const value=await api("/v1/desktop/chat-history/"+pending);
+          if (version!==generation) return;
+          if (value.state==="running"){
+            line.textContent="서버에서 받은 메시지를 확인 중…";
+            timer=setTimeout(()=>finishStatus(version),2000);
+            return;
+          }
+          pending=null; busy=false;
+          if (value.state==="complete"){
+            const mode={initial:"최초 저장",incremental:"기준 이후 추가",fallback_gap:"기준 미발견 · 최근 최대 10개"}[value.mode]||"저장";
+            line.textContent=mode+" · "+value.saved+"개 추가";
+          } else line.textContent=errorText(value.reason);
+          update();
+        } catch(error){
+          if (version!==generation) return;
+          if (["viewer_session_required","viewer_session_expired"].includes(error.code)) { expireSession(); return; }
+          if(error.code==="history_request_not_found"){pending=null;busy=false;line.textContent="서버에 요청이 등록되지 않았어요. 다시 요청할 수 있습니다.";update();return;}
+          // Status polling never reissues the POST. Allow temporary errors
+          // to settle without enabling a duplicate sync.
+          line.textContent="저장 상태 조회를 다시 시도 중…";
+          timer=setTimeout(()=>finishStatus(version),3000);
+        }
+      }
+      window.addEventListener("kakao-chat-session",reset);
+      window.addEventListener("pagehide",reset);
+      form.addEventListener("submit",async event=>{
+        event.preventDefault();
+        if(!token||busy||pending||!form.reportValidity()) return;
+        const name=room.value;
+        if(!name.trim()||name.trim()!==name){line.textContent="정확한 채팅방 이름을 입력하세요.";return;}
+        const version=++generation;
+        const id=crypto.randomUUID();
+        pending=id; busy=true; results.replaceChildren(); update();
+        line.textContent="서버에 메시지 저장을 요청 중…";
+        try {
+          await api("/v1/desktop/chat-history/sync",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({request_id:id,name,confirm_read:true})});
+          if(version===generation) await finishStatus(version);
+        } catch(error) {
+          if(version!==generation) return;
+          if (["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          // If submission acknowledgement is lost, inspect the same request
+          // ID rather than automatically opening the chat again.
+          if(error.code && error.code!=="service_unavailable"){
+            pending=null;busy=false;line.textContent=errorText(error.code);update();
+          } else { line.textContent="요청 결과를 확인 중…"; await finishStatus(version); }
+        }
+      });
+      latest.addEventListener("click",async()=>{
+        if(!token||busy||pending||!room.value.trim())return;
+        const version=++generation;busy=true;results.replaceChildren();update();
+        try{
+          const data=await api("/v1/desktop/chat-history/latest",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:room.value,limit:10})});
+          if(version!==generation)return;
+          for(const row of data.items||[]){
+            const item=document.createElement("li");
+            item.textContent=row.text+" · OCR "+row.ocr_confidence+"%";
+            results.append(item);
+          }
+          line.textContent="DB 저장 결과 "+results.childElementCount+"개 (최근 10개)";
+        }catch(error){if(version===generation){
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code))expireSession();
+          else line.textContent=errorText(error.code);
+        }}finally{if(version===generation){busy=false;update();}}
+      });
+      update();
     })();
   </script>
 </body>

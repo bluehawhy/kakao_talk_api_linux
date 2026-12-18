@@ -30,7 +30,7 @@ class Bubble:
     rect: tuple[int, int, int, int]
 
 
-def _bubble_boxes(image):
+def _bubble_boxes(image, *, scrolling=False, history=False):
     """Find connected white/yellow shapes by joining adjacent pixel runs.
 
     Kakao's default blue-gray conversation background is intentionally not
@@ -85,22 +85,36 @@ def _bubble_boxes(image):
     result, incomplete = [], False
     for left, top, right, bottom, area, color in components.values():
         w, h = right - left, bottom - top
-        if not (24 <= w <= width * .86 and 15 <= h <= min(250, height * .7)):
-            continue
-        # Rounded profile circles/icons can have a similar color and fill.
-        if area < w * h * .68 or (w < 42 and w < h * 1.2):
-            continue
+        if history:
+            # In a verified conversation panel a short Korean reply may be
+            # nearly square; distinguish it from the avatar by the avatar rail.
+            if color == 1 and left < min(38, width * .095):
+                continue
+            if not (18 <= w <= width * .93 and 15 <= h <= height):
+                continue
+            if area < w * h * .60:
+                continue
+        else:
+            if not (24 <= w <= width * .86 and 15 <= h <= min(250, height * .7)):
+                continue
+            # Rounded profile circles/icons can have a similar color and fill.
+            if area < w * h * .68 or (w < 42 and w < h * 1.2):
+                continue
         if (color == 1 and left > width * .44) or (color == 2 and right < width * .56):
             continue
         # A partial bubble at the top is normal when scrolled to the bottom.
         # A partial bubble at the bottom/side could hide a newer message.
         if left <= 1 or right >= width - 1 or bottom >= height - 1:
-            incomplete = True
+            # During upward scrolling, a clipped bottom bubble is expected.
+            # It is accepted only when the next complete viewport overlaps.
+            if not (scrolling and bottom >= height - 1 and left > 1 and right < width - 1):
+                incomplete = True
             continue
         if top > 1:
             result.append(Bubble("left" if color == 1 else "right", (left, top, right, bottom)))
     result.sort(key=lambda bubble: (bubble.rect[1], bubble.rect[0]))
-    return result[-MAX_BUBBLES:], incomplete or len(result) > MAX_BUBBLES
+    limit=32 if history else MAX_BUBBLES
+    return result[-limit:], incomplete or len(result) > limit
 
 
 def read_bubbles(image: Image.Image, *, origin=(0, 0), language="kor+eng"):

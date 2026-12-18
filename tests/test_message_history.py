@@ -1,0 +1,230 @@
+from pathlib import Path
+from io import BytesIO
+import time
+from types import SimpleNamespace
+from tempfile import TemporaryDirectory
+import unittest
+from uuid import uuid4
+from unittest.mock import Mock, patch
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from app import message_history as h, main, gateway
+
+
+def msg(key,y=0,side="left"):
+    return h.BubbleFrame(side,key,y)
+
+
+class SelectionTests(unittest.TestCase):
+    def test_initial_latest_ten_received_not_outgoing(self):
+        # 목적/방법: 처음 저장할 때 나의 메시지는 제외하고 받은 말풍선만 최근 10개 선택.
+        items=[msg(str(i),side="right" if i%2 else "left") for i in range(30)]
+        mode, selected=h.select_new(items,[],[],exhausted=True)
+        self.assertEqual(mode,"initial")
+        self.assertEqual([x.key for x in selected],[str(i) for i in range(10,30,2)])
+
+    def test_incremental_preserves_repeated_new_text(self):
+        # 목적/방법: 이전 기준 이후 같은 내용이 두 번 와도 개별 행으로 유지한다.
+        items=[msg("a"),msg("b"),msg("out",side="right"),msg("b"),msg("b"),msg("c")]
+        mode,selected=h.select_new(items,["a","b"],["a","b"],exhausted=True)
+        self.assertEqual(mode,"incremental")
+        self.assertEqual([x.key for x in selected],["b","b","c"])
+
+    def test_no_new_messages(self):
+        # 목적/방법: 마지막으로 저장된 메시지가 최신이면 0건으로 끝난다.
+        self.assertEqual(h.select_new([msg("a"),msg("b")],["a","b"],["a","b"],exhausted=True),("incremental",[]))
+
+    def test_missing_anchor_fallback_and_overlap_safety(self):
+        # 목적/방법: 기준이 사라졌으면 최근 10개, 중복 여부를 증명할 수 없으면 미저장.
+        items=[msg(str(i)) for i in range(15)]
+        self.assertIsNone(h.select_new(items,["old1","old2"],["old1","old2"],exhausted=False))
+        mode,result=h.select_new(items,["old1","old2"],["old1","old2"],exhausted=True)
+        self.assertEqual((mode,len(result)),("fallback_gap",10))
+        with self.assertRaisesRegex(h.HistoryError,"history_anchor_ambiguous"):
+            h.select_new(items,["old1","old2"],["old1","old2","12"],exhausted=True)
+
+    def test_ambiguous_anchor_blocks(self):
+        # 목적/방법: 반복 문맥이 두 군데 존재할 때 어느 쪽 이후인지 추측하지 않는다.
+        items=[msg(k) for k in "ababz"]
+        self.assertIsNone(h.anchor_index(items,["a","b"]))
+        with self.assertRaisesRegex(h.HistoryError,"history_anchor_ambiguous"):
+            h.select_new(items,["a","b"],["a","b"],exhausted=True)
+
+    def test_scroll_merge_requires_overlap_and_geometry(self):
+        # 목적/방법: 한 페이지 위로 이동해 겹친 두 버블을 정확히 한 번만 이어 붙인다.
+        newer=[msg("b",15),msg("c",55),msg("d",100)]
+        older=[msg("a",15),msg("b",90),msg("c",130)]
+        self.assertEqual([x.key for x in h.merge_older(older,newer,newer)],list("abcd"))
+        with self.assertRaisesRegex(h.HistoryError,"history_scroll_overlap_unverified"):
+            h.merge_older([msg("a",15),msg("b",90),msg("c",110)],newer,newer)
+        with self.assertRaisesRegex(h.HistoryError,"history_scroll_overlap_unverified"):
+            h.merge_older([msg("a",15),msg("x",90)],newer,newer)
+
+    def test_crop_only_and_outgoing_not_retained(self):
+        # 목적/방법: 파란 대화 배경의 흰색/노란색 말풍선을 별도로 검출하며 발신 이미지 사본은 보존하지 않는다.
+        image=Image.new("RGB",(380,240),"#b4c8d8")
+        draw=ImageDraw.Draw(image)
+        draw.rounded_rectangle((42,23,211,65),radius=7,fill="white")
+        draw.rounded_rectangle((160,100,345,141),radius=8,fill="#ffeb37")
+        rows=h.view_bubbles(image)
+        self.assertEqual([r.side for r in rows],["left","right"])
+        self.assertIsNotNone(rows[0].crop)
+        self.assertIsNone(rows[1].crop)
+        with self.assertRaises(h.HistoryError):
+            h.view_bubbles(Image.new("RGB",(380,240),"white"))
+
+    def test_region_uses_live_composer_position(self):
+        # 목적/방법: 창 위치 및 크기가 바뀌어도 메시지 영역은 상대 좌표로 재계산한다.
+        row=[3,0,520,400,90,50004,1,1,0,0,48]
+        data={"bounds":[400,80,400,640],"native_geometry":(400,80,400,640),"rows":[]}
+        self.assertEqual(h.history_region(data,row),(402,163,798,595))
+        moved={**data,"bounds":[0,0,408,674],"native_geometry":(0,0,408,674)}
+        self.assertEqual(h.history_region(moved,row),(2,87,406,515))
+        with self.assertRaises(h.HistoryError):
+            h.history_region({**data,"native_geometry":(0,0,400,640)},row)
+
+
+class ReaderTests(unittest.TestCase):
+    def test_reader_scans_one_exact_room_restores_bottom_and_decodes_only_new(self):
+        # 목적/방법: 합성 스크롤 화면으로 수신 기준까지 역탐색한 뒤 새 말풍선만 해석하는 전체 흐름을 검증.
+        desktop=Mock()
+        hybrid=Mock(desktop=desktop)
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="정확한 방")
+        composer=[3,0,520,400,90,50004,1,1,0,0,48]
+        data={"bounds":[0,0,400,640],"native_geometry":(0,0,400,640),"rows":[]}
+        hybrid._snapshot_room.return_value=(data,composer,None)
+        screens=[Image.new("RGB",(400,640),(10,100,200)),Image.new("RGB",(400,640),(20,100,200))]
+        position=[0]
+        def png():
+            buf=BytesIO();screens[position[0]].save(buf,format="PNG");return buf.getvalue()
+        def wheel(direction,steps):
+            position[0]=min(1,position[0]+1) if direction=="up" else 0
+        desktop.screenshot_png.side_effect=png
+        desktop.scroll.side_effect=wheel
+        def bubbles(img,**kw):
+            return ([msg("c",15),msg("d",55),msg("e",100)] if img.getpixel((0,0))[0]==10
+                    else [msg("a",10),msg("b",50,side="left"),msg("c",90),msg("d",130)])
+        with patch.object(h,"open_registered_room",return_value=focus) as opened,\
+             patch.object(h,"_geometry",return_value=(0,0,400,640)),\
+             patch.object(h,"_pointer_path",return_value=((200,299),(42,))),\
+             patch.object(h,"_run") as run,patch.object(h.time,"sleep"),\
+             patch.object(h,"view_bubbles",side_effect=bubbles),\
+             patch.object(h,"decode_received",side_effect=lambda item,deadline:(item.key,item.key,99)) as decode:
+            # rect is (2,83,398,515), wheel point center is (200,299).
+            mode,rows=h.Reader(hybrid).scan("정확한 방",["a","b"],["a","b"],lambda:None,time.monotonic()+10)
+        opened.assert_called_once_with("정확한 방")
+        self.assertEqual(mode,"incremental")
+        self.assertEqual([x[1] for x in rows],["c","d","e"])
+        self.assertEqual(decode.call_count,3)
+        self.assertEqual(position[0],0)
+        self.assertTrue(all(call.args[:2]==("xdotool","mousemove") for call in run.call_args_list))
+        desktop.press.assert_not_called()
+        desktop.paste_text.assert_not_called()
+
+class ArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.archive=h.Archive(Path(self.temp.name)/"private",clock=lambda:1000)
+        self.auth=Mock()
+
+    def test_atomic_and_isolated_by_room(self):
+        # 목적/방법: 방별 기준 및 수신 본문을 유지하며 동일 요청 UUID를 재처리하지 않는다.
+        rid=str(uuid4())
+        self.assertEqual(self.archive.start(rid,"테스트방"),("running",True))
+        self.archive.finish(rid,"테스트방","initial",[("key","메시지",99.0),("key","메시지",99.0)],self.auth)
+        self.assertEqual(self.archive.start(rid,"테스트방"),("complete",False))
+        self.assertEqual(self.archive.status(rid)["saved"],2)
+        self.assertEqual([x["text"] for x in self.archive.latest("테스트방")],["메시지","메시지"])
+        self.assertEqual(self.archive.latest("다른방"),[])
+        self.assertEqual(self.archive.tail("테스트방")[0],["key","key"])
+        with self.assertRaisesRegex(h.HistoryError,"history_request_conflict"):
+            self.archive.start(rid,"다른방")
+        self.assertEqual(self.archive.path.stat().st_mode & 0o777,0o600)
+
+    def test_authorization_expiry_preserves_existing_data(self):
+        # 목적/방법: OCR 도중 세션이 만료되면 한 건도 추가하지 않는다.
+        rid=str(uuid4())
+        self.archive.start(rid,"방")
+        def expired(): raise HTTPException(401)
+        with self.assertRaises(HTTPException):
+            self.archive.finish(rid,"방","initial",[("key","저장금지",99.0)],expired)
+        self.assertEqual(self.archive.latest("방"),[])
+
+    def test_failure_never_moves_anchor(self):
+        # 목적/방법: 읽기 실패·불완전 경우 저장 기준은 기존 내용 그대로 유지.
+        rid=str(uuid4())
+        self.archive.start(rid,"방")
+        self.archive.finish(rid,"방","initial",[("key","기존",99.0)],self.auth)
+        rid2=str(uuid4())
+        self.archive.start(rid2,"방")
+        reader=Mock()
+        reader.scan.side_effect=h.HistoryError("history_content_unverified")
+        h.Service(archive=self.archive,reader=reader).sync(rid2,"방",self.auth)
+        self.assertEqual(self.archive.status(rid2)["state"],"blocked")
+        self.assertEqual(self.archive.tail("방")[0],["key"])
+
+    def test_fallback_segment_and_text_collision(self):
+        # 목적/방법: 유실 기준 이후의 새로운 문맥만 다음 기준으로 사용하고 크기 변경으로 지문이 바뀐 중복은 차단.
+        rid=str(uuid4())
+        self.archive.start(rid,"방")
+        self.archive.finish(rid,"방","initial",[("old1","첫 문장",95),("old2","기존",95)],self.auth)
+        rid2=str(uuid4())
+        self.archive.start(rid2,"방")
+        with self.assertRaisesRegex(h.HistoryError,"history_anchor_ambiguous"):
+            self.archive.finish(rid2,"방","fallback_gap",[("changed-render","첫문장",95)],self.auth)
+        self.archive.finish(rid2,"방","fallback_gap",[("new1","새 메시지",98)],self.auth)
+        self.assertEqual(self.archive.tail("방")[0],["new1"])
+        self.assertEqual(len(self.archive.latest("방")),3)
+
+    def test_expired_running_receipt(self):
+        # 목적/방법: 컨테이너 재시작 등 작업이 끊기면 영구 대기 상태로 남지 않는다.
+        rid=str(uuid4())
+        self.archive.start(rid,"방")
+        self.archive.clock=lambda:1000+h.MAX_SECONDS+61
+        self.assertEqual(self.archive.status(rid)["reason"],"history_interrupted")
+
+
+class ApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp=TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.archive=h.Archive(Path(self.temp.name)/"private")
+        self.reader=Mock()
+        self.reader.scan.return_value=("initial",[("key","수신 테스트",97)])
+        self.service=h.Service(archive=self.archive,reader=self.reader)
+        self.web=TestClient(main.app)
+        self.headers={"Authorization":"Bearer test"}
+        self.payload={"name":"테스트방","request_id":str(uuid4()),"confirm_read":True}
+
+    def test_api_explicit_request_and_read_only_status(self):
+        # 목적/방법: 명시 POST에만 수집이 일어나고 GET/DB 조회는 방 열기나 수집을 하지 않는다.
+        with patch.object(main,"_message_history",self.service),patch.object(main,"authorize_viewer_session"):
+            r=self.web.post("/v1/desktop/chat-history/sync",json=self.payload,headers=self.headers)
+            self.assertEqual(r.status_code,202)
+            self.assertEqual(r.headers["cache-control"],"no-store")
+            r=self.web.get("/v1/desktop/chat-history/"+self.payload["request_id"],headers=self.headers)
+            self.assertEqual(r.json()["state"],"complete")
+            r=self.web.post("/v1/desktop/chat-history/latest",json={"name":"테스트방"},headers=self.headers)
+            self.assertEqual(r.json()["items"][0]["text"],"수신 테스트")
+            self.web.post("/v1/desktop/chat-history/sync",json=self.payload,headers=self.headers)
+            self.reader.scan.assert_called_once()
+        self.assertEqual(gateway.upstream_for("v1/desktop/chat-history/sync"),gateway.DESKTOP_URL)
+
+    def test_auth_and_confirmation_required(self):
+        # 목적/방법: 인증 실패 또는 읽음 동의 누락은 수집 시작 전에 차단한다.
+        with patch.object(main,"_message_history",self.service),patch.object(main,"authorize_viewer_session",side_effect=HTTPException(401)):
+            self.assertEqual(self.web.post("/v1/desktop/chat-history/sync",json=self.payload).status_code,401)
+        with patch.object(main,"_message_history",self.service),patch.object(main,"authorize_viewer_session"):
+            r=self.web.post("/v1/desktop/chat-history/sync",json={**self.payload,"confirm_read":False})
+            self.assertEqual(r.status_code,422)
+            r=self.web.post("/v1/desktop/chat-history/sync",json={**self.payload,"unexpected":"secret"})
+            self.assertEqual(r.json()["detail"]["code"],"invalid_chat_request")
+            self.assertNotIn("secret",r.text)
+        self.reader.scan.assert_not_called()
+
+
+if __name__=="__main__": unittest.main()
