@@ -838,7 +838,10 @@
           copy.disabled = false;
           state.textContent = searchQuery ?
             "접근성 검증된 검색 결과 행 " + result.count + "개 (전체 후보 " + result.candidate_rows + "개) · " +
-            (result.query_uia_verified ? "검색어 UIA 일치" : "검색어 UIA 값 미확인") :
+            (result.query_uia_verified ? "검색어 UIA 일치" : "검색어 UIA 값 미확인") +
+            (Array.isArray(result.full_match_ids) ? " · 이름 100% 일치 " + result.full_match_ids.length + "개" +
+              (result.full_match_ids.length ? " (ID " + result.full_match_ids.join(", ") + ")" : "") +
+              " · 후보 일치만 " + (result.candidate_only_ids || []).length + "개" : "") :
             "전체 " + data.total + "개 · 제공된 행 " + data.rows.length + "개";
         } catch (error) {
           if (run !== generation || session !== token || !dialog.open) return;
@@ -913,7 +916,7 @@
           pick.addEventListener("click",()=>{selected=selected===id?null:id;draw();});
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
-          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"본인 이름":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":""].filter(Boolean).join("/");
+          const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
           for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",flagsText||"미확인"]) {
             const cell=document.createElement("td");cell.textContent=value;tr.append(cell);
           }
@@ -1702,7 +1705,7 @@
             const queryEvidence=document.createElement("p");queryEvidence.textContent=data.query_uia?"접근성 검색어 값 정확히 일치":"접근성 검색어 값 미확인";images.append(queryEvidence);
             for(const candidate of data.candidates){
               showImage(candidate.png,"검색 결과 후보 "+(candidate.index+1)+" 제목");
-              const evidence=document.createElement("p");evidence.textContent=candidate.uia_exact?"접근성 이름 정확히 일치":"접근성 이름 미확인";images.append(evidence);
+              const evidence=document.createElement("p");evidence.textContent=candidate.uia_exact?"접근성 이름 100% 일치":"접근성 이름 완전 일치 미확인";images.append(evidence);
               const b=document.createElement("button");
               b.type="button";b.textContent="후보 "+(candidate.index+1)+" 확인 후 열기";
               b.addEventListener("click",()=>reviewStep("open",{index:candidate.index}));
