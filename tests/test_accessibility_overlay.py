@@ -88,6 +88,15 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             overlay.parse(json.dumps(data).encode())
 
+    def test_exact_name_flag_requires_list_item_and_candidate(self):
+        # 목적/방법: 새 완전 일치 flag는 이름 후보 목록 행에서만 유효하다.
+        row=[1,82,114,304,70,50007,0,1,4,0,48|2048|65536]
+        data={**self.data,"rows":[row]}
+        self.assertEqual(overlay.parse(json.dumps(data).encode()),data)
+        for invalid in ([*row[:-1],48|65536], [*row[:5],50004,*row[6:]]):
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps({**data,"rows":[invalid]}).encode())
+
     def test_parser_rejects_text_and_duplicate_or_outside_geometry(self):
         # 목적/방법: 개인 텍스트, 중복 번호, 크기 범위를 벗어난 네이티브 응답을 거부한다.
         for value in [
