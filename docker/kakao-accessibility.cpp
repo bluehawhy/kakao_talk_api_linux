@@ -464,7 +464,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
            x>=width/7 && y>=110 && w>=width/3 && h<=110) {
             // Compare only the owner's configured name. Never expose other
             // chat names, messages, or composite descriptions.
-            wchar_t combined[40]{};
+            wchar_t combined[128]{};
             swprintf(combined,ARRAYSIZE(combined),L"나 %ls",self_name);
             auto name=accessible_name(e.get());
             bool combined_match=same(name.get(),combined);
@@ -622,7 +622,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
-    if(!wcscmp(mode,L"inspect_owner")) return inspect(c,name);
+    if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
@@ -670,15 +670,21 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name) {
 }
 
 int wmain(int argc,wchar_t **argv) {
-    if(argc!=3 || !*argv[2] || wcslen(argv[2])>32) return 30;
-    // Fixed smoke test only; configured owner name is independently enforced in Python.
-    for(const wchar_t *p=argv[2]; *p;p++)
-        if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
+    if(argc!=3 || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
+    // Generic names are permitted only for read-only observations. The Python
+    // caller verifies the allowlist and owns all input and send actions.
+    bool generic=!wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room");
+    if(wcslen(argv[2])>(generic?120:32)) return 30;
+    for(const wchar_t *p=argv[2]; *p;p++) {
+        if(generic) {
+            if(*p<32 || (*p>=127 && *p<=159)) return 30;
+        } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
+    }
     bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room");
     if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_owner")) return 30;
+        wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;

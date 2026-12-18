@@ -1,0 +1,88 @@
+"""QA of shared UIA geometry and exact OCR verification."""
+import base64
+from io import BytesIO
+import unittest
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from app import hybrid_room as h
+from app.internal_draft import Focus
+from app.named_chat import NamedChatError
+from app.screen_ocr import Word
+
+
+def snapshot(*rows):
+    buf=BytesIO()
+    Image.new("RGB",(400,640),"white").save(buf,format="PNG")
+    return {"bounds":[0,0,400,640],"rows":[list(r) for r in rows],
+            "png":base64.b64encode(buf.getvalue()).decode()}
+
+
+def row(i=1,flags=8192|48,label=5):
+    return [i,70,122+(i-1)*60,320,60,50007,1,1,label,0,flags]
+
+
+class HybridRoomTests(unittest.TestCase):
+    def test_ocr_exact_name_not_similarity(self):
+        # 목적: 제목 OCR은 정확한 이름만 허용하고 유사 이름을 차단한다.
+        # 방법: 이름 끝 한 글자가 다른 후보와 올바른 후보를 각각 공급한다.
+        img=Image.new("RGB",(120,40),"white")
+        with patch.object(h,"_ocr",return_value=[[Word("합성(나비스)",90,1,1,60,15)]]):
+            self.assertTrue(h._exact_ocr(img,(0,0,120,40),"합성(나비스)"))
+            self.assertFalse(h._exact_ocr(img,(0,0,120,40),"합성(나비)"))
+
+    def test_unique_structural_row_uses_ocr(self):
+        # 목적: UIA 이름이 미노출이면 해당 행의 OCR만 사용한다.
+        # 방법: 역할, hit가 확인된 유일 행을 정확한 OCR과 연결한다.
+        data=snapshot(row())
+        with patch.object(h,"_exact_ocr",return_value=True) as ocr:
+            self.assertEqual(h._row(data,"합성방"),row())
+            ocr.assert_called_once()
+        with patch.object(h,"_exact_ocr",return_value=False):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                h._row(data,"합성방")
+
+    def test_duplicate_rows_even_if_only_one_exact_block(self):
+        # 목적: 동명 또는 추가 후보를 자동 선택하지 않는다.
+        # 방법: 두 행 중 하나만 정확한 UIA 제목일 때도 차단한다.
+        d=snapshot(row(flags=2048|48,label=4),row(2))
+        with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):
+            h._row(d,"합성방")
+
+    def test_exact_uia_supports_emoji_not_blind_ocr_guess(self):
+        # 목적: OCR이 이모지를 못 읽어도 정확한 접근성 이름으로 검증 가능.
+        # 방법: UIA에서 정확한 이름 flag가 반환된 경우에만 허용.
+        target=row(flags=2048|48,label=4)
+        with patch.object(h,"_exact_ocr",return_value=False):
+            self.assertEqual(h._row(snapshot(target),"합성🩷"),target)
+
+    def test_nonowned_row_never_selected(self):
+        # 목적: 다른 창이 가린 위치를 클릭하지 않는다.
+        # 방법: hit root/PID가 없는 행을 주입.
+        with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+            h._row(snapshot(row(flags=8192)),"합성방")
+
+    def test_nonempty_composer_blocks_paste(self):
+        # 목적: 기존 초안을 덮거나 합쳐 보내지 않는다.
+        # 방법: 접근성 비어있지 않음 flag의 composer 모의.
+        control=Mock(); room=h.HybridRoom(desktop=control,native=Mock())
+        focus=Focus(42,42,"합성방",5,"22")
+        edit=[1,10,500,350,100,50004,1,1,0,0,1024|48]
+        with patch.object(room,"_snapshot_room",return_value=({},edit,Image.new("RGB",(350,100)))),patch.object(h,"paste_draft") as paste:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_composer_not_empty"):
+                room.paste(focus,"합성",authorize=Mock())
+            paste.assert_not_called()
+
+    def test_failed_exact_readback_and_ocr_blocks_dispatch(self):
+        # 목적: 본문을 클립보드나 OCR로 확인하지 못하면 Enter를 누르지 않는다.
+        # 방법: 두 검증 모두 실패시키고 실제 입력 호출 없음을 확인.
+        control=Mock(); room=h.HybridRoom(desktop=control,native=Mock())
+        focus=Focus(42,42,"합성방",5,"22")
+        edit=[1,10,500,350,100,50004,1,1,0,0,1024|48]
+        result=({},edit,Image.new("RGB",(350,100)))
+        with patch.object(room,"_snapshot_room",return_value=result),patch.object(room,"_click_composer"),patch.object(h,"verify_test_draft",side_effect=h.DesktopError("copy")),patch.object(h,"_exact_ocr",return_value=False):
+            guard=Mock()
+            with self.assertRaisesRegex(NamedChatError,"hybrid_draft_unverified"):
+                room.send(focus,"합성",authorize=Mock(),before_dispatch=guard)
+            guard.assert_not_called();control.press.assert_not_called()

@@ -107,3 +107,5 @@ docker compose down
 4. 메시지 수신과 대화 조회는 이후에 별도로 검토합니다.
 
 Docker 실행 초안과 제한은 [실행 기반 문서](docs/06-runtime.md)를 확인하세요. 실기 검증 전이므로 운영에 사용하지 마세요.
+
+- [공통 채팅방 전송 (UIA + OCR)](docs/18-unified-hybrid-send.md)

@@ -78,7 +78,7 @@ def same_frame(first, second, data):
     return len(edits)==1
 
 
-def inspect(authorize, control=None):
+def inspect(authorize, control=None, *, target_name=None):
     control = control or DesktopControl()
     # Never activate any window; the owner chooses the visible Kakao main screen.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
@@ -89,7 +89,8 @@ def inspect(authorize, control=None):
         g1 = _geometry(shell)
         before = control.screenshot_png()
         owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
-        args=("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가")
+        args=(("inspect_target",target_name) if target_name is not None else
+              ("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가"))
         data = parse(_run("wine", "/opt/kakao/kakao-accessibility.exe", *args, timeout=16))
         g2 = _geometry(shell)
         if shell_identity(xid, focused=True) != shell or g1 != g2:

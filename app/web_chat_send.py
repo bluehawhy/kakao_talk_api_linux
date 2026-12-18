@@ -7,23 +7,19 @@ import json
 import os
 from pathlib import Path
 
-from app.auto_self_room import AutoSelfError, AutoSelfRoom
-from app.accessibility_self import AccessibilitySelf, is_smoke_test
-from app.closed_room_target import API_SELF_CHAT_LAUNCH_DIR, ClosedRoomError, ClosedRoomLauncher
+from app.closed_room_target import ClosedRoomError
+from app.hybrid_room import HybridRoom
 from app.desktop_control import DesktopError, desktop_transaction
-from app.internal_draft import paste_draft
-from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
-from app.internal_self_test import SendUnconfirmed, send_confirmed_draft, verify_test_draft
+from app.internal_room_target import RoomTargetError, assert_unique_room
+from app.internal_self_test import SendUnconfirmed
 from app.named_chat import Ledger, NamedChatError
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 
 
 class WebChatSend:
-    def __init__(self, *, ledger=None, launcher=None, auto_self=None, accessibility=None):
+    def __init__(self, *, ledger=None, hybrid=None):
         self.ledger = ledger if ledger is not None else Ledger(Path("/data/wine/.kakao-web-send-v1.sqlite3"))
-        self.launcher = launcher if launcher is not None else ClosedRoomLauncher(API_SELF_CHAT_LAUNCH_DIR)
-        self.auto_self = auto_self if auto_self is not None else AutoSelfRoom()
-        self.accessibility = accessibility if accessibility is not None else AccessibilitySelf()
+        self.hybrid = hybrid if hybrid is not None else HybridRoom()
 
     @staticmethod
     def _allow(name):
@@ -95,7 +91,6 @@ class WebChatSend:
             self.ledger.begin(request_id,fingerprint)
             reserved = False
             failure = Reason.SEND_TARGET
-            uia_only = is_smoke_test(name, text)
 
             def guard_send():
                 # Reserve before emitting the input event. If anything fails
@@ -111,30 +106,8 @@ class WebChatSend:
             try:
                 with phase(Phase.FIND_TARGET):
                     emit(Step.SEND, Event.TARGET_SEARCH)
-                    try:
-                        _unique_candidate(name)
-                    except RoomTargetError as exc:
-                        if exc.code!="room_not_found":
-                            raise
-                    else:
-                        # An exact display title is not proof of the recipient.
-                        # Require using a registered search result and fresh window.
-                        raise ClosedRoomError("close_self_chat_first")
-                    if uia_only:
-                        # This fixed, owner-configured smoke test must establish
-                        # accessibility alone; never silently fall back to OCR.
-                        emit(Step.SEND, Event.AUTO_SEARCH)
-                        focus = self.accessibility.open(name, authorize=authorize)
-                    else:
-                        try:
-                            focus=self.launcher.open(name,authorize=authorize)
-                        except ClosedRoomError as exc:
-                            # Only the owner-configured self-room can derive fresh
-                            # visual search proof instead of reusing an old enrollment.
-                            if exc.code not in {"closed_room_not_enrolled","search_client_changed"} or name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME"):
-                                raise
-                            emit(Step.SEND, Event.AUTO_SEARCH)
-                            focus=self.auto_self.open(name,authorize=authorize)
+                    emit(Step.SEND, Event.AUTO_SEARCH)
+                    focus=self.hybrid.open(name,authorize=authorize)
                 failure = Reason.SEND_FOCUS
                 with phase(Phase.VERIFY_TARGET):
                     authorize()
@@ -143,20 +116,13 @@ class WebChatSend:
                 failure = Reason.SEND_DRAFT
                 with phase(Phase.PASTE_DRAFT):
                     emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
-                    paste_draft(text,window_id=focus.window,expected_title=name)
+                    self.hybrid.paste(focus,text,authorize=authorize)
                 with phase(Phase.VERIFY_DRAFT):
-                    if uia_only:
-                        self.accessibility.verify_draft(name, focus)
-                    else:
-                        verify_test_draft(focus,text)
+                    self.hybrid.verify(focus,text,authorize=authorize)
                     emit(Step.SEND, Event.DRAFT_VERIFIED)
                 failure = Reason.SEND_GATE
                 with phase(Phase.DISPATCH):
-                    if uia_only:
-                        self.accessibility.send(name, focus, before_dispatch=guard_send)
-                    else:
-                        send_confirmed_draft(window_id=focus.window,expected_title=name,expected_focus=focus,
-                                             before_dispatch=guard_send,expected_text=text)
+                    self.hybrid.send(focus,text,authorize=authorize,before_dispatch=guard_send)
             except (DesktopError,OSError,ValueError,NamedChatError) as exc:
                 uncertain=reserved or isinstance(exc,SendUnconfirmed)
                 self.ledger.change(request_id,"dispatching" if reserved else "prepared",
@@ -167,8 +133,6 @@ class WebChatSend:
                     return "dispatch_unknown"
                 conclude(Outcome.REJECTED)
                 emit(Step.SEND, Event.BLOCKED, reason=failure)
-                if isinstance(exc,AutoSelfError):
-                    raise NamedChatError(exc.code) from None
                 if isinstance(exc,(ClosedRoomError,RoomTargetError,NamedChatError)):
                     raise
                 raise NamedChatError("send_blocked") from None
