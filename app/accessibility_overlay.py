@@ -21,7 +21,7 @@ def parse(raw):
     if len(raw) > 65536:
         raise ValueError("oversized")
     data = json.loads(raw)
-    if not isinstance(data, dict) or set(data) != {"bounds", "total", "rows"}:
+    if not isinstance(data, dict) or not {"bounds", "total", "rows"} <= set(data) <= {"bounds", "total", "rows", "name_evidence"}:
         raise ValueError("invalid schema")
     bounds, total, rows = data["bounds"], data["total"], data["rows"]
     if (not isinstance(bounds, list) or len(bounds) != 4 or
@@ -48,6 +48,19 @@ def parse(raw):
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
+    evidence=data.get("name_evidence",[])
+    candidates={r[0] for r in rows if r[10]&2048 and r[10]&48==48}
+    seen=set()
+    if not isinstance(evidence,list) or len(evidence)>len(candidates):
+        raise ValueError("invalid name evidence")
+    for ev in evidence:
+        if (not isinstance(ev,list) or len(ev)!=7 or not all(type(v) is int for v in ev)):
+            raise ValueError("invalid name evidence")
+        idx,direct,msaa,children,title,badge,legacy_badge=ev
+        if (idx not in candidates or idx in seen or not 0<=direct<=12 or not 0<=msaa<=12 or
+                not -1<=children<=256 or any(v not in (0,1) for v in (title,badge,legacy_badge))):
+            raise ValueError("invalid name evidence")
+        seen.add(idx)
     return data
 
 
