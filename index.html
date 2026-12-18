@@ -221,7 +221,7 @@
         <button id="uia-tree-search" type="button" disabled>UIA 검색 개수</button></div>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">현재 카카오톡 창의 접근성 서버 응답(bounds, total, rows)을 가공하지 않고 표시합니다. 화면 이미지와 동작 승인 토큰은 포함하지 않습니다. 이름·입력값 원문은 기존 수집 형식에 포함되지 않습니다.</p>
+        <p class="ocr-summary">현재 카카오톡 창의 접근성 서버 응답(bounds, total, rows)을 가공하지 않고 표시합니다. 화면 이미지와 동작 승인 토큰은 포함하지 않습니다. 이름·입력값 원문은 포함하지 않고, 이름의 뒤쪽 구분자 유형(name_evidence)만 추가로 제공합니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -834,7 +834,9 @@
               !Array.isArray(data.rows)) throw new Error("invalid_overlay");
           // Keep every numeric row and its ordering intact; do not export screenshots
           // or the one-use action tickets attached by the existing overlay API.
-          output.value = JSON.stringify({bounds:data.bounds,total:data.total,rows:data.rows}, null, 2);
+          const raw={bounds:data.bounds,total:data.total,rows:data.rows};
+          if(Array.isArray(data.name_evidence)) raw.name_evidence=data.name_evidence;
+          output.value = JSON.stringify(raw, null, 2);
           copy.disabled = false;
           state.textContent = searchQuery ?
             "접근성 검증된 검색 결과 행 " + result.count + "개 (전체 후보 " + result.candidate_rows + "개) · " +
