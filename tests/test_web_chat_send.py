@@ -1,4 +1,4 @@
-"""Unified send API contracts: identical safety boundaries for every allowed room."""
+"""Unified send API contracts: identical safety boundaries for every exact room."""
 from contextlib import nullcontext
 from pathlib import Path
 import tempfile
@@ -55,13 +55,19 @@ class WebChatSendTests(unittest.TestCase):
             self.assertEqual(self.service.run(str(uuid4()),name,text,Mock()),"dispatched_unconfirmed")
             self.assertEqual([c[0] for c in self.hybrid.mock_calls],["open","paste","verify","send"])
 
-    def test_unallowed_ambiguous_and_failed_ocr_never_dispatch(self):
-        # 목적: 미허용·동명·OCR 미확인인은 어떤 메시지도 전송하지 않는다.
+    def test_no_registered_room_required(self):
+        # 목적: 방 사전 등록 없이 인증 후 동일한 정확한 방 검증 경로를 사용한다.
+        # 방법: 설정에 없는 이름을 전송 경로에 넣어 검증된 방만 한 번 전송하는지 검사한다.
+        auth=Mock()
+        with patch.dict("os.environ",{"KAKAO_WEB_SEND_ROOMS":"not configured"}):
+            self.assertEqual(self.service.run(str(uuid4()),"새 합성방",self.TEXT,auth),"dispatched_unconfirmed")
+        self.hybrid.open.assert_called_once_with("새 합성방",authorize=auth)
+        self.hybrid.send.assert_called_once()
+
+    def test_ambiguous_and_failed_ocr_never_dispatch(self):
+        # 목적: 동명·OCR 미확인인은 사전 등록 여부와 무관하게 전송하지 않는다.
         # 방법: 검색 오류와 본문 검증 오류를 주입하고 기록을 blocked로 확인한다.
         auth=Mock()
-        with self.assertRaisesRegex(NamedChatError,"chat_not_allowed"):
-            self.service.run(str(uuid4()),"미허용",self.TEXT,auth)
-        self.hybrid.open.assert_not_called()
         req=str(uuid4())
         self.hybrid.open.side_effect=NamedChatError("room_ambiguous",409)
         with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):
@@ -105,7 +111,7 @@ class WebChatSendTests(unittest.TestCase):
 
     def test_auth_validation_http_and_no_content_echo(self):
         # 목적: 실제 웹 엔드포인트의 인증 및 비공개 응답을 유지한다.
-        # 방법: 인증 누락, 허용 목록 누락, 접근성 결과 누락, 상태 조회 검증.
+        # 방법: 인증 누락, 미등록 이름의 접근성 검증 실패, 상태 조회 검증.
         c=TestClient(main.app)
         self.addCleanup(c.close)
         def auth(token):
@@ -117,7 +123,7 @@ class WebChatSendTests(unittest.TestCase):
         self.hybrid.open.side_effect=NamedChatError("hybrid_result_unverified",409)
         with patch.object(main,"authorize_viewer_session",side_effect=auth),patch.object(main,"_web_chat_send",self.service):
             self.assertEqual(c.post(route,json=req).status_code,401)
-            self.assertEqual(c.post(route,json={**req,"name":"미허용 방"},headers=headers).status_code,403)
+            self.assertEqual(c.post(route,json={**req,"request_id":str(uuid4()),"name":"새 합성방"},headers=headers).status_code,409)
             response=c.post(route,json=req,headers=headers)
             self.assertEqual(response.json(),{"detail":{"code":"hybrid_result_unverified"}})
             self.assertEqual(response.headers["cache-control"],"no-store")
