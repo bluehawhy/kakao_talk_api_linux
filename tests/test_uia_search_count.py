@@ -1,0 +1,33 @@
+import unittest
+from contextlib import nullcontext
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from fastapi import HTTPException
+from app import main
+
+
+class UiaSearchCountTests(unittest.TestCase):
+    def test_search_counts_owned_rows_without_open_or_send(self):
+        # 목적/방법: 접근성 검색만 수행하고 소속이 확인된 목록 행만 센다.
+        rows = [[1,70,122,320,60,50007,0,1,5,0,8240],
+                [2,70,182,320,60,50007,0,1,5,0,8240],
+                [3,70,242,320,60,50007,0,1,5,0,8192]]
+        data = {"bounds":[0,0,400,640],"total":3,"rows":rows,"png":"not exported"}
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            hybrid.prepare_search.return_value=(None,data,False)
+            res=TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이"})
+            self.assertEqual(res.status_code,200)
+            self.assertEqual(res.json(),{"count":2,"candidate_rows":3,"query_uia_verified":False,"tree":{k:data[k] for k in ("bounds","total","rows")}})
+            hybrid.prepare_search.assert_called_once()
+            self.assertTrue(hybrid.prepare_search.call_args.kwargs["strict"])
+            hybrid.select_open.assert_not_called()
+            hybrid.send.assert_not_called()
+
+    def test_requires_auth_and_rejects_control_characters(self):
+        # 목적/방법: 인증되지 않은 검색과 제어문자 포함 검색을 막는다.
+        with patch.object(main,"authorize_viewer_session",side_effect=HTTPException(401)),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            self.assertEqual(TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이"}).status_code,401)
+            hybrid.prepare_search.assert_not_called()
+        with patch.object(main,"authorize_viewer_session"),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            self.assertEqual(TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이\n"}).status_code,422)
+            hybrid.prepare_search.assert_not_called()
