@@ -19,12 +19,13 @@ from threading import Lock
 from contextlib import contextmanager
 
 from PIL import Image, ImageChops, ImageOps
+from fastapi import HTTPException
 
 from app import chat_ocr
 from app.accessibility_overlay import _crop
 from app.auto_self_room import _geometry, _pointer_path
 from app.closed_room_target import Shell
-from app.desktop_control import DesktopError, desktop_transaction, _run
+from app.desktop_control import DesktopCommandError, DesktopError, DesktopLockTimeout, desktop_transaction, _run
 from app.hybrid_room import HybridRoom
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
@@ -35,6 +36,7 @@ MAX_BUBBLES = 160
 FALLBACK_COUNT = 10
 ANCHOR_COUNT = 4
 MAX_SECONDS = 110
+DESKTOP_WAIT_SECONDS = 30
 MAX_TEXT = 4000
 
 
@@ -228,7 +230,7 @@ class Archive:
             row=db.execute("SELECT status,mode,reason,saved,started_at FROM syncs WHERE request_id=?",(request_id,)).fetchone()
             if row is None:
                 raise HistoryError("history_request_not_found",404)
-            if row[0]=="running" and self.clock()-row[4]>MAX_SECONDS+60:
+            if row[0]=="running" and self.clock()-row[4]>MAX_SECONDS+DESKTOP_WAIT_SECONDS+60:
                 with db:
                     db.execute("UPDATE syncs SET status='blocked',reason='history_interrupted' WHERE request_id=? AND status='running'",(request_id,))
                 return {"state":"blocked","mode":None,"reason":"history_interrupted","saved":0}
@@ -277,8 +279,12 @@ class Reader:
         self.desktop=self.hybrid.desktop
 
     def scan(self,room,tail,known,authorize,deadline):
-        with desktop_transaction(timeout=3):
+        # A send commonly needs 10–20 seconds. Wait for its exact desktop
+        # transaction to finish; never race it or retry an executed read.
+        with desktop_transaction(timeout=DESKTOP_WAIT_SECONDS):
             authorize()
+            if deadline is None:
+                deadline=time.monotonic()+MAX_SECONDS
             try:
                 focus=open_registered_room(room)
             except RoomTargetError as exc:
@@ -389,7 +395,7 @@ class Service:
             with phase(Phase.HISTORY_BASELINE):
                 tail,known=self.archive.tail(room)
             with phase(Phase.HISTORY_SCAN):
-                mode,rows=self.reader.scan(room,tail,known,authorize,time.monotonic()+MAX_SECONDS)
+                mode,rows=self.reader.scan(room,tail,known,authorize,None)
             with phase(Phase.HISTORY_STORE):
                 self.archive.finish(request_id,room,mode,rows,authorize)
             emit(Step.READ,Event.SAVED)
@@ -398,6 +404,22 @@ class Service:
             self.archive.fail(request_id,exc.code)
             conclude(Outcome.REJECTED)
             print("KAKAO_HISTORY blocked",exc.code,flush=True)
+        except (DesktopLockTimeout, DesktopCommandError, DesktopError, HTTPException, sqlite3.Error, OSError, ValueError) as exc:
+            if isinstance(exc,DesktopLockTimeout):
+                reason="history_desktop_busy"
+            elif isinstance(exc,HTTPException):
+                reason="history_auth_expired" if exc.status_code in {401,403} else "history_auth_unavailable"
+            elif isinstance(exc,DesktopCommandError):
+                reason={"timeout":"history_desktop_command_timeout","exit":"history_desktop_command_failed","unavailable":"history_desktop_command_unavailable"}.get(exc.kind,"history_desktop_error")
+            elif isinstance(exc,DesktopError):
+                reason="history_desktop_error"
+            elif isinstance(exc,ValueError):
+                reason="history_geometry_or_data_invalid"
+            else:
+                reason="history_archive_unavailable"
+            self.archive.fail(request_id,reason)
+            conclude(Outcome.REJECTED)
+            print("KAKAO_HISTORY blocked",reason,flush=True)
         except Exception:
             # No raw exceptions, room name, text or request identifiers in logs.
             self.archive.fail(request_id,"history_unavailable")

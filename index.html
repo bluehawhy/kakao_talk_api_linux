@@ -1870,6 +1870,15 @@
           history_content_unverified:"받은 메시지를 정확히 읽지 못해 저장하지 않았어요.",
           history_latest_changed:"확인하는 중 새 메시지 또는 화면 변화가 있어 저장하지 않았어요.",
           history_busy:"다른 메시지 저장 작업이 진행 중이에요.",
+          history_desktop_busy:"다른 전송·조회 작업이 데스크톱을 사용 중이에요. 30초 대기 후 중단했어요. 다시 요청해 주세요.",
+          history_auth_expired:"화면 연결 인증이 만료됐어요. 다시 연결해 주세요.",
+          history_auth_unavailable:"화면 연결 인증을 확인하지 못했어요.",
+          history_desktop_command_timeout:"카카오톡 화면 명령이 시간 내 완료되지 않았어요.",
+          history_desktop_command_failed:"카카오톡 화면 명령 실행에 실패했어요.",
+          history_desktop_command_unavailable:"카카오톡 화면 명령을 사용할 수 없어요.",
+          history_desktop_error:"카카오톡 창을 확인하거나 제어하지 못했어요.",
+          history_geometry_or_data_invalid:"대화창 위치 또는 접근성 정보가 유효하지 않아요.",
+          history_archive_unavailable:"메시지 DB에 접근하지 못했어요.",
           history_interrupted:"저장 작업이 중단됐어요. 다시 요청할 수 있습니다.",
           history_region_unverified:"대화 영역을 확인하지 못했어요.",
           history_no_text_bubbles:"확인할 수 있는 텍스트 말풍선이 없어요.",
@@ -1881,7 +1890,7 @@
           const value=await api("/v1/desktop/chat-history/"+pending);
           if (version!==generation) return;
           if (value.state==="running"){
-            line.textContent="서버에서 받은 메시지를 확인 중…";
+            line.textContent="서버에서 받은 메시지를 확인 중… 다른 데스크톱 작업이 끝날 때까지 최대 30초 기다릴 수 있어요.";
             timer=setTimeout(()=>finishStatus(version),2000);
             return;
           }

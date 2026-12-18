@@ -2,6 +2,9 @@ from pathlib import Path
 from io import BytesIO
 import time
 from types import SimpleNamespace
+from contextlib import contextmanager
+from threading import Event, Thread
+from app.desktop_control import DesktopLockTimeout
 from tempfile import TemporaryDirectory
 import unittest
 from uuid import uuid4
@@ -88,6 +91,60 @@ class SelectionTests(unittest.TestCase):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_real_desktop_lock_serializes_send_and_read(self):
+        # 목적/방법: 실제 데스크톱 잠금을 다른 스레드에서 점유한 동안 수신 작업이 인증/창 열기 단계에 진입하지 못하고,
+        # 해제된 뒤 이어지는지 검증한다. 실제 카카오톡 UI는 열지 않는다.
+        occupied, release, entered, finished=Event(),Event(),Event(),Event()
+        errors=[]
+        def send_fixture():
+            with h.desktop_transaction(timeout=2):
+                occupied.set()
+                if not release.wait(2):
+                    errors.append("send_fixture_timeout")
+        def read_fixture():
+            try:
+                h.Reader(Mock()).scan("방",[],[],auth,None)
+            except HTTPException:
+                pass
+            except Exception as exc:
+                errors.append(type(exc).__name__)
+            finally:
+                finished.set()
+        def auth():
+            entered.set()
+            raise HTTPException(401)
+        sender=Thread(target=send_fixture)
+        reader=Thread(target=read_fixture)
+        sender.start()
+        try:
+            self.assertTrue(occupied.wait(1))
+            reader.start()
+            self.assertFalse(entered.wait(.1))
+        finally:
+            release.set()
+            sender.join(2)
+            if reader.is_alive(): reader.join(2)
+        self.assertTrue(entered.is_set())
+        self.assertTrue(finished.is_set())
+        self.assertEqual(errors,[])
+
+    def test_reader_waits_for_desktop_then_rechecks_authorization(self):
+        # 목적/방법: 전송 작업과 충돌 시 30초까지 기다리며, 잠금 획득 후 인증 만료면 방을 열지 않는다.
+        calls=[]
+        @contextmanager
+        def lock(timeout):
+            calls.append(timeout)
+            yield
+        hybrid=Mock()
+        reader=h.Reader(hybrid)
+        def expired():
+            raise HTTPException(401)
+        with patch.object(h,"desktop_transaction",side_effect=lock),patch.object(h,"open_registered_room") as opened:
+            with self.assertRaises(HTTPException):
+                reader.scan("방",[],[],expired,None)
+            opened.assert_not_called()
+        self.assertEqual(calls,[30])
+
     def test_reader_scans_one_exact_room_restores_bottom_and_decodes_only_new(self):
         # 목적/방법: 합성 스크롤 화면으로 수신 기준까지 역탐색한 뒤 새 말풍선만 해석하는 전체 흐름을 검증.
         desktop=Mock()
@@ -180,11 +237,22 @@ class ArchiveTests(unittest.TestCase):
         self.assertEqual(self.archive.tail("방")[0],["new1"])
         self.assertEqual(len(self.archive.latest("방")),3)
 
+    def test_desktop_lock_timeout_is_explicit_and_does_not_write(self):
+        # 실제 장애 회귀: 동시 메시지 전송이 잠금을 점유하면 일반 history_unavailable 아닌 busy로 끝난다.
+        rid=str(uuid4())
+        self.archive.start(rid,"방")
+        reader=Mock()
+        reader.scan.side_effect=DesktopLockTimeout("desktop is busy")
+        h.Service(archive=self.archive,reader=reader).sync(rid,"방",self.auth)
+        self.assertEqual(self.archive.status(rid)["reason"],"history_desktop_busy")
+        self.assertEqual(self.archive.latest("방"),[])
+        reader.scan.assert_called_once()
+
     def test_expired_running_receipt(self):
         # 목적/방법: 컨테이너 재시작 등 작업이 끊기면 영구 대기 상태로 남지 않는다.
         rid=str(uuid4())
         self.archive.start(rid,"방")
-        self.archive.clock=lambda:1000+h.MAX_SECONDS+61
+        self.archive.clock=lambda:1000+h.MAX_SECONDS+h.DESKTOP_WAIT_SECONDS+61
         self.assertEqual(self.archive.status(rid)["reason"],"history_interrupted")
 
 
