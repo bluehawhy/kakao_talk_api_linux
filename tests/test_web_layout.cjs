@@ -17,7 +17,8 @@ test("main send and notice remain outside collapsible tools", () => {
   for (const id of ["viewer-login-form","web-chat-send-room","web-chat-send-text","web-chat-send-button",
     "web-chat-review-button","web-chat-send-status","notice-archive-refresh"]) hasId(head,id);
   assert.ok(head.indexOf('id="web-chat-send-form"') < head.indexOf('id="notice-archive"'));
-  assert.match(head, /<details class="notice-diagnostic"><summary>알림 감지 진단<\/summary><button id="notice-archive-probe"/);
+  assert.doesNotMatch(html, /notice-archive-probe|notification-previews\/probe|알림 감지 테스트/);
+  hasId(head,"notice-archive-refresh");
 });
 
 test("viewer, settings and developer tools start collapsed, with all existing controls",() => {
@@ -38,4 +39,31 @@ test("dialog targets remain independent and every element ID is unique",() => {
   assert.equal(ids.length,new Set(ids).size);
   for (const id of ["screen-capture-dialog","uia-tree-dialog","web-chat-review-dialog","reinstall-dialog"])
     assert.ok(after.indexOf('id="'+id+'"') > after.indexOf("</details>"));
+});
+
+test("notice view makes only read-only archive requests after explicit refresh",async()=>{
+  // 목적/방법: 테스트 버튼 제거 후 로그인만으로 요청하지 않고 저장 결과 조회만 수행한다.
+  const vm=require("node:vm");
+  const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('document.getElementById("notice-archive"'));
+  class Node {
+    constructor(){this.children=[];this.events={};this.textContent="";}
+    addEventListener(n,f){(this.events[n]??=[]).push(f)}
+    async fire(n){for(const f of this.events[n]??[])await f();}
+    replaceChildren(){this.children=[]}
+    append(...items){this.children.push(...items)}
+    get childElementCount(){return this.children.length}
+  }
+  const nodes={},get=n=>nodes[n]??=new Node(),calls=[];
+  const world={token:"",window:new Node(),document:{getElementById:get,createElement:()=>new Node()},
+    api:async(path,options)=>{calls.push({path,options});return {enabled:true,items:[]}},expireSession:()=>{}};
+  vm.runInNewContext(script,world);
+  assert.equal(calls.length,0);
+  world.token="fixture";await world.window.fire("kakao-chat-session");
+  assert.equal(calls.length,0);
+  await get("notice-archive-refresh").fire("click");
+  assert.deepEqual(calls,[{path:"/v1/desktop/notification-previews",options:undefined}]);
+  assert.match(get("notice-archive-state").textContent,/아직 저장된 미리보기/);
+  world.token="";await world.window.fire("kakao-chat-session");
+  assert.equal(get("notice-archive").hidden,true);
+  assert.equal(get("notice-archive-refresh").disabled,true);
 });

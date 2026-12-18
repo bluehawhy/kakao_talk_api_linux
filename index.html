@@ -92,9 +92,6 @@
     #web-chat-send-button:enabled:hover { background:#f6d96f; }
     #web-chat-send-status-button { justify-self:start; }
     .diagnostic-controls { margin:12px 0; }
-    .notice-diagnostic { font-size:13px; color:#cbd5e1; margin:10px 0; }
-    .notice-diagnostic summary { cursor:pointer; padding:4px 0; }
-    .notice-diagnostic button { margin-top:6px; }
     @media (max-width:620px) {
       .send-form { grid-template-columns:minmax(0,1fr); gap:10px; }
       .fold > summary { flex-wrap:wrap; gap:6px; }
@@ -154,7 +151,6 @@
         <h2 id="notice-archive-title">안 읽은 알림 미리보기</h2>
         <div class="controls"><button id="notice-archive-refresh" type="button" disabled>저장 결과 보기</button></div>
       </div>
-      <details class="notice-diagnostic"><summary>알림 감지 진단</summary><button id="notice-archive-probe" type="button" disabled>알림 감지 테스트</button></details>
       <p class="ocr-summary">서버에 저장된 알림 미리보기만 확인합니다. 채팅을 열거나 읽음 처리하지 않습니다.</p>
       <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
       <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
@@ -1486,47 +1482,21 @@
   <script>
     (() => {
       const el = key => document.getElementById("notice-archive" + (key ? "-" + key : ""));
-      const panel = el(""), refresh = el("refresh"), probe = el("probe"), state = el("state"), list = el("list");
+      const panel = el(""), refresh = el("refresh"), state = el("state"), list = el("list");
       let session = "", generation = 0;
       function reset() {
         generation++;
         panel.hidden = !session;
-        probe.disabled = refresh.disabled = !session;
+        refresh.disabled = !session;
         list.replaceChildren();
         state.textContent = "";
       }
       window.addEventListener("kakao-chat-session", () => { session = token; reset(); });
       window.addEventListener("pagehide", () => { session = ""; reset(); });
-      probe.addEventListener("click", async () => {
-        if (!session || probe.disabled) return;
-        const current = ++generation;
-        refresh.disabled = probe.disabled = true;
-        list.replaceChildren();
-        state.textContent = "19초 동안 테스트 알림을 기다리는 중… 채팅방을 열지 마세요.";
-        try {
-          const result = await api("/v1/desktop/notification-previews/probe",{method:"POST"});
-          if (current !== generation) return;
-          state.textContent = result.state === "observed"
-            ? "서버가 카카오톡 알림 창을 확인했어요. 대화 내용은 읽거나 저장하지 않았어요."
-            : "서버에서 구분 가능한 카카오톡 알림 창을 찾지 못했어요.";
-          for (const profile of (Array.isArray(result.profiles) ? result.profiles.slice(0,4) : [])) {
-            const node = document.createElement("li");
-            node.textContent = JSON.stringify(profile);
-            list.append(node);
-          }
-        } catch (error) {
-          if (current === generation) {
-            if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
-            else state.textContent = "알림 감지 테스트를 시작하지 못했어요.";
-          }
-        } finally {
-          if (current === generation) refresh.disabled = probe.disabled = !session;
-        }
-      });
       refresh.addEventListener("click", async () => {
         if (!session || refresh.disabled) return;
         const current = ++generation;
-        probe.disabled = refresh.disabled = true;
+        refresh.disabled = true;
         list.replaceChildren();
         state.textContent = "서버에 저장된 미리보기를 확인 중…";
         try {
@@ -1599,7 +1569,7 @@
             else state.textContent = "저장 결과를 가져오지 못했어요.";
           }
         } finally {
-          if (current === generation) probe.disabled = refresh.disabled = !session;
+          if (current === generation) refresh.disabled = !session;
         }
       });
       reset();
