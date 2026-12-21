@@ -98,14 +98,26 @@ def candidate_result_rows(data):
             and r[4]<=max(110,min(160,height*.18))]
 
 
+_RESULT_TITLE_OWNED=524288
+
+
+def _result_title_owned(row):
+    flags=row[10]
+    return bool(flags&_RESULT_TITLE_OWNED and (not flags&1 or flags&6==6))
+
+
+def _result_hit(row):
+    return nav._hit(row) or _result_title_owned(row)
+
+
 def result_rows(data):
     rows=candidate_result_rows(data)
-    if not rows or len(rows)>12 or any(not nav._hit(r) or r[8] not in {4,5} for r in rows):
+    if not rows or len(rows)>12 or any(not _result_hit(r) or r[8] not in {4,5} for r in rows):
         # Only the anonymous role, geometry and boolean match/ownership flags
         # are needed to distinguish the result detector from name rejection.
         print("KAKAO_HYBRID result_geometry_unverified",len(rows),[
             {"row":r[0],"rect":r[1:5],"role":r[5],"label_code":r[8],
-             "owned_hit":nav._hit(r),"exact":bool(r[10]&65536)}
+             "owned_hit":nav._hit(r),"title_owned":_result_title_owned(r),"exact":bool(r[10]&65536)}
             for r in rows[:12]],flush=True)
         _reject("hybrid_result_unverified")
     return rows
@@ -186,13 +198,14 @@ class HybridRoom:
                 print("KAKAO_HYBRID geometry_read_retry",str(exc),flush=True)
                 time.sleep(.25)
 
-    def _main_target(self,shell,data,row,authorize):
+    def _main_target(self,shell,data,row,authorize,*,result=False):
         authorize()
         geom=self._guard_shell(shell,data)
         x,y,view_w,view_h=data["bounds"]
         a,b,w,h=row[1:5]
         gx,gy,gw,gh=geom
-        if (row not in data["rows"] or not nav._hit(row) or
+        title_hit=result and _result_title_owned(row)
+        if (row not in data["rows"] or not (nav._hit(row) or title_hit) or
                 not (0<=a<a+w<=view_w and 0<=b<b+h<=view_h) or
                 not (gx<=x+a<x+a+w<=gx+gw and gy<=y+b<y+b+h<=gy+gh)):
             _reject("hybrid_control_unverified")
@@ -200,7 +213,8 @@ class HybridRoom:
             _reject("hybrid_frame_changed")
         # The UIA rectangle is relative to the aligned capture, which can
         # be clipped inside the native window. Add the capture origin once.
-        point=(x+a+w//2,y+b+h//2)
+        dx,dy=(min(w//4,81),min(h//3,22)) if title_hit else (w//2,h//2)
+        point=(x+a+dx,y+b+dy)
         # An absolute point can become stale between the screenshot and input.
         # Recheck geometry and actual pointer ancestry before any click.
         _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
@@ -450,7 +464,9 @@ class HybridRoom:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            point=self._main_target(shell,data,row,authorize)
+            point=self._main_target(shell,data,row,authorize,result=True)
+            print("KAKAO_HYBRID result_selection_point",row[1:5],point,
+                  "title_probe",_result_title_owned(row),flush=True)
             self.desktop.click(*point)
             time.sleep(.065)
             try:

@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <memory>
+#include <utility>
 
 template<class T> struct Release { void operator()(T *p) const { if(p) p->Release(); } };
 template<class T> using Ptr = std::unique_ptr<T, Release<T>>;
@@ -500,13 +501,25 @@ static int name_shape(BSTR actual,const wchar_t *expected,bool &badge) {
     }
 }
 
-// Read MSAA at the UIA element's actual center only when the native role,
-// rectangle, window root and process all agree. No input or raw text output.
-static String msaa_read_at(const Client &c,const RECT &r,bool list_item) {
-    POINT p{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+// In a wide results row, the middle may be a blank pane rather than
+// an owned hit. Probe the title portion of this *current* UIA rectangle.
+static constexpr int RESULT_TITLE_OWNED = 524288;
+static POINT result_title_point(const RECT &r) {
+    const LONG w=r.right-r.left,h=r.bottom-r.top;
+    return POINT{r.left+(w/4<81?w/4:81),r.top+(h/3<22?h/3:22)};
+}
+
+static bool native_owned_point(const Client &c,POINT p) {
     HWND hit=WindowFromPoint(p); DWORD pid=0;
-    if(!c.guard() || !hit || GetAncestor(hit,GA_ROOT)!=c.hwnd ||
-       !GetWindowThreadProcessId(hit,&pid) || pid!=c.pid) return {};
+    return hit && GetAncestor(hit,GA_ROOT)==c.hwnd &&
+           GetWindowThreadProcessId(hit,&pid) && pid==c.pid;
+}
+
+// Read only at a point whose native role, geometry, root and PID agree.
+// The search result title probe can return an exact static text child.
+static String msaa_read_at(const Client &c,const RECT &r,bool list_item,bool title_probe=false) {
+    POINT p=title_probe?result_title_point(r):POINT{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    if(!c.guard() || !native_owned_point(c,p)) return {};
     IAccessible *raw=nullptr; VARIANT child,role,state;
     VariantInit(&child); VariantInit(&role); VariantInit(&state);
     if(FAILED(AccessibleObjectFromPoint(p,&raw,&child)) || !raw) {
@@ -515,14 +528,17 @@ static String msaa_read_at(const Client &c,const RECT &r,bool list_item) {
     }
     Ptr<IAccessible> acc(raw);
     LONG x=0,y=0,w=0,h=0;
-    bool ok=SUCCEEDED(acc->get_accRole(child,&role)) && V_VT(&role)==VT_I4 &&
-        (list_item?V_I4(&role)==ROLE_SYSTEM_LISTITEM:V_I4(&role)==ROLE_SYSTEM_TEXT) &&
+    const bool role_ok=SUCCEEDED(acc->get_accRole(child,&role)) && V_VT(&role)==VT_I4;
+    const bool title_text=role_ok && title_probe && V_I4(&role)==ROLE_SYSTEM_STATICTEXT;
+    bool ok=role_ok &&
+        (list_item?(V_I4(&role)==ROLE_SYSTEM_LISTITEM || title_text):V_I4(&role)==ROLE_SYSTEM_TEXT) &&
         SUCCEEDED(acc->get_accState(child,&state)) && V_VT(&state)==VT_I4 &&
         !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE)) &&
         (list_item || !(V_I4(&state)&STATE_SYSTEM_READONLY)) &&
         SUCCEEDED(acc->accLocation(&x,&y,&w,&h,child)) && w>0 && h>0 &&
         x>=r.left-5 && y>=r.top-5 && x+w<=r.right+5 && y+h<=r.bottom+5 &&
-        p.x>=x && p.x<x+w && p.y>=y && p.y<y+h && c.guard();
+        p.x>=x && p.x<x+w && p.y>=y && p.y<y+h &&
+        (!title_text || y+h<=r.top+(r.bottom-r.top)/2) && c.guard();
     BSTR value=nullptr;
     if(ok) {
         HRESULT hr=list_item?acc->get_accName(child,&value):acc->get_accValue(child,&value);
@@ -672,6 +688,10 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             }
             if(!full_name && exact<=1 && prefixed<=1) {
                 auto msaa=msaa_read_at(c,r,true);
+                if(!same(msaa.get(),self_name)) {
+                    auto title=msaa_read_at(c,r,true,true);
+                    if(!msaa || same(title.get(),self_name)) msaa=std::move(title);
+                }
                 legacy_shape=name_shape(msaa.get(),self_name,legacy_badge);
                 full_name=same(msaa.get(),self_name);
                 self_candidate=self_candidate||full_name||same(msaa.get(),combined)||
@@ -763,6 +783,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         int row[11]={i+1,int(x),int(y),int(w),int(h),int(type),int(!off),int(nav),label,supported,flags};
         // Sign of the role is not changed; encode ID presence as independent flag.
         if(id_present) row[10]|=256;
+        if((label==4 || label==5) && native_owned_point(c,result_title_point(r)))
+            row[10]|=RESULT_TITLE_OWNED;
         // Limit diagnostics to matching candidates owned by the current window.
         if(self_candidate && (flags&48)==48) {
             int ev[7]={i+1,direct_shape,legacy_shape,exact_children,

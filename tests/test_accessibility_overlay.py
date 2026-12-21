@@ -97,6 +97,16 @@ class OverlayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 overlay.parse(json.dumps({**data,"rows":[invalid]}).encode())
 
+    def test_title_point_flag_only_for_search_list_rows(self):
+        # 제목 위치의 소유권은 검색 결과 역할에만 허용하고 방 안이나 Edit에 쓰지 않는다.
+        row=[1,82,114,304,70,50007,0,1,5,0,8192|524288]
+        data={**self.data,"rows":[row]}
+        self.assertEqual(overlay.parse(json.dumps(data).encode()),data)
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(data).encode(),room=True)
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps({**data,"rows":[[*row[:5],50004,*row[6:]]]}).encode())
+
     def test_name_shape_diagnostic_rejects_raw_strings_and_unowned_ids(self):
         # 목적/방법: 목록 후보의 숫자형 구분자 데이터만 허용하고 원문이나 다른 행의 값은 거부한다.
         row=[1,82,114,304,70,50007,0,1,4,0,48|2048]

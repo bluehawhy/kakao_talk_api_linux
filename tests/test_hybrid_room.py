@@ -68,6 +68,33 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(h,"_ocr_names",return_value={"다른 단체방"}):
             self.assertEqual(h._row(snapshot(target,row(2)),"합성방"),target)
 
+    def test_title_subregion_hit_still_requires_exact_name(self):
+        # 중앙 hit가 없어도 현재 제목 위치가 소유된 경우만 조사하고, 유사한 이름은 열지 않는다.
+        target=row(flags=8192|524288,label=5)
+        self.assertEqual(h.result_rows(snapshot(target)),[target])
+        with patch.object(h,"_ocr_names",return_value={"합성방(다른 사람)"}):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                h._row(snapshot(target),"합성방")
+        with patch.object(h,"_ocr_names",return_value={"합성방"}):
+            self.assertEqual(h._row(snapshot(target),"합성방"),target)
+
+    def test_result_title_point_rechecks_live_owner_and_does_not_use_center(self):
+        # 창 이동과 무관하게 현재 제목 좌표를 환산하고 X11 소유 창 증거를 다시 검사한다.
+        target=[20,82,114,1184,70,50007,0,1,5,0,8192|524288]
+        shell=Shell(42,9,"10","카카오톡",1280,800)
+        bounds=[40,20,1280,800]
+        data={"bounds":bounds,"rows":[target]}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        point=(203,156)
+        with patch.object(room,"_guard_shell",return_value=tuple(bounds)), \
+             patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
+             patch.object(h,"_run") as run,patch.object(h,"_pointer_path",side_effect=[(point,[42]),(point,[99])]):
+            self.assertEqual(room._main_target(shell,data,target,Mock(),result=True),point)
+            run.assert_called_once_with("xdotool","mousemove","203","156",timeout=1)
+            with self.assertRaisesRegex(NamedChatError,"hybrid_control_unverified"):
+                room._main_target(shell,data,target,Mock(),result=True)
+        room.desktop.click.assert_not_called()
+
     def test_strict_room_requires_exact_accessible_name_without_ocr(self):
         # 목적: 접근성 전용 경로에선 이름 미확인 행을 OCR로 보완하지 않는다.
         # 방법: 구조 요소만 있고 정확한 Name이 없는 후보를 제공.
