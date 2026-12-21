@@ -104,6 +104,68 @@ class HybridRoomTests(unittest.TestCase):
             else:
                 self.assertIsNone(area)
 
+    @staticmethod
+    def _render_result_titles():
+        # UIA geometry matches a wide display; the avatar, bold first line,
+        # lower preview and right timestamp have distinct positions.
+        from PIL import ImageDraw
+        image=Image.new("RGB",(1280,800),(248,248,248))
+        draw=ImageDraw.Draw(image)
+        rows=[]
+        for i in range(2):
+            y=114+i*70
+            rows.append([20+i,82,y,1184,70,50007,0,1,5,0,8192|524288])
+            draw.ellipse((95,y+11,126,y+47),fill=(50,80,80))
+            for x in (142,156,170,184,198,212):
+                draw.rectangle((x,y+20,x+9,y+32),fill=(43,43,43))
+            draw.rectangle((223,y+23,228,y+30),fill=(160,160,160))
+            draw.rectangle((1100,y+44,1160,y+54),fill=(170,170,170))
+            draw.rectangle((142,y+40,300,y+49),fill=(100,100,100))
+        return image,{"bounds":[0,0,1280,800],"rows":rows}
+
+    def test_isolated_title_keeps_punctuation_and_excludes_preview(self):
+        # 목적/방법: 제목의 흐린 끝 문자와 여백을 보존하고 그림·미리보기·시간을 잘라낸다.
+        image,data=self._render_result_titles()
+        line=h._isolated_title_line(image,data["rows"][0])
+        self.assertIsNotNone(line)
+        self.assertLess(line.width,100)
+        self.assertLess(line.height,23)
+        self.assertIn(160,list(line.getdata()))
+        self.assertNotIn(100,list(line.getdata()))
+        self.assertNotIn(170,list(line.getdata()))
+
+    def test_isolated_exact_title_disambiguates_a_different_group(self):
+        # 목적/방법: 폭이 넓어도 이름 전체가 두 번 정확히 확인되고 다른 행 이름도 확인될 때만 고른다.
+        image,data=self._render_result_titles()
+        with patch.object(h,"_image",return_value=image), \
+             patch.object(h,"_plain_title_line",side_effect=["합성(테스트)"]*2+["다른 단체방"]*2) as read, \
+             patch.object(h,"_ocr_names") as broad:
+            self.assertEqual(h._row(data,"합성(테스트)"),data["rows"][0])
+            self.assertEqual(read.call_count,4)
+            broad.assert_not_called()
+
+    def test_isolated_ocr_disagreement_or_unread_other_row_never_select(self):
+        # 목적/방법: 첫 결과의 한 OCR만 일치하거나 두 번째 결과를 못 읽으면 자동 선택하지 않는다.
+        image,data=self._render_result_titles()
+        for readings in (["합성(테스트)","합성 (테스트)","다른 단체방","다른 단체방"],
+                         ["합성(테스트)","합성(테스트)",None,None],
+                         ["합성(테스트)","합성(테스트)","합성(테스트) 3","합성(테스트) 3"],
+                         ["합성(테스트)!","합성(테스트)!","다른 단체방","다른 단체방"]):
+            with self.subTest(readings=readings),patch.object(h,"_image",return_value=image), \
+                 patch.object(h,"_plain_title_line",side_effect=readings), \
+                 patch.object(h,"_ocr_names",return_value={"합성(테스트)"}) as broad:
+                with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                    h._row(data,"합성(테스트)")
+                broad.assert_not_called()
+
+    def test_isolated_duplicate_exact_titles_are_ambiguous(self):
+        # 목적/방법: 서로 독립적인 두 행에서 각각 동일한 전체 이름이 확인되면 막는다.
+        image,data=self._render_result_titles()
+        with patch.object(h,"_image",return_value=image), \
+             patch.object(h,"_plain_title_line",return_value="합성(테스트)"):
+            with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):
+                h._row(data,"합성(테스트)")
+
     def test_result_title_point_rechecks_live_owner_and_does_not_use_center(self):
         # 창 이동과 무관하게 현재 제목 좌표를 환산하고 X11 소유 창 증거를 다시 검사한다.
         target=[20,82,114,1184,70,50007,0,1,5,0,8192|524288]

@@ -131,6 +131,78 @@ def title_rect(row):
             right-min(55,(right-x)//6), min(bottom,y+max(30,(bottom-y)//2)))
 
 
+def _isolated_title_line(image,row):
+    """Keep the complete left-aligned first line, not an expected-name prefix."""
+    left,top,right,bottom=title_rect(row)
+    x,y,w,h=row[1:5]
+    if not (0<=left<right<=image.width and 0<=top<bottom<=image.height):
+        return None
+    # Probe the beginning of the line, not the whole width of a maximized
+    # result. A right-aligned timestamp or a lighter second-line preview
+    # cannot determine the band. Row scale sets bounds; no desktop positions.
+    gray=ImageOps.grayscale(image.crop((left,top,right,bottom)))
+    seed_width=min(gray.width,max(90,int(h*1.8)))
+    lines=[j for j in range(gray.height) if
+           sum(v<125 for v in gray.crop((0,j,seed_width,j+1)).getdata())>=2]
+    if not lines:
+        return None
+    first=last=lines[0]
+    for j in lines[1:]:
+        if j-last>2:
+            break
+        last=j
+    if not (6<=last-first+1<=max(9,int(h*.36)) and top+first<=y+int(h*.44)):
+        return None
+    # Preserve punctuation and the low-contrast end of the same line; use a
+    # lighter cutoff for bounds than for finding the bold title band.
+    upper=max(0,first-2)
+    lower=min(gray.height,last+3)
+    strip=gray.crop((0,upper,gray.width,lower))
+    ink=strip.point(lambda v:255 if v<185 else 0).getbbox()
+    if ink is None:
+        return None
+    ink_left,ink_top,ink_right,ink_bottom=ink
+    if not (2<=ink_left<=min(w//4,max(30,int(h*.84))) and ink_right<=strip.width-2 and
+            ink_top>0 and ink_bottom<strip.height):
+        # Don't OCR an avatar, text clipped by the crop, or another UI theme
+        # whose boundaries cannot be separated from the title.
+        return None
+    return strip.crop((max(0,ink_left-4),0,min(strip.width,ink_right+4),strip.height))
+
+
+def _plain_title_line(gray,language,*,threshold=None):
+    cleaned=ImageOps.autocontrast(gray)
+    enlarged=cleaned.resize((cleaned.width*5,cleaned.height*5),Image.Resampling.LANCZOS)
+    if threshold is not None:
+        enlarged=enlarged.point(lambda v:0 if v<threshold else 255)
+    out=BytesIO()
+    ImageOps.expand(enlarged,border=20,fill=255).save(out,format="PNG")
+    try:
+        proc=subprocess.run(["tesseract","stdin","stdout","-l",language,"--psm","7","--dpi","300"],
+            input=out.getvalue(),capture_output=True,check=False,timeout=2,
+            env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        text=proc.stdout.decode("utf-8").strip() if proc.returncode==0 else ""
+    except (subprocess.TimeoutExpired,OSError,UnicodeError):
+        return None
+    if not text or len(text)>120 or not text.isprintable() or "…" in text or "..." in text:
+        return None
+    return _norm(text)
+
+
+def _result_ocr_line(image,row):
+    """Return a verified line or an anonymous reason; do not log room text."""
+    crop=_isolated_title_line(image,row)
+    if crop is None:
+        return None,"layout"
+    standard=_plain_title_line(crop,"kor+eng")
+    contrast=_plain_title_line(crop,"kor",threshold=165)
+    if standard is None or contrast is None:
+        return None,"unread"
+    if standard!=contrast:
+        return None,"profiles_disagree"
+    return standard,"consistent"
+
+
 def _self_badge_free_title(image,row):
     """Find only the decorative dark-blue disk before a rendered self title."""
     left,top,right,bottom=title_rect(row)
@@ -211,10 +283,28 @@ def _row(data, name):
         if exact:
             matched.append(row)
             continue
-        reads=_ocr_names(img,title_rect(row))
         expected=_norm(name)
+        jamo=expected and all(0x3131<=ord(ch)<=0x318e for ch in expected)
+        # Preserve the separately verified decorative self badge behavior;
+        # only the ordinary title path uses the two-profile tight crop.
+        isolated,probe=(None,"jamo") if jamo else _result_ocr_line(img,row)
+        if probe not in {"layout","jamo"}:
+            ordinary=isolated is not None and (
+                isolated==expected or (bool(row[10]&4096) and isolated=="나 "+expected))
+            # A pale participant count separated by space can be UI chrome,
+            # not proof of a distinct room name. Mark it ambiguous instead.
+            count_suffix=bool(isolated and isolated.startswith(expected+" ")
+                              and isolated[len(expected)+1:].isdigit())
+            print("KAKAO_HYBRID result_title_line","row",row[0],"status",probe,
+                  "exact",ordinary,"possible_count",count_suffix,flush=True)
+            if ordinary:
+                matched.append(row)
+            elif isolated is None or count_suffix:
+                unresolved=True
+            continue
+        reads=_ocr_names(img,title_rect(row))
         ordinary=any(read==expected or (bool(row[10]&4096) and read=="나 "+expected) for read in reads)
-        if not ordinary and expected and all(0x3131<=ord(ch)<=0x318e for ch in expected):
+        if not ordinary and jamo:
             badge_free=_self_badge_free_title(img,row)
             narrowed=_plain_korean_title(img,badge_free) if badge_free else None
             print("KAKAO_HYBRID result_title_probe","badge",badge_free is not None,
@@ -226,6 +316,8 @@ def _row(data, name):
             matched.append(row)
         elif not reads:
             unresolved=True
+        print("KAKAO_HYBRID result_title_line","row",row[0],"status",probe,
+              "exact",ordinary,"read",bool(reads),flush=True)
     if len(matched)>1:
         _reject("room_ambiguous")
     if len(matched)!=1 or unresolved:
