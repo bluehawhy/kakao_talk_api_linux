@@ -680,9 +680,15 @@ class HybridRoom:
 
     def paste(self,focus,text,*,authorize):
         data,row,image=self._snapshot_room(focus,authorize,allow_equivalent=True)
-        if row[10]&1024 or (not row[10]&512 and not _exact_ocr(image,(0,0,*image.size),"메시지 입력")):
+        if row[10]&1024:
             print("KAKAO_HYBRID composer_rejected nonempty_before_paste",flush=True)
             _reject("hybrid_composer_not_empty")
+        if not row[10]&512 and not _exact_ocr(image,(0,0,*image.size),"메시지 입력"):
+            # Unknown is not a positive nonempty value. With no trustworthy
+            # UIA value or wide-crop OCR, the current-action caller may try
+            # its narrower two-frame visual placeholder proof before writing.
+            print("KAKAO_HYBRID composer_rejected empty_unverified",flush=True)
+            _reject("hybrid_composer_unverified")
         self._click_composer(focus,data,row,image,authorize)
         paste_draft(text,window_id=focus.window,expected_title=focus.title)
         print("KAKAO_HYBRID composer_paste_completed",flush=True)

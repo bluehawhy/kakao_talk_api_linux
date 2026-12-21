@@ -124,6 +124,19 @@ class HybridRoomTests(unittest.TestCase):
             native.shortcut.assert_called_once_with(shell)
             ocr.assert_not_called()
 
+    def test_unknown_empty_state_is_not_reported_as_a_proven_draft(self):
+        # 목적/방법: 빈값 플래그가 없고 넓은 크롭 OCR이 읽지 못하면 추측 입력하지 않고 좁은 검증을 허용한다.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        row=[1,5,510,360,120,50004,1,1,0,0,48]
+        pixels=Image.new("RGB",(360,120),"white")
+        with patch.object(room,"_snapshot_room",return_value=({},row,pixels)), \
+             patch.object(h,"_exact_ocr",return_value=False),patch.object(room,"_click_composer") as click, \
+             patch.object(h,"paste_draft") as paste:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                room.paste(Mock(),"합성 테스트",authorize=Mock())
+        click.assert_not_called()
+        paste.assert_not_called()
+
     def test_nonempty_composer_blocks_paste(self):
         # 목적: 기존 초안을 덮거나 합쳐 보내지 않는다.
         # 방법: 접근성 비어있지 않음 flag의 composer 모의.
