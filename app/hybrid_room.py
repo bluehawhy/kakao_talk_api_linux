@@ -370,7 +370,7 @@ class HybridRoom:
             if not strict and data["bounds"][2]>=720 and not nav._header(data):
                 nav.record_chat_tab(tab_trace,"wide_heading_probe",data)
                 probes=tab_trace[-1]["visual"]=[]
-                if nav.visually_chat(data,probes=probes):
+                if nav.visually_chat(data,probes=probes,structural=True):
                     data={**data,"_verified_visual_chat":True}
                     print("KAKAO_HYBRID chats_heading_verified_in_frame",flush=True)
             return data
@@ -448,11 +448,14 @@ class HybridRoom:
                 print("KAKAO_HYBRID search_blocked header",len(nav._header_rows(data)),rendered,flush=True)
                 log_tab_failure("chat_header_unverified")
                 _reject("hybrid_chat_header_unverified")
+        def keyboard_edit(frame):
+            return None if strict or nav._search_edits(frame) else nav._keyboard_search_edit(frame)
+
         with phase(Phase.FIND_SEARCH_FIELD):
             # Unlike a message composer, search text is a disposable filter.
             # The exact owned UIA Edit is sufficient to replace the old query.
             # No OCR of a pale placeholder is required. Never do this in a room.
-            if not nav._search_edit(data):
+            if not nav._search_edit(data) and keyboard_edit(data) is None:
                 if strict or data["bounds"][2]>=720:
                     # On a wide Wine window the toolbar button may have a
                     # different root under its center. Use the existing native
@@ -472,16 +475,43 @@ class HybridRoom:
                         self._click_main(shell,data,button,authorize)
                 time.sleep(.45)
                 data=snapshot()
-            if not nav._search_edit(data):
+            if not nav._search_edit(data) and keyboard_edit(data) is None:
                 authorize()
                 AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
                 data=snapshot()
-            if not nav._header(data) or not nav._search_edit(data):
+            owned=nav._search_edit(data)
+            keyboard=keyboard_edit(data) if not owned else None
+            if not nav._header(data) or (not owned and keyboard is None):
                 print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)
                 nav.record_chat_tab(tab_trace,"search_edit_unverified",data)
                 log_tab_failure("search_edit_unverified")
                 _reject("strict_uia_search_unverified" if strict else "hybrid_search_field_unverified")
-            row=nav.target(data,"query_self")
+            row=nav.target(data,"query_self") if owned else keyboard
+        if keyboard is not None:
+            with phase(Phase.ENTER_QUERY):
+                def focused_search():
+                    checked=snapshot()
+                    current=nav._keyboard_search_edit(checked)
+                    if (current is None or current[1:6]!=row[1:6] or not nav._header(checked)):
+                        _reject("hybrid_search_field_unverified")
+                    self._guard_shell(shell,checked)
+                    return checked,current
+
+                # Keep the physical pointer untouched. Before modifying the
+                # disposable filter, re-prove keyboard focus with fresh GUI
+                # caret evidence from the exact native window and Edit.
+                with temporary_clipboard(name.encode("utf-8")):
+                    focused_search()
+                    self.desktop.press("ctrl+a")
+                    self._guard_shell(shell)
+                    self.desktop.press("ctrl+v")
+                    time.sleep(.75)
+                result,current=focused_search()
+                if not current[10]&16384:
+                    self.native.verify_query(shell,name)
+                    result,_=focused_search()
+                print("KAKAO_HYBRID query_verified True native_search_caret",flush=True)
+                return shell,result,True
         with phase(Phase.ENTER_QUERY):
             clicked=self._click_main(shell,data,row,authorize)
             if isinstance(clicked,tuple):

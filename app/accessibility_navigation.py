@@ -64,7 +64,7 @@ def record_chat_tab(trace, stage, data):
         "stage":stage,"bounds":data["bounds"],
         "native_bounds":data.get("_native_geometry"),
         "heading_count":len(_header_rows(data)),"search_edit_count":len(_search_edits(data)),
-        "candidate_count":len(rows),
+        "candidate_count":len(rows),"native_search_caret":_keyboard_search_edit(data) is not None,
         "controls":[{
             "row":r[0],"rect":r[1:5],"role":r[5],"visible":bool(r[6]),
             "label_code":r[8],"owned_hit":_hit(r),
@@ -73,7 +73,7 @@ def record_chat_tab(trace, stage, data):
     })
 
 
-def _public_heading_areas(data,row):
+def _public_heading_areas(data,row,*,structural=False):
     """Crop only this public heading. A nested dropdown is not part of its text."""
     _,_,width,height=data["bounds"]
     x,y,w,h=row[1:5]
@@ -81,12 +81,16 @@ def _public_heading_areas(data,row):
     # Wine exposes the small arrow as an unnamed Button at the right edge
     # of the Chats heading. Use its *current* rectangle, not a fixed offset.
     # Any ambiguous or unrelated button means the original crop is kept.
-    buttons=[r for r in data["rows"] if r[5]==50000 and r[7] and _hit(r)
+    buttons=[r for r in data["rows"] if r[5]==50000 and r[7] and (_hit(r) or structural)
              and r[8] in {0,3} and 0<r[3]<=h and 0<r[4]<=h
              and x+w/2<=r[1] and abs(r[1]+r[3]-(x+w))<=2
              and y<=r[2] and r[2]+r[4]<=y+h]
     if len(buttons)==1:
         yield "uia_heading_text",(whole[0],whole[1],buttons[0][1],whole[3])
+    elif structural and 18<=h<=36 and 1.50*h<=w<=88:
+        # Restrict the legacy header's two Hangul glyphs, excluding its
+        # trailing dropdown. This crop has no authority to select a control.
+        yield "public_heading_glyphs",(whole[0],whole[1],min(whole[2],x+int(h*1.36)),whole[3])
     yield "uia_heading_crop",whole
 
 
@@ -102,16 +106,18 @@ def _flat_owned_heading(data):
     return hi-lo<=12
 
 
-def visually_chat(data, *, probes=None):
+def visually_chat(data, *, probes=None, structural=False):
     """Verify only the public rendered heading, not OCR-based target selection."""
     x,y,w,h=data["bounds"]
     image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
     # The actual heading control maintains its own geometry when the pane
     # grows. Crop the smallest owned heading first, rather than assuming the
     # title moves proportionally with the width of the entire window.
-    rows=sorted(_header_rows(data),key=lambda r:r[3]*r[4])
+    rows=sorted(_header_rows(data) or (_heading_candidates(data) if structural else []),
+                key=lambda r:r[3]*r[4])
     for row in rows[:3]:
-        for kind,area in _public_heading_areas(data,row):
+        for kind,area in _public_heading_areas(data,row,structural=structural and not _hit(row)):
+
             label,word=AutoSelfRoom._search_label(Frame(image,x,y),area)
             label=label.strip("▼▾▸▿▴-–")
             if probes is not None:
@@ -163,6 +169,20 @@ def _search_edits(data):
     bottom=max((r[2]+r[4] for r in headings),default=25)
     return [r for r in data["rows"] if r[5]==50004 and r[7] and _hit(r) and r[1]>=rail
             and bottom<=r[2]<=search_top and r[4]<=max(100,min(130,height*.16)) and r[3]>=min(width/8,120)]
+
+
+def _keyboard_search_edit(data):
+    """The exact search input under the native keyboard caret, not a click target."""
+    caret=data.get("_native_search_caret")
+    if caret is None:
+        return None
+    width,_,rail,_,search_top=_layout(data)
+    row_id,x,y,w,h=caret
+    rows=[r for r in data["rows"] if r[0]==row_id and r[5]==50004 and r[7]
+          and (not r[10]&1 or (r[10]&6)==6) and rail<=r[1] and 58<=r[2]<=search_top
+          and r[3]>=min(width/8,120) and 12<=r[4]<=48
+          and r[1]<=x<x+w<=r[1]+r[3] and r[2]<=y<y+h<=r[2]+r[4]]
+    return rows[0] if len(rows)==1 else None
 
 
 def _search_edit(data):

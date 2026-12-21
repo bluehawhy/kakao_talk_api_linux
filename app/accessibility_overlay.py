@@ -21,7 +21,7 @@ def parse(raw, *, room=False):
     if len(raw) > 65536:
         raise ValueError("oversized")
     data = json.loads(raw)
-    if not isinstance(data, dict) or not {"bounds", "total", "rows"} <= set(data) <= {"bounds", "total", "rows", "name_evidence", "client_bounds"}:
+    if not isinstance(data, dict) or not {"bounds", "total", "rows"} <= set(data) <= {"bounds", "total", "rows", "name_evidence", "client_bounds", "search_caret"}:
         raise ValueError("invalid schema")
     bounds, total, rows = data["bounds"], data["total"], data["rows"]
     if (not isinstance(bounds, list) or len(bounds) != 4 or
@@ -59,6 +59,16 @@ def parse(raw, *, room=False):
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
+    if "search_caret" in data:
+        caret=data["search_caret"]
+        if room or not isinstance(caret,list) or len(caret)!=5 or any(type(v) is not int for v in caret):
+            raise ValueError("invalid search caret")
+        row_id,x,y,w,h=caret
+        candidates=[r for r in rows if r[0]==row_id and r[5]==50004 and r[7]
+                    and (not r[10]&1 or (r[10]&6)==6)
+                    and r[1]<=x<x+w<=r[1]+r[3] and r[2]<=y<y+h<=r[2]+r[4]]
+        if not (1<=w<=3 and 6<=h<=32 and len(candidates)==1):
+            raise ValueError("invalid search caret")
     evidence=data.get("name_evidence",[])
     candidates={r[0] for r in rows if r[10]&2048 and r[10]&48==48}
     seen=set()
@@ -101,6 +111,11 @@ def align_snapshot(data, geometry):
         if ax>=left and ay>=top and ax+row[3]<=right and ay+row[4]<=bottom:
             rows.append([row[0],ax-left,ay-top,*row[3:]])
     result["rows"]=rows
+    caret=result.pop("search_caret",None)
+    if caret is not None and any(r[0]==caret[0] for r in rows):
+        ax,ay=x+caret[1],y+caret[2]
+        if ax>=left and ay>=top and ax+caret[3]<=right and ay+caret[4]<=bottom:
+            result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
     if "name_evidence" in result:
         retained={row[0] for row in rows}
         result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
@@ -133,7 +148,19 @@ def same_frame(first, second, data):
     edits=[r for r in data["rows"] if r[5]==50004 and r[7]
            and (r[10]&48)==48 and (not r[10]&1 or (r[10]&6)==6) and 25<=r[2]<=search_top
            and r[1]<=left<right<=r[1]+r[3] and r[2]<=top<bottom<=r[2]+r[4]]
-    return len(edits)==1
+    if len(edits)==1:
+        return True
+    caret=data.get("_native_search_caret",data.get("search_caret"))
+    if len(edits)>1 or caret is None:
+        return False
+    row_id,cx,cy,cw,ch=caret
+    # The GUI-thread caret must match the observed ink difference, not
+    # merely be somewhere in a relative Edit box from a weak UIA provider.
+    candidates=[r for r in data["rows"] if r[0]==row_id and r[5]==50004 and r[7]
+                and (not r[10]&1 or (r[10]&6)==6)
+                and r[1]<=left<right<=r[1]+r[3] and r[2]<=top<bottom<=r[2]+r[4]]
+    return (len(candidates)==1 and abs(left-cx)<=1 and abs(right-(cx+cw))<=1 and
+            abs(top-cy)<=2 and abs(bottom-(cy+ch))<=2)
 
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False):
@@ -160,13 +187,19 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False):
         if (shell_identity(xid, focused=True) != shell or _geometry(shell) != g1 or
                 not same_frame(first,second,data)):
             delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
-            print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"])}, flush=True)
+            print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"]),
+                   "native_search_caret": "search_caret" in data}, flush=True)
             raise DesktopError("accessibility_frame_changed")
         authorize()
         stream = BytesIO()
         second.save(stream, format="PNG")
         data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
+        caret=data.pop("search_caret",None)
+        if caret is not None and not same_frame(first,second,data):
+            print("KAKAO_UIA_OVERLAY native_caret_frame_verified",flush=True)
         if native_context:
+            if caret is not None:
+                data["_native_search_caret"]=caret
             # Internal action proof only. The public diagnostic never receives
             # native window handles, process identifiers or internal geometry.
             data["_native_shell"]=shell

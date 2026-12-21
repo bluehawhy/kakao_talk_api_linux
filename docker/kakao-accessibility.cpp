@@ -260,6 +260,22 @@ static HWND composer_gui_focus(const Client &c,GUITHREADINFO *observed=nullptr) 
     return info.hwndFocus;
 }
 
+// Actual keyboard/GUI caret ownership is independent from mouse hit testing.
+static bool search_native_caret(const Client &c,RECT &caret) {
+    GUITHREADINFO info{},next{};
+    HWND window=composer_gui_focus(c,&info);
+    if(!window || !room_owns_hwnd(c,info.hwndCaret) ||
+       (info.hwndCaret!=window && !IsChild(window,info.hwndCaret)) ||
+       !native_composer_control_safe(info.hwndCaret)) return false;
+    LONG w=info.rcCaret.right-info.rcCaret.left,h=info.rcCaret.bottom-info.rcCaret.top;
+    if(w<0 || w>3 || h<6 || h>32) return false;
+    POINT point{info.rcCaret.left,info.rcCaret.top};
+    if(!ClientToScreen(info.hwndCaret,&point)) return false;
+    caret={point.x,point.y,point.x+(w?w:1),point.y+h};
+    return composer_gui_focus(c,&next)==window && next.hwndCaret==info.hwndCaret &&
+        EqualRect(&next.rcCaret,&info.rcCaret) && c.guard();
+}
+
 static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected) {
     IAccessible *raw=nullptr;
     if(FAILED(AccessibleObjectFromWindow(hwnd,OBJID_CLIENT,IID_IAccessible,
@@ -1075,6 +1091,24 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
        content.right>content.left && content.bottom>content.top)
         std::printf("\"client_bounds\":[%ld,%ld,%ld,%ld],", origin.x, origin.y,
                     content.right-content.left, content.bottom-content.top);
+    RECT caret{};
+    if(!room && search_native_caret(c,caret)) {
+        const LONG x=caret.left-c.bounds.left,y=caret.top-c.bounds.top;
+        const LONG cw=caret.right-caret.left,ch=caret.bottom-caret.top;
+        int id=0;
+        for(int i=0;i<emitted;++i) {
+            const int *row=rows[i];
+            if(row[5]!=UIA_EditControlTypeId || !row[7] ||
+               row[1]<chat_rail(width) || row[2]<58 || row[2]>125 ||
+               row[3]<(width/8<120?width/8:120) || row[4]<12 || row[4]>48 ||
+               ((row[10]&1) && (row[10]&6)!=6) ||
+               x<row[1] || x+cw>row[1]+row[3] || y<row[2] || y+ch>row[2]+row[4]) continue;
+            if(id) { id=0; break; }
+            id=row[0];
+        }
+        // Coordinates only; never expose HWND, PID or the query text.
+        if(id) std::printf("\"search_caret\":[%d,%ld,%ld,%ld,%ld],",id,x,y,cw,ch);
+    }
     std::printf("\"rows\":[");
     for(int i=0;i<emitted;i++) {
         std::printf("%s[",i?",":"");
