@@ -388,3 +388,13 @@ class HybridRoomTests(unittest.TestCase):
         native.shortcut.assert_called_once_with(shell)
         click.assert_not_called()
         control.press.assert_not_called()
+
+
+    def test_native_composer_recovery_requires_proven_bottom_edit(self):
+        flags=262144|1|2|4|16|32|128|512
+        row=[1,5,400,370,130,50004,1,1,0,0,flags]
+        _,found,_=self._inspect_composer([row])
+        self.assertEqual(found,row)
+        bad=[*row[:2],380,*row[3:]]
+        with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            self._inspect_composer([bad])

@@ -128,6 +128,17 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             overlay.parse(json.dumps(data).encode(),room=True)
 
+    def test_native_composer_flag_requires_owned_visible_room_edit(self):
+        owned=262144|1|2|4|16|32|128|1024
+        row=[1,50,500,260,26,50004,1,1,0,0,owned]
+        data={**self.data,"rows":[row]}
+        self.assertEqual(overlay.parse(json.dumps(data).encode(),room=True),data)
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(data).encode())
+        for bad in ([*row[:6],0,*row[7:]], [*row[:5],50007,*row[6:]], [*row[:-1],owned&~32]):
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps({**data,"rows":[bad]}).encode(),room=True)
+
     def test_parser_rejects_text_and_duplicate_or_outside_geometry(self):
         # 목적/방법: 개인 텍스트, 중복 번호, 크기 범위를 벗어난 네이티브 응답을 거부한다.
         for value in [

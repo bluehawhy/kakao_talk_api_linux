@@ -536,10 +536,87 @@ static String msaa_read_at(const Client &c,const RECT &r,bool list_item) {
 // Diagnostic-only: export geometry even when ownership is unverified.
 // No private labels, values, handles or raw process IDs leave this helper.
 // IDs are indices in this snapshot, never durable selectors or action targets.
+// Wine can omit the real composer from UIA or expose message-history Edit
+// nodes instead. Resolve one owned Win32 Edit/RichEdit, never a visual guess.
+struct ComposerScan {
+    const Client &client;
+    HWND found=nullptr;
+    RECT rect{};
+    bool ambiguous=false;
+};
+
+static BOOL CALLBACK find_native_composer(HWND handle, LPARAM cookie) {
+    auto &scan=*reinterpret_cast<ComposerScan*>(cookie);
+    const Client &c=scan.client;
+    DWORD pid=0;
+    if(!IsWindowVisible(handle) || !IsWindowEnabled(handle) ||
+       GetAncestor(handle,GA_ROOT)!=c.hwnd ||
+       !GetWindowThreadProcessId(handle,&pid) || pid!=c.pid) return TRUE;
+    wchar_t cls[80]{};
+    if(!GetClassNameW(handle,cls,ARRAYSIZE(cls))) return TRUE;
+    if(_wcsicmp(cls,L"Edit") && _wcsicmp(cls,L"RichEdit") &&
+       _wcsicmp(cls,L"RichEdit20W") && _wcsicmp(cls,L"RichEdit20A") &&
+       _wcsicmp(cls,L"RichEdit50W") && _wcsicmp(cls,L"RichEdit60W") &&
+       _wcsicmp(cls,L"RichEditD2DPT")) return TRUE;
+    const LONG_PTR style=GetWindowLongPtrW(handle,GWL_STYLE);
+    if(style&(ES_READONLY|ES_PASSWORD)) return TRUE;
+    RECT r{};
+    if(!GetWindowRect(handle,&r)) return TRUE;
+    const LONG w=c.bounds.right-c.bounds.left,h=c.bounds.bottom-c.bounds.top;
+    const LONG rw=r.right-r.left,rh=r.bottom-r.top,y=r.top-c.bounds.top;
+    if(r.left<c.bounds.left || r.right>c.bounds.right || y<h*60/100 ||
+       r.bottom>c.bounds.bottom || rw<w/3 || rh<17 || y+rh/2<h*72/100) return TRUE;
+    const POINT point{r.left+rw/2,r.top+rh/2};
+    const HWND hit=WindowFromPoint(point);
+    if(hit!=handle && (!hit || !IsChild(handle,hit))) return TRUE;
+    if(scan.found) { scan.ambiguous=true; return FALSE; }
+    scan.found=handle; scan.rect=r;
+    return TRUE;
+}
+
+static bool native_composer_row(const Client &c,const wchar_t *expected,int id,int (&row)[11]) {
+    if(!c.guard()) return false;
+    ComposerScan scan{c};
+    EnumChildWindows(c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&scan));
+    if(!scan.found || scan.ambiguous || !c.guard()) return false;
+    DWORD_PTR length=0,copied=0;
+    wchar_t text[2049]{};
+    if(!SendMessageTimeoutW(scan.found,WM_GETTEXTLENGTH,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,150,&length) ||
+       length>=ARRAYSIZE(text) ||
+       !SendMessageTimeoutW(scan.found,WM_GETTEXT,ARRAYSIZE(text),
+                            reinterpret_cast<LPARAM>(text),SMTO_ABORTIFHUNG|SMTO_BLOCK,150,&copied) ||
+       copied>length || (!copied && length) || copied!=wcslen(text) || !c.guard()) return false;
+    RECT current{};
+    const POINT center{scan.rect.left+(scan.rect.right-scan.rect.left)/2,
+                       scan.rect.top+(scan.rect.bottom-scan.rect.top)/2};
+    const HWND hit=WindowFromPoint(center);
+    if(!GetWindowRect(scan.found,&current) || !EqualRect(&scan.rect,&current) ||
+       (hit!=scan.found && (!hit || !IsChild(scan.found,hit)))) return false;
+    // Read only state flags; never return the clipboard or composer value.
+    int flags=262144|1|2|4|16|32|128;
+    flags|=copied ? 1024 : 512;
+    if(expected && !wcscmp(text,expected)) flags|=16384;
+    DWORD pid=0;
+    const DWORD thread=GetWindowThreadProcessId(scan.found,&pid);
+    GUITHREADINFO info{};
+    info.cbSize=sizeof(info);
+    if(thread && pid==c.pid && GetGUIThreadInfo(thread,&info) &&
+       (info.hwndFocus==scan.found || (info.hwndFocus && IsChild(scan.found,info.hwndFocus)))) {
+        for(DWORD_PTR i=0;i<copied;++i) if(!iswspace(text[i])) { flags|=131072; break; }
+    }
+    SecureZeroMemory(text,sizeof(text));
+    const RECT r=scan.rect;
+    const int value[11]={id,int(r.left-c.bounds.left),int(r.top-c.bounds.top),int(r.right-r.left),
+                         int(r.bottom-r.top),50004,1,1,0,0,flags};
+    for(int i=0;i<11;++i) row[i]=value[i];
+    return c.guard();
+}
+
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,const wchar_t *expected_text=nullptr) {
     auto controls=all_controls(c);
     int n=count(controls.get());
-    if(n<0) return 31;
+    if(n<0 && !room) return 31;
+    if(n<0) n=0;
     const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
     int rows[256][11]={}, emitted=0;
     int evidence[256][7]={}, evidence_count=0;
@@ -695,6 +772,18 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         }
         for(int j=0;j<11;j++) rows[emitted][j]=row[j];
         ++emitted;
+    }
+    if(room && n<256 && emitted<256) {
+        bool owned_uia=false;
+        for(int i=0;i<emitted;++i) {
+            const int *r=rows[i];
+            if(r[5]==50004 && r[7] && r[2]>=height*65/100 && r[3]>=width/3 &&
+               (r[10]&48)==48 && (!(r[10]&1) || (r[10]&6)==6)) owned_uia=true;
+        }
+        if(!owned_uia && native_composer_row(c,expected_text,n+1,rows[emitted])) {
+            ++emitted;
+            ++n;
+        }
     }
     if(!c.guard()) return 32;
     std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,",

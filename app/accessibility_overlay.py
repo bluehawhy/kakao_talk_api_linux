@@ -46,7 +46,9 @@ def parse(raw, *, room=False):
         idx,x,y,w,h,role,visible,nav,label,actions,flags = row
         if (idx in ids or not 1 <= idx <= total or w < 1 or h < 1 or
                 x+w > bounds[2] or y+h > bounds[3] or role > 100000 or
-                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 262143 or
+                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 524287 or
+                (flags & 262144 and (not room or visible != 1 or not nav or role != 50004 or
+                                     (flags & 55) != 55 or not flags & 1536)) or
                 (flags & 131072 and (not room or not nav or role != 50004 or not flags & 1024)) or
                 (not nav and (label or actions or flags & 130800)) or
                 (label==4)!=(bool(flags&2048)) or (label==5)!=(bool(flags&8192)) or

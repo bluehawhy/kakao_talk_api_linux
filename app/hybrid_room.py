@@ -456,14 +456,16 @@ class HybridRoom:
             # Count sequential rejection reasons, not names, content or UI coordinates.
             all_edits=[r for r in snapshot["rows"] if r[5]==50004]
             nav_edits=[r for r in all_edits if r[7]]
-            lower=[r for r in nav_edits if r[2]>=rect[3]*.65]
+            lower=[r for r in nav_edits if r[2]>=rect[3]*.65 or
+                   (r[10]&262144 and r[2]>=rect[3]*.60-1 and r[2]+r[4]/2>=rect[3]*.72-1)]
             wide=[r for r in lower if r[3]>=rect[2]/3]
             owned=[r for r in wide if nav._hit(r)]
             print("KAKAO_HYBRID composer_probe",probe,"rows",len(snapshot["rows"]),
                   "edit",len(all_edits),"navigation_rejected",len(all_edits)-len(nav_edits),
                   "position_rejected",len(nav_edits)-len(lower),"width_rejected",len(lower)-len(wide),
                   "ownership_rejected",len(wide)-len(owned),"qualified",len(owned),
-                  "regions",len({tuple(r[1:6]) for r in owned}),flush=True)
+                  "regions",len({tuple(r[1:6]) for r in owned}),
+                  "native_edit",sum(bool(r[10]&262144) for r in owned),flush=True)
             return owned
         rows=edits(data,"message" if expected_text is not None else "room")
         probes=[data]
@@ -512,7 +514,7 @@ class HybridRoom:
                     # region and require fresh OCR/clipboard or visual approval.
                     # Never recycle the old value/name flags as proof of current text.
                     row=list(old_row)
-                    row[10]&=~(512|1024|16384)
+                    row[10]&=~(512|1024|16384|131072|262144)
                     data["prior_geometry"]=True
                     print("KAKAO_HYBRID composer_prior_geometry",
                           "qualified",len(rows),"pinned",len(pinned),flush=True)
@@ -527,7 +529,9 @@ class HybridRoom:
                 print("KAKAO_HYBRID composer_rejected conflicting_values",flush=True)
                 _reject("hybrid_composer_unverified")
             row=list(rows[0])
-            row[10]&=~(512|1024|16384)
+            row[10]&=~(512|1024|16384|131072)
+            if all(r[10]&131072 for r in rows):
+                row[10]|=131072
             if all(r[10]&512 for r in rows):
                 row[10]|=512
             if nonempty:
