@@ -55,6 +55,20 @@ class MaximizeTests(unittest.TestCase):
         self.run.return_value=b"_NET_WM_STATE = _NET_WM_STATE_MAXIMIZED_VERT, _NET_WM_STATE_MAXIMIZED_HORZ"
         self.assertTrue(parse_state(17))
 
+    def test_absent_xprop_atom_accepts_spacing_without_accepting_other_fields(self):
+        for raw in (b"_NET_WM_STATE:  not found.",b"_NET_WM_STATE: no   such atom on any window."):
+            self.run.return_value=raw
+            self.assertEqual(wm._window_atoms(17),frozenset())
+        self.run.return_value=b"_NET_WM_DESKTOP: not found."
+        with self.assertRaisesRegex(NamedChatError,"window_state_unverified"):
+            wm._window_atoms(17)
+
+    def test_native_probe_separates_cover_from_zoom(self):
+        for receipt,expected in ((b"covering",False),(b"normal",False),(b"zoomed",True),
+                                 (b"maximized",None),(b"other",None)):
+            with self.subTest(receipt=receipt),patch.object(wm,"_native_window",return_value=receipt):
+                self.assertIs(wm._native_zoomed(self.target),expected)
+
     def test_public_maximize_actions_require_viewer_and_bind_chat(self):
         # 목적/방법: 인증되지 않은 요청과 다른 단계의 데이터로는 앱을 조작할 수 없다.
         client=TestClient(main.app)
@@ -85,32 +99,49 @@ class DisplayModeTests(unittest.TestCase):
         self.run = self.enterContext(patch.object(wm, "_run"))
         self.axes = self.enterContext(patch.object(wm, "_window_axes"))
         self.geometry = self.enterContext(patch.object(wm, "_covers_workarea", return_value=None))
-        self.native = self.enterContext(patch.object(wm, "_measure_geometry", return_value=None))
+        self.full=wm.Geometry((0,0,1280,800),(0,0,1280,800),(1280,800))
+        self.normal=wm.Geometry(self.full.area,(100,100,604,724),(500,600))
+        self.partial=wm.Geometry(self.full.area,(0,100,1280,724),(1280,600))
+        self.native = self.enterContext(patch.object(wm, "_measure_geometry", return_value=self.normal))
         self.atoms = self.enterContext(patch.object(wm, "_window_atoms", return_value=frozenset()))
         self.native_zoom = self.enterContext(patch.object(wm, "_native_zoomed", return_value=None))
         self.enterContext(patch.object(wm, "_native_window", return_value=b""))
         self.enterContext(patch.object(wm.time, "sleep"))
 
     def test_observation_and_existing_desired_state_do_not_resize(self):
-        self.axes.return_value = frozenset({"vert", "horz"})
-        self.assertEqual(wm.display_mode(self.auth), {"state": "observed", "mode": "maximized"})
-        self.assertEqual(wm.display_mode(self.auth, "maximize"), {"state": "unchanged", "mode": "maximized"})
-        self.axes.return_value = frozenset()
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {"state": "unchanged", "mode": "normal"})
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset({"vert","horz"})
+        observed=wm.display_mode(self.auth)
+        self.assertEqual((observed["state"],observed["mode"]),("observed","maximized"))
+        self.assertEqual(observed["geometry"],{"before":[1280,800],"after":[1280,800],"workarea":[1280,800]})
+        self.assertEqual(wm.display_mode(self.auth,"maximize")["state"],"unchanged")
+        self.native.return_value=self.normal
+        self.axes.return_value=frozenset()
+        self.assertEqual(wm.display_mode(self.auth,"restore")["state"],"unchanged")
         self.run.assert_not_called()
 
     def test_restore_checks_both_axes_and_stays_blocked_if_wm_ignores_request(self):
-        self.axes.return_value = frozenset({"vert", "horz"})
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {
-            "state": "blocked", "mode": "maximized", "reason": "window_restore_not_applied"})
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset({"vert","horz"})
+        self.atoms.return_value=frozenset({"_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ"})
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"],result["reason"]),
+                         ("blocked","maximized","restore_fallback_wm_state_unverified"))
         self.run.assert_called_once_with("wmctrl","-i","-r","0x11","-b","remove,maximized_vert,maximized_horz",timeout=2)
 
     def test_maximize_partial_state_is_not_success_then_restore_clears_it(self):
-        self.axes.return_value = frozenset({"vert"})
-        self.assertEqual(wm.display_mode(self.auth, "maximize"), {
-            "state": "blocked", "mode": "partial", "reason": "window_maximize_not_applied"})
-        self.axes.side_effect = [frozenset({"vert"}), frozenset()]
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {"state": "changed", "mode": "normal"})
+        self.native.return_value=self.partial
+        self.axes.return_value=frozenset({"vert"})
+        result=wm.display_mode(self.auth,"maximize")
+        self.assertEqual((result["state"],result["mode"],result["reason"]),
+                         ("blocked","partial","window_maximize_not_applied"))
+        def restore(*args,**kwargs):
+            if "remove,maximized_vert,maximized_horz" in args:
+                self.axes.return_value=frozenset()
+                self.native.return_value=self.normal
+        self.run.side_effect=restore
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"]),("changed","normal"))
 
     def test_focus_change_does_not_resize_new_window(self):
         self.active.side_effect = [self.target, self.target, self.target, wm.Window(18,62,"start","다른 창")]
@@ -130,11 +161,28 @@ class DisplayModeTests(unittest.TestCase):
             if "-e" in args:
                 self.native.return_value = normal
         self.run.side_effect = run
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {"state":"changed","mode":"normal"})
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"],result["stage"]),("changed","normal","ewmh_geometry"))
+        self.assertEqual(result["geometry"]["after"],[500,600])
         self.assertEqual(self.run.call_args_list,[
             call("wmctrl","-i","-r","0x11","-b","remove,maximized_vert,maximized_horz",timeout=2),
             call("wmctrl","-i","-r","0x11","-e","0,100,100,500,600",timeout=2),
         ])
+
+    def test_workarea_only_native_position_is_tried_once_after_ignored_ewmh(self):
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=False
+        def restore(target):
+            self.assertEqual(target,self.target)
+            self.native.return_value=self.normal
+            return True
+        with patch.object(wm,"_try_native_restore",side_effect=restore) as action:
+            result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["stage"]),("changed","native_cover_restore"))
+        action.assert_called_once_with(self.target)
+        self.run.assert_called_once_with("wmctrl","-i","-r","0x11","-b",
+                                         "remove,maximized_vert,maximized_horz",timeout=2)
 
     def test_ignoring_real_resize_reports_failed_and_preserves_maximized_label(self):
         full = wm.Geometry((0, 0, 1280, 800),(0, 0, 1280, 800),(1280, 800))
@@ -142,10 +190,14 @@ class DisplayModeTests(unittest.TestCase):
         self.axes.return_value = frozenset()
         self.native.return_value = full
         self.geometry.return_value = True
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {
-            "state":"blocked","mode":"maximized","reason":"window_restore_not_applied"})
-        self.assertEqual(self.run.call_args_list[-1],
-            call("wmctrl","-i","-r","0x11","-e","0,213,100,853,600",timeout=2))
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"],result["reason"]),
+                         ("blocked","maximized","window_restore_not_applied"))
+        self.assertEqual(result["geometry"]["before"],result["geometry"]["after"])
+        self.assertEqual(self.run.call_args_list[-2:],[
+            call("wmctrl","-i","-r","0x11","-e","0,213,100,853,600",timeout=2),
+            call("xdotool","windowsize","17","853","600",timeout=2),
+        ])
 
     def test_translate_without_reducing_window_is_not_restore(self):
         initial = wm.Geometry((0, 0, 1280, 800),(0, 0, 1280, 800),(1280, 800))
@@ -153,12 +205,40 @@ class DisplayModeTests(unittest.TestCase):
         self.assertFalse(wm._shrunk(initial,moved))
 
     def test_native_zoom_corrects_normal_x11_then_restores_without_x11_request(self):
-        self.axes.return_value = frozenset()
-        self.native_zoom.return_value = True
-        self.assertEqual(wm.display_mode(self.auth), {"state":"observed","mode":"maximized"})
-        with patch.object(wm,"_try_native_restore",return_value=True) as restore:
-            self.assertEqual(wm.display_mode(self.auth,"restore"), {"state":"changed","mode":"normal"})
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=True
+        self.assertEqual(wm.display_mode(self.auth)["mode"],"maximized")
+        def native_restore(_target):
+            self.native.return_value=self.normal
+            self.native_zoom.return_value=False
+            return True
+        with patch.object(wm,"_try_native_restore",side_effect=native_restore) as restore:
+            result=wm.display_mode(self.auth,"restore")
+            self.assertEqual((result["state"],result["mode"],result["stage"]),("changed","normal","native_restore"))
         restore.assert_called_once_with(self.target)
+        self.run.assert_not_called()
+
+    def test_native_receipts_cannot_confirm_noop_size_change(self):
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=True
+        with patch.object(wm,"_try_native_restore",return_value=True):
+            result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"]),("blocked","maximized"))
+        self.assertEqual(result["geometry"]["before"],result["geometry"]["after"])
+        self.native.return_value=self.normal
+        self.native_zoom.return_value=False
+        with patch.object(wm,"_native_window",return_value=b"maximized"):
+            result=wm.display_mode(self.auth,"maximize")
+        self.assertEqual((result["state"],result["mode"]),("blocked","normal"))
+        self.assertEqual(result["geometry"]["before"],result["geometry"]["after"])
+
+    def test_unreadable_initial_geometry_prevents_explicit_window_mutation(self):
+        self.native.return_value=None
+        self.axes.return_value=frozenset({"vert","horz"})
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["reason"]),("blocked","window_geometry_unverified"))
         self.run.assert_not_called()
 
     def test_work_maximize_never_resizes_a_new_foreground_window(self):
@@ -169,7 +249,10 @@ class DisplayModeTests(unittest.TestCase):
 
     def test_work_maximize_falls_back_to_native_when_window_manager_is_ignored(self):
         self.axes.return_value=frozenset()
-        with patch.object(wm,"_native_window",return_value=b"maximized") as native:
+        def maximize(_target,_action):
+            self.native.return_value=self.full
+            return b"maximized"
+        with patch.object(wm,"_native_window",side_effect=maximize) as native:
             wm.ensure_for_work(self.auth,self.target)
         native.assert_called_once_with(self.target,"maximize")
 
@@ -229,25 +312,123 @@ class DisplayModeTests(unittest.TestCase):
 
 
     def test_already_maximized_visual_frame_needs_no_new_command(self):
-        self.axes.return_value = frozenset()
-        self.geometry.return_value = True
-        self.assertEqual(wm.display_mode(self.auth, "maximize"), {"state":"unchanged","mode":"maximized"})
+        self.axes.return_value=frozenset()
+        self.native.return_value=self.full
+        self.assertEqual(wm.display_mode(self.auth,"maximize")["state"],"unchanged")
         self.run.assert_not_called()
 
     def test_resize_catches_geometry_before_window_manager_atoms(self):
-        self.axes.return_value = frozenset({"vert"})
-        self.geometry.side_effect = [False, True]
-        self.assertEqual(wm.display_mode(self.auth, "maximize"), {"state":"changed","mode":"maximized"})
+        self.axes.return_value=frozenset({"vert"})
+        self.native.return_value=self.partial
+        def maximize(*args,**kwargs):
+            if "add,maximized_vert,maximized_horz" in args:
+                self.native.return_value=self.full
+        self.run.side_effect=maximize
+        result=wm.display_mode(self.auth,"maximize")
+        self.assertEqual((result["state"],result["mode"]),("changed","maximized"))
         self.run.assert_called_once_with("wmctrl","-i","-r","0x11","-b",
-            "add,maximized_vert,maximized_horz",timeout=2)
+                                        "add,maximized_vert,maximized_horz",timeout=2)
 
     def test_restore_is_not_confirmed_while_frame_still_fills_workarea(self):
-        self.axes.return_value = frozenset()
-        self.geometry.return_value = True
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {
-            "state":"blocked","mode":"maximized","reason":"window_restore_not_applied"})
-        self.geometry.side_effect = [True, False]
-        self.assertEqual(wm.display_mode(self.auth, "restore"), {"state":"changed","mode":"normal"})
+        self.axes.return_value=frozenset()
+        self.native.return_value=self.full
+        self.assertEqual(wm.display_mode(self.auth,"restore")["state"],"blocked")
+        def restore(*args,**kwargs):
+            if "windowsize" in args:
+                self.native.return_value=self.normal
+        self.run.side_effect=restore
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["stage"]),("changed","direct_geometry"))
+        self.assertEqual(result["geometry"]["after"],[500,600])
+
+    def test_foreground_change_between_wm_and_direct_fallback_never_resizes_other_window(self):
+        self.axes.return_value=frozenset()
+        self.native.return_value=self.full
+        def move(*args,**kwargs):
+            if "-e" in args:
+                self.active.return_value=wm.Window(99,70,"different","새 창")
+        self.run.side_effect=move
+        with self.assertRaisesRegex(NamedChatError,"maximize_target_changed"):
+            wm.display_mode(self.auth,"restore")
+        self.assertFalse(any("windowsize" in c.args for c in self.run.call_args_list))
+
+    def test_direct_restore_never_used_when_hidden_or_fullscreen_state_is_still_reported(self):
+        self.axes.return_value=frozenset()
+        self.native.return_value=self.full
+        for state in ("_NET_WM_STATE_HIDDEN","_NET_WM_STATE_FULLSCREEN","_NET_WM_STATE_SHADED"):
+            with self.subTest(state=state):
+                self.run.reset_mock()
+                self.atoms.return_value=frozenset({state})
+                self.assertEqual(wm.display_mode(self.auth,"restore")["state"],"blocked")
+                self.assertFalse(any("windowsize" in c.args for c in self.run.call_args_list))
+
+
+class SameMainApiCycleTests(unittest.TestCase):
+    def test_live_02_1_geometry_only_main_can_restore_then_grow_on_same_native_id(self):
+        # 목적/방법: 실제 HTTP 라우트와 X11 출력 파서를 사용하고, Wine 주 창
+        # 의 응답만 재현한다. 최대화 atom 없이 전체 크기인 창에서 복원·최대화
+        # 모두 동일 창을 대상으로 하고, 실제 클라이언트 크기가 바뀌어야 통과.
+        target=wm.Window(17,62,"test-process","카카오톡")
+        size=[1280,800]
+        commands=[]
+        def run(*args,timeout):
+            if args[0]=="xprop":
+                if args[1]=="-root":
+                    return b"_NET_CURRENT_DESKTOP = 0\n_NET_WORKAREA = 0, 0, 1280, 800"
+                self.assertIn("0x11",args)
+                if args[-1]=="_NET_FRAME_EXTENTS":
+                    return b"_NET_FRAME_EXTENTS = 0, 0, 0, 0"
+                if args[-1]=="_NET_WM_STATE":
+                    return b"_NET_WM_STATE:  not found."
+            if args[:3]==("env","LC_ALL=C","xwininfo"):
+                self.assertEqual(args[3:],("-id","0x11"))
+                return (f"  Absolute upper-left X:  0\n  Absolute upper-left Y:  0\n"
+                        f"  Width: {size[0]}\n  Height: {size[1]}\n  Map State: IsViewable\n").encode()
+            if args[0]=="wine":
+                self.assertEqual(args[1],"/opt/kakao/kakao-accessibility.exe")
+                self.assertEqual(args[-1],target.title)
+                if args[2]=="window_state":
+                    return b"covering" if size==[1280,800] else b"normal"
+                self.assertEqual(args[2],"window_restore")
+                commands.append(("native_restore",target.xid)) # Wine did not change pixels.
+                return b""
+            if args[0]=="wmctrl":
+                self.assertEqual(args[1:4],("-i","-r","0x11"))
+                commands.append((args[4],args[5]))
+                if args[-1]=="add,maximized_vert,maximized_horz":
+                    size[:]=[1280,800]
+                return b""
+            if args[:2]==("xdotool","windowsize"):
+                self.assertEqual(args[2],"17")
+                commands.append(("windowsize",17))
+                size[:]=[int(args[3]),int(args[4])]
+                return b""
+            raise AssertionError(f"unexpected input operation: {args[0]}")
+
+        def auth(token):
+            if token!="Bearer geometry-fixture":
+                raise HTTPException(401)
+        with patch.object(main,"authorize_viewer_session",side_effect=auth), \
+             patch.object(wm,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(wm,"foreground_kakao",return_value=target), \
+             patch.object(wm,"_run",side_effect=run),patch.object(wm.time,"sleep"), \
+             patch.object(wm,"_RESTORE_BOUNDS",wm.OrderedDict()):
+            client=TestClient(main.app)
+            path="/v1/desktop/chat-send/window-mode"
+            hdr={"Authorization":"Bearer geometry-fixture"}
+            self.assertEqual(client.post(path,json={"action":"restore"}).status_code,401)
+            first=client.get(path,headers=hdr).json()
+            smaller=client.post(path,json={"action":"restore"},headers=hdr).json()
+            full=client.post(path,json={"action":"maximize"},headers=hdr).json()
+        self.assertEqual((first["mode"],first["geometry"]["after"]),("maximized",[1280,800]))
+        self.assertEqual((smaller["state"],smaller["mode"],smaller["stage"]),("changed","normal","direct_geometry"))
+        self.assertEqual(smaller["geometry"],{"before":[1280,800],"after":[853,600],"workarea":[1280,800]})
+        self.assertEqual((full["state"],full["mode"],full["geometry"]["before"],full["geometry"]["after"]),
+                         ("changed","maximized",[853,600],[1280,800]))
+        self.assertEqual(set(smaller),{"state","mode","stage","geometry"})
+        self.assertEqual(commands,[("-b","remove,maximized_vert,maximized_horz"),("native_restore",17),
+                                   ("-e","0,213,100,853,600"),("windowsize",17),
+                                   ("-b","add,maximized_vert,maximized_horz")])
 
 
 class WorkareaGeometryTests(unittest.TestCase):

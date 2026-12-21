@@ -1901,7 +1901,7 @@ static int native_window_action(const Client &c,const wchar_t *mode) {
         edge_aligned(before.left,work.left) && edge_aligned(before.top,work.top) &&
         edge_aligned(before.right,work.right) && edge_aligned(before.bottom,work.bottom);
     if(!wcscmp(mode,L"window_state")) {
-        puts(IsZoomed(c.hwnd)||covers?"maximized":"normal");
+        puts(IsZoomed(c.hwnd)?"zoomed":covers?"covering":"normal");
         return 0;
     }
     if(!wcscmp(mode,L"window_maximize")) {

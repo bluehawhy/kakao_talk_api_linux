@@ -1,6 +1,7 @@
 """Maximize only a verified foreground Kakao window via Openbox's EWMH API."""
 from collections import OrderedDict
 from dataclasses import dataclass
+import json
 import time
 import re
 
@@ -92,7 +93,9 @@ def _window_atoms(xid):
     """Distinguish normal/partial/full maximize from an unreadable X11 state."""
     raw = _run("xprop", "-notype", "-id", hex(xid), "_NET_WM_STATE", timeout=2)
     line = raw.decode("ascii", errors="replace").strip()
-    if line in {"_NET_WM_STATE: not found.", "_NET_WM_STATE: no such atom on any window."}:
+    field, colon, tail=line.partition(":")
+    if (colon and field.strip()=="_NET_WM_STATE"
+            and " ".join(tail.split()) in {"not found.","no such atom on any window."}):
         return frozenset()
     prefix, sep, value = line.partition("=")
     if not sep or prefix.strip() != "_NET_WM_STATE":
@@ -152,26 +155,6 @@ def _covers_workarea(xid):
     return None if geometry is None else geometry.covers()
 
 
-def _effective_axes(xid):
-    try:
-        axes = _window_axes(xid)
-    except (NamedChatError, DesktopError, OSError):
-        axes = None
-    if axes is not None and len(axes) == 2:
-        return axes, "window_manager"
-    try:
-        covers = _covers_workarea(xid)
-    except (DesktopError, OSError):
-        covers = None
-    if covers is True:
-        return frozenset({"vert", "horz"}), "window_geometry"
-    if axes is not None:
-        return axes, "window_manager"
-    if covers is False:
-        return frozenset(), "window_geometry"
-    raise NamedChatError("window_state_unverified")
-
-
 def _remember_normal(target, geometry):
     if geometry is None or geometry.covers():
         return
@@ -191,71 +174,88 @@ def _safe_geometry(xid):
         return None
 
 
+def _client_resize(initial, changed, *, maximize):
+    """Only a material client size change on the same work area counts."""
+    if initial is None or changed is None or changed.area != initial.area:
+        return False
+    old_w,old_h=initial.client_size
+    new_w,new_h=changed.client_size
+    dw,dh=(new_w-old_w,new_h-old_h) if maximize else (old_w-new_w,old_h-new_h)
+    return (changed.covers()==maximize and min(dw,dh)>=-3 and max(dw,dh)>=16)
+
+
 def _shrunk(initial, changed):
-    if changed is None or changed.area != initial.area or changed.covers():
-        return False
-    l, t, r, b = initial.outer
-    cl, ct, cr, cb = changed.outer
-    return r - l - (cr - cl) >= 16 or b - t - (cb - ct) >= 16
+    return _client_resize(initial,changed,maximize=False)
 
 
-def _resize_for_restore(target, guard, observe):
-    """Restore real dimensions when clearing maximize atoms didn't move the window."""
-    guard()
-    initial = _safe_geometry(target.xid)
-    guard()
-    if initial is None or not initial.covers():
-        return False
+def _resize_for_restore(target, guard, measure, wait, baseline):
+    """One guarded direct X11 resize if the Openbox move/resize is ignored."""
+    def safe_normal_request():
+        guard()
+        atoms=_window_atoms(target.xid)
+        guard()
+        return not atoms & {"_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ",
+                            "_NET_WM_STATE_FULLSCREEN","_NET_WM_STATE_HIDDEN",
+                            "_NET_WM_STATE_SHADED"}
 
-    # Native fullscreen suppresses normal resize requests. Clear it only
-    # when the window manager explicitly reports that state.
+    initial=measure()
+    if initial is None or initial.area!=baseline.area or not initial.covers():
+        return None,"restore_fallback_geometry_unverified"
     try:
         if "_NET_WM_STATE_FULLSCREEN" in _window_atoms(target.xid):
             guard()
-            _run("wmctrl", "-i", "-r", hex(target.xid), "-b", "remove,fullscreen", timeout=2)
-            for _ in range(6):
-                if not observe():
-                    changed = _safe_geometry(target.xid)
-                    guard()
-                    if _shrunk(initial, changed):
-                        return True
-                time.sleep(.1)
-    except (DesktopError, OSError):
-        pass
+            _run("wmctrl","-i","-r",hex(target.xid),"-b","remove,fullscreen",timeout=2)
+            if wait("fullscreen_removed"):
+                return "fullscreen_removed",None
+        if not safe_normal_request():
+            return None,"restore_fallback_wm_state_unverified"
+    except (DesktopError,OSError):
+        return None,"restore_fallback_wm_state_unverified"
     except NamedChatError as exc:
-        if exc.code != "window_state_unverified":
+        if exc.code!="window_state_unverified":
             raise
+        return None,"restore_fallback_wm_state_unverified"
 
-    # Before the one resize, re-check the precise window and work area.
-    guard()
-    current = _safe_geometry(target.xid)
-    guard()
-    if current is None or current.area != initial.area or not current.covers():
-        return False
-    old = _RESTORE_BOUNDS.get(target)
-    if old is not None and old.area == current.area:
-        left, top, _, _ = old.outer
-        width, height = old.client_size
+    current=measure()
+    if current is None or current.area!=initial.area or not current.covers():
+        return None,"restore_fallback_geometry_unverified"
+    old=_RESTORE_BOUNDS.get(target)
+    if _shrunk(baseline,old):
+        left,top,_,_=old.outer
+        width,height=old.client_size
     else:
-        x, y, w, h = current.area
-        left, top, width, height = x + w // 6, y + h // 8, w * 2 // 3, h * 3 // 4
+        x,y,w,h=current.area
+        left,top,width,height=x+w//6,y+h//8,w*2//3,h*3//4
     guard()
     try:
-        _run("wmctrl", "-i", "-r", hex(target.xid), "-e",
-             f"0,{left},{top},{width},{height}", timeout=2)
-    except (DesktopError, OSError):
-        return False
-    for _ in range(10):
-        if not observe():
-            changed = _safe_geometry(target.xid)
-            guard()
-            if _shrunk(initial, changed):
-                _remember_normal(target, changed)
-                print("KAKAO_WINDOW_MODE restored_by_geometry", flush=True)
-                return True
-        time.sleep(.1)
-    return False
+        _run("wmctrl","-i","-r",hex(target.xid),"-e",
+             f"0,{left},{top},{width},{height}",timeout=2)
+    except (DesktopError,OSError):
+        pass
+    if wait("ewmh_geometry"):
+        return "ewmh_geometry",None
 
+    # Do not replay a partially effective ConfigureRequest or emulate a
+    # shortcut. A direct ConfigureWindow request may work after a WM-only
+    # request was ignored, but only on this visible, still full-size XID
+    # with neither maximize nor other blocking WM state.
+    unchanged=measure()
+    if unchanged!=current:
+        return None,"restore_fallback_geometry_changed"
+    try:
+        if not safe_normal_request() or measure()!=unchanged:
+            return None,"restore_fallback_wm_state_unverified"
+        guard()
+        _run("xdotool","windowsize",str(target.xid),str(width),str(height),timeout=2)
+    except (DesktopError,OSError):
+        return None,"restore_direct_configure_failed"
+    except NamedChatError as exc:
+        if exc.code!="window_state_unverified":
+            raise
+        return None,"restore_fallback_wm_state_unverified"
+    if wait("direct_geometry"):
+        return "direct_geometry",None
+    return None,"window_restore_not_applied"
 
 
 def _native_window(target, action):
@@ -266,7 +266,7 @@ def _native_window(target, action):
 def _native_zoomed(target):
     try:
         value = _native_window(target, "state")
-        return True if value == b"maximized" else False if value == b"normal" else None
+        return True if value == b"zoomed" else False if value in {b"normal",b"covering"} else None
     except (DesktopError, OSError):
         return None
 
@@ -299,114 +299,158 @@ def close_active(approve):
 
 
 def display_mode(approve, action=None, *, expected=None):
-    """Read or set the foreground Kakao window's real two-axis maximize state."""
+    """Observe or change the same foreground Kakao client's real dimensions."""
     with desktop_transaction(timeout=5):
         approve()
-        target = foreground_kakao()
-        if expected is not None and target != expected:
+        target=foreground_kakao()
+        if expected is not None and target!=expected:
             raise NamedChatError("maximize_target_changed")
-        logged_geometry = False
 
         def guard():
             approve()
-            if foreground_kakao() != target:
+            if foreground_kakao()!=target:
                 raise NamedChatError("maximize_target_changed")
 
-        def observe():
-            nonlocal logged_geometry
+        def measure():
             guard()
-            axes, evidence = _effective_axes(target.xid)
+            value=_safe_geometry(target.xid)
             guard()
-            if evidence == "window_geometry" and len(axes) == 2 and not logged_geometry:
-                print("KAKAO_WINDOW_MODE verified_by_workarea", flush=True)
-                logged_geometry = True
-            return axes
+            return value
 
-        def result(state, axes, reason=None):
-            mode = "maximized" if len(axes) == 2 else "partial" if axes else "normal"
-            return {"state": state, "mode": mode, **({"reason": reason} if reason else {})}
-
-        try:
-            before = observe()
-        except NamedChatError as exc:
-            if exc.code != "window_state_unverified":
-                raise
-            guard()
-            native = _native_zoomed(target)
-            guard()
-            if native is None:
-                raise
-            before = frozenset({"vert", "horz"}) if native else frozenset()
-        if len(before) != 2 or action == "restore":
-            native_before = _native_zoomed(target)
-            guard()
-        else:
-            native_before = None
-        if native_before:
-            before = frozenset({"vert", "horz"})
-        if action is None:
-            return result("observed", before)
-        wanted = frozenset({"vert", "horz"}) if action == "maximize" else frozenset()
-        if before == wanted:
-            return result("unchanged", before)
-        if action == "restore" and native_before:
-            guard()
-            if _try_native_restore(target):
-                guard()
-                if not observe():
-                    print("KAKAO_WINDOW_MODE restored_by_native", flush=True)
-                    return result("changed", frozenset())
-        if action == "maximize" and not before:
-            normal = _safe_geometry(target.xid)
-            guard()
-            _remember_normal(target, normal)
-        baseline = _safe_geometry(target.xid) if action == "restore" else None
-        guard()
-        operator = "add" if action == "maximize" else "remove"
-        command_failed = False
-        try:
-            _run("wmctrl", "-i", "-r", hex(target.xid), "-b",
-                 operator + ",maximized_vert,maximized_horz", timeout=2)
-        except (DesktopError, OSError):
-            command_failed = True
-        after = before
-        for _ in range(10):
-            after = observe()
-            if after == wanted:
-                if native_before:
-                    if _native_zoomed(target) is not False:
-                        break
-                    guard()
-                if baseline is None or not baseline.covers():
-                    return result("changed", after)
-                smaller = _safe_geometry(target.xid)
-                guard()
-                if _shrunk(baseline, smaller):
-                    return result("changed", after)
-            time.sleep(.1)
-        if action == "restore" and _resize_for_restore(target, guard, observe):
-            if not native_before or _native_zoomed(target) is False:
-                guard()
-                return result("changed", frozenset())
-        if action == "restore":
-            after = observe()
-            if _native_zoomed(target):
-                guard()
-                after = frozenset({"vert", "horz"})
-        elif action == "maximize":
+        def observe(geometry):
             guard()
             try:
-                native_changed = _native_window(target, "maximize") == b"maximized"
-            except (DesktopError, OSError):
-                native_changed = False
+                axes=_window_axes(target.xid)
+            except (DesktopError,OSError):
+                axes=None
+            except NamedChatError as exc:
+                if exc.code!="window_state_unverified":
+                    raise
+                axes=None
             guard()
-            if native_changed or _native_zoomed(target):
-                guard()
-                return result("changed", wanted)
-        reason = "window_manager_command_failed" if command_failed else (
-            "window_maximize_not_applied" if action == "maximize" else "window_restore_not_applied")
-        return result("blocked", after, reason)
+            if geometry is not None and geometry.covers():
+                return _FULL_AXES
+            if axes is not None:
+                return axes
+            zoomed=_native_zoomed(target)
+            guard()
+            if zoomed is True:
+                return _FULL_AXES
+            if geometry is not None or zoomed is False:
+                return frozenset()
+            raise NamedChatError("window_state_unverified")
 
+        baseline=measure()
+        before=observe(baseline)
+        native_before=None
+        if action!="maximize" or before!=_FULL_AXES:
+            native_before=_native_zoomed(target)
+            guard()
+        if native_before:
+            before=_FULL_AXES
+        after,latest=before,baseline
+        last_stage="observed"
+
+        def result(state, axes, reason=None):
+            guard()
+            mode="maximized" if len(axes)==2 else "partial" if axes else "normal"
+            evidence={"before":list(baseline.client_size) if baseline else None,
+                      "after":list(latest.client_size) if latest else None,
+                      "workarea":list(latest.area[2:]) if latest else None}
+            receipt={"action":action or "observe","stage":last_stage,"state":state,
+                     "mode":mode,**evidence,**({"reason":reason} if reason else {})}
+            print("KAKAO_WINDOW_MODE "+json.dumps(receipt,separators=(",",":")),flush=True)
+            return {"state":state,"mode":mode,"stage":last_stage,"geometry":evidence,
+                    **({"reason":reason} if reason else {})}
+
+        if action is None:
+            return result("observed",before)
+        if baseline is None:
+            last_stage="geometry_before"
+            return result("blocked",before,"window_geometry_unverified")
+        maximize=action=="maximize"
+        wanted=_FULL_AXES if maximize else frozenset()
+        if (maximize and baseline.covers()) or (not maximize and not before and not baseline.covers()):
+            last_stage="already_positioned"
+            return result("unchanged",wanted)
+
+        def wait(stage):
+            nonlocal after,latest,last_stage
+            last_stage=stage
+            for _ in range(8):
+                latest=measure()
+                after=observe(latest)
+                if _client_resize(baseline,latest,maximize=maximize) and after==wanted:
+                    if (not maximize and native_before is True and
+                            _native_zoomed(target) is not False):
+                        guard()
+                        time.sleep(.1)
+                        continue
+                    guard()
+                    if not maximize:
+                        _remember_normal(target,latest)
+                    return True
+                time.sleep(.1)
+            return False
+
+        def native_action(stage, call):
+            guard()
+            try:
+                call()
+            except (DesktopError,OSError):
+                pass
+            return wait(stage)
+
+        if not maximize and native_before is True:
+            if native_action("native_restore",lambda:_try_native_restore(target)):
+                return result("changed",wanted)
+        if maximize and not before:
+            _remember_normal(target,baseline)
+        guard()
+        operator="add" if maximize else "remove"
+        command_failed=False
+        try:
+            _run("wmctrl","-i","-r",hex(target.xid),"-b",
+                 operator+",maximized_vert,maximized_horz",timeout=2)
+        except (DesktopError,OSError):
+            command_failed=True
+        if wait("ewmh_maximize" if maximize else "ewmh_restore"):
+            return result("changed",wanted)
+        fallback_reason=None
+        if maximize:
+            if native_action("native_maximize",lambda:_native_window(target,"maximize")):
+                return result("changed",wanted)
+        else:
+            if native_before is not True and baseline.covers() and latest==baseline:
+                # A baseline filling the work area is not IsZoomed. Wine's
+                # native helper has a separate, exact-HWND SetWindowPos for
+                # this case; try it once after the ordinary EWMH restore.
+                guard()
+                try:
+                    blocked=_window_atoms(target.xid) & {"_NET_WM_STATE_FULLSCREEN",
+                        "_NET_WM_STATE_HIDDEN","_NET_WM_STATE_SHADED",
+                        "_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ"}
+                except (DesktopError,OSError):
+                    blocked=True
+                except NamedChatError as exc:
+                    if exc.code!="window_state_unverified":
+                        raise
+                    blocked=True
+                if not blocked and measure()==baseline:
+                    if native_action("native_cover_restore",lambda:_try_native_restore(target)):
+                        return result("changed",wanted)
+            stage,fallback_reason=_resize_for_restore(target,guard,measure,wait,baseline)
+            if stage:
+                return result("changed",wanted)
+        latest=measure()
+        after=observe(latest)
+        if _native_zoomed(target) is True:
+            after=_FULL_AXES
+        guard()
+        reason=("window_geometry_unverified" if latest is None else fallback_reason or
+                ("window_manager_command_failed" if command_failed else
+                 "window_maximize_not_applied" if maximize else "window_restore_not_applied"))
+        return result("blocked",after,reason)
 
 
 def ensure_for_work(approve, expected):
