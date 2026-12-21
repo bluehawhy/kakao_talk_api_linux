@@ -106,6 +106,28 @@ class OverlayTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 overlay.parse(json.dumps({**data,"name_evidence":bad}).encode())
 
+    def test_maximized_borders_preserve_absolute_hit_coordinates(self):
+        raw={"bounds":[-8,-24,1296,848],"client_bounds":[0,0,1280,800],
+             "total":2,"rows":[[1,408,224,80,60,50000,1,1,0,1,48],
+                               [2,2,20,12,16,50000,1,1,0,1,48]]}
+        data=overlay.parse(json.dumps(raw).encode())
+        aligned=overlay.align_snapshot(data,(0,0,1280,800))
+        self.assertEqual(aligned["bounds"],[0,0,1280,800])
+        self.assertEqual(aligned["rows"],[[1,400,200,80,60,50000,1,1,0,1,48]])
+        self.assertNotIn("client_bounds",aligned)
+        with self.assertRaisesRegex(DesktopError,"geometry_mismatch"):
+            overlay.align_snapshot(data,(0,0,800,600))
+
+    def test_focused_nonempty_edit_flag_is_internal_to_room(self):
+        row=[1,50,500,260,25,50004,1,1,0,0,48|1024|131072]
+        data={**self.data,"rows":[row]}
+        self.assertEqual(overlay.parse(json.dumps(data).encode(),room=True),data)
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(data).encode())
+        row[-1]=48|131072
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(data).encode(),room=True)
+
     def test_parser_rejects_text_and_duplicate_or_outside_geometry(self):
         # 목적/방법: 개인 텍스트, 중복 번호, 크기 범위를 벗어난 네이티브 응답을 거부한다.
         for value in [

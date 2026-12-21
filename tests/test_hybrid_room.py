@@ -321,7 +321,7 @@ class HybridRoomTests(unittest.TestCase):
         fresh=[1,10,510,350,90,50004,1,1,0,0,48|1024]
         data,row,_=self._inspect_composer([fresh],fallback=old,native=(2,0,400,640),allow_rebind=True)
         self.assertTrue(data["geometry_rebound"])
-        self.assertEqual(row,fresh)
+        self.assertEqual(row,[fresh[0],fresh[1]-2,*fresh[2:]])
         self.assertFalse(data.get("prior_geometry",False))
         with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
             self._inspect_composer([],fallback=old,native=(2,0,400,640),allow_rebind=True)

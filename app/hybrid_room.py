@@ -15,7 +15,7 @@ import os
 from PIL import ImageChops
 
 from app import accessibility_navigation as nav
-from app.accessibility_overlay import inspect, parse, _crop, same_frame
+from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
 from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path
 from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, shell_identity, verified_new_foreground
 from app.desktop_control import DesktopError, DesktopControl, _run
@@ -405,9 +405,9 @@ class HybridRoom:
         g1=_geometry(shell)
         before=self.desktop.screenshot_png()
         args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
-        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16))
+        data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16),room=True),g1)
         rect=data["bounds"]
-        if any(abs(a-b)>16 for a,b in zip(rect,g1)) or _geometry(shell)!=g1:
+        if _geometry(shell)!=g1:
             print("KAKAO_HYBRID composer_rejected window_geometry",flush=True)
             _reject("hybrid_window_unverified")
         data["native_geometry"]=g1
@@ -428,7 +428,7 @@ class HybridRoom:
         rows=edits(data,"message" if expected_text is not None else "room")
         probes=[data]
         if len(rows)!=1 and expected_text is not None:
-            ordinary=parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16))
+            ordinary=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16),room=True),g1)
             if ordinary["bounds"]==rect:
                 probes.append(ordinary)
                 rows=edits(ordinary,"room_retry")

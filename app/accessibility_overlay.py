@@ -17,20 +17,27 @@ from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
-def parse(raw):
+def parse(raw, *, room=False):
     if len(raw) > 65536:
         raise ValueError("oversized")
     data = json.loads(raw)
-    if not isinstance(data, dict) or not {"bounds", "total", "rows"} <= set(data) <= {"bounds", "total", "rows", "name_evidence"}:
+    if not isinstance(data, dict) or not {"bounds", "total", "rows"} <= set(data) <= {"bounds", "total", "rows", "name_evidence", "client_bounds"}:
         raise ValueError("invalid schema")
     bounds, total, rows = data["bounds"], data["total"], data["rows"]
     if (not isinstance(bounds, list) or len(bounds) != 4 or
             not all(type(x) is int for x in bounds) or
-            not (0 <= bounds[0] <= 10000 and 0 <= bounds[1] <= 10000 and
+            not (-64 <= bounds[0] <= 10000 and -64 <= bounds[1] <= 10000 and
                  1 <= bounds[2] <= 4096 and 1 <= bounds[3] <= 4096) or
             type(total) is not int or not 0 <= total <= 256 or
             not isinstance(rows, list) or len(rows) > total):
         raise ValueError("invalid bounds")
+    if "client_bounds" in data:
+        client = data["client_bounds"]
+        if (not isinstance(client,list) or len(client)!=4 or
+                any(type(v) is not int for v in client) or
+                not (-64<=client[0]<=10000 and -64<=client[1]<=10000 and
+                     1<=client[2]<=4096 and 1<=client[3]<=4096)):
+            raise ValueError("invalid client bounds")
     ids = set()
     for row in rows:
         if (not isinstance(row, list) or len(row) != 11 or
@@ -39,7 +46,8 @@ def parse(raw):
         idx,x,y,w,h,role,visible,nav,label,actions,flags = row
         if (idx in ids or not 1 <= idx <= total or w < 1 or h < 1 or
                 x+w > bounds[2] or y+h > bounds[3] or role > 100000 or
-                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 131071 or
+                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 262143 or
+                (flags & 131072 and (not room or not nav or role != 50004 or not flags & 1024)) or
                 (not nav and (label or actions or flags & 130800)) or
                 (label==4)!=(bool(flags&2048)) or (label==5)!=(bool(flags&8192)) or
                 (flags&8192 and role not in {50007,50029}) or
@@ -62,6 +70,38 @@ def parse(raw):
             raise ValueError("invalid name evidence")
         seen.add(idx)
     return data
+
+
+def align_snapshot(data, geometry):
+    """Intersect agreeing Win32/X11 rectangles without rescaling UIA points."""
+    x,y,w,h=data["bounds"]
+    gx,gy,gw,gh=geometry
+    bounds=(x,y,x+w,y+h)
+    native=(gx,gy,gx+gw,gy+gh)
+    delta=max(abs(a-b) for a,b in zip(bounds,native))
+    client=data.get("client_bounds")
+    client_agrees=(client is not None and
+                   all(abs(a-b)<=16 for a,b in zip(client,geometry)))
+    if delta>48 and not (client_agrees and delta<=96):
+        print("KAKAO_UIA bounds_mismatch",tuple(data["bounds"]),tuple(geometry),
+              tuple(client) if client else None,flush=True)
+        raise DesktopError("accessibility_geometry_mismatch")
+    left,top=max(0,x,gx),max(0,y,gy)
+    right,bottom=min(x+w,gx+gw),min(y+h,gy+gh)
+    if left>=right or top>=bottom:
+        raise DesktopError("accessibility_geometry_mismatch")
+    result={k:v for k,v in data.items() if k!="client_bounds"}
+    result["bounds"]=[left,top,right-left,bottom-top]
+    rows=[]
+    for row in data["rows"]:
+        ax,ay=x+row[1],y+row[2]
+        if ax>=left and ay>=top and ax+row[3]<=right and ay+row[4]<=bottom:
+            rows.append([row[0],ax-left,ay-top,*row[3:]])
+    result["rows"]=rows
+    if "name_evidence" in result:
+        retained={row[0] for row in rows}
+        result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
+    return result
 
 
 def _crop(png, rect):
@@ -110,11 +150,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False):
         g2 = _geometry(shell)
         if shell_identity(xid, focused=True) != shell or g1 != g2:
             raise DesktopError("accessibility_window_changed")
+        data = align_snapshot(data,g1)
         rect = data["bounds"]
-        # Wine and X11 can disagree by small non-client border dimensions.
-        # Never stretch/scale coordinates to force a match.
-        if any(abs(a-b) > 16 for a,b in zip(rect,g1)):
-            raise DesktopError("accessibility_geometry_mismatch")
         first = _crop(before, rect)
         second = _crop(control.screenshot_png(), rect)
         if (shell_identity(xid, focused=True) != shell or _geometry(shell) != g1 or

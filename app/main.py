@@ -1577,6 +1577,10 @@ def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
         print("KAKAO_CURRENT_CHAT_ACTION", body.action, "blocked", flush=True)
         if isinstance(exc, message_history.HistoryError):
             return _history_error(exc)
+        if isinstance(exc,DesktopError) and str(exc) in {
+                "accessibility_geometry_mismatch","accessibility_window_changed","accessibility_frame_changed",
+                "self_chat_window_unverified","search_client_changed"}:
+            return _named_chat_error(NamedChatError(str(exc)))
         return _named_chat_error(exc)
 
 

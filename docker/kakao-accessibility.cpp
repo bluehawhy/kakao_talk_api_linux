@@ -692,8 +692,14 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         ++emitted;
     }
     if(!c.guard()) return 32;
-    std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,\"rows\":[",
+    std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,",
                 c.bounds.left,c.bounds.top,width,height,n);
+    RECT content{}; POINT origin{};
+    if(GetClientRect(c.hwnd,&content) && ClientToScreen(c.hwnd,&origin) &&
+       content.right>content.left && content.bottom>content.top)
+        std::printf("\"client_bounds\":[%ld,%ld,%ld,%ld],", origin.x, origin.y,
+                    content.right-content.left, content.bottom-content.top);
+    std::printf("\"rows\":[");
     for(int i=0;i<emitted;i++) {
         std::printf("%s[",i?",":"");
         for(int j=0;j<11;j++) std::printf("%s%d",j?",":"",rows[i][j]);
