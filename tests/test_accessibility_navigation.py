@@ -200,3 +200,14 @@ class NavigationTests(unittest.TestCase):
         row=[1,1163,32,32,32,50000,1,1,0,1,48]
         self.assertTrue(nav._visual_search(data,row))
         self.assertFalse(nav._visual_search(data,[1,970,*row[2:]]))
+
+    def test_room_filter_must_be_below_current_owned_chats_title(self):
+        # 목적/방법: Wine이 제목과 겹치는 Edit도 노출할 때 제목 아래의 검색칸만 허용한다.
+        # 창의 원점·제목 높이를 바꾸어 y 절대값에 의존하지 않는지 확인한다.
+        for origin,dy in (((0,0),0),((240,80),14)):
+            title=[11,88,36+dy,50,25,50019,0,1,1,0,48]
+            transient=[9,102,33+dy,219,19,50004,0,1,0,0,48]
+            field=[16,122,83+dy,1044,19,50004,0,1,0,0,48]
+            d={"bounds":[*origin,1280,800],"rows":[title,transient,field]}
+            self.assertEqual(nav._search_edits(d),[field])
+            self.assertFalse(nav._search_edit({**d,"rows":[title,transient]}))

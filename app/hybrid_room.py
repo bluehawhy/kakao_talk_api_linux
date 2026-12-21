@@ -314,7 +314,7 @@ class HybridRoom:
                 time.sleep(.5)
                 data=snapshot()
                 nav.record_chat_tab(tab_trace,"after_tab_click",data)
-                needs_repaint=(not strict and not nav._header(data) and not headings_before and
+                needs_repaint=(not nav._header(data) and not headings_before and
                                bool(nav._heading_candidates(data)))
                 if needs_repaint:
                     # Wine sometimes exposes the new heading structure before
@@ -326,6 +326,21 @@ class HybridRoom:
                     data=snapshot()
                     nav.record_chat_tab(tab_trace,"after_tab_repaint",data)
                 data,rendered=verify_chat_view(data,allow_repaint=not needs_repaint)
+                if (strict and needs_repaint and rendered):
+                    # When the heading was explicitly hidden before remapping,
+                    # a hit on the shared root HWND alone cannot validate it.
+                    # Require element-level UIA proof or an exposed heading.
+                    rendered=any(r[6] or (r[10]&64) for r in nav._header_rows(data))
+                if (not strict and needs_repaint and not rendered and nav._header_rows(data) and
+                        nav._flat_owned_heading(data)):
+                    # A restored X11/Wine window can present a stable blank
+                    # frame before its first real paint. One fresh observation,
+                    # never another click, shortcut or repaint. Same shell only.
+                    time.sleep(.35)
+                    data=snapshot()
+                    self._guard_shell(shell,data)
+                    nav.record_chat_tab(tab_trace,"after_tab_paint_settled",data)
+                    data,rendered=verify_chat_view(data,allow_repaint=False)
                 if rendered and nav._header(data):
                     print("KAKAO_HYBRID chat_tab_verified after_tab_click",flush=True)
             if not rendered or not nav._header(data):

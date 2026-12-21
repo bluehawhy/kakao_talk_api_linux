@@ -73,6 +73,35 @@ def record_chat_tab(trace, stage, data):
     })
 
 
+def _public_heading_areas(data,row):
+    """Crop only this public heading. A nested dropdown is not part of its text."""
+    _,_,width,height=data["bounds"]
+    x,y,w,h=row[1:5]
+    whole=(max(0,x-2),max(0,y-2),min(width,x+w+2),min(height,y+h+2))
+    # Wine exposes the small arrow as an unnamed Button at the right edge
+    # of the Chats heading. Use its *current* rectangle, not a fixed offset.
+    # Any ambiguous or unrelated button means the original crop is kept.
+    buttons=[r for r in data["rows"] if r[5]==50000 and r[7] and _hit(r)
+             and r[8] in {0,3} and 0<r[3]<=h and 0<r[4]<=h
+             and x+w/2<=r[1] and abs(r[1]+r[3]-(x+w))<=2
+             and y<=r[2] and r[2]+r[4]<=y+h]
+    if len(buttons)==1:
+        yield "uia_heading_text",(whole[0],whole[1],buttons[0][1],whole[3])
+    yield "uia_heading_crop",whole
+
+
+def _flat_owned_heading(data):
+    """True only for a nearly uniform public heading; never proof of Chats."""
+    rows=sorted(_header_rows(data),key=lambda r:r[3]*r[4])
+    if not rows:
+        return False
+    x,y,w,h=data["bounds"]
+    image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
+    _,area=next(_public_heading_areas(data,rows[0]))
+    lo,hi=image.crop(area).convert("L").getextrema()
+    return hi-lo<=12
+
+
 def visually_chat(data, *, probes=None):
     """Verify only the public rendered heading, not OCR-based target selection."""
     x,y,w,h=data["bounds"]
@@ -82,16 +111,15 @@ def visually_chat(data, *, probes=None):
     # title moves proportionally with the width of the entire window.
     rows=sorted(_header_rows(data),key=lambda r:r[3]*r[4])
     for row in rows[:3]:
-        a,b,rw,rh=row[1:5]
-        area=(max(0,a-2),max(0,b-2),min(w,a+rw+2),min(h,b+rh+2))
-        label,word=AutoSelfRoom._search_label(Frame(image,x,y),area)
-        label=label.strip("▼▾▸▿▴-–")
-        if probes is not None:
-            probes.append({"probe":"uia_heading_crop","row":row[0],"rect_ltrb":area,
-                           "result":label if label in {"친구","채팅"} else ("other" if label else "unread"),
-                           "confidence":None if word is None else word.confidence})
-        if label=="채팅":
-            return True
+        for kind,area in _public_heading_areas(data,row):
+            label,word=AutoSelfRoom._search_label(Frame(image,x,y),area)
+            label=label.strip("▼▾▸▿▴-–")
+            if probes is not None:
+                probes.append({"probe":kind,"row":row[0],"rect_ltrb":area,
+                               "result":label if label in {"친구","채팅"} else ("other" if label else "unread"),
+                               "confidence":None if word is None else word.confidence})
+            if label in {"채팅","친구"}:
+                return label=="채팅"
     heading=AutoSelfRoom.header(Frame(image,x,y))
     if probes is not None:
         public=heading[0] if heading and heading[0] in {"친구","채팅"} else "unread"
@@ -127,8 +155,14 @@ def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=Non
 
 def _search_edits(data):
     width,height,rail,top,search_top=_layout(data)
+    # A second Edit can be exposed in the title/toolbar itself during a
+    # Wine transition. The room-list filter belongs *below* the observed
+    # Chats heading. Do not paste into an Edit overlaying the title, even
+    # when its HWND hit root and process are correct.
+    headings=_header_rows(data)
+    bottom=max((r[2]+r[4] for r in headings),default=25)
     return [r for r in data["rows"] if r[5]==50004 and r[7] and _hit(r) and r[1]>=rail
-            and 25<=r[2]<=search_top and r[4]<=max(100,min(130,height*.16)) and r[3]>=min(width/8,120)]
+            and bottom<=r[2]<=search_top and r[4]<=max(100,min(130,height*.16)) and r[3]>=min(width/8,120)]
 
 
 def _search_edit(data):

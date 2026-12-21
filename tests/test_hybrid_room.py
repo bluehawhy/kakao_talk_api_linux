@@ -479,6 +479,79 @@ class HybridRoomTests(unittest.TestCase):
         native.shortcut.assert_not_called()
         control.press.assert_not_called()
 
+    def test_public_title_without_nested_arrow_uses_current_rectangle(self):
+        # 목적/방법: 이동된 창에서도 제목 내부에 UIA로 확인된 버튼만 잘라낸다.
+        # 친구·미판독·소유자가 다른 버튼을 채팅으로 인정하지 않는다.
+        header=[11,88,36,50,25,50019,0,1,1,0,48]
+        arrow=[12,122,41,16,16,50000,0,1,3,0,48]
+        data=snapshot(header,arrow)
+        data["bounds"][:2]=[420,80]
+        for word,expected in (("채팅",True),("친구",False),("",False)):
+            def read(frame,area):
+                self.assertEqual((frame.x,frame.y),(420,80))
+                return (word,None) if area==(86,34,122,63) else ("",None)
+            with self.subTest(word=word),patch.object(h.AutoSelfRoom,"_search_label",side_effect=read), \
+                 patch.object(h.AutoSelfRoom,"header",return_value=None):
+                self.assertEqual(h.nav.visually_chat(data),expected)
+        for rows in ([header,[*arrow[:-1],16]],[header,arrow,[99,*arrow[1:]]]):
+            self.assertEqual(list(h.nav._public_heading_areas({**data,"rows":rows},header)),
+                             [("uia_heading_crop",(86,34,140,63))])
+
+    def test_post_repaint_blank_frame_is_observed_once_without_reclick(self):
+        # 목적/방법: 빈 제목 이후 첫 실제 화면을 기다린다. 빈 상태가 지속되거나
+        # 친구 화면이면 입력 금지, 채팅 제목이 실제로 확인된 경우만 검색 허용.
+        shell=h.Shell(10,20,"5","카카오톡",400,640)
+        tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        hidden=[11,88,36,50,25,50019,0,1,1,0,0]
+        visible=[*hidden[:-1],48]
+        edit=[16,124,82,164,19,50004,1,1,0,0,48|16384]
+        for final,passed in (("chat",True),("blank",False),("friends",False)):
+            before=snapshot(tab)
+            after=snapshot(tab,hidden)
+            blank=snapshot(tab,visible)
+            fresh={**snapshot(tab,visible,edit),"title":final}
+            control,native=Mock(),Mock()
+            room=h.HybridRoom(desktop=control,native=native)
+            frames=[before,after,blank,fresh]+([fresh] if passed else [])
+            with self.subTest(final=final),patch.object(room,"_observe",side_effect=frames), \
+                 patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+                 patch.object(h.nav,"visually_chat",side_effect=lambda d,**k:d.get("title")=="chat"), \
+                 patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+                 patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+                if passed:
+                    self.assertTrue(room._prepare_search_once(shell,"합성",authorize=Mock())[2])
+                    self.assertEqual([c.args[2][0] for c in click.call_args_list],[4,16])
+                else:
+                    with self.assertRaisesRegex(NamedChatError,"hybrid_chat_header_unverified"):
+                        room._prepare_search_once(shell,"합성",authorize=Mock())
+                    click.assert_called_once()
+                    native.shortcut.assert_not_called()
+                    control.press.assert_not_called()
+
+    def test_strict_repaint_requires_element_evidence_never_pixels(self):
+        # 목적/방법: 엄격 모드에서 숨은 제목의 전환은 한 번 갱신할 수 있으나
+        # HWND 소유권만 회복된 경우는 거부한다. UIA 일치 후에도 OCR은 호출하지 않는다.
+        shell=h.Shell(10,20,"5","카카오톡",400,640)
+        tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        hidden=[11,88,36,50,25,50019,0,1,1,0,0]
+        edit=[16,124,82,164,19,50004,1,1,0,0,48|16384]
+        for flags,passed in ((48,False),(48|64,True)):
+            ready=snapshot(tab,[*hidden[:-1],flags],edit)
+            frames=[snapshot(tab),snapshot(tab,hidden),ready]+([ready] if passed else [])
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(flags=flags),patch.object(room,"_observe",side_effect=frames), \
+                 patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+                 patch.object(h.nav,"visually_chat",side_effect=AssertionError("unexpected OCR")), \
+                 patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+                 patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+                if passed:
+                    self.assertTrue(room._prepare_search_once(shell,"합성",authorize=Mock(),strict=True)[2])
+                else:
+                    with self.assertRaisesRegex(NamedChatError,"hybrid_chat_header_unverified"):
+                        room._prepare_search_once(shell,"합성",authorize=Mock(),strict=True)
+                    click.assert_called_once()
+                    room.desktop.press.assert_not_called()
+
     def test_native_composer_recovery_requires_proven_bottom_edit(self):
         flags=262144|1|2|4|16|32|128|512
         row=[1,5,400,370,130,50004,1,1,0,0,flags]
