@@ -251,7 +251,6 @@ class HybridRoom:
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
     def _prepare_search_once(self,shell,name,*,authorize,strict=False):
-        proven_edit=None
         tab_trace=[]
 
         def log_tab_failure(reason):
@@ -261,10 +260,6 @@ class HybridRoom:
 
         def snapshot():
             data=self._observe(authorize,name)
-            if proven_edit is not None:
-                edits=nav._search_edits(data)
-                if len(edits)==1 and tuple(edits[0][1:6])==proven_edit:
-                    return {**data,"_verified_visual_chat":True}
             # Wine sometimes omits the Chats heading element on a maximized
             # pane. Verify only the public heading in the just-captured frame.
             # No click point, room name or query is inferred from this proof.
@@ -282,48 +277,33 @@ class HybridRoom:
             data=snapshot()
             self._guard_shell(shell,data)
             nav.record_chat_tab(tab_trace,"activated",data)
+        def verify_chat_view(data):
+            if strict:
+                return data,nav._header(data)
+            return nav._refresh_logical_chat(data,shell,authorize,self.desktop,
+                observer=snapshot,trace=tab_trace)
+
         with phase(Phase.UIA_TAB):
-            if not strict and not nav._header(data) and data["bounds"][2]>=720:
-                # The maximized Wine pane can omit the chat heading entirely.
-                # Try the main-window search shortcut once, never guessed click
-                # coordinates. Do not type unless a unique owned search Edit
-                # appears (or an existing Edit proves the empty search UI).
-                prior=nav._search_edits(data)
-                if not prior:
-                    self._guard_shell(shell,data)
-                    authorize()
-                    self.native.shortcut(shell)
-                    time.sleep(.45)
-                    data=snapshot()
-                edits=nav._search_edits(data)
-                if (len(edits)==1 and nav.visually_empty_search(data) and
-                        (not prior or tuple(prior[0][1:6])==tuple(edits[0][1:6]))):
-                    self._guard_shell(shell,data)
-                    proven_edit=tuple(edits[0][1:6])
-                    data={**data,"_verified_visual_chat":True}
-                    print("KAKAO_HYBRID verified_search_edit_in_maximized_shell",flush=True)
-                if not nav._header(data):
-                    print("KAKAO_HYBRID maximized_search_proof_unavailable",len(edits),flush=True)
-                    nav.record_chat_tab(tab_trace,"maximized_search_unverified",data)
-                    log_tab_failure("maximized_search_unverified")
-                    _reject("hybrid_search_field_unverified")
-            if not nav._header(data):
+            # Friends and Chats have different search boxes. Never send a
+            # search shortcut or query until the Chats view is confirmed.
+            data,rendered=verify_chat_view(data)
+            last_probes=tab_trace[-1].get("visual",[])
+            shows_friends=any(p["result"]=="친구" for p in last_probes)
+            if not rendered and (not nav._header(data) or shows_friends):
                 try:
                     r=nav.target(data,"chat_tab")
                 except nav.NavigationError:
                     log_tab_failure("chat_tab_target_unverified")
-                    raise
+                    _reject("hybrid_chat_header_unverified")
                 nav.record_chat_tab(tab_trace,"tab_target",data)
                 tab_trace[-1]["selected_row"]=r[0]
                 self._click_main(shell,data,r,authorize)
                 time.sleep(.5)
                 data=snapshot()
                 nav.record_chat_tab(tab_trace,"after_tab_click",data)
-            if strict:
-                rendered=nav._header(data)
-            else:
-                data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop,
-                    observer=snapshot,trace=tab_trace)
+                data,rendered=verify_chat_view(data)
+                if rendered and nav._header(data):
+                    print("KAKAO_HYBRID chat_tab_verified after_tab_click",flush=True)
             if not rendered or not nav._header(data):
                 print("KAKAO_HYBRID search_blocked header",len(nav._header_rows(data)),rendered,flush=True)
                 log_tab_failure("chat_header_unverified")

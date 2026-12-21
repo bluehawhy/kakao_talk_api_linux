@@ -352,7 +352,7 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_observe",side_effect=[initial,next_frame]), \
              patch.object(room,"_guard_shell"),patch.object(h.AutoSelfRoom,"repaint"), \
              patch.object(h.AutoSelfRoom,"_search_label",return_value=("개인 OCR 값",None)), \
-             patch.object(h.AutoSelfRoom,"header",return_value=("친구",33)), \
+             patch.object(h.AutoSelfRoom,"header",return_value=None), \
              patch("builtins.print") as output:
             with self.assertRaisesRegex(h.NamedChatError,"hybrid_chat_header_unverified"):
                 room._prepare_search_once(shell,"개인방 이름",authorize=Mock())
@@ -365,7 +365,7 @@ class HybridRoomTests(unittest.TestCase):
         self.assertEqual(before["controls"][0]["rect"],[88,36,50,25])
         self.assertEqual(after["controls"][0]["rect"],[90,36,50,25])
         self.assertEqual(before["visual"][0]["result"],"other")
-        self.assertEqual(after["visual"][1]["result"],"친구")
+        self.assertEqual(after["visual"][1]["result"],"unread")
         self.assertTrue(all(len(f["controls"])==1 for f in data["frames"]))
         for secret in ("개인방 이름","개인 OCR 값","name_evidence","png",initial["png"]):
             self.assertNotIn(secret,line)
@@ -389,40 +389,48 @@ class HybridRoomTests(unittest.TestCase):
         self.assertTrue(verified)
         self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
 
-    def test_wide_search_shortcut_requires_owned_empty_edit_and_keeps_its_geometry(self):
+    def test_wide_friends_switches_to_chats_before_search_shortcut(self):
+        # 목적/방법: 1280x800 친구 화면과 Wine의 visible=false 탭을 재현하고 동작 순서를 검사한다.
         shell=h.Shell(10,20,"5","카카오톡",1280,800)
-        control,native=Mock(),Mock()
+        control,native,actions=Mock(),Mock(),[]
         room=h.HybridRoom(desktop=control,native=native)
-        pixels=BytesIO()
-        Image.new("RGB",(1280,800),"white").save(pixels,format="PNG")
-        initial={"bounds":[0,0,1280,800],"rows":[],"png":base64.b64encode(pixels.getvalue()).decode()}
-        edit=[1,124,95,1050,25,50004,1,1,0,0,48|512]
-        after={**initial,"rows":[edit]}
-        typed={**initial,"rows":[[*edit[:-1],48|1024|16384]]}
-        with patch.object(room,"_observe",side_effect=[initial,after,typed]), \
-             patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
-             patch.object(h.nav,"visually_chat",return_value=False), \
+        tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        edit=[16,124,95,1050,25,50004,1,1,0,0,48|512]
+        initial={"bounds":[0,0,1280,800],"rows":[tab]}
+        chats={**initial,"_test_chats":True}
+        after={**chats,"rows":[tab,edit]}
+        typed={**chats,"rows":[tab,[*edit[:-1],48|1024|16384]]}
+        native.shortcut.side_effect=lambda _:actions.append("shortcut")
+        control.press.side_effect=lambda key:actions.append(key)
+        def click(_,data,row,authorize):
+            self.assertIn(row,data["rows"])
+            actions.append(row[0])
+        with patch.object(room,"_observe",side_effect=[initial,chats,after,typed]), \
+             patch.object(room,"_guard_shell"),patch.object(room,"_click_main",side_effect=click), \
+             patch.object(h.nav,"visually_chat",side_effect=lambda data,**kw:bool(data.get("_test_chats"))), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
              patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
             _,_,verified=room._prepare_search_once(shell,"합성방",authorize=Mock())
         self.assertTrue(verified)
-        native.shortcut.assert_called_once_with(shell)
-        self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
+        self.assertEqual(actions,[4,"shortcut",16,"ctrl+a","ctrl+v"])
 
-    def test_wide_shortcut_does_not_type_into_an_unverified_field(self):
+    def test_wide_unverified_tab_never_searches(self):
+        # 목적/방법: 탭 후보 없음과 한 번 클릭했지만 전환되지 않은 경우 모두 검색·입력을 금지한다.
         shell=h.Shell(10,20,"5","카카오톡",1280,800)
-        control,native=Mock(),Mock()
-        room=h.HybridRoom(desktop=control,native=native)
-        frame={"bounds":[0,0,1280,800],"rows":[]}
-        with patch.object(room,"_observe",return_value=frame), \
-             patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
-             patch.object(h.nav,"visually_chat",return_value=False),patch.object(h.time,"sleep"):
-            with self.assertRaisesRegex(h.NamedChatError,"hybrid_search_field_unverified"):
-                room._prepare_search_once(shell,"합성방",authorize=Mock())
-        native.shortcut.assert_called_once_with(shell)
-        click.assert_not_called()
-        control.press.assert_not_called()
-
+        tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        for rows in ([],[tab]):
+            with self.subTest(rows=rows):
+                control,native=Mock(),Mock()
+                room=h.HybridRoom(desktop=control,native=native)
+                frame={"bounds":[0,0,1280,800],"rows":rows}
+                with patch.object(room,"_observe",return_value=frame), \
+                     patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+                     patch.object(h.nav,"visually_chat",return_value=False),patch.object(h.time,"sleep"):
+                    with self.assertRaisesRegex(h.NamedChatError,"hybrid_chat_header_unverified"):
+                        room._prepare_search_once(shell,"합성방",authorize=Mock())
+                self.assertEqual(click.call_count,int(bool(rows)))
+                native.shortcut.assert_not_called()
+                control.press.assert_not_called()
 
     def test_native_composer_recovery_requires_proven_bottom_edit(self):
         flags=262144|1|2|4|16|32|128|512
