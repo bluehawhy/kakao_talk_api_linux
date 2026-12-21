@@ -299,6 +299,53 @@ def visual_history_region(geometry,first,second):
     return x+2,y+top,x+w-2,y+edges[0]-5
 
 
+def _position_history_wheel(rect, room_window, guard):
+    """Settle the pointer at an exact, verified X11 room point before scrolling."""
+    left,top,right,bottom=rect
+    y=(top+bottom)//2
+    # Try the middle first, then two interior points if an X11 overlay owns
+    # that center. Only mouse movement occurs during these bounded probes.
+    points=tuple(dict.fromkeys(((left+(right-left)//2,y),
+        (left+(right-left)//4,y),(left+3*(right-left)//4,y))))
+    failures={"position":0,"owner":0}
+    for i,point in enumerate(points):
+        guard()
+        actual,path=_pointer_path()
+        if actual!=point:
+            # XTest motion can be queued by xdotool. Poll the actual pointer
+            # without reissuing motion or waiting in an unbounded --sync.
+            _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+            for attempt in range(4):
+                actual,path=_pointer_path()
+                if actual==point:
+                    break
+                if attempt<3:
+                    time.sleep(.05)
+        if actual!=point:
+            failures["position"]+=1
+            continue
+        if room_window not in path:
+            failures["owner"]+=1
+            continue
+        # Focus and exact room geometry may change while the pointer settles.
+        # Recheck after that guard so any last movement cannot pass as verified.
+        guard()
+        actual,path=_pointer_path()
+        if actual!=point:
+            failures["position"]+=1
+            continue
+        if room_window not in path:
+            failures["owner"]+=1
+            continue
+        if i:
+            print("KAKAO_HISTORY wheel pointer_verified",i+1,len(points),
+                  "position_rejected",failures["position"],"owner_rejected",failures["owner"],flush=True)
+        return
+    print("KAKAO_HISTORY wheel pointer_unverified",len(points),
+          "position_rejected",failures["position"],"owner_rejected",failures["owner"],flush=True)
+    raise HistoryError("history_pointer_unverified")
+
+
 class Reader:
     def __init__(self,hybrid=None):
         self.hybrid=hybrid or HybridRoom()
@@ -359,14 +406,7 @@ class Reader:
                 guard()
                 return crop
             def scroll(direction,steps):
-                guard()
-                # Wheel at a verified point inside this same room only.
-                point=((rect[0]+rect[2])//2,(rect[1]+rect[3])//2)
-                _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
-                actual,path=_pointer_path()
-                if actual!=point or focus.window not in path:
-                    raise HistoryError("history_pointer_unverified")
-                guard()
+                _position_history_wheel(rect,focus.window,guard)
                 self.desktop.scroll(direction,steps=steps)
                 time.sleep(.25)
                 return capture()

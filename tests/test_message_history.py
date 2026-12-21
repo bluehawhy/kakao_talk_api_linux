@@ -129,6 +129,57 @@ class ReaderTests(unittest.TestCase):
             with self.subTest(bad=bad),self.assertRaisesRegex(h.HistoryError,"history_region_unverified"):
                 h.visual_history_region(coordinates,good,bad)
 
+    def test_wheel_waits_for_exact_pointer_without_second_move(self):
+        # 목적/방법: X11 이동 직후 이전 좌표가 보고되면 읽기만 다시 수행.
+        # 정확한 위치와 방의 소유권이 확인되기 전에는 실행을 허용하지 않는다.
+        old=((3,5),(7,))
+        exact=((200,299),(1,42,12))
+        with patch.object(h,"_pointer_path",side_effect=[old,old,exact,exact]), \
+             patch.object(h,"_run") as run,patch.object(h.time,"sleep") as sleep:
+            guard=Mock()
+            h._position_history_wheel((2,83,398,515),42,guard)
+            run.assert_called_once_with("xdotool","mousemove","200","299",timeout=1)
+            sleep.assert_called_once_with(.05)
+            self.assertEqual(guard.call_count,2)
+
+    def test_wheel_uses_only_exact_owned_alternate_if_center_is_covered(self):
+        # 목적/방법: 중앙 지점이 다른 창에 가려졌을 때 무작정 클릭하지 않고
+        # 현재 방의 좌표와 창 계층이 일치한 대화 영역에서만 휠을 허용한다.
+        center=((200,299),(1,99))
+        alternate=((101,299),(1,42,12))
+        with patch.object(h,"_pointer_path",side_effect=[center,center,alternate,alternate]), \
+             patch.object(h,"_run") as run,patch("builtins.print") as log:
+            h._position_history_wheel((2,83,398,515),42,Mock())
+        run.assert_called_once_with("xdotool","mousemove","101","299",timeout=1)
+        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_verified",2,3,
+            "position_rejected",0,"owner_rejected",1,flush=True)
+
+    def test_history_all_wheel_targets_unowned_never_scrolls_or_decodes(self):
+        # 목적/방법: 모든 지점이 다른 창에 속하면 실제 Reader 경로에서
+        # 휠과 본문 판독을 차단한다. 로그에는 소유 실패 횟수만 남긴다.
+        desktop=Mock()
+        hybrid=Mock(desktop=desktop)
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="본인 방")
+        composer=[3,0,520,400,90,50004,1,1,0,0,48]
+        hybrid._snapshot_room.return_value=({"bounds":[0,0,400,640],
+            "native_geometry":(0,0,400,640),"rows":[]},composer,None)
+        pixels=BytesIO()
+        Image.new("RGB",(400,640),"#b4c8d8").save(pixels,format="PNG")
+        desktop.screenshot_png.return_value=pixels.getvalue()
+        actual=[(200,299)]
+        def move(*args,**kwargs):
+            actual[0]=tuple(map(int,args[2:]))
+        with patch.object(h,"_geometry",return_value=(0,0,400,640)), \
+             patch.object(h,"_pointer_path",side_effect=lambda:(actual[0],(1,99))), \
+             patch.object(h,"_run",side_effect=move),patch.object(h,"decode_received") as decode, \
+             patch("builtins.print") as log:
+            with self.assertRaisesRegex(h.HistoryError,"history_pointer_unverified"):
+                h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus)
+        desktop.scroll.assert_not_called()
+        decode.assert_not_called()
+        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_unverified",3,
+            "position_rejected",0,"owner_rejected",3,flush=True)
+
     def test_real_desktop_lock_serializes_send_and_read(self):
         # 목적/방법: 실제 데스크톱 잠금을 다른 스레드에서 점유한 동안 수신 작업이 인증/창 열기 단계에 진입하지 못하고,
         # 해제된 뒤 이어지는지 검증한다. 실제 카카오톡 UI는 열지 않는다.
