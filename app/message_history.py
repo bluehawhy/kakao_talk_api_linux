@@ -176,8 +176,21 @@ class Archive:
         try:
             db.execute("PRAGMA secure_delete=ON")
             db.execute("CREATE TABLE IF NOT EXISTS syncs (request_id TEXT PRIMARY KEY, room TEXT NOT NULL, status TEXT NOT NULL, mode TEXT, reason TEXT, saved INTEGER NOT NULL DEFAULT 0, started_at INTEGER NOT NULL)")
-            db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, room TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, confidence REAL NOT NULL, observed_at INTEGER NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, room TEXT NOT NULL, request_id TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL, confidence REAL NOT NULL, observed_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT 'received', direction TEXT NOT NULL DEFAULT 'incoming')")
+            columns={r[1] for r in db.execute("PRAGMA table_info(messages)")}
+            if not {"source","direction"}<=columns:
+                db.execute("BEGIN IMMEDIATE")
+                columns={r[1] for r in db.execute("PRAGMA table_info(messages)")}
+                if "source" not in columns:
+                    db.execute("ALTER TABLE messages ADD COLUMN source TEXT NOT NULL DEFAULT 'received'")
+                if "direction" not in columns:
+                    db.execute("ALTER TABLE messages ADD COLUMN direction TEXT NOT NULL DEFAULT 'incoming'")
+                db.commit()
             db.execute("CREATE INDEX IF NOT EXISTS messages_room ON messages(room,id)")
+            db.execute("CREATE INDEX IF NOT EXISTS messages_source_room ON messages(room,source,id)")
+            db.execute("CREATE INDEX IF NOT EXISTS messages_review_anchor ON messages(room,source,fingerprint,id)")
+            db.execute("CREATE TABLE IF NOT EXISTS reviewed_saves (ticket TEXT PRIMARY KEY, viewer TEXT NOT NULL, room TEXT NOT NULL, body_hash TEXT NOT NULL, frame_hash TEXT NOT NULL, mode TEXT NOT NULL, saved INTEGER NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS reviewed_saves_frame ON reviewed_saves(room,frame_hash)")
             db.commit()
             yield db
         finally:
@@ -195,14 +208,14 @@ class Archive:
 
     def tail(self,room):
         with self.connect() as db:
-            rows=db.execute("SELECT fingerprint FROM messages WHERE room=? ORDER BY id DESC LIMIT 200",(room,)).fetchall()
+            rows=db.execute("SELECT fingerprint FROM messages WHERE room=? AND source='received' ORDER BY id DESC LIMIT 200",(room,)).fetchall()
             # A fallback gap is a new segment; context across the gap did not
             # appear consecutively in Kakao, so never require it as an anchor.
-            gap=db.execute("SELECT MAX(m.id) FROM messages m JOIN syncs s ON s.request_id=m.request_id WHERE m.room=? AND s.mode='fallback_gap'",(room,)).fetchone()[0]
+            gap=db.execute("SELECT MAX(m.id) FROM messages m JOIN syncs s ON s.request_id=m.request_id WHERE m.room=? AND m.source='received' AND s.mode='fallback_gap'",(room,)).fetchone()[0]
             start=0
             if gap is not None:
                 start=db.execute("SELECT MIN(id) FROM messages WHERE request_id=(SELECT request_id FROM messages WHERE id=?)",(gap,)).fetchone()[0]
-            tail=db.execute("SELECT fingerprint FROM messages WHERE room=? AND id>=? ORDER BY id DESC LIMIT ?",(room,start,ANCHOR_COUNT)).fetchall()
+            tail=db.execute("SELECT fingerprint FROM messages WHERE room=? AND source='received' AND id>=? ORDER BY id DESC LIMIT ?",(room,start,ANCHOR_COUNT)).fetchall()
         return [r[0] for r in reversed(tail)],[r[0] for r in rows]
 
     def finish(self,request_id,room,mode,rows,authorize):
@@ -213,7 +226,7 @@ class Archive:
             if row!=(room,"running"):
                 raise HistoryError("history_request_conflict")
             if mode=="fallback_gap":
-                previous=db.execute("SELECT body FROM messages WHERE room=? ORDER BY id DESC LIMIT 200",(room,)).fetchall()
+                previous=db.execute("SELECT body FROM messages WHERE room=? AND source='received' ORDER BY id DESC LIMIT 200",(room,)).fetchall()
                 normalized=lambda text: "".join(unicodedata.normalize("NFC",text).split())
                 if {normalized(t) for (t,) in previous} & {normalized(t) for _,t,_ in rows}:
                     raise HistoryError("history_anchor_ambiguous")
@@ -239,8 +252,96 @@ class Archive:
 
     def latest(self,room,limit=10):
         with self.connect() as db:
-            rows=db.execute("SELECT id,body,confidence,observed_at FROM messages WHERE room=? ORDER BY id DESC LIMIT ?",(room,limit)).fetchall()
+            rows=db.execute("SELECT id,body,confidence,observed_at FROM messages WHERE room=? AND source='received' ORDER BY id DESC LIMIT ?",(room,limit)).fetchall()
         return [{"id":i,"text":t,"ocr_confidence":c,"observed_at":a} for i,t,c,a in reversed(rows)]
+
+
+    @staticmethod
+    def _review_receipt(db,ticket,viewer,room,body_hash):
+        row=db.execute("SELECT viewer,room,body_hash,mode,saved FROM reviewed_saves WHERE ticket=?",(ticket,)).fetchone()
+        if row is None:
+            return None
+        if row[:2]!=(viewer,room):
+            raise HistoryError("history_review_expired")
+        if row[2]!=body_hash:
+            raise HistoryError("history_review_conflict")
+        return {"state":"complete","mode":row[3],"saved":row[4]}
+
+    def reviewed_receipt(self,ticket,viewer,room,body_hash):
+        with self.connect() as db:
+            return self._review_receipt(db,ticket,viewer,room,body_hash)
+
+    def save_reviewed(self,ticket,viewer,room,frame_hash,body_hash,rows,authorize,*,verify=None):
+        # Receipts and rows share the same transaction and global archive ID.
+        # Neither the incoming tail nor the incoming gap heuristic sees these.
+        with self.connect() as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            authorize()
+            existing=self._review_receipt(db,ticket,viewer,room,body_hash)
+            if existing is not None:
+                return existing
+            saved_frame=db.execute("SELECT body_hash FROM reviewed_saves WHERE room=? AND frame_hash=? LIMIT 1",
+                                   (room,frame_hash)).fetchone()
+            if saved_frame:
+                if saved_frame[0]!=body_hash:
+                    raise HistoryError("history_review_conflict")
+                if len({key for key,_,_ in rows})<2:
+                    # The same all-identical viewport is not an independent
+                    # disambiguator across tickets. An exact ticket replay is.
+                    raise HistoryError("history_review_anchor_unverified")
+                mode,new="unchanged",[]
+            else:
+                mode,new=self._review_merge(db,room,rows)
+            authorize()
+            if verify is not None:
+                verify()
+            now=int(self.clock())
+            db.executemany("INSERT INTO messages(room,request_id,fingerprint,body,confidence,observed_at,source,direction) VALUES(?,?,?,?,?,?,'reviewed_self','outgoing')",
+                           [(room,ticket,key,body,confidence,now) for key,body,confidence in new])
+            result={"state":"complete","mode":mode,"saved":len(new)}
+            db.execute("INSERT INTO reviewed_saves(ticket,viewer,room,body_hash,frame_hash,mode,saved) VALUES(?,?,?,?,?,?,?)",
+                       (ticket,viewer,room,body_hash,frame_hash,mode,len(new)))
+            return result
+
+    @staticmethod
+    def _review_merge(db,room,rows):
+        old=list(reversed(db.execute("SELECT id,fingerprint,body FROM messages WHERE room=? AND source='reviewed_self' ORDER BY id DESC LIMIT ?",
+                                     (room,len(rows))).fetchall()))
+        if not old:
+            return "initial",rows
+        before=[key for _,key,_ in old]
+        new=[key for key,_,_ in rows]
+        lengths=[k for k in range(1,min(len(before),len(new))+1) if before[-k:]==new[:k]]
+        if len(lengths)!=1 or lengths[0]<2 or len(set(new[:lengths[0]]))<2:
+            raise HistoryError("history_review_anchor_unverified")
+        n,=lengths
+        anchor=new[:n]
+        if any(new[i:i+n]==anchor for i in range(1,len(new)-n+1)):
+            raise HistoryError("history_review_anchor_unverified")
+        # Bound the search for another identical anchor in the saved stream.
+        # Too many possible first-bubble occurrences is uncertainty, not proof.
+        earlier=db.execute("SELECT id FROM messages WHERE room=? AND source='reviewed_self' AND fingerprint=? AND id<? ORDER BY id DESC LIMIT 65",
+                           (room,anchor[0],old[-n][0])).fetchall()
+        if len(earlier)==65:
+            raise HistoryError("history_review_anchor_unverified")
+        for (pivot,) in earlier:
+            keys=db.execute("SELECT fingerprint FROM messages WHERE room=? AND source='reviewed_self' AND id>=? ORDER BY id LIMIT ?",
+                            (room,pivot,n)).fetchall()
+            if [k for (k,) in keys]==anchor:
+                raise HistoryError("history_review_anchor_unverified")
+        if [body for _,_,body in old[-n:]] != [body for _,body,_ in rows[:n]]:
+            raise HistoryError("history_review_conflict")
+        return ("incremental" if n<len(rows) else "unchanged"),rows[n:]
+
+    def page(self,room,limit,before=None):
+        with self.connect() as db:
+            clause,params=("",[]) if before is None else (" AND id<?",[before])
+            rows=db.execute("SELECT id,body,confidence,observed_at,source,direction FROM messages WHERE room=?"+clause+" ORDER BY id DESC LIMIT ?",
+                            (room,*params,limit+1)).fetchall()
+        items=[{"id":i,"text":t,"ocr_confidence":c if src=="received" else None,
+                "observed_at":a,"source":src,"direction":side} for i,t,c,a,src,side in reversed(rows[:limit])]
+        return {"items":items,"next_before":items[0]["id"] if len(rows)>limit else None,
+                "order":"archive_id"}
 
 
 def history_region(data,composer):

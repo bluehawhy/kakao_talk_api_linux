@@ -51,7 +51,12 @@
     #confirm-reinstall { background:#7b292f; border-color:#bd6068; }
     .capture-dialog form { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
     #screen-capture-image { display:block; max-width:100%; max-height:82vh; width:auto; height:auto; margin:auto; object-fit:contain; background:#090b10; }
-    #chat-read-panel[hidden], #chat-read-results[hidden] { display: none; }
+    #chat-read-panel[hidden], #chat-read-results[hidden], #chat-read-review[hidden] { display: none; }
+    #chat-read-review-fields { display:grid; gap:8px; margin:12px 0; }
+    #chat-read-review-fields label { display:grid; gap:5px; }
+    #chat-read-review-fields img { max-width:100%; height:auto; justify-self:start; }
+    #chat-read-review-fields textarea { width:100%; max-width:550px; box-sizing:border-box; }
+    #chat-read-archive-results { overflow-wrap:anywhere; white-space:pre-wrap; }
     #chat-read-title small { color:#9aa6bd; font-size:12px; }
     #chat-read-shot { display:block; max-width:100%; max-height:61vh; width:auto; height:auto; margin:0 auto 12px; cursor:crosshair; }
     #chat-read-coordinates input { width:5.5rem; }
@@ -262,12 +267,27 @@
             <div class="controls">
               <button id="chat-read-prepare" type="button">말풍선 영역 지정</button>
               <button id="chat-read-run" type="button" disabled>대화 읽기</button>
+              <button id="chat-read-review-run" type="button" disabled>나와의 채팅 저장 검토</button>
               <button id="chat-read-reset" type="button" disabled>기준 초기화</button>
             </div>
           </div>
           <p class="ocr-summary">방을 열고 맨 아래로 이동한 뒤 말풍선 영역만 지정하세요. 목록·제목·입력칸은 제외하세요. 방을 바꾸거나 화면을 스크롤했다면 기준을 초기화하세요.</p>
           <p id="chat-read-state" class="notice" role="status" aria-live="polite">읽기는 화면을 클릭하거나 메시지를 보내지 않습니다.</p>
           <ol id="chat-read-results" aria-label="인식한 말풍선" hidden></ol>
+          <section id="chat-read-review" hidden aria-label="나와의 채팅 저장 검토">
+            <p>각 말풍선의 이미지와 인식값을 비교해 고쳐 주세요. 확인하기 전에는 DB에 저장하지 않아요.</p>
+            <div id="chat-read-review-fields"></div>
+            <label><input id="chat-read-review-confirm" type="checkbox"> 나와의 채팅에 보낸 내용과 순서를 모두 확인했어요.</label>
+            <button id="chat-read-review-save" type="button" disabled>확인한 내용 저장</button>
+          </section>
+          <section aria-label="나와의 채팅 보관함">
+            <div class="controls">
+              <button id="chat-read-archive" type="button" disabled>나와의 채팅 보관함</button>
+              <button id="chat-read-archive-older" type="button" disabled>이전 저장 내역</button>
+            </div>
+            <p id="chat-read-archive-state" class="notice" role="status" aria-live="polite"></p>
+            <ol id="chat-read-archive-results"></ol>
+          </section>
         </section>
         <section class="card tools" aria-labelledby="api-self-status-title">
           <div class="tools-header">
@@ -1322,16 +1342,29 @@
       const panel = el("panel"), dialog = el("dialog"), shot = el("shot");
       const prepare = el("prepare"), run = el("run"), reset = el("reset");
       const state = el("state"), output = el("results"), pickState = el("pick-state");
+      const reviewRun=el("review-run"), review=el("review"), fields=el("review-fields"),
+        agreement=el("review-confirm"), save=el("review-save"), archive=el("archive"),
+        older=el("archive-older"), archiveState=el("archive-state"), archiveOutput=el("archive-results");
+      let reviewed=null, edits=[], pendingSave=null, nextBefore=null, archiveVersion=0, archiveBusy=false;
       const axes = ["x", "y", "width", "height"];
       const coords = Object.fromEntries(axes.map((axis) => [axis, el(axis)]));
       let selection = null, first = null, checkpoint = null, snapshot = null;
       let attachment = null, sequence = 0, busy = false, session = "";
       const clearOutput = () => { output.replaceChildren(); output.hidden = true; };
+      const clearReview = () => {
+        reviewed=null; edits=[]; pendingSave=null; agreement.checked=false;
+        fields.replaceChildren(); review.hidden=true;
+      };
       const sync = () => {
         panel.hidden = !session;
         prepare.disabled = !session || busy;
-        run.disabled = !session || busy || !selection;
+        run.disabled = reviewRun.disabled = !session || busy || !selection;
         reset.disabled = !session || (!busy && !selection);
+        agreement.disabled=busy||!!pendingSave;
+        edits.forEach(field=>field.disabled=busy||!!pendingSave);
+        save.disabled=!session||busy||!reviewed||!agreement.checked||edits.some(field=>!field.value.trim());
+        archive.disabled=!session||archiveBusy;
+        older.disabled=archive.disabled||nextBefore===null;
       };
       const clearSnapshot = () => {
         first = snapshot = null;
@@ -1348,15 +1381,20 @@
         if (dialog.open) dialog.close();
         clearSnapshot();
         clearOutput();
+        clearReview();
         state.textContent = message;
         sync();
       };
       window.addEventListener("kakao-chat-session", () => {
         session = token;
+        archiveVersion++; archiveBusy=false; nextBefore=null;
+        archiveOutput.replaceChildren(); archiveState.textContent="";
         invalidate("읽기는 화면을 클릭하거나 메시지를 보내지 않습니다.");
       });
       window.addEventListener("pagehide", () => {
         session = "";
+        archiveVersion++; archiveBusy=false; nextBefore=null;
+        archiveOutput.replaceChildren(); archiveState.textContent="";
         invalidate("");
       });
       screenRefreshButton.addEventListener("click", () => {
@@ -1435,19 +1473,44 @@
         sync();
       });
       reset.addEventListener("click", () => invalidate("기준을 지웠어요. 같은 방이라면 다시 읽고, 방이 바뀌었다면 영역을 다시 지정하세요.", false));
-      run.addEventListener("click", async () => {
+      const read = async (reviewMode) => {
         if (!session || !selection || busy) return;
         const id = ++sequence;
         busy = true;
         clearOutput();
+        clearReview();
         sync();
         state.textContent = "말풍선을 읽는 중…";
         try {
+          const input={region:selection.region,window_id:selection.windowId,
+            previous:reviewMode?null:checkpoint,...(reviewMode?{review_save:true}:{})};
           const result = await api("/v1/desktop/chat-ocr", {
-            method: "POST", headers: {"Content-Type": "application/json"},
-            body: JSON.stringify({region: selection.region, window_id: selection.windowId, previous: checkpoint})
+            method: "POST", headers: {"Content-Type": "application/json"},body:JSON.stringify(input)
           });
           if (id !== sequence) return;
+          if (reviewMode) {
+            const data=result.review, rows=result.candidates;
+            if (!data||typeof data.ticket!=="string"||!Array.isArray(data.images)||
+                !Array.isArray(rows)||data.images.length!==rows.length||!rows.length||
+                !rows.every(row=>row.side==="right"&&typeof row.text==="string")) {
+              state.textContent="보낸 말풍선 전체가 확인되지 않아 저장할 수 없어요.";
+              return;
+            }
+            reviewed=data.ticket;
+            rows.forEach((row,i)=>{
+              const label=document.createElement("label"), image=document.createElement("img"),
+                field=document.createElement("textarea");
+              label.textContent="보낸 말풍선 "+(i+1);
+              image.alt="말풍선 "+(i+1)+" 원본";
+              image.src="data:image/png;base64,"+data.images[i];
+              field.value=row.text; field.maxLength=4000; field.rows=2; field.spellcheck=false;
+              field.addEventListener("input",sync);
+              label.appendChild(image);label.appendChild(field);fields.appendChild(label);edits.push(field);
+            });
+            review.hidden=false;
+            state.textContent="말풍선 "+rows.length+"개의 원본을 보고 인식값을 확인해 주세요.";
+            return;
+          }
           checkpoint = typeof result.observation === "string" ? result.observation : null;
           const rows = result.state === "appended" ? result.new_candidates : ["baseline", "uncertain"].includes(result.state) ? result.candidates : [];
           for (const row of (Array.isArray(rows) ? rows : [])) {
@@ -1467,11 +1530,69 @@
           if (id === sequence) {
             if (error.code === "chat_ocr_busy") state.textContent = "다른 읽기 작업이 진행 중이에요. 잠시 뒤 다시 읽어 주세요.";
             else if (error.code === "viewer_session_expired") expireSession();
-            else invalidate("대화창이나 세션이 바뀌었거나 읽기에 실패했어요. 방과 영역을 다시 확인하세요.");
+            else if (error.code==="history_review_wrong_room"||error.code==="history_review_self_unavailable") {
+              state.textContent="확인된 나와의 채팅에서만 검토 저장할 수 있어요.";
+            } else if (error.code==="history_review_region_unverified") {
+              state.textContent="채팅 제목과 입력칸을 빼고 대화 영역 안의 말풍선만 다시 지정해 주세요.";
+            } else invalidate("대화창이나 세션이 바뀌었거나 읽기에 실패했어요. 방과 영역을 다시 확인하세요.");
           }
         } finally {
           if (id === sequence) { busy = false; sync(); }
         }
+      };
+      run.addEventListener("click",()=>read(false));
+      reviewRun.addEventListener("click",()=>read(true));
+      agreement.addEventListener("change",sync);
+      save.addEventListener("click",async()=>{
+        if (!session||busy||!reviewed||!agreement.checked||edits.some(field=>!field.value.trim()))return;
+        const id=++sequence;
+        // Freeze the exact ticket + corrections on a possibly lost response.
+        pendingSave??={ticket:reviewed,confirm:true,texts:edits.map(field=>field.value)};
+        busy=true;sync();
+        try{
+          const result=await api("/v1/desktop/chat-history/reviewed/save",{method:"POST",
+            headers:{"Content-Type":"application/json"},body:JSON.stringify(pendingSave)});
+          if (id!==sequence)return;
+          clearReview();
+          state.textContent=result.saved?"확인한 대화 "+result.saved+"개를 새로 저장했어요.":"이미 저장한 내용이에요. 다시 저장하지 않았어요.";
+        }catch(error){
+          if(id!==sequence)return;
+          if(error.code==="viewer_session_expired"){expireSession();return;}
+          if(error.code?.startsWith("history_review_")){
+            clearReview();
+            state.textContent=error.code==="history_review_anchor_unverified"?
+              "기존 기록과 이어지는 위치를 확인하지 못했어요. 마지막으로 저장한 서로 다른 말풍선 두 개 이상이 포함되도록 다시 선택해 주세요.":
+              "화면이나 검토 내용이 바뀌어 저장하지 않았어요. 새로 읽고 확인해 주세요.";
+          }else state.textContent="저장 응답을 받지 못했어요. 같은 확인 내용으로 다시 눌러 결과를 확인해 주세요.";
+        }finally{if(id===sequence){busy=false;sync();}}
+      });
+      const fetchArchive = async before => {
+        if (!session||archiveBusy)return;
+        const id=++archiveVersion;
+        archiveBusy=true;sync();
+        try{
+          const data=await api("/v1/desktop/chat-history/reviewed/page",{method:"POST",
+            headers:{"Content-Type":"application/json"},body:JSON.stringify({limit:20,...(before!==null?{before}:{})})});
+          if(id!==archiveVersion)return;
+          archiveOutput.replaceChildren();
+          nextBefore=Number.isSafeInteger(data.next_before)?data.next_before:null;
+          for(const row of data.items||[]){
+            const item=document.createElement("li");
+            item.textContent=(row.direction==="outgoing"?"보낸 메시지 · ":"받은 메시지 · ")+row.text;
+            archiveOutput.appendChild(item);
+          }
+          archiveState.textContent=archiveOutput.childElementCount?
+            "이 페이지는 저장 순서로 표시해요. 카카오톡 발송 시각과는 다를 수 있어요.":"저장된 내용이 없어요.";
+        }catch(error){
+          if(id!==archiveVersion)return;
+          if(error.code==="viewer_session_expired"){expireSession();return;}
+          archiveState.textContent="나와의 채팅 보관함을 불러오지 못했어요.";
+        }finally{if(id===archiveVersion){archiveBusy=false;sync();}}
+      };
+      archive.addEventListener("click",()=>fetchArchive(null));
+      older.addEventListener("click",()=>{if(nextBefore!==null)return fetchArchive(nextBefore);});
+      window.addEventListener("kakao-chat-window-changed",()=>{
+        if(session)invalidate("대화창이 바뀌었어요. 말풍선 영역을 다시 선택해 주세요.");
       });
       sync();
     })();

@@ -8,11 +8,11 @@ from app.internal_room_target import RoomTargetError
 from app.named_chat import NamedChatError
 
 
-def chat_surface_visible(image):
-    """Check the standard history/composer boundary; an empty chat still passes."""
+def chat_surface_edge(image):
+    """Locate the standard history/composer boundary without reading any text."""
     w,h=image.size
     if w<260 or h<360:
-        return False
+        return None
     columns=(w//5,w*2//5,w*3//5,w*4//5)
     pixels=image.load()
     def composer(x,y):
@@ -26,8 +26,13 @@ def chat_surface_visible(image):
     for y in range(int(h*.72),h-33):
         if (all(composer(x,y+d) for x in columns for d in (3,12,24,32)) and
                 all(sum(history(x,y-d) for x in columns)>=3 for d in (3,8,15))):
-            return True
-    return False
+            return y
+    return None
+
+
+def chat_surface_visible(image):
+    """The normal empty conversation still has a visible history/composer edge."""
+    return chat_surface_edge(image) is not None
 
 
 def room_render_evidence(hybrid,focus,authorize):

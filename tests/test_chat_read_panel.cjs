@@ -121,3 +121,42 @@ test("legacy capture ignores a response that arrives after logout", async () => 
   assert.equal(created, 0);
   assert.equal(world.screenCaptureDialog.open, undefined);
 });
+
+test("reviewed self chat displays originals, sends only explicit corrected texts, and pages archive", async () => {
+  // 목적/방법: 읽기와 DB 저장을 분리하고 개별 OCR 오타를 고쳐도 반복 줄이 합쳐지지 않는다.
+  const replies=[
+    {state:"baseline", candidates:[{text:"1651",side:"right"},{text:"1651",side:"right"}],
+      review:{ticket:"synthetic-review",images:["AAA=","AAA="]}},
+    {state:"complete",saved:2,mode:"initial"},
+    {items:[{text:"TEST",direction:"outgoing"}],next_before:24},
+    {items:[{text:"이전 수신",direction:"incoming"}],next_before:null}
+  ];
+  const f=fixture(()=>replies.shift());
+  f.session("short-viewer-session");
+  await f.el("prepare").fire("click");
+  ["x","y","width","height"].forEach((axis,i)=>f.el(axis).value=String([120,220,160,200][i]));
+  f.el("apply").fire("click");
+  await f.el("review-run").fire("click");
+  assert.equal(f.ocrRequests.length,1);
+  assert.equal(f.ocrRequests[0].body.review_save,true);
+  const [first,second]=f.el("review-fields").children;
+  assert.equal(first.children[0].src,"data:image/png;base64,AAA=");
+  assert.equal(first.children[1].value,"1651");
+  await f.el("review-save").fire("click");
+  assert.equal(f.ocrRequests.length,1);
+  first.children[1].value=second.children[1].value="TEST";
+  f.el("review-confirm").checked=true;
+  f.el("review-confirm").fire("change");
+  await f.el("review-save").fire("click");
+  assert.deepEqual(f.ocrRequests[1],{url:"/v1/desktop/chat-history/reviewed/save",body:{
+    ticket:"synthetic-review",confirm:true,texts:["TEST","TEST"]}});
+  assert.equal(f.el("review").hidden,true);
+  await f.el("archive").fire("click");
+  assert.match(f.el("archive-results").children[0].textContent,/보낸 메시지 · TEST/);
+  await f.el("archive-older").fire("click");
+  assert.deepEqual(f.ocrRequests[3].body,{limit:20,before:24});
+  assert.match(f.el("archive-results").children[0].textContent,/받은 메시지 · 이전 수신/);
+  assert.equal(f.el("archive-older").disabled,true);
+  f.session("");
+  assert.equal(f.el("archive-results").childElementCount,0);
+});

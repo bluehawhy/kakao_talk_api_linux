@@ -21,14 +21,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from typing import Literal
+from typing import Annotated, Literal
 import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import accessibility_overlay as uia_overlay
 from app import accessibility_navigation as uia_navigation
 from app.accessibility_self_hybrid import HybridSelf
-from app import chat_ocr, message_history, notice_archive, reinstall, wine_list_previews
+from app import chat_ocr, message_history, notice_archive, reinstall, reviewed_history, wine_list_previews
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
@@ -927,6 +927,7 @@ class ChatObservationRequest(BaseModel):
     region: ChatRegion
     previous: StrictStr | None = Field(default=None, max_length=chat_ocr.TOKEN_LIMIT)
     window_id: StrictInt | None = Field(default=None, ge=1, le=2**32 - 1)
+    review_save: StrictBool = False
 
 
 @app.exception_handler(RequestValidationError)
@@ -944,6 +945,7 @@ async def _validate_chat_observation(request: Request, exc: RequestValidationErr
 
 
 _chat_observations = chat_ocr.Observations()
+_reviewed_chat = reviewed_history.Reviews()
 _chat_scan_lock = Lock()
 
 
@@ -962,6 +964,8 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
         emit(Step.READ, Event.AUTH_REJECTED)
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
     region = body.region
+    if body.review_save and (body.window_id is None or body.previous is not None):
+        return JSONResponse({"detail":{"code":"invalid_chat_request"}},status_code=422,headers=NO_STORE)
     if region.width * region.height > chat_ocr.MAX_AREA:
         emit(Step.READ, Event.INVALID_INPUT)
         return JSONResponse({"detail": {"code": "invalid_chat_region"}}, status_code=422, headers=NO_STORE)
@@ -971,9 +975,15 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
     rect = (region.x, region.y, region.x + region.width, region.y + region.height)
     try:
         with phase(Phase.CAPTURE):
-            crop, context = DesktopControl().capture_foreground_region(
-                rect, expected_window_id=body.window_id,
-            )
+            selected=None
+            if body.review_save:
+                crop,selected=_reviewed_chat.capture(rect,body.window_id,
+                    lambda:authorize_viewer_session(authorization))
+                context=(selected.focus.window,selected.geometry,selected.rect)
+            else:
+                crop, context = DesktopControl().capture_foreground_region(
+                    rect, expected_window_id=body.window_id,
+                )
         with phase(Phase.OCR):
             candidates, complete = chat_ocr.read_bubbles(crop, origin=rect[:2])
         # Viewer access can expire or be revoked while OCR is in progress.
@@ -982,6 +992,9 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
             viewer_key=authorization, context=context, candidates=candidates,
             complete=complete, previous=body.previous,
         )
+        if selected is not None:
+            # Offering a short-lived review does not write to SQLite.
+            result["review"]=_reviewed_chat.issue(authorization,selected,crop,candidates,complete=complete)
         emit(Step.READ, Event.VALIDATED if complete else Event.INCOMPLETE)
         if not complete:
             conclude(Outcome.INCOMPLETE)
@@ -989,6 +1002,9 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
     except HTTPException as exc:
         emit(Step.READ, Event.AUTH_REJECTED)
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
+    except message_history.HistoryError as exc:
+        emit(Step.READ, Event.UNAVAILABLE)
+        return _history_error(exc)
     except (DesktopError, ValueError, OSError):
         emit(Step.READ, Event.UNAVAILABLE)
         return JSONResponse({"detail": {"code": "chat_region_unavailable"}},
@@ -1125,6 +1141,46 @@ def latest_received_history(body: HistoryLatestRequest, authorization: str | Non
         authorize_viewer_session(authorization)
         return JSONResponse({"items":rows},headers=NO_STORE)
     except (message_history.HistoryError,OSError,message_history.sqlite3.Error) as exc:
+        return _history_error(exc)
+
+
+class HistoryReviewedSaveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ticket: Annotated[StrictStr,Field(min_length=43,max_length=43,pattern=r"^[A-Za-z0-9_-]+$")]
+    confirm: StrictBool
+    texts: list[Annotated[StrictStr,Field(min_length=1,max_length=message_history.MAX_TEXT)]] = Field(min_length=1,max_length=chat_ocr.MAX_BUBBLES)
+
+
+class HistoryReviewedPageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    limit: StrictInt = Field(default=20,ge=1,le=100)
+    before: StrictInt | None = Field(default=None,ge=1,le=2**63-1)
+
+
+@app.post("/v1/desktop/chat-history/reviewed/save")
+def save_reviewed_history(body:HistoryReviewedSaveRequest,authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    if body.confirm is not True:
+        return JSONResponse({"detail":{"code":"history_review_confirmation_required"}},status_code=422,headers=NO_STORE)
+    try:
+        result=_reviewed_chat.save(authorization,body.ticket,body.texts,auth,_message_history.archive)
+    except (message_history.HistoryError,DesktopError,OSError,message_history.sqlite3.Error) as exc:
+        return _history_error(exc)
+    print("KAKAO_REVIEW_HISTORY receipt",result["mode"],"count",result["saved"],flush=True)
+    return JSONResponse(result,headers=NO_STORE)
+
+
+@app.post("/v1/desktop/chat-history/reviewed/page")
+def page_reviewed_history(body:HistoryReviewedPageRequest,authorization: str | None = Header(default=None)):
+    # DB-only and self-scoped: never navigate or accept a caller-supplied room.
+    authorize_viewer_session(authorization)
+    try:
+        result=_message_history.archive.page(reviewed_history.owner_name(),body.limit,body.before)
+        authorize_viewer_session(authorization)
+        return JSONResponse(result,headers=NO_STORE)
+    except (message_history.HistoryError,DesktopError,OSError,message_history.sqlite3.Error) as exc:
         return _history_error(exc)
 
 
