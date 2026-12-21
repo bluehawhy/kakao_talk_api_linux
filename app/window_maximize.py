@@ -188,6 +188,39 @@ def _shrunk(initial, changed):
     return _client_resize(initial,changed,maximize=False)
 
 
+def _overlaps_workarea(geometry):
+    x,y,w,h=geometry.area
+    l,t,r,b=geometry.outer
+    width=max(0,min(x+w,r)-max(x,l))
+    height=max(0,min(y+h,b)-max(y,t))
+    # A fullscreen exit can put the decorated shell back at its prior
+    # normal position before its client size changes. Still require that
+    # the substantial majority of the same native frame is on-screen.
+    return width*5>=w*3 and height*10>=h*7
+
+
+def _physically_full(geometry):
+    if geometry is None:
+        return False
+    _,_,w,h=geometry.area
+    cw,ch=geometry.client_size
+    return geometry.covers() or (abs(cw-w)<=3 and abs(ch-h)<=3 and _overlaps_workarea(geometry))
+
+
+def _retains_restore_size(baseline, current):
+    return (_physically_full(baseline) and current is not None and current.area==baseline.area
+            and current.client_size==baseline.client_size and _overlaps_workarea(current))
+
+
+def _restore_geometry_log(stage, baseline, current):
+    def info(value):
+        if value is None:
+            return None
+        return {"outer":value.outer,"client":value.client_size,"workarea":value.area}
+    print("KAKAO_WINDOW_RESTORE_GEOMETRY "+json.dumps(
+        {"stage":stage,"before":info(baseline),"after":info(current)},separators=(",",":")),flush=True)
+
+
 def _resize_for_restore(target, guard, measure, wait, baseline):
     """One guarded direct X11 resize if the Openbox move/resize is ignored."""
     def safe_normal_request():
@@ -199,14 +232,18 @@ def _resize_for_restore(target, guard, measure, wait, baseline):
                             "_NET_WM_STATE_SHADED"}
 
     initial=measure()
-    if initial is None or initial.area!=baseline.area or not initial.covers():
+    if not _retains_restore_size(baseline,initial):
+        _restore_geometry_log("fallback_entry_unverified",baseline,initial)
         return None,"restore_fallback_geometry_unverified"
+    removed_fullscreen=False
     try:
         if "_NET_WM_STATE_FULLSCREEN" in _window_atoms(target.xid):
             guard()
             _run("wmctrl","-i","-r",hex(target.xid),"-b","remove,fullscreen",timeout=2)
             if wait("fullscreen_removed"):
                 return "fullscreen_removed",None
+            removed_fullscreen=True
+            _restore_geometry_log("after_fullscreen_removal",baseline,measure())
         if not safe_normal_request():
             return None,"restore_fallback_wm_state_unverified"
     except (DesktopError,OSError):
@@ -217,8 +254,32 @@ def _resize_for_restore(target, guard, measure, wait, baseline):
         return None,"restore_fallback_wm_state_unverified"
 
     current=measure()
-    if current is None or current.area!=initial.area or not current.covers():
+    if not _retains_restore_size(baseline,current):
+        _restore_geometry_log("fallback_geometry_unverified",baseline,current)
         return None,"restore_fallback_geometry_unverified"
+
+    if removed_fullscreen:
+        # EWMH confirmed the fullscreen atom is gone, yet the client stayed
+        # full-size. Existing native restore verifies its own exact HWND and
+        # can be tried once before moving to X geometry requests.
+        guard()
+        _try_native_restore(target)
+        if wait("native_after_fullscreen"):
+            return "native_after_fullscreen",None
+        current=measure()
+        if not _retains_restore_size(baseline,current):
+            _restore_geometry_log("after_native_geometry_unverified",baseline,current)
+            return None,"restore_fallback_geometry_changed"
+        try:
+            if not safe_normal_request():
+                return None,"restore_fallback_wm_state_unverified"
+        except (DesktopError,OSError):
+            return None,"restore_fallback_wm_state_unverified"
+        except NamedChatError as exc:
+            if exc.code!="window_state_unverified":
+                raise
+            return None,"restore_fallback_wm_state_unverified"
+
     old=_RESTORE_BOUNDS.get(target)
     if _shrunk(baseline,old):
         left,top,_,_=old.outer
@@ -235,17 +296,18 @@ def _resize_for_restore(target, guard, measure, wait, baseline):
     if wait("ewmh_geometry"):
         return "ewmh_geometry",None
 
-    # Do not replay a partially effective ConfigureRequest or emulate a
-    # shortcut. A direct ConfigureWindow request may work after a WM-only
-    # request was ignored, but only on this visible, still full-size XID
-    # with neither maximize nor other blocking WM state.
+    # Moving the frame alone does not complete the restore, but also does
+    # not disqualify a direct resize when the original full client size,
+    # workarea and on-screen overlap remain. Do not repeat a partial resize.
     unchanged=measure()
-    if unchanged!=current:
+    if not _retains_restore_size(baseline,unchanged):
+        _restore_geometry_log("before_direct_geometry_unverified",baseline,unchanged)
         return None,"restore_fallback_geometry_changed"
     try:
         if not safe_normal_request() or measure()!=unchanged:
             return None,"restore_fallback_wm_state_unverified"
         guard()
+        _restore_geometry_log("before_direct_geometry",baseline,unchanged)
         _run("xdotool","windowsize",str(target.xid),str(width),str(height),timeout=2)
     except (DesktopError,OSError):
         return None,"restore_direct_configure_failed"
@@ -255,6 +317,7 @@ def _resize_for_restore(target, guard, measure, wait, baseline):
         return None,"restore_fallback_wm_state_unverified"
     if wait("direct_geometry"):
         return "direct_geometry",None
+    _restore_geometry_log("direct_geometry_unconfirmed",baseline,measure())
     return None,"window_restore_not_applied"
 
 
@@ -328,7 +391,7 @@ def display_mode(approve, action=None, *, expected=None):
                     raise
                 axes=None
             guard()
-            if geometry is not None and geometry.covers():
+            if _physically_full(geometry):
                 return _FULL_AXES
             if axes is not None:
                 return axes
@@ -421,7 +484,7 @@ def display_mode(approve, action=None, *, expected=None):
             if native_action("native_maximize",lambda:_native_window(target,"maximize")):
                 return result("changed",wanted)
         else:
-            if native_before is not True and baseline.covers() and latest==baseline:
+            if native_before is not True and _physically_full(baseline) and latest==baseline:
                 # A baseline filling the work area is not IsZoomed. Wine's
                 # native helper has a separate, exact-HWND SetWindowPos for
                 # this case; try it once after the ordinary EWMH restore.

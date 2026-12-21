@@ -329,6 +329,55 @@ class DisplayModeTests(unittest.TestCase):
         self.run.assert_called_once_with("wmctrl","-i","-r","0x11","-b",
                                         "add,maximized_vert,maximized_horz",timeout=2)
 
+    def test_live_fullscreen_exit_moves_frame_but_keeps_client_size_then_can_restore(self):
+        # 목적/방법: 운영에서 전체화면 해제로 테두리/위치만 바뀌고 1280x800
+        # 클라이언트가 남았다. 이어지는 일반 resize도 위치만 바뀔 때 한 번
+        # 안전한 같은 XID 크기 요청을 하고 실제로 줄어든 경우만 성공한다.
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset()
+        self.atoms.return_value=frozenset({"_NET_WM_STATE_FULLSCREEN"})
+        after_fullscreen=wm.Geometry(self.full.area,(440,80,1724,904),(1280,800))
+        after_move_only=wm.Geometry(self.full.area,(213,100,1497,924),(1280,800))
+        def apply(*args,**kwargs):
+            if "remove,fullscreen" in args:
+                self.atoms.return_value=frozenset()
+                self.native.return_value=after_fullscreen
+            if "-e" in args:
+                self.native.return_value=after_move_only
+            if "windowsize" in args:
+                self.native.return_value=self.normal
+        self.run.side_effect=apply
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"],result["stage"]),("changed","normal","direct_geometry"))
+        self.assertEqual(result["geometry"]["before"],[1280,800])
+        self.assertEqual(result["geometry"]["after"],[500,600])
+        self.assertEqual(sum("windowsize" in c.args for c in self.run.call_args_list),1)
+
+    def test_detached_fullsize_frame_does_not_qualify_for_geometry_fallback(self):
+        # 목적/방법: 작업영역 밖으로 벗어난 같은 크기의 창을 복원 성공으로
+        # 보거나 화면 밖에 두는 크기 요청을 발행하지 않는다.
+        self.native.return_value=self.full
+        self.axes.return_value=frozenset()
+        self.atoms.return_value=frozenset({"_NET_WM_STATE_FULLSCREEN"})
+        def apply(*args,**kwargs):
+            if "remove,fullscreen" in args:
+                self.atoms.return_value=frozenset()
+                self.native.return_value=wm.Geometry(self.full.area,(800,500,2084,1324),(1280,800))
+        self.run.side_effect=apply
+        result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["reason"]),("blocked","restore_fallback_geometry_unverified"))
+        self.assertFalse(any("-e" in c.args or "windowsize" in c.args for c in self.run.call_args_list))
+
+    def test_decorated_fullsize_client_is_still_reported_as_fullsize_after_atom_clears(self):
+        # 목적/방법: 전체 화면 atom이 사라져도 크기가 그대로라면 UI가 복원으로
+        # 오판하지 않는다. 상태 조회는 창에 어떠한 쓰기도 보내지 않는다.
+        self.native.return_value=wm.Geometry(self.full.area,(440,80,1724,904),(1280,800))
+        self.axes.return_value=frozenset()
+        result=wm.display_mode(self.auth)
+        self.assertEqual(result["mode"],"maximized")
+        self.assertEqual(result["geometry"]["after"],[1280,800])
+        self.run.assert_not_called()
+
     def test_restore_is_not_confirmed_while_frame_still_fills_workarea(self):
         self.axes.return_value=frozenset()
         self.native.return_value=self.full
