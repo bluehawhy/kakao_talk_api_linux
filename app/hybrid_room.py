@@ -547,7 +547,8 @@ class HybridRoom:
             reason=parts[2]
             allowed={b"role_unavailable",b"concrete_owner_conflict",b"distinct_edit",
                      b"edit_alias_not_focused_or_writable",b"edit_alias_owner_unverified",
-                     b"unrelated_role",b"wrapper_owner_unverified",b"wrapper_rect_mismatch"}
+                     b"unrelated_role",b"wrapper_owner_unverified",b"wrapper_rect_mismatch",
+                     b"virtual_pane_rect_mismatch",b"virtual_pane_edit_hit_unverified"}
             if (role==0 or 50000<=role<=50100) and reason in allowed:
                 print("KAKAO_HYBRID native_search_replacement prekey_focus",
                       "role",role,reason.decode("ascii"),flush=True)
@@ -555,8 +556,10 @@ class HybridRoom:
                     return None
                 _reject("search_text_unverified")
         success={b"search_input_exact",b"search_input_unconfirmed"}
-        methods={b"win32_caret",b"uia_exact",b"uia_edit_alias",b"uia_ancestor",b"uia_native_root_wrapper"}
-        detailed=(len(parts)==3 and parts[1] in methods and (role==0 or 50000<=role<=50100))
+        methods={b"win32_caret",b"uia_exact",b"uia_edit_alias",b"uia_ancestor",
+                 b"uia_native_root_wrapper",b"uia_owned_virtual_pane"}
+        detailed=(len(parts)==3 and parts[1] in methods and (role==0 or 50000<=role<=50100)
+                  and (parts[1]!=b"uia_owned_virtual_pane" or role==50033))
         if outcome not in success or (len(parts)!=1 and not detailed):
             print("KAKAO_HYBRID native_search_replacement invalid_receipt",flush=True)
             _reject("search_text_unverified")
@@ -778,7 +781,11 @@ class HybridRoom:
                     return shell,result,exact
         def enter_owned(data,row):
             with phase(Phase.ENTER_QUERY):
+                if owned_fallback:
+                    print("KAKAO_HYBRID native_search_fallback pointer_attempt",flush=True)
                 clicked=self._click_main(shell,data,row,authorize)
+                if owned_fallback:
+                    print("KAKAO_HYBRID native_search_fallback pointer_checked",flush=True)
                 if isinstance(clicked,tuple):
                     print("KAKAO_NAV_POINT search_edit",data["bounds"],row[1:5],clicked,flush=True)
                 self._guard_shell(shell,data)
@@ -786,6 +793,8 @@ class HybridRoom:
                 with temporary_clipboard(name.encode("utf-8")):
                     self._guard_shell(shell,data)
                     self.desktop.press("ctrl+v")
+                    if owned_fallback:
+                        print("KAKAO_HYBRID native_search_fallback paste_issued",flush=True)
                     time.sleep(.75)
                 self._guard_shell(shell,data)
                 copied=False
@@ -809,8 +818,15 @@ class HybridRoom:
 
         try:
             return enter_owned(data,row)
-        except (NamedChatError,DesktopError):
+        except (NamedChatError,DesktopError) as exc:
             if owned_fallback:
+                if isinstance(exc,NamedChatError):
+                    detail=exc.code
+                elif isinstance(exc,DesktopCommandError):
+                    detail=exc.kind
+                else:
+                    detail=type(exc).__name__
+                print("KAKAO_HYBRID native_search_fallback blocked",detail,flush=True)
                 # The fallback's physical click/paste may have run. Do not
                 # let prepare_search's geometry retry repeat that action.
                 _reject("search_text_unverified")

@@ -1645,6 +1645,28 @@ static bool exact_root_wrapper_rect(const Client &c,const RECT &r,HWND native) {
     return EqualRect(&client,&r);
 }
 
+static bool pane_contains_search_edit(const Client &c,const RECT &pane,const RECT &edit) {
+    // Bounded structural container, not a popup or another Edit-shaped alias.
+    return pane.left>=c.bounds.left && pane.top>=c.bounds.top &&
+        pane.right<=c.bounds.right && pane.bottom<=c.bounds.bottom &&
+        pane.left<=edit.left && pane.top<=edit.top && pane.right>=edit.right &&
+        pane.bottom>=edit.bottom && pane.bottom-pane.top>=edit.bottom-edit.top+8;
+}
+
+static bool win32_owned_search_hit(const Client &c,HWND focus,const RECT &edit) {
+    RECT caret{};
+    if(!exact_search_focus(c,focus,edit) || !search_native_caret(c,caret) ||
+       caret.left<edit.left || caret.top<edit.top || caret.right>edit.right || caret.bottom>edit.bottom) return false;
+    POINT center{edit.left+(edit.right-edit.left)/2,edit.top+(edit.bottom-edit.top)/2};
+    HWND middle=WindowFromPoint(center);
+    HWND caret_owner=WindowFromPoint(POINT{caret.left,caret.top+(caret.bottom-caret.top)/2});
+    // A separate child layer or top-level popup at the center is not the
+    // focused search field, even if it is owned by the same process.
+    return room_owns_hwnd(c,middle) && caret_owner==middle &&
+           (middle==focus || IsChild(middle,focus) || IsChild(focus,middle)) &&
+           exact_search_focus(c,focus,edit);
+}
+
 // Equivalent provider records do not relax the keyboard target: both
 // alternatives retain independent Win32 GUI focus/caret checks in the exact
 // Edit. An unrelated focused Edit is contradictory even inside this client.
@@ -1684,14 +1706,24 @@ static const char *search_focus_alias(const Client &c,IUIAutomationElement *sele
         rejection="unrelated_role"; return nullptr;
     }
     if(is_focused_wrapper(c,selected,reported)) return "uia_ancestor";
-    if(!equivalent_search_client_link(c,reported,native_focus,native)) {
-        rejection="wrapper_owner_unverified"; return nullptr;
-    }
+    const bool linked=equivalent_search_client_link(c,reported,native_focus,native);
     RECT actual{};
-    if(FAILED(reported->get_CurrentBoundingRectangle(&actual)) || !exact_root_wrapper_rect(c,actual,native)) {
-        rejection="wrapper_rect_mismatch"; return nullptr;
+    const bool got_rect=SUCCEEDED(reported->get_CurrentBoundingRectangle(&actual));
+    if(linked && got_rect && exact_root_wrapper_rect(c,actual,native)) return "uia_native_root_wrapper";
+    if(kind==UIA_PaneControlTypeId && !concrete) {
+        // Qt's windowless Pane can be in a different UIA proxy PID
+        // namespace. The *actual* edit/caret/root must independently agree;
+        // the Pane's PID is never used to authorize this alternate proof.
+        if(!got_rect || !pane_contains_search_edit(c,actual,expected)) {
+            rejection="virtual_pane_rect_mismatch"; return nullptr;
+        }
+        if(!win32_owned_search_hit(c,native_focus,expected)) {
+            rejection="virtual_pane_edit_hit_unverified"; return nullptr;
+        }
+        return "uia_owned_virtual_pane";
     }
-    return "uia_native_root_wrapper";
+    rejection=linked?"wrapper_rect_mismatch":"wrapper_owner_unverified";
+    return nullptr;
 }
 
 static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded) {
@@ -1744,8 +1776,13 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
             return 0;
         }
     }
+    const bool needs_owned_hit=!std::strcmp(method,"uia_owned_virtual_pane");
+    const auto still_focused=[&]() {
+        return needs_owned_hit?win32_owned_search_hit(c,focus,expected):
+            exact_search_focus(c,focus,expected);
+    };
     // Never manufacture key-up for a modifier the operator already held.
-    if(!exact_search_focus(c,focus,expected) || !physical_modifiers_idle()) return 96;
+    if(!still_focused() || !physical_modifiers_idle()) return 96;
     INPUT select_all[]={
         search_key(VK_CONTROL),search_key('A'),search_key('A',0,KEYEVENTF_KEYUP),
         search_key(VK_CONTROL,0,KEYEVENTF_KEYUP)
@@ -1762,7 +1799,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
     }
     Sleep(55);
     for(size_t i=0;query[i];++i) {
-        if(!exact_search_focus(c,focus,expected) || !physical_modifiers_idle()) return 98;
+        if(!still_focused() || !physical_modifiers_idle()) return 98;
         // Keep surrogate halves in one bounded send; Qt translates VK_PACKET
         // to characters. Do not use Return, physical typing, or a clipboard.
         INPUT input[4]{};
@@ -1780,10 +1817,10 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         Sleep(30);
     }
     Sleep(210);
-    if(!exact_search_focus(c,focus,expected)) return 98;
+    if(!still_focused()) return 98;
     auto reported_value=accessible_value(selected.get());
     if(!reported_value) reported_value=msaa_read_at(c,expected,false);
-    if(!exact_search_focus(c,focus,expected)) return 98;
+    if(!still_focused()) return 98;
     std::printf("%s %s %d\n",same(reported_value.get(),query)?"search_input_exact":"search_input_unconfirmed",
                 method,focus_role);
     return 0;

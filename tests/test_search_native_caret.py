@@ -228,7 +228,8 @@ class NativeCaretTests(TestCase):
         data={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
         exact={**data,"rows":[[*self.edit[:-1],16384]]}
         for raw in (b"search_input_exact uia_edit_alias 50004",
-                    b"search_input_exact uia_native_root_wrapper 50033"):
+                    b"search_input_exact uia_native_root_wrapper 50033",
+                    b"search_input_exact uia_owned_virtual_pane 50033"):
             room=h.HybridRoom(desktop=Mock(),native=Mock())
             with self.subTest(raw=raw),patch.object(room,"_observe",side_effect=[data,data,exact]), \
                  patch.object(room,"_guard_shell"),patch.object(h.time,"sleep"), \
@@ -267,6 +268,7 @@ class NativeCaretTests(TestCase):
                     b"search_prekey_focus 50004 edit_alias_not_focused_or_writable",
                     b"search_prekey_focus 50033 unknown",
                     b"search_input_exact unknown_method 50004",
+                    b"search_input_exact uia_owned_virtual_pane 50004",
                     b"search_prekey_focus 14 wrapper_rect_mismatch"):
             room=h.HybridRoom(desktop=Mock(),native=Mock())
             with self.subTest(raw=raw),patch.object(room,"_observe",return_value=data), \
@@ -278,3 +280,44 @@ class NativeCaretTests(TestCase):
             click.assert_not_called()
             remap.assert_not_called()
             room.desktop.press.assert_not_called()
+
+
+    def test_native_virtual_pane_overlay_refusal_cannot_type_after_bounded_remap(self):
+        # 목적/방법: Pane 아래 실제 Edit의 소유 위치를 못 확인했고 재표시 후에도
+        # 강하게 소유된 행이 없으면 마우스를 만지거나 키를 넣지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        weak={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        for receipt in (b"search_prekey_focus 50033 virtual_pane_rect_mismatch",
+                        b"search_prekey_focus 50033 virtual_pane_edit_hit_unverified"):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(receipt=receipt),patch.object(room,"_observe",return_value=weak), \
+                 patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+                 patch.object(h.AutoSelfRoom,"repaint") as remap,patch.object(h,"_run",return_value=receipt) as write, \
+                 self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock())
+            write.assert_called_once()
+            remap.assert_called_once()
+            click.assert_not_called()
+            room.desktop.press.assert_not_called()
+
+    def test_owned_fallback_reports_pointer_failure_without_content(self):
+        # 목적/방법: 강한 Edit 확인 후에도 실제 X11 클릭이 먼저 실패하면
+        # 단계명만 기록하고 다음 클립보드/키 동작을 실행하지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        data={**self.data,"rows":[[*self.edit[:-1],48]],
+              "_native_search_caret":self.caret,"_verified_visual_chat":True}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        with patch.object(room,"_observe",return_value=data),patch.object(room,"_guard_shell"), \
+             patch.object(room,"_click_main",side_effect=h.NamedChatError("hybrid_control_unverified")), \
+             patch.object(h,"temporary_clipboard") as clip, \
+             patch.object(h,"_run",return_value=b"search_prekey_focus 50033 virtual_pane_edit_hit_unverified"), \
+             patch("builtins.print") as log, \
+             self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+            room._prepare_search_once(shell,"합성방",authorize=Mock())
+        lines=[call.args for call in log.call_args_list]
+        self.assertIn(("KAKAO_HYBRID native_search_fallback pointer_attempt",),lines)
+        self.assertIn(("KAKAO_HYBRID native_search_fallback blocked","hybrid_control_unverified"),lines)
+        self.assertNotIn(("KAKAO_HYBRID native_search_fallback paste_issued",),lines)
+        self.assertFalse(any("합성방" in str(line) for line in lines))
+        clip.assert_not_called()
+        room.desktop.press.assert_not_called()
