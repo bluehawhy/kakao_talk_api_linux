@@ -758,17 +758,21 @@ class HybridRoom:
             receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,focus.title,bounds,timeout=8)
         except DesktopCommandError as exc:
             outcome=("timeout" if exc.kind=="timeout" else
-                     {32:"window",63:"bounds",64:"edit",65:"set",66:"focus"}.get(exc.returncode,"helper"))
+                     {32:"window",63:"bounds",64:"edit_missing",65:"set_failed",
+                      66:"focus_unverified",67:"tree_unavailable",68:"edit_ambiguous",
+                      69:"win32_owner",70:"not_editable",71:"gui_focus",
+                      74:"not_focusable",75:"role"}.get(exc.returncode,"helper"))
             print("KAKAO_HYBRID composer_native_focus",stage,outcome,flush=True)
             _reject("hybrid_composer_unverified")
         except (DesktopError,OSError):
             print("KAKAO_HYBRID composer_native_focus",stage,"helper",flush=True)
             _reject("hybrid_composer_unverified")
-        if receipt.strip()!=b"focused_exact":
+        evidence={b"focused_exact_uia":"uia",b"focused_exact_msaa":"msaa"}.get(receipt.strip())
+        if evidence is None:
             print("KAKAO_HYBRID composer_native_focus",stage,"receipt",flush=True)
             _reject("hybrid_composer_unverified")
         self._guard_composer_geometry(focus,data,authorize)
-        print("KAKAO_HYBRID composer_native_focus",stage,"verified",flush=True)
+        print("KAKAO_HYBRID composer_native_focus",stage,"verified",evidence,flush=True)
 
     def _click_composer(self,focus,data,row,image,authorize,*,allow_native_focus=False):
         self._guard_composer_geometry(focus,data,authorize)

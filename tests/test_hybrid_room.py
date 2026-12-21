@@ -687,7 +687,7 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_guard_composer_geometry"), \
              patch.object(h,"_crop",return_value=Image.new("RGB",(400,639),"white")), \
              patch.object(h,"settle_pointer",return_value="owner"), \
-             patch.object(h,"_run",return_value=b"focused_exact\n") as bridge:
+             patch.object(h,"_run",return_value=b"focused_exact_uia\n") as bridge:
             self.assertEqual(room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True),"uia_focus")
             bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
                 "focus_room_composer","합성방","122,519,443,609",timeout=8)
@@ -780,3 +780,30 @@ class HybridRoomTests(unittest.TestCase):
             self.assertEqual(anchor.call_count,n)
             editor.assert_not_called()
             paste.assert_not_called()
+
+
+    def test_native_focus_stage_receipts_are_exact_and_redacted(self):
+        # 목적/방법: 정확한 UIA/MSAA 확인 응답만 허용하고 방 이름이나
+        # 명령 오류에 담긴 테스트 문자열을 로그에 기록하지 않는다.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        focus=Focus(42,42,"합성 비밀 방",9,"10")
+        data,row,_=self._prior_composer()
+        data["rows"]=[row]
+        auth=Mock()
+        for evidence in ("uia","msaa"):
+            with self.subTest(evidence=evidence),patch.object(room,"_guard_composer_geometry"), \
+                 patch.object(h,"_run",return_value=f"focused_exact_{evidence}\n".encode()), \
+                 patch("builtins.print") as log:
+                room._native_composer_focus(focus,data,row,auth)
+            log.assert_called_once_with("KAKAO_HYBRID composer_native_focus","recheck","verified",evidence,flush=True)
+        for rc,reason in ((64,"edit_missing"),(68,"edit_ambiguous"),(69,"win32_owner"),
+                          (70,"not_editable"),(71,"gui_focus"),(74,"not_focusable"),(75,"role")):
+            failure=h.DesktopCommandError("합성 비밀 방",kind="exit",returncode=rc)
+            with self.subTest(reason=reason),patch.object(room,"_guard_composer_geometry"), \
+                 patch.object(h,"_run",side_effect=failure),patch("builtins.print") as log, \
+                 self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                room._native_composer_focus(focus,data,row,auth)
+            log.assert_called_once_with("KAKAO_HYBRID composer_native_focus","recheck",reason,flush=True)
+            self.assertNotIn(focus.title,str(log.call_args_list))
+        room.desktop.click.assert_not_called()
+        room.desktop.press.assert_not_called()

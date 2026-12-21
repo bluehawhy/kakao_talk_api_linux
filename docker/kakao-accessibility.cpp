@@ -180,36 +180,132 @@ static bool focus_is(IUIAutomationElement *e) {
     return e && SUCCEEDED(e->get_CurrentHasKeyboardFocus(&b)) && b;
 }
 
-// Direct keyboard focus for one proven room Edit. This path never synthesizes
-// a click: Wine may know the exact Edit even when a different X11 layer owns
-// the pointer. Geometry, role, process, Win32 hit and actual focus must agree.
+// Identical enumeration to inspect_room, including windowless provider rows.
+static Ptr<IUIAutomationElementArray> all_controls(const Client &c);
+
+// Do not mistake a proxy-generated default for a reported unsupported
+// property. Supported, contradictory explicit states are always a veto.
+static int explicit_bool(IUIAutomationElement *e,PROPERTYID id) {
+    VARIANT v; VariantInit(&v);
+    int result=-1;
+    if(SUCCEEDED(e->GetCurrentPropertyValueEx(id,TRUE,&v)) && V_VT(&v)==VT_BOOL)
+        result=V_BOOL(&v)!=VARIANT_FALSE;
+    VariantClear(&v);
+    return result;
+}
+
 static bool writable_composer(IUIAutomationElement *e) {
-    BOOL enabled=FALSE,focusable=FALSE,password=TRUE;
-    if(FAILED(e->get_CurrentIsEnabled(&enabled)) || !enabled ||
-       FAILED(e->get_CurrentIsKeyboardFocusable(&focusable)) || !focusable ||
-       FAILED(e->get_CurrentIsPassword(&password)) || password) return false;
+    if(explicit_bool(e,UIA_IsEnabledPropertyId)==0 ||
+       explicit_bool(e,UIA_IsPasswordPropertyId)==1 ||
+       explicit_bool(e,UIA_ValueIsReadOnlyPropertyId)==1) return false;
     auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
-    if(value) {
-        BOOL read_only=TRUE;
-        return SUCCEEDED(value->get_CurrentIsReadOnly(&read_only)) && !read_only;
-    }
+    BOOL ro=FALSE;
+    if(value && SUCCEEDED(value->get_CurrentIsReadOnly(&ro)) && ro) return false;
     auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(
         e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
-    DWORD role=0,state=0;
-    return legacy && SUCCEEDED(legacy->get_CurrentRole(&role)) && role==ROLE_SYSTEM_TEXT &&
-        SUCCEEDED(legacy->get_CurrentState(&state)) && (state&STATE_SYSTEM_FOCUSABLE) &&
+    DWORD state=0;
+    return !legacy || FAILED(legacy->get_CurrentState(&state)) ||
         !(state&(STATE_SYSTEM_READONLY|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE));
 }
 
-static bool exact_composer_hit(const Client &c,IUIAutomationElement *e,const RECT &expected) {
-    RECT rect{};
-    if(!c.guard() || !c.owns(e) ||
-       FAILED(e->get_CurrentBoundingRectangle(&rect)) || !EqualRect(&rect,&expected)) return false;
+static bool native_composer_control_safe(HWND hwnd) {
+    if(!hwnd || !IsWindowEnabled(hwnd) || !IsWindowVisible(hwnd)) return false;
+    wchar_t cls[80]{};
+    if(!GetClassNameW(hwnd,cls,ARRAYSIZE(cls))) return false;
+    if(!_wcsicmp(cls,L"Edit") || !_wcsnicmp(cls,L"RichEdit",8)) {
+        const LONG_PTR style=GetWindowLongPtrW(hwnd,GWL_STYLE);
+        if(style&(ES_READONLY|ES_PASSWORD)) return false;
+    }
+    return true;
+}
+
+static bool room_owns_hwnd(const Client &c,HWND window) {
+    DWORD pid=0;
+    return window && GetAncestor(window,GA_ROOT)==c.hwnd &&
+        GetWindowThreadProcessId(window,&pid) && pid==c.pid;
+}
+
+// Direct keyboard focus is not a pointer action. For a windowless virtual
+// Edit, exact membership in the guarded room tree + an independent Win32
+// hit to the same root/PID replace c.owns' point/element identity shortcut.
+// A contradictory concrete native handle still always rejects.
+static int composer_hit(const Client &c,IUIAutomationElement *e,const RECT &expected) {
+    RECT rect{}; CONTROLTYPEID role=0;
+    if(!c.guard() || !e || FAILED(e->get_CurrentBoundingRectangle(&rect)) ||
+       !EqualRect(&rect,&expected)) return 63;
+    if(FAILED(e->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId) return 75;
+    UIA_HWND native=nullptr;
+    if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native) {
+        HWND hwnd=reinterpret_cast<HWND>(native);
+        if(!room_owns_hwnd(c,hwnd)) return 69;
+        if(!native_composer_control_safe(hwnd)) return 70;
+    }
     const POINT center{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
     const HWND hit=WindowFromPoint(center);
+    if(!room_owns_hwnd(c,hit) || !c.guard()) return 69;
+    return native_composer_control_safe(hit) && writable_composer(e) ? 0 : 70;
+}
+
+static HWND composer_gui_focus(const Client &c) {
     DWORD pid=0;
-    return hit && GetAncestor(hit,GA_ROOT)==c.hwnd &&
-        GetWindowThreadProcessId(hit,&pid) && pid==c.pid && c.guard();
+    const DWORD thread=GetWindowThreadProcessId(c.hwnd,&pid);
+    GUITHREADINFO info{};
+    info.cbSize=sizeof(info);
+    if(!thread || pid!=c.pid || !c.guard() || !GetGUIThreadInfo(thread,&info) ||
+       (info.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)) ||
+       !room_owns_hwnd(c,info.hwndActive) || !room_owns_hwnd(c,info.hwndFocus) ||
+       !native_composer_control_safe(info.hwndFocus)) return nullptr;
+    return c.guard()?info.hwndFocus:nullptr;
+}
+
+static bool focused_by_msaa(HWND hwnd,const RECT &expected) {
+    IAccessible *raw=nullptr;
+    if(FAILED(AccessibleObjectFromWindow(hwnd,OBJID_CLIENT,IID_IAccessible,
+                                      reinterpret_cast<void **>(&raw))) || !raw) return false;
+    Ptr<IAccessible> root(raw), child_object;
+    VARIANT focus,child,role,state;
+    VariantInit(&focus); VariantInit(&child); VariantInit(&role); VariantInit(&state);
+    IAccessible *target=root.get();
+    child.vt=VT_I4;
+    child.lVal=CHILDID_SELF;
+    bool ok=SUCCEEDED(root->get_accFocus(&focus));
+    if(ok && focus.vt==VT_I4 && focus.lVal>=CHILDID_SELF) {
+        child.lVal=focus.lVal;
+    } else if(ok && focus.vt==VT_DISPATCH && focus.pdispVal) {
+        IAccessible *focused=nullptr;
+        ok=SUCCEEDED(focus.pdispVal->QueryInterface(IID_IAccessible,reinterpret_cast<void **>(&focused))) && focused;
+        child_object.reset(focused);
+        target=child_object.get();
+    } else ok=false;
+    LONG x=0,y=0,w=0,h=0;
+    ok=ok && SUCCEEDED(target->get_accRole(child,&role)) && role.vt==VT_I4 && role.lVal==ROLE_SYSTEM_TEXT &&
+        SUCCEEDED(target->get_accState(child,&state)) && state.vt==VT_I4 &&
+        (state.lVal&STATE_SYSTEM_FOCUSED) &&
+        !(state.lVal&(STATE_SYSTEM_READONLY|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE|
+                      STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN)) &&
+        SUCCEEDED(target->accLocation(&x,&y,&w,&h,child)) &&
+        x==expected.left && y==expected.top && w==expected.right-expected.left && h==expected.bottom-expected.top;
+    VariantClear(&focus); VariantClear(&role); VariantClear(&state);
+    return ok;
+}
+
+// 1=exact UIA element, 2=exact MSAA Edit. Both require a corroborating
+// Win32 GUI-thread keyboard receiver under this same exact room window.
+static int composer_focused(const Client &c,IUIAutomationElement *candidate,const RECT &rect) {
+    HWND hwnd=composer_gui_focus(c);
+    if(!hwnd) return 0;
+    IUIAutomationElement *raw=nullptr;
+    if(SUCCEEDED(c.uia->GetFocusedElement(&raw)) && raw) {
+        Ptr<IUIAutomationElement> focused(raw);
+        BOOL equal=FALSE;
+        if(SUCCEEDED(c.uia->CompareElements(candidate,focused.get(),&equal))) {
+            if(!equal) return 0;  // no fallback against a definite other element
+            if(composer_gui_focus(c)==hwnd) return 1;
+            return 0;
+        }
+    }
+    if(focused_by_msaa(hwnd,rect) && composer_gui_focus(c)==hwnd) return 2;
+    return 0;
 }
 
 static int composer_focus(const Client &c,const wchar_t *encoded,bool set_focus) {
@@ -223,32 +319,41 @@ static int composer_focus(const Client &c,const wchar_t *encoded,bool set_focus)
        rect.bottom>c.bounds.bottom || rect.right<=rect.left || rect.bottom<=rect.top ||
        rect.right-rect.left<width/3 || rect.bottom-rect.top<17 || rect.top-c.bounds.top<height*65/100)
         return 63;
-    auto edits=c.types(UIA_EditControlTypeId);
+    auto edits=all_controls(c);
     const int n=count(edits.get());
-    if(n<1) return 64;
+    if(n<1) return 67;
     Ptr<IUIAutomationElement> candidate;
+    bool other_role=false;
     for(int i=0;i<n;++i) {
         auto e=at(edits.get(),i);
         RECT current{};
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&rect)) continue;
-        if(candidate || !exact_composer_hit(c,e.get(),rect) || !writable_composer(e.get())) return 64;
+        CONTROLTYPEID role=0;
+        if(FAILED(e->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId) {
+            other_role=true;
+            continue;
+        }
+        if(candidate) return 68;
         candidate=std::move(e);
     }
-    if(!candidate || !exact_composer_hit(c,candidate.get(),rect)) return 64;
-    if(set_focus && !focus_is(candidate.get()) && FAILED(candidate->SetFocus())) return 65;
-    // Must establish actual keyboard dispatch receiver, not an optimistic
-    // SetFocus return or a top-level foreground identity alone.
-    IUIAutomationElement *raw=nullptr;
-    if(FAILED(c.uia->GetFocusedElement(&raw)) || !raw) return 66;
-    Ptr<IUIAutomationElement> focused(raw);
-    BOOL equal=FALSE;
-    if(!focus_is(candidate.get()) ||
-       FAILED(c.uia->CompareElements(candidate.get(),focused.get(),&equal)) || !equal ||
-       !writable_composer(candidate.get()) || !exact_composer_hit(c,candidate.get(),rect)) return 66;
-    puts("focused_exact");
+    if(!candidate) return other_role?75:64;
+    if(int reason=composer_hit(c,candidate.get(),rect)) return reason;
+    int verified=composer_focused(c,candidate.get(),rect);
+    if(!verified && set_focus) {
+        if(explicit_bool(candidate.get(),UIA_IsKeyboardFocusablePropertyId)==0) return 74;
+        if(int reason=composer_hit(c,candidate.get(),rect)) return reason;
+        if(FAILED(candidate->SetFocus())) return 65;
+        for(int attempt=0;attempt<3 && !verified;++attempt) {
+            if(attempt) Sleep(40);
+            verified=composer_focused(c,candidate.get(),rect);
+        }
+    }
+    if(!verified) return composer_gui_focus(c)?66:71;
+    if(int reason=composer_hit(c,candidate.get(),rect)) return reason;
+    if(!composer_focused(c,candidate.get(),rect)) return 66;
+    puts(verified==1?"focused_exact_uia":"focused_exact_msaa");
     return 0;
 }
-
 // Native UIA can expose a name through LegacyIAccessible even when the
 // UIA Name is empty. Never substitute a different non-empty name.
 static String accessible_name(IUIAutomationElement *e) {
