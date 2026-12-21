@@ -7,6 +7,7 @@ No enrollment coordinates, fuzzy name matching, or repeat send keys.
 from __future__ import annotations
 
 import base64
+import json
 import time
 from io import BytesIO
 import unicodedata
@@ -251,6 +252,12 @@ class HybridRoom:
 
     def _prepare_search_once(self,shell,name,*,authorize,strict=False):
         proven_edit=None
+        tab_trace=[]
+
+        def log_tab_failure(reason):
+            print("KAKAO_CHAT_TAB_DIAG "+json.dumps(
+                {"reason":reason,"strict":strict,"frames":tab_trace},
+                ensure_ascii=False,separators=(",",":")),flush=True)
 
         def snapshot():
             data=self._observe(authorize,name)
@@ -261,9 +268,12 @@ class HybridRoom:
             # Wine sometimes omits the Chats heading element on a maximized
             # pane. Verify only the public heading in the just-captured frame.
             # No click point, room name or query is inferred from this proof.
-            if not strict and data["bounds"][2]>=720 and not nav._header(data) and nav.visually_chat(data):
-                data={**data,"_verified_visual_chat":True}
-                print("KAKAO_HYBRID chats_heading_verified_in_frame",flush=True)
+            if not strict and data["bounds"][2]>=720 and not nav._header(data):
+                nav.record_chat_tab(tab_trace,"wide_heading_probe",data)
+                probes=tab_trace[-1]["visual"]=[]
+                if nav.visually_chat(data,probes=probes):
+                    data={**data,"_verified_visual_chat":True}
+                    print("KAKAO_HYBRID chats_heading_verified_in_frame",flush=True)
             return data
 
         with phase(Phase.ACTIVATE_CLIENT):
@@ -271,6 +281,7 @@ class HybridRoom:
             self.native.activate(shell)
             data=snapshot()
             self._guard_shell(shell,data)
+            nav.record_chat_tab(tab_trace,"activated",data)
         with phase(Phase.UIA_TAB):
             if not strict and not nav._header(data) and data["bounds"][2]>=720:
                 # The maximized Wine pane can omit the chat heading entirely.
@@ -293,19 +304,29 @@ class HybridRoom:
                     print("KAKAO_HYBRID verified_search_edit_in_maximized_shell",flush=True)
                 if not nav._header(data):
                     print("KAKAO_HYBRID maximized_search_proof_unavailable",len(edits),flush=True)
+                    nav.record_chat_tab(tab_trace,"maximized_search_unverified",data)
+                    log_tab_failure("maximized_search_unverified")
                     _reject("hybrid_search_field_unverified")
             if not nav._header(data):
-                r=nav.target(data,"chat_tab")
+                try:
+                    r=nav.target(data,"chat_tab")
+                except nav.NavigationError:
+                    log_tab_failure("chat_tab_target_unverified")
+                    raise
+                nav.record_chat_tab(tab_trace,"tab_target",data)
+                tab_trace[-1]["selected_row"]=r[0]
                 self._click_main(shell,data,r,authorize)
                 time.sleep(.5)
                 data=snapshot()
+                nav.record_chat_tab(tab_trace,"after_tab_click",data)
             if strict:
                 rendered=nav._header(data)
             else:
                 data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop,
-                    observer=snapshot)
+                    observer=snapshot,trace=tab_trace)
             if not rendered or not nav._header(data):
                 print("KAKAO_HYBRID search_blocked header",len(nav._header_rows(data)),rendered,flush=True)
+                log_tab_failure("chat_header_unverified")
                 _reject("hybrid_chat_header_unverified")
         with phase(Phase.FIND_SEARCH_FIELD):
             # Unlike a message composer, search text is a disposable filter.
@@ -338,6 +359,8 @@ class HybridRoom:
                 data=snapshot()
             if not nav._header(data) or not nav._search_edit(data):
                 print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)
+                nav.record_chat_tab(tab_trace,"search_edit_unverified",data)
+                log_tab_failure("search_edit_unverified")
                 _reject("strict_uia_search_unverified" if strict else "hybrid_search_field_unverified")
             row=nav.target(data,"query_self")
         with phase(Phase.ENTER_QUERY):

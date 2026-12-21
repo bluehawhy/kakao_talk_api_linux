@@ -338,6 +338,40 @@ class HybridRoomTests(unittest.TestCase):
                 room._click_composer(focus,data,row,img,Mock())
             run.assert_not_called();control.click.assert_not_called();control.press.assert_not_called()
 
+    def test_failed_heading_logs_scoped_uia_and_both_frames_without_private_text(self):
+        # 목적: 접근성/화면이 다른 이유를 재그리기 전후로 비교하되 개인 콘텐츠는 로깅하지 않는다.
+        # 방법: 같은 접근성 제목과 다른 화면 제목을 주고, 오류·좌표·로그 제외 항목을 검증한다.
+        shell=h.Shell(10,20,"5","카카오톡",400,640)
+        control=Mock()
+        room=h.HybridRoom(desktop=control,native=Mock())
+        header=[11,88,36,50,25,50019,1,1,1,0,48]
+        private_row=[20,82,115,304,70,50007,1,1,5,0,8240]
+        initial=snapshot(header,private_row)
+        initial["name_evidence"]=[[20,2,1,1,1,1,0]]
+        next_frame={**initial,"rows":[[11,90,*header[2:]],private_row]}
+        with patch.object(room,"_observe",side_effect=[initial,next_frame]), \
+             patch.object(room,"_guard_shell"),patch.object(h.AutoSelfRoom,"repaint"), \
+             patch.object(h.AutoSelfRoom,"_search_label",return_value=("개인 OCR 값",None)), \
+             patch.object(h.AutoSelfRoom,"header",return_value=("친구",33)), \
+             patch("builtins.print") as output:
+            with self.assertRaisesRegex(h.NamedChatError,"hybrid_chat_header_unverified"):
+                room._prepare_search_once(shell,"개인방 이름",authorize=Mock())
+        line=next(call.args[0] for call in output.call_args_list
+                  if call.args and call.args[0].startswith("KAKAO_CHAT_TAB_DIAG "))
+        data=json.loads(line.split(" ",1)[1])
+        self.assertEqual([f["stage"] for f in data["frames"]],
+                         ["activated","before_repaint","after_repaint"])
+        before,after=data["frames"][1:]
+        self.assertEqual(before["controls"][0]["rect"],[88,36,50,25])
+        self.assertEqual(after["controls"][0]["rect"],[90,36,50,25])
+        self.assertEqual(before["visual"][0]["result"],"other")
+        self.assertEqual(after["visual"][1]["result"],"친구")
+        self.assertTrue(all(len(f["controls"])==1 for f in data["frames"]))
+        for secret in ("개인방 이름","개인 OCR 값","name_evidence","png",initial["png"]):
+            self.assertNotIn(secret,line)
+        control.press.assert_not_called()
+        control.click.assert_not_called()
+
     def test_maximized_public_heading_can_verify_chats_without_clicking_tab(self):
         shell=h.Shell(10,20,"5","카카오톡",1280,800)
         control=Mock()

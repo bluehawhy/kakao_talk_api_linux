@@ -51,7 +51,25 @@ def _header(data):
     return bool(_header_rows(data)) or data.get("_verified_visual_chat") is True
 
 
-def visually_chat(data):
+def record_chat_tab(trace, stage, data):
+    """Record only fixed navigation metadata, never accessible names or images."""
+    _,_,_,top,search_top=_layout(data)
+    rows=[r for r in data["rows"] if r[7] and r[8] in {0,1,2} and
+          (r[8] in {1,2} or r[5]==50004) and r[2]<max(top,search_top,200)]
+    trace.append({
+        "stage":stage,"bounds":data["bounds"],
+        "native_bounds":data.get("_native_geometry"),
+        "heading_count":len(_header_rows(data)),"search_edit_count":len(_search_edits(data)),
+        "candidate_count":len(rows),
+        "controls":[{
+            "row":r[0],"rect":r[1:5],"role":r[5],"visible":bool(r[6]),
+            "label_code":r[8],"owned_hit":_hit(r),
+            "uia_hit":bool(r[10]&64),"native_owned":bool(r[10]&128),
+        } for r in rows[:16]],
+    })
+
+
+def visually_chat(data, *, probes=None):
     """Verify only the public rendered heading, not OCR-based target selection."""
     x,y,w,h=data["bounds"]
     image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
@@ -61,26 +79,46 @@ def visually_chat(data):
     rows=sorted(_header_rows(data),key=lambda r:r[3]*r[4])
     for row in rows[:3]:
         a,b,rw,rh=row[1:5]
-        label,_=AutoSelfRoom._search_label(Frame(image,x,y),
-            (max(0,a-2),max(0,b-2),min(w,a+rw+2),min(h,b+rh+2)))
-        if label.strip("▼▾▸▿▴-–")=="채팅":
+        area=(max(0,a-2),max(0,b-2),min(w,a+rw+2),min(h,b+rh+2))
+        label,word=AutoSelfRoom._search_label(Frame(image,x,y),area)
+        label=label.strip("▼▾▸▿▴-–")
+        if probes is not None:
+            probes.append({"probe":"uia_heading_crop","row":row[0],"rect_ltrb":area,
+                           "result":label if label in {"친구","채팅"} else ("other" if label else "unread"),
+                           "confidence":None if word is None else word.confidence})
+        if label=="채팅":
             return True
     heading=AutoSelfRoom.header(Frame(image,x,y))
+    if probes is not None:
+        public=heading[0] if heading and heading[0] in {"친구","채팅"} else "unread"
+        probes.append({"probe":"standard_heading","result":public,
+                       "y":heading[1] if public!="unread" else None})
     return bool(heading and heading[0]=="채팅")
 
 
-def _refresh_logical_chat(data,shell,authorize,control,*,observer=None):
+def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=None):
     # A stale Friends surface may coexist with a valid Chats UIA tree in Wine.
     # Repaint once, never click the tab a second time and never assume success.
+    def rendered(snapshot, stage):
+        if trace is None:
+            return visually_chat(snapshot)
+        record_chat_tab(trace,stage,snapshot)
+        probes=trace[-1]["visual"]=[]
+        return visually_chat(snapshot,probes=probes)
+
     if not _header(data):
         return data,False
-    if data.get("_verified_visual_chat") is True or visually_chat(data):
+    if data.get("_verified_visual_chat") is True or rendered(data,"before_repaint"):
         return data,True
     print("KAKAO_UIA_NAVIGATION repaint: logical_chat_render_mismatch",flush=True)
     authorize()
     AutoSelfRoom(desktop=control).repaint(shell)
     refreshed=observer() if observer is not None else _observe(authorize,control)
-    return refreshed,_header(refreshed) and visually_chat(refreshed)
+    if not _header(refreshed):
+        if trace is not None:
+            record_chat_tab(trace,"after_repaint_no_heading",refreshed)
+        return refreshed,False
+    return refreshed,rendered(refreshed,"after_repaint")
 
 
 def _search_edits(data):
