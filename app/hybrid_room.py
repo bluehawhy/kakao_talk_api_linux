@@ -590,28 +590,43 @@ class HybridRoom:
                     print("KAKAO_HYBRID chats_heading_verified_in_frame",flush=True)
             return data
 
+        recovery=nav.MainRenderRecovery(shell,authorize,snapshot)
+
+        def recover():
+            nonlocal shell
+            frame=recovery()
+            if frame is not None:
+                shell=recovery.shell
+                self._guard_shell(shell,frame)
+            return frame
+
+        def require_rendered_client(frame):
+            if nav.main_render_missing(frame):
+                frame=recover()
+                if frame is None or nav.main_render_missing(frame):
+                    _reject("main_render_unconfirmed")
+            return frame
+
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
             self.native.activate(shell)
             data=snapshot()
             self._guard_shell(shell,data)
+            data=require_rendered_client(data)
             nav.record_chat_tab(tab_trace,"activated",data)
-        def verify_chat_view(data,*,allow_repaint=True):
+
+        def verify_chat_view(data,*,allow_recovery=True):
             if strict:
-                return data,nav._header(data)
-            if not allow_repaint:
-                if data.get("_verified_visual_chat") is True:
-                    return data,True
-                nav.record_chat_tab(tab_trace,"after_tab_repaint_heading",data)
-                probes=tab_trace[-1]["visual"]=[]
-                return data,nav.visually_chat(data,probes=probes)
+                return data,nav._header(data) and not nav.main_render_missing(data)
             return nav._refresh_logical_chat(data,shell,authorize,self.desktop,
-                observer=snapshot,trace=tab_trace)
+                observer=snapshot,trace=tab_trace,recovery=recover if allow_recovery else (lambda:None))
 
         with phase(Phase.UIA_TAB):
             # Friends and Chats have different search boxes. Never send a
             # search shortcut or query until the Chats view is confirmed.
             data,rendered=verify_chat_view(data)
+            if recovery.failed:
+                _reject("main_render_unconfirmed")
             last_probes=tab_trace[-1].get("visual",[])
             shows_friends=any(p["result"]=="친구" for p in last_probes)
             if not rendered and (not nav._header(data) or shows_friends):
@@ -630,33 +645,23 @@ class HybridRoom:
                 time.sleep(.5)
                 data=snapshot()
                 nav.record_chat_tab(tab_trace,"after_tab_click",data)
-                needs_repaint=(not nav._header(data) and not headings_before and
-                               bool(nav._heading_candidates(data)))
-                if needs_repaint:
-                    # Wine sometimes exposes the new heading structure before
-                    # its pixels/ownership change. Repaint this verified client
-                    # once; the mere presence of new nodes never authorizes search.
-                    self._guard_shell(shell,data)
-                    authorize()
-                    AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-                    data=snapshot()
-                    nav.record_chat_tab(tab_trace,"after_tab_repaint",data)
-                data,rendered=verify_chat_view(data,allow_repaint=not needs_repaint)
-                if (strict and needs_repaint and rendered):
-                    # When the heading was explicitly hidden before remapping,
-                    # a hit on the shared root HWND alone cannot validate it.
-                    # Require element-level UIA proof or an exposed heading.
+                needs_recovery=(not nav._header(data) and not headings_before and
+                                bool(nav._heading_candidates(data)))
+                blank=nav.main_render_missing(data)
+                if needs_recovery or blank:
+                    refreshed=recover()
+                    if refreshed is not None:
+                        data=refreshed
+                        nav.record_chat_tab(tab_trace,"after_tab_render_recovery",data)
+                    if blank and (refreshed is None or nav.main_render_missing(data)):
+                        _reject("main_render_unconfirmed")
+                data,rendered=verify_chat_view(data,allow_recovery=not (needs_recovery or blank))
+                if recovery.failed:
+                    _reject("main_render_unconfirmed")
+                if strict and needs_recovery and rendered:
+                    # Shared root hit is not sufficient for a newly appearing
+                    # heading; keep the existing element-level guard.
                     rendered=any(r[6] or (r[10]&64) for r in nav._header_rows(data))
-                if (not strict and needs_repaint and not rendered and nav._header_rows(data) and
-                        nav._flat_owned_heading(data)):
-                    # A restored X11/Wine window can present a stable blank
-                    # frame before its first real paint. One fresh observation,
-                    # never another click, shortcut or repaint. Same shell only.
-                    time.sleep(.35)
-                    data=snapshot()
-                    self._guard_shell(shell,data)
-                    nav.record_chat_tab(tab_trace,"after_tab_paint_settled",data)
-                    data,rendered=verify_chat_view(data,allow_repaint=False)
                 if rendered and nav._header(data):
                     print("KAKAO_HYBRID chat_tab_verified after_tab_click",flush=True)
             if not rendered or not nav._header(data):
@@ -696,6 +701,7 @@ class HybridRoom:
                 AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
                 search_remapped=True
                 data=snapshot()
+            data=require_rendered_client(data)
             owned=nav._search_edit(data)
             keyboard=keyboard_edit(data)
             if not nav._header(data) or (not owned and keyboard is None):
@@ -813,6 +819,10 @@ class HybridRoom:
                         # A geometry/focus failure after possible input must not
                         # rerun query replacement against a new desktop state.
                         _reject("hybrid_search_field_unverified")
+                    if nav.main_render_missing(result):
+                        # A search write may already have happened. Never
+                        # re-enter it or reuse a stale result from a blank frame.
+                        _reject("main_render_unconfirmed")
                     print("KAKAO_HYBRID query_verified",exact,
                           "clipboard_owned_caret" if clipboard_first else "native_search_caret",flush=True)
                     if not exact and not require_exact_query:
@@ -846,6 +856,8 @@ class HybridRoom:
                 authorize()
                 AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
                 data=snapshot()
+                if nav.main_render_missing(data):
+                    _reject("main_render_unconfirmed")
                 if not nav._header(data) or not nav._search_edit(data):
                     _reject("hybrid_control_unverified")
                 self._guard_shell(shell,data)

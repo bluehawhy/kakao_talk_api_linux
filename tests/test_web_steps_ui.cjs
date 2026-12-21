@@ -55,6 +55,8 @@ test("only Open uses the typed room; messages remain independent",async()=>{
   await f.get("web-chat-send-draft").fire("click");
   assert.match(f.get("web-chat-send-status").textContent,/아직 보내지 않았어요/);
   await f.get("web-chat-send-open").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/화면도 확인했어요/);
+  assert.doesNotMatch(f.get("web-chat-send-status").textContent,/최대화/);
   assert.deepEqual(f.requests.map(x=>x.body),[
     {action:"send",request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"},
     {action:"draft",text:"웹 입력칸에만 있는 초안"},
@@ -64,6 +66,15 @@ test("only Open uses the typed room; messages remain independent",async()=>{
   assert.doesNotMatch(html,/id="web-chat-send-attach"/);
 });
 
+
+test("an opened but unpainted room is not reported as a successful render",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const f=fixture(s.slice(a),()=>({state:"opened_render_unconfirmed",reason:"content_unverified"}));
+  await f.get("web-chat-send-open").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/열었지만 화면이 표시됐는지 확인하지 못했어요/);
+  assert.deepEqual(f.requests.map(item=>item.body),[{action:"open"}]);
+});
 
 test("window button labels follow confirmed status and retain the mode after failed transitions",async()=>{
   // 목적/방법: 이미 최대화된 창, 복원 실패, 이미 복원된 창, 최대화 실패를 양쪽 버튼에서 검증한다.

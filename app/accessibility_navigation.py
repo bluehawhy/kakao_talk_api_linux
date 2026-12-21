@@ -13,10 +13,12 @@ import secrets
 from threading import Lock
 from PIL import ImageChops
 
+from app import window_maximize
 from app.accessibility_overlay import _crop, inspect, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry
 from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
+from app.named_chat import NamedChatError
 
 
 class NavigationError(DesktopError):
@@ -134,10 +136,84 @@ def visually_chat(data, *, probes=None, structural=False):
     return bool(heading and heading[0]=="채팅")
 
 
-def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=None):
-    # A stale Friends surface may coexist with a valid Chats UIA tree in Wine.
-    # Repaint once, never click the tab a second time and never assume success.
-    def rendered(snapshot, stage):
+def main_render_missing(data):
+    """Spot a white main pane without even a rendered public heading.
+
+    A small Wallet chip or toolbar overlay is not meaningful main content.
+    Conversely, a painted colorful or empty-but-labeled list is not 'white'.
+    """
+    encoded=data.get("png")
+    if not encoded:
+        return False
+    _,_,w,h=data["bounds"]
+    if w<260 or h<360:
+        return False
+    image=_crop(base64.b64decode(encoded),[0,0,w,h])
+    _,_,rail,_,_=_layout(data)
+    left=int(rail)+12
+    heading=image.crop((left,25,min(w,left+76),min(h,68))).convert("L")
+    if sum(heading.histogram()[:186])>=14:
+        return False
+    sample=image.crop((left,24,w-18,h-45)).resize((48,64)).convert("RGB")
+    white=sum(min(pixel)>=235 and max(pixel)-min(pixel)<=17 for pixel in sample.getdata())
+    return white>=sample.width*sample.height*.93
+
+
+class MainRenderRecovery:
+    """One exact maximize/reobserve for a server-initiated action, never a remap."""
+    def __init__(self,shell,authorize,observer):
+        self.shell=shell
+        self.authorize=authorize
+        self.observer=observer
+        self.geometry=None
+        self.used=False
+        self.failed=False
+
+    def _identity(self,shell):
+        return (shell.id,shell.pid,shell.process_start,shell.title)
+
+    def __call__(self):
+        if self.used:
+            return None
+        self.used=True
+        old=self.shell
+        self.authorize()
+        try:
+            if shell_identity(old.id,focused=True)!=old:
+                raise NavigationError("navigation_window_changed")
+            expected=window_maximize.Window(*self._identity(old))
+            # display_mode makes no WM write if both axes are already max.
+            receipt=window_maximize.display_mode(self.authorize,"maximize",expected=expected)
+            maximized=receipt["state"]
+            if receipt["mode"]!="maximized" or maximized not in {"changed","unchanged"}:
+                raise NavigationError("render_maximize_unconfirmed")
+            time.sleep(.30)
+            fresh=shell_identity(old.id,focused=True)
+            if self._identity(fresh)!=self._identity(old):
+                raise NavigationError("navigation_window_changed")
+            geometry=_geometry(fresh)
+            observed=self.observer()
+            if (shell_identity(old.id,focused=True)!=fresh or _geometry(fresh)!=geometry or
+                    tuple(observed.get("_native_geometry",geometry))!=geometry):
+                raise NavigationError("navigation_window_changed")
+            self.shell=fresh
+            self.geometry=geometry
+            print("KAKAO_RENDER main_rechecked maximize",maximized,
+                  "state","blank" if main_render_missing(observed) else "surface_present",flush=True)
+            return observed
+        except (DesktopError,NamedChatError,OSError,ValueError):
+            self.failed=True
+            print("KAKAO_RENDER main_recovery_unverified",flush=True)
+            return None
+
+
+def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=None,recovery=None):
+    # Only the public rendered Chats heading can resolve UIA/pixel mismatch.
+    def rendered(snapshot,stage):
+        if main_render_missing(snapshot):
+            return False
+        if snapshot.get("_verified_visual_chat") is True:
+            return True
         if trace is None:
             return visually_chat(snapshot)
         record_chat_tab(trace,stage,snapshot)
@@ -146,17 +222,17 @@ def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=Non
 
     if not _header(data):
         return data,False
-    if data.get("_verified_visual_chat") is True or rendered(data,"before_repaint"):
+    if rendered(data,"before_render_recovery"):
+        print("KAKAO_RENDER chats rendered_before_recovery",flush=True)
         return data,True
-    print("KAKAO_UIA_NAVIGATION repaint: logical_chat_render_mismatch",flush=True)
-    authorize()
-    AutoSelfRoom(desktop=control).repaint(shell)
-    refreshed=observer() if observer is not None else _observe(authorize,control)
-    if not _header(refreshed):
-        if trace is not None:
-            record_chat_tab(trace,"after_repaint_no_heading",refreshed)
-        return refreshed,False
-    return refreshed,rendered(refreshed,"after_repaint")
+    recover=recovery or MainRenderRecovery(shell,authorize,observer or (lambda:_observe(authorize,control)))
+    refreshed=recover()
+    if refreshed is None:
+        return data,False
+    confirmed=_header(refreshed) and rendered(refreshed,"after_render_recovery")
+    print("KAKAO_RENDER chats after_recovery",
+          "rendered" if confirmed else "content_unverified",flush=True)
+    return refreshed,confirmed
 
 
 def _search_edits(data):
@@ -209,14 +285,15 @@ def visually_empty_search(data):
     return label in {"채팅방참여자검색","채팅방참여자","참여자검색"} or bool(AutoSelfRoom.search_box(Frame(image,x,y)))
 
 
-def _refresh_search(data,shell,authorize,control):
+def _refresh_search(data,shell,authorize,control,*,recovery=None):
     if visually_empty_search(data):
         return data,True
-    print("KAKAO_UIA_NAVIGATION repaint: search_render_mismatch",flush=True)
-    authorize()
-    AutoSelfRoom(desktop=control).repaint(shell)
-    refreshed=_observe(authorize,control)
-    return refreshed,_header(refreshed) and _search_edit(refreshed) and visually_empty_search(refreshed)
+    recover=recovery or MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
+    refreshed=recover()
+    if refreshed is None:
+        return data,False
+    return refreshed,(_header(refreshed) and not main_render_missing(refreshed) and
+                      _search_edit(refreshed) and visually_empty_search(refreshed))
 
 
 def _visual_search(data,row):
@@ -363,14 +440,23 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         xid=int(_run("xdotool","getactivewindow",timeout=1))
         shell=shell_identity(xid,focused=True)
         geom=_geometry(shell)
+        recovery=MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
         before=_observe(authorize,control)
+        if main_render_missing(before):
+            before=recovery()
+            if before is None or main_render_missing(before):
+                return {"state":"render_unconfirmed","action":action}
+            shell=recovery.shell
+            geom=recovery.geometry
         if _header(before):
-            before,rendered=_refresh_logical_chat(before,shell,authorize,control)
+            before,rendered=_refresh_logical_chat(before,shell,authorize,control,recovery=recovery)
             if not rendered:
                 return {"state":"render_unconfirmed","action":action}
+            shell=recovery.shell
+            geom=recovery.geometry or geom
             if _state(before,action):
                 if action=="search_button":
-                    before,shown=_refresh_search(before,shell,authorize,control)
+                    before,shown=_refresh_search(before,shell,authorize,control,recovery=recovery)
                     if not shown:
                         return {"state":"render_unconfirmed","action":action}
                 return {"state":"already_verified","action":action}
@@ -428,10 +514,16 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         time.sleep(.5)
         try:
             after=_observe(authorize,control)
+            if main_render_missing(after):
+                after=recovery()
+                if after is None or main_render_missing(after):
+                    return {"state":"render_unconfirmed","action":action}
             if _header(after):
-                after,rendered=_refresh_logical_chat(after,shell,authorize,control)
+                after,rendered=_refresh_logical_chat(after,shell,authorize,control,recovery=recovery)
                 if not rendered:
                     return {"state":"render_unconfirmed","action":action}
+            shell=recovery.shell
+            geom=recovery.geometry or geom
         except (DesktopError,ValueError,OSError):
             return {"state":"navigation_unconfirmed","action":action}
         if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
@@ -439,7 +531,7 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         if _state(after,action):
             if action=="search_button":
                 try:
-                    after,shown=_refresh_search(after,shell,authorize,control)
+                    after,shown=_refresh_search(after,shell,authorize,control,recovery=recovery)
                 except (DesktopError,ValueError,OSError):
                     shown=False
                 if not shown:

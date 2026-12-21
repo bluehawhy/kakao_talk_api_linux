@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from contextlib import nullcontext
 from app.closed_room_target import Shell
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from app import hybrid_room as h
 from app.internal_draft import Focus
@@ -15,9 +15,12 @@ from app.named_chat import NamedChatError
 from app.screen_ocr import Word
 
 
-def snapshot(*rows):
+def snapshot(*rows,painted=True):
     buf=BytesIO()
-    Image.new("RGB",(400,640),"white").save(buf,format="PNG")
+    image=Image.new("RGB",(400,640),"white")
+    if painted:
+        ImageDraw.Draw(image).rectangle((88,37,104,45),fill=(60,60,60))
+    image.save(buf,format="PNG")
     return {"bounds":[0,0,400,640],"rows":[list(r) for r in rows],
             "png":base64.b64encode(buf.getvalue()).decode()}
 
@@ -565,6 +568,9 @@ class HybridRoomTests(unittest.TestCase):
         next_frame={**initial,"rows":[[11,90,*header[2:]],private_row]}
         with patch.object(room,"_observe",side_effect=[initial,next_frame]), \
              patch.object(room,"_guard_shell"),patch.object(h.AutoSelfRoom,"repaint"), \
+             patch.object(h.nav,"shell_identity",return_value=shell), \
+             patch.object(h.nav,"_geometry",return_value=(0,0,400,640)), \
+             patch.object(h.nav.window_maximize,"display_mode",return_value={"state":"unchanged","mode":"maximized"}), \
              patch.object(h.AutoSelfRoom,"_search_label",return_value=("개인 OCR 값",None)), \
              patch.object(h.AutoSelfRoom,"header",return_value=None), \
              patch("builtins.print") as output:
@@ -574,7 +580,7 @@ class HybridRoomTests(unittest.TestCase):
                   if call.args and call.args[0].startswith("KAKAO_CHAT_TAB_DIAG "))
         data=json.loads(line.split(" ",1)[1])
         self.assertEqual([f["stage"] for f in data["frames"]],
-                         ["activated","before_repaint","after_repaint"])
+                         ["activated","before_render_recovery","after_render_recovery"])
         before,after=data["frames"][1:]
         self.assertEqual(before["controls"][0]["rect"],[88,36,50,25])
         self.assertEqual(after["controls"][0]["rect"],[90,36,50,25])
@@ -647,7 +653,7 @@ class HybridRoomTests(unittest.TestCase):
                 native.shortcut.assert_not_called()
                 control.press.assert_not_called()
 
-    def test_new_hidden_chat_headings_trigger_one_repaint_without_searching(self):
+    def test_new_hidden_chat_headings_trigger_one_maximize_recheck_without_searching(self):
         # 목적/방법: 탭 뒤에 생긴 비가시 제목 후보는 재그리기 1회만 허용하고 검색 근거로 사용하지 않는다.
         shell=h.Shell(10,20,"5","카카오톡",1280,800)
         tab=[4,6,82,56,56,50019,0,1,1,0,48]
@@ -659,11 +665,15 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_observe",side_effect=[before,after,after]), \
              patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
              patch.object(h.nav,"visually_chat",return_value=False), \
+             patch.object(h.nav,"shell_identity",return_value=shell), \
+             patch.object(h.nav,"_geometry",return_value=(0,0,1280,800)), \
+             patch.object(h.nav.window_maximize,"display_mode",return_value={"state":"unchanged","mode":"maximized"}) as maximize, \
              patch.object(h.AutoSelfRoom,"repaint") as repaint,patch.object(h.time,"sleep"):
             with self.assertRaisesRegex(NamedChatError,"hybrid_chat_header_unverified"):
                 room._prepare_search_once(shell,"합성방",authorize=Mock())
         click.assert_called_once()
-        repaint.assert_called_once_with(shell)
+        maximize.assert_called_once()
+        repaint.assert_not_called()
         native.shortcut.assert_not_called()
         control.press.assert_not_called()
 
@@ -685,7 +695,7 @@ class HybridRoomTests(unittest.TestCase):
             self.assertEqual(list(h.nav._public_heading_areas({**data,"rows":rows},header)),
                              [("uia_heading_crop",(86,34,140,63))])
 
-    def test_post_repaint_blank_frame_is_observed_once_without_reclick(self):
+    def test_post_tab_blank_frame_gets_one_maximize_recheck_without_reclick(self):
         # 목적/방법: 빈 제목 이후 첫 실제 화면을 기다린다. 빈 상태가 지속되거나
         # 친구 화면이면 입력 금지, 채팅 제목이 실제로 확인된 경우만 검색 허용.
         shell=h.Shell(10,20,"5","카카오톡",400,640)
@@ -695,26 +705,30 @@ class HybridRoomTests(unittest.TestCase):
         edit=[16,124,82,164,19,50004,1,1,0,0,48|16384]
         for final,passed in (("chat",True),("blank",False),("friends",False)):
             before=snapshot(tab)
-            after=snapshot(tab,hidden)
-            blank=snapshot(tab,visible)
-            fresh={**snapshot(tab,visible,edit),"title":final}
+            after=snapshot(tab,hidden,painted=False)
+            fresh={**snapshot(tab,visible,edit,painted=final!="blank"),"title":final}
             control,native=Mock(),Mock()
             room=h.HybridRoom(desktop=control,native=native)
-            frames=[before,after,blank,fresh]+([fresh] if passed else [])
+            frames=[before,after,fresh]+([fresh] if passed else [])
             with self.subTest(final=final),patch.object(room,"_observe",side_effect=frames), \
                  patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
                  patch.object(h.nav,"visually_chat",side_effect=lambda d,**k:d.get("title")=="chat"), \
                  patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+                 patch.object(h.nav,"shell_identity",return_value=shell), \
+                 patch.object(h.nav,"_geometry",return_value=(0,0,400,640)), \
+                 patch.object(h.nav.window_maximize,"display_mode",return_value={"state":"unchanged","mode":"maximized"}) as maximize, \
                  patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
                 if passed:
                     self.assertTrue(room._prepare_search_once(shell,"합성",authorize=Mock())[2])
                     self.assertEqual([c.args[2][0] for c in click.call_args_list],[4,16])
                 else:
-                    with self.assertRaisesRegex(NamedChatError,"hybrid_chat_header_unverified"):
+                    error="main_render_unconfirmed" if final=="blank" else "hybrid_chat_header_unverified"
+                    with self.assertRaisesRegex(NamedChatError,error):
                         room._prepare_search_once(shell,"합성",authorize=Mock())
                     click.assert_called_once()
                     native.shortcut.assert_not_called()
                     control.press.assert_not_called()
+                maximize.assert_called_once()
 
     def test_strict_repaint_requires_element_evidence_never_pixels(self):
         # 목적/방법: 엄격 모드에서 숨은 제목의 전환은 한 번 갱신할 수 있으나
@@ -731,6 +745,9 @@ class HybridRoomTests(unittest.TestCase):
                  patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
                  patch.object(h.nav,"visually_chat",side_effect=AssertionError("unexpected OCR")), \
                  patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+                 patch.object(h.nav,"shell_identity",return_value=shell), \
+                 patch.object(h.nav,"_geometry",return_value=(0,0,400,640)), \
+                 patch.object(h.nav.window_maximize,"display_mode",return_value={"state":"unchanged","mode":"maximized"}) as maximize, \
                  patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
                 if passed:
                     self.assertTrue(room._prepare_search_once(shell,"합성",authorize=Mock(),strict=True)[2])
@@ -739,6 +756,25 @@ class HybridRoomTests(unittest.TestCase):
                         room._prepare_search_once(shell,"합성",authorize=Mock(),strict=True)
                     click.assert_called_once()
                     room.desktop.press.assert_not_called()
+
+    def test_failed_maximize_does_not_click_the_stale_friends_view(self):
+        # 목적/방법: UIA는 Chats이지만 그려진 제목은 Friends이며, 최대화
+        # 복구 자체가 실패했을 때 클릭이나 키 입력을 하지 않는다.
+        shell=h.Shell(10,20,"5","카카오톡",400,640)
+        frame=snapshot([11,88,36,50,25,50019,1,1,1,0,48])
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        def stale(data,*,probes,**kwargs):
+            probes.append({"result":"친구"})
+            return False
+        with patch.object(room,"_observe",return_value=frame),patch.object(room,"_guard_shell"), \
+             patch.object(room,"_click_main") as click,patch.object(h.nav,"visually_chat",side_effect=stale), \
+             patch.object(h.nav,"shell_identity",return_value=shell), \
+             patch.object(h.nav.window_maximize,"display_mode",return_value={"state":"blocked","mode":"normal"}) as maximize:
+            with self.assertRaisesRegex(NamedChatError,"main_render_unconfirmed"):
+                room._prepare_search_once(shell,"합성",authorize=Mock())
+        maximize.assert_called_once()
+        click.assert_not_called()
+        room.desktop.press.assert_not_called()
 
     def test_native_composer_recovery_requires_proven_bottom_edit(self):
         flags=262144|1|2|4|16|32|128|512

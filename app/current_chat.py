@@ -16,6 +16,7 @@ from app.named_chat import NamedChatError
 from app.room_send_button import RoomSendButton
 from app.web_steps import ChatSteps
 from app.visual_composer import VisualComposer, VisualDraft, _digest
+from app.window_render import room_render_evidence
 
 
 @dataclass(frozen=True)
@@ -69,8 +70,9 @@ class CurrentChat:
 
     def _maximize_focus(self, focus, authorize):
         expected = window_maximize.Window(focus.window, focus.pid, focus.process_start, focus.title)
-        window_maximize.ensure_for_work(authorize, expected)
+        result=window_maximize.ensure_for_work(authorize, expected)
         self.hybrid._guard_room(focus, authorize)
+        return result
 
     def focus_for_work(self, authorize):
         focus = self.focus(authorize)
@@ -92,13 +94,26 @@ class CurrentChat:
     def _finish_open(self, focus, authorize):
         self.hybrid._guard_room(focus, authorize)
         self._last_open_kind=None
-        try:
-            self._maximize_focus(focus, authorize)
-        except NamedChatError as exc:
-            if exc.code not in {"task_maximize_unconfirmed", "task_window_changed"}:
-                raise
-            # The open already happened. Do not search or open a second time.
-            return {"state":"opened_not_maximized","reason":exc.code,"room_kind":"unknown"}
+        evidence=room_render_evidence(self.hybrid,focus,authorize)
+        recovered=False
+        action="not_needed"
+        if evidence=="content_unverified":
+            try:
+                # Recovery only: the normal-size, already painted room does
+                # not move. The WM action refuses any other exact window.
+                result=self._maximize_focus(focus,authorize)
+                action=result.get("state","unverified") if isinstance(result,dict) else "unverified"
+            except NamedChatError as exc:
+                if exc.code not in {"task_maximize_unconfirmed","task_window_changed"}:
+                    raise
+                print("KAKAO_RENDER room_maximize_unverified",exc.code,flush=True)
+                return {"state":"opened_render_unconfirmed","reason":exc.code,"room_kind":"unknown"}
+            time.sleep(.30)
+            evidence=room_render_evidence(self.hybrid,focus,authorize)
+            recovered=evidence=="rendered"
+        print("KAKAO_RENDER room",evidence,"maximize",action,"recovered",recovered,flush=True)
+        if evidence!="rendered":
+            return {"state":"opened_render_unconfirmed","reason":evidence,"room_kind":"unknown"}
         authorize()
         kind,source=_read_room_kind(focus)
         # If focus changed during this optional read, keep the verified open
@@ -109,7 +124,8 @@ class CurrentChat:
             kind,source="unknown",None
         self._last_open_kind=(focus,kind,source)
         print("KAKAO_ROOM_KIND",kind,source or "unverified",flush=True)
-        return {"state":"opened",**self.kind_for(focus)}
+        return {"state":"opened",**self.kind_for(focus),
+                **({"render_recovered":True} if recovered else {})}
 
     def open_named(self, name, authorize):
         """Search/open one exact room name only for the explicit Open action."""
@@ -122,8 +138,7 @@ class CurrentChat:
             except RoomTargetError as exc:
                 if exc.code != "room_not_found":
                     raise
-                focus = self.hybrid.open(name, authorize=authorize,
-                                         before_search=lambda shell: self._maximize_shell(shell, authorize))
+                focus = self.hybrid.open(name, authorize=authorize)
             return self._finish_open(focus, authorize)
 
     def open_selected(self, authorize):

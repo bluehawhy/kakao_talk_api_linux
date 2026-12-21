@@ -421,3 +421,4 @@ def ensure_for_work(approve, expected):
         raise NamedChatError("task_maximize_unconfirmed") from None
     if status["mode"] != "maximized" or status["state"] not in {"changed", "unchanged"}:
         raise NamedChatError("task_maximize_unconfirmed")
+    return status
