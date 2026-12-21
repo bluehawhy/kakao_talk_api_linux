@@ -81,18 +81,56 @@ class NativeCaretTests(TestCase):
         with self.assertRaises(nav.NavigationError):
             nav.target(data,"query_self")
 
-    def test_owned_search_with_real_caret_uses_same_native_replace(self):
-        # 목적/방법: 접근성 소유 Edit를 다시 열어도 실제 커서가 이미 있으면 물리 클릭 없이 한 번 바꾼다.
+    def test_owned_search_and_real_caret_choose_clipboard_before_win32(self):
+        # 목적/방법: 독립된 두 증거가 같은 Edit를 가리키면 클릭이나 Win32 키 없이 X 붙여넣기만 한 번 한다.
         shell=Shell(10,20,"start","카카오톡",1280,800)
         owned=[*self.edit[:-1],48|16384]
         data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
         room=h.HybridRoom(desktop=Mock(),native=Mock())
         with patch.object(room,"_observe",return_value=data),patch.object(room,"_guard_shell"), \
              patch.object(room,"_click_main") as click,patch.object(h.time,"sleep"), \
-             patch.object(h,"_run",return_value=b"search_input_exact") as write:
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()) as clip,patch.object(h,"_run") as write:
             self.assertTrue(room._prepare_search_once(shell,"합성방",authorize=Mock())[2])
         click.assert_not_called()
-        write.assert_called_once()
+        write.assert_not_called()
+        clip.assert_called_once_with("합성방".encode())
+        self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",),("ctrl+v",)])
+
+    def test_clipboard_transport_never_pastes_after_either_search_proof_is_lost(self):
+        # 목적/방법: 클립보드 준비 및 전체 선택 뒤 다시 소유권을 확인한다. 사라지면 입력 모드를 바꾸지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        weak={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        strong={**weak,"rows":[[*self.edit[:-1],48]]}
+        for frames,key_count in (([strong,strong,weak],0),([strong,strong,strong,weak],1)):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(key_count=key_count),patch.object(room,"_observe",side_effect=frames), \
+                 patch.object(room,"_guard_shell"),patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+                 patch.object(h,"_run") as native,patch.object(room,"_click_main") as click, \
+                 self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock())
+            native.assert_not_called()
+            click.assert_not_called()
+            self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",)]*key_count)
+
+    def test_clipboard_transport_requires_actual_query_readback(self):
+        # 목적/방법: 붙여넣기 수행만으로는 검색 성공이 아니다. 읽기 실패 뒤 Win32 입력이나 열기를 하지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        strong={**self.data,"rows":[[*self.edit[:-1],48]],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        for review in (True,False):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            room.native.verify_query.side_effect=ClosedRoomError("search_text_unverified")
+            with self.subTest(review=review),patch.object(room,"_observe",return_value=strong), \
+                 patch.object(room,"_guard_shell"),patch.object(h.time,"sleep"), \
+                 patch.object(h,"temporary_clipboard",return_value=nullcontext()),patch.object(h,"_run") as native, \
+                 patch.object(room,"select_open") as opener:
+                if review:
+                    self.assertFalse(room._prepare_search_once(shell,"합성방",authorize=Mock(),require_exact_query=True)[2])
+                else:
+                    with self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                        room._prepare_search_once(shell,"합성방",authorize=Mock())
+            native.assert_not_called()
+            opener.assert_not_called()
+            self.assertEqual(room.desktop.press.call_count,2)
 
     def test_lost_native_caret_never_retypes_or_reuses_result(self):
         # 목적/방법: 입력 전후에 현재 검색 Edit를 못 찾으면 새 쓰기나 클릭 없이 거부한다.
@@ -152,9 +190,10 @@ class NativeCaretTests(TestCase):
         owned=[*self.edit[:-1],48]
         data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
         exact={**data,"rows":[[*owned[:-1],48|16384]]}
+        weak={**data,"rows":[self.edit]}
         room=h.HybridRoom(desktop=Mock(),native=Mock())
         for code in (92,93):
-            with self.subTest(code=code),patch.object(room,"_observe",side_effect=[data,data,data,exact]), \
+            with self.subTest(code=code),patch.object(room,"_observe",side_effect=[weak,weak,data,exact]), \
                  patch.object(room,"_guard_shell"),patch.object(room,"_click_main",return_value=(640,92)) as click, \
                  patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"), \
                  patch.object(h,"temporary_clipboard",return_value=nullcontext()) as clip, \
@@ -176,7 +215,7 @@ class NativeCaretTests(TestCase):
         moved={**data,"rows":[[16,124,83,*owned[3:]]]}
         for fresh in (weak,moved):
             room=h.HybridRoom(desktop=Mock(),native=Mock())
-            with self.subTest(fresh=fresh),patch.object(room,"_observe",side_effect=[data,data,fresh,fresh]), \
+            with self.subTest(fresh=fresh),patch.object(room,"_observe",side_effect=[weak,weak,fresh,fresh]), \
                  patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
                  patch.object(h.AutoSelfRoom,"repaint"),patch.object(h,"temporary_clipboard") as clip, \
                  patch.object(h,"_run",side_effect=DesktopCommandError("pre-key",kind="exit",returncode=92)), \
@@ -191,11 +230,12 @@ class NativeCaretTests(TestCase):
         shell=Shell(10,20,"start","카카오톡",1280,800)
         owned=[*self.edit[:-1],48]
         data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        weak={**data,"rows":[self.edit]}
         errors=[DesktopCommandError("partial",kind="exit",returncode=code) for code in (90,91,94,95,96,97,98,99)]
         errors.append(DesktopCommandError("timeout",kind="timeout"))
         for error in errors:
             room=h.HybridRoom(desktop=Mock(),native=Mock())
-            with self.subTest(code=error.returncode),patch.object(room,"_observe",return_value=data), \
+            with self.subTest(code=error.returncode),patch.object(room,"_observe",side_effect=[weak,weak,data]), \
                  patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
                  patch.object(h,"temporary_clipboard") as clip,patch.object(h,"_run",side_effect=error) as native, \
                  self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
@@ -211,7 +251,8 @@ class NativeCaretTests(TestCase):
         owned=[*self.edit[:-1],48]
         data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
         room=h.HybridRoom(desktop=Mock(),native=Mock())
-        with patch.object(room,"_observe",return_value=data),patch.object(room,"_guard_shell"), \
+        weak={**data,"rows":[self.edit]}
+        with patch.object(room,"_observe",side_effect=[weak,weak,data]),patch.object(room,"_guard_shell"), \
              patch.object(room,"_click_main") as click,patch.object(h.time,"sleep"), \
              patch.object(h.AutoSelfRoom,"repaint",side_effect=h.NamedChatError("hybrid_window_geometry_changed")), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
@@ -306,8 +347,9 @@ class NativeCaretTests(TestCase):
         shell=Shell(10,20,"start","카카오톡",1280,800)
         data={**self.data,"rows":[[*self.edit[:-1],48]],
               "_native_search_caret":self.caret,"_verified_visual_chat":True}
+        weak={**data,"rows":[self.edit]}
         room=h.HybridRoom(desktop=Mock(),native=Mock())
-        with patch.object(room,"_observe",return_value=data),patch.object(room,"_guard_shell"), \
+        with patch.object(room,"_observe",side_effect=[weak,weak,data]),patch.object(room,"_guard_shell"), \
              patch.object(room,"_click_main",side_effect=h.NamedChatError("hybrid_control_unverified")), \
              patch.object(h,"temporary_clipboard") as clip, \
              patch.object(h,"_run",return_value=b"search_prekey_focus 50033 virtual_pane_edit_hit_unverified"), \

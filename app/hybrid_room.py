@@ -722,8 +722,39 @@ class HybridRoom:
                     self._guard_shell(shell,checked)
                     return checked,current,caret is not None
 
+                def strong_caret_edit(frame,candidate):
+                    owned_edits=nav._search_edits(frame)
+                    native_caret=nav._keyboard_search_edit(frame)
+                    return (len(owned_edits)==1 and nav._hit(owned_edits[0]) and
+                            native_caret is not None and
+                            owned_edits[0][1:6]==native_caret[1:6]==candidate[1:6])
+
                 checked,edit,_=focused_search(require_caret=True)
-                exact=self._native_replace_search(shell,checked,edit,name,authorize)
+                clipboard_first=strong_caret_edit(checked,edit)
+                if clipboard_first:
+                    # Choose the transport before *any* native key dispatch.
+                    # Actual caret focus and the separately owned hit must
+                    # still describe this same Edit after clipboard staging
+                    # and after select-all. A lost proof cannot lead to paste.
+                    print("KAKAO_HYBRID search_transport clipboard_owned_caret",flush=True)
+                    try:
+                        with temporary_clipboard(name.encode("utf-8")):
+                            staged,current,_=focused_search(require_caret=True)
+                            if not strong_caret_edit(staged,current):
+                                _reject("search_text_unverified")
+                            self.desktop.press("ctrl+a")
+                            selected,current,_=focused_search(require_caret=True)
+                            if not strong_caret_edit(selected,current):
+                                _reject("search_text_unverified")
+                            self.desktop.press("ctrl+v")
+                    except (NamedChatError,DesktopError):
+                        # Do not switch to native input or retry a physical
+                        # action after selection/paste may have started.
+                        print("KAKAO_HYBRID search_transport clipboard_not_verified",flush=True)
+                        _reject("search_text_unverified")
+                    exact=False  # A successful key call is not value proof.
+                else:
+                    exact=self._native_replace_search(shell,checked,edit,name,authorize)
                 if exact is None:
                     # A definite pre-key rejection is not an ambiguous
                     # dispatch. Re-read current ownership instead of reusing
@@ -775,9 +806,10 @@ class HybridRoom:
                         # A geometry/focus failure after possible input must not
                         # rerun query replacement against a new desktop state.
                         _reject("hybrid_search_field_unverified")
+                    print("KAKAO_HYBRID query_verified",exact,
+                          "clipboard_owned_caret" if clipboard_first else "native_search_caret",flush=True)
                     if not exact and not require_exact_query:
                         _reject("search_text_unverified")
-                    print("KAKAO_HYBRID query_verified",exact,"native_search_caret",flush=True)
                     return shell,result,exact
         def enter_owned(data,row):
             with phase(Phase.ENTER_QUERY):
