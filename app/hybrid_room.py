@@ -250,8 +250,14 @@ class HybridRoom:
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
     def _prepare_search_once(self,shell,name,*,authorize,strict=False):
+        proven_edit=None
+
         def snapshot():
             data=self._observe(authorize,name)
+            if proven_edit is not None:
+                edits=nav._search_edits(data)
+                if len(edits)==1 and tuple(edits[0][1:6])==proven_edit:
+                    return {**data,"_verified_visual_chat":True}
             # Wine sometimes omits the Chats heading element on a maximized
             # pane. Verify only the public heading in the just-captured frame.
             # No click point, room name or query is inferred from this proof.
@@ -266,6 +272,28 @@ class HybridRoom:
             data=snapshot()
             self._guard_shell(shell,data)
         with phase(Phase.UIA_TAB):
+            if not strict and not nav._header(data) and data["bounds"][2]>=720:
+                # The maximized Wine pane can omit the chat heading entirely.
+                # Try the main-window search shortcut once, never guessed click
+                # coordinates. Do not type unless a unique owned search Edit
+                # appears (or an existing Edit proves the empty search UI).
+                prior=nav._search_edits(data)
+                if not prior:
+                    self._guard_shell(shell,data)
+                    authorize()
+                    self.native.shortcut(shell)
+                    time.sleep(.45)
+                    data=snapshot()
+                edits=nav._search_edits(data)
+                if (len(edits)==1 and nav.visually_empty_search(data) and
+                        (not prior or tuple(prior[0][1:6])==tuple(edits[0][1:6]))):
+                    self._guard_shell(shell,data)
+                    proven_edit=tuple(edits[0][1:6])
+                    data={**data,"_verified_visual_chat":True}
+                    print("KAKAO_HYBRID verified_search_edit_in_maximized_shell",flush=True)
+                if not nav._header(data):
+                    print("KAKAO_HYBRID maximized_search_proof_unavailable",len(edits),flush=True)
+                    _reject("hybrid_search_field_unverified")
             if not nav._header(data):
                 r=nav.target(data,"chat_tab")
                 self._click_main(shell,data,r,authorize)

@@ -354,3 +354,35 @@ class HybridRoomTests(unittest.TestCase):
         self.assertTrue(data["_verified_visual_chat"])
         self.assertTrue(verified)
         self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
+
+    def test_wide_search_shortcut_requires_owned_empty_edit_and_keeps_its_geometry(self):
+        shell=h.Shell(10,20,"5","카카오톡",1280,800)
+        control,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=control,native=native)
+        initial={"bounds":[0,0,1280,800],"rows":[]}
+        edit=[1,124,95,1050,25,50004,1,1,0,0,48|512]
+        after={**initial,"rows":[edit]}
+        typed={**initial,"rows":[[*edit[:-1],48|1024|16384]]}
+        with patch.object(room,"_observe",side_effect=[initial,after,typed]), \
+             patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+             patch.object(h.nav,"visually_chat",return_value=False), \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+             patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+            _,_,verified=room._prepare_search_once(shell,"합성방",authorize=Mock())
+        self.assertTrue(verified)
+        native.shortcut.assert_called_once_with(shell)
+        self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
+
+    def test_wide_shortcut_does_not_type_into_an_unverified_field(self):
+        shell=h.Shell(10,20,"5","카카오톡",1280,800)
+        control,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=control,native=native)
+        frame={"bounds":[0,0,1280,800],"rows":[]}
+        with patch.object(room,"_observe",return_value=frame), \
+             patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+             patch.object(h.nav,"visually_chat",return_value=False),patch.object(h.time,"sleep"):
+            with self.assertRaisesRegex(h.NamedChatError,"hybrid_search_field_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock())
+        native.shortcut.assert_called_once_with(shell)
+        click.assert_not_called()
+        control.press.assert_not_called()
