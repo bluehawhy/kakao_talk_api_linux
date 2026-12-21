@@ -38,40 +38,27 @@ test("login fields use three disjoint actions and Enter does not submit",async()
   await f.get("kakao-login-button").fire("click");
   assert.deepEqual(f.requests[2].body,{action:"submit",ticket:"password-ticket",username:"a@example.invalid"});
 });
-test("chat open and draft never issue the send request",async()=>{
-  // 목적/방법: 창 열기·초안 입력과 별개로 전송 버튼을 눌러야 전송 요청이 발생한다.
+test("send, draft, maximize and open work independently without naming a recipient",async()=>{
+  // 목적/방법: 로그인 직후 전송을 먼저 요청하고, 폼 Enter나 다른 작업이 메시지를 보내지 않는지 검증한다.
   const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
   const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
-  const f=fixture(s.slice(a),b=>({
-    open:{state:"opened",ticket:"room-ticket",room_name:"테스트방"},
-    draft:{state:"draft_verified",ticket:"draft-ticket"},
-    send:{state:"dispatched_unconfirmed"}
-  })[b.action]);
-  f.get("web-chat-send-room").value="테스트방";
-  f.get("web-chat-send-text").value="보내기 전까지 초안";
+  const f=fixture(s.slice(a),b=>({open:{state:"opened"},draft:{state:"draft_verified"},
+    send:{state:"dispatched_unconfirmed"},maximize:{state:"maximized"}})[b.action]);
+  for(const id of ["open","read","archive","draft","button","maximize"]){
+    assert.equal(f.get("web-chat-send-"+id).disabled,false);
+  }
   f.get("web-chat-send-form").fire("submit");assert.equal(f.requests.length,0);
-  await f.get("web-chat-send-open").fire("click");
-  await f.get("web-chat-send-draft").fire("click");
-  assert.deepEqual(f.requests.map(x=>x.body.action),["open","draft"]);
-  assert.equal(f.requests[0].body.text,undefined);
-  assert.match(f.get("web-chat-send-status").textContent,/아직 보내지 않았어요/);
+  f.get("web-chat-send-text").value="웹 입력칸에만 있는 초안";
   await f.get("web-chat-send-button").fire("click");
-  assert.equal(f.requests[2].body.action,"send");
-  assert.equal(f.requests[2].body.ticket,"draft-ticket");
-});
-
-test("maximize submits only the opened room ticket and retains the draft step",async()=>{
-  // 목적/방법: 최대화에서는 메시지나 전송 ID를 보내지 않고 열린 채팅창 단계만 유지한다.
-  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(v=>v.includes('const key="kakao-web-send-pending-v1"'));
-  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
-  const f=fixture(s.slice(a),b=>({open:{state:"opened",ticket:"room-ticket",room_name:"테스트방"},maximize:{state:"maximized"}})[b.action]);
-  f.get("web-chat-send-room").value="테스트방";
-  f.get("web-chat-send-text").value="보내지 않는 문구";
+  await f.get("web-chat-send-draft").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/아직 보내지 않았어요/);
   await f.get("web-chat-send-maximize").fire("click");
-  assert.equal(f.requests.length,0);
   await f.get("web-chat-send-open").fire("click");
-  await f.get("web-chat-send-maximize").fire("click");
-  assert.deepEqual(f.requests[1].body,{action:"maximize",ticket:"room-ticket"});
-  assert.equal(f.get("web-chat-send-draft").disabled,false);
-  assert.equal(f.get("web-chat-send-button").disabled,true);
+  assert.deepEqual(f.requests.map(x=>x.body),[
+    {action:"send",request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"},
+    {action:"draft",text:"웹 입력칸에만 있는 초안"},
+    {action:"maximize"},{action:"open"}
+  ]);
+  assert.ok(f.requests.every(r=>r.path.endsWith("/current-action")));
+  assert.doesNotMatch(html,/id="web-chat-send-room"|id="web-chat-send-attach"/);
 });

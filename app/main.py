@@ -41,6 +41,7 @@ from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
+from app.current_chat import CurrentChat
 from app import bubble_preview, window_maximize
 from app.hybrid_review import HybridReview
 from app.hybrid_room import candidate_result_rows
@@ -1424,6 +1425,7 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
 
 
 _chat_steps = ChatSteps(_web_chat_send)
+_current_chat = CurrentChat(_web_chat_send)
 
 
 class ChatStepRequest(BaseModel):
@@ -1467,6 +1469,54 @@ def maximize_active_kakao_window(authorization: str | None = Header(default=None
         print("KAKAO_WINDOW_MAXIMIZE",result["state"],flush=True)
         return JSONResponse(result,headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+class CurrentChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["open", "read", "archive", "draft", "send", "maximize"]
+    text: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    request_id: UUID4 | None = None
+
+
+@app.post("/v1/desktop/chat-send/current-action")
+def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
+                        authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        action = body.action
+        if (body.text is not None) != (action == "draft") or (
+                (body.request_id is not None) != (action in {"read", "send"})):
+            raise NamedChatError("invalid_chat_request", 422)
+        if action == "open":
+            result = _current_chat.open_selected(auth)
+        elif action == "maximize":
+            result = window_maximize.maximize(auth)
+        elif action == "draft":
+            result = _current_chat.draft(body.text, auth)
+        elif action == "send":
+            result = _current_chat.send(str(body.request_id), auth)
+        else:
+            with desktop_transaction(timeout=5):
+                focus = _current_chat.focus(auth)
+                if action == "archive":
+                    items = _message_history.archive.latest(focus.title, 10)
+                    _current_chat.hybrid._guard_room(focus, auth)
+                    result = {"state": "archive", "items": items}
+                else:
+                    request_id = str(body.request_id)
+                    state, created = _message_history.archive.start(request_id, focus.title)
+                    if created:
+                        background.add_task(_message_history.sync, request_id, focus.title, auth, focus=focus)
+                    result = {"state": state, "request_id": request_id}
+        print("KAKAO_CURRENT_CHAT_ACTION", action, result["state"], flush=True)
+        return JSONResponse(result, headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError, message_history.sqlite3.Error) as exc:
+        print("KAKAO_CURRENT_CHAT_ACTION", body.action, "blocked", flush=True)
+        if isinstance(exc, message_history.HistoryError):
+            return _history_error(exc)
         return _named_chat_error(exc)
 
 

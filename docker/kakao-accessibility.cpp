@@ -651,6 +651,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 // provider defaults so unsupported is never mistaken for empty.
                 auto actual_value=accessible_value(e.get());
                 if(!actual_value) actual_value=msaa_read_at(c,r,false);
+                if(room && focus_is(e.get()) && actual_value) {
+                    for(const wchar_t *ch=actual_value.get(); *ch; ++ch) {
+                        if(!iswspace(*ch)) { flags|=131072; break; }
+                    }
+                }
                 if(actual_value) {
                     flags|=SysStringLen(actual_value.get())?1024:512;
                     const wchar_t *expected=room?expected_text:self_name;
@@ -906,6 +911,48 @@ static int login_operation(const Client &c,const wchar_t *mode) {
     return c.guard() && focus_is(target)?0:51;
 }
 
+// Open only the focused and selected item under a visible Kakao chat list.
+static int open_selected_chat(const Client &c) {
+    if(!chat_view(c)) return 34;
+    IUIAutomationElement *focused=nullptr;
+    if(FAILED(c.uia->GetFocusedElement(&focused)) || !focused) return 38;
+    Ptr<IUIAutomationElement> row(focused);
+    IUIAutomationTreeWalker *raw=nullptr;
+    if(FAILED(c.uia->get_ControlViewWalker(&raw)) || !raw) return 38;
+    Ptr<IUIAutomationTreeWalker> walker(raw);
+    RECT rect{};
+    if(!c.visible(row.get(),rect) || !focus_is(row.get())) return 38;
+    CONTROLTYPEID type=0;
+    if(FAILED(row->get_CurrentControlType(&type)) ||
+       (type!=UIA_ListItemControlTypeId && type!=UIA_DataItemControlTypeId)) return 38;
+    Ptr<IUIAutomationElement> list;
+    IUIAutomationElement *parent=nullptr;
+    if(FAILED(walker->GetParentElement(row.get(),&parent)) || !parent) return 38;
+    list.reset(parent);
+    RECT lr{};
+    if(!c.visible(list.get(),lr) || FAILED(list->get_CurrentControlType(&type)) ||
+       type!=UIA_ListControlTypeId || rect.top<lr.top || rect.bottom>lr.bottom ||
+       rect.left<lr.left || rect.right>lr.right ||
+       lr.left<c.bounds.left+48 || lr.top<c.bounds.top+60) return 38;
+    auto selected=pattern<IUIAutomationSelectionItemPattern>(row.get(),UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern);
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(row.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    BOOL is_selected=FALSE;
+    DWORD state=0;
+    if(selected) {
+        if(FAILED(selected->get_CurrentIsSelected(&is_selected)) || !is_selected) return 38;
+    } else if(!legacy || FAILED(legacy->get_CurrentState(&state)) || !(state&STATE_SYSTEM_SELECTED)) return 38;
+    auto action=pattern<IUIAutomationInvokePattern>(row.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+    if(!c.guard() || !focus_is(row.get())) return 38;
+    if(action) return SUCCEEDED(action->Invoke())?0:39;
+    if(!legacy) return 39;
+    BSTR label=nullptr;
+    if(FAILED(legacy->get_CurrentDefaultAction(&label))) return 39;
+    String default_action(label);
+    // Selection/highlight is not a room-open action.
+    if(!(same(default_action.get(),L"열기") || same(default_action.get(),L"Open"))) return 39;
+    return c.guard() && focus_is(row.get()) && SUCCEEDED(legacy->DoDefaultAction())?0:39;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
@@ -943,6 +990,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
         if(!requested || FAILED(p->SetValue(requested.get()))) return 37;
         return c.guard() && value(e.get(),name)?0:37;
     }
+    if(!wcscmp(mode,L"open_selected")) return open_selected_chat(c);
     if(!wcscmp(mode,L"open")) {
         if(!chat_view(c)) return 34;
         auto e=edit(c,false);
@@ -981,7 +1029,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if(!composer && !login_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
-        wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
+        wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};

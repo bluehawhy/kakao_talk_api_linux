@@ -1,0 +1,100 @@
+"""Independent operator actions scoped to the current native Kakao window."""
+from __future__ import annotations
+
+import time
+
+from app.closed_room_target import shell_identity
+from app.desktop_control import DesktopError, _run, desktop_transaction
+from app.hybrid_room import _crop, _rect, _same_pixels
+from app.internal_draft import DraftRejected, current_focus
+from app.named_chat import NamedChatError
+from app.web_steps import ChatSteps
+
+
+class CurrentChat:
+    def __init__(self, service):
+        self.service = service
+        self.hybrid = service.hybrid
+
+    def focus(self, authorize):
+        authorize()
+        try:
+            focus = current_focus()
+        except DraftRejected:
+            raise NamedChatError("not_a_chat_window") from None
+        self.hybrid._guard_room(focus, authorize)
+        return focus
+
+    def open_selected(self, authorize):
+        """Activate the focused, selected Kakao list row; do not search by name."""
+        with desktop_transaction(timeout=5):
+            authorize()
+            try:
+                xid = int(_run("xdotool", "getactivewindow", timeout=2))
+                shell = shell_identity(xid, focused=True)
+                authorize()
+                if shell_identity(xid, focused=True) != shell:
+                    raise NamedChatError("selected_chat_unverified")
+                _run("wine", "/opt/kakao/kakao-accessibility.exe", "open_selected", "채팅", timeout=8)
+            except (DesktopError, ValueError, OSError):
+                raise NamedChatError("selected_chat_unverified") from None
+            for _ in range(12):
+                authorize()
+                try:
+                    focus = current_focus()
+                    if (focus.window != xid and
+                            (focus.pid, focus.process_start) == (shell.pid, shell.process_start)):
+                        self.hybrid._guard_room(focus, authorize)
+                        return {"state": "opened"}
+                except DraftRejected:
+                    pass
+                time.sleep(.12)
+            raise NamedChatError("selected_chat_open_unconfirmed")
+
+    def draft(self, text, authorize):
+        ChatSteps.valid_text(text)
+        with desktop_transaction(timeout=5):
+            focus = self.focus(authorize)
+            before = self.hybrid.paste(focus, text, authorize=authorize)
+            self.hybrid.verify(focus, text, authorize=authorize, fallback=before)
+            return {"state": "draft_verified"}
+
+    def send(self, request_id, authorize):
+        """Dispatch once if the active native composer is proven nonempty.
+
+        The web does not transmit draft text here. Compare the native composer
+        before dispatch, and never treat a key event as delivery confirmation.
+        """
+        h = self.hybrid
+        ledger = self.service.ledger
+        with desktop_transaction(timeout=5):
+            authorize()
+            previous = ledger.read(request_id)
+            if previous is not None:
+                return {"state": self.service._visible(previous[1]), "delivery_verified": False}
+            focus = self.focus(authorize)
+            data, row, image = h._snapshot_room(focus, authorize, allow_equivalent=True)
+            if not row[10] & 1024 or row[10] & 512:
+                raise NamedChatError("current_draft_unverified")
+            h._click_composer(focus, data, row, image, authorize)
+            focused, live_row, live_image = h._snapshot_room(focus, authorize)
+            if (not live_row[10] & 131072 or live_row[1:6] != row[1:6] or
+                    focused["bounds"] != data["bounds"] or
+                    focused.get("native_geometry") != data.get("native_geometry") or
+                    not _same_pixels(image, live_image)):
+                raise NamedChatError("current_draft_unverified")
+            fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
+            ledger.begin(request_id, fingerprint)
+            ledger.change(request_id, "prepared", "dispatching")
+            try:
+                h._guard_composer_geometry(focus, data, authorize)
+                latest = _crop(h.desktop.screenshot_png(), data["bounds"]).crop(_rect(row))
+                if not _same_pixels(image, latest):
+                    raise NamedChatError("hybrid_frame_changed")
+                h._guard_composer_geometry(focus, data, authorize)
+                h.desktop.press("Return")
+            except (NamedChatError, DesktopError, OSError, ValueError):
+                ledger.change(request_id, "dispatching", "dispatch_unknown")
+                return {"state": "dispatch_unknown", "delivery_verified": False}
+            ledger.change(request_id, "dispatching", "dispatched_unconfirmed")
+            return {"state": "dispatched_unconfirmed", "delivery_verified": False}

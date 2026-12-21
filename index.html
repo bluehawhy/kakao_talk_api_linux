@@ -63,8 +63,6 @@
     .tools { padding: 16px; }
     #web-chat-send-form > .tools { box-shadow:none; margin:0 0 10px; border-radius:12px; background:#131925; }
     #web-chat-send-form h3 { margin:0 0 10px; font-size:16px; }
-    #web-chat-send-current { color:#e1edff; padding:9px 12px; border:1px solid #394765;
-      background:#202b41; border-radius:8px; overflow-wrap:anywhere; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
     .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
     .ocr-summary { color:#9aa6bd; font-size:13px; margin:12px 0; }
@@ -89,8 +87,7 @@
     .send-form { display:grid; grid-template-columns:minmax(160px,1fr) minmax(220px,2fr); gap:12px; margin-top:14px; align-items:end; }
     .send-field { display:grid; gap:6px; color:#cbd5e1; font-size:14px; }
     .send-field input { width:100%; min-width:0; }
-    .send-actions, .send-option, #web-chat-send-status-button { grid-column:1/-1; }
-    .send-option { color:#a8b1c7; font-size:13px; display:flex; align-items:center; gap:6px; }
+    #web-chat-send-status-button { grid-column:1/-1; }
     #web-chat-send-button { background:#e7c54c; border-color:#e7c54c; color:#1b2028; font-weight:700; min-width:84px; }
     #web-chat-send-button:enabled:hover { background:#f6d96f; }
     #web-chat-send-status-button { justify-self:start; }
@@ -125,21 +122,18 @@
     </section>
     <section class="card tools" aria-labelledby="web-chat-send-title">
       <h2 id="web-chat-send-title">카카오톡 채팅</h2>
-      <p class="ocr-summary" id="web-chat-send-current" aria-live="polite">현재 채팅방: 선택하지 않음</p>
+      <p class="ocr-summary">버튼을 누를 때마다 현재 카카오톡 화면을 확인해요. 정해진 실행 순서는 없어요.</p>
       <form id="web-chat-send-form">
         <section class="card tools" aria-labelledby="chat-open-title">
-          <h3 id="chat-open-title">1. 채팅방 열기</h3>
+          <h3 id="chat-open-title">채팅창 제어</h3>
           <div class="controls">
-            <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" disabled></label>
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
-            <button id="web-chat-send-attach" type="button" disabled>이미 열려 있는 채팅방 사용</button>
             <button id="web-chat-send-maximize" type="button" disabled>채팅창 최대화</button>
           </div>
-          <label class="send-option"><input id="web-chat-uia-only" type="checkbox"> 방 열기·보내기는 접근성만 검증 (OCR 금지)</label>
-          <p class="ocr-summary">방 이름은 여는 데만 써요. 새 채팅창을 열면 읽음으로 표시될 수 있어요.</p>
+          <p class="ocr-summary">카카오톡 목록에서 선택한 항목을 열어요. 창을 열면 읽음으로 표시될 수 있어요.</p>
         </section>
         <section class="card tools" aria-labelledby="chat-read-current-title">
-          <h3 id="chat-read-current-title">2. 말풍선 읽기</h3>
+          <h3 id="chat-read-current-title">말풍선 읽기</h3>
           <div class="controls">
             <button id="web-chat-send-read" type="button" disabled>열린 채팅방 말풍선 읽기</button>
             <button id="web-chat-send-archive" type="button" disabled>이 채팅방 저장 결과 보기</button>
@@ -148,14 +142,14 @@
           <ol id="web-chat-send-read-results" aria-label="열린 채팅방에서 읽어 저장한 받은 메시지"></ol>
         </section>
         <section class="card tools" aria-labelledby="chat-send-current-title">
-          <h3 id="chat-send-current-title">3. 채팅 보내기</h3>
+          <h3 id="chat-send-current-title">채팅 보내기</h3>
           <label class="send-field">열린 채팅방에 보낼 메시지 <input id="web-chat-send-text" maxlength="512" autocomplete="off" disabled></label>
           <div class="controls">
             <button id="web-chat-send-draft" type="button" disabled>메시지 입력</button>
             <button id="web-chat-send-button" type="button" disabled>전송 버튼 누르기</button>
             <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
           </div>
-          <p class="ocr-summary">확인한 채팅창에만 입력하고 보내요. 메시지 입력만으로는 전송되지 않아요.</p>
+          <p class="ocr-summary">입력과 전송은 별개예요. 전송은 현재 카카오톡 입력칸에 적힌 메시지를 보내며, 웹 입력란에 있는 문구를 자동으로 넣지 않아요.</p>
         </section>
       </form>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
@@ -1789,28 +1783,23 @@
     })();
     (() => {
       const el = (id) => document.getElementById("web-chat-send-" + id);
-      const form=el("form"),room=el("room"),body=el("text"),send=el("button"),
-        check=el("status-button"),line=el("status"),current=el("current"),
-        open=el("open"),attach=el("attach"),read=el("read"),archive=el("archive"),
-        draft=el("draft"),maximize=el("maximize"),readResults=el("read-results");
-      const strict=document.getElementById("web-chat-uia-only");
+      const form=el("form"),body=el("text"),send=el("button"),check=el("status-button"),
+        line=el("status"),readResults=el("read-results");
+      const buttons={open:el("open"),read:el("read"),archive:el("archive"),
+        draft:el("draft"),send,maximize:el("maximize")};
       const key="kakao-web-send-pending-v1";
-      function get(){try{return sessionStorage.getItem(key);}catch{return null;}}
-      let request=get(),busy=false,version=0,selection=null,drafted=false;
-      const remember=(id)=>{
+      let request=null,busy=false,version=0;
+      try{request=sessionStorage.getItem(key);}catch{}
+      function remember(id){
         request=id;try{if(id)sessionStorage.setItem(key,id);else sessionStorage.removeItem(key);}catch{}
-      };
-      function sync(){
-        const blocked=!token||busy||!!request;
-        room.disabled=open.disabled=attach.disabled=strict.disabled=blocked;
-        read.disabled=archive.disabled=maximize.disabled=blocked||!selection;
-        body.disabled=draft.disabled=blocked||!selection||drafted;
-        send.disabled=blocked||!selection||!drafted;
-        check.hidden=!request;check.disabled=!token||busy||!request;
-        current.textContent=selection?"현재 채팅방: "+selection.name:"현재 채팅방: 선택하지 않음";
       }
-      function clearRoom(){selection=null;drafted=false;readResults.replaceChildren();sync();}
-      function bind(name,ticket){selection={name,ticket};drafted=false;sync();}
+      function sync(){
+        for(const button of Object.values(buttons))button.disabled=!token||busy;
+        body.disabled=!token||busy;
+        // An unknown send outcome protects only Send, not the other actions.
+        send.disabled=send.disabled||!!request;
+        check.hidden=!request;check.disabled=!token||busy||!request;
+      }
       function renderArchive(items){
         readResults.replaceChildren();
         for(const item of items||[]){
@@ -1818,90 +1807,77 @@
         }
       }
       function confirmation(data){
-        if(["dispatched_unconfirmed","blocked"].includes(data.state))remember(null);
-        if(data.state==="dispatched_unconfirmed")body.value="";
+        if(["dispatched_unconfirmed","blocked","not_dispatched"].includes(data.state))remember(null);
         line.textContent=({
-          dispatched_unconfirmed:"전송 동작을 한 번 실행했어요. 수신 여부는 카카오톡에서 확인해 주세요.",
-          blocked:"채팅창이나 초안을 확인하지 못해 보내지 않았어요.",
-          dispatch_unknown:"전송 여부를 확인하지 못했어요. 중복 방지를 위해 다시 누르지 마세요.",
-          not_dispatched:"아직 전송 완료가 확인되지 않았어요."
+          dispatched_unconfirmed:"현재 입력칸의 전송 동작을 한 번 실행했어요. 수신 여부는 카카오톡에서 확인해 주세요.",
+          blocked:"확인할 수 없어 보내지 않았어요.",
+          dispatch_unknown:"전송 여부가 불확실해요. 카카오톡에서 먼저 확인하고, 반복 전송하지 마세요.",
+          not_dispatched:"전송이 실행되지 않았어요."
         })[data.state]||"전송 결과를 확인하지 못했어요.";
       }
       window.addEventListener("kakao-chat-session",()=>{
-        version++;busy=false;room.value=body.value="";line.textContent="";clearRoom();
+        version++;busy=false;body.value="";line.textContent="";readResults.replaceChildren();sync();
       });
       form.addEventListener("submit",event=>event.preventDefault());
-      const step=payload=>api("/v1/desktop/chat-send/step",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      const step=payload=>api("/v1/desktop/chat-send/current-action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
       const delay=ms=>new Promise(r=>setTimeout(r,ms));
       async function chatStep(action){
-        if(!token||busy||request)return;
-        const selecting=action==="open"||action==="attach";
-        const name=room.value, text=body.value;
-        if(action==="open"&&(!name||name.trim()!==name)){line.textContent="열 채팅방 이름을 입력하세요.";return;}
-        if(!selecting&&!selection)return;
-        if(action==="send"&&!drafted||action==="draft"&&drafted)return;
-        if(["draft","send"].includes(action)&&!text.trim()){line.textContent="메시지를 입력하세요.";return;}
-        const id=action==="send"?selection.id:["read","draft"].includes(action)?crypto.randomUUID():null;
-        const payload=action==="open"?{action,name,uia_only:strict.checked}:
-          action==="attach"?{action,uia_only:strict.checked}:
-          action==="read"?{action,ticket:selection.ticket,request_id:id,confirm_read:true}:
-          action==="maximize"||action==="archive"?{action,ticket:selection.ticket}:
-          {action,ticket:selection.ticket,request_id:id,text};
-        if(selecting)clearRoom();
-        if(action==="send")remember(id);
+        if(!token||busy||(action==="send"&&request))return;
+        const text=body.value;
+        if(action==="draft"&&!text.trim()){line.textContent="웹 입력란에 메시지를 적어 주세요.";return;}
+        const payload={action};
+        if(action==="draft")payload.text=text;
+        if(action==="read"||action==="send")payload.request_id=crypto.randomUUID();
+        if(action==="send")remember(payload.request_id);
+        readResults.replaceChildren();
         busy=true;const attempt=++version;sync();
-        line.textContent=({open:"정확한 채팅방을 여는 중…",attach:"현재 앞에 있는 채팅창 확인 중…",
-          read:"열린 채팅방에서 말풍선 읽는 중…",archive:"이 채팅방의 저장 결과를 확인하는 중…",
-          maximize:"열린 채팅창을 최대화하는 중…",draft:"열린 채팅창에 메시지 입력 중…",send:"확인한 초안을 전송하는 중…"})[action];
+        line.textContent=({open:"카카오톡에서 선택한 채팅방 확인 중…",
+          read:"열린 채팅방에서 말풍선 읽는 중…",archive:"현재 채팅방의 저장 결과 확인 중…",
+          maximize:"현재 카카오톡 창 최대화 중…",draft:"현재 채팅창에 메시지 입력 중…",send:"현재 입력칸의 메시지 확인 중…"})[action];
         try{
           const data=await step(payload);
           if(attempt!==version)return;
-          if(selecting&&data.state==="opened"&&data.ticket&&data.room_name){
-            bind(data.room_name,data.ticket);
-            line.textContent="이 채팅방에서만 읽기와 보내기가 동작해요.";
+          if(action==="open"&&data.state==="opened"){
+            line.textContent="선택한 채팅방을 열었어요.";
           }else if(action==="maximize"){
-            line.textContent=data.state==="maximized"?"이 채팅창을 최대화했어요.":
-              data.state==="already_maximized"?"이 채팅창은 이미 최대화됐어요.":"최대화 여부를 확인하지 못했어요.";
+            line.textContent=data.state==="maximized"?"카카오톡 창을 최대화했어요.":
+              data.state==="already_maximized"?"카카오톡 창이 이미 최대화돼 있어요.":"최대화 여부를 확인하지 못했어요.";
           }else if(action==="archive"&&data.state==="archive"){
-            renderArchive(data.items);line.textContent="이 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
-          }else if(action==="draft"&&data.state==="draft_verified"&&data.ticket){
-            selection={...selection,ticket:data.ticket,id};drafted=true;
-            line.textContent="열린 채팅방에 메시지가 입력됐어요. 아직 보내지 않았어요.";
+            renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
+          }else if(action==="draft"&&data.state==="draft_verified"){
+            body.value="";line.textContent="현재 채팅창에 메시지를 입력했어요. 아직 보내지 않았어요.";
           }else if(action==="send"){
-            if(data.room_ticket&&data.room_name)bind(data.room_name,data.room_ticket);
-            else clearRoom();
             confirmation(data);
           }else if(action==="read"){
             for(let i=0;i<120;i++){
-              const result=await api("/v1/desktop/chat-history/"+encodeURIComponent(id));
+              const result=await api("/v1/desktop/chat-history/"+encodeURIComponent(payload.request_id));
               if(attempt!==version)return;
               if(result.state==="running"){await delay(1000);continue;}
-              if(result.state!=="complete"){
-                line.textContent="받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").";return;
-              }
-              const saved=await step({action:"archive",ticket:selection.ticket});
-              if(attempt!==version)return;
-              renderArchive(saved.items);line.textContent="말풍선 읽기 완료 · 새로 저장 "+(result.saved||0)+"개";
+              line.textContent=result.state==="complete"?"말풍선 읽기 완료 · 새로 저장 "+(result.saved||0)+"개":
+                "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").";
               return;
             }
-            line.textContent="말풍선 읽기가 진행 중이에요. 잠시 후 이 채팅방의 저장 결과를 확인해 주세요.";
+            line.textContent="말풍선 읽기가 진행 중이에요. 잠시 후 저장 결과를 확인해 주세요.";
           }else{line.textContent="결과를 확인하지 못했어요.";}
         }catch(error){
           if(attempt!==version)return;
           if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
-          if(["draft","send"].includes(action)||["stage_expired_or_changed","hybrid_window_unverified","maximize_target_changed"].includes(error.code))clearRoom();
-          line.textContent=({
-            stage_expired_or_changed:"열린 창을 다시 확인해 주세요. 다른 채팅방에 실행하지 않았어요.",
-            hybrid_window_unverified:"확인했던 채팅창이 앞에 있지 않아요. 다시 선택해 주세요.",
-            not_a_chat_window:"카카오톡의 대화창을 먼저 열어 주세요.",
-            open_chat_unverified:"맨 앞에 있는 카카오톡 대화창을 확인하지 못했어요."
-          })[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":
-            "단계를 완료하지 못했어요 ("+(error.code||"미확인")+").");
+          const blocked={
+            selected_chat_unverified:"카카오톡 목록에서 선택된 채팅방을 확인하지 못했어요. 목록에서 항목을 선택해 주세요.",
+            selected_chat_open_unconfirmed:"선택한 채팅방이 열렸는지 확인하지 못했어요.",
+            hybrid_window_unverified:"앞에 있는 카카오톡 채팅창을 확인하지 못했어요.",
+            not_a_chat_window:"카카오톡에 열린 대화창이 없어요.",
+            current_draft_unverified:"현재 대화창 입력칸의 메시지를 확인하지 못했어요. 보내지 않았어요.",
+            hybrid_composer_unverified:"현재 대화창의 입력칸을 확인하지 못했어요.",
+            hybrid_composer_not_empty:"현재 입력칸에 이미 메시지가 있어요. 덮어쓰지 않았어요.",
+            maximize_unconfirmed:"최대화됐는지 확인하지 못했어요."
+          };
+          if(action==="send"&&blocked[error.code])remember(null);
+          line.textContent=blocked[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":
+            "동작을 완료하지 못했어요 ("+(error.code||"미확인")+").");
         }finally{if(attempt===version){busy=false;sync();}}
       }
-      for(const [button,action] of [[open,"open"],[attach,"attach"],[read,"read"],[archive,"archive"],[draft,"draft"],[send,"send"],[maximize,"maximize"]]){
-        button.addEventListener("click",()=>chatStep(action));
-      }
+      for(const [action,button] of Object.entries(buttons))button.addEventListener("click",()=>chatStep(action));
       check.addEventListener("click",async()=>{
         if(!token||busy||!request)return;
         busy=true;sync();const attempt=++version;

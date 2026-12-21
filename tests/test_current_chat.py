@@ -1,0 +1,65 @@
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+from app.current_chat import CurrentChat
+from app.internal_draft import Focus
+from app.named_chat import NamedChatError
+
+
+class CurrentChatTests(TestCase):
+    def setUp(self):
+        self.auth = Mock()
+        self.service = Mock()
+        self.service.ledger.read.return_value = None
+        self.h = self.service.hybrid
+        self.focus = Focus(10, 10, "synthetic room", 20, "start")
+        self.image = Image.new("RGB", (8, 8), "white")
+        self.data = {"bounds": (0, 0, 8, 8), "native_geometry": (0, 0, 8, 8)}
+        self.row = [1, 0, 0, 8, 8, 50004, 0, 0, 0, 0, 1024 | 131072]
+        self.h._snapshot_room.return_value = self.data, self.row, self.image
+        self.h.desktop.screenshot_png.return_value = b"test"
+        self.current = CurrentChat(self.service)
+        for name, args in [("desktop_transaction", {"return_value": nullcontext()}),
+                           ("current_focus", {"return_value": self.focus}),
+                           ("_crop", {"return_value": self.image})]:
+            context = patch("app.current_chat." + name, **args)
+            context.start()
+            self.addCleanup(context.stop)
+
+    def test_send_without_prior_web_draft_does_not_paste_or_replay(self):
+        # 목적/방법: 네이티브 초안을 단독 전송하고 같은 요청 ID면 키를 다시 누르지 않는다.
+        self.assertEqual(self.current.send("id", self.auth)["state"], "dispatched_unconfirmed")
+        self.service.ledger.read.return_value = ("hash", "dispatched_unconfirmed")
+        self.service._visible.side_effect = lambda state: state
+        self.current.send("id", self.auth)
+        self.h.desktop.press.assert_called_once_with("Return")
+        self.h.paste.assert_not_called()
+
+    def test_focus_is_required_after_click(self):
+        # 목적/방법: 값이 있어도 컴포저 포커스가 입증되지 않으면 실제 전송은 실행하지 않는다.
+        self.row[10] = 1024
+        with self.assertRaisesRegex(NamedChatError, "current_draft_unverified"):
+            self.current.send("id", self.auth)
+        self.h.desktop.press.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_draft_does_not_send_or_use_ledger(self):
+        # 목적/방법: 초안 버튼만 눌러도 입력을 검증하지만 전송 준비·키 입력은 하지 않는다.
+        self.assertEqual(self.current.draft("검사", self.auth), {"state": "draft_verified"})
+        self.h.paste.assert_called_once_with(self.focus, "검사", authorize=self.auth)
+        self.h.verify.assert_called_once()
+        self.h.desktop.press.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_open_selected_makes_no_named_search(self):
+        # 목적/방법: UIA 선택 항목 동작을 호출하고 같은 Kakao 프로세스에서 새 창이 열린 경우만 성공한다.
+        with patch("app.current_chat._run", side_effect=[b"5", b""]) as run, patch(
+            "app.current_chat.shell_identity",
+            return_value=SimpleNamespace(pid=20, process_start="start"),
+        ):
+            self.assertEqual(self.current.open_selected(self.auth), {"state": "opened"})
+        self.assertEqual(run.call_args.args[-2:], ("open_selected", "채팅"))

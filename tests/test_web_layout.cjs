@@ -14,8 +14,8 @@ function hasId(text, id) { assert.ok(text.includes('id="'+id+'"'), id); }
 test("main send and notice remain outside collapsible tools", () => {
   // 목적/방법: 서버 연결·일반 전송·단계별 전송·알림 조회를 기본 화면에서 이용할 수 있는지 확인한다.
   const head = markup.slice(0, markup.indexOf('id="screen-panel"'));
-  for (const id of ["viewer-login-form","web-chat-send-room","web-chat-send-text","web-chat-send-button",
-    "web-chat-send-attach","web-chat-send-archive","web-chat-send-status","notice-archive-refresh"]) hasId(head,id);
+  for (const id of ["viewer-login-form","web-chat-send-text","web-chat-send-button",
+    "web-chat-send-open","web-chat-send-archive","web-chat-send-status","notice-archive-refresh"]) hasId(head,id);
   assert.ok(head.indexOf('id="web-chat-send-form"') < head.indexOf('id="notice-archive"'));
   assert.doesNotMatch(html, /notice-archive-probe|notification-previews\/probe|알림 감지 테스트/);
   hasId(head,"notice-archive-refresh");
