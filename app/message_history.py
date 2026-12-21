@@ -29,6 +29,7 @@ from app.desktop_control import DesktopCommandError, DesktopError, DesktopLockTi
 from app.hybrid_room import HybridRoom
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
+from app.visual_composer import _boundary
 from app.operation_log import Step, Event, Outcome, Phase, conclude, emit, phase, traced
 
 MAX_PAGES = 16
@@ -273,6 +274,31 @@ def history_region(data,composer):
     return rect
 
 
+
+def visual_history_region(geometry,first,second):
+    """Read-only fallback when Wine does not expose a usable composer Edit."""
+    x,y,w,h=geometry
+    top=max(72,min(112,int(h*.13)))
+    edges=[]
+    for frame in (first,second):
+        if frame.size!=(w,h):
+            raise HistoryError("history_region_unverified")
+        edge=_boundary(frame)
+        if edge is None or edge-5-top<80:
+            raise HistoryError("history_region_unverified")
+        # Verify that the band actually follows Kakao's blue-gray chat pane,
+        # not a similarly placed light strip in a dialog or another view.
+        points=[frame.getpixel((cx,edge-d)) for cx in (w//4,w//2,w*3//4)
+                for d in (4,8,12,16,20,24)]
+        blue=sum(b>r+10 and g>=r+3 and 90<=r<=215 for r,g,b in points)
+        if blue<12:
+            raise HistoryError("history_region_unverified")
+        edges.append(edge)
+    if edges[0]!=edges[1]:
+        raise HistoryError("history_region_unverified")
+    return x+2,y+top,x+w-2,y+edges[0]-5
+
+
 class Reader:
     def __init__(self,hybrid=None):
         self.hybrid=hybrid or HybridRoom()
@@ -297,8 +323,8 @@ class Reader:
                         raise
                     focus=self.hybrid.open(room,authorize=authorize)
             with phase(Phase.HISTORY_REGION):
-                data,composer,_=self.hybrid._snapshot_room(focus,authorize,allow_equivalent=True)
-                rect=history_region(data,composer)
+                data,composer,_=self.hybrid._snapshot_room(
+                    focus,authorize,allow_equivalent=True,allow_missing_composer=True)
             x,y,w,h=data["native_geometry"]
             shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,w,h)
             def guard():
@@ -307,9 +333,29 @@ class Reader:
                 self.hybrid._guard_room(focus,authorize)
                 if _geometry(shell)!=(x,y,w,h):
                     raise HistoryError("history_window_changed")
+            with phase(Phase.HISTORY_REGION):
+                if composer is not None:
+                    rect=history_region(data,composer)
+                else:
+                    guard()
+                    first=_crop(self.desktop.screenshot_png(),(x,y,w,h))
+                    guard()
+                    time.sleep(.12)
+                    second=_crop(self.desktop.screenshot_png(),(x,y,w,h))
+                    guard()
+                    rect=visual_history_region((x,y,w,h),first,second)
+                    print("KAKAO_HISTORY region visual_boundary",flush=True)
+
             def capture():
                 guard()
-                crop=_crop(self.desktop.screenshot_png(),(rect[0],rect[1],rect[2]-rect[0],rect[3]-rect[1]))
+                png=self.desktop.screenshot_png()
+                if composer is None:
+                    frame=_crop(png,(x,y,w,h))
+                    if _boundary(frame)!=rect[3]-y+5:
+                        raise HistoryError("history_region_unverified")
+                    crop=frame.crop((rect[0]-x,rect[1]-y,rect[2]-x,rect[3]-y))
+                else:
+                    crop=_crop(png,(rect[0],rect[1],rect[2]-rect[0],rect[3]-rect[1]))
                 guard()
                 return crop
             def scroll(direction,steps):

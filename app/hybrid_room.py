@@ -593,7 +593,7 @@ class HybridRoom:
             _reject("hybrid_window_unverified")
         assert_unique_room(focus.title,focus)
 
-    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False,allow_rebind=False):
+    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False,allow_rebind=False,allow_missing_composer=False):
         self._guard_room(focus,authorize)
         geo=self.desktop.window_geometry(focus.window)
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
@@ -694,6 +694,13 @@ class HybridRoom:
             if all(r[10]&16384 for r in rows):
                 row[10]|=16384
             print("KAKAO_HYBRID composer_equivalent_region",len(rows),flush=True)
+        elif allow_missing_composer and not rows and expected_text is None:
+            # History needs a verified window, not permission to focus an editor.
+            # Never expose this path to an input, verification or send request.
+            self._guard_room(focus,authorize)
+            if _geometry(shell)!=g1:
+                _reject("hybrid_window_unverified")
+            return data,None,None
         else:
             print("KAKAO_HYBRID composer_rejected","ambiguous" if rows else "missing",flush=True)
             _reject("hybrid_composer_unverified")

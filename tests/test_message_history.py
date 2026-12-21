@@ -91,6 +91,44 @@ class SelectionTests(unittest.TestCase):
 
 
 class ReaderTests(unittest.TestCase):
+    def test_missing_composer_uses_stable_read_only_visual_boundary(self):
+        # Verify a visible outgoing bubble can be scanned without an Edit;
+        # an own-room outgoing-only fixture must save no received messages.
+        geometry=(43,72,400,640)
+        frame=Image.new("RGB",(443,712),"#888888")
+        draw=ImageDraw.Draw(frame)
+        draw.rectangle((43,72,442,591),fill="#b4c8d8")
+        draw.rectangle((43,592,442,711),fill="white")
+        draw.rounded_rectangle((240,330,410,366),radius=6,fill="#ffeb37")
+        buf=BytesIO(); frame.save(buf,format="PNG")
+        desktop=Mock()
+        desktop.screenshot_png.return_value=buf.getvalue()
+        hybrid=Mock(desktop=desktop)
+        hybrid._snapshot_room.return_value=({"native_geometry":geometry},None,None)
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="테스트방")
+        with patch.object(h,"_geometry",return_value=geometry),\
+             patch.object(h,"_pointer_path",return_value=((243,371),(42,))),\
+             patch.object(h,"_run"),patch.object(h.time,"sleep"),\
+             patch.object(h,"decode_received") as decode:
+            self.assertEqual(h.Reader(hybrid).scan(focus.title,[],[],lambda:None,None,focus=focus),("initial",[]))
+        decode.assert_not_called()
+        desktop.click.assert_not_called()
+        desktop.press.assert_not_called()
+
+    def test_visual_region_rejects_non_chat_and_moving_boundary(self):
+        # Reject a similarly placed white band on a non-chat background,
+        # and keep the archive unchanged when the editor moves between frames.
+        def frame(edge,bg):
+            img=Image.new("RGB",(400,640),bg)
+            ImageDraw.Draw(img).rectangle((0,edge,399,639),fill="white")
+            return img
+        good=frame(520,"#b4c8d8")
+        coordinates=(43,72,400,640)
+        self.assertEqual(h.visual_history_region(coordinates,good,good),(45,155,441,587))
+        for bad in (frame(529,"#b4c8d8"),frame(520,"#808080"),Image.new("RGB",(400,640),"white")):
+            with self.subTest(bad=bad),self.assertRaisesRegex(h.HistoryError,"history_region_unverified"):
+                h.visual_history_region(coordinates,good,bad)
+
     def test_real_desktop_lock_serializes_send_and_read(self):
         # 목적/방법: 실제 데스크톱 잠금을 다른 스레드에서 점유한 동안 수신 작업이 인증/창 열기 단계에 진입하지 못하고,
         # 해제된 뒤 이어지는지 검증한다. 실제 카카오톡 UI는 열지 않는다.
