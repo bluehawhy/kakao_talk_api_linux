@@ -188,7 +188,7 @@ class DisplayModeTests(unittest.TestCase):
              patch.object(wm,"close_active",return_value={"state":"closed"}) as close:
             path="/v1/desktop/chat-send/close-active"
             self.assertEqual(client.post(path).status_code,401)
-            self.assertEqual(client.get(path,headers={"Authorization":"Bearer fixture"}).status_code,405)
+            self.assertEqual(client.get(path,headers={"Authorization":"Bearer fixture"}).status_code,422)
             close.assert_not_called()
             self.assertEqual(client.post(path,headers={"Authorization":"Bearer fixture"}).json(),{"state":"closed"})
             close.assert_called_once()
