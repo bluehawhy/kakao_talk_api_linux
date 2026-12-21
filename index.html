@@ -145,6 +145,10 @@
         </section>
         <section class="card tools" aria-labelledby="chat-send-current-title">
           <h3 id="chat-send-current-title">채팅 보내기</h3>
+          <div class="controls">
+            <p id="web-active-chat-room" class="ocr-summary" role="status" aria-live="polite">화면을 연결하면 현재 채팅방을 확인해요.</p>
+            <button id="web-active-chat-check" type="button" disabled>열린 채팅방 확인</button>
+          </div>
           <label class="send-field">열린 채팅방에 보낼 메시지 <input id="web-chat-send-text" maxlength="512" autocomplete="off" disabled></label>
           <div class="controls">
             <button id="web-chat-send-draft" type="button" disabled>메시지 입력</button>
@@ -1806,6 +1810,41 @@
         }
       });
       reset();
+    })();
+    (() => {
+      const name=document.getElementById("web-active-chat-room");
+      const button=document.getElementById("web-active-chat-check");
+      let revision=0,busy=false;
+      function show(text){if(name.textContent!==text)name.textContent=text;}
+      async function refresh(manual=false){
+        if(busy||!token||(!manual&&document.hidden))return;
+        busy=true;button.disabled=true;
+        const attempt=++revision;
+        try{
+          const room=await api("/v1/desktop/chat-send/current-room");
+          if(attempt!==revision)return;
+          if(room.state==="open"&&typeof room.room_name==="string"&&room.room_name){
+            show("현재 열린 채팅방: "+room.room_name);
+          }else if(room.state==="none"){
+            show("현재 열린 채팅방이 없어요.");
+          }else{
+            show("현재 채팅방을 확인하지 못했어요.");
+          }
+        }catch(error){
+          if(attempt!==revision)return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          show(error.code==="desktop_blocked"?"화면 작업 중이라 현재 채팅방 확인을 기다리고 있어요.":"현재 채팅방을 확인하지 못했어요.");
+        }finally{if(attempt===revision){busy=false;button.disabled=!token;}}
+      }
+      window.addEventListener("kakao-chat-session",()=>{
+        revision++;busy=false;button.disabled=!token;
+        show(token?"현재 채팅방 확인 중…":"화면을 연결하면 현재 채팅방을 확인해요.");
+        if(token)refresh();
+      });
+      window.addEventListener("kakao-chat-window-changed",()=>refresh());
+      document.addEventListener("visibilitychange",()=>refresh());
+      button.addEventListener("click",()=>refresh(true));
+      setInterval(()=>refresh(),5000);
     })();
     (() => {
       const el = (id) => document.getElementById("web-chat-send-" + id);

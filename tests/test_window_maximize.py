@@ -85,6 +85,8 @@ class DisplayModeTests(unittest.TestCase):
         self.run = self.enterContext(patch.object(wm, "_run"))
         self.axes = self.enterContext(patch.object(wm, "_window_axes"))
         self.geometry = self.enterContext(patch.object(wm, "_covers_workarea", return_value=None))
+        self.native = self.enterContext(patch.object(wm, "_measure_geometry", return_value=None))
+        self.atoms = self.enterContext(patch.object(wm, "_window_atoms", return_value=frozenset()))
         self.enterContext(patch.object(wm.time, "sleep"))
 
     def test_observation_and_existing_desired_state_do_not_resize(self):
@@ -114,6 +116,39 @@ class DisplayModeTests(unittest.TestCase):
         with self.assertRaisesRegex(NamedChatError,"maximize_target_changed"):
             wm.display_mode(self.auth,"maximize")
         self.run.assert_not_called()
+
+    def test_geometry_only_restore_reduces_real_size_and_keeps_prior_bounds(self):
+        full = wm.Geometry((0, 0, 1280, 800),(0, 0, 1280, 800),(1280, 800))
+        normal = wm.Geometry(full.area,(100, 100, 604, 724),(500, 600))
+        self.enterContext(patch.object(wm, "_RESTORE_BOUNDS", wm.OrderedDict({self.target:normal})))
+        self.axes.return_value = frozenset()
+        self.native.return_value = full
+        self.geometry.side_effect = lambda _: self.native.return_value.covers()
+        def run(*args, **kwargs):
+            if "-e" in args:
+                self.native.return_value = normal
+        self.run.side_effect = run
+        self.assertEqual(wm.display_mode(self.auth, "restore"), {"state":"changed","mode":"normal"})
+        self.assertEqual(self.run.call_args_list,[
+            call("wmctrl","-i","-r","0x11","-b","remove,maximized_vert,maximized_horz",timeout=2),
+            call("wmctrl","-i","-r","0x11","-e","0,100,100,500,600",timeout=2),
+        ])
+
+    def test_ignoring_real_resize_reports_failed_and_preserves_maximized_label(self):
+        full = wm.Geometry((0, 0, 1280, 800),(0, 0, 1280, 800),(1280, 800))
+        self.enterContext(patch.object(wm,"_RESTORE_BOUNDS",wm.OrderedDict()))
+        self.axes.return_value = frozenset()
+        self.native.return_value = full
+        self.geometry.return_value = True
+        self.assertEqual(wm.display_mode(self.auth, "restore"), {
+            "state":"blocked","mode":"maximized","reason":"window_restore_not_applied"})
+        self.assertEqual(self.run.call_args_list[-1],
+            call("wmctrl","-i","-r","0x11","-e","0,213,100,853,600",timeout=2))
+
+    def test_translate_without_reducing_window_is_not_restore(self):
+        initial = wm.Geometry((0, 0, 1280, 800),(0, 0, 1280, 800),(1280, 800))
+        moved = wm.Geometry(initial.area,(20, 20, 1300, 820),initial.client_size)
+        self.assertFalse(wm._shrunk(initial,moved))
 
     def test_window_mode_routes_and_name_scope(self):
         client = TestClient(main.app)

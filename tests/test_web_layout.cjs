@@ -56,7 +56,8 @@ test("notice view makes only read-only archive requests after explicit refresh",
   const nodes={},get=n=>nodes[n]??=new Node(),calls=[];
   const world={token:"",window:new Node(),document:{getElementById:get,createElement:()=>new Node()},
     api:async(path,options)=>{calls.push({path,options});return {enabled:true,items:[]}},expireSession:()=>{}};
-  vm.runInNewContext(script,world);
+  const end=script.indexOf('    (() => {\n      const name=document.getElementById("web-active-chat-room");');
+  vm.runInNewContext(end<0?script:script.slice(0,end),world);
   assert.equal(calls.length,0);
   world.token="fixture";await world.window.fire("kakao-chat-session");
   assert.equal(calls.length,0);

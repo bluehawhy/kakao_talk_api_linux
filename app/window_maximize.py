@@ -1,4 +1,5 @@
 """Maximize only a verified foreground Kakao window via Openbox's EWMH API."""
+from collections import OrderedDict
 from dataclasses import dataclass
 import time
 import re
@@ -15,6 +16,21 @@ class Window:
     pid: int
     started: str
     title: str
+
+
+@dataclass(frozen=True)
+class Geometry:
+    area: tuple[int, int, int, int]
+    outer: tuple[int, int, int, int]
+    client_size: tuple[int, int]
+
+    def covers(self):
+        x, y, w, h = self.area
+        return all(abs(a - b) <= 3 for a, b in zip(self.outer, (x, y, x + w, y + h)))
+
+
+# Bounded, process-local, keyed to the verified native window identity.
+_RESTORE_BOUNDS = OrderedDict()
 
 
 def foreground_kakao():
@@ -72,7 +88,7 @@ def maximize(approve, *, expected=None):
         raise NamedChatError("maximize_unconfirmed")
 
 
-def _window_axes(xid):
+def _window_atoms(xid):
     """Distinguish normal/partial/full maximize from an unreadable X11 state."""
     raw = _run("xprop", "-notype", "-id", hex(xid), "_NET_WM_STATE", timeout=2)
     line = raw.decode("ascii", errors="replace").strip()
@@ -81,7 +97,11 @@ def _window_axes(xid):
     prefix, sep, value = line.partition("=")
     if not sep or prefix.strip() != "_NET_WM_STATE":
         raise NamedChatError("window_state_unverified")
-    atoms = {a.strip() for a in value.split(",")}
+    return frozenset(a.strip() for a in value.split(",") if a.strip())
+
+
+def _window_axes(xid):
+    atoms = _window_atoms(xid)
     return frozenset(a for a in ("vert", "horz") if "_NET_WM_STATE_MAXIMIZED_" + a.upper() in atoms)
 
 
@@ -95,8 +115,8 @@ def _integers(raw, name):
         return ()
 
 
-def _covers_workarea(xid):
-    """Return True/False for a measured frame, or None if geometry is unavailable."""
+def _measure_geometry(xid):
+    """Return the current desktop work area and visible native frame."""
     # The project runs one Xvfb screen. EWMH workarea accounts for desktop panels.
     root = _run("xprop", "-root", "-notype", "_NET_CURRENT_DESKTOP", "_NET_WORKAREA",
                 timeout=1.5).decode("ascii", errors="replace").splitlines()
@@ -124,10 +144,12 @@ def _covers_workarea(xid):
     else:
         left = right = top = bottom = 0
     outer = (x - left, y - top, x + w + right, y + h + bottom)
-    area = (ax, ay, ax + aw, ay + ah)
-    # Exactly matching all four edges (within a small rounding margin) is
-    # required; width alone, area percentage or a half-tiled window isn't enough.
-    return all(abs(edge - expected) <= 3 for edge, expected in zip(outer, area))
+    return Geometry((ax, ay, aw, ah), outer, (w, h))
+
+
+def _covers_workarea(xid):
+    geometry = _measure_geometry(xid)
+    return None if geometry is None else geometry.covers()
 
 
 def _effective_axes(xid):
@@ -150,6 +172,92 @@ def _effective_axes(xid):
     raise NamedChatError("window_state_unverified")
 
 
+def _remember_normal(target, geometry):
+    if geometry is None or geometry.covers():
+        return
+    ax, ay, aw, ah = geometry.area
+    l, t, r, b = geometry.outer
+    if ax <= l < r <= ax + aw and ay <= t < b <= ay + ah:
+        _RESTORE_BOUNDS[target] = geometry
+        _RESTORE_BOUNDS.move_to_end(target)
+        if len(_RESTORE_BOUNDS) > 32:
+            _RESTORE_BOUNDS.popitem(last=False)
+
+
+def _safe_geometry(xid):
+    try:
+        return _measure_geometry(xid)
+    except (DesktopError, OSError):
+        return None
+
+
+def _shrunk(initial, changed):
+    if changed is None or changed.area != initial.area or changed.covers():
+        return False
+    l, t, r, b = initial.outer
+    cl, ct, cr, cb = changed.outer
+    return r - l - (cr - cl) >= 16 or b - t - (cb - ct) >= 16
+
+
+def _resize_for_restore(target, guard, observe):
+    """Restore real dimensions when clearing maximize atoms didn't move the window."""
+    guard()
+    initial = _safe_geometry(target.xid)
+    guard()
+    if initial is None or not initial.covers():
+        return False
+
+    # Native fullscreen suppresses normal resize requests. Clear it only
+    # when the window manager explicitly reports that state.
+    try:
+        if "_NET_WM_STATE_FULLSCREEN" in _window_atoms(target.xid):
+            guard()
+            _run("wmctrl", "-i", "-r", hex(target.xid), "-b", "remove,fullscreen", timeout=2)
+            for _ in range(6):
+                if not observe():
+                    changed = _safe_geometry(target.xid)
+                    guard()
+                    if _shrunk(initial, changed):
+                        return True
+                time.sleep(.1)
+    except (DesktopError, OSError):
+        pass
+    except NamedChatError as exc:
+        if exc.code != "window_state_unverified":
+            raise
+
+    # Before the one resize, re-check the precise window and work area.
+    guard()
+    current = _safe_geometry(target.xid)
+    guard()
+    if current is None or current.area != initial.area or not current.covers():
+        return False
+    old = _RESTORE_BOUNDS.get(target)
+    if old is not None and old.area == current.area:
+        left, top, _, _ = old.outer
+        width, height = old.client_size
+    else:
+        x, y, w, h = current.area
+        left, top, width, height = x + w // 6, y + h // 8, w * 2 // 3, h * 3 // 4
+    guard()
+    try:
+        _run("wmctrl", "-i", "-r", hex(target.xid), "-e",
+             f"0,{left},{top},{width},{height}", timeout=2)
+    except (DesktopError, OSError):
+        return False
+    for _ in range(10):
+        if not observe():
+            changed = _safe_geometry(target.xid)
+            guard()
+            if _shrunk(initial, changed):
+                _remember_normal(target, changed)
+                print("KAKAO_WINDOW_MODE restored_by_geometry", flush=True)
+                return True
+        time.sleep(.1)
+    return False
+
+
+
 def display_mode(approve, action=None):
     """Read or set the foreground Kakao window's real two-axis maximize state."""
     with desktop_transaction(timeout=5):
@@ -157,14 +265,16 @@ def display_mode(approve, action=None):
         target = foreground_kakao()
         logged_geometry = False
 
-        def observe():
-            nonlocal logged_geometry
+        def guard():
             approve()
             if foreground_kakao() != target:
                 raise NamedChatError("maximize_target_changed")
+
+        def observe():
+            nonlocal logged_geometry
+            guard()
             axes, evidence = _effective_axes(target.xid)
-            if foreground_kakao() != target:
-                raise NamedChatError("maximize_target_changed")
+            guard()
             if evidence == "window_geometry" and len(axes) == 2 and not logged_geometry:
                 print("KAKAO_WINDOW_MODE verified_by_workarea", flush=True)
                 logged_geometry = True
@@ -180,9 +290,12 @@ def display_mode(approve, action=None):
         wanted = frozenset({"vert", "horz"}) if action == "maximize" else frozenset()
         if before == wanted:
             return result("unchanged", before)
-        approve()
-        if foreground_kakao() != target:
-            raise NamedChatError("maximize_target_changed")
+        if action == "maximize" and not before:
+            normal = _safe_geometry(target.xid)
+            guard()
+            _remember_normal(target, normal)
+        baseline = _safe_geometry(target.xid) if action == "restore" else None
+        guard()
         operator = "add" if action == "maximize" else "remove"
         command_failed = False
         try:
@@ -194,8 +307,17 @@ def display_mode(approve, action=None):
         for _ in range(10):
             after = observe()
             if after == wanted:
-                return result("changed", after)
+                if baseline is None or not baseline.covers():
+                    return result("changed", after)
+                smaller = _safe_geometry(target.xid)
+                guard()
+                if _shrunk(baseline, smaller):
+                    return result("changed", after)
             time.sleep(.1)
+        if action == "restore" and _resize_for_restore(target, guard, observe):
+            return result("changed", frozenset())
+        if action == "restore":
+            after = observe()
         reason = "window_manager_command_failed" if command_failed else (
             "window_maximize_not_applied" if action == "maximize" else "window_restore_not_applied")
         return result("blocked", after, reason)

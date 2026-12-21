@@ -74,3 +74,26 @@ class CurrentChatTests(TestCase):
         self.h.open.assert_called_once_with("이름🩷", authorize=self.auth)
         self.h._guard_room.assert_called_once_with(self.focus, self.auth)
         self.h.desktop.press.assert_not_called()
+
+
+    def test_read_only_room_status_never_opens_or_sends(self):
+        from fastapi import HTTPException
+        from fastapi.testclient import TestClient
+        from app import main
+        def auth(token):
+            if token != "Bearer fixture":
+                raise HTTPException(401)
+        client = TestClient(main.app)
+        path = "/v1/desktop/chat-send/current-room"
+        with patch.object(main,"authorize_viewer_session",side_effect=auth), \
+             patch.object(main,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(main._current_chat,"focus",return_value=self.focus) as focus, \
+             patch.object(main._current_chat,"open_named") as open_room, \
+             patch.object(main._current_chat,"send") as send:
+            self.assertEqual(client.get(path).status_code,401)
+            response = client.get(path,headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(response.json(),{"state":"open","room_name":self.focus.title})
+            focus.side_effect = NamedChatError("not_a_chat_window")
+            self.assertEqual(client.get(path,headers={"Authorization":"Bearer fixture"}).json(),{"state":"none"})
+            open_room.assert_not_called()
+            send.assert_not_called()
