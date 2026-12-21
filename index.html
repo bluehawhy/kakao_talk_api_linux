@@ -130,6 +130,7 @@
             <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" disabled></label>
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
             <button id="web-chat-send-maximize" type="button" disabled>화면 최대화</button>
+            <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
           </div>
           <p id="web-chat-window-status" class="row-status" role="status" aria-live="polite"></p>
           <p class="ocr-summary">이름을 입력하면 일치하는 방을 검색해서 열어요. 비워두면 카카오톡 목록에서 선택한 방을 열어요. 방을 열면 읽음으로 표시될 수 있어요.</p>
@@ -178,6 +179,7 @@
             <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
             <button id="screen-refresh-button" type="button" disabled>새로고침</button>
             <button id="kakao-window-maximize" type="button" disabled>화면 최대화</button>
+            <button id="kakao-window-close" type="button" disabled>현재 창 닫기</button>
             <button id="bubble-preview-open" type="button" disabled>말풍선 보기</button>
             <button id="fullscreen" type="button">전체화면</button>
           </div>
@@ -858,11 +860,15 @@
     (() => {
       const button=document.getElementById("kakao-window-maximize");
       const buttons=[button,document.getElementById("web-chat-send-maximize")];
+      const closeButtons=[document.getElementById("kakao-window-close"),document.getElementById("web-chat-close-window")];
       const results=[document.getElementById("kakao-window-maximize-status"),document.getElementById("web-chat-window-status")];
       const path="/v1/desktop/chat-send/window-mode";
       let mode=null,busy=false,generation=0;
       const label=()=>mode==="maximized"?"화면 최대화 취소":"화면 최대화";
-      const sync=()=>{for(const b of buttons){b.textContent=label();b.disabled=!token||busy;}};
+      const sync=()=>{
+        for(const b of buttons){b.textContent=label();b.disabled=!token||busy;}
+        for(const b of closeButtons)b.disabled=!token||busy;
+      };
       const show=text=>{for(const result of results)result.textContent=text;};
       const errorText=code=>({
         maximize_target_unverified:"맨 앞에 카카오톡 창이 없어 전환할 수 없어요.",
@@ -870,7 +876,10 @@
         window_state_unverified:"카카오톡 창의 현재 최대화 상태를 확인하지 못했어요.",
         window_manager_command_failed:"창 관리자에게 전환을 요청하지 못했어요.",
         window_maximize_not_applied:"창 관리자가 요청을 받았지만 창이 최대화되지 않았어요.",
-        window_restore_not_applied:"창 관리자가 요청을 받았지만 기본 크기로 돌아가지 않았어요.",
+        window_restore_not_applied:"카카오톡 창이 줄어들지 않았어요. 최대화 상태는 그대로예요.",
+        close_target_changed:"활성 창이 바뀌어 닫지 않았어요.",
+        close_unavailable:"현재 카카오톡 창에 닫기 요청을 전달하지 못했어요.",
+        close_unconfirmed:"닫기 요청 후 창이 닫혔는지 확인하지 못했어요.",
         desktop_blocked:"서버의 화면 작업이 진행 중이거나 창에 접근할 수 없어요."
       })[code]||"카카오톡 창 상태를 확인하거나 전환하지 못했어요.";
       async function run(action){
@@ -896,6 +905,28 @@
           if(action)show(errorText(error.code));
         }finally{if(attempt===generation){busy=false;sync();}}
       }
+      async function closeCurrent(){
+        if(!token||busy)return;
+        const attempt=++generation;
+        let closed=false;
+        busy=true;sync();show("현재 카카오톡 창을 닫는 중…");
+        try{
+          const r=await api("/v1/desktop/chat-send/close-active",{method:"POST"});
+          if(attempt!==generation)return;
+          if(r.state==="closed"){
+            mode=null;closed=true;show("활성 카카오톡 창을 닫았어요.");
+          }else show(errorText("close_unconfirmed"));
+        }catch(error){
+          if(attempt!==generation)return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          show(errorText(error.code));
+        }finally{
+          if(attempt===generation){
+            busy=false;sync();
+            if(closed)window.dispatchEvent(new Event("kakao-chat-window-closed"));
+          }
+        }
+      }
       window.addEventListener("kakao-chat-session",()=>{
         generation++;busy=false;mode=null;show("");sync();
         if(token)run(null);
@@ -903,6 +934,7 @@
       window.addEventListener("kakao-chat-window-changed",()=>run(null));
       window.addEventListener("focus",()=>run(null));
       for(const b of buttons)b.addEventListener("click",()=>run(mode==="maximized"?"restore":"maximize"));
+      for(const b of closeButtons)b.addEventListener("click",closeCurrent);
       sync();
     })();
     ocrButton.addEventListener("click", async () => {
@@ -1842,6 +1874,7 @@
         if(token)refresh();
       });
       window.addEventListener("kakao-chat-window-changed",()=>refresh());
+      window.addEventListener("kakao-chat-window-closed",()=>refresh());
       document.addEventListener("visibilitychange",()=>refresh());
       button.addEventListener("click",()=>refresh(true));
       setInterval(()=>refresh(),5000);

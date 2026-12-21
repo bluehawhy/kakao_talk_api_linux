@@ -5,7 +5,7 @@ import time
 import re
 
 from app.closed_room_target import ClosedRoomError, shell_identity
-from app.desktop_control import DesktopError, _run, desktop_transaction
+from app.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
 from app.internal_draft import current_focus
 from app.named_chat import NamedChatError
 
@@ -258,6 +258,46 @@ def _resize_for_restore(target, guard, observe):
 
 
 
+def _native_window(target, action):
+    return _run("wine", "/opt/kakao/kakao-accessibility.exe",
+                "window_" + action, target.title, timeout=3).strip()
+
+
+def _native_zoomed(target):
+    try:
+        value = _native_window(target, "state")
+        return True if value == b"maximized" else False if value == b"normal" else None
+    except (DesktopError, OSError):
+        return None
+
+
+def _try_native_restore(target):
+    try:
+        return _native_window(target, "restore") == b"restored"
+    except (DesktopError, OSError):
+        return False
+
+
+def close_active(approve):
+    """Ask the verified foreground Kakao window to close once, without killing it."""
+    with desktop_transaction(timeout=5):
+        approve()
+        target = foreground_kakao()
+        approve()
+        if foreground_kakao() != target:
+            raise NamedChatError("close_target_changed")
+        try:
+            if _native_window(target, "close") == b"closed":
+                return {"state": "closed"}
+        except DesktopCommandError as exc:
+            code = {32: "close_target_changed", 61: "close_unavailable",
+                    62: "close_unconfirmed"}.get(exc.returncode, "close_unconfirmed")
+            raise NamedChatError(code) from None
+        except (DesktopError, OSError):
+            raise NamedChatError("close_unavailable") from None
+        raise NamedChatError("close_unconfirmed")
+
+
 def display_mode(approve, action=None):
     """Read or set the foreground Kakao window's real two-axis maximize state."""
     with desktop_transaction(timeout=5):
@@ -284,12 +324,36 @@ def display_mode(approve, action=None):
             mode = "maximized" if len(axes) == 2 else "partial" if axes else "normal"
             return {"state": state, "mode": mode, **({"reason": reason} if reason else {})}
 
-        before = observe()
+        try:
+            before = observe()
+        except NamedChatError as exc:
+            if exc.code != "window_state_unverified":
+                raise
+            guard()
+            native = _native_zoomed(target)
+            guard()
+            if native is None:
+                raise
+            before = frozenset({"vert", "horz"}) if native else frozenset()
+        if len(before) != 2 or action == "restore":
+            native_before = _native_zoomed(target)
+            guard()
+        else:
+            native_before = None
+        if native_before:
+            before = frozenset({"vert", "horz"})
         if action is None:
             return result("observed", before)
         wanted = frozenset({"vert", "horz"}) if action == "maximize" else frozenset()
         if before == wanted:
             return result("unchanged", before)
+        if action == "restore" and native_before:
+            guard()
+            if _try_native_restore(target):
+                guard()
+                if not observe():
+                    print("KAKAO_WINDOW_MODE restored_by_native", flush=True)
+                    return result("changed", frozenset())
         if action == "maximize" and not before:
             normal = _safe_geometry(target.xid)
             guard()
@@ -307,6 +371,10 @@ def display_mode(approve, action=None):
         for _ in range(10):
             after = observe()
             if after == wanted:
+                if native_before:
+                    if _native_zoomed(target) is not False:
+                        break
+                    guard()
                 if baseline is None or not baseline.covers():
                     return result("changed", after)
                 smaller = _safe_geometry(target.xid)
@@ -315,9 +383,17 @@ def display_mode(approve, action=None):
                     return result("changed", after)
             time.sleep(.1)
         if action == "restore" and _resize_for_restore(target, guard, observe):
-            return result("changed", frozenset())
+            if not native_before or _native_zoomed(target) is False:
+                guard()
+                return result("changed", frozenset())
         if action == "restore":
             after = observe()
+            if _native_zoomed(target):
+                guard()
+                after = frozenset({"vert", "horz"})
+        elif _native_zoomed(target):
+            guard()
+            return result("changed", wanted)
         reason = "window_manager_command_failed" if command_failed else (
             "window_maximize_not_applied" if action == "maximize" else "window_restore_not_applied")
         return result("blocked", after, reason)

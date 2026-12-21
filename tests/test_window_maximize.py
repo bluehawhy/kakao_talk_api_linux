@@ -87,6 +87,7 @@ class DisplayModeTests(unittest.TestCase):
         self.geometry = self.enterContext(patch.object(wm, "_covers_workarea", return_value=None))
         self.native = self.enterContext(patch.object(wm, "_measure_geometry", return_value=None))
         self.atoms = self.enterContext(patch.object(wm, "_window_atoms", return_value=frozenset()))
+        self.native_zoom = self.enterContext(patch.object(wm, "_native_zoomed", return_value=None))
         self.enterContext(patch.object(wm.time, "sleep"))
 
     def test_observation_and_existing_desired_state_do_not_resize(self):
@@ -149,6 +150,48 @@ class DisplayModeTests(unittest.TestCase):
         initial = wm.Geometry((0, 0, 1280, 800),(0, 0, 1280, 800),(1280, 800))
         moved = wm.Geometry(initial.area,(20, 20, 1300, 820),initial.client_size)
         self.assertFalse(wm._shrunk(initial,moved))
+
+    def test_native_zoom_corrects_normal_x11_then_restores_without_x11_request(self):
+        self.axes.return_value = frozenset()
+        self.native_zoom.return_value = True
+        self.assertEqual(wm.display_mode(self.auth), {"state":"observed","mode":"maximized"})
+        with patch.object(wm,"_try_native_restore",return_value=True) as restore:
+            self.assertEqual(wm.display_mode(self.auth,"restore"), {"state":"changed","mode":"normal"})
+        restore.assert_called_once_with(self.target)
+        self.run.assert_not_called()
+
+    def test_close_only_uses_the_still_foreground_native_window(self):
+        with patch.object(wm,"_native_window",return_value=b"closed") as native:
+            self.assertEqual(wm.close_active(self.auth), {"state":"closed"})
+            native.assert_called_once_with(self.target,"close")
+            native.reset_mock()
+            self.active.side_effect=[self.target, wm.Window(99,62,"start","다른 창")]
+            with self.assertRaisesRegex(NamedChatError,"close_target_changed"):
+                wm.close_active(self.auth)
+            native.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_failed_close_never_retries_or_falls_back_to_a_process_kill(self):
+        with patch.object(wm,"_native_window", side_effect=wm.DesktopCommandError(
+                "failed",kind="exit",returncode=62)) as native:
+            with self.assertRaisesRegex(NamedChatError,"close_unconfirmed"):
+                wm.close_active(self.auth)
+            native.assert_called_once()
+        self.run.assert_not_called()
+
+    def test_close_route_requires_a_viewer_session(self):
+        client=TestClient(main.app)
+        def authorize(authorization):
+            if authorization != "Bearer fixture":
+                raise HTTPException(401)
+        with patch.object(main,"authorize_viewer_session",side_effect=authorize), \
+             patch.object(wm,"close_active",return_value={"state":"closed"}) as close:
+            path="/v1/desktop/chat-send/close-active"
+            self.assertEqual(client.post(path).status_code,401)
+            self.assertEqual(client.get(path,headers={"Authorization":"Bearer fixture"}).status_code,405)
+            close.assert_not_called()
+            self.assertEqual(client.post(path,headers={"Authorization":"Bearer fixture"}).json(),{"state":"closed"})
+            close.assert_called_once()
 
     def test_window_mode_routes_and_name_scope(self):
         client = TestClient(main.app)

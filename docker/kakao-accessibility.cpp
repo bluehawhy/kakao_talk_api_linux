@@ -1008,15 +1008,70 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     return c.guard() && focus_is(e.get()) && value(e.get(),L"테스트 성공!")?0:41;
 }
 
+// Target only the verified foreground Kakao HWND. No accelerator keys,
+// coordinate clicks, input, or process termination.
+static int native_window_action(const Client &c,const wchar_t *mode) {
+    if(!c.guard() || GetAncestor(c.hwnd,GA_ROOT)!=c.hwnd || !IsWindowVisible(c.hwnd)) return 32;
+    MONITORINFO monitor{};
+    monitor.cbSize=sizeof(monitor);
+    const bool have_work=GetMonitorInfoW(MonitorFromWindow(c.hwnd,MONITOR_DEFAULTTONULL),&monitor);
+    const RECT work=monitor.rcWork;
+    const RECT before=c.bounds;
+    auto near=[](LONG a,LONG b){ return a-b>=-16 && a-b<=16; };
+    const bool covers=have_work && work.right-work.left>=160 && work.bottom-work.top>=160 &&
+        near(before.left,work.left) && near(before.top,work.top) &&
+        near(before.right,work.right) && near(before.bottom,work.bottom);
+    if(!wcscmp(mode,L"window_state")) {
+        puts(IsZoomed(c.hwnd)||covers?"maximized":"normal");
+        return 0;
+    }
+    if(!wcscmp(mode,L"window_restore")) {
+        const bool zoomed=IsZoomed(c.hwnd)!=FALSE;
+        if(!zoomed && !covers) return 60;
+        if(!c.guard()) return 32;
+        if(zoomed) {
+            if(!ShowWindowAsync(c.hwnd,SW_RESTORE)) return 61;
+        } else {
+            const LONG w=work.right-work.left,h=work.bottom-work.top;
+            if(!SetWindowPos(c.hwnd,nullptr,work.left+w/6,work.top+h/8,w*2/3,h*3/4,
+                             SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS)) return 61;
+        }
+        for(int i=0;i<14;i++) {
+            Sleep(75);
+            DWORD pid=0; RECT after{};
+            if(GetForegroundWindow()!=c.hwnd || !owner(c.hwnd,pid,c.title) ||
+               pid!=c.pid || !GetWindowRect(c.hwnd,&after)) return 32;
+            if(!IsZoomed(c.hwnd) && ((before.right-before.left)-(after.right-after.left)>=16 ||
+                                     (before.bottom-before.top)-(after.bottom-after.top)>=16)) {
+                puts("restored");
+                return 0;
+            }
+        }
+        return 62;
+    }
+    if(!c.guard() || !PostMessageW(c.hwnd,WM_CLOSE,0,0)) return 61;
+    for(int i=0;i<16;i++) {
+        Sleep(75);
+        DWORD pid=0;
+        if(!IsWindow(c.hwnd) || !IsWindowVisible(c.hwnd) ||
+           (GetWindowThreadProcessId(c.hwnd,&pid) && pid!=c.pid)) {
+            puts("closed");
+            return 0;
+        }
+    }
+    return 62;
+}
+
 int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
     if(message_mode!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
-    // Generic names are permitted only for read-only observations. The Python
-    // caller verifies the authenticated session and owns all input and send actions.
-    bool generic=!wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_restore") ||
+        !wcscmp(mode,L"window_close");
+    // The Python caller supplies the exact, already-verified foreground title.
+    bool generic=native_window || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
@@ -1028,12 +1083,13 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
-    if(!composer && !login_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!native_window && !composer && !login_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
-    Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};
+    Client c{GetForegroundWindow(),0,(composer||native_window)?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;
+    if(native_window) return native_window_action(c,mode);
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 31;
     int result=31;
     IUIAutomation *uia=nullptr;

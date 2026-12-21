@@ -83,7 +83,7 @@ test("window button labels follow confirmed status and retain the mode after fai
   assert.equal(one.textContent,"화면 최대화 취소");
   await two.fire("click");
   assert.equal(one.textContent,"화면 최대화 취소");
-  assert.match(f.get("web-chat-window-status").textContent,/돌아가지 않았어요/);
+  assert.match(f.get("web-chat-window-status").textContent,/줄어들지 않았어요/);
   await one.fire("click");
   assert.equal(two.textContent,"화면 최대화");
   await two.fire("click");
@@ -92,4 +92,15 @@ test("window button labels follow confirmed status and retain the mode after fai
   await one.fire("click");
   assert.equal(two.textContent,"화면 최대화 취소");
   assert.deepEqual(f.requests.map(r=>r.body),[null,{action:"restore"},{action:"restore"},{action:"maximize"},{action:"maximize"}]);
+});
+
+
+test("close is explicit and independent of maximizing",async()=>{
+  const start=html.indexOf('    (() => {\n      const button=document.getElementById("kakao-window-maximize");');
+  const script=html.slice(start,html.indexOf('    ocrButton.addEventListener',start));
+  const f=fixture(script,()=>({state:"closed"}));
+  assert.equal(f.requests.length,0);
+  await f.get("web-chat-close-window").fire("click");
+  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/close-active",body:null}]);
+  assert.match(f.get("web-chat-window-status").textContent,/창을 닫았어요/);
 });

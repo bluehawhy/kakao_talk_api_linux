@@ -1499,6 +1499,17 @@ def change_kakao_window_mode(body: KakaoWindowModeRequest,
     return _kakao_window_mode(body.action, authorization)
 
 
+@app.post("/v1/desktop/chat-send/close-active")
+def close_active_kakao_window(authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        return JSONResponse(window_maximize.close_active(auth), headers=NO_STORE)
+    except (NamedChatError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
 class CurrentChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["open", "read", "archive", "draft", "send", "maximize"]
