@@ -1554,9 +1554,9 @@ def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
         elif action == "maximize":
             result = window_maximize.maximize(auth)
         elif action == "draft":
-            result = _current_chat.draft(body.text, auth)
+            result = _current_chat.draft(body.text, auth, viewer=authorization)
         elif action == "send":
-            result = _current_chat.send(str(body.request_id), auth)
+            result = _current_chat.send(str(body.request_id), auth, viewer=authorization)
         else:
             with desktop_transaction(timeout=5):
                 if action == "archive":

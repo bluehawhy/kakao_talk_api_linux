@@ -11,12 +11,15 @@ from app.internal_draft import DraftRejected, current_focus
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
 from app.web_steps import ChatSteps
+from app.visual_composer import VisualComposer
 
 
 class CurrentChat:
     def __init__(self, service):
         self.service = service
         self.hybrid = service.hybrid
+        self.visual = VisualComposer(self.hybrid)
+        self._visual_draft = None
 
     def focus(self, authorize):
         authorize()
@@ -95,15 +98,22 @@ class CurrentChat:
                 time.sleep(.12)
             raise NamedChatError("selected_chat_open_unconfirmed")
 
-    def draft(self, text, authorize):
+    def draft(self, text, authorize, *, viewer=None):
         ChatSteps.valid_text(text)
         with desktop_transaction(timeout=5):
             focus = self.focus_for_work(authorize)
-            before = self.hybrid.paste(focus, text, authorize=authorize)
-            self.hybrid.verify(focus, text, authorize=authorize, fallback=before)
+            self._visual_draft = None
+            try:
+                before = self.hybrid.paste(focus, text, authorize=authorize)
+            except NamedChatError as exc:
+                if not viewer or exc.code != "hybrid_composer_unverified":
+                    raise
+                self._visual_draft = self.visual.draft(focus,text,viewer,authorize)
+            else:
+                self.hybrid.verify(focus, text, authorize=authorize, fallback=before)
             return {"state": "draft_verified"}
 
-    def send(self, request_id, authorize):
+    def send(self, request_id, authorize, *, viewer=None):
         """Dispatch once if the active native composer is proven nonempty.
 
         The web does not transmit draft text here. Compare the native composer
@@ -117,6 +127,23 @@ class CurrentChat:
             if previous is not None:
                 return {"state": self.service._visible(previous[1]), "delivery_verified": False}
             focus = self.focus_for_work(authorize)
+            proof = self._visual_draft
+            if proof is not None and proof.focus == focus:
+                if not viewer:
+                    raise NamedChatError("current_draft_unverified")
+                self.visual.verify(proof,focus,viewer,authorize)
+                fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
+                ledger.begin(request_id,fingerprint)
+                ledger.change(request_id,"prepared","dispatching")
+                self._visual_draft = None
+                try:
+                    self.visual.dispatch(proof,focus,authorize)
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    ledger.change(request_id,"dispatching","dispatch_unknown")
+                    return {"state":"dispatch_unknown","delivery_verified":False}
+                ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+                return {"state":"dispatched_unconfirmed","delivery_verified":False}
+            self._visual_draft = None
             data, row, image = h._snapshot_room(focus, authorize, allow_equivalent=True)
             if not row[10] & 1024 or row[10] & 512:
                 raise NamedChatError("current_draft_unverified")
