@@ -846,7 +846,7 @@ class HybridRoom:
     def _verify_empty_composer_anchor(self,focus,data,row,image,authorize):
         # Loaded lazily because the visual path shares _same_pixels from
         # this module. It recognizes only the public empty-placeholder text.
-        from app.visual_composer import _anchor
+        from app.visual_composer import _anchor, _boundary
         if (data.get("prior_geometry") or row not in data.get("rows",()) or
                 row[5]!=50004 or not row[7] or not nav._hit(row) or row[10]&1024):
             print("KAKAO_HYBRID composer_empty_anchor edit_unverified",flush=True)
@@ -861,7 +861,7 @@ class HybridRoom:
         if not (0<=l<r<=gw and 0<=t<b<=gh):
             print("KAKAO_HYBRID composer_empty_anchor bounds_unverified",flush=True)
             return False
-        pins=[]
+        expected_boundary=None
         for attempt in range(2):
             if attempt:
                 time.sleep(.12)
@@ -871,6 +871,11 @@ class HybridRoom:
             if not _same_pixels(image,frame.crop(region)):
                 print("KAKAO_HYBRID composer_empty_anchor edit_changed",flush=True)
                 return False
+            boundary=_boundary(frame)
+            if boundary is None or (expected_boundary is not None and boundary!=expected_boundary):
+                print("KAKAO_HYBRID composer_empty_anchor boundary_unstable",flush=True)
+                return False
+            expected_boundary=boundary
             anchor=_anchor(frame)
             if anchor is None:
                 print("KAKAO_HYBRID composer_empty_anchor placeholder_unverified",flush=True)
@@ -878,13 +883,12 @@ class HybridRoom:
             ax,ay=anchor
             # The visual anchor (+ first glyph interior) must belong to the
             # exact Edit and its upper-left entry line, not a history bubble.
-            if not (l<=ax<min(r-4,l+100) and t<=ay<min(b-7,t+42)):
+            # This is text evidence, not a click coordinate. OCR profiles
+            # split glyphs differently, so don't compare first-token boxes
+            # once the measured band, original Edit pixels and region agree.
+            if not (l<=ax<min(r-4,l+100) and max(t,boundary)<=ay<min(b-7,t+42,boundary+42)):
                 print("KAKAO_HYBRID composer_empty_anchor overlap_unverified",flush=True)
                 return False
-            pins.append(anchor)
-        if max(abs(a-b) for a,b in zip(*pins))>3:
-            print("KAKAO_HYBRID composer_empty_anchor unstable",flush=True)
-            return False
         print("KAKAO_HYBRID composer_empty_anchor matched_twice",flush=True)
         return True
 
