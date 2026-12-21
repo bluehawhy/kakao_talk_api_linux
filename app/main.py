@@ -43,7 +43,7 @@ from app.web_chat_send import WebChatSend
 from app.hybrid_review import HybridReview
 from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
-from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
+from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.installer_diagnostics import installer_log
 from app.installer_flow import (
     InstallerFlowError,
@@ -1826,64 +1826,19 @@ if PUBLIC_API_PREFIX:
     )
 
 
-def _kakao_login_field_center(pages: object, marker: str) -> tuple[int, int] | None:
-    """Locate a login form placeholder from OCR text without logging its contents."""
-    if not isinstance(pages, list):
-        return None
-
-    compact = lambda value: "".join(
-        char for char in str(value).casefold()
-        if char.isalnum() or "가" <= char <= "힣"
-    )
-    for page in pages:
-        if not isinstance(page, dict) or not isinstance(page.get("words"), list):
-            continue
-        words = []
-        for item in page["words"]:
-            if not isinstance(item, dict) or not isinstance(item.get("box"), dict):
-                continue
-            try:
-                box = item["box"]
-                x, y = int(box["x"]), int(box["y"])
-                width, height = int(box["width"]), int(box["height"])
-                confidence = float(item.get("confidence", 0))
-            except (KeyError, TypeError, ValueError):
-                continue
-            if width <= 0 or height <= 0 or confidence < 10:
-                continue
-            words.append({
-                "text": str(item.get("text", "")),
-                "x": x,
-                "y": y,
-                "width": width,
-                "height": height,
-                "center_y": y + height // 2,
-            })
-
-        rows: list[list[dict[str, object]]] = []
-        for word in sorted(words, key=lambda item: (int(item["center_y"]), int(item["x"]))):
-            row = next((
-                candidate for candidate in rows
-                if abs(
-                    sum(int(existing["center_y"]) for existing in candidate) // len(candidate)
-                    - int(word["center_y"])
-                ) <= max(10, int(word["height"]) // 2)
-            ), None)
-            if row is None:
-                rows.append([word])
-            else:
-                row.append(word)
-
-        for row in rows:
-            row.sort(key=lambda item: int(item["x"]))
-            row_text = "".join(compact(item["text"]) for item in row)
-            if marker in row_text:
-                first = row[0]
-                return (
-                    int(first["x"]) + int(first["width"]) // 2,
-                    int(first["y"]) + int(first["height"]) // 2,
-                )
-    return None
+def _native_login(mode: str, *, account: str | None = None) -> int:
+    """Read native status codes only; never send a password to the helper."""
+    try:
+        _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, "가",
+             timeout=8, input_bytes=None if account is None else (account + "\n").encode("utf-8"))
+    except DesktopCommandError as exc:
+        # These modes are static literals; command output and input are never logged.
+        print("KAKAO_LOGIN_UIA", {"stage": mode, "kind": exc.kind,
+                                 "returncode": exc.returncode}, flush=True)
+        if exc.returncode in {50, 51, 52, 53, 54, 55}:
+            return exc.returncode
+        raise
+    return 0
 
 
 @app.get("/v1/session")
@@ -1906,9 +1861,9 @@ def login(
         emit(Step.LOGIN, Event.AUTH_REJECTED)
         raise
     emit(Step.LOGIN, Event.STARTED)
-    username = body.username.strip()
-    password = body.password
-    if not username or len(username) > 254 or not password or len(password) > 256:
+    username, password = body.username.strip(), body.password
+    if (not username or len(username) > 254 or not password or len(password) > 256 or
+            any(ord(ch) < 32 or ord(ch) == 127 for ch in username + password)):
         emit(Step.LOGIN, Event.INVALID_INPUT)
         raise HTTPException(status_code=400, detail={"code": "invalid_login_fields"})
 
@@ -1917,88 +1872,63 @@ def login(
         with desktop_transaction(timeout=45.0):
             with phase(Phase.VERIFY_LOGIN_FORM):
                 window = control.active_window()
-                title = str(window.get("title", "")).strip()
-                normalized_title = title.casefold()
-                if "setup" in normalized_title or not any(
-                    marker in normalized_title for marker in ("kakaotalk", "카카오톡")
-                ):
+                if window.get("title") not in {"KakaoTalk", "카카오톡"}:
                     emit(Step.LOGIN, Event.WINDOW_REJECTED)
-                    raise HTTPException(
-                        status_code=409,
-                        detail={"code": "kakao_login_window_not_active", "window_title": title},
-                    )
-
-                # A running app is not proof of a login form. Check visible markers
-                # before either credential is placed in the temporary clipboard.
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_window_not_active"})
                 emit(Step.LOGIN, Event.WINDOW_VERIFIED)
-                observation = control.recognize_screen(ocr_language="kor")
-                pages = observation.get("ocr", [])
-                screen_text = " ".join(
-                    str(page.get("text", "")) for page in pages if isinstance(page, dict)
-                )
-                normalized_screen = "".join(
-                    char for char in screen_text.casefold()
-                    if char.isalnum() or "가" <= char <= "힣"
-                )
-                if "로그인" not in normalized_screen or "비밀번호" not in normalized_screen:
-                    emit(Step.LOGIN, Event.FORM_UNVERIFIED)
-                    raise HTTPException(
-                        status_code=409,
-                        detail={"code": "kakao_login_form_not_detected"},
-                    )
 
-                account_anchor = next((
-                    position for marker in ("카카오계정", "이메일", "전화번호")
-                    if (position := _kakao_login_field_center(pages, marker)) is not None
-                ), None)
-                password_anchor = _kakao_login_field_center(pages, "비밀번호")
-                if account_anchor is None or password_anchor is None:
+                def guarded(mode: str, *, account: str | None = None):
+                    if control.active_window() != window:
+                        return 51
+                    return _native_login(mode, account=account)
+
+                if guarded("login_form"):
                     emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
-                    raise HTTPException(
-                        status_code=409,
-                        detail={"code": "kakao_login_fields_not_detected"},
-                    )
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_fields_not_detected"})
+
+            def paste(value: str, mode: str, step: Event):
+                if guarded("login_" + mode):
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
+                control.set_clipboard(value)
+                if guarded("login_check_" + mode):
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
+                emit(Step.LOGIN, step)
+                control.press("ctrl+a")
+                control.press("ctrl+v")
 
             try:
                 with phase(Phase.ENTER_ACCOUNT):
-                    emit(Step.LOGIN, Event.ACCOUNT_PASTE_REQUESTED)
-                    control.click(*account_anchor)
-                    control.press("ctrl+a")
-                    control.set_clipboard(username)
-                    control.press("ctrl+v")
-
+                    paste(username, "account", Event.ACCOUNT_PASTE_REQUESTED)
+                    if guarded("login_verify_account", account=username):
+                        raise HTTPException(status_code=409, detail={"code":"kakao_login_account_unverified"})
                 with phase(Phase.ENTER_PASSWORD):
-                    emit(Step.LOGIN, Event.PASSWORD_PASTE_REQUESTED)
-                    control.click(*password_anchor)
-                    control.press("ctrl+a")
-                    control.set_clipboard(password)
-                    control.press("ctrl+v")
-
+                    paste(password, "password", Event.PASSWORD_PASTE_REQUESTED)
                 with phase(Phase.LOGIN_BUTTON):
-                    clicked = control.click_named_button(
-                        window_title=title,
-                        button_names=("로그인",),
-                        ocr_language="kor",
-                        prefer_topmost=True,
-                    )
-                    # Dispatch is not login success: device approval may still be required.
+                    if guarded("login_check_password") or guarded("login_submit"):
+                        raise HTTPException(status_code=409, detail={"code":"kakao_login_submit_unverified"})
                     emit(Step.LOGIN, Event.BUTTON_DISPATCHED)
                     conclude(Outcome.LOGIN_SUBMITTED)
             finally:
                 control.set_clipboard("")
-    except HTTPException:
-        raise
-    except DesktopError as exc:
+
+            # Do not assume authentication succeeded just because Invoke returned.
+            # Observe only the owned foreground app and never return its raw text.
+            for _ in range(3):
+                try:
+                    if _native_login("login_status") == 53:
+                        raise HTTPException(status_code=422, detail={"code":"kakao_credentials_rejected"})
+                except DesktopError:
+                    break
+                time.sleep(0.35)
+    except DesktopError:
         emit(Step.LOGIN, Event.INPUT_FAILED)
-        raise HTTPException(
-            status_code=503,
-            detail={"code": "kakao_login_input_failed", "message": str(exc)},
-        ) from exc
+        raise HTTPException(status_code=503, detail={"code":"kakao_login_input_failed"}) from None
 
     return {
         "submitted": True,
-        "button_name": clicked["button_name"],
-        "message": "카카오톡 로그인 화면에 입력했습니다. 추가 인증이 표시되면 화면에서 완료하세요.",
+        "button_name": "로그인",
+        "state": "submitted_unconfirmed",
+        "message": "로그인 버튼을 눌렀지만 결과는 확인되지 않았습니다. 카카오톡 화면에서 확인하세요.",
     }
 
 

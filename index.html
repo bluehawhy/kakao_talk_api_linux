@@ -634,16 +634,27 @@
       kakaoLoginNotice.textContent = "카카오톡 로그인 화면을 확인하고 있습니다…";
       status("wait", "카카오톡 로그인 요청 중");
       try {
-        await api("/v1/session/login", {
+        const loginResult = await api("/v1/session/login", {
           method:"POST",
           headers:{"Content-Type":"application/json"},
           body:JSON.stringify({username, password}),
         });
-        kakaoLoginNotice.textContent = "로그인 요청을 전달했습니다. 모바일 인증이나 QR 인증이 표시되면 화면에서 완료하세요.";
-        status("ready", "로그인 요청 전달됨 · 모바일 또는 QR 인증 확인");
+        const info = loginResult?.message || "로그인 결과를 확인하지 못했습니다.";
+        kakaoLoginNotice.textContent = info;
+        status("wait", info);
       } catch (error) {
-        kakaoLoginNotice.textContent = error.message;
-        status("error", error.message);
+        const loginErrors = {
+          kakao_credentials_rejected: "카카오톡이 계정 또는 비밀번호를 거부했습니다.",
+          kakao_login_window_not_active: "카카오톡 로그인 창을 먼저 열어 주세요.",
+          kakao_login_fields_not_detected: "접근성 정보로 두 입력칸과 로그인 버튼을 확인하지 못해 입력하지 않았습니다.",
+          kakao_login_focus_unverified: "입력칸 포커스가 확인되지 않아 중단했습니다.",
+          kakao_login_account_unverified: "아이디 입력을 확인하지 못해 중단했습니다.",
+          kakao_login_submit_unverified: "로그인 버튼이 확인되지 않아 제출하지 않았습니다.",
+          kakao_login_input_failed: "카카오톡 접근성 호출에 실패했습니다."
+        };
+        const reason = loginErrors[error.code] || "카카오톡 로그인을 확인하지 못했습니다.";
+        kakaoLoginNotice.textContent = reason;
+        status("error", reason);
       } finally {
         kakaoPasswordInput.value = "";
         kakaoLoginButton.disabled = !token;

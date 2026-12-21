@@ -8,6 +8,7 @@
 #include <oleauto.h>
 #include <oleacc.h>
 #include <cstdio>
+#include <cstring>
 #include <uiautomationclient.h>
 #include <cwchar>
 #include <cwctype>
@@ -771,27 +772,36 @@ static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
     return {};
 }
 
-// Login diagnosis only. Never read Edit Name, Text, Value or native handles.
+// Login automation uses the same unfiltered traversal as the diagnostic tree:
+// Wine providers may fail filtered Edit queries.
+static int login_password_kind(IUIAutomationElement *e) {
+    VARIANT v; VariantInit(&v);
+    int kind=-1;
+    if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId,TRUE,&v)) &&
+       V_VT(&v)==VT_BOOL) kind=V_BOOL(&v)!=VARIANT_FALSE?1:0;
+    VariantClear(&v);
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,
+        IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && SUCCEEDED(legacy->get_CurrentState(&state)) && (state&STATE_SYSTEM_PROTECTED)) return 1;
+    return kind;
+}
+
 static int inspect_login_fields(const Client &c) {
-    auto edits=c.types(UIA_EditControlTypeId);
+    auto edits=all_controls(c);
     int n=count(edits.get());
     if(n<0) return 31;
     int rows[256][8]={}, size=0;
     for(int i=0;i<n;i++) {
-        auto e=at(edits.get(),i); RECT r{};
-        if(!e || !c.visible(e.get(),r)) continue;
-        VARIANT v; VariantInit(&v);
-        int password=-1;
-        // Ignore UIA defaults: false is meaningful only when explicitly supplied.
-        if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId,TRUE,&v)) &&
-           V_VT(&v)==VT_BOOL) password=V_BOOL(&v)!=VARIANT_FALSE?1:0;
-        VariantClear(&v);
+        auto e=at(edits.get(),i); RECT r{}; CONTROLTYPEID kind=0;
+        if(!e || FAILED(e->get_CurrentControlType(&kind)) || kind!=UIA_EditControlTypeId ||
+           !c.visible(e.get(),r)) continue;
         BOOL enabled=FALSE, focusable=FALSE, focus=FALSE;
         e->get_CurrentIsEnabled(&enabled);
         e->get_CurrentIsKeyboardFocusable(&focusable);
         e->get_CurrentHasKeyboardFocus(&focus);
         int row[8]={int(r.left-c.bounds.left),int(r.top-c.bounds.top),
-                    int(r.right-r.left),int(r.bottom-r.top),password,
+                    int(r.right-r.left),int(r.bottom-r.top),login_password_kind(e.get()),
                     int(enabled!=FALSE),int(focusable!=FALSE),int(focus!=FALSE)};
         for(int j=0;j<8;j++) rows[size][j]=row[j];
         ++size;
@@ -808,10 +818,97 @@ static int inspect_login_fields(const Client &c) {
     return 0;
 }
 
+struct LoginForm {
+    Ptr<IUIAutomationElement> account, password, button;
+    RECT account_rect{},password_rect{},button_rect{};
+};
+
+static bool login_form(const Client &c,LoginForm &form) {
+    auto controls=all_controls(c);
+    int n=count(controls.get()), edits=0;
+    if(n<0) return false;
+    for(int i=0;i<n;i++) {
+        auto e=at(controls.get(),i); CONTROLTYPEID type=0; RECT r{};
+        if(!e || FAILED(e->get_CurrentControlType(&type))) continue;
+        if(type!=UIA_EditControlTypeId && type!=UIA_ButtonControlTypeId) continue;
+        if(!c.visible(e.get(),r)) continue;
+        if(type==UIA_EditControlTypeId) {
+            BOOL enabled=FALSE,focusable=FALSE;
+            if(FAILED(e->get_CurrentIsEnabled(&enabled)) || !enabled ||
+               FAILED(e->get_CurrentIsKeyboardFocusable(&focusable)) || !focusable) continue;
+            ++edits;
+            const int kind=login_password_kind(e.get());
+            if(kind==1 && !form.password) {form.password=std::move(e);form.password_rect=r;}
+            if(kind==0 && !form.account) {form.account=std::move(e);form.account_rect=r;}
+        } else if(name_is(e.get(),L"로그인") || name_is(e.get(),L"Login") || name_is(e.get(),L"Log in")) {
+            if(form.button) return false;
+            form.button=std::move(e);form.button_rect=r;
+        }
+    }
+    return c.guard() && edits==2 && form.account && form.password && form.button &&
+        form.account_rect.bottom<=form.password_rect.top &&
+        form.password_rect.bottom<=form.button_rect.top;
+}
+
+static bool verify_account_from_pipe(const Client &c,LoginForm &form) {
+    char raw[1020]{};
+    wchar_t expected[255]{};
+    if(!std::fgets(raw,ARRAYSIZE(raw),stdin)) return false;
+    const size_t size=std::strlen(raw);
+    if(!size || raw[size-1]!='\n') return false;
+    raw[size-1]=0;
+    bool ok=false;
+    if(MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,raw,-1,expected,ARRAYSIZE(expected))>0 &&
+       c.guard() && login_password_kind(form.account.get())==0) {
+        auto observed=accessible_value(form.account.get());
+        if(!observed) observed=msaa_read_at(c,form.account_rect,false);
+        ok=same(observed.get(),expected) && c.guard();
+    }
+    SecureZeroMemory(raw,sizeof(raw));
+    SecureZeroMemory(expected,sizeof(expected));
+    return ok;
+}
+
+static int login_status(const Client &c) {
+    auto controls=all_controls(c); int n=count(controls.get());
+    if(n<0) return 31;
+    for(int i=0;i<n;i++) {
+        auto e=at(controls.get(),i); CONTROLTYPEID role=0; RECT r{};
+        if(!e || FAILED(e->get_CurrentControlType(&role)) ||
+           (role!=UIA_TextControlTypeId && role!=UIA_DocumentControlTypeId && role!=UIA_PaneControlTypeId) ||
+           !c.visible(e.get(),r)) continue;
+        auto name=accessible_name(e.get());
+        if(!name) continue;
+        const wchar_t *contents=name.get();
+        if((wcsstr(contents,L"비밀번호") &&
+            (wcsstr(contents,L"일치하지 않") || wcsstr(contents,L"틀렸") ||
+             wcsstr(contents,L"정확하지 않") || wcsstr(contents,L"다시 확인"))) ||
+           wcsstr(contents,L"Incorrect password") || wcsstr(contents,L"incorrect password"))
+            return c.guard()?53:32;
+    }
+    return 54; // No confirmed rejection; never report success from dispatch.
+}
+
+static int login_operation(const Client &c,const wchar_t *mode) {
+    if(!wcscmp(mode,L"login_status")) return login_status(c);
+    LoginForm form;
+    if(!login_form(c,form)) return 50;
+    if(!wcscmp(mode,L"login_form")) return 0;
+    if(!wcscmp(mode,L"login_verify_account")) return verify_account_from_pipe(c,form)?0:52;
+    if(!wcscmp(mode,L"login_submit"))
+        return focus_is(form.password.get()) && invoke(c,form.button.get())?0:55;
+    const bool password=!wcscmp(mode,L"login_password") || !wcscmp(mode,L"login_check_password");
+    auto *target=password?form.password.get():form.account.get();
+    const bool focus=!wcscmp(mode,L"login_account") || !wcscmp(mode,L"login_password");
+    if(focus && !focus_is(target) && (!c.guard() || FAILED(target->SetFocus()))) return 51;
+    return c.guard() && focus_is(target)?0:51;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
+    if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
@@ -877,7 +974,11 @@ int wmain(int argc,wchar_t **argv) {
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
     bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
-    if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_account") ||
+        !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
+        !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
+        !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
+    if(!composer && !login_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
