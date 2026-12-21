@@ -246,7 +246,7 @@ static int composer_hit(const Client &c,IUIAutomationElement *e,const RECT &expe
     return native_composer_control_safe(hit) && writable_composer(e) ? 0 : 70;
 }
 
-static HWND composer_gui_focus(const Client &c) {
+static HWND composer_gui_focus(const Client &c,GUITHREADINFO *observed=nullptr) {
     DWORD pid=0;
     const DWORD thread=GetWindowThreadProcessId(c.hwnd,&pid);
     GUITHREADINFO info{};
@@ -255,7 +255,9 @@ static HWND composer_gui_focus(const Client &c) {
        (info.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)) ||
        !room_owns_hwnd(c,info.hwndActive) || !room_owns_hwnd(c,info.hwndFocus) ||
        !native_composer_control_safe(info.hwndFocus)) return nullptr;
-    return c.guard()?info.hwndFocus:nullptr;
+    if(!c.guard()) return nullptr;
+    if(observed) *observed=info;
+    return info.hwndFocus;
 }
 
 static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected) {
@@ -292,10 +294,52 @@ static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected) {
     return ok;
 }
 
-// 1=exact UIA element, 2=exact MSAA Edit. Both require a corroborating
-// Win32 GUI-thread keyboard receiver under this same exact room window.
+// A Qt/Wine provider may return a UIA container rather than the focused
+// child. Only an actual ancestor wrapper is an acceptable omission. A
+// different Edit, sibling or unrelated control is explicit contradiction.
+static bool is_focused_wrapper(const Client &c,IUIAutomationElement *candidate,IUIAutomationElement *focused) {
+    CONTROLTYPEID role=0;
+    if(FAILED(focused->get_CurrentControlType(&role)) ||
+       !(role==UIA_WindowControlTypeId || role==UIA_PaneControlTypeId ||
+         role==UIA_CustomControlTypeId || role==UIA_GroupControlTypeId)) return false;
+    IUIAutomationTreeWalker *raw=nullptr;
+    if(FAILED(c.uia->get_RawViewWalker(&raw)) || !raw) return false;
+    Ptr<IUIAutomationTreeWalker> walk(raw);
+    candidate->AddRef();
+    Ptr<IUIAutomationElement> child(candidate);
+    for(int attempt=0;attempt<16 && c.guard();++attempt) {
+        IUIAutomationElement *parent=nullptr;
+        if(FAILED(walk->GetParentElement(child.get(),&parent)) || !parent) return false;
+        Ptr<IUIAutomationElement> ancestor(parent);
+        BOOL equal=FALSE;
+        if(FAILED(c.uia->CompareElements(ancestor.get(),focused,&equal))) return false;
+        if(equal) return true;
+        if(FAILED(c.uia->CompareElements(ancestor.get(),c.root.get(),&equal)) || equal) return false;
+        child=std::move(ancestor);
+    }
+    return false;
+}
+
+static bool caret_in_composer(const Client &c,const GUITHREADINFO &info,const RECT &rect) {
+    if(!room_owns_hwnd(c,info.hwndCaret) ||
+       (info.hwndCaret!=info.hwndFocus && !IsChild(info.hwndFocus,info.hwndCaret)) ||
+       !native_composer_control_safe(info.hwndCaret)) return false;
+    LONG w=info.rcCaret.right-info.rcCaret.left,h=info.rcCaret.bottom-info.rcCaret.top;
+    if(w<0 || w>8 || h<6 || h>52) return false;
+    POINT point{info.rcCaret.left,info.rcCaret.top};
+    if(!ClientToScreen(info.hwndCaret,&point) || point.x<rect.left || point.y<rect.top ||
+       point.x+ (w?w:1)>rect.right || point.y+h>rect.bottom) return false;
+    if(!room_owns_hwnd(c,WindowFromPoint(point))) return false;
+    GUITHREADINFO next{};
+    return composer_gui_focus(c,&next)==info.hwndFocus && next.hwndCaret==info.hwndCaret &&
+        EqualRect(&next.rcCaret,&info.rcCaret) && c.guard();
+}
+
+// 1=exact UIA, 2=exact MSAA Edit, 3=exact-Edit-contained Win32 caret.
+// Every alternative corroborates the guarded room's native GUI focus.
 static int composer_focused(const Client &c,IUIAutomationElement *candidate,const RECT &rect) {
-    HWND hwnd=composer_gui_focus(c);
+    GUITHREADINFO info{};
+    HWND hwnd=composer_gui_focus(c,&info);
     if(!hwnd) return 0;
     UIA_HWND native=nullptr;
     if(SUCCEEDED(candidate->get_CurrentNativeWindowHandle(&native)) && native) {
@@ -307,12 +351,34 @@ static int composer_focused(const Client &c,IUIAutomationElement *candidate,cons
         Ptr<IUIAutomationElement> focused(raw);
         BOOL equal=FALSE;
         if(SUCCEEDED(c.uia->CompareElements(candidate,focused.get(),&equal))) {
-            if(!equal) return 0;  // no fallback against a definite other element
-            if(composer_gui_focus(c)==hwnd) return 1;
-            return 0;
+            if(equal) return composer_gui_focus(c)==hwnd?1:0;
+            if(!is_focused_wrapper(c,candidate,focused.get())) return 0;
         }
     }
     if(focused_by_msaa(c,hwnd,rect) && composer_gui_focus(c)==hwnd) return 2;
+    return caret_in_composer(c,info,rect)?3:0;
+}
+
+// Send the click messages only to the target under the exact Edit midpoint;
+// never move/click the X11 pointer and never deliver a key, paste or send.
+static int focus_composer_at_hit(const Client &c,IUIAutomationElement *candidate,const RECT &rect) {
+    const POINT p{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
+    const HWND hit=WindowFromPoint(p);
+    POINT down=p;
+    RECT client{};
+    if(composer_hit(c,candidate,rect) || !room_owns_hwnd(c,hit) ||
+       !ScreenToClient(hit,&down) || !GetClientRect(hit,&client) || !PtInRect(&client,down) ||
+       down.x>32767 || down.y>32767 || WindowFromPoint(p)!=hit || !c.guard()) return 76;
+    const LPARAM where=MAKELPARAM(down.x,down.y);
+    DWORD_PTR ignored=0;
+    const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+    if(!SendMessageTimeoutW(hit,WM_LBUTTONDOWN,MK_LBUTTON,where,flags,400,&ignored)) return 77;
+    POINT up=p;
+    if(composer_hit(c,candidate,rect) || WindowFromPoint(p)!=hit ||
+       !room_owns_hwnd(c,hit) || !ScreenToClient(hit,&up) ||
+       !GetClientRect(hit,&client) || !PtInRect(&client,up) ||
+       up.x!=down.x || up.y!=down.y || !c.guard() ||
+       !SendMessageTimeoutW(hit,WM_LBUTTONUP,0,where,flags,400,&ignored)) return 79;
     return 0;
 }
 
@@ -347,19 +413,26 @@ static int composer_focus(const Client &c,const wchar_t *encoded,bool set_focus)
     if(!candidate) return other_role?75:64;
     if(int reason=composer_hit(c,candidate.get(),rect)) return reason;
     int verified=composer_focused(c,candidate.get(),rect);
+    bool targeted=false;
     if(!verified && set_focus) {
         if(explicit_bool(candidate.get(),UIA_IsKeyboardFocusablePropertyId)==0) return 74;
         if(int reason=composer_hit(c,candidate.get(),rect)) return reason;
-        if(FAILED(candidate->SetFocus())) return 65;
+        if(FAILED(candidate->SetFocus())) {
+            if(int reason=focus_composer_at_hit(c,candidate.get(),rect)) return reason;
+            targeted=true;
+        }
         for(int attempt=0;attempt<3 && !verified;++attempt) {
             if(attempt) Sleep(40);
             verified=composer_focused(c,candidate.get(),rect);
         }
     }
-    if(!verified) return composer_gui_focus(c)?66:71;
-    if(int reason=composer_hit(c,candidate.get(),rect)) return reason;
-    if(!composer_focused(c,candidate.get(),rect)) return 66;
-    puts(verified==1?"focused_exact_uia":"focused_exact_msaa");
+    if(!verified) return targeted?78:(composer_gui_focus(c)?66:71);
+    if(int reason=composer_hit(c,candidate.get(),rect)) return targeted?78:reason;
+    verified=composer_focused(c,candidate.get(),rect);
+    if(!verified) return targeted?78:66;
+    if(verified==1) puts(targeted?"focused_exact_uia_targeted":"focused_exact_uia");
+    else if(verified==2) puts(targeted?"focused_exact_msaa_targeted":"focused_exact_msaa");
+    else puts(targeted?"focused_exact_caret_targeted":"focused_exact_caret");
     return 0;
 }
 // Native UIA can expose a name through LegacyIAccessible even when the

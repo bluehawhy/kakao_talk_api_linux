@@ -761,16 +761,27 @@ class HybridRoom:
                      {32:"window",63:"bounds",64:"edit_missing",65:"set_failed",
                       66:"focus_unverified",67:"tree_unavailable",68:"edit_ambiguous",
                       69:"win32_owner",70:"not_editable",71:"gui_focus",
-                      74:"not_focusable",75:"role"}.get(exc.returncode,"helper"))
+                      74:"not_focusable",75:"role",76:"targeted_hit_unverified",
+                      77:"targeted_down_unconfirmed",78:"targeted_focus_unverified",
+                      79:"targeted_up_unconfirmed"}.get(exc.returncode,"helper"))
             print("KAKAO_HYBRID composer_native_focus",stage,outcome,flush=True)
+            # A native mouse message may already have been attempted. Stop
+            # rather than fall into a second focus attempt with physical input.
+            if set_focus and (exc.kind=="timeout" or exc.returncode in {77,78,79}):
+                _reject("hybrid_draft_unverified")
             _reject("hybrid_composer_unverified")
         except (DesktopError,OSError):
             print("KAKAO_HYBRID composer_native_focus",stage,"helper",flush=True)
             _reject("hybrid_composer_unverified")
-        evidence={b"focused_exact_uia":"uia",b"focused_exact_msaa":"msaa"}.get(receipt.strip())
+        evidence={b"focused_exact_uia":"uia",b"focused_exact_msaa":"msaa",
+                  b"focused_exact_caret":"caret"}.get(receipt.strip())
+        if evidence is None and set_focus:
+            evidence={b"focused_exact_uia_targeted":"uia_targeted",
+                      b"focused_exact_msaa_targeted":"msaa_targeted",
+                      b"focused_exact_caret_targeted":"caret_targeted"}.get(receipt.strip())
         if evidence is None:
             print("KAKAO_HYBRID composer_native_focus",stage,"receipt",flush=True)
-            _reject("hybrid_composer_unverified")
+            _reject("hybrid_draft_unverified" if set_focus else "hybrid_composer_unverified")
         self._guard_composer_geometry(focus,data,authorize)
         print("KAKAO_HYBRID composer_native_focus",stage,"verified",evidence,flush=True)
 

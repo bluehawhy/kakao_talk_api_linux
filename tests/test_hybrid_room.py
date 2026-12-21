@@ -813,3 +813,44 @@ class HybridRoomTests(unittest.TestCase):
             self.assertNotIn(focus.title,str(log.call_args_list))
         room.desktop.click.assert_not_called()
         room.desktop.press.assert_not_called()
+
+
+    def test_native_targeted_focus_requires_separate_read_only_receipt_before_write(self):
+        # 목적/방법: 제한된 네이티브 포커스와 읽기-only 재확인을 구별한다.
+        # 재확인이 클릭을 다시 했다고 응답하거나 포커스 증거가 없으면 차단.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        focus=Focus(42,42,"합성 방",9,"10")
+        data,row,_=self._prior_composer()
+        data["rows"]=[row]
+        auth=Mock()
+        with patch.object(room,"_guard_composer_geometry"), \
+             patch.object(h,"_run",side_effect=[b"focused_exact_caret_targeted\n",
+                b"focused_exact_caret\n",b"focused_exact_caret_targeted\n"]) as bridge:
+            room._native_composer_focus(focus,data,row,auth,set_focus=True)
+            room._native_composer_focus(focus,data,row,auth)
+            with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                room._native_composer_focus(focus,data,row,auth)
+        self.assertEqual([c.args[2] for c in bridge.call_args_list],[
+            "focus_room_composer","check_room_composer_focus","check_room_composer_focus"])
+        room.desktop.click.assert_not_called()
+        room.desktop.press.assert_not_called()
+
+    def test_uncertain_targeted_focus_does_not_fall_back_to_physical_input(self):
+        # 목적/방법: 네이티브 DOWN/UP/결과가 불확실하거나 출력이 누락되면
+        # 대체 물리 클릭을 시작할 수 있는 오류와 구분하여 중단한다.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        focus=Focus(42,42,"합성 방",9,"10")
+        data,row,_=self._prior_composer()
+        data["rows"]=[row]
+        responses=(h.DesktopCommandError("down",kind="exit",returncode=77),
+                   h.DesktopCommandError("focus",kind="exit",returncode=78),
+                   h.DesktopCommandError("up",kind="exit",returncode=79),
+                   h.DesktopCommandError("timeout",kind="timeout"),b"")
+        for response in responses:
+            with self.subTest(kind=type(response).__name__),patch.object(room,"_guard_composer_geometry"), \
+                 patch.object(h,"_run",side_effect=[response]) as bridge, \
+                 self.assertRaisesRegex(NamedChatError,"hybrid_draft_unverified"):
+                room._native_composer_focus(focus,data,row,Mock(),set_focus=True)
+            bridge.assert_called_once()
+        room.desktop.click.assert_not_called()
+        room.desktop.press.assert_not_called()
