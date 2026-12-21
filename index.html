@@ -2009,6 +2009,7 @@
             hybrid_control_unverified:"검색할 화면의 버튼을 확인하지 못했어요. 팝업을 확인해 주세요.",
             hybrid_chat_header_unverified:"최대화한 화면에서 카카오톡 채팅 탭을 확인하지 못했어요.",
             hybrid_search_field_unverified:"채팅 탭에서 검색 입력칸을 확인하지 못했어요.",
+            search_text_unverified:"검색 칸에 이름이 정확히 들어갔는지 확인하지 못했어요. 채팅방은 열지 않았어요.",
             hybrid_frame_changed:"작업 직전에 화면이 바뀌었어요. 팝업이나 알림이 사라진 뒤 다시 눌러 주세요.",
             hybrid_window_geometry_changed:"작업 중 창 크기가 바뀌었어요. 창이 고정된 뒤 다시 눌러 주세요.",
             hybrid_composer_not_empty:"현재 입력칸에 이미 메시지가 있어요. 덮어쓰지 않았어요.",
@@ -2017,7 +2018,7 @@
             hybrid_result_unverified:"검색 결과에서 이름이 정확히 일치하는 채팅방을 확인하지 못했어요."
           };
           if(action==="send"&&blocked[error.code])remember(null);
-          if(action==="open"&&payload.name&&error.code==="hybrid_result_unverified"){
+          if(action==="open"&&payload.name&&["hybrid_result_unverified","search_text_unverified"].includes(error.code)){
             window.dispatchEvent(new CustomEvent("kakao-open-review-offer",{detail:payload.name}));
           }
           line.textContent=blocked[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":

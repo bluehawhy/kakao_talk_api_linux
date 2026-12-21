@@ -1577,6 +1577,131 @@ static int inspect_room_kind(const Client &c) {
     return 0;
 }
 
+static bool valid_search_query(const wchar_t *query) {
+    const size_t units=wcslen(query);
+    if(!units || units>240) return false;
+    size_t chars=0;
+    for(size_t i=0;i<units;++i) {
+        const unsigned u=unsigned(query[i]);
+        if(u<32 || (u>=127 && u<=159) || u==0x2028 || u==0x2029 ||
+           u==0xfffe || u==0xffff || (u>=0xdc00 && u<=0xdfff)) return false;
+        if(u>=0xd800 && u<=0xdbff) {
+            if(++i==units || unsigned(query[i])<0xdc00 || unsigned(query[i])>0xdfff) return false;
+        }
+        ++chars;
+    }
+    return chars<=120;
+}
+
+static bool physical_modifiers_idle() {
+    for(int key:{VK_CONTROL,VK_SHIFT,VK_MENU,VK_LWIN,VK_RWIN})
+        if(GetAsyncKeyState(key)<0) return false;
+    return true;
+}
+
+static INPUT search_key(WORD key,WORD scan=0,DWORD flags=0) {
+    INPUT event{};
+    event.type=INPUT_KEYBOARD;
+    event.ki.wVk=key;
+    event.ki.wScan=scan;
+    event.ki.dwFlags=flags;
+    return event;
+}
+
+static bool exact_search_focus(const Client &c,HWND focused,const RECT &edit_rect) {
+    RECT caret{};
+    return focused && composer_gui_focus(c)==focused && search_native_caret(c,caret) &&
+        caret.left>=edit_rect.left && caret.top>=edit_rect.top &&
+        caret.right<=edit_rect.right && caret.bottom<=edit_rect.bottom &&
+        composer_gui_focus(c)==focused;
+}
+
+static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded) {
+    if(!c.guard() || !query || !valid_search_query(query)) return 90;
+    RECT expected{};
+    wchar_t trailing=0;
+    if(!encoded || wcslen(encoded)>63 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&expected.left,&expected.top,&expected.right,&expected.bottom,&trailing)!=4)
+        return 91;
+    const LONG width=c.bounds.right-c.bounds.left;
+    if(expected.left<c.bounds.left+chat_rail(width) || expected.right>c.bounds.right ||
+       expected.top<c.bounds.top+58 || expected.top>c.bounds.top+125 ||
+       expected.bottom>c.bounds.bottom || expected.bottom-expected.top<12 ||
+       expected.bottom-expected.top>48 || expected.right-expected.left<(width/8<120?width/8:120))
+        return 91;
+    HWND focus=composer_gui_focus(c);
+    if(!exact_search_focus(c,focus,expected)) return 92;
+    auto tree=all_controls(c);
+    const int n=count(tree.get());
+    if(n<1) return 93;
+    Ptr<IUIAutomationElement> selected;
+    for(int i=0;i<n;++i) {
+        auto item=at(tree.get(),i);
+        RECT r{};
+        CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&r)) || !EqualRect(&r,&expected)) continue;
+        if(selected) return 94;
+        selected=std::move(item);
+    }
+    if(!selected || !writable_composer(selected.get())) return 95;
+    UIA_HWND owner_handle=nullptr;
+    if(SUCCEEDED(selected->get_CurrentNativeWindowHandle(&owner_handle)) && owner_handle) {
+        HWND edit_handle=reinterpret_cast<HWND>(owner_handle);
+        if(!room_owns_hwnd(c,edit_handle) || !native_composer_control_safe(edit_handle) ||
+           (edit_handle!=focus && !IsChild(edit_handle,focus))) return 95;
+    }
+    IUIAutomationElement *reported=nullptr;
+    if(SUCCEEDED(c.uia->GetFocusedElement(&reported)) && reported) {
+        Ptr<IUIAutomationElement> active(reported);
+        BOOL equal=FALSE;
+        if(FAILED(c.uia->CompareElements(selected.get(),active.get(),&equal)) ||
+           (!equal && !is_focused_wrapper(c,selected.get(),active.get()))) return 92;
+    }
+    // Never manufacture key-up for a modifier the operator already held.
+    if(!exact_search_focus(c,focus,expected) || !physical_modifiers_idle()) return 96;
+    INPUT select_all[]={
+        search_key(VK_CONTROL),search_key('A'),search_key('A',0,KEYEVENTF_KEYUP),
+        search_key(VK_CONTROL,0,KEYEVENTF_KEYUP)
+    };
+    const UINT selection=SendInput(ARRAYSIZE(select_all),select_all,sizeof(INPUT));
+    if(selection!=ARRAYSIZE(select_all)) {
+        // If only our Ctrl-down was accepted, attempt release on the same
+        // foreground Kakao client. Do not repeat the selection/write action.
+        if(selection>0 && c.guard()) {
+            INPUT release=search_key(VK_CONTROL,0,KEYEVENTF_KEYUP);
+            SendInput(1,&release,sizeof(INPUT));
+        }
+        return 97;
+    }
+    Sleep(55);
+    for(size_t i=0;query[i];++i) {
+        if(!exact_search_focus(c,focus,expected) || !physical_modifiers_idle()) return 98;
+        // Keep surrogate halves in one bounded send; Qt translates VK_PACKET
+        // to characters. Do not use Return, physical typing, or a clipboard.
+        INPUT input[4]{};
+        const WORD first=WORD(query[i]);
+        input[0]=search_key(0,first,KEYEVENTF_UNICODE);
+        input[1]=search_key(0,first,KEYEVENTF_UNICODE|KEYEVENTF_KEYUP);
+        UINT events=2;
+        if(first>=0xd800 && first<=0xdbff) {
+            const WORD second=WORD(query[++i]);
+            input[2]=search_key(0,second,KEYEVENTF_UNICODE);
+            input[3]=search_key(0,second,KEYEVENTF_UNICODE|KEYEVENTF_KEYUP);
+            events=4;
+        }
+        if(SendInput(events,input,sizeof(INPUT))!=events) return 99;
+        Sleep(30);
+    }
+    Sleep(210);
+    if(!exact_search_focus(c,focus,expected)) return 98;
+    auto reported_value=accessible_value(selected.get());
+    if(!reported_value) reported_value=msaa_read_at(c,expected,false);
+    if(!exact_search_focus(c,focus,expected)) return 98;
+    puts(same(reported_value.get(),query)?"search_input_exact":"search_input_unconfirmed");
+    return 0;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
@@ -1586,6 +1711,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
+    if(!wcscmp(mode,L"replace_search_query")) return replace_search_query(c,name,expected_text);
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
     if(!wcscmp(mode,L"focus_room_composer")) return composer_focus(c,expected_text,true);
     if(!wcscmp(mode,L"check_room_composer_focus")) return composer_focus(c,expected_text,false);
@@ -1712,18 +1838,19 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
+    const bool replace_search_mode=!wcscmp(mode,L"replace_search_query");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    if((message_mode||edit_focus_mode||send_button_mode)!=(argc==4)) return 30;
+    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode)!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
-    if(wcslen(argv[2])>(generic?120:32)) return 30;
+    bool generic=replace_search_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    if(replace_search_mode ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
@@ -1734,7 +1861,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
-    if(!native_window && !composer && !login_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!native_window && !composer && !login_mode && !replace_search_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
@@ -1750,7 +1877,7 @@ int wmain(int argc,wchar_t **argv) {
         IUIAutomationElement *root=nullptr;
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
-            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode)?argv[3]:nullptr);
+            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode)?argv[3]:nullptr);
         }
     }
     c.root.reset();
