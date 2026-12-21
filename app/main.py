@@ -1472,9 +1472,37 @@ def maximize_active_kakao_window(authorization: str | None = Header(default=None
         return _named_chat_error(exc)
 
 
+class KakaoWindowModeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["maximize", "restore"]
+
+
+def _kakao_window_mode(action, authorization):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        result = window_maximize.display_mode(auth, action)
+        return JSONResponse(result, headers=NO_STORE)
+    except (NamedChatError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.get("/v1/desktop/chat-send/window-mode")
+def get_kakao_window_mode(authorization: str | None = Header(default=None)):
+    return _kakao_window_mode(None, authorization)
+
+
+@app.post("/v1/desktop/chat-send/window-mode")
+def change_kakao_window_mode(body: KakaoWindowModeRequest,
+                             authorization: str | None = Header(default=None)):
+    return _kakao_window_mode(body.action, authorization)
+
+
 class CurrentChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["open", "read", "archive", "draft", "send", "maximize"]
+    name: StrictStr | None = Field(default=None, min_length=1, max_length=120)
     text: StrictStr | None = Field(default=None, min_length=1, max_length=512)
     request_id: UUID4 | None = None
 
@@ -1490,8 +1518,10 @@ def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
         if (body.text is not None) != (action == "draft") or (
                 (body.request_id is not None) != (action in {"read", "send"})):
             raise NamedChatError("invalid_chat_request", 422)
+        if body.name is not None and action != "open":
+            raise NamedChatError("invalid_chat_request", 422)
         if action == "open":
-            result = _current_chat.open_selected(auth)
+            result = _current_chat.open_named(body.name, auth) if body.name is not None else _current_chat.open_selected(auth)
         elif action == "maximize":
             result = window_maximize.maximize(auth)
         elif action == "draft":

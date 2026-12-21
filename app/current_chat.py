@@ -7,6 +7,7 @@ from app.closed_room_target import shell_identity
 from app.desktop_control import DesktopError, _run, desktop_transaction
 from app.hybrid_room import _crop, _rect, _same_pixels
 from app.internal_draft import DraftRejected, current_focus
+from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
 from app.web_steps import ChatSteps
 
@@ -24,6 +25,21 @@ class CurrentChat:
             raise NamedChatError("not_a_chat_window") from None
         self.hybrid._guard_room(focus, authorize)
         return focus
+
+    def open_named(self, name, authorize):
+        """Search/open one exact room name only for the explicit Open action."""
+        if not name or len(name) > 120 or name.strip() != name or not name.isprintable():
+            raise NamedChatError("invalid_chat_request", 422)
+        with desktop_transaction(timeout=5):
+            authorize()
+            try:
+                focus = open_registered_room(name)
+            except RoomTargetError as exc:
+                if exc.code != "room_not_found":
+                    raise
+                focus = self.hybrid.open(name, authorize=authorize)
+            self.hybrid._guard_room(focus, authorize)
+            return {"state": "opened"}
 
     def open_selected(self, authorize):
         """Activate the focused, selected Kakao list row; do not search by name."""

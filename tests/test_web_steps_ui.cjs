@@ -5,18 +5,19 @@ class N{
   addEventListener(key,handler){this.events[key]=handler;}
   fire(key,event={preventDefault(){}}){return this.events[key]?.(event);}
   replaceChildren(){}
+  dispatchEvent(e){return this.fire(e.type,e);}
   reportValidity(){return true;}
 }
 function fixture(script,reply) {
   const nodes={},get=id=>nodes[id]??=new N(),requests=[];
-  const world={window:new N(),document:{getElementById:get},
+  const world={window:new N(),Event:class{constructor(type){this.type=type;}},document:{getElementById:get},
     sessionStorage:{getItem:()=>null,setItem(){},removeItem(){}},
     crypto:{randomUUID:()=>"a7ce1884-351b-45ba-a884-d28668e7542f"},
-    token:"fixture",api:async (path,options)=>{const body=JSON.parse(options.body);requests.push({path,body});return reply(body);},
+    token:"fixture",api:async (path,options)=>{const body=options?.body?JSON.parse(options.body):null;requests.push({path,body});return reply(body);},
     kakaoLoginButton:get("kakao-login-button"),kakaoAccountInput:get("kakao-account"),
     kakaoPasswordInput:get("kakao-password"),kakaoLoginNotice:get("kakao-login-notice")};
   vm.runInNewContext(script,world);
-  return {get,requests};
+  return {get,requests,window:world.window};
 }
 test("login fields use three disjoint actions and Enter does not submit",async()=>{
   // 목적/방법: 각 버튼의 정확한 요청 본문과 비밀번호 입력 후에도 명시적 클릭 없이는 미제출임을 확인한다.
@@ -38,27 +39,57 @@ test("login fields use three disjoint actions and Enter does not submit",async()
   await f.get("kakao-login-button").fire("click");
   assert.deepEqual(f.requests[2].body,{action:"submit",ticket:"password-ticket",username:"a@example.invalid"});
 });
-test("send, draft, maximize and open work independently without naming a recipient",async()=>{
+test("only Open uses the typed room; messages remain independent",async()=>{
   // 목적/방법: 로그인 직후 전송을 먼저 요청하고, 폼 Enter나 다른 작업이 메시지를 보내지 않는지 검증한다.
   const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
   const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
   const f=fixture(s.slice(a),b=>({open:{state:"opened"},draft:{state:"draft_verified"},
-    send:{state:"dispatched_unconfirmed"},maximize:{state:"maximized"}})[b.action]);
-  for(const id of ["open","read","archive","draft","button","maximize"]){
+    send:{state:"dispatched_unconfirmed"}})[b.action]);
+  for(const id of ["open","read","archive","draft","button"]){
     assert.equal(f.get("web-chat-send-"+id).disabled,false);
   }
   f.get("web-chat-send-form").fire("submit");assert.equal(f.requests.length,0);
+  f.get("web-chat-send-room").value="정확한 방";
   f.get("web-chat-send-text").value="웹 입력칸에만 있는 초안";
   await f.get("web-chat-send-button").fire("click");
   await f.get("web-chat-send-draft").fire("click");
   assert.match(f.get("web-chat-send-status").textContent,/아직 보내지 않았어요/);
-  await f.get("web-chat-send-maximize").fire("click");
   await f.get("web-chat-send-open").fire("click");
   assert.deepEqual(f.requests.map(x=>x.body),[
     {action:"send",request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"},
     {action:"draft",text:"웹 입력칸에만 있는 초안"},
-    {action:"maximize"},{action:"open"}
+    {action:"open",name:"정확한 방"}
   ]);
   assert.ok(f.requests.every(r=>r.path.endsWith("/current-action")));
-  assert.doesNotMatch(html,/id="web-chat-send-room"|id="web-chat-send-attach"/);
+  assert.doesNotMatch(html,/id="web-chat-send-attach"/);
+});
+
+
+test("window button labels follow confirmed status and retain the mode after failed transitions",async()=>{
+  // 목적/방법: 이미 최대화된 창, 복원 실패, 이미 복원된 창, 최대화 실패를 양쪽 버튼에서 검증한다.
+  const start=html.indexOf('    (() => {\n      const button=document.getElementById("kakao-window-maximize");');
+  const script=html.slice(start,html.indexOf('    ocrButton.addEventListener',start));
+  const replies=[
+    {state:"observed",mode:"maximized"},
+    {state:"blocked",mode:"maximized",reason:"window_restore_not_applied"},
+    {state:"unchanged",mode:"normal"},
+    {state:"blocked",mode:"normal",reason:"window_maximize_not_applied"},
+    {state:"changed",mode:"maximized"}
+  ];
+  const f=fixture(script,()=>replies.shift());
+  f.window.fire("kakao-chat-session");
+  await new Promise(resolve=>setImmediate(resolve));
+  const one=f.get("kakao-window-maximize"), two=f.get("web-chat-send-maximize");
+  assert.equal(one.textContent,"화면 최대화 취소");
+  await two.fire("click");
+  assert.equal(one.textContent,"화면 최대화 취소");
+  assert.match(f.get("web-chat-window-status").textContent,/돌아가지 않았어요/);
+  await one.fire("click");
+  assert.equal(two.textContent,"화면 최대화");
+  await two.fire("click");
+  assert.equal(two.textContent,"화면 최대화");
+  assert.match(f.get("kakao-window-maximize-status").textContent,/최대화되지 않았어요/);
+  await one.fire("click");
+  assert.equal(two.textContent,"화면 최대화 취소");
+  assert.deepEqual(f.requests.map(r=>r.body),[null,{action:"restore"},{action:"restore"},{action:"maximize"},{action:"maximize"}]);
 });

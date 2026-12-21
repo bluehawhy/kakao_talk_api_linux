@@ -127,10 +127,12 @@
         <section class="card tools" aria-labelledby="chat-open-title">
           <h3 id="chat-open-title">채팅창 제어</h3>
           <div class="controls">
+            <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" disabled></label>
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
-            <button id="web-chat-send-maximize" type="button" disabled>채팅창 최대화</button>
+            <button id="web-chat-send-maximize" type="button" disabled>화면 최대화</button>
           </div>
-          <p class="ocr-summary">카카오톡 목록에서 선택한 항목을 열어요. 창을 열면 읽음으로 표시될 수 있어요.</p>
+          <p id="web-chat-window-status" class="row-status" role="status" aria-live="polite"></p>
+          <p class="ocr-summary">이름을 입력하면 일치하는 방을 검색해서 열어요. 비워두면 카카오톡 목록에서 선택한 방을 열어요. 방을 열면 읽음으로 표시될 수 있어요.</p>
         </section>
         <section class="card tools" aria-labelledby="chat-read-current-title">
           <h3 id="chat-read-current-title">말풍선 읽기</h3>
@@ -171,7 +173,7 @@
             <strong class="row-title">화면 보기</strong>
             <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
             <button id="screen-refresh-button" type="button" disabled>새로고침</button>
-            <button id="kakao-window-maximize" type="button" disabled>카카오톡 창 최대화</button>
+            <button id="kakao-window-maximize" type="button" disabled>화면 최대화</button>
             <button id="bubble-preview-open" type="button" disabled>말풍선 보기</button>
             <button id="fullscreen" type="button">전체화면</button>
           </div>
@@ -851,29 +853,53 @@
     })();
     (() => {
       const button=document.getElementById("kakao-window-maximize");
-      const result=document.getElementById("kakao-window-maximize-status");
-      const reset=()=>{button.disabled=!token;result.textContent="";};
-      window.addEventListener("kakao-chat-session",reset);
-      button.addEventListener("click",async()=>{
-        if(!token||button.disabled)return;
-        const viewer=token;
-        button.disabled=true;result.textContent="카카오톡 창을 최대화하는 중…";
+      const buttons=[button,document.getElementById("web-chat-send-maximize")];
+      const results=[document.getElementById("kakao-window-maximize-status"),document.getElementById("web-chat-window-status")];
+      const path="/v1/desktop/chat-send/window-mode";
+      let mode=null,busy=false,generation=0;
+      const label=()=>mode==="maximized"?"화면 최대화 취소":"화면 최대화";
+      const sync=()=>{for(const b of buttons){b.textContent=label();b.disabled=!token||busy;}};
+      const show=text=>{for(const result of results)result.textContent=text;};
+      const errorText=code=>({
+        maximize_target_unverified:"맨 앞에 카카오톡 창이 없어 전환할 수 없어요.",
+        maximize_target_changed:"대상 창이 바뀌었어요. 현재 창을 확인한 뒤 다시 눌러 주세요.",
+        window_state_unverified:"카카오톡 창의 현재 최대화 상태를 확인하지 못했어요.",
+        window_manager_command_failed:"창 관리자에게 전환을 요청하지 못했어요.",
+        window_maximize_not_applied:"창 관리자가 요청을 받았지만 창이 최대화되지 않았어요.",
+        window_restore_not_applied:"창 관리자가 요청을 받았지만 기본 크기로 돌아가지 않았어요.",
+        desktop_blocked:"서버의 화면 작업이 진행 중이거나 창에 접근할 수 없어요."
+      })[code]||"카카오톡 창 상태를 확인하거나 전환하지 못했어요.";
+      async function run(action){
+        if(!token||busy)return;
+        const attempt=++generation;
+        busy=true;sync();
+        if(action)show(action==="restore"?"기본 크기로 전환하는 중…":"창을 최대화하는 중…");
         try{
-          const r=await api("/v1/desktop/chat-send/maximize-active",{method:"POST"});
-          if(viewer!==token)return;
-          result.textContent=r.state==="maximized"?"카카오톡 창을 최대화했어요.":
-            r.state==="already_maximized"?"이미 최대화된 창이에요.":"최대화 여부를 확인하지 못했어요.";
+          const options=action?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})}:undefined;
+          const r=await api(path,options);
+          if(attempt!==generation)return;
+          if(!["maximized","normal","partial"].includes(r.mode))throw new Error("unverified window mode");
+          mode=r.mode;
+          if(action){
+            show(r.state==="blocked"?errorText(r.reason)+(mode==="partial"?" 한 방향만 최대화된 상태예요.":""):
+              r.state==="unchanged"?(mode==="maximized"?"이미 최대화된 상태예요.":"이미 기본 크기예요."):
+              mode==="maximized"?"창을 최대화했어요.":"창을 기본 크기로 돌렸어요.");
+          }else show("");
         }catch(error){
-          if(viewer!==token)return;
+          if(attempt!==generation)return;
           if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
-          result.textContent=({
-            maximize_target_unverified:"맨 앞에 카카오톡 창을 띄운 후 다시 시도해 주세요.",
-            maximize_target_changed:"대상 창이 바뀌어 최대화하지 않았어요.",
-            maximize_unconfirmed:"카카오톡 창이 최대화됐는지 확인하지 못했어요."
-          })[error.code]||"카카오톡 창을 최대화하지 못했어요.";
-        }finally{if(viewer===token)button.disabled=false;}
+          if(["maximize_target_unverified","maximize_target_changed","window_state_unverified"].includes(error.code))mode=null;
+          if(action)show(errorText(error.code));
+        }finally{if(attempt===generation){busy=false;sync();}}
+      }
+      window.addEventListener("kakao-chat-session",()=>{
+        generation++;busy=false;mode=null;show("");sync();
+        if(token)run(null);
       });
-      reset();
+      window.addEventListener("kakao-chat-window-changed",()=>run(null));
+      window.addEventListener("focus",()=>run(null));
+      for(const b of buttons)b.addEventListener("click",()=>run(mode==="maximized"?"restore":"maximize"));
+      sync();
     })();
     ocrButton.addEventListener("click", async () => {
       const requestToken = token;
@@ -1783,10 +1809,10 @@
     })();
     (() => {
       const el = (id) => document.getElementById("web-chat-send-" + id);
-      const form=el("form"),body=el("text"),send=el("button"),check=el("status-button"),
+      const form=el("form"),body=el("text"),room=el("room"),send=el("button"),check=el("status-button"),
         line=el("status"),readResults=el("read-results");
       const buttons={open:el("open"),read:el("read"),archive:el("archive"),
-        draft:el("draft"),send,maximize:el("maximize")};
+        draft:el("draft"),send};
       const key="kakao-web-send-pending-v1";
       let request=null,busy=false,version=0;
       try{request=sessionStorage.getItem(key);}catch{}
@@ -1795,7 +1821,7 @@
       }
       function sync(){
         for(const button of Object.values(buttons))button.disabled=!token||busy;
-        body.disabled=!token||busy;
+        body.disabled=room.disabled=!token||busy;
         // An unknown send outcome protects only Send, not the other actions.
         send.disabled=send.disabled||!!request;
         check.hidden=!request;check.disabled=!token||busy||!request;
@@ -1816,7 +1842,7 @@
         })[data.state]||"전송 결과를 확인하지 못했어요.";
       }
       window.addEventListener("kakao-chat-session",()=>{
-        version++;busy=false;body.value="";line.textContent="";readResults.replaceChildren();sync();
+        version++;busy=false;body.value=room.value="";line.textContent="";readResults.replaceChildren();sync();
       });
       form.addEventListener("submit",event=>event.preventDefault());
       const step=payload=>api("/v1/desktop/chat-send/current-action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
@@ -1826,22 +1852,21 @@
         const text=body.value;
         if(action==="draft"&&!text.trim()){line.textContent="웹 입력란에 메시지를 적어 주세요.";return;}
         const payload={action};
+        if(action==="open"&&room.value.trim())payload.name=room.value.trim();
         if(action==="draft")payload.text=text;
         if(action==="read"||action==="send")payload.request_id=crypto.randomUUID();
         if(action==="send")remember(payload.request_id);
         readResults.replaceChildren();
         busy=true;const attempt=++version;sync();
-        line.textContent=({open:"카카오톡에서 선택한 채팅방 확인 중…",
+        line.textContent=({open:"채팅방을 찾고 여는 중…",
           read:"열린 채팅방에서 말풍선 읽는 중…",archive:"현재 채팅방의 저장 결과 확인 중…",
-          maximize:"현재 카카오톡 창 최대화 중…",draft:"현재 채팅창에 메시지 입력 중…",send:"현재 입력칸의 메시지 확인 중…"})[action];
+          draft:"현재 채팅창에 메시지 입력 중…",send:"현재 입력칸의 메시지 확인 중…"})[action];
         try{
           const data=await step(payload);
           if(attempt!==version)return;
           if(action==="open"&&data.state==="opened"){
-            line.textContent="선택한 채팅방을 열었어요.";
-          }else if(action==="maximize"){
-            line.textContent=data.state==="maximized"?"카카오톡 창을 최대화했어요.":
-              data.state==="already_maximized"?"카카오톡 창이 이미 최대화돼 있어요.":"최대화 여부를 확인하지 못했어요.";
+            line.textContent="채팅방을 열었어요.";
+            window.dispatchEvent(new Event("kakao-chat-window-changed"));
           }else if(action==="archive"&&data.state==="archive"){
             renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
           }else if(action==="draft"&&data.state==="draft_verified"){
@@ -1870,7 +1895,9 @@
             current_draft_unverified:"현재 대화창 입력칸의 메시지를 확인하지 못했어요. 보내지 않았어요.",
             hybrid_composer_unverified:"현재 대화창의 입력칸을 확인하지 못했어요.",
             hybrid_composer_not_empty:"현재 입력칸에 이미 메시지가 있어요. 덮어쓰지 않았어요.",
-            maximize_unconfirmed:"최대화됐는지 확인하지 못했어요."
+            room_not_found:"입력한 이름과 일치하는 채팅방을 찾지 못했어요.",
+            room_ambiguous:"같은 이름의 후보가 여러 개라 열지 않았어요.",
+            hybrid_result_unverified:"검색 결과에서 이름이 정확히 일치하는 채팅방을 확인하지 못했어요."
           };
           if(action==="send"&&blocked[error.code])remember(null);
           line.textContent=blocked[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":

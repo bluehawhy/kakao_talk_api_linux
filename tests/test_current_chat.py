@@ -7,6 +7,7 @@ from PIL import Image
 
 from app.current_chat import CurrentChat
 from app.internal_draft import Focus
+from app.internal_room_target import RoomTargetError
 from app.named_chat import NamedChatError
 
 
@@ -63,3 +64,13 @@ class CurrentChatTests(TestCase):
         ):
             self.assertEqual(self.current.open_selected(self.auth), {"state": "opened"})
         self.assertEqual(run.call_args.args[-2:], ("open_selected", "채팅"))
+
+
+    def test_open_named_falls_back_only_when_no_existing_room(self):
+        # 이미 열린 방이 없을 때만 검색하며, 정확한 창 검증 후에도 전송은 하지 않는다.
+        with patch("app.current_chat.open_registered_room", side_effect=RoomTargetError("room_not_found")):
+            self.h.open.return_value = self.focus
+            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened"})
+        self.h.open.assert_called_once_with("이름🩷", authorize=self.auth)
+        self.h._guard_room.assert_called_once_with(self.focus, self.auth)
+        self.h.desktop.press.assert_not_called()
