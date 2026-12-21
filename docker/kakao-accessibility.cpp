@@ -1017,10 +1017,10 @@ static int native_window_action(const Client &c,const wchar_t *mode) {
     const bool have_work=GetMonitorInfoW(MonitorFromWindow(c.hwnd,MONITOR_DEFAULTTONULL),&monitor);
     const RECT work=monitor.rcWork;
     const RECT before=c.bounds;
-    auto near=[](LONG a,LONG b){ return a-b>=-16 && a-b<=16; };
+    auto edge_aligned=[](LONG a,LONG b){ return a-b>=-16 && a-b<=16; };
     const bool covers=have_work && work.right-work.left>=160 && work.bottom-work.top>=160 &&
-        near(before.left,work.left) && near(before.top,work.top) &&
-        near(before.right,work.right) && near(before.bottom,work.bottom);
+        edge_aligned(before.left,work.left) && edge_aligned(before.top,work.top) &&
+        edge_aligned(before.right,work.right) && edge_aligned(before.bottom,work.bottom);
     if(!wcscmp(mode,L"window_state")) {
         puts(IsZoomed(c.hwnd)||covers?"maximized":"normal");
         return 0;
