@@ -218,7 +218,13 @@ class AutoSelfRoom:
         # 채팅; OCR of the full heading often includes it in the same word.
         # Read the two glyphs on their own; never infer Chats from a badge.
         regions=((int(w*.185),26,int(w*.310),72),(int(w*.17),10,int(w*.56),77))
-        for area,mode,language in ((regions[0],7,"kor"),(regions[0],8,"kor"),(regions[1],11,"kor+eng")):
+        probes=[(regions[0],7,"kor"),(regions[0],8,"kor"),(regions[1],11,"kor+eng")]
+        if w>=720:
+            # The Chats text stays immediately after the sidebar. It does not
+            # move to 18.5% of the desktop width on a maximized Kakao window.
+            wide=(64,24,min(225,w),82)
+            probes=[(wide,7,"kor"),(wide,11,"kor")]+probes
+        for area,mode,language in probes:
             rows=_ocr(frame.image,area,psm=mode,language=language)
             for row in rows:
                 label=_text(row).strip(" ▼▾▸▿▴-–").replace(" ","")

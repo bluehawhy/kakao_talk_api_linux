@@ -1,7 +1,7 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
 const start=html.indexOf('    (() => {\n      const el=id=>document.getElementById("bubble-preview-"+id)');
-const code=html.slice(start,html.indexOf('    (() => {\n      const button=document.getElementById("kakao-window-maximize");',start));
+const code=html.slice(start,html.indexOf('    (() => {\n      const button=document.getElementById("web-chat-send-maximize");',start));
 class N{
   constructor(){this.events={};this.open=false;this.hidden=true}
   addEventListener(name,fn){this.events[name]=fn}

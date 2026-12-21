@@ -252,6 +252,11 @@ static Ptr<IUIAutomationElementArray> all_controls(const Client &c) {
     if(FAILED(c.root->FindAll(TreeScope_Descendants,raw,&items))) return {};
     return Ptr<IUIAutomationElementArray>(items);
 }
+// The sidebar remains near its normal width even if the Chats pane grows.
+static LONG chat_rail(LONG width) {
+    return width/7<68 ? width/7 : 68;
+}
+
 static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int zone) {
     auto a=all_controls(c);
     const int n=count(a.get());
@@ -264,8 +269,8 @@ static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int 
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top;
         if(r.right-r.left>w*2/3 || r.bottom-r.top>100) continue;
-        bool in_zone=zone==0?(x>=w/7 && x<w*3/5 && y>=0 && y<76 && r.bottom-r.top<=48):
-                     zone==1?(x<w/7 && y>=45 && y<145):(x>=w*65/100 && y>=0 && y<76);
+        bool in_zone=zone==0?(x>=chat_rail(w) && x<w*3/5 && y>=0 && y<76 && r.bottom-r.top<=48):
+                     zone==1?(x<chat_rail(w) && y>=45 && y<145):(x>=w*65/100 && y>=0 && y<76);
         if(!in_zone || !c.visible(e.get(),r) || FAILED(e->get_CurrentControlType(&type))) continue;
         auto ntext=accessible_name(e.get());
         if(zone==2?!search_name(ntext.get()):!chat_name(ntext.get())) continue;
@@ -300,8 +305,8 @@ static bool nav_rect(const Client &c,LONG x,LONG y,LONG w,LONG h,int zone) {
         x+w>c.bounds.right || y+h>c.bounds.bottom) return false;
     x-=c.bounds.left; y-=c.bounds.top;
     LONG cw=c.bounds.right-c.bounds.left;
-    if(zone==0) return x>=cw/7 && x<cw*3/5 && y<76;
-    if(zone==1) return x<cw/7 && y>=45 && y<145;
+    if(zone==0) return x>=chat_rail(cw) && x<cw*3/5 && y<76;
+    if(zone==1) return x<chat_rail(cw) && y>=45 && y<145;
     return x>=cw*65/100 && y<76;
 }
 
@@ -419,7 +424,7 @@ static int probe(const Client &c) {
         if(w>0&&h>0) ++positive;
         if(x>=0&&y>=0&&x+w<=width&&y+h<=c.bounds.bottom-c.bounds.top) ++within;
         if(x<0||y<0||w<=0||h<=0||w>width*2/3||h>100||x+w>width||
-           !(y<110||(x<width/7&&y<145))) continue;
+           !(y<110||(x<chat_rail(width)&&y<145))) continue;
         ++zone;
         if(!c.owns(e.get())) continue;
         ++owned;
@@ -430,8 +435,8 @@ static int probe(const Client &c) {
         int supported=(label==1||label==2)?actions(e.get()):0;
         BOOL off=TRUE;
         int visible=SUCCEEDED(e->get_CurrentIsOffscreen(&off))&&!off?1:0;
-        if(label==1 && visible && x>=width/7 && x<width*3/5 && y<76 && h<=48) ++chat_headers;
-        if(label==1 && visible && x<width/7 && y>=45 && y<145 && supported) ++chat_tabs;
+        if(label==1 && visible && x>=chat_rail(width) && x<width*3/5 && y<76 && h<=48) ++chat_headers;
+        if(label==1 && visible && x<chat_rail(width) && y>=45 && y<145 && supported) ++chat_tabs;
         int row[8]={int(type),int(x),int(y),int(w),int(h),label,supported,visible};
         for(int j=0;j<8;j++) data[emitted][j]=row[j];
         ++emitted;
@@ -555,7 +560,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         int direct_shape=0, legacy_shape=0, exact_children=-1;
         bool direct_badge=false, legacy_badge=false, title_child_exact=false;
         if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
-           x>=width/7 && y>=110 && w>=width/3 && h<=110) {
+           x>=chat_rail(width) && y>=110 && w>=width/3 && h<=110) {
             // Compare only the owner's configured name. Never expose other
             // chat names, messages, or composite descriptions.
             wchar_t combined[128]{};
@@ -607,7 +612,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         bool chat_value=room && expected_text && y>=76 && y+h<=height*65/100 &&
                         (type==UIA_TextControlTypeId || type==UIA_ListItemControlTypeId ||
                          type==UIA_DataItemControlTypeId || type==UIA_DocumentControlTypeId);
-        bool nav=top_edit || chat_value || self_candidate || structural_self || (!room && w<=width*2/3 && h<=100 && (y<110||(x<width/7&&y<145)));
+        bool nav=top_edit || chat_value || self_candidate || structural_self || (!room && w<=width*2/3 && h<=100 && (y<110||(x<chat_rail(width)&&y<145)));
         int label=0, supported=0, flags=0;
         UIA_HWND native=nullptr;
         DWORD actual=0;

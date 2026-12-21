@@ -186,3 +186,17 @@ class NavigationTests(unittest.TestCase):
             self.assertTrue(nav._header(data))
             self.assertEqual(nav.target(data,"query_self"),edit)
             self.assertEqual(candidate_result_rows(data),[candidate])
+
+    def test_wide_toolbar_proof_uses_verified_button_not_old_width_fraction(self):
+        from io import BytesIO
+        from PIL import Image, ImageDraw
+        img=Image.new("RGB",(1280,800),"white")
+        draw=ImageDraw.Draw(img)
+        draw.ellipse((1171,40,1184,53),outline="black",width=2)
+        draw.line((1181,50,1187,56),fill="black",width=2)
+        stream=BytesIO()
+        img.save(stream,"PNG")
+        data={"bounds":[0,0,1280,800],"png":base64.b64encode(stream.getvalue()).decode(),"rows":[]}
+        row=[1,1163,32,32,32,50000,1,1,0,1,48]
+        self.assertTrue(nav._visual_search(data,row))
+        self.assertFalse(nav._visual_search(data,[1,970,*row[2:]]))

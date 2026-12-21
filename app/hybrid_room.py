@@ -267,7 +267,8 @@ class HybridRoom:
                 data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop,
                     observer=lambda:self._observe(authorize,name))
             if not rendered or not nav._header(data):
-                _reject("hybrid_control_unverified")
+                print("KAKAO_HYBRID search_blocked header",len(nav._header_rows(data)),rendered,flush=True)
+                _reject("hybrid_chat_header_unverified")
         with phase(Phase.FIND_SEARCH_FIELD):
             # Unlike a message composer, search text is a disposable filter.
             # The exact owned UIA Edit is sufficient to replace the old query.
@@ -298,7 +299,8 @@ class HybridRoom:
                 AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
                 data=self._observe(authorize,name)
             if not nav._header(data) or not nav._search_edit(data):
-                _reject("strict_uia_search_unverified" if strict else "hybrid_control_unverified")
+                print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)
+                _reject("strict_uia_search_unverified" if strict else "hybrid_search_field_unverified")
             row=nav.target(data,"query_self")
         with phase(Phase.ENTER_QUERY):
             self._click_main(shell,data,row,authorize)

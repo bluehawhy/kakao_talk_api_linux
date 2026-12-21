@@ -67,7 +67,7 @@ test("only Open uses the typed room; messages remain independent",async()=>{
 
 test("window button labels follow confirmed status and retain the mode after failed transitions",async()=>{
   // 목적/방법: 이미 최대화된 창, 복원 실패, 이미 복원된 창, 최대화 실패를 양쪽 버튼에서 검증한다.
-  const start=html.indexOf('    (() => {\n      const button=document.getElementById("kakao-window-maximize");');
+  const start=html.indexOf('    (() => {\n      const button=document.getElementById("web-chat-send-maximize");');
   const script=html.slice(start,html.indexOf('    ocrButton.addEventListener',start));
   const replies=[
     {state:"observed",mode:"maximized"},
@@ -79,24 +79,24 @@ test("window button labels follow confirmed status and retain the mode after fai
   const f=fixture(script,()=>replies.shift());
   f.window.fire("kakao-chat-session");
   await new Promise(resolve=>setImmediate(resolve));
-  const one=f.get("kakao-window-maximize"), two=f.get("web-chat-send-maximize");
-  assert.equal(one.textContent,"화면 최대화 취소");
+  const one=f.get("web-chat-send-maximize"), two=one;
+  assert.equal(one.textContent,"카카오톡 창 복원");
   await two.fire("click");
-  assert.equal(one.textContent,"화면 최대화 취소");
+  assert.equal(one.textContent,"카카오톡 창 복원");
   assert.match(f.get("web-chat-window-status").textContent,/줄어들지 않았어요/);
   await one.fire("click");
-  assert.equal(two.textContent,"화면 최대화");
+  assert.equal(two.textContent,"카카오톡 창 최대화");
   await two.fire("click");
-  assert.equal(two.textContent,"화면 최대화");
-  assert.match(f.get("kakao-window-maximize-status").textContent,/최대화되지 않았어요/);
+  assert.equal(two.textContent,"카카오톡 창 최대화");
+  assert.match(f.get("web-chat-window-status").textContent,/최대화되지 않았어요/);
   await one.fire("click");
-  assert.equal(two.textContent,"화면 최대화 취소");
+  assert.equal(two.textContent,"카카오톡 창 복원");
   assert.deepEqual(f.requests.map(r=>r.body),[null,{action:"restore"},{action:"restore"},{action:"maximize"},{action:"maximize"}]);
 });
 
 
 test("close is explicit and independent of maximizing",async()=>{
-  const start=html.indexOf('    (() => {\n      const button=document.getElementById("kakao-window-maximize");');
+  const start=html.indexOf('    (() => {\n      const button=document.getElementById("web-chat-send-maximize");');
   const script=html.slice(start,html.indexOf('    ocrButton.addEventListener',start));
   const f=fixture(script,()=>({state:"closed"}));
   assert.equal(f.requests.length,0);

@@ -124,13 +124,23 @@ def _refresh_search(data,shell,authorize,control):
 
 
 def _visual_search(data,row):
-    # Visual confirmation of exactly the accessibility-selected control.
-    # Existing search icon appearance checker never selects the click target.
-    x,y,w,h=data["bounds"]
-    if not (row[1]<=w*.743<=row[1]+row[3] and row[2]<=48<=row[2]+row[4]):
+    # Inspect only the actual UIA-selected button's crop. At full width the
+    # search button stays next to the right toolbar, not at 74% of the pane.
+    _,_,w,h=data["bounds"]
+    x,y,rw,rh=row[1:5]
+    if x<w//2 or not (0<=x<x+rw<=w and 0<=y<y+rh<=h):
         return False
     image=_crop(base64.b64decode(data["png"]),[0,0,w,h])
-    return bool(AutoSelfRoom.search_icon(Frame(image,x,y)))
+    points=[(px,py) for py in range(y,y+rh) for px in range(x,x+rw)
+            if max(image.getpixel((px,py)))<=173]
+    if not 20<=len(points)<=190:
+        return False
+    left,right=min(p[0] for p in points),max(p[0] for p in points)
+    top,bottom=min(p[1] for p in points),max(p[1] for p in points)
+    if not (9<=right-left<=25 and 9<=bottom-top<=25):
+        return False
+    center=((left+right-3)//2,(top+bottom-3)//2)
+    return min(image.getpixel(center))>=200
 
 
 def _search_group(data, *, visual=True):
