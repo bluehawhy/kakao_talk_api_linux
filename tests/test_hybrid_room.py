@@ -117,7 +117,7 @@ class HybridRoomTests(unittest.TestCase):
             rows.append([20+i,82,y,1184,70,50007,0,1,5,0,8192|524288])
             draw.ellipse((95,y+11,126,y+47),fill=(50,80,80))
             for x in (142,156,170,184,198,212):
-                draw.rectangle((x,y+20,x+9,y+32),fill=(43,43,43))
+                draw.rectangle((x,y+20,x+9,y+35),fill=(43,43,43))
             draw.rectangle((223,y+23,228,y+30),fill=(160,160,160))
             draw.rectangle((1100,y+44,1160,y+54),fill=(170,170,170))
             draw.rectangle((142,y+40,300,y+49),fill=(100,100,100))
@@ -129,10 +129,21 @@ class HybridRoomTests(unittest.TestCase):
         line=h._isolated_title_line(image,data["rows"][0])
         self.assertIsNotNone(line)
         self.assertLess(line.width,100)
-        self.assertLess(line.height,23)
-        self.assertIn(160,list(line.getdata()))
-        self.assertNotIn(100,list(line.getdata()))
-        self.assertNotIn(170,list(line.getdata()))
+        self.assertLess(line.height,24)
+        self.assertIn(160,line.tobytes())
+        self.assertNotIn(100,line.tobytes())
+        self.assertNotIn(170,line.tobytes())
+
+    def test_plain_title_ocr_sends_upscaled_padded_line_and_preserves_spacing(self):
+        # 목적/방법: OCR 호출까지 실제 전처리를 실행하고, 괄호·공백을 임의 보정하지 않는다.
+        pixels=Image.new("L",(40,14),244)
+        pixels.putpixel((20,7),30)
+        completed=Mock(returncode=0,stdout="합성 (테스트)\n".encode())
+        with patch.object(h.subprocess,"run",return_value=completed) as process:
+            self.assertEqual(h._plain_title_line(pixels,"kor",threshold=165),"합성 (테스트)")
+        png=Image.open(BytesIO(process.call_args.kwargs["input"]))
+        self.assertEqual(png.size,(240,110))
+        self.assertEqual(png.getextrema(),(0,255))
 
     def test_isolated_exact_title_disambiguates_a_different_group(self):
         # 목적/방법: 폭이 넓어도 이름 전체가 두 번 정확히 확인되고 다른 행 이름도 확인될 때만 고른다.

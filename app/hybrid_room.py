@@ -14,7 +14,7 @@ from io import BytesIO
 import unicodedata
 import os
 
-from PIL import ImageChops, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from app import accessibility_navigation as nav
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
@@ -133,8 +133,9 @@ def title_rect(row):
 
 def _isolated_title_line(image,row):
     """Keep the complete left-aligned first line, not an expected-name prefix."""
-    left,top,right,bottom=title_rect(row)
-    x,y,w,h=row[1:5]
+    left,top,right,_=title_rect(row)
+    _,y,w,h=row[1:5]
+    bottom=y+int(h*.58)
     if not (0<=left<right<=image.width and 0<=top<bottom<=image.height):
         return None
     # Probe the beginning of the line, not the whole width of a maximized
@@ -142,8 +143,8 @@ def _isolated_title_line(image,row):
     # cannot determine the band. Row scale sets bounds; no desktop positions.
     gray=ImageOps.grayscale(image.crop((left,top,right,bottom)))
     seed_width=min(gray.width,max(90,int(h*1.8)))
-    lines=[j for j in range(gray.height) if
-           sum(v<125 for v in gray.crop((0,j,seed_width,j+1)).getdata())>=2]
+    px=gray.load()
+    lines=[j for j in range(gray.height) if sum(px[i,j]<125 for i in range(seed_width))>=2]
     if not lines:
         return None
     first=last=lines[0]
