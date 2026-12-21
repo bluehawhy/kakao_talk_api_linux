@@ -88,6 +88,7 @@ class DisplayModeTests(unittest.TestCase):
         self.native = self.enterContext(patch.object(wm, "_measure_geometry", return_value=None))
         self.atoms = self.enterContext(patch.object(wm, "_window_atoms", return_value=frozenset()))
         self.native_zoom = self.enterContext(patch.object(wm, "_native_zoomed", return_value=None))
+        self.enterContext(patch.object(wm, "_native_window", return_value=b""))
         self.enterContext(patch.object(wm.time, "sleep"))
 
     def test_observation_and_existing_desired_state_do_not_resize(self):
@@ -159,6 +160,18 @@ class DisplayModeTests(unittest.TestCase):
             self.assertEqual(wm.display_mode(self.auth,"restore"), {"state":"changed","mode":"normal"})
         restore.assert_called_once_with(self.target)
         self.run.assert_not_called()
+
+    def test_work_maximize_never_resizes_a_new_foreground_window(self):
+        other=wm.Window(99,62,"start","다른 창")
+        with self.assertRaisesRegex(NamedChatError,"task_window_changed"):
+            wm.ensure_for_work(self.auth,other)
+        self.run.assert_not_called()
+
+    def test_work_maximize_falls_back_to_native_when_window_manager_is_ignored(self):
+        self.axes.return_value=frozenset()
+        with patch.object(wm,"_native_window",return_value=b"maximized") as native:
+            wm.ensure_for_work(self.auth,self.target)
+        native.assert_called_once_with(self.target,"maximize")
 
     def test_close_only_uses_the_still_foreground_native_window(self):
         with patch.object(wm,"_native_window",return_value=b"closed") as native:

@@ -298,11 +298,13 @@ def close_active(approve):
         raise NamedChatError("close_unconfirmed")
 
 
-def display_mode(approve, action=None):
+def display_mode(approve, action=None, *, expected=None):
     """Read or set the foreground Kakao window's real two-axis maximize state."""
     with desktop_transaction(timeout=5):
         approve()
         target = foreground_kakao()
+        if expected is not None and target != expected:
+            raise NamedChatError("maximize_target_changed")
         logged_geometry = False
 
         def guard():
@@ -391,9 +393,31 @@ def display_mode(approve, action=None):
             if _native_zoomed(target):
                 guard()
                 after = frozenset({"vert", "horz"})
-        elif _native_zoomed(target):
+        elif action == "maximize":
             guard()
-            return result("changed", wanted)
+            try:
+                native_changed = _native_window(target, "maximize") == b"maximized"
+            except (DesktopError, OSError):
+                native_changed = False
+            guard()
+            if native_changed or _native_zoomed(target):
+                guard()
+                return result("changed", wanted)
         reason = "window_manager_command_failed" if command_failed else (
             "window_maximize_not_applied" if action == "maximize" else "window_restore_not_applied")
         return result("blocked", after, reason)
+
+
+
+def ensure_for_work(approve, expected):
+    """Never proceed with a chat action unless its exact window is maximized."""
+    try:
+        status = display_mode(approve, "maximize", expected=expected)
+    except NamedChatError as exc:
+        if exc.code in {"maximize_target_unverified", "maximize_target_changed"}:
+            raise NamedChatError("task_window_changed") from None
+        raise NamedChatError("task_maximize_unconfirmed") from None
+    except (DesktopError, OSError):
+        raise NamedChatError("task_maximize_unconfirmed") from None
+    if status["mode"] != "maximized" or status["state"] not in {"changed", "unchanged"}:
+        raise NamedChatError("task_maximize_unconfirmed")

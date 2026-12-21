@@ -1025,6 +1025,23 @@ static int native_window_action(const Client &c,const wchar_t *mode) {
         puts(IsZoomed(c.hwnd)||covers?"maximized":"normal");
         return 0;
     }
+    if(!wcscmp(mode,L"window_maximize")) {
+        if(IsZoomed(c.hwnd)||covers) {
+            puts("maximized");
+            return 0;
+        }
+        if(!c.guard() || !ShowWindowAsync(c.hwnd,SW_MAXIMIZE)) return 61;
+        for(int i=0;i<14;i++) {
+            Sleep(75);
+            DWORD pid=0;
+            if(GetForegroundWindow()!=c.hwnd || !owner(c.hwnd,pid,c.title) || pid!=c.pid) return 32;
+            if(IsZoomed(c.hwnd)) {
+                puts("maximized");
+                return 0;
+            }
+        }
+        return 62;
+    }
     if(!wcscmp(mode,L"window_restore")) {
         const bool zoomed=IsZoomed(c.hwnd)!=FALSE;
         if(!zoomed && !covers) return 60;
@@ -1068,7 +1085,8 @@ int wmain(int argc,wchar_t **argv) {
     bool message_mode=!wcscmp(mode,L"inspect_message");
     if(message_mode!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
-    const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_restore") ||
+    const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
+        !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
     bool generic=native_window || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;

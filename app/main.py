@@ -1559,12 +1559,13 @@ def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
             result = _current_chat.send(str(body.request_id), auth)
         else:
             with desktop_transaction(timeout=5):
-                focus = _current_chat.focus(auth)
                 if action == "archive":
+                    focus = _current_chat.focus(auth)
                     items = _message_history.archive.latest(focus.title, 10)
                     _current_chat.hybrid._guard_room(focus, auth)
                     result = {"state": "archive", "items": items}
                 else:
+                    focus = _current_chat.focus_for_work(auth)
                     request_id = str(body.request_id)
                     state, created = _message_history.archive.start(request_id, focus.title)
                     if created:

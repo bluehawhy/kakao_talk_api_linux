@@ -207,12 +207,20 @@ class HybridRoom:
         self.desktop.click(*point)
         self._guard_shell(shell,data)
 
-    def prepare_search(self,name,*,authorize,strict=False):
+    def prepare_search(self,name,*,authorize,strict=False,before_search=None):
         # The search filter is replaceable. Recover once after a verified
         # move/resize of the same main window, never after opening a room or
         # pasting/sending a message.
         authorize()
         shell=_main_shell(adaptive=True)
+        if before_search is not None:
+            with phase(Phase.ACTIVATE_CLIENT):
+                self.native.activate(shell)
+                before_search(shell)
+                verified=shell_identity(shell.id,focused=True)
+                if not self._same_client(shell,verified):
+                    _reject("task_window_changed")
+                shell=verified
         for attempt in range(2):
             try:
                 return self._prepare_search_once(shell,name,authorize=authorize,strict=strict)
@@ -320,8 +328,9 @@ class HybridRoom:
             print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
         return shell,data,query_verified
 
-    def open(self,name,*,authorize):
-        shell,data,query_verified=self.prepare_search(name,authorize=authorize)
+    def open(self,name,*,authorize,before_search=None):
+        options={"before_search":before_search} if before_search is not None else {}
+        shell,data,query_verified=self.prepare_search(name,authorize=authorize,**options)
         # The search string is a filter, not the identity. If OCR cannot
         # read it, independently verified unique result+native title suffices.
         row=_row(data,name)

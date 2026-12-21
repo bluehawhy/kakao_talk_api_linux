@@ -122,7 +122,7 @@
     </section>
     <section class="card tools" aria-labelledby="web-chat-send-title">
       <h2 id="web-chat-send-title">카카오톡 채팅</h2>
-      <p class="ocr-summary">버튼을 누를 때마다 현재 카카오톡 화면을 확인해요. 정해진 실행 순서는 없어요.</p>
+      <p class="ocr-summary">채팅방 열기·읽기·입력·전송은 대상 카카오톡 창을 먼저 최대화해요. 각 버튼은 따로 사용할 수 있어요.</p>
       <form id="web-chat-send-form">
         <section class="card tools" aria-labelledby="chat-open-title">
           <h3 id="chat-open-title">채팅창 제어</h3>
@@ -1936,8 +1936,9 @@
         try{
           const data=await step(payload);
           if(attempt!==version)return;
-          if(action==="open"&&data.state==="opened"){
-            line.textContent="채팅방을 열었어요.";
+          if(action==="open"&&["opened","opened_not_maximized"].includes(data.state)){
+            line.textContent=data.state==="opened"?"채팅방을 열고 최대화했어요.":
+              "채팅방은 열었지만 최대화를 확인하지 못했어요.";
             window.dispatchEvent(new Event("kakao-chat-window-changed"));
           }else if(action==="archive"&&data.state==="archive"){
             renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
@@ -1951,7 +1952,9 @@
               if(attempt!==version)return;
               if(result.state==="running"){await delay(1000);continue;}
               line.textContent=result.state==="complete"?"말풍선 읽기 완료 · 새로 저장 "+(result.saved||0)+"개":
-                "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").";
+                (["history_pointer_unverified","history_region_unverified"].includes(result.reason)?
+                  "말풍선 영역을 확인하지 못했어요. 팝업이 화면을 가리고 있는지 확인해 주세요.":
+                  "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").");
               return;
             }
             line.textContent="말풍선 읽기가 진행 중이에요. 잠시 후 저장 결과를 확인해 주세요.";
@@ -1962,10 +1965,15 @@
           const blocked={
             selected_chat_unverified:"카카오톡 목록에서 선택된 채팅방을 확인하지 못했어요. 목록에서 항목을 선택해 주세요.",
             selected_chat_open_unconfirmed:"선택한 채팅방이 열렸는지 확인하지 못했어요.",
+            task_window_changed:"작업할 카카오톡 창이 앞에 없거나 바뀌었어요. 팝업이 열려 있다면 직접 확인하고 다시 눌러 주세요.",
+            task_maximize_unconfirmed:"작업 전 창 최대화를 확인하지 못해 중단했어요. 팝업이나 카카오톡 창 상태를 확인해 주세요.",
             hybrid_window_unverified:"앞에 있는 카카오톡 채팅창을 확인하지 못했어요.",
             not_a_chat_window:"카카오톡에 열린 대화창이 없어요.",
             current_draft_unverified:"현재 대화창 입력칸의 메시지를 확인하지 못했어요. 보내지 않았어요.",
-            hybrid_composer_unverified:"현재 대화창의 입력칸을 확인하지 못했어요.",
+            hybrid_composer_unverified:"현재 대화창의 입력칸을 확인하지 못했어요. 팝업이 가리고 있는지 확인해 주세요.",
+            hybrid_control_unverified:"검색할 화면의 버튼을 확인하지 못했어요. 팝업을 확인해 주세요.",
+            hybrid_frame_changed:"작업 직전에 화면이 바뀌었어요. 팝업이나 알림이 사라진 뒤 다시 눌러 주세요.",
+            hybrid_window_geometry_changed:"작업 중 창 크기가 바뀌었어요. 창이 고정된 뒤 다시 눌러 주세요.",
             hybrid_composer_not_empty:"현재 입력칸에 이미 메시지가 있어요. 덮어쓰지 않았어요.",
             room_not_found:"입력한 이름과 일치하는 채팅방을 찾지 못했어요.",
             room_ambiguous:"같은 이름의 후보가 여러 개라 열지 않았어요.",
