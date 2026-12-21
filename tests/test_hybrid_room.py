@@ -78,6 +78,32 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(h,"_ocr_names",return_value={"합성방"}):
             self.assertEqual(h._row(snapshot(target),"합성방"),target)
 
+    def test_rendered_self_badge_can_be_excluded_without_removing_title_letters(self):
+        # 실제 제목 앞의 채워진 원형 배지만 제외하고, 제목 자체나 네모 아이콘은 제거하지 않는다.
+        from PIL import ImageDraw
+        result=[20,82,114,1184,70,50007,0,1,5,0,8192|524288]
+        for shape in ("ellipse","rectangle"):
+            image=Image.new("RGB",(1280,800),(238,238,238))
+            draw=ImageDraw.Draw(image)
+            getattr(draw,shape)((142,127,155,140),fill=(81,86,96))
+            draw.rectangle((147,131,149,134),fill=(192,198,207))
+            draw.rectangle((160,130,167,137),outline=(47,48,52),width=2)
+            area=h._self_badge_free_title(image,result)
+            if shape=="ellipse":
+                self.assertEqual(area,(157,118,1211,149))
+                with patch.object(h,"_image",return_value=image), \
+                     patch.object(h,"_ocr_names",return_value=set()), \
+                     patch.object(h,"_plain_korean_title",return_value="ㅂㅈㅋ") as proof:
+                    self.assertEqual(h._row({"bounds":[0,0,1280,800],"rows":[result]},"ㅂㅈㅋ"),result)
+                    proof.assert_called_once_with(image,area)
+                with patch.object(h,"_image",return_value=image), \
+                     patch.object(h,"_ocr_names",return_value=set()), \
+                     patch.object(h,"_plain_korean_title",return_value="ㅂ ㅈㅋ"):
+                    with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                        h._row({"bounds":[0,0,1280,800],"rows":[result]},"ㅂㅈㅋ")
+            else:
+                self.assertIsNone(area)
+
     def test_result_title_point_rechecks_live_owner_and_does_not_use_center(self):
         # 창 이동과 무관하게 현재 제목 좌표를 환산하고 X11 소유 창 증거를 다시 검사한다.
         target=[20,82,114,1184,70,50007,0,1,5,0,8192|524288]

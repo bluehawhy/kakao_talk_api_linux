@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
 import time
 from io import BytesIO
 import unicodedata
 import os
 
-from PIL import ImageChops
+from PIL import ImageChops, ImageOps
 
 from app import accessibility_navigation as nav
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
@@ -130,6 +131,75 @@ def title_rect(row):
             right-min(55,(right-x)//6), min(bottom,y+max(30,(bottom-y)//2)))
 
 
+def _self_badge_free_title(image,row):
+    """Find only the decorative dark-blue disk before a rendered self title."""
+    left,top,right,bottom=title_rect(row)
+    height=row[4]
+    # Restrict the icon detector to the small slot after the avatar. Do not
+    # crop a title letter just because OCR misread it as an icon.
+    scan_r=min(right,row[1]+int(height*1.30))
+    if scan_r<=left:
+        return None
+    candidates=set()
+    for y in range(top,bottom):
+        for x in range(left,scan_r):
+            r,g,b=image.getpixel((x,y))
+            if 57<=r<=125 and 2<=g-r<=21 and 6<=b-r<=30:
+                candidates.add((x,y))
+    disks=[]
+    while candidates:
+        first=candidates.pop()
+        pixels={first}; pending=[first]
+        while pending:
+            x,y=pending.pop()
+            for dx,dy in ((1,0),(-1,0),(0,1),(0,-1),(1,1),(1,-1),(-1,1),(-1,-1)):
+                q=(x+dx,y+dy)
+                if q in candidates:
+                    candidates.remove(q);pixels.add(q);pending.append(q)
+        x1=min(x for x,_ in pixels);x2=max(x for x,_ in pixels)+1
+        y1=min(y for _,y in pixels);y2=max(y for _,y in pixels)+1
+        w,h=x2-x1,y2-y1
+        if not (max(9,height*.13)<=w<=height*.30 and max(9,height*.13)<=h<=height*.30 and
+                abs(w-h)<=3 and .42<=len(pixels)/(w*h)<=.85 and x1>left and x2<scan_r):
+            continue
+        # Rounded corners plus a small light glyph *inside* a filled disk;
+        # a square marker, outlined letter, or isolated glyph is not a badge.
+        if any(q in pixels for q in ((x1,y1),(x2-1,y1),(x1,y2-1),(x2-1,y2-1))):
+            continue
+        core=[image.getpixel((x,y)) for y in range(y1+h//4,y2-h//4)
+              for x in range(x1+w//4,x2-w//4)]
+        if 0<sum(min(v)>=165 for v in core)<len(core)*.70:
+            disks.append(x2)
+    if len(disks)!=1:
+        return None
+    x=disks[0]+1  # leave the disk's one-pixel antialiased edge outside the crop
+    if (x>=right or sum(max(image.getpixel((x,y)))<150 for y in range(top,bottom))>1 or
+            not any(max(image.getpixel((xx,y)))<150 for xx in range(x,min(x+14,right)) for y in range(top,bottom))):
+        return None
+    return (x,top,right,bottom)
+
+
+def _plain_korean_title(image,area):
+    # The TSV renderer splits compatibility Jamo words; plain Korean output
+    # keeps the real spacing. Preserve the entire title, not a prefix crop.
+    gray=ImageOps.autocontrast(ImageOps.grayscale(image.crop(area)))
+    ink=gray.point(lambda p:255 if p<145 else 0).getbbox()
+    if not ink:
+        return None
+    _,_,edge,_=ink
+    trimmed=gray.crop((0,0,min(gray.width,edge+max(12,gray.height)),gray.height))
+    scaled=trimmed.resize((trimmed.width*5,trimmed.height*5))
+    out=BytesIO();ImageOps.expand(scaled,border=15,fill=255).save(out,format="PNG")
+    try:
+        result=subprocess.run(["tesseract","stdin","stdout","-l","kor","--psm","7"],
+            input=out.getvalue(),capture_output=True,check=False,timeout=3,
+            env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+        text=result.stdout.decode("utf-8").strip() if result.returncode==0 else ""
+    except (subprocess.TimeoutExpired,OSError,UnicodeError):
+        return None
+    return _norm(text) if text and "\n" not in text else None
+
+
 def _row(data, name):
     rows=result_rows(data)
     img=_image(data)
@@ -142,11 +212,20 @@ def _row(data, name):
             matched.append(row)
             continue
         reads=_ocr_names(img,title_rect(row))
-        if not reads:
-            unresolved=True
-        elif any(read == _norm(name) or
-                 (bool(row[10]&4096) and read == "나 " + _norm(name)) for read in reads):
+        expected=_norm(name)
+        ordinary=any(read==expected or (bool(row[10]&4096) and read=="나 "+expected) for read in reads)
+        if not ordinary and expected and all(0x3131<=ord(ch)<=0x318e for ch in expected):
+            badge_free=_self_badge_free_title(img,row)
+            narrowed=_plain_korean_title(img,badge_free) if badge_free else None
+            print("KAKAO_HYBRID result_title_probe","badge",badge_free is not None,
+                  "read",narrowed is not None,"exact",narrowed==expected,flush=True)
+            if narrowed:
+                reads.add(narrowed)
+                ordinary=narrowed==expected
+        if ordinary:
             matched.append(row)
+        elif not reads:
+            unresolved=True
     if len(matched)>1:
         _reject("room_ambiguous")
     if len(matched)!=1 or unresolved:
