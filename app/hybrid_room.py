@@ -917,7 +917,14 @@ class HybridRoom:
         if allow_native_focus:
             method=self._click_composer(focus,data,row,image,authorize,allow_native_focus=True)
             if method=="uia_focus":
-                self._native_composer_focus(focus,data,row,authorize)
+                try:
+                    self._native_composer_focus(focus,data,row,authorize)
+                except NamedChatError as exc:
+                    if exc.code=="hybrid_composer_unverified":
+                        # Focus was already attempted; never try another
+                        # physical route if the exact receiver now disagrees.
+                        _reject("hybrid_draft_unverified")
+                    raise
                 current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
                 if not _same_pixels(image,current):
                     _reject("hybrid_frame_changed")
