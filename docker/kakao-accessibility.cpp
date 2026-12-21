@@ -258,7 +258,7 @@ static HWND composer_gui_focus(const Client &c) {
     return c.guard()?info.hwndFocus:nullptr;
 }
 
-static bool focused_by_msaa(HWND hwnd,const RECT &expected) {
+static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected) {
     IAccessible *raw=nullptr;
     if(FAILED(AccessibleObjectFromWindow(hwnd,OBJID_CLIENT,IID_IAccessible,
                                       reinterpret_cast<void **>(&raw))) || !raw) return false;
@@ -278,7 +278,10 @@ static bool focused_by_msaa(HWND hwnd,const RECT &expected) {
         target=child_object.get();
     } else ok=false;
     LONG x=0,y=0,w=0,h=0;
-    ok=ok && SUCCEEDED(target->get_accRole(child,&role)) && role.vt==VT_I4 && role.lVal==ROLE_SYSTEM_TEXT &&
+    HWND reported=nullptr;
+    ok=ok && SUCCEEDED(WindowFromAccessibleObject(target,&reported)) && room_owns_hwnd(c,reported) &&
+        (reported==hwnd || IsChild(reported,hwnd) || IsChild(hwnd,reported)) &&
+        SUCCEEDED(target->get_accRole(child,&role)) && role.vt==VT_I4 && role.lVal==ROLE_SYSTEM_TEXT &&
         SUCCEEDED(target->get_accState(child,&state)) && state.vt==VT_I4 &&
         (state.lVal&STATE_SYSTEM_FOCUSED) &&
         !(state.lVal&(STATE_SYSTEM_READONLY|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE|
@@ -294,6 +297,11 @@ static bool focused_by_msaa(HWND hwnd,const RECT &expected) {
 static int composer_focused(const Client &c,IUIAutomationElement *candidate,const RECT &rect) {
     HWND hwnd=composer_gui_focus(c);
     if(!hwnd) return 0;
+    UIA_HWND native=nullptr;
+    if(SUCCEEDED(candidate->get_CurrentNativeWindowHandle(&native)) && native) {
+        HWND target=reinterpret_cast<HWND>(native);
+        if(!room_owns_hwnd(c,target) || (target!=hwnd && !IsChild(target,hwnd))) return 0;
+    }
     IUIAutomationElement *raw=nullptr;
     if(SUCCEEDED(c.uia->GetFocusedElement(&raw)) && raw) {
         Ptr<IUIAutomationElement> focused(raw);
@@ -304,7 +312,7 @@ static int composer_focused(const Client &c,IUIAutomationElement *candidate,cons
             return 0;
         }
     }
-    if(focused_by_msaa(hwnd,rect) && composer_gui_focus(c)==hwnd) return 2;
+    if(focused_by_msaa(c,hwnd,rect) && composer_gui_focus(c)==hwnd) return 2;
     return 0;
 }
 
