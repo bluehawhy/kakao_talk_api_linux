@@ -125,15 +125,19 @@
       <form id="web-chat-send-form" class="send-form">
         <label class="send-field">채팅방 <input id="web-chat-send-room" name="room" maxlength="120" autocomplete="off" required disabled></label>
         <label class="send-field message-field">메시지 <input id="web-chat-send-text" name="message" maxlength="512" autocomplete="off" required disabled></label>
-        <div class="send-actions controls">
-          <button id="web-chat-send-button" type="submit" disabled>전송</button>
-          <button id="web-chat-review-button" type="button" disabled>단계별 검증 전송</button>
+        <div class="send-actions controls" aria-label="채팅창 단계별 조작">
+          <button id="web-chat-send-open" type="button" disabled>1. 창 열기</button>
+          <button id="web-chat-send-read" type="button" disabled>2. 메시지 읽기</button>
+          <button id="web-chat-send-draft" type="button" disabled>3. 메시지 입력</button>
+          <button id="web-chat-send-button" type="button" disabled>4. 전송 버튼 누르기</button>
+          <button id="web-chat-review-button" type="button" disabled>화면으로 단계별 검증</button>
         </div>
         <label class="send-option"><input id="web-chat-uia-only" type="checkbox"> 접근성만 검증 (OCR 금지)</label>
         <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
       </form>
-      <p class="ocr-summary">인증된 화면에서만 사용할 수 있어요. 입력한 정확한 방 이름과 Windows 접근성 검색 결과를 검증합니다. OCR 확인이 어려우면 단계별 검증 전송을 사용하세요.</p>
+      <p class="ocr-summary">창을 연 뒤 메시지 읽기나 입력을 따로 실행할 수 있어요. 입력만으로 전송되지 않습니다. 창을 열면 메시지가 읽음으로 표시될 수 있어요.</p>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
+      <ol id="web-chat-send-read-results" aria-label="열린 채팅방에서 읽어 저장한 받은 메시지"></ol>
     </section>
     <section class="card tools" aria-labelledby="history-title">
       <h2 id="history-title">받은 메시지 저장</h2>
@@ -190,8 +194,12 @@
             <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
             <label class="sr-only" for="kakao-password">비밀번호</label>
             <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
-            <button id="kakao-login-button" type="submit" disabled>로그인</button>
-            <span id="kakao-login-notice" class="sr-only" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
+            <div class="controls" aria-label="로그인 단계별 조작">
+              <button id="kakao-login-account-step" type="button" disabled>1. 아이디 입력</button>
+              <button id="kakao-login-password-step" type="button" disabled>2. 비밀번호 입력</button>
+              <button id="kakao-login-button" type="button" disabled>3. 로그인 버튼 누르기</button>
+            </div>
+            <span id="kakao-login-notice" class="row-status" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
           </form>
         </section>
       </div>
@@ -406,7 +414,6 @@
       ocrButton.disabled = false;
       screenCaptureButton.disabled = false;
       screenRefreshButton.disabled = false;
-      kakaoLoginButton.disabled = false;
       renderInstallation(installation);
       clearTimeout(expiryTimer);
       expiryTimer = setTimeout(expireSession, Math.max(0, expiresAt * 1000 - Date.now()));
@@ -625,41 +632,73 @@
       } catch (error) { status("error", "로그인 실패"); screenMessage("로그인할 수 없습니다.", error.message); }
       finally { viewerLoginButton.disabled = false; }
     });
-    document.getElementById("kakao-login-form").addEventListener("submit", async event => {
-      event.preventDefault();
-      if (!token) { kakaoLoginNotice.textContent = "먼저 화면 연결을 완료하세요."; status("wait", "먼저 화면을 연결하세요"); return; }
-      const username = kakaoAccountInput.value.trim();
-      const password = kakaoPasswordInput.value;
-      kakaoLoginButton.disabled = true;
-      kakaoLoginNotice.textContent = "카카오톡 로그인 화면을 확인하고 있습니다…";
-      status("wait", "카카오톡 로그인 요청 중");
-      try {
-        const loginResult = await api("/v1/session/login", {
-          method:"POST",
-          headers:{"Content-Type":"application/json"},
-          body:JSON.stringify({username, password}),
-        });
-        const info = loginResult?.message || "로그인 결과를 확인하지 못했습니다.";
-        kakaoLoginNotice.textContent = info;
-        status("wait", info);
-      } catch (error) {
-        const loginErrors = {
-          kakao_credentials_rejected: "카카오톡이 계정 또는 비밀번호를 거부했습니다.",
-          kakao_login_window_not_active: "카카오톡 로그인 창을 먼저 열어 주세요.",
-          kakao_login_fields_not_detected: "접근성 정보로 두 입력칸과 로그인 버튼을 확인하지 못해 입력하지 않았습니다.",
-          kakao_login_focus_unverified: "입력칸 포커스가 확인되지 않아 중단했습니다.",
-          kakao_login_account_unverified: "아이디 입력을 확인하지 못해 중단했습니다.",
-          kakao_login_submit_unverified: "로그인 버튼이 확인되지 않아 제출하지 않았습니다.",
-          kakao_login_input_failed: "카카오톡 접근성 호출에 실패했습니다."
-        };
-        const reason = loginErrors[error.code] || "카카오톡 로그인을 확인하지 못했습니다.";
-        kakaoLoginNotice.textContent = reason;
-        status("error", reason);
-      } finally {
-        kakaoPasswordInput.value = "";
-        kakaoLoginButton.disabled = !token;
-      }
-    });
+    (() => {
+      const form=document.getElementById("kakao-login-form");
+      const accountButton=document.getElementById("kakao-login-account-step");
+      const passwordButton=document.getElementById("kakao-login-password-step");
+      let stage="", ticket=null, busy=false, generation=0;
+      const update=()=>{
+        accountButton.disabled=!token||busy;
+        passwordButton.disabled=!token||busy||stage!=="account_entered";
+        kakaoLoginButton.disabled=!token||busy||stage!=="password_entered";
+      };
+      const reset=()=>{generation++;stage="";ticket=null;busy=false;update();};
+      window.addEventListener("kakao-chat-session",()=>{
+        kakaoAccountInput.value="";kakaoPasswordInput.value="";
+        kakaoLoginNotice.textContent=token?"아이디 입력부터 진행하세요.":"화면 연결 후 이용할 수 있습니다.";
+        reset();
+      });
+      form.addEventListener("submit",e=>e.preventDefault());
+      kakaoAccountInput.addEventListener("input",()=>{if(!busy)reset();});
+      kakaoPasswordInput.addEventListener("input",()=>{
+        if(!busy&&stage==="password_entered"){
+          reset();kakaoLoginNotice.textContent="비밀번호를 바꿨다면 아이디부터 다시 입력하세요.";
+        }
+      });
+      const run=async (action)=>{
+        if (!token||busy||action==="password"&&stage!=="account_entered"||
+            action==="submit"&&stage!=="password_entered")return;
+        const username=kakaoAccountInput.value.trim();
+        if(action==="password"?!kakaoPasswordInput.value:!username){
+          kakaoLoginNotice.textContent=action==="password"?"비밀번호를 입력하세요.":"아이디를 입력하세요.";
+          return;
+        }
+        busy=true;const rev=generation;update();
+        kakaoLoginNotice.textContent="서버에서 이 단계만 확인하고 있습니다…";
+        const payload=action==="account"?{action,username}:
+          action==="password"?{action,ticket,password:kakaoPasswordInput.value}:{action,ticket,username};
+        // Leave the password only in the request and native form, not in the page.
+        if(action==="password")kakaoPasswordInput.value="";
+        try {
+          const r=await api("/v1/session/login/step",{method:"POST",
+            headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+          if(rev!==generation)return;
+          ticket=typeof r.ticket==="string"?r.ticket:null;stage=ticket?r.state:"";
+          kakaoLoginNotice.textContent=({
+            account_entered:"아이디 입력 확인. 로그인 버튼은 누르지 않았어요.",
+            password_entered:"비밀번호 입력 동작 완료. 로그인 버튼은 누르지 않았어요.",
+            credentials_rejected:"카카오톡이 계정 또는 비밀번호를 거부했습니다.",
+            submitted_unconfirmed:"로그인 버튼을 눌렀어요. 결과는 카카오톡 화면에서 확인하세요."
+          })[r.state]||"로그인 결과를 확인하지 못했어요.";
+        } catch(error){
+          if(rev!==generation)return;
+          stage="";ticket=null;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          kakaoLoginNotice.textContent=({
+            kakao_login_window_not_active:"카카오톡 로그인 창을 먼저 열어 주세요.",
+            kakao_login_fields_not_detected:"접근성으로 입력칸을 구분하지 못해 입력하지 않았어요.",
+            kakao_login_focus_unverified:"포커스를 확인하지 못해 중단했어요.",
+            kakao_login_account_unverified:"아이디 입력 결과를 확인하지 못해 중단했어요.",
+            kakao_login_submit_unverified:"로그인 버튼을 확인하지 못해 누르지 않았어요.",
+            stage_expired_or_changed:"화면 또는 단계가 바뀌었어요. 아이디 입력부터 다시 진행하세요."
+          })[error.code]||(action==="submit"?"제출 여부가 불확실해요. 다시 누르기 전에 카카오톡을 확인하세요.":"입력을 확인하지 못했어요.");
+        } finally {if(rev===generation){busy=false;update();}}
+      };
+      accountButton.addEventListener("click",()=>run("account"));
+      passwordButton.addEventListener("click",()=>run("password"));
+      kakaoLoginButton.addEventListener("click",()=>run("submit"));
+      update();
+    })();
     installButton.addEventListener("click", async () => {
       if (installButton.disabled || !token || !installation || installRequestPending) return;
       if (installation.reinstall_available) {
@@ -1658,6 +1697,9 @@
       const form = el("form"), room = el("room"), body = el("text"), send = el("button"),
             check = el("status-button"), line = el("status");
       const review = document.getElementById("web-chat-review-button");
+      const open = el("open"), read = el("read"), draft = el("draft"), readResults = el("read-results");
+      const strict = document.getElementById("web-chat-uia-only");
+      let roomStage=null, draftStage=null;
       const key = "kakao-web-send-pending-v1";
       const get = () => { try { return sessionStorage.getItem(key); } catch { return null; } };
       let request = get(), busy = false, version = 0;
@@ -1666,7 +1708,10 @@
         try { if (v) sessionStorage.setItem(key,v); else sessionStorage.removeItem(key); } catch {}
       };
       const sync = () => {
-        room.disabled = body.disabled = send.disabled = review.disabled = !token || busy || !!request;
+        const blocked=!token||busy||!!request;
+        room.disabled=body.disabled=review.disabled=open.disabled=strict.disabled=blocked;
+        read.disabled=draft.disabled=blocked||!roomStage;
+        send.disabled=blocked||!draftStage;
         check.hidden = !request;
         check.disabled = !token || busy;
       };
@@ -1682,65 +1727,81 @@
         })[data.state] || "전송 결과를 확인하지 못했어요.";
       };
       window.addEventListener("kakao-chat-session", () => {
-        version++; busy = false; room.value = body.value = ""; line.textContent = ""; sync();
+        version++;busy=false;roomStage=draftStage=null;
+        room.value=body.value="";line.textContent="";readResults.replaceChildren();sync();
       });
-      form.addEventListener("submit", async (event) => {
-        event.preventDefault();
-        if (!token || busy || request || !form.reportValidity()) return;
-        const name = room.value, text = body.value;
-        if (!name.trim() || name.trim() !== name || !text.trim()) {
-          line.textContent = "정확한 채팅방 이름과 보낼 메시지를 입력하세요.";
-          return;
+      form.addEventListener("submit",event=>event.preventDefault());
+      function clearChatStage(){
+        roomStage=draftStage=null;readResults.replaceChildren();sync();
+      }
+      room.addEventListener("input",clearChatStage);
+      strict.addEventListener("change",clearChatStage);
+      body.addEventListener("input",()=>{
+        if(draftStage){
+          draftStage=roomStage=null;
+          line.textContent="웹에서 문구를 바꿨어요. 실제 채팅창의 기존 초안을 확인하고 창 열기부터 다시 진행하세요.";
         }
-        const attempt = ++version;
-        remember(crypto.randomUUID());
-        busy = true; sync();
-        line.textContent = "서버에서 채팅방과 메시지를 확인하는 중이에요.";
-        try {
-          const data = await api("/v1/desktop/chat-send", {
-            method:"POST", headers:{"Content-Type":"application/json"},
-            body:JSON.stringify({request_id:request,name,text,uia_only:document.getElementById("web-chat-uia-only").checked})
-          });
-          if (attempt === version) confirmation(data);
-        } catch(error) {
-          if (attempt !== version) return;
-          const stops = {
-            strict_uia_search_unverified: "접근성 트리에서 검색 입력칸을 확인하지 못해 보내지 않았습니다.",
-            strict_uia_room_unverified: "접근성 트리만으로 검색 결과의 유일한 정확한 방 이름을 확인하지 못했습니다.",
-            strict_uia_empty_unverified: "접근성 트리에서 빈 입력칸 값을 확인하지 못했습니다. 입력하지 않았습니다.",
-            strict_uia_draft_unverified: "접근성 트리로 정확한 본문을 읽지 못했습니다. 전송하지 않았습니다.",
-            hybrid_control_unverified: "접근성 채팅 탭·검색 요소를 확인하지 못해 보내지 않았어요.",
-            hybrid_search_empty_unverified: "비어 있는 검색칸을 확인하지 못해 보내지 않았어요.",
-            hybrid_query_unverified: "입력한 검색어의 정확한 값을 확인하지 못해 보내지 않았어요.",
-            hybrid_result_unverified: "접근성과 OCR로 정확한 검색 결과를 확인하지 못해 보내지 않았어요.",
-            hybrid_window_unverified: "정확한 대화창을 확인하지 못해 보내지 않았어요.",
-            hybrid_composer_unverified: "접근성에서 입력칸을 찾지 못해 보내지 않았어요.",
-            hybrid_composer_not_empty: "입력칸이 비었는지 확인되지 않아 보내지 않았어요.",
-            hybrid_draft_unverified: "입력 문구를 정확히 읽지 못해 보내지 않았어요.",
-            hybrid_frame_changed: "카카오톡 화면이 바뀌어서 보내지 않았어요.",
-            closed_room_not_enrolled: "서버에 검증된 채팅방 검색 정보가 없어 보내지 않았어요.",
-            close_self_chat_first: "이미 열린 대화창이 있어 보내지 않았어요. 닫힌 방에서 정확한 대상 확인이 필요해요.",
-            room_ambiguous: "같은 이름의 후보가 여러 개라 보내지 않았어요.",
-            search_text_unverified: "검색어를 확인하지 못해 보내지 않았어요.",
-            search_copy_unavailable: "검색어를 읽지 못해 보내지 않았어요.",
-            search_control_unverified: "채팅 검색칸을 확인하지 못해 보내지 않았어요.",
-            search_results_changed: "검색 결과가 등록한 화면과 달라 보내지 않았어요.",
-            search_client_changed: "카카오톡 창이 달라져 보내지 않았어요.",
-            closed_room_open_unconfirmed: "정확한 채팅방이 열렸는지 확인되지 않아 보내지 않았어요.",
-            send_blocked: "메시지 입력 결과가 정확히 확인되지 않아 보내지 않았어요.",
-            web_send_not_configured: "서버에서 웹 메시지 전송을 설정하지 않았어요.",
-            self_chat_window_unverified: "서버가 카카오톡 메인 창을 확인하지 못해 보내지 않았어요.",
-            self_chat_tab_unverified: "서버가 채팅 탭을 확인하지 못해 보내지 않았어요.",
-            self_chat_empty_search_unverified: "서버가 비어 있는 채팅 검색칸을 확인하지 못해 보내지 않았어요.",
-            self_chat_result_unverified: "검색 결과에서 ‘나’ 배지와 정확한 방 이름을 확인하지 못해 보내지 않았어요.",
-            self_chat_native_title_unverified: "새 창의 이름이 정확히 확인되지 않아 보내지 않았어요.",
-            invalid_chat_request: "채팅방 이름과 메시지 형식을 확인해 주세요.",
-          };
-          if (Object.hasOwn(stops,error.code)) { remember(null); line.textContent=stops[error.code]; }
-          else if (["viewer_session_required","viewer_session_expired"].includes(error.code)) expireSession();
-          else line.textContent="결과가 불확실해요. 다시 보내지 말고 전송 결과를 조회해 주세요.";
-        } finally { if(attempt===version){busy=false;sync();} }
+        sync();
       });
+      const json=(path,payload)=>api(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      const delay=ms=>new Promise(r=>setTimeout(r,ms));
+      async function chatStep(action){
+        if(!token||busy||request)return;
+        const name=room.value, text=body.value;
+        if(!name||name.trim()!==name){line.textContent="정확한 채팅방 이름을 입력하세요.";return;}
+        if(["read","draft"].includes(action)&&!roomStage||action==="send"&&!draftStage)return;
+        if(["draft","send"].includes(action)&&!text.trim()){line.textContent="메시지를 입력하세요.";return;}
+        if(action==="read"&&strict.checked){line.textContent="기존 메시지 읽기는 OCR을 사용해요. 진행하려면 접근성만 검증 옵션을 해제한 뒤 방을 다시 열어 주세요.";return;}
+        const id=action==="send"?draftStage.id:action==="open"?null:crypto.randomUUID();
+        const payload=action==="open"?{action,name,uia_only:strict.checked}:
+          action==="read"?{action,ticket:roomStage.ticket,request_id:id,confirm_read:true}:
+          {action,ticket:(action==="draft"?roomStage:draftStage).ticket,request_id:id,text};
+        if(action==="open")clearChatStage();
+        if(action==="send"){remember(id);draftStage=null;}
+        busy=true;const attempt=++version;sync();
+        line.textContent=({open:"정확한 채팅방을 여는 중…",read:"열려 있는 채팅방에서 받은 메시지를 읽는 중…",
+          draft:"메시지 입력만 진행 중…",send:"검증된 초안의 전송 동작을 실행하는 중…"})[action];
+        try {
+          const data=await json("/v1/desktop/chat-send/step",payload);
+          if(attempt!==version)return;
+          if(action==="open"&&data.state==="opened"&&data.ticket){
+            roomStage={ticket:data.ticket};line.textContent="채팅창을 열었어요. 메시지를 입력하거나 보내지 않았어요.";
+          }else if(action==="draft"&&data.state==="draft_verified"&&data.ticket){
+            roomStage=null;draftStage={ticket:data.ticket,id};
+            line.textContent="메시지가 입력됐어요. 아직 보내지 않았어요.";
+          }else if(action==="send"){
+            roomStage=null;confirmation(data);
+          }else if(action==="read"){
+            for(let i=0;i<55;i++){
+              const result=await api("/v1/desktop/chat-history/"+encodeURIComponent(id));
+              if(attempt!==version)return;
+              if(result.state==="running"){await delay(1000);continue;}
+              if(result.state!=="complete"){
+                line.textContent="받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").";return;
+              }
+              const archive=await json("/v1/desktop/chat-history/latest",{name});
+              if(attempt!==version)return;
+              readResults.replaceChildren();
+              for(const item of (archive.items||[])) {
+                const li=document.createElement("li");li.textContent=item.text;readResults.append(li);
+              }
+              line.textContent="받은 메시지 읽기 완료 · 새로 저장 "+(result.saved||0)+"개";
+              return;
+            }
+            line.textContent="메시지 읽기가 진행 중이에요. 저장 결과 보기에서 확인할 수 있어요.";
+          }else{line.textContent="결과를 확인하지 못했어요.";}
+        }catch(error){
+          if(attempt!==version)return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          if(action==="draft"||error.code==="stage_expired_or_changed"){roomStage=draftStage=null;}
+          line.textContent=error.code==="stage_expired_or_changed"?"창이나 단계가 바뀌었어요. 창을 다시 열어 주세요.":
+            action==="send"&&!error.code?"전송 여부가 불확실해요. 다시 보내지 말고 결과를 조회해 주세요.":
+            "단계를 완료하지 못했어요 ("+(error.code||"미확인")+").";
+        }finally{if(attempt===version){busy=false;sync();}}
+      }
+      for(const [button,action] of [[open,"open"],[read,"read"],[draft,"draft"],[send,"send"]]){
+        button.addEventListener("click",()=>chatStep(action));
+      }
 
       const rv = id => document.getElementById("web-chat-review-" + id);
       const dialog = rv("dialog"), prompt = rv("prompt"), target = rv("target"),
@@ -1815,7 +1876,7 @@
         const name=room.value,text=body.value;
         if(!name.trim()||name.trim()!==name||!text.trim())return;
         const id=crypto.randomUUID();
-        activeReview={id,name,text,ticket:null};remember(id);
+        clearChatStage();activeReview={id,name,text,ticket:null};remember(id);
         target.textContent="대상: "+name+" / 메시지: "+text;
         prompt.textContent="공통 접근성 검색";
         images.replaceChildren();confirm.hidden=true;status.textContent="";

@@ -823,7 +823,7 @@ struct LoginForm {
     RECT account_rect{},password_rect{},button_rect{};
 };
 
-static bool login_form(const Client &c,LoginForm &form) {
+static bool login_form(const Client &c,LoginForm &form,bool require_button) {
     auto controls=all_controls(c);
     int n=count(controls.get()), edits=0;
     if(n<0) return false;
@@ -840,14 +840,14 @@ static bool login_form(const Client &c,LoginForm &form) {
             const int kind=login_password_kind(e.get());
             if(kind==1 && !form.password) {form.password=std::move(e);form.password_rect=r;}
             if(kind==0 && !form.account) {form.account=std::move(e);form.account_rect=r;}
-        } else if(name_is(e.get(),L"로그인") || name_is(e.get(),L"Login") || name_is(e.get(),L"Log in")) {
+        } else if(require_button && (name_is(e.get(),L"로그인") || name_is(e.get(),L"Login") || name_is(e.get(),L"Log in"))) {
             if(form.button) return false;
             form.button=std::move(e);form.button_rect=r;
         }
     }
-    return c.guard() && edits==2 && form.account && form.password && form.button &&
+    return c.guard() && edits==2 && form.account && form.password &&
         form.account_rect.bottom<=form.password_rect.top &&
-        form.password_rect.bottom<=form.button_rect.top;
+        (!require_button || (form.button && form.password_rect.bottom<=form.button_rect.top));
 }
 
 static bool verify_account_from_pipe(const Client &c,LoginForm &form) {
@@ -892,8 +892,10 @@ static int login_status(const Client &c) {
 static int login_operation(const Client &c,const wchar_t *mode) {
     if(!wcscmp(mode,L"login_status")) return login_status(c);
     LoginForm form;
-    if(!login_form(c,form)) return 50;
-    if(!wcscmp(mode,L"login_form")) return 0;
+    const bool submit=!wcscmp(mode,L"login_submit");
+    const bool check_form=!wcscmp(mode,L"login_form");
+    if(!login_form(c,form,submit||check_form)) return submit?55:50;
+    if(check_form || !wcscmp(mode,L"login_fields")) return 0;
     if(!wcscmp(mode,L"login_verify_account")) return verify_account_from_pipe(c,form)?0:52;
     if(!wcscmp(mode,L"login_submit"))
         return focus_is(form.password.get()) && invoke(c,form.button.get())?0:55;
@@ -974,7 +976,7 @@ int wmain(int argc,wchar_t **argv) {
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
     bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
-    const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_account") ||
+    const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");

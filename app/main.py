@@ -40,6 +40,7 @@ from app.internal_self_test import SendUnconfirmed
 from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
+from app.web_steps import ChatSteps, LoginSteps
 from app.hybrid_review import HybridReview
 from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
@@ -928,6 +929,10 @@ class ChatObservationRequest(BaseModel):
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
     path = request.scope.get("path", "")
+    if path.rstrip("/") in {"/v1/session/login", "/v1/session/login/step"}:
+        # FastAPI's default error payload can echo invalid credential inputs.
+        return JSONResponse({"detail": {"code": "invalid_login_fields"}},
+                            status_code=422, headers=NO_STORE)
     if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/", "/v1/desktop/chat-send", "/v1/desktop/chat-history")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
@@ -1417,6 +1422,49 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
         return _named_chat_error(exc)
 
 
+_chat_steps = ChatSteps(_web_chat_send)
+
+
+class ChatStepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["open", "read", "draft", "send"]
+    name: StrictStr | None = Field(default=None,min_length=1,max_length=120)
+    text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
+    ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
+    request_id: UUID4 | None = None
+    uia_only: StrictBool = False
+    confirm_read: StrictBool = False
+
+
+@app.post("/v1/desktop/chat-send/step")
+def run_chat_step(body: ChatStepRequest, background: BackgroundTasks,
+                  authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        if body.action=="open" and body.name and not (body.text or body.ticket or body.request_id or body.confirm_read):
+            result=_chat_steps.open(authorization,body.name,body.uia_only,auth)
+        elif body.action=="read" and body.ticket and body.request_id and body.confirm_read and not (body.name or body.text or body.uia_only):
+            room,focus=_chat_steps.read_context(authorization,body.ticket,auth)
+            request_id=str(body.request_id)
+            state,created=_message_history.archive.start(request_id,room)
+            if created:
+                background.add_task(_message_history.sync,request_id,room,auth,focus=focus)
+            result={"state":state,"request_id":request_id}
+        elif body.action in {"draft","send"} and body.ticket and body.request_id and body.text and not (body.name or body.uia_only or body.confirm_read):
+            run=_chat_steps.draft if body.action=="draft" else _chat_steps.send
+            result=run(authorization,body.ticket,str(body.request_id),body.text,auth)
+        else:
+            raise NamedChatError("invalid_chat_request",422)
+        print("KAKAO_WEB_CHAT_STEP",body.action,result["state"],flush=True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError,message_history.sqlite3.Error) as exc:
+        if isinstance(exc,message_history.HistoryError):
+            return _history_error(exc)
+        return _named_chat_error(exc)
+
+
 class NavigationCheckRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["chat_tab", "search_button", "query_self"]
@@ -1845,6 +1893,39 @@ def _native_login(mode: str, *, account: str | None = None) -> int:
 def session() -> dict[str, object]:
     # A running process does not prove that the user is signed in.
     return {"runtime": runtime_state(), "installation": install_progress(), "login": "unknown"}
+
+
+_login_steps = LoginSteps(lambda:DesktopControl(),lambda *args,**kwargs:_native_login(*args,**kwargs))
+
+
+class LoginStepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["account", "password", "submit"]
+    username: StrictStr | None = Field(default=None,min_length=1,max_length=254)
+    password: StrictStr | None = Field(default=None,min_length=1,max_length=256)
+    ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
+
+
+@app.post("/v1/session/login/step")
+def run_login_step(body: LoginStepRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    valid=(body.action=="account" and body.username and not (body.ticket or body.password) or
+           body.action=="password" and body.ticket and body.password and not body.username or
+           body.action=="submit" and body.ticket and body.username and not body.password)
+    if not valid:
+        return JSONResponse({"detail":{"code":"invalid_login_fields"}},status_code=422,headers=NO_STORE)
+    try:
+        result=_login_steps.run(body.action,authorization,auth,ticket=body.ticket,
+                                account=body.username,password=body.password)
+    except NamedChatError as exc:
+        print("KAKAO_WEB_LOGIN_STEP",body.action,exc.code,flush=True)
+        return _named_chat_error(exc)
+    except (DesktopError,ValueError,OSError):
+        return JSONResponse({"detail":{"code":"kakao_login_input_failed"}},status_code=503,headers=NO_STORE)
+    print("KAKAO_WEB_LOGIN_STEP",body.action,result["state"],flush=True)
+    return JSONResponse(result,headers=NO_STORE)
 
 
 @app.post("/v1/session/login")

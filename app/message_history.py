@@ -278,21 +278,24 @@ class Reader:
         self.hybrid=hybrid or HybridRoom()
         self.desktop=self.hybrid.desktop
 
-    def scan(self,room,tail,known,authorize,deadline):
+    def scan(self,room,tail,known,authorize,deadline,*,focus=None):
         # A send commonly needs 10–20 seconds. Wait for its exact desktop
         # transaction to finish; never race it or retry an executed read.
         with desktop_transaction(timeout=DESKTOP_WAIT_SECONDS):
             authorize()
             if deadline is None:
                 deadline=time.monotonic()+MAX_SECONDS
-            try:
-                focus=open_registered_room(room)
-            except RoomTargetError as exc:
-                if exc.code!="room_not_found":
-                    raise
-                # An explicitly requested room may be opened; the ordinary
-                # exact-title and unique-candidate checks still apply.
-                focus=self.hybrid.open(room,authorize=authorize)
+            if focus is not None:
+                self.hybrid._guard_room(focus,authorize)
+                if focus.title!=room:
+                    raise HistoryError("history_window_changed")
+            else:
+                try:
+                    focus=open_registered_room(room)
+                except RoomTargetError as exc:
+                    if exc.code!="room_not_found":
+                        raise
+                    focus=self.hybrid.open(room,authorize=authorize)
             with phase(Phase.HISTORY_REGION):
                 data,composer,_=self.hybrid._snapshot_room(focus,authorize,allow_equivalent=True)
                 rect=history_region(data,composer)
@@ -382,7 +385,7 @@ class Service:
         self.lock=Lock()
 
     @traced(Step.READ)
-    def sync(self,request_id,room,authorize):
+    def sync(self,request_id,room,authorize,*,focus=None):
         """Called only from explicit authenticated POST. Serialize desktop use."""
         if not self.lock.acquire(blocking=False):
             self.archive.fail(request_id,"history_busy")
@@ -395,7 +398,8 @@ class Service:
             with phase(Phase.HISTORY_BASELINE):
                 tail,known=self.archive.tail(room)
             with phase(Phase.HISTORY_SCAN):
-                mode,rows=self.reader.scan(room,tail,known,authorize,None)
+                mode,rows=(self.reader.scan(room,tail,known,authorize,None,focus=focus) if focus is not None
+                           else self.reader.scan(room,tail,known,authorize,None))
             with phase(Phase.HISTORY_STORE):
                 self.archive.finish(request_id,room,mode,rows,authorize)
             emit(Step.READ,Event.SAVED)
