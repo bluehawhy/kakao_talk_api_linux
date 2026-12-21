@@ -8,6 +8,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from app.named_chat import NamedChatError
 from app.internal_room_target import RoomTargetError
+from app.internal_draft import Focus
 
 
 class FlowTests(unittest.TestCase):
@@ -129,3 +130,46 @@ class FlowTests(unittest.TestCase):
             self.assertEqual(client.post(path,json={**cmd,"confirm_read":True},headers=token).status_code,200)
             self.assertEqual(reader.call_args.args[:2],(request_id,"테스트 방"))
             self.assertIs(reader.call_args.kwargs["focus"],native_focus)
+
+    def test_attach_binds_already_open_chat_without_navigating(self):
+        # 목적/방법: 직접 열어 둔 채팅창을 연결할 때 검색·열기·전송이 없고 같은 포커스만 반환한다.
+        service=Mock()
+        focus=Focus(17,17,"직접 연 방",4,"start")
+        opener=Mock()
+        flow=web_steps.ChatSteps(service,open_existing=opener)
+        with patch.object(web_steps,"current_focus",return_value=focus):
+            result=flow.attach(self.viewer,False,self.auth)
+        self.assertEqual(result["room_name"],"직접 연 방")
+        self.assertEqual(flow.read_context(self.viewer,result["ticket"],self.auth),("직접 연 방",focus))
+        opener.assert_not_called()
+        service.hybrid.open.assert_not_called()
+        service.hybrid.send.assert_not_called()
+
+    def test_read_uses_open_room_even_with_draft_and_send_rebinds_same_room(self):
+        # 목적/방법: 입력 후에도 읽기는 같은 방만 확인하고, 전송 후 다시 열지 않고 이어서 쓸 수 있다.
+        service=Mock()
+        service._fingerprint.return_value="fingerprint"
+        focus=Mock()
+        flow=web_steps.ChatSteps(service,open_existing=Mock(return_value=focus))
+        opened=flow.open(self.viewer,"테스트 방",False,self.auth)["ticket"]
+        draft=flow.draft(self.viewer,opened,"request","초안",self.auth)
+        self.assertEqual(flow.read_context(self.viewer,draft["ticket"],self.auth),("테스트 방",focus))
+        service.hybrid.send.side_effect=lambda *a,**k:k["before_dispatch"]()
+        sent=flow.send(self.viewer,draft["ticket"],"request","초안",self.auth)
+        self.assertEqual(sent["room_name"],"테스트 방")
+        self.assertEqual(flow.read_context(self.viewer,sent["room_ticket"],self.auth),("테스트 방",focus))
+        flow.open_existing.assert_called_once()
+
+    def test_archive_endpoint_rejects_supplied_room_name(self):
+        # 목적/방법: 저장 결과를 읽는 요청에 이름을 끼워 넣어 다른 방을 조회할 수 없다.
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"), \
+             patch.object(main._chat_steps,"read_context",return_value=("확인한 방",Mock())) as ctx, \
+             patch.object(main._message_history.archive,"latest",return_value=[]) as archive:
+            path="/v1/desktop/chat-send/step"
+            headers={"Authorization":"Bearer fixture"}
+            data={"action":"archive","ticket":"room-stage-ticket-fixture"}
+            self.assertEqual(client.post(path,json={**data,"name":"다른 방"},headers=headers).status_code,422)
+            ctx.assert_not_called()
+            self.assertEqual(client.post(path,json=data,headers=headers).status_code,200)
+            archive.assert_called_once_with("확인한 방",10)

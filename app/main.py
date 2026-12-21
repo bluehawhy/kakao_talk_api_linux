@@ -1428,7 +1428,7 @@ _chat_steps = ChatSteps(_web_chat_send)
 
 class ChatStepRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["open", "read", "draft", "send", "maximize"]
+    action: Literal["open", "attach", "read", "archive", "draft", "send", "maximize"]
     name: StrictStr | None = Field(default=None,min_length=1,max_length=120)
     text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
     ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
@@ -1479,6 +1479,13 @@ def run_chat_step(body: ChatStepRequest, background: BackgroundTasks,
     try:
         if body.action=="open" and body.name and not (body.text or body.ticket or body.request_id or body.confirm_read):
             result=_chat_steps.open(authorization,body.name,body.uia_only,auth)
+        elif body.action=="attach" and not (body.name or body.text or body.ticket or body.request_id or body.confirm_read):
+            result=_chat_steps.attach(authorization,body.uia_only,auth)
+        elif body.action=="archive" and body.ticket and not (body.name or body.text or body.request_id or body.confirm_read or body.uia_only):
+            room,_=_chat_steps.read_context(authorization,body.ticket,auth)
+            items=_message_history.archive.latest(room,10)
+            auth()
+            result={"state":"archive","items":items}
         elif body.action=="maximize" and body.ticket and not (body.name or body.text or body.request_id or body.confirm_read or body.uia_only):
             _,focus=_chat_steps.read_context(authorization,body.ticket,auth)
             result=window_maximize.maximize(auth,expected=focus)

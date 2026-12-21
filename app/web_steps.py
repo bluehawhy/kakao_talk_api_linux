@@ -4,7 +4,10 @@ import hmac
 import secrets
 import time
 
+from fastapi import HTTPException
+
 from app.desktop_control import DesktopError, desktop_transaction
+from app.internal_draft import DraftRejected, current_focus
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.internal_self_test import SendUnconfirmed
 from app.named_chat import NamedChatError
@@ -143,12 +146,29 @@ class ChatSteps:
                 opener = self.hybrid.open_accessibility if uia_only else self.hybrid.open
                 focus = opener(name,authorize=authorize)
             self.hybrid._guard_room(focus,authorize)
-            return {"state":"opened","ticket":self.slot.issue(session,"opened",name,focus,uia_only)}
+            return self._opened(session,name,focus,uia_only)
+
+    def _opened(self,session,name,focus,uia_only):
+        return {"state":"opened","room_name":name,
+                "ticket":self.slot.issue(session,"opened",name,focus,uia_only)}
+
+    def attach(self,session,uia_only,authorize):
+        """Bind the frontmost chat without opening any other window."""
+        with desktop_transaction(timeout=5):
+            authorize()
+            self.slot.current=None
+            try:
+                focus=current_focus()
+            except DraftRejected as exc:
+                code="not_a_chat_window" if str(exc)=="not_a_chat_window" else "open_chat_unverified"
+                raise NamedChatError(code) from None
+            self.hybrid._guard_room(focus,authorize)
+            return self._opened(session,focus.title,focus,uia_only)
 
     def read_context(self,session,ticket,authorize):
         with desktop_transaction(timeout=5):
             authorize()
-            name,focus,_ = self.slot.read(session,ticket,{"opened"}).data
+            name,focus,_ = self.slot.read(session,ticket,{"opened","draft"}).data[:3]
             self.hybrid._guard_room(focus,authorize)
             return name,focus
 
@@ -207,4 +227,13 @@ class ChatSteps:
                 self.service.ledger.change(request_id,"prepared","blocked")
                 raise
             self.service.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
-            return {"state":"dispatched_unconfirmed","delivery_verified":False}
+            result={"state":"dispatched_unconfirmed","delivery_verified":False}
+            # A confirmed dispatch is not confirmation of delivery. Offer a
+            # fresh room ticket only if the same foreground window still matches.
+            try:
+                self.hybrid._guard_room(focus,authorize)
+                opened=self._opened(session,name,focus,strict)
+                result.update(room_name=opened["room_name"],room_ticket=opened["ticket"])
+            except (HTTPException,NamedChatError,RoomTargetError,DesktopError,OSError,ValueError):
+                pass
+            return result
