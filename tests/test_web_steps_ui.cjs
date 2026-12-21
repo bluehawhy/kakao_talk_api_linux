@@ -59,3 +59,19 @@ test("chat open and draft never issue the send request",async()=>{
   assert.equal(f.requests[2].body.action,"send");
   assert.equal(f.requests[2].body.ticket,"draft-ticket");
 });
+
+test("maximize submits only the opened room ticket and retains the draft step",async()=>{
+  // 목적/방법: 최대화에서는 메시지나 전송 ID를 보내지 않고 열린 채팅창 단계만 유지한다.
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(v=>v.includes('const key = "kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const f=fixture(s.slice(a),b=>({open:{state:"opened",ticket:"room-ticket"},maximize:{state:"maximized"}})[b.action]);
+  f.get("web-chat-send-room").value="테스트방";
+  f.get("web-chat-send-text").value="보내지 않는 문구";
+  await f.get("web-chat-send-maximize").fire("click");
+  assert.equal(f.requests.length,0);
+  await f.get("web-chat-send-open").fire("click");
+  await f.get("web-chat-send-maximize").fire("click");
+  assert.deepEqual(f.requests[1].body,{action:"maximize",ticket:"room-ticket"});
+  assert.equal(f.get("web-chat-send-draft").disabled,false);
+  assert.equal(f.get("web-chat-send-button").disabled,true);
+});

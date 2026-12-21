@@ -41,6 +41,7 @@ from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
+from app import window_maximize
 from app.hybrid_review import HybridReview
 from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
@@ -1427,13 +1428,26 @@ _chat_steps = ChatSteps(_web_chat_send)
 
 class ChatStepRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["open", "read", "draft", "send"]
+    action: Literal["open", "read", "draft", "send", "maximize"]
     name: StrictStr | None = Field(default=None,min_length=1,max_length=120)
     text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
     ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
     request_id: UUID4 | None = None
     uia_only: StrictBool = False
     confirm_read: StrictBool = False
+
+
+@app.post("/v1/desktop/chat-send/maximize-active")
+def maximize_active_kakao_window(authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        result=window_maximize.maximize(auth)
+        print("KAKAO_WINDOW_MAXIMIZE",result["state"],flush=True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
 
 
 @app.post("/v1/desktop/chat-send/step")
@@ -1445,6 +1459,9 @@ def run_chat_step(body: ChatStepRequest, background: BackgroundTasks,
     try:
         if body.action=="open" and body.name and not (body.text or body.ticket or body.request_id or body.confirm_read):
             result=_chat_steps.open(authorization,body.name,body.uia_only,auth)
+        elif body.action=="maximize" and body.ticket and not (body.name or body.text or body.request_id or body.confirm_read or body.uia_only):
+            _,focus=_chat_steps.read_context(authorization,body.ticket,auth)
+            result=window_maximize.maximize(auth,expected=focus)
         elif body.action=="read" and body.ticket and body.request_id and body.confirm_read and not (body.name or body.text or body.uia_only):
             room,focus=_chat_steps.read_context(authorization,body.ticket,auth)
             request_id=str(body.request_id)
