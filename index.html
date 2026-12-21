@@ -32,6 +32,8 @@
     .control-row > input { flex:1 0 160px; width:1px; }
     .control-row .row-status { flex:1 1 auto; min-width:120px; overflow:hidden; text-overflow:ellipsis; color:#cbd5e1; font-size:13px; }
     .control-row .row-title { min-width:max-content; }
+    .open-review-crop { overflow-x:auto; border-radius:6px; margin:6px 0; }
+    .open-review-crop img { display:block; max-width:none; }
     .room-target-note:not(.sr-only) { display:block; margin-top:6px; color:#f5d87a; font-size:13px; }
     .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
     .screen-toolbar { justify-content:flex-start; }
@@ -131,11 +133,22 @@
           <div class="controls">
             <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" aria-describedby="web-active-chat-room" disabled></label>
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
+            <button id="web-open-review-start" type="button" hidden disabled>검색 결과 보고 열기</button>
             <button id="web-chat-send-maximize" type="button" disabled>카카오톡 창 최대화</button>
             <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
           </div>
           <span id="web-active-chat-room" class="room-target-note sr-only" role="status" aria-live="polite"></span>
           <p id="web-chat-window-status" class="row-status" role="status" aria-live="polite"></p>
+          <div id="web-open-review-panel" hidden>
+            <p id="web-open-review-target"></p>
+            <p>제목 전체와 이모지까지 같고, 일치하는 항목이 하나일 때만 선택하세요. 채팅창을 열면 읽음으로 표시될 수 있어요. 메시지는 보내지 않아요.</p>
+            <div id="web-open-review-query" class="open-review-crop"></div>
+            <p><label><input id="web-open-review-query-agree" type="checkbox"> 검색 칸의 이름 전체가 같은지 확인했어요.</label></p>
+            <p><label><input id="web-open-review-agree" type="checkbox"> 일치하는 결과가 하나인지 확인했어요.</label></p>
+            <ol id="web-open-review-results"></ol>
+            <button id="web-open-review-cancel" type="button">닫기</button>
+          </div>
+          <p id="web-open-review-status" class="row-status" role="status" aria-live="polite"></p>
           <p class="ocr-summary">열린 방은 이름이 자동으로 표시돼요. 다른 방을 열려면 이름을 바꿔 검색하세요.</p>
         </section>
         <section class="card tools" aria-labelledby="chat-read-current-title">
@@ -2004,6 +2017,9 @@
             hybrid_result_unverified:"검색 결과에서 이름이 정확히 일치하는 채팅방을 확인하지 못했어요."
           };
           if(action==="send"&&blocked[error.code])remember(null);
+          if(action==="open"&&payload.name&&error.code==="hybrid_result_unverified"){
+            window.dispatchEvent(new CustomEvent("kakao-open-review-offer",{detail:payload.name}));
+          }
           line.textContent=blocked[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":
             "동작을 완료하지 못했어요 ("+(error.code||"미확인")+").");
         }finally{if(attempt===version){busy=false;sync();}}
@@ -2021,6 +2037,103 @@
           line.textContent="전송 결과를 읽지 못했어요. 카카오톡에서 먼저 확인해 주세요.";
         }finally{if(attempt===version){busy=false;sync();}}
       });
+      sync();
+    })();
+    // Open review is deliberately independent of the send/compose workflow.
+    (() => {
+      const el=id=>document.getElementById("web-open-review-"+id);
+      const start=el("start"), panel=el("panel"), target=el("target"), agree=el("agree"),
+        query=el("query"),queryAgree=el("query-agree"),results=el("results"),
+        cancel=el("cancel"),state=el("status"),
+        room=document.getElementById("web-chat-send-room");
+      let offered="", review=null, revision=0,busy=false;
+      const request=(phase,payload)=>api("/v1/desktop/chat-send/open-review/"+phase,{
+        method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+      });
+      function sync(){
+        start.hidden=!offered;
+        start.disabled=!token||busy||room.value.trim()!==offered;
+        for(const button of results.querySelectorAll("button"))button.disabled=!agree.checked||!queryAgree.checked||busy;
+      }
+      function clear(){
+        revision++;offered="";review=null;busy=false;panel.hidden=true;
+        agree.checked=queryAgree.checked=false;query.replaceChildren();
+        results.replaceChildren();target.textContent="";state.textContent="";sync();
+      }
+      function explain(error){
+        if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+        state.textContent=({
+          open_review_query_unverified:"검색 칸의 이름을 정확히 확인하지 못했어요. 열지 않았어요.",
+          open_review_results_incomplete:"검색 결과가 화면에 모두 보이는지 확인할 수 없어요. 더 정확한 이름을 검색해 주세요.",
+          open_review_expired:"확인 시간이 지났어요. 검색 결과를 다시 확인해 주세요.",
+          open_review_frame_changed:"검색 결과나 창이 바뀌어서 열지 않았어요. 다시 확인해 주세요.",
+          open_review_title_unverified:"열린 창의 제목을 확인하지 못했어요.",
+          room_ambiguous:"같은 이름 후보가 있어 자동이나 수동 확인으로 열지 않았어요."
+        })[error.code]||"채팅방 열기를 확인하지 못했어요.";
+      }
+      window.addEventListener("kakao-open-review-offer",event=>{
+        clear();
+        if(typeof event.detail==="string"&&event.detail===room.value.trim())offered=event.detail;
+        sync();
+      });
+      window.addEventListener("kakao-chat-session",clear);
+      window.addEventListener("kakao-chat-window-closed",clear);
+      room.addEventListener("input",clear);
+      agree.addEventListener("change",sync);
+      queryAgree.addEventListener("change",sync);
+      cancel.addEventListener("click",clear);
+      start.addEventListener("click",async()=>{
+        if(!token||busy||!offered||offered!==room.value.trim())return;
+        const name=offered, attempt=++revision;
+        review=null;busy=true;panel.hidden=true;agree.checked=queryAgree.checked=false;
+        query.replaceChildren();results.replaceChildren();
+        state.textContent="검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
+        try{
+          const data=await request("start",{name});
+          if(attempt!==revision||!token)return;
+          const isPng=value=>typeof value==="string"&&/^[A-Za-z0-9+/]+=*$/.test(value);
+          if(data.state!=="review_required"||typeof data.ticket!=="string"||!isPng(data.query_png)||
+            !Array.isArray(data.candidates)||!data.candidates.length||data.candidates.length>6||
+            data.candidates.some((candidate,i)=>candidate.index!==i||
+                !isPng(candidate.title_png)))throw {};
+          review={name,ticket:data.ticket};
+          target.textContent="열 채팅방: "+name;
+          const queryImage=document.createElement("img");
+          queryImage.alt="카카오톡 검색 칸의 내용";queryImage.src="data:image/png;base64,"+data.query_png;
+          query.append(queryImage);
+          for(const candidate of data.candidates){
+            const row=document.createElement("li"),wrap=document.createElement("div"),
+              image=document.createElement("img"),choose=document.createElement("button");
+            wrap.className="open-review-crop";
+            image.alt="검색 결과 "+(candidate.index+1)+"번 제목";
+            image.src="data:image/png;base64,"+candidate.title_png;
+            choose.type="button";
+            choose.textContent=(candidate.index+1)+"번 채팅방 열기";
+            choose.addEventListener("click",()=>confirm(candidate.index));
+            wrap.append(image);row.append(wrap,choose);results.append(row);
+          }
+          panel.hidden=false;state.textContent="검색 결과 "+data.candidates.length+"개 · 아직 열지 않았어요.";
+        }catch(error){if(attempt===revision)explain(error);}
+        finally{if(attempt===revision){busy=false;sync();}}
+      });
+      async function confirm(index){
+        if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
+        const {name,ticket}=review,attempt=++revision;
+        review=null;busy=true;
+        panel.hidden=true;agree.checked=queryAgree.checked=false;query.replaceChildren();results.replaceChildren();
+        state.textContent="확인한 채팅방을 여는 중이에요.";sync();
+        try{
+          const data=await request("confirm",{name,ticket,index,confirmed:true,query_confirmed:true});
+          if(attempt!==revision||!token)return;
+          if(!["opened","opened_not_maximized"].includes(data.state))throw {};
+          offered="";
+          const kind=({one_to_one:"1:1 채팅",group:"그룹 채팅",self:"나와의 채팅"})[data.room_kind]||"채팅 유형 미확인";
+          state.textContent=(data.state==="opened"?"정확한 채팅방을 열고 최대화했어요.":
+            "정확한 채팅방은 열었지만 최대화를 확인하지 못했어요.")+" · "+kind;
+          window.dispatchEvent(new Event("kakao-chat-window-changed"));
+        }catch(error){if(attempt===revision)explain(error);}
+        finally{if(attempt===revision){busy=false;sync();}}
+      }
       sync();
     })();
   </script>

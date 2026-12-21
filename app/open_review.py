@@ -1,0 +1,182 @@
+"""Authenticated Open-only review; never draft, send, read or save messages."""
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass
+import hashlib
+import hmac
+from io import BytesIO
+import secrets
+from threading import Lock
+import time
+
+from app import accessibility_navigation as nav
+from app.desktop_control import desktop_transaction
+from app.hybrid_room import _image, _rect, _reject, result_rows, title_rect
+
+
+_TTL = 120
+_LIMIT = 6
+
+
+@dataclass(frozen=True)
+class Evidence:
+    bounds: tuple[int, ...]
+    edit: tuple[int, ...]
+    query_image: bytes
+    heading_image: bytes
+    rows: tuple[tuple[int, ...], ...]
+    image_digests: tuple[bytes, ...]
+
+
+@dataclass(frozen=True)
+class Ticket:
+    viewer: bytes
+    name: str
+    expires: float
+    shell: object
+    evidence: Evidence
+
+
+def _digest(value):
+    return hashlib.sha256(value).digest()
+
+
+def _pixels(image):
+    return _digest(image.width.to_bytes(4,"big")+image.height.to_bytes(4,"big")+image.tobytes())
+
+
+def _png(image):
+    stream=BytesIO()
+    image.save(stream,format="PNG")
+    return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def _snapshot_evidence(data,*,authorized_recheck=False):
+    rows=result_rows(data)
+    if len(rows)>_LIMIT or sum(bool(row[10]&65536) for row in rows)>1:
+        _reject("room_ambiguous")
+    # Don't offer an apparently unique visible subset of a scrolling list.
+    # The full final candidate must leave room for another row below it.
+    if max(r[2]+r[4] for r in rows)+max(row[4] for row in rows)>data["bounds"][3]:
+        _reject("open_review_results_incomplete")
+    if not nav._header(data) and not authorized_recheck:
+        _reject("open_review_query_unverified")
+    owned_edits=nav._search_edits(data)
+    edit=owned_edits[0] if len(owned_edits)==1 else nav._keyboard_search_edit(data)
+    if edit is None:
+        _reject("open_review_query_unverified")
+    screenshot=_image(data)
+    # The preparatory path already verified the public Chats title. Verify
+    # those same pixels again so a temporary missing Wine heading node cannot
+    # force another OCR pass or switch to a different tab.
+    _,_,rail,_,_=nav._layout(data)
+    left=int(rail)
+    heading=screenshot.crop((left,20,min(left+110,screenshot.width),min(74,screenshot.height)))
+    result=[]
+    for row in rows:
+        x,y,w,h=row[1:5]
+        _,_,right,_=title_rect(row)
+        # Show the avatar and complete rendered title, including emoji/count,
+        # but stop above the second line (message preview).
+        top=y+max(3,int(h*.12))
+        bottom=y+int(h*.57)
+        if not (0<=x<right<=screenshot.width and 0<=top<bottom<=screenshot.height):
+            _reject("open_review_frame_changed")
+        result.append(screenshot.crop((x,top,right,bottom)))
+    query=screenshot.crop(_rect(edit))
+    evidence=Evidence(tuple(data["bounds"]),tuple(edit[1:6]),_pixels(query),_pixels(heading),
+                      tuple(tuple(r) for r in rows),tuple(_pixels(img) for img in result))
+    return evidence,query,result,rows
+
+
+def _same_evidence(before,after):
+    # UIA field focus/readback flags can change with caret blink, but its
+    # bounds and the exact clipped pixels of every visible title must agree.
+    # An accessibility exact-name flag on a candidate must not change.
+    def identity(rows):
+        return tuple((row[1:6],bool(row[10]&65536)) for row in rows)
+    return (before.bounds==after.bounds and before.edit==after.edit and
+            before.query_image==after.query_image and before.heading_image==after.heading_image and
+            identity(before.rows)==identity(after.rows) and
+            before.image_digests==after.image_digests)
+
+
+class OpenReview:
+    def __init__(self,current):
+        self.current=current
+        self.hybrid=current.hybrid
+        self.lock=Lock()
+        self.pending={}
+
+    def start(self,session,name,authorize):
+        if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
+            _reject("invalid_chat_request")
+        with desktop_transaction(timeout=5):
+            authorize()
+            h=self.hybrid
+            shell,data,query_verified=h.prepare_search(
+                name,authorize=authorize,require_exact_query=True,
+                before_search=lambda shell:self.current._maximize_shell(shell,authorize))
+            h._guard_shell(shell,data)
+            evidence,query,images,rows=_snapshot_evidence(data)
+            authorize()
+            h._guard_shell(shell,data)
+            candidates=[{"index":i,"title_png":_png(image),"uia_exact":bool(rows[i][10]&65536)}
+                        for i,image in enumerate(images)]
+            viewer=_digest(session.encode())
+            token=secrets.token_urlsafe(24)
+            now=time.monotonic()
+            with self.lock:
+                # A newer review for this viewer invalidates the former one.
+                for key,value in list(self.pending.items()):
+                    if value.expires<=now or secrets.compare_digest(value.viewer,viewer):
+                        del self.pending[key]
+                while len(self.pending)>=6:
+                    del self.pending[next(iter(self.pending))]
+                self.pending[token]=Ticket(viewer,name,now+_TTL,shell,evidence)
+            print("KAKAO_OPEN_REVIEW prepared candidates",len(rows),"query_exact",query_verified,flush=True)
+            return {"state":"review_required","ticket":token,"expires_in":_TTL,
+                    "query_png":_png(query),"query_exact":query_verified,"candidates":candidates}
+
+    def _take(self,session,token,name,index,confirmed,query_confirmed):
+        viewer=_digest(session.encode())
+        with self.lock:
+            item=self.pending.get(token)
+            if item is None or item.expires<=time.monotonic() or not hmac.compare_digest(item.viewer,viewer):
+                _reject("open_review_expired")
+            # Consume even if this same viewer supplies stale or mismatched
+            # input; a failed confirmation never enables a second click.
+            del self.pending[token]
+        if (name!=item.name or type(index) is not int or not 0<=index<len(item.evidence.rows) or
+                confirmed is not True or query_confirmed is not True):
+            _reject("open_review_confirmation_required")
+        exact=[i for i,row in enumerate(item.evidence.rows) if row[10]&65536]
+        if exact and exact!=[index]:
+            _reject("open_review_confirmation_required")
+        return item
+
+    def open(self,session,token,name,index,confirmed,query_confirmed,authorize):
+        with desktop_transaction(timeout=5):
+            authorize()
+            item=self._take(session,token,name,index,confirmed,query_confirmed)
+            h=self.hybrid
+            for attempt in range(3):
+                data=h._observe(authorize,item.name)
+                h._guard_shell(item.shell,data)
+                after,_,_,rows=_snapshot_evidence(data,authorized_recheck=True)
+                if _same_evidence(item.evidence,after):
+                    break
+                # A blinking input caret can alter only the search field
+                # pixels. Reobserve twice; never ignore a changed string.
+                if (item.evidence.image_digests!=after.image_digests or
+                        item.evidence.heading_image!=after.heading_image or item.evidence.bounds!=after.bounds or item.evidence.edit!=after.edit or attempt==2):
+                    _reject("open_review_frame_changed")
+                time.sleep(.22)
+            authorize()
+            h._guard_shell(item.shell,data)
+            focus=h.select_open(item.shell,data,rows[index],item.name,authorize=authorize)
+            if focus.title!=item.name:
+                _reject("open_review_title_unverified")
+            print("KAKAO_OPEN_REVIEW exact_native_title_verified",flush=True)
+            return self.current._finish_open(focus,authorize)

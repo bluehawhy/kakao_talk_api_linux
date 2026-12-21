@@ -469,7 +469,7 @@ class HybridRoom:
         self._guard_shell(shell,data)
         return point
 
-    def prepare_search(self,name,*,authorize,strict=False,before_search=None):
+    def prepare_search(self,name,*,authorize,strict=False,before_search=None,require_exact_query=False):
         # The search filter is replaceable. Recover once after a verified
         # move/resize of the same main window, never after opening a room or
         # pasting/sending a message.
@@ -485,7 +485,8 @@ class HybridRoom:
                 shell=verified
         for attempt in range(2):
             try:
-                return self._prepare_search_once(shell,name,authorize=authorize,strict=strict)
+                return self._prepare_search_once(shell,name,authorize=authorize,strict=strict,
+                                                 require_exact_query=require_exact_query)
             except (NamedChatError,DesktopError) as exc:
                 if attempt:
                     raise
@@ -511,7 +512,7 @@ class HybridRoom:
                 shell=stable
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
-    def _prepare_search_once(self,shell,name,*,authorize,strict=False):
+    def _prepare_search_once(self,shell,name,*,authorize,strict=False,require_exact_query=False):
         tab_trace=[]
 
         def log_tab_failure(reason):
@@ -664,11 +665,20 @@ class HybridRoom:
                     self.desktop.press("ctrl+v")
                     time.sleep(.75)
                 result,current=focused_search()
+                exact=True
                 if not current[10]&16384:
-                    self.native.verify_query(shell,name)
+                    try:
+                        self.native.verify_query(shell,name)
+                    except DesktopError:
+                        if not require_exact_query:
+                            raise
+                        # Only the Open-only operator review can handle an
+                        # unreadable value by separately confirming the pinned
+                        # rendered field and exact result. Never use OCR here.
+                        exact=False
                     result,_=focused_search()
-                print("KAKAO_HYBRID query_verified True native_search_caret",flush=True)
-                return shell,result,True
+                print("KAKAO_HYBRID query_verified",exact,"native_search_caret",flush=True)
+                return shell,result,exact
         with phase(Phase.ENTER_QUERY):
             clicked=self._click_main(shell,data,row,authorize)
             if isinstance(clicked,tuple):
@@ -694,7 +704,7 @@ class HybridRoom:
                 _reject("hybrid_control_unverified")
             self._guard_shell(shell,data)
             query_uia=bool(nav.target(data,"query_self")[10]&16384)
-            search_reads=set() if strict or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
+            search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
             query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
             print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
         return shell,data,query_verified

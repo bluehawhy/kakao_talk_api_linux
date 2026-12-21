@@ -1,0 +1,66 @@
+const test=require("node:test");
+const assert=require("node:assert/strict");
+const fs=require("node:fs");
+const vm=require("node:vm");
+
+const page=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
+const source=page.slice(page.indexOf("    // Open review is deliberately"),page.lastIndexOf("  </script>"));
+class Node{
+  constructor(tag=""){this.tag=tag;this.handlers={};this.children=[];this.value="";this.checked=false;}
+  addEventListener(event,handler){(this.handlers[event]??=[]).push(handler);}
+  async fire(event,detail){for(const handler of this.handlers[event]||[])await handler({detail});}
+  append(...children){this.children.push(...children);}
+  replaceChildren(){this.children=[];}
+  querySelectorAll(tag){return this.children.flatMap(child=>[...(child.tag===tag?[child]:[]),...child.querySelectorAll(tag)]);}
+}
+function fixture(handle){
+  const nodes=new Map(), requests=[], window=new Node();
+  const node=id=>{if(!nodes.has(id))nodes.set(id,new Node());return nodes.get(id);};
+  window.dispatchEvent=event=>window.fire(event.type,event.detail);
+  const context={token:"synthetic", document:{getElementById:node,createElement:tag=>new Node(tag)},window,
+    api:async(path,request)=>{const body=JSON.parse(request.body);requests.push({path,body});return handle(path,body);},
+    Event:class{constructor(type){this.type=type;}},expireSession:()=>{}};
+  vm.runInNewContext(source,context);
+  return {window,context,requests,room:node("web-chat-send-room"),el:id=>node("web-open-review-"+id)};
+}
+const previewResult={state:"review_required",ticket:"fixture ticket",query_png:"AAA=",query_exact:false,
+  candidates:[{index:0,title_png:"AAA=",uia_exact:false},{index:1,title_png:"AAB=",uia_exact:false}]};
+test("open review requires separate query and title confirmation and calls only open routes",async()=>{
+  const f=fixture(path=>path.endsWith("start")?previewResult:{state:"opened",room_kind:"one_to_one"});
+  f.room.value="합성방🩷";
+  await f.window.fire("kakao-open-review-offer",f.room.value);
+  await f.el("start").fire("click");
+  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/start",body:{name:"합성방🩷"}}]);
+  assert.equal(f.el("query").children[0].alt,"카카오톡 검색 칸의 내용");
+  const choose=f.el("results").querySelectorAll("button")[1];
+  assert.equal(choose.disabled,true);
+  f.el("agree").checked=true;
+  await f.el("agree").fire("change");
+  assert.equal(choose.disabled,true);
+  await choose.fire("click");
+  assert.equal(f.requests.length,1);
+  f.el("query-agree").checked=true;
+  await f.el("query-agree").fire("change");
+  assert.equal(choose.disabled,false);
+  await choose.fire("click");
+  assert.deepEqual(f.requests[1],{path:"/v1/desktop/chat-send/open-review/confirm",body:{
+    name:"합성방🩷",ticket:"fixture ticket",index:1,confirmed:true,query_confirmed:true}});
+  assert.match(f.el("status").textContent,/1:1 채팅/);
+});
+test("editing a target or logout clears pending preview and ignores late images",async()=>{
+  let release;
+  const f=fixture(()=>new Promise(resolve=>{release=resolve;}));
+  f.room.value="방 A";
+  await f.window.fire("kakao-open-review-offer",f.room.value);
+  const pending=f.el("start").fire("click");
+  f.room.value="방 B";
+  await f.room.fire("input");
+  release(previewResult);
+  await pending;
+  assert.equal(f.el("panel").hidden,true);
+  assert.equal(f.el("query").children.length,0);
+  assert.equal(f.el("results").children.length,0);
+  f.context.token="";
+  await f.window.fire("kakao-chat-session");
+  assert.equal(f.el("start").hidden,true);
+});

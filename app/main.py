@@ -44,6 +44,7 @@ from app.web_steps import ChatSteps, LoginSteps
 from app.current_chat import CurrentChat
 from app import bubble_preview, window_maximize
 from app.hybrid_review import HybridReview
+from app.open_review import OpenReview
 from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
@@ -1426,6 +1427,7 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
 
 _chat_steps = ChatSteps(_web_chat_send)
 _current_chat = CurrentChat(_web_chat_send)
+_open_review = OpenReview(_current_chat)
 
 
 class ChatStepRequest(BaseModel):
@@ -1507,6 +1509,41 @@ def close_active_kakao_window(authorization: str | None = Header(default=None)):
     try:
         return JSONResponse(window_maximize.close_active(auth), headers=NO_STORE)
     except (NamedChatError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+class OpenReviewStartRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    name: StrictStr = Field(min_length=1,max_length=120)
+
+
+class OpenReviewConfirmRequest(OpenReviewStartRequest):
+    ticket: StrictStr = Field(min_length=32,max_length=64)
+    index: StrictInt = Field(ge=0,lt=6)
+    confirmed: StrictBool
+    query_confirmed: StrictBool
+
+
+@app.post("/v1/desktop/chat-send/open-review/start")
+def start_open_review(body: OpenReviewStartRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        return JSONResponse(_open_review.start(authorization,body.name,auth),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/v1/desktop/chat-send/open-review/confirm")
+def confirm_open_review(body: OpenReviewConfirmRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        return JSONResponse(_open_review.open(authorization,body.ticket,body.name,body.index,
+                                               body.confirmed,body.query_confirmed,auth),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
 
