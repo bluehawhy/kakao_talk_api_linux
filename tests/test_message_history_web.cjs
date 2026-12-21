@@ -4,8 +4,12 @@ const composed=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).
 const script=composed.slice(composed.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"'));
 class Node {
   constructor(){this.children=[];this.events={};this.value="";}
-  addEventListener(n,f){this.events[n]=f}
-  fire(n,event={preventDefault(){}}){return this.events[n]?.(event)}
+  addEventListener(n,f){(this.events[n]??=[]).push(f)}
+  fire(n,event={preventDefault(){}}){
+    // Like the browser, keep independent listeners for session cleanup.
+    const handlers=(this.events[n]||[]).map(f=>f(event));
+    return handlers.length<=1?handlers[0]:Promise.all(handlers);
+  }
   replaceChildren(){this.children=[]}
   append(item){this.children.push(item)}
 }

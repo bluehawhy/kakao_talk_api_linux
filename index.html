@@ -2046,17 +2046,17 @@
         query=el("query"),queryAgree=el("query-agree"),results=el("results"),
         cancel=el("cancel"),state=el("status"),
         room=document.getElementById("web-chat-send-room");
-      let offered="", review=null, revision=0,busy=false;
+      let offered="", review=null, revision=0,busy=false, choices=[];
       const request=(phase,payload)=>api("/v1/desktop/chat-send/open-review/"+phase,{
         method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
       });
       function sync(){
         start.hidden=!offered;
         start.disabled=!token||busy||room.value.trim()!==offered;
-        for(const button of results.querySelectorAll("button"))button.disabled=!agree.checked||!queryAgree.checked||busy;
+        for(const button of choices)button.disabled=!agree.checked||!queryAgree.checked||busy;
       }
       function clear(){
-        revision++;offered="";review=null;busy=false;panel.hidden=true;
+        revision++;offered="";review=null;busy=false;panel.hidden=true;choices=[];
         agree.checked=queryAgree.checked=false;query.replaceChildren();
         results.replaceChildren();target.textContent="";state.textContent="";sync();
       }
@@ -2085,7 +2085,7 @@
       start.addEventListener("click",async()=>{
         if(!token||busy||!offered||offered!==room.value.trim())return;
         const name=offered, attempt=++revision;
-        review=null;busy=true;panel.hidden=true;agree.checked=queryAgree.checked=false;
+        review=null;busy=true;panel.hidden=true;choices=[];agree.checked=queryAgree.checked=false;
         query.replaceChildren();results.replaceChildren();
         state.textContent="검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
         try{
@@ -2110,7 +2110,7 @@
             choose.type="button";
             choose.textContent=(candidate.index+1)+"번 채팅방 열기";
             choose.addEventListener("click",()=>confirm(candidate.index));
-            wrap.append(image);row.append(wrap,choose);results.append(row);
+            wrap.append(image);row.append(wrap,choose);results.append(row);choices.push(choose);
           }
           panel.hidden=false;state.textContent="검색 결과 "+data.candidates.length+"개 · 아직 열지 않았어요.";
         }catch(error){if(attempt===revision)explain(error);}
@@ -2119,7 +2119,7 @@
       async function confirm(index){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
         const {name,ticket}=review,attempt=++revision;
-        review=null;busy=true;
+        review=null;busy=true;choices=[];
         panel.hidden=true;agree.checked=queryAgree.checked=false;query.replaceChildren();results.replaceChildren();
         state.textContent="확인한 채팅방을 여는 중이에요.";sync();
         try{
