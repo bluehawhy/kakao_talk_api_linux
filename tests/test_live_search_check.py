@@ -148,14 +148,14 @@ class LiveSearchTests(TestCase):
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.desktop.press.assert_not_called()
 
-    def test_blank_main_real_resize_is_before_tab_input_and_reverified_at_new_size(self):
-        # 목적/방법: 빈 정상 크기 창을 한 번만 최대화하고, 새 프레임과 위치를 증명한 뒤 탭을 한 번 클릭한다.
+    def test_blank_main_real_resize_is_setup_only_until_new_explicit_tab_action(self):
+        # 목적/방법: 첫 요청은 같은 창을 최대화하고 그리기만 확인한다. 새 요청만 실제 탭 클릭을 수행한다.
         blank,before,after=frame(kind="blank"),frame(kind="friends"),frame()
         bigger=Shell(8,15,"fixture-process","카카오톡",400,660)
         geo=(0,0,400,660)
         for data in (before,after):
             data["_native_shell"],data["_native_geometry"]=bigger,geo
-        self.snap.side_effect=[blank,before,before,after,after]
+        self.snap.side_effect=[blank,before,before,before,after,after]
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
         events=[]
         def resize(_,action,*,expected):
@@ -166,10 +166,15 @@ class LiveSearchTests(TestCase):
             return {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}}
         self.desktop.click.side_effect=lambda *_:events.append("click")
         with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as recovery:
+            prepared=self.post("tab").json()
+            self.assertEqual(prepared["state"],"repaint_ready")
+            self.assertEqual(prepared["after"],"friends")
+            self.assertEqual(prepared["initial_client_size"],[400,640])
+            self.assertEqual(prepared["client_size"],[400,660])
+            self.assertNotIn("tab_ticket",prepared)
+            self.desktop.click.assert_not_called()
             r=self.post("tab")
         self.assertEqual(r.json()["state"],"tab_verified")
-        self.assertEqual(r.json()["recovery"],"maximized")
-        self.assertEqual(r.json()["initial_client_size"],[400,640])
         self.assertEqual(r.json()["client_size"],[400,660])
         self.assertEqual(events,["resize","click"])
         recovery.assert_called_once()
@@ -286,20 +291,62 @@ class LiveSearchTests(TestCase):
         self.native_write.assert_called_once()
         self.desktop.press.assert_not_called()
 
-    def test_virtual_pane_prekey_refusal_uses_one_owned_hangul_unicode_transport(self):
-        # 목적/방법: 실제 운영 로그에서 확인된 입력 전 오류에 한해 한글 키만 입력하고, 클립보드 전송이나 엔터는 사용하지 않는다.
+    def test_virtual_pane_without_value_pattern_cannot_retry_keyboard_or_clipboard(self):
+        # 목적/방법: 접근성 쓰기 능력 미확인은 즉시 중단하고, 이미 실패한 한글 키/붙여넣기를 재사용하지 않는다.
         tab=self.begin()
-        def refused(*_,prekey_refusal):
-            prekey_refusal("virtual_pane_rect_mismatch")
+        def refused(*_,prekey_refusal,staged):
+            self.assertTrue(staged)
+            prekey_refusal("value_pattern_unsupported")
             return None
         self.native_write.side_effect=refused
-        self.snap.side_effect=[self.empty,self.empty,self.empty,self.empty,self.exact,self.exact]
+        self.snap.side_effect=[self.empty,self.empty]
         r=self.post("query",tab_ticket=tab,query="ㄱㄴ",request_id=str(uuid4()))
-        self.assertEqual(r.json().get("state"),"query_verified",r.json())
-        self.assertIn("native_virtual_pane_rect_mismatch",r.json()["query_steps"])
-        self.assertIn("unicode_input_sent",r.json()["query_steps"])
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("U3131"),call("U3134")])
+        self.assertEqual(r.json()["detail"]["code"],"search_value_pattern_unavailable")
+        self.assertIn("native_value_pattern_unsupported",r.json()["detail"]["query_steps"])
+        self.assertFalse(r.json()["detail"]["action_attempted"])
+        self.desktop.press.assert_not_called()
         self.native_write.assert_called_once()
+
+    def test_native_exact_value_with_now_blank_field_is_not_render_proof(self):
+        # 목적/방법: 값 설정이 일치 값을 반환해도 화면에 글자가 없으면 검수 성공이나 결과 접근권을 주지 않는다.
+        tab=self.begin()
+        previous=frame(field=EDIT,caret=True,ink=True)
+        rendered_blank=frame(field=[*EDIT[:-1],48|1024|16384],caret=True)
+        self.native_write.return_value=True
+        r=self.query(tab,frames=[previous,previous,rendered_blank,rendered_blank])
+        self.assertEqual(r.json()["detail"]["code"],"search_rendered_value_unconfirmed")
+        self.assertNotIn("query_ticket",r.json())
+        self.desktop.press.assert_not_called()
+
+    def test_unconfirmed_value_attempt_never_falls_back_to_write(self):
+        # 목적/방법: 값 설정을 시도한 뒤 실제 읽기값이 다르면 한 번의 네이티브 요청만 남고 키가 전달되지 않는다.
+        tab=self.begin()
+        self.native_write.return_value=False
+        wrong=frame(field=[*EDIT[:-1],48|1024],caret=True,ink=True)
+        r=self.query(tab,frames=[self.empty,self.empty,wrong])
+        self.assertEqual(r.json()["detail"]["code"],"search_value_mismatch")
+        self.assertTrue(r.json()["detail"]["action_attempted"])
+        self.assertEqual(r.json()["detail"]["query_steps"][-1],"value_read")
+        self.desktop.press.assert_not_called()
+
+    def test_staged_native_bridge_receipts_are_bounded_and_distinguish_no_write(self):
+        # 목적/방법: 운영 네이티브 프로토콜의 사전 능력 거절/실행 후 미확인/정확 완료를 구분한다.
+        from app import hybrid_room
+        obj=hybrid_room.HybridRoom(desktop=self.desktop)
+        evidence={**self.empty,"_verified_visual_chat":True}
+        values=[
+            b"search_value_prekey value_pattern_unsupported",
+            b"search_input_unconfirmed uia_value_pattern 50004",
+            b"search_input_exact uia_value_pattern 50004",
+        ]
+        refusals=[]
+        with patch.object(obj,"_guard_shell"),patch.object(hybrid_room,"_run",side_effect=values) as cmd:
+            for expected in (None,False,True):
+                actual=obj._native_replace_search(SHELL,evidence,EDIT,"합성검색",lambda:None,
+                                                  staged=True,prekey_refusal=refusals.append)
+                self.assertIs(actual,expected)
+        self.assertEqual(refusals,["value_pattern_unsupported"])
+        self.assertTrue(all(request.args[2]=="staged_search_query" for request in cmd.call_args_list))
 
     def test_focused_copy_marker_failure_reports_precise_phase_and_never_retypes(self):
         # 목적/방법: 한 번 입력 요청 후 실제 값 복사가 되지 않으면 구체적 원인을 남기고 재입력하지 않는다.

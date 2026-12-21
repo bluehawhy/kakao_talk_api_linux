@@ -82,6 +82,17 @@ def _matching_edit(first,second,first_caret,second_caret):
     return diff.getbbox() is None
 
 
+def _painted_edit(pixels,caret):
+    # A provider-verified value can precede repaint. A blank field with
+    # only a caret does not corroborate a newly rendered string.
+    gray=pixels.convert("L")
+    if caret is not None:
+        ImageDraw.Draw(gray).rectangle(caret,fill=255)
+    w,h=gray.size
+    interior=gray.crop((3,2,min(w-4,max(80,w*3//4)),h-2))
+    return sum(interior.histogram()[:125])>=6
+
+
 def _viewport(data):
     """Use title-strip pixels + current UIA order. No persisted or exported screenshot."""
     image=_image(data)
@@ -302,6 +313,11 @@ class LiveSearchCheck:
                 state=self._view(frame)
                 trace["recovery"]="maximized"
                 trace["view_after_recovery"]=state
+                if state in {"friends","chats"}:
+                    # Real Wine sometimes accepts the first click after a
+                    # reflow without switching. A new explicit action is
+                    # required; repaint is never a tab transition receipt.
+                    return {"state":"repaint_ready","after":state,"client_size":size,**trace}
             if state=="chats":
                 return {"state":"already_on_chats","after":"chats","client_size":size,
                         "tab_ticket":self._tab_receipt(session,shell,geometry),**trace}
@@ -493,7 +509,7 @@ class LiveSearchCheck:
             try:
                 native_exact=self.hybrid._native_replace_search(
                     shell,{**checked,"_verified_visual_chat":True},current,query,authorize,
-                    prekey_refusal=refusal.append)
+                    prekey_refusal=refusal.append,staged=True)
             except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 attempted=True
                 steps.append("native_input_outcome_unknown")
@@ -502,6 +518,10 @@ class LiveSearchCheck:
                 steps.append("native_prekey_refusal")
                 if refusal:
                     steps.append("native_"+refusal[0])
+                    if refusal[0]=="value_pattern_already_exact":
+                        return {"state":"query_already_exact","client_size":list(geo[2:]),"query_steps":steps}
+                    if refusal[0].startswith("value_pattern_") or refusal[0]=="virtual_pane_rect_mismatch":
+                        raise LiveSearchError("search_value_pattern_unavailable")
 
                 def owned_focus():
                     frame,caret=focused()
@@ -512,34 +532,16 @@ class LiveSearchCheck:
                 # Win32's focus-only refusal is never permission to type
                 # into a weak virtual row. Require a separately owned hit.
                 owned_focus()
-                direct=(refusal==["virtual_pane_rect_mismatch"] and self.native.unicode_keys(query))
-                if direct:
-                    # The deployed bridge positively reports this focus
-                    # refusal before ANY key. Its virtual Pane was wrong, not
-                    # the separately proven actual Win32 caret and editable
-                    # hit. Use a single established Hangul/X keysym transport
-                    # instead of the already observed blank paste.
+                with temporary_clipboard(query.encode("utf-8")):
+                    steps.append("clipboard_ready")
+                    owned_focus()
                     attempted=True
                     self.desktop.press("ctrl+a")
                     steps.append("select_all_sent")
                     owned_focus()
-                    steps.append("unicode_input_attempted")
-                    for char in query:
-                        self._guard(shell,geo,authorize)
-                        self.desktop.press(f"U{ord(char):04X}")
-                    steps.append("unicode_input_sent")
-                    time.sleep(.36)
-                else:
-                    with temporary_clipboard(query.encode("utf-8")):
-                        steps.append("clipboard_ready")
-                        owned_focus()
-                        attempted=True
-                        self.desktop.press("ctrl+a")
-                        steps.append("select_all_sent")
-                        owned_focus()
-                        self.desktop.press("ctrl+v")
-                        steps.append("paste_sent")
-                        time.sleep(.75)  # Keep the X selection owner alive for Wine.
+                    self.desktop.press("ctrl+v")
+                    steps.append("paste_sent")
+                    time.sleep(.75)  # Keep the X selection owner alive for Wine.
             else:
                 attempted=True
                 steps.append("native_input_attempted")
@@ -580,11 +582,14 @@ class LiveSearchCheck:
             time.sleep(.22)
             final,confirmed=focused()
             final_caret=_caret_crop(final,confirmed)
-            if (not _matching_edit(pixels,nav._edit_crop(final,confirmed),_caret_crop(after,field),final_caret) or
+            final_pixels=nav._edit_crop(final,confirmed)
+            if native_exact is not None and not _painted_edit(final_pixels,final_caret):
+                raise LiveSearchError("search_rendered_value_unconfirmed")
+            if (not _matching_edit(pixels,final_pixels,_caret_crop(after,field),final_caret) or
                     (confirmed[10]&1536 and not confirmed[10]&16384)):
                 raise LiveSearchError("search_pixels_unconfirmed")
             key=secrets.token_urlsafe(24)
-            book.result=QueryProof(key,query,tuple(confirmed[1:6]),nav._edit_crop(final,confirmed),
+            book.result=QueryProof(key,query,tuple(confirmed[1:6]),final_pixels,
                                    final_caret,baseline,self.clock()+120)
             steps.append("render_verified")
             return {"state":"query_verified","evidence":method,"focus":focus_method,

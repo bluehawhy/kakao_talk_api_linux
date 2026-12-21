@@ -49,3 +49,19 @@ test("failed query and session change discard dependent result evidence",async()
   assert.equal(f.get("query").value,"");
   assert.equal(f.get("write").disabled,true);
 });
+
+test("a repaint is setup, not tab success or automatic click",async()=>{
+  // 목적/방법: 화면을 복구한 결과로 티켓이나 자동 클릭이 생기지 않고, 다음 명시 클릭만 탭 전환을 요청한다.
+  let attempts=0;
+  const f=setup(()=>++attempts===1 ? {state:"repaint_ready",after:"friends"} :
+    {state:"tab_verified",after:"chats",tab_ticket:"tab"});
+  await f.get("tab").fire("click");
+  assert.match(f.get("status").textContent,/화면만 복구/);
+  assert.equal(f.get("write").disabled,true);
+  f.get("query").value="합성 검색";
+  await f.get("write").fire("click");
+  assert.equal(f.calls.length,1);
+  await f.get("tab").fire("click");
+  assert.equal(f.calls.length,2);
+  assert.match(f.get("status").textContent,/실제 전환/);
+});

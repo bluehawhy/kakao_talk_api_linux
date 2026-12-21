@@ -513,7 +513,7 @@ class HybridRoom:
                 shell=stable
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
-    def _native_replace_search(self,shell,data,row,name,authorize,*,prekey_refusal=None):
+    def _native_replace_search(self,shell,data,row,name,authorize,*,prekey_refusal=None,staged=False):
         # The screenshot is only an alignment witness. The native bridge
         # independently revalidates the actual foreground Edit and caret.
         focused=nav._keyboard_search_edit(data)
@@ -525,8 +525,8 @@ class HybridRoom:
         self._guard_shell(shell,data)
         authorize()
         try:
-            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe","replace_search_query",
-                         name,rect,timeout=9)
+            mode="staged_search_query" if staged else "replace_search_query"
+            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,name,rect,timeout=9)
         except DesktopCommandError as exc:
             reason={30:"invalid_query",32:"window",90:"invalid_query",91:"bounds",
                     92:"gui_caret_unverified",93:"uia_focus_contradiction",94:"edit_tree_not_unique",
@@ -560,11 +560,22 @@ class HybridRoom:
                         prekey_refusal(reason.decode("ascii"))
                     return None
                 _reject("search_text_unverified")
+        capability={b"value_pattern_owner_unverified",b"value_pattern_edit_not_confirmed",
+                    b"value_pattern_unsupported",b"value_pattern_writability_unverified",
+                    b"value_pattern_read_unavailable",b"value_pattern_already_exact"}
+        if staged and len(parts)==2 and outcome==b"search_value_prekey" and parts[1] in capability:
+            reason=parts[1].decode("ascii")
+            print("KAKAO_HYBRID native_search_replacement prekey_value_capability",reason,flush=True)
+            if prekey_refusal is not None:
+                prekey_refusal(reason)
+            return None
         success={b"search_input_exact",b"search_input_unconfirmed"}
         methods={b"win32_caret",b"uia_exact",b"uia_edit_alias",b"uia_ancestor",
                  b"uia_native_root_wrapper",b"uia_owned_virtual_pane"}
         detailed=(len(parts)==3 and parts[1] in methods and (role==0 or 50000<=role<=50100)
                   and (parts[1]!=b"uia_owned_virtual_pane" or role==50033))
+        if staged and len(parts)==3 and parts[1]==b"uia_value_pattern":
+            detailed=role==50004
         if outcome not in success or (len(parts)!=1 and not detailed):
             print("KAKAO_HYBRID native_search_replacement invalid_receipt",flush=True)
             _reject("search_text_unverified")

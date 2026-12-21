@@ -1151,6 +1151,7 @@
             " (현재 표시 "+r.visible_rows+"건 · 전체 이름 일치 순번 "+(r.exact_rows.join(", ")||"없음")+")":"";
           const messages={
             tab_verified:"친구에서 채팅 탭으로 실제 전환됐어요. 다음으로 검색어를 입력하세요.",
+            repaint_ready:"카카오톡 화면만 복구했어요. 1번을 다시 눌러 탭 전환을 따로 확인하세요.",
             already_on_chats:"이미 채팅 탭이에요. 전환 검수는 미실행이며 검색창 검수는 따로 진행할 수 있어요.",
             query_already_exact:"이미 같은 검색어가 들어 있어 새 입력이나 결과 갱신을 검증하지 않았어요.",
             query_verified:"실제 카카오톡 검색창에 전체 검색어가 들어갔어요. 결과 검수는 아직 하지 않았어요.",
@@ -1165,7 +1166,9 @@
         }catch(error){
           if(id!==generation||session!==token) return;
           if(/viewer_session_(required|expired)/.test(error.code||"")){expireSession();return;}
-          status.textContent="검수 중단 ("+(error.code||"live_search_unavailable")+"). 자동 재시도하지 않아요.";
+          status.textContent=error.code==="search_value_pattern_unavailable" ?
+            "현재 검색창에서 접근성 값 설정을 확인하지 못했어요. 검색어는 입력하지 않았어요." :
+            "검수 중단 ("+(error.code||"live_search_unavailable")+"). 자동 재시도하지 않아요.";
         }finally{
           if(id===generation){busy=false;sync();}
         }

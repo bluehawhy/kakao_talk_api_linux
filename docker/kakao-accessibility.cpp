@@ -1779,7 +1779,54 @@ static int live_main_control(const Client &c,const wchar_t *encoded,bool chat_ta
     return 78;
 }
 
-static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded) {
+// Narrow alternative for staged QA on a broken virtual-Pane focus
+// wrapper. SetValue targets the proven Edit itself (not a global key).
+// A returned prekey receipt means SetValue was never called. Anything
+// after calling it is terminal regardless of HRESULT or delayed painting.
+static int set_verified_search_value(const Client &c,IUIAutomationElement *edit,HWND focus,
+                                     const RECT &rect,const wchar_t *query) {
+    const auto no_write=[](const char *reason) {
+        std::printf("search_value_prekey %s\n",reason);
+        return 0;
+    };
+    const auto owned=[&] {
+        return win32_owned_search_hit(c,focus,rect) && !composer_hit(c,edit,rect);
+    };
+    if(!owned()) return no_write("value_pattern_owner_unverified");
+    if(explicit_bool(edit,UIA_IsEnabledPropertyId)!=1 ||
+       explicit_bool(edit,UIA_IsPasswordPropertyId)!=0)
+        return no_write("value_pattern_edit_not_confirmed");
+    auto value=pattern<IUIAutomationValuePattern>(edit,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    if(!value) return no_write("value_pattern_unsupported");
+    BOOL read_only=TRUE;
+    if(FAILED(value->get_CurrentIsReadOnly(&read_only)) || read_only)
+        return no_write("value_pattern_writability_unverified");
+    BSTR raw=nullptr;
+    const HRESULT read=value->get_CurrentValue(&raw);
+    String previous(raw);
+    if(FAILED(read) || !previous) return no_write("value_pattern_read_unavailable");
+    if(same(previous.get(),query)) return no_write("value_pattern_already_exact");
+    String requested(SysAllocString(query));
+    if(!requested || !owned()) return no_write("value_pattern_owner_unverified");
+    if(SUCCEEDED(value->SetValue(requested.get()))) {
+        for(int i=0;i<5;++i) {
+            if(!owned()) break;
+            BSTR current=nullptr;
+            const HRESULT checked=value->get_CurrentValue(&current);
+            String actual(current);
+            if(SUCCEEDED(checked) && same(actual.get(),query) && owned()) {
+                puts("search_input_exact uia_value_pattern 50004");
+                return 0;
+            }
+            Sleep(45);
+        }
+    }
+    puts("search_input_unconfirmed uia_value_pattern 50004");
+    return 0;
+}
+
+static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded,
+                                bool staged=false) {
     if(!c.guard() || !query || !valid_search_query(query)) return 90;
     RECT expected{};
     wchar_t trailing=0;
@@ -1823,6 +1870,12 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         const char *rejection="unknown";
         method=search_focus_alias(c,selected.get(),active.get(),focus,expected,focus_role,rejection);
         if(!method) {
+            // Only the observed virtual Pane geometry issue permits this
+            // exact-target alternative. A distinct Edit or contrary HWND
+            // never reaches ValuePattern and does not redirect the action.
+            if(staged && focus_role==UIA_PaneControlTypeId &&
+               !std::strcmp(rejection,"virtual_pane_rect_mismatch"))
+                return set_verified_search_value(c,selected.get(),focus,expected,query);
             // Fixed reasons and role ID only; no user labels/values. This
             // literal receipt positively guarantees no key was attempted.
             std::printf("search_prekey_focus %d %s\n",focus_role,rejection);
@@ -1888,7 +1941,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
-    if(!wcscmp(mode,L"replace_search_query")) return replace_search_query(c,name,expected_text);
+    if(!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query"))
+        return replace_search_query(c,name,expected_text,!wcscmp(mode,L"staged_search_query"));
     if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
         return live_main_control(c,expected_text,!wcscmp(mode,L"click_main_chat_tab"));
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
@@ -2017,7 +2071,7 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
-    const bool replace_search_mode=!wcscmp(mode,L"replace_search_query");
+    const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
