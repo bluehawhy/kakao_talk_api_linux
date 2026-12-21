@@ -53,7 +53,7 @@ class CurrentChatTests(TestCase):
     def test_draft_does_not_send_or_use_ledger(self):
         # 목적/방법: 초안 버튼만 눌러도 입력을 검증하지만 전송 준비·키 입력은 하지 않는다.
         self.assertEqual(self.current.draft("검사", self.auth), {"state": "draft_verified"})
-        self.h.paste.assert_called_once_with(self.focus, "검사", authorize=self.auth)
+        self.h.paste.assert_called_once_with(self.focus, "검사", authorize=self.auth, allow_native_focus=True)
         self.h.verify.assert_called_once()
         self.h.desktop.press.assert_not_called()
         self.service.ledger.begin.assert_not_called()
@@ -168,3 +168,30 @@ class CurrentChatTests(TestCase):
                 self.current.send("id4",self.auth,viewer="A")
         self.h.desktop.press.assert_called_once_with("Return")
         self.h.paste.assert_called_once()
+
+
+    def test_native_focus_approved_instead_of_unowned_pointer_for_bound_web_draft(self):
+        # 목적/방법: 교차 검증된 Edit 직접 포커스는 실제 커서 없이도 확인할
+        # 수 있다. 원문 일치, 동일 세션, 재확인 후 Return 한 번만 허용.
+        self.current.draft("합성 초안",self.auth,viewer="A")
+        self.h._click_composer.return_value="uia_focus"
+        self.row[10]=48  # provider omits Value; an exact web digest is still required.
+        with patch("app.current_chat.read_focused_draft",return_value="합성 초안"):
+            self.assertEqual(self.current.send("id",self.auth,viewer="A"),{
+                "state":"dispatched_unconfirmed","delivery_verified":False})
+        self.assertEqual(self.h._native_composer_focus.call_count,2)
+        self.h._guard_composer_pointer.assert_not_called()
+        self.h.desktop.press.assert_called_once_with("Return")
+
+    def test_focus_lost_between_recheck_and_dispatch_never_sends(self):
+        # 목적/방법: 복사 후 마지막 네이티브 포커스 확인을 실패시킨다.
+        # 발송 결과를 확인불가로 남기고 새 ID에도 발송하지 않는다.
+        self.current.draft("합성 초안",self.auth,viewer="A")
+        self.h._click_composer.return_value="uia_focus"
+        self.h._native_composer_focus.side_effect=[None,NamedChatError("hybrid_composer_unverified")]
+        with patch("app.current_chat.read_focused_draft",return_value="합성 초안"):
+            self.assertEqual(self.current.send("id1",self.auth,viewer="A"),{
+                "state":"dispatch_unknown","delivery_verified":False})
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+                self.current.send("id2",self.auth,viewer="A")
+        self.h.desktop.press.assert_not_called()

@@ -179,6 +179,76 @@ static bool focus_is(IUIAutomationElement *e) {
     BOOL b=FALSE;
     return e && SUCCEEDED(e->get_CurrentHasKeyboardFocus(&b)) && b;
 }
+
+// Direct keyboard focus for one proven room Edit. This path never synthesizes
+// a click: Wine may know the exact Edit even when a different X11 layer owns
+// the pointer. Geometry, role, process, Win32 hit and actual focus must agree.
+static bool writable_composer(IUIAutomationElement *e) {
+    BOOL enabled=FALSE,focusable=FALSE,password=TRUE;
+    if(FAILED(e->get_CurrentIsEnabled(&enabled)) || !enabled ||
+       FAILED(e->get_CurrentIsKeyboardFocusable(&focusable)) || !focusable ||
+       FAILED(e->get_CurrentIsPassword(&password)) || password) return false;
+    auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    if(value) {
+        BOOL read_only=TRUE;
+        return SUCCEEDED(value->get_CurrentIsReadOnly(&read_only)) && !read_only;
+    }
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(
+        e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD role=0,state=0;
+    return legacy && SUCCEEDED(legacy->get_CurrentRole(&role)) && role==ROLE_SYSTEM_TEXT &&
+        SUCCEEDED(legacy->get_CurrentState(&state)) && (state&STATE_SYSTEM_FOCUSABLE) &&
+        !(state&(STATE_SYSTEM_READONLY|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE));
+}
+
+static bool exact_composer_hit(const Client &c,IUIAutomationElement *e,const RECT &expected) {
+    RECT rect{};
+    if(!c.guard() || !c.owns(e) ||
+       FAILED(e->get_CurrentBoundingRectangle(&rect)) || !EqualRect(&rect,&expected)) return false;
+    const POINT center{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
+    const HWND hit=WindowFromPoint(center);
+    DWORD pid=0;
+    return hit && GetAncestor(hit,GA_ROOT)==c.hwnd &&
+        GetWindowThreadProcessId(hit,&pid) && pid==c.pid && c.guard();
+}
+
+static int composer_focus(const Client &c,const wchar_t *encoded,bool set_focus) {
+    RECT rect{};
+    wchar_t trailing=0;
+    if(!encoded || wcslen(encoded)>48 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&trailing)!=4)
+        return 63;
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    if(rect.left<c.bounds.left || rect.top<c.bounds.top || rect.right>c.bounds.right ||
+       rect.bottom>c.bounds.bottom || rect.right<=rect.left || rect.bottom<=rect.top ||
+       rect.right-rect.left<width/3 || rect.bottom-rect.top<17 || rect.top-c.bounds.top<height*65/100)
+        return 63;
+    auto edits=c.types(UIA_EditControlTypeId);
+    const int n=count(edits.get());
+    if(n<1) return 64;
+    Ptr<IUIAutomationElement> candidate;
+    for(int i=0;i<n;++i) {
+        auto e=at(edits.get(),i);
+        RECT current{};
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&rect)) continue;
+        if(candidate || !exact_composer_hit(c,e.get(),rect) || !writable_composer(e.get())) return 64;
+        candidate=std::move(e);
+    }
+    if(!candidate || !exact_composer_hit(c,candidate.get(),rect)) return 64;
+    if(set_focus && !focus_is(candidate.get()) && FAILED(candidate->SetFocus())) return 65;
+    // Must establish actual keyboard dispatch receiver, not an optimistic
+    // SetFocus return or a top-level foreground identity alone.
+    IUIAutomationElement *raw=nullptr;
+    if(FAILED(c.uia->GetFocusedElement(&raw)) || !raw) return 66;
+    Ptr<IUIAutomationElement> focused(raw);
+    BOOL equal=FALSE;
+    if(!focus_is(candidate.get()) ||
+       FAILED(c.uia->CompareElements(candidate.get(),focused.get(),&equal)) || !equal ||
+       !writable_composer(candidate.get()) || !exact_composer_hit(c,candidate.get(),rect)) return 66;
+    puts("focused_exact");
+    return 0;
+}
+
 // Native UIA can expose a name through LegacyIAccessible even when the
 // UIA Name is empty. Never substitute a different non-empty name.
 static String accessible_name(IUIAutomationElement *e) {
@@ -1084,6 +1154,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
+    if(!wcscmp(mode,L"focus_room_composer")) return composer_focus(c,expected_text,true);
+    if(!wcscmp(mode,L"check_room_composer_focus")) return composer_focus(c,expected_text,false);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
         auto button=chat_zone(c,1);
@@ -1205,20 +1277,21 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
-    if(message_mode!=(argc==4)) return 30;
+    const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
+    if((message_mode||edit_focus_mode)!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=native_window || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=native_window || edit_focus_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=edit_focus_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
@@ -1239,7 +1312,7 @@ int wmain(int argc,wchar_t **argv) {
         IUIAutomationElement *root=nullptr;
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
-            result=act(c,mode,argv[2],message_mode?argv[3]:nullptr);
+            result=act(c,mode,argv[2],(message_mode||edit_focus_mode)?argv[3]:nullptr);
         }
     }
     c.root.reset();

@@ -20,7 +20,7 @@ from app import accessibility_navigation as nav
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
 from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, shell_identity, verified_new_foreground
-from app.desktop_control import DesktopError, DesktopControl, _run
+from app.desktop_control import DesktopCommandError, DesktopError, DesktopControl, _run
 from app.internal_draft import current_focus, paste_draft, temporary_clipboard
 from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
 from app.internal_self_test import SendUnconfirmed, verify_test_draft
@@ -742,7 +742,35 @@ class HybridRoom:
             print("KAKAO_HYBRID composer_pointer_changed",reason,flush=True)
             _reject("hybrid_composer_unverified")
 
-    def _click_composer(self,focus,data,row,image,authorize):
+    def _native_composer_focus(self,focus,data,row,authorize,*,set_focus=False):
+        # Only a fresh, owned UIA Edit can be handed to the native bridge.
+        # Never focus a replayed geometry, a visual guess, or another HWND.
+        if (data.get("prior_geometry") or row not in data.get("rows",()) or
+                row[5]!=50004 or not row[7] or not nav._hit(row)):
+            _reject("hybrid_composer_unverified")
+        x,y,_,_=data["bounds"]
+        left,top,right,bottom=_rect(row)
+        bounds=",".join(map(str,(x+left,y+top,x+right,y+bottom)))
+        stage="set" if set_focus else "recheck"
+        mode="focus_room_composer" if set_focus else "check_room_composer_focus"
+        self._guard_composer_geometry(focus,data,authorize)
+        try:
+            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,focus.title,bounds,timeout=8)
+        except DesktopCommandError as exc:
+            outcome=("timeout" if exc.kind=="timeout" else
+                     {32:"window",63:"bounds",64:"edit",65:"set",66:"focus"}.get(exc.returncode,"helper"))
+            print("KAKAO_HYBRID composer_native_focus",stage,outcome,flush=True)
+            _reject("hybrid_composer_unverified")
+        except (DesktopError,OSError):
+            print("KAKAO_HYBRID composer_native_focus",stage,"helper",flush=True)
+            _reject("hybrid_composer_unverified")
+        if receipt.strip()!=b"focused_exact":
+            print("KAKAO_HYBRID composer_native_focus",stage,"receipt",flush=True)
+            _reject("hybrid_composer_unverified")
+        self._guard_composer_geometry(focus,data,authorize)
+        print("KAKAO_HYBRID composer_native_focus",stage,"verified",flush=True)
+
+    def _click_composer(self,focus,data,row,image,authorize,*,allow_native_focus=False):
         self._guard_composer_geometry(focus,data,authorize)
         current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
         if not _same_pixels(image,current):
@@ -754,7 +782,17 @@ class HybridRoom:
         reason=settle_pointer(point,focus.window,move=_run,observe=_pointer_path)
         if reason is not None:
             print("KAKAO_HYBRID composer_pointer_unverified",reason,flush=True)
-            _reject("hybrid_composer_unverified")
+            if reason!="owner" or not allow_native_focus:
+                _reject("hybrid_composer_unverified")
+            self._guard_composer_geometry(focus,data,authorize)
+            current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
+            if not _same_pixels(image,current):
+                _reject("hybrid_frame_changed")
+            self._native_composer_focus(focus,data,row,authorize,set_focus=True)
+            current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
+            if not _same_pixels(image,current):
+                _reject("hybrid_frame_changed")
+            return "uia_focus"
         self._guard_composer_geometry(focus,data,authorize)
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
@@ -801,7 +839,7 @@ class HybridRoom:
         except (DesktopError,NamedChatError,ValueError,OSError):
             pass
 
-    def paste(self,focus,text,*,authorize):
+    def paste(self,focus,text,*,authorize,allow_native_focus=False):
         data,row,image=self._snapshot_room(focus,authorize,allow_equivalent=True)
         if row[10]&1024:
             print("KAKAO_HYBRID composer_rejected nonempty_before_paste",flush=True)
@@ -812,13 +850,18 @@ class HybridRoom:
             # its narrower two-frame visual placeholder proof before writing.
             print("KAKAO_HYBRID composer_rejected empty_unverified",flush=True)
             _reject("hybrid_composer_unverified")
-        self._click_composer(focus,data,row,image,authorize)
+        if allow_native_focus:
+            method=self._click_composer(focus,data,row,image,authorize,allow_native_focus=True)
+            if method=="uia_focus":
+                self._native_composer_focus(focus,data,row,authorize)
+        else:
+            self._click_composer(focus,data,row,image,authorize)
         paste_draft(text,window_id=focus.window,expected_title=focus.title)
         print("KAKAO_HYBRID composer_paste_completed",flush=True)
         self._repaint(focus,authorize)
         return data,row,image
 
-    def verify(self,focus,text,*,authorize,fallback=None):
+    def verify(self,focus,text,*,authorize,fallback=None,allow_native_focus=False):
         data,row,image=self._snapshot_room(focus,authorize,text,fallback=fallback,allow_rebind=True)
         if row[10]&512:
             print("KAKAO_HYBRID composer_rejected empty_after_paste",flush=True)
@@ -834,7 +877,12 @@ class HybridRoom:
             if not exact:
                 _reject("hybrid_draft_unverified")
             return data,row,image
-        self._click_composer(focus,data,row,image,authorize)
+        if allow_native_focus:
+            method=self._click_composer(focus,data,row,image,authorize,allow_native_focus=True)
+            if method=="uia_focus":
+                self._native_composer_focus(focus,data,row,authorize)
+        else:
+            self._click_composer(focus,data,row,image,authorize)
         try:
             verify_test_draft(focus,text)
             print("KAKAO_HYBRID composer_clipboard_exact True",flush=True)

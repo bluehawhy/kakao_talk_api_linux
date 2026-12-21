@@ -672,3 +672,55 @@ class HybridRoomTests(unittest.TestCase):
                     control.click.assert_not_called()
                 move.assert_called_once()
                 control.press.assert_not_called()
+
+
+    def test_pointer_owner_failure_uses_exact_native_edit_without_any_click(self):
+        # 목적/방법: X11은 다른 창을 가리키지만, 클리핑 후 복원한 Win32
+        # 절대 좌표의 동일 편집칸이 직접 포커스를 증명할 때만 성공.
+        focus=Focus(42,42,"합성방",9,"10")
+        control=Mock()
+        room=h.HybridRoom(desktop=control,native=Mock())
+        raw={"bounds":[43,66,402,643],"rows":[[1,79,453,321,90,50004,1,1,0,0,48]]}
+        data=h.align_snapshot(raw,(45,70,400,639))
+        row=data["rows"][0]
+        img=Image.new("RGB",(321,90),"white")
+        with patch.object(room,"_guard_composer_geometry"), \
+             patch.object(h,"_crop",return_value=Image.new("RGB",(400,639),"white")), \
+             patch.object(h,"settle_pointer",return_value="owner"), \
+             patch.object(h,"_run",return_value=b"focused_exact\n") as bridge:
+            self.assertEqual(room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True),"uia_focus")
+            bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+                "focus_room_composer","합성방","122,519,443,609",timeout=8)
+        control.click.assert_not_called()
+        control.press.assert_not_called()
+
+    def test_native_composer_bridge_rejects_stale_mismatched_or_unconfirmed_edit(self):
+        # 목적/방법: 재사용 스냅숏, 모호한 소유권, 오동작하는 helper를 각각
+        # 주입하며 실제 클릭·입력 없이 중단되는지 검증한다.
+        focus=Focus(42,42,"합성방",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data,row,_=self._prior_composer()
+        data["rows"]=[row]
+        for bad,edit in (({**data,"prior_geometry":True},row),(data,[*row[:-1],16])):
+            with patch.object(h,"_run") as bridge,self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                room._native_composer_focus(focus,bad,edit,Mock())
+            bridge.assert_not_called()
+        with patch.object(room,"_guard_composer_geometry"), \
+             patch.object(h,"_run",return_value=b""),self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            room._native_composer_focus(focus,data,row,Mock())
+        room.desktop.press.assert_not_called()
+
+    def test_delayed_pointer_does_not_trigger_the_native_focus_path(self):
+        # 목적/방법: 포인터 지연과 소유 불일치를 구분한다. 단순 위치 실패
+        # 에는 네이티브 전환도, 클릭도 허용하지 않는다.
+        focus=Focus(42,42,"합성방",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data,row,img=self._prior_composer()
+        with patch.object(room,"_guard_composer_geometry"), \
+             patch.object(h,"_crop",return_value=Image.new("RGB",(400,640),"white")), \
+             patch.object(h,"settle_pointer",return_value="position"), \
+             patch.object(room,"_native_composer_focus") as bridge, \
+             self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+            room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True)
+        bridge.assert_not_called()
+        room.desktop.click.assert_not_called()

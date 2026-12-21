@@ -123,7 +123,7 @@ class CurrentChat:
             prior=self._drafts.get(focus,untracked)
             self._drafts[focus] = None
             try:
-                before = self.hybrid.paste(focus, text, authorize=authorize)
+                before = self.hybrid.paste(focus, text, authorize=authorize, allow_native_focus=True)
             except NamedChatError as exc:
                 if exc.code=="hybrid_composer_not_empty":
                     # This code is emitted before any click or paste. Existing
@@ -137,7 +137,7 @@ class CurrentChat:
                     raise
                 self._drafts[focus] = self.visual.draft(focus,text,viewer,authorize)
             else:
-                self.hybrid.verify(focus, text, authorize=authorize, fallback=before)
+                self.hybrid.verify(focus, text, authorize=authorize, fallback=before, allow_native_focus=True)
                 self._drafts[focus] = NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
             return {"state": "draft_verified"}
 
@@ -180,11 +180,12 @@ class CurrentChat:
                         (actual is not None and not hmac.compare_digest(actual,proof.viewer))):
                     raise NamedChatError("current_draft_unverified")
             data, row, image = h._snapshot_room(focus, authorize, allow_equivalent=True)
-            if not row[10] & 1024 or row[10] & 512:
+            if row[10] & 512 or (not row[10] & 1024 and not isinstance(proof,NativeDraft)):
                 raise NamedChatError("current_draft_unverified")
-            h._click_composer(focus, data, row, image, authorize)
+            method=h._click_composer(focus,data,row,image,authorize,allow_native_focus=True)
             focused, live_row, live_image = h._snapshot_room(focus, authorize)
-            if (not live_row[10] & 131072 or live_row[1:6] != row[1:6] or
+            if ((method!="uia_focus" and not live_row[10] & 131072) or live_row[10]&512 or
+                    live_row[1:6] != row[1:6] or
                     focused["bounds"] != data["bounds"] or
                     focused.get("native_geometry") != data.get("native_geometry") or
                     not _same_pixels(image, live_image)):
@@ -194,6 +195,8 @@ class CurrentChat:
                 # valid Edit. Confirm the exact requested text, not that flag,
                 # and verify the same pixels again after clipboard comparison.
                 h._guard_composer_geometry(focus,data,authorize)
+                if method=="uia_focus":
+                    h._native_composer_focus(focus,data,row,authorize)
                 try:
                     observed=read_focused_draft(focus)
                 except DesktopError:
@@ -208,6 +211,7 @@ class CurrentChat:
             ledger.change(request_id, "prepared", "dispatching")
             if isinstance(proof,NativeDraft):
                 self._drafts[focus] = None
+            key_attempted=False
             try:
                 if isinstance(proof,NativeDraft) and time.monotonic()>=proof.expires:
                     raise NamedChatError("current_draft_unverified")
@@ -216,10 +220,17 @@ class CurrentChat:
                 if not _same_pixels(image, latest):
                     raise NamedChatError("hybrid_frame_changed")
                 h._guard_composer_geometry(focus, data, authorize)
-                h._guard_composer_pointer(focus,data,row)
+                if method=="uia_focus":
+                    h._native_composer_focus(focus,data,row,authorize)
+                else:
+                    h._guard_composer_pointer(focus,data,row)
+                key_attempted=True
+                print("KAKAO_CURRENT_SEND return_attempt",flush=True)
                 h.desktop.press("Return")
             except (NamedChatError, DesktopError, OSError, ValueError):
+                print("KAKAO_CURRENT_SEND", "return_unconfirmed" if key_attempted else "pre_key_blocked",flush=True)
                 ledger.change(request_id, "dispatching", "dispatch_unknown")
                 return {"state": "dispatch_unknown", "delivery_verified": False}
+            print("KAKAO_CURRENT_SEND return_dispatched",flush=True)
             ledger.change(request_id, "dispatching", "dispatched_unconfirmed")
             return {"state": "dispatched_unconfirmed", "delivery_verified": False}
