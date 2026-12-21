@@ -267,6 +267,33 @@ class HybridRoomTests(unittest.TestCase):
                     room._click_main(shell,data,edit,Mock())
                 control.click.assert_called_once_with(*point)
 
+    def test_tab_and_search_use_current_relative_boxes_in_a_clipped_frame(self):
+        # 목적/방법: 탭과 검색칸 모두 현재 UIA 박스로 계산하며, 클리핑 오프셋을 한 번만 더한다.
+        for geom,bounds,rects in (
+            ((440,80,400,640),(442,82,398,638),((6,82,56,56),(122,83,164,19))),
+            ((0,0,1280,800),(0,0,1280,800),((9,88,58,50),(144,96,1040,26))),
+        ):
+            control=Mock()
+            room=h.HybridRoom(desktop=control,native=Mock())
+            shell=Shell(42,9,"10","카카오톡",*geom[2:])
+            tab=[4,*rects[0],50019,0,1,1,0,48]
+            edit=[16,*rects[1],50004,1,1,0,0,48]
+            data={"bounds":bounds,"rows":[tab,edit],"_native_shell":shell,
+                  "_native_geometry":geom,"png":"unused"}
+            with patch.object(h,"_geometry",return_value=geom),patch.object(h,"_run"), \
+                 patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
+                 patch.object(h,"_pointer_path") as pointer:
+                for row in (tab,edit):
+                    x,y,w,ht=row[1:5]
+                    point=(bounds[0]+x+w//2,bounds[1]+y+ht//2)
+                    pointer.return_value=(point,[42])
+                    self.assertEqual(room._click_main(shell,data,row,Mock()),point)
+                    control.click.assert_called_with(*point)
+                stale=[*tab];stale[1]+=1
+                with self.assertRaisesRegex(NamedChatError,"hybrid_control_unverified"):
+                    room._click_main(shell,data,stale,Mock())
+                self.assertEqual(control.click.call_count,2)
+
     def test_main_snapshot_move_blocks_before_pointer_or_click(self):
         # 목적: 창이 이동하면 동일한 픽셀처럼 보이더라도 낡은 절대 좌표로 동작하지 않는다.
         # 방법: X11 위치만 달라진 상태를 주입하고 명령 미실행을 확인.
@@ -431,6 +458,26 @@ class HybridRoomTests(unittest.TestCase):
                 self.assertEqual(click.call_count,int(bool(rows)))
                 native.shortcut.assert_not_called()
                 control.press.assert_not_called()
+
+    def test_new_hidden_chat_headings_trigger_one_repaint_without_searching(self):
+        # 목적/방법: 탭 뒤에 생긴 비가시 제목 후보는 재그리기 1회만 허용하고 검색 근거로 사용하지 않는다.
+        shell=h.Shell(10,20,"5","카카오톡",1280,800)
+        tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        header=[11,88,36,50,25,50019,0,1,1,0,0]
+        before={"bounds":[0,0,1280,800],"rows":[tab]}
+        after={**before,"rows":[tab,header]}
+        control,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=control,native=native)
+        with patch.object(room,"_observe",side_effect=[before,after,after]), \
+             patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+             patch.object(h.nav,"visually_chat",return_value=False), \
+             patch.object(h.AutoSelfRoom,"repaint") as repaint,patch.object(h.time,"sleep"):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_chat_header_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock())
+        click.assert_called_once()
+        repaint.assert_called_once_with(shell)
+        native.shortcut.assert_not_called()
+        control.press.assert_not_called()
 
     def test_native_composer_recovery_requires_proven_bottom_edit(self):
         flags=262144|1|2|4|16|32|128|512

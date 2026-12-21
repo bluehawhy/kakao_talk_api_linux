@@ -183,16 +183,18 @@ class HybridRoom:
     def _main_target(self,shell,data,row,authorize):
         authorize()
         geom=self._guard_shell(shell,data)
-        if not nav._hit(row):
+        x,y,view_w,view_h=data["bounds"]
+        a,b,w,h=row[1:5]
+        gx,gy,gw,gh=geom
+        if (row not in data["rows"] or not nav._hit(row) or
+                not (0<=a<a+w<=view_w and 0<=b<b+h<=view_h) or
+                not (gx<=x+a<x+a+w<=gx+gw and gy<=y+b<y+b+h<=gy+gh)):
             _reject("hybrid_control_unverified")
         if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
             _reject("hybrid_frame_changed")
-        x,y,_,_=data["bounds"]
-        a,b,w,h=row[1:5]
+        # The UIA rectangle is relative to the aligned capture, which can
+        # be clipped inside the native window. Add the capture origin once.
         point=(x+a+w//2,y+b+h//2)
-        gx,gy,gw,gh=geom
-        if not (gx<=point[0]<gx+gw and gy<=point[1]<gy+gh):
-            _reject("hybrid_control_unverified")
         # An absolute point can become stale between the screenshot and input.
         # Recheck geometry and actual pointer ancestry before any click.
         _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
@@ -207,6 +209,7 @@ class HybridRoom:
         point=self._main_target(shell,data,row,authorize)
         self.desktop.click(*point)
         self._guard_shell(shell,data)
+        return point
 
     def prepare_search(self,name,*,authorize,strict=False,before_search=None):
         # The search filter is replaceable. Recover once after a verified
@@ -277,9 +280,15 @@ class HybridRoom:
             data=snapshot()
             self._guard_shell(shell,data)
             nav.record_chat_tab(tab_trace,"activated",data)
-        def verify_chat_view(data):
+        def verify_chat_view(data,*,allow_repaint=True):
             if strict:
                 return data,nav._header(data)
+            if not allow_repaint:
+                if data.get("_verified_visual_chat") is True:
+                    return data,True
+                nav.record_chat_tab(tab_trace,"after_tab_repaint_heading",data)
+                probes=tab_trace[-1]["visual"]=[]
+                return data,nav.visually_chat(data,probes=probes)
             return nav._refresh_logical_chat(data,shell,authorize,self.desktop,
                 observer=snapshot,trace=tab_trace)
 
@@ -295,13 +304,28 @@ class HybridRoom:
                 except nav.NavigationError:
                     log_tab_failure("chat_tab_target_unverified")
                     _reject("hybrid_chat_header_unverified")
+                headings_before=bool(nav._heading_candidates(data))
                 nav.record_chat_tab(tab_trace,"tab_target",data)
                 tab_trace[-1]["selected_row"]=r[0]
-                self._click_main(shell,data,r,authorize)
+                clicked=self._click_main(shell,data,r,authorize)
+                if isinstance(clicked,tuple):
+                    tab_trace[-1]["screen_point"]=clicked
+                    print("KAKAO_NAV_POINT chat_tab",data["bounds"],r[1:5],clicked,flush=True)
                 time.sleep(.5)
                 data=snapshot()
                 nav.record_chat_tab(tab_trace,"after_tab_click",data)
-                data,rendered=verify_chat_view(data)
+                needs_repaint=(not strict and not nav._header(data) and not headings_before and
+                               bool(nav._heading_candidates(data)))
+                if needs_repaint:
+                    # Wine sometimes exposes the new heading structure before
+                    # its pixels/ownership change. Repaint this verified client
+                    # once; the mere presence of new nodes never authorizes search.
+                    self._guard_shell(shell,data)
+                    authorize()
+                    AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
+                    data=snapshot()
+                    nav.record_chat_tab(tab_trace,"after_tab_repaint",data)
+                data,rendered=verify_chat_view(data,allow_repaint=not needs_repaint)
                 if rendered and nav._header(data):
                     print("KAKAO_HYBRID chat_tab_verified after_tab_click",flush=True)
             if not rendered or not nav._header(data):
@@ -344,7 +368,9 @@ class HybridRoom:
                 _reject("strict_uia_search_unverified" if strict else "hybrid_search_field_unverified")
             row=nav.target(data,"query_self")
         with phase(Phase.ENTER_QUERY):
-            self._click_main(shell,data,row,authorize)
+            clicked=self._click_main(shell,data,row,authorize)
+            if isinstance(clicked,tuple):
+                print("KAKAO_NAV_POINT search_edit",data["bounds"],row[1:5],clicked,flush=True)
             self._guard_shell(shell,data)
             self.desktop.press("ctrl+a")
             with temporary_clipboard(name.encode("utf-8")):

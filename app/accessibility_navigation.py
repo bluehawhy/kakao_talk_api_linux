@@ -39,12 +39,16 @@ def _layout(data):
             max(108,min(156,height*.18)))
 
 
-def _header_rows(data):
+def _heading_candidates(data):
     width,height,rail,top,_=_layout(data)
-    return [r for r in data["rows"] if r[7] and r[8]==1 and _hit(r)
+    return [r for r in data["rows"] if r[7] and r[8]==1
             and r[5] in {50018,50019,50020,50025,50033,50034,50035}
             and rail<=r[1]<width*3/5 and 0<=r[2]<top
             and r[4]<=max(48,min(68,height*.08))]
+
+
+def _header_rows(data):
+    return [r for r in _heading_candidates(data) if _hit(r)]
 
 
 def _header(data):
