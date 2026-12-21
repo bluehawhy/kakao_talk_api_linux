@@ -1726,6 +1726,59 @@ static const char *search_focus_alias(const Client &c,IUIAutomationElement *sele
     return nullptr;
 }
 
+// Check-only outside the targeted click. Use a freshly found unique search
+// Edit and the same Kakao main root/PID for both click messages. X11 pointer
+// ancestry is deliberately not queried here; Win32 delivers to its exact
+// owned HWND, not to the current pointer or another app.
+static int live_main_control(const Client &c,const wchar_t *encoded,bool chat_tab) {
+    RECT rect{}; wchar_t trailing=0;
+    if(!encoded || wcslen(encoded)>63 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&trailing)!=4)
+        return 63;
+    const LONG width=c.bounds.right-c.bounds.left;
+    const LONG x=rect.left-c.bounds.left,y=rect.top-c.bounds.top;
+    const LONG w=rect.right-rect.left,h=rect.bottom-rect.top;
+    if(rect.left<c.bounds.left || rect.right>c.bounds.right || rect.bottom>c.bounds.bottom ||
+       (chat_tab ? (x>=chat_rail(width) || y<45 || y>=145 || w<20 || w>width/3 || h<20 || h>80) :
+        (x<chat_rail(width) || y<58 || y>125 || h<12 || h>48 || w<(width/8<120?width/8:120))))
+        return 63;
+    auto tree=all_controls(c);
+    const int n=count(tree.get());
+    if(n<1) return 67;
+    Ptr<IUIAutomationElement> edit;
+    for(int i=0;i<n;++i) {
+        auto item=at(tree.get(),i);
+        RECT current{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) ||
+           role!=(chat_tab?UIA_ImageControlTypeId:UIA_EditControlTypeId) ||
+           FAILED(item->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&rect)) continue;
+        if(edit) return 67;
+        edit=std::move(item);
+    }
+    if(!edit) return 67;
+    if(chat_tab) {
+        const POINT point{rect.left+w/2,rect.top+h/2};
+        const auto ready=[&]() {
+            RECT latest{}; UIA_HWND native=nullptr;
+            if(!c.guard() || FAILED(edit->get_CurrentBoundingRectangle(&latest)) || !EqualRect(&latest,&rect) ||
+               !chat_name(accessible_name(edit.get()).get()) || explicit_bool(edit.get(),UIA_IsEnabledPropertyId)==0 ||
+               !native_owned_point(c,point)) return false;
+            return FAILED(edit->get_CurrentNativeWindowHandle(&native)) || !native ||
+                   room_owns_hwnd(c,reinterpret_cast<HWND>(native));
+        };
+        return click_room_native_point(c,point,ready);
+    }
+    if(int reason=composer_hit(c,edit.get(),rect)) return reason;
+    if(!exact_search_focus(c,composer_gui_focus(c),rect)) {
+        if(int rc=focus_composer_at_hit(c,edit.get(),rect)) return rc;
+    }
+    for(int i=0;i<5;++i) {
+        if(exact_search_focus(c,composer_gui_focus(c),rect)) return 0;
+        Sleep(35);
+    }
+    return 78;
+}
+
 static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded) {
     if(!c.guard() || !query || !valid_search_query(query)) return 90;
     RECT expected{};
@@ -1836,6 +1889,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"replace_search_query")) return replace_search_query(c,name,expected_text);
+    if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
+        return live_main_control(c,expected_text,!wcscmp(mode,L"click_main_chat_tab"));
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
     if(!wcscmp(mode,L"focus_room_composer")) return composer_focus(c,expected_text,true);
     if(!wcscmp(mode,L"check_room_composer_focus")) return composer_focus(c,expected_text,false);
@@ -1963,11 +2018,12 @@ int wmain(int argc,wchar_t **argv) {
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query");
+    const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode)!=(argc==4)) return 30;
+    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus)!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
         !wcscmp(mode,L"window_restore") ||
@@ -1985,7 +2041,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
-    if(!native_window && !composer && !login_mode && !replace_search_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!native_window && !composer && !login_mode && !replace_search_mode && !main_search_focus && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
@@ -2001,7 +2057,7 @@ int wmain(int argc,wchar_t **argv) {
         IUIAutomationElement *root=nullptr;
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
-            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode)?argv[3]:nullptr);
+            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus)?argv[3]:nullptr);
         }
     }
     c.root.reset();

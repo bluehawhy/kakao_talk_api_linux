@@ -1,0 +1,51 @@
+const test=require("node:test"), assert=require("node:assert/strict"), fs=require("node:fs"), vm=require("node:vm");
+const html=fs.readFileSync(require("node:path").join(__dirname,"../index.html"),"utf8");
+const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('getElementById("live-search-"+id)'));
+class Node{
+  constructor(){this.events={};this.value="";this.disabled=false;}
+  addEventListener(name,fn){this.events[name]=fn;}
+  fire(name){return this.events[name]?.();}
+}
+function setup(reply) {
+  const nodes={}, get=id=>nodes[id]??=new Node(),calls=[];
+  const context={document:{getElementById:get},window:new Node(),screenRefreshButton:new Node(),expireSession(){},
+    crypto:{randomUUID:()=> "e1bde43a-ef95-4d26-8d80-22d8769bcc0a"},token:"viewer",
+    api:async (path,options)=>{assert.equal(path,"/v1/desktop/chat-send/live-search");
+      const body=JSON.parse(options.body);calls.push(body);return reply(body);}};
+  vm.runInNewContext(script,context);
+  return {get:id=>get("live-search-"+id),calls,context};
+}
+test("requires explicit separate requests for tab, query and read-only results",async()=>{
+  // 목적/방법: 탭이 이미 열려 있으면 전환 통과 문구가 없고, 검색어 타이핑/결과 확인의 요청이 자동으로 실행되지 않는다.
+  const f=setup(b=>({tab:{state:"already_on_chats",tab_ticket:"tab"},
+    query:{state:"query_verified",query_ticket:"query"},results:{state:"results_exact",visible_rows:1,exact_rows:[1]}})[b.stage]);
+  f.get("query").value="합성 검색";
+  await f.get("write").fire("click");
+  assert.equal(f.calls.length,0);
+  await f.get("tab").fire("click");
+  assert.match(f.get("status").textContent,/전환 검수는 미실행/);
+  f.get("query").fire("input");
+  await f.get("write").fire("click");
+  assert.match(f.get("status").textContent,/결과 검수는 아직/);
+  assert.equal(f.calls.length,2);
+  f.get("kind").value="group";
+  await f.get("results").fire("click");
+  assert.deepEqual(f.calls,[{stage:"tab"},{stage:"query",tab_ticket:"tab",query:"합성 검색",request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"},
+    {stage:"results",tab_ticket:"tab",query_ticket:"query",expected_kind:"group"}]);
+  assert.match(f.get("status").textContent,/방은 열지 않았어요/);
+});
+test("failed query and session change discard dependent result evidence",async()=>{
+  // 목적/방법: 입력 검증 실패, 계정 세션 교체 이후에는 이전 UI 결과를 보고 새 동작을 요청하지 못하는지 확인한다.
+  const f=setup(b=>{if(b.stage==="tab")return {state:"tab_verified",tab_ticket:"tab"};throw {code:"search_focus_unverified"};});
+  await f.get("tab").fire("click");
+  f.get("query").value="합성 검색";
+  f.get("query").fire("input");
+  await f.get("write").fire("click");
+  await f.get("results").fire("click");
+  assert.equal(f.calls.length,2);
+  assert.equal(f.get("results").disabled,true);
+  assert.match(f.get("status").textContent,/자동 재시도하지 않아요/);
+  f.context.window.fire("kakao-chat-session");
+  assert.equal(f.get("query").value,"");
+  assert.equal(f.get("write").disabled,true);
+});

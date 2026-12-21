@@ -427,16 +427,16 @@ def consume_visual_ticket(token,authorization,data,row,shell):
     return delta is None or (delta[2]-delta[0]<=3 and 6<=delta[3]-delta[1]<=32)
 
 
-def _observe(authorize,control):
+def _observe(authorize,control,**options):
     # Give the Wine tree time to settle, but retry reads only on a changing
     # frame. Do not retry clicks, key input, or unverified ownership.
     try:
-        return inspect(authorize,control)
+        return inspect(authorize,control,**options)
     except DesktopError as exc:
         if str(exc)!="accessibility_frame_changed":
             raise
         time.sleep(.22)
-        return inspect(authorize,control)
+        return inspect(authorize,control,**options)
 
 
 def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None):

@@ -45,6 +45,7 @@ from app.current_chat import CurrentChat
 from app import bubble_preview, window_maximize
 from app.hybrid_review import HybridReview
 from app.open_review import OpenReview
+from app.live_search_check import LiveSearchCheck, LiveSearchError
 from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
@@ -1743,6 +1744,52 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         code=str(exc) if str(exc) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)
+
+
+_live_search=LiveSearchCheck()
+
+
+class LiveSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    stage: Literal["tab","query","results"]
+    tab_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    query_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    query: StrictStr | None = Field(default=None,min_length=1,max_length=32)
+    request_id: UUID4 | None = None
+    expected_kind: Literal["direct","group"] | None = None
+
+
+@app.post("/v1/desktop/chat-send/live-search")
+def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(default=None)):
+    """Run one explicit LIVE-03 stage; never open a room or read/send messages."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    present=body.model_fields_set-{"stage"}
+    required={"tab":set(),"query":{"tab_ticket","query","request_id"},
+              "results":{"tab_ticket","query_ticket"}}[body.stage]
+    allowed=required|({"expected_kind"} if body.stage=="results" else set())
+    if (not required<=present<=allowed or any(getattr(body,k) is None for k in present) or
+            body.query is not None and (not body.query.isprintable() or not body.query.strip())):
+        return JSONResponse({"detail":{"code":"invalid_live_search_request"}},status_code=422,headers=NO_STORE)
+    try:
+        result=_live_search.run(body.stage,authorization,auth,tab=body.tab_ticket,query=body.query,
+                                request=str(body.request_id) if body.request_id else None,
+                                result=body.query_ticket,kind=body.expected_kind)
+    except (DesktopError,OSError,ValueError) as exc:
+        code=(exc.reason if isinstance(exc,LiveSearchError) else
+              str(exc) if str(exc) in {"search_client_changed","accessibility_frame_changed",
+                                     "accessibility_window_changed","accessibility_geometry_mismatch"} else
+              "live_search_unavailable")
+        reason={"code":code,"action_attempted":getattr(exc,"attempted",False)}
+        focus=getattr(exc,"focus",None)
+        if focus:
+            reason["focus"]=focus
+        print("KAKAO_LIVE_SEARCH",body.stage,reason,flush=True)
+        return JSONResponse({"detail":reason},status_code=409,headers=NO_STORE)
+    # Anonymous QA receipt. Only the authenticated response receives tickets.
+    print("KAKAO_LIVE_SEARCH",body.stage,{k:v for k,v in result.items() if not k.endswith("_ticket")},flush=True)
+    return JSONResponse(result,headers=NO_STORE)
 
 
 class UiaSearchCountRequest(BaseModel):
