@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -143,3 +144,79 @@ class NativeCaretTests(TestCase):
         clipboard.assert_not_called()
         room.desktop.press.assert_not_called()
         room.native.verify_query.assert_not_called()
+
+
+    def test_definite_prekey_rejection_can_fall_back_to_fresh_owned_search(self):
+        # 목적/방법: 키를 하나도 안 보낸 초점 실패 92/93일 때만 현재 같은 행을 클릭하고 클립보드로 한 번 바꾼다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[*self.edit[:-1],48]
+        data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        exact={**data,"rows":[[*owned[:-1],48|16384]]}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        for code in (92,93):
+            with self.subTest(code=code),patch.object(room,"_observe",side_effect=[data,data,data,exact]), \
+                 patch.object(room,"_guard_shell"),patch.object(room,"_click_main",return_value=(640,92)) as click, \
+                 patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"), \
+                 patch.object(h,"temporary_clipboard",return_value=nullcontext()) as clip, \
+                 patch.object(h,"_run",side_effect=DesktopCommandError("pre-key",kind="exit",returncode=code)) as native:
+                self.assertTrue(room._prepare_search_once(shell,"합성방",authorize=Mock())[2])
+                self.assertEqual([call.args for call in room.desktop.press.call_args_list],
+                                 [("ctrl+a",),("ctrl+v",)])
+                room.desktop.press.reset_mock()
+            native.assert_called_once()
+            clip.assert_called_once_with("합성방".encode())
+            click.assert_called_once()
+
+    def test_prekey_rejection_never_falls_back_to_weak_or_changed_row(self):
+        # 목적/방법: 사전 실패가 확실해도 새로 소유권/동일 좌표를 확인 못 하면 클릭하거나 입력하지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[*self.edit[:-1],48]
+        data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        weak={**data,"rows":[self.edit]}
+        moved={**data,"rows":[[16,124,83,*owned[3:]]]}
+        for fresh in (weak,moved):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(fresh=fresh),patch.object(room,"_observe",side_effect=[data,data,fresh]), \
+                 patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+                 patch.object(h,"temporary_clipboard") as clip, \
+                 patch.object(h,"_run",side_effect=DesktopCommandError("pre-key",kind="exit",returncode=92)), \
+                 self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock(),require_exact_query=True)
+            click.assert_not_called()
+            clip.assert_not_called()
+            room.desktop.press.assert_not_called()
+
+    def test_unsafe_or_uncertain_native_result_blocks_fallback_even_when_edit_owned(self):
+        # 목적/방법: 편집 권한·보조키가 안전하지 않거나 일부 입력이 의심되면 다시 넣지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[*self.edit[:-1],48]
+        data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        errors=[DesktopCommandError("partial",kind="exit",returncode=code) for code in (90,91,94,95,96,97,98,99)]
+        errors.append(DesktopCommandError("timeout",kind="timeout"))
+        for error in errors:
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(code=error.returncode),patch.object(room,"_observe",return_value=data), \
+                 patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+                 patch.object(h,"temporary_clipboard") as clip,patch.object(h,"_run",side_effect=error) as native, \
+                 self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock(),require_exact_query=True)
+            native.assert_called_once()
+            click.assert_not_called()
+            clip.assert_not_called()
+            room.desktop.press.assert_not_called()
+
+    def test_geometry_failure_after_owned_fallback_does_not_offer_a_retryable_code(self):
+        # 목적/방법: 안전한 대체 붙여넣기 직후 크기가 바뀌어도 준비 단계가 다시 입력하지 않도록 중단한다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[*self.edit[:-1],48]
+        data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        with patch.object(room,"_observe",return_value=data),patch.object(room,"_guard_shell"), \
+             patch.object(room,"_click_main") as click,patch.object(h.time,"sleep"), \
+             patch.object(h.AutoSelfRoom,"repaint",side_effect=h.NamedChatError("hybrid_window_geometry_changed")), \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+             patch.object(h,"_run",side_effect=DesktopCommandError("pre-key",kind="exit",returncode=92)), \
+             self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+            room._prepare_search_once(shell,"합성방",authorize=Mock())
+        click.assert_called_once()
+        self.assertEqual(room.desktop.press.call_count,2)

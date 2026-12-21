@@ -1633,7 +1633,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
     if(!exact_search_focus(c,focus,expected)) return 92;
     auto tree=all_controls(c);
     const int n=count(tree.get());
-    if(n<1) return 93;
+    if(n<1) return 94;
     Ptr<IUIAutomationElement> selected;
     for(int i=0;i<n;++i) {
         auto item=at(tree.get(),i);
@@ -1644,7 +1644,8 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         if(selected) return 94;
         selected=std::move(item);
     }
-    if(!selected || !writable_composer(selected.get())) return 95;
+    if(!selected) return 94;
+    if(!writable_composer(selected.get())) return 95;
     UIA_HWND owner_handle=nullptr;
     if(SUCCEEDED(selected->get_CurrentNativeWindowHandle(&owner_handle)) && owner_handle) {
         HWND edit_handle=reinterpret_cast<HWND>(owner_handle);
@@ -1656,7 +1657,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         Ptr<IUIAutomationElement> active(reported);
         BOOL equal=FALSE;
         if(FAILED(c.uia->CompareElements(selected.get(),active.get(),&equal)) ||
-           (!equal && !is_focused_wrapper(c,selected.get(),active.get()))) return 92;
+           (!equal && !is_focused_wrapper(c,selected.get(),active.get()))) return 93;
     }
     // Never manufacture key-up for a modifier the operator already held.
     if(!exact_search_focus(c,focus,expected) || !physical_modifiers_idle()) return 96;

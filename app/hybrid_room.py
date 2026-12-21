@@ -528,13 +528,16 @@ class HybridRoom:
                          name,rect,timeout=9)
         except DesktopCommandError as exc:
             reason={30:"invalid_query",32:"window",90:"invalid_query",91:"bounds",
-                    92:"focus_unverified",93:"tree_unavailable",94:"ambiguous_edit",
+                    92:"gui_caret_unverified",93:"uia_focus_contradiction",94:"edit_tree_not_unique",
                     95:"editable_owner_unverified",96:"modifiers_or_focus",
                     97:"selection_unconfirmed",98:"focus_changed_during_action",
                     99:"unicode_dispatch_unconfirmed"}.get(exc.returncode,exc.kind)
             print("KAKAO_HYBRID native_search_replacement",reason,flush=True)
-            # It may have delivered a partial keyboard sequence. Never
-            # fall back to another write, nor enter the geometry retry loop.
+            # These focus-only refusals precede *all* key input. Do not
+            # override an unsafe Edit, a held modifier, or ambiguous/partial
+            # execution by falling back to physical typing.
+            if exc.kind=="exit" and exc.returncode in {92,93}:
+                return None
             _reject("search_text_unverified")
         outcome=receipt.strip()
         if outcome not in {b"search_input_exact",b"search_input_unconfirmed"}:
@@ -677,6 +680,7 @@ class HybridRoom:
                 log_tab_failure("search_edit_unverified")
                 _reject("strict_uia_search_unverified" if strict else "hybrid_search_field_unverified")
             row=nav.target(data,"query_self") if owned else keyboard
+        owned_fallback=False
         if keyboard is not None:
             with phase(Phase.ENTER_QUERY):
                 if keyboard[1:6]!=row[1:6]:
@@ -696,59 +700,84 @@ class HybridRoom:
 
                 checked,edit,_=focused_search(require_caret=True)
                 exact=self._native_replace_search(shell,checked,edit,name,authorize)
-                try:
-                    time.sleep(.65)
-                    result,current,still_focused=focused_search(require_caret=False)
-                    if current[10]&1024 and not current[10]&16384:
-                        exact=False  # fresh UIA explicitly disagrees
-                    exact=exact or bool(current[10]&16384)
-                    if not exact and still_focused:
-                        try:
-                            self.native.verify_query(shell,name)  # Read-only clipboard check.
-                        except DesktopError:
-                            pass
-                        else:
-                            exact=True
-                        result,current,_=focused_search(require_caret=False)
+                if exact is None:
+                    # A definite pre-key rejection is not an ambiguous
+                    # dispatch. Re-read current ownership instead of reusing
+                    # the weak caret or trusting the previous rectangle.
+                    data=snapshot()
+                    self._guard_shell(shell,data)
+                    strong=nav._search_edits(data)
+                    if (len(strong)!=1 or not nav._header(data) or not nav._hit(strong[0]) or
+                            strong[0][1:6]!=edit[1:6]):
+                        print("KAKAO_HYBRID native_search_fallback blocked_no_owned_edit",flush=True)
+                        _reject("search_text_unverified")
+                    row=strong[0]
+                    owned_fallback=True
+                    print("KAKAO_HYBRID native_search_fallback verified_owned_edit",flush=True)
+                else:
+                    try:
+                        time.sleep(.65)
+                        result,current,still_focused=focused_search(require_caret=False)
                         if current[10]&1024 and not current[10]&16384:
-                            exact=False
-                except (NamedChatError,DesktopError):
-                    # A geometry/focus failure after possible input must not
-                    # rerun query replacement against a new desktop state.
-                    _reject("hybrid_search_field_unverified")
-                if not exact and not require_exact_query:
-                    _reject("search_text_unverified")
-                print("KAKAO_HYBRID query_verified",exact,"native_search_caret",flush=True)
-                return shell,result,exact
-        with phase(Phase.ENTER_QUERY):
-            clicked=self._click_main(shell,data,row,authorize)
-            if isinstance(clicked,tuple):
-                print("KAKAO_NAV_POINT search_edit",data["bounds"],row[1:5],clicked,flush=True)
-            self._guard_shell(shell,data)
-            self.desktop.press("ctrl+a")
-            with temporary_clipboard(name.encode("utf-8")):
+                            exact=False  # fresh UIA explicitly disagrees
+                        exact=exact or bool(current[10]&16384)
+                        if not exact and still_focused:
+                            try:
+                                self.native.verify_query(shell,name)  # Read-only clipboard check.
+                            except DesktopError:
+                                pass
+                            else:
+                                exact=True
+                            result,current,_=focused_search(require_caret=False)
+                            if current[10]&1024 and not current[10]&16384:
+                                exact=False
+                    except (NamedChatError,DesktopError):
+                        # A geometry/focus failure after possible input must not
+                        # rerun query replacement against a new desktop state.
+                        _reject("hybrid_search_field_unverified")
+                    if not exact and not require_exact_query:
+                        _reject("search_text_unverified")
+                    print("KAKAO_HYBRID query_verified",exact,"native_search_caret",flush=True)
+                    return shell,result,exact
+        def enter_owned(data,row):
+            with phase(Phase.ENTER_QUERY):
+                clicked=self._click_main(shell,data,row,authorize)
+                if isinstance(clicked,tuple):
+                    print("KAKAO_NAV_POINT search_edit",data["bounds"],row[1:5],clicked,flush=True)
                 self._guard_shell(shell,data)
-                self.desktop.press("ctrl+v")
-                time.sleep(.75)
-            self._guard_shell(shell,data)
-            copied=False
-            if not strict:
-                try:
-                    self.native.verify_query(shell,name)
-                    copied=True
-                except DesktopError:
-                    pass  # A fixed OCR check follows; never retype.
-            authorize()
-            AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-            data=snapshot()
-            if not nav._header(data) or not nav._search_edit(data):
-                _reject("hybrid_control_unverified")
-            self._guard_shell(shell,data)
-            query_uia=bool(nav.target(data,"query_self")[10]&16384)
-            search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
-            query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
-            print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
-        return shell,data,query_verified
+                self.desktop.press("ctrl+a")
+                with temporary_clipboard(name.encode("utf-8")):
+                    self._guard_shell(shell,data)
+                    self.desktop.press("ctrl+v")
+                    time.sleep(.75)
+                self._guard_shell(shell,data)
+                copied=False
+                if not strict:
+                    try:
+                        self.native.verify_query(shell,name)
+                        copied=True
+                    except DesktopError:
+                        pass  # A fixed OCR check follows; never retype.
+                authorize()
+                AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
+                data=snapshot()
+                if not nav._header(data) or not nav._search_edit(data):
+                    _reject("hybrid_control_unverified")
+                self._guard_shell(shell,data)
+                query_uia=bool(nav.target(data,"query_self")[10]&16384)
+                search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
+                query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
+                print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
+            return shell,data,query_verified
+
+        try:
+            return enter_owned(data,row)
+        except (NamedChatError,DesktopError):
+            if owned_fallback:
+                # The fallback's physical click/paste may have run. Do not
+                # let prepare_search's geometry retry repeat that action.
+                _reject("search_text_unverified")
+            raise
 
     def open(self,name,*,authorize,before_search=None):
         options={"before_search":before_search} if before_search is not None else {}
