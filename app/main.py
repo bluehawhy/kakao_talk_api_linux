@@ -1520,14 +1520,15 @@ class CurrentChatRequest(BaseModel):
 
 @app.get("/v1/desktop/chat-send/current-room")
 def current_chat_room(authorization: str | None = Header(default=None)):
-    """Report only the active room title; never open, read or send."""
+    """Report the active title and last verified type; never open, read or send."""
     def auth():
         authorize_viewer_session(authorization)
     auth()
     try:
         with desktop_transaction(timeout=.3):
             focus = _current_chat.focus(auth)
-            return JSONResponse({"state": "open", "room_name": focus.title}, headers=NO_STORE)
+            return JSONResponse({"state":"open","room_name":focus.title,**_current_chat.kind_for(focus)},
+                                headers=NO_STORE)
     except NamedChatError as exc:
         if exc.code == "not_a_chat_window":
             return JSONResponse({"state": "none"}, headers=NO_STORE)

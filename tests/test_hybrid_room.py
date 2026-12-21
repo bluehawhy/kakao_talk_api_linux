@@ -115,7 +115,9 @@ class HybridRoomTests(unittest.TestCase):
         for i in range(2):
             y=114+i*70
             rows.append([20+i,82,y,1184,70,50007,0,1,5,0,8192|524288])
-            draw.ellipse((95,y+11,126,y+47),fill=(50,80,80))
+            draw.ellipse((88,y+11,133+(i*5),y+55),fill=(50,80,80))
+            if i:
+                draw.ellipse((112,y+15,138,y+42),fill=(85,76,77))
             for x in (142,156,170,184,198,212):
                 draw.rectangle((x,y+20,x+9,y+35),fill=(43,43,43))
             draw.rectangle((223,y+23,228,y+30),fill=(160,160,160))
@@ -126,13 +128,43 @@ class HybridRoomTests(unittest.TestCase):
     def test_isolated_title_keeps_punctuation_and_excludes_preview(self):
         # 목적/방법: 제목의 흐린 끝 문자와 여백을 보존하고 그림·미리보기·시간을 잘라낸다.
         image,data=self._render_result_titles()
-        line=h._isolated_title_line(image,data["rows"][0])
+        line,reason=h._isolated_title_line(image,data["rows"][0])
+        self.assertIsNone(reason)
         self.assertIsNotNone(line)
         self.assertLess(line.width,100)
         self.assertLess(line.height,24)
         self.assertIn(160,line.tobytes())
         self.assertNotIn(100,line.tobytes())
         self.assertNotIn(170,line.tobytes())
+
+    def test_avatar_separator_never_discards_left_title_like_ink(self):
+        # 목적/방법: 폭이 넓은 아바타처럼 보여도 아바타와 연결되지 않은 제목 앞쪽 픽셀을 버리지 않는다.
+        from PIL import ImageDraw
+        image,data=self._render_result_titles()
+        first=data["rows"][0]
+        canvas=ImageDraw.Draw(image)
+        # This separate leading mark has title height, not portrait height.
+        canvas.rectangle((127,116,131,126),fill=(38,38,38))
+        line,reason=h._isolated_title_line(image,first)
+        self.assertIsNone(line)
+        self.assertEqual(reason,"avatar_separator")
+        with patch.object(h,"_image",return_value=image), \
+             patch.object(h,"_ocr_names",return_value={"합성(테스트)"}) as broad, \
+             patch.object(h,"_plain_title_line",return_value="다른 단체방"):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                h._row(data,"합성(테스트)")
+            broad.assert_not_called()
+
+    def test_avatar_crop_distinguishes_top_and_bottom_ink_from_unknown_layout(self):
+        # 목적/방법: 안티앨리어싱이 제목 가장자리에 닿으면 원인만 남기고 선택하지 않는다.
+        from PIL import ImageDraw
+        image,data=self._render_result_titles()
+        first=data["rows"][0]
+        draw=ImageDraw.Draw(image)
+        draw.rectangle((142,114+38,151,114+39),fill=(160,160,160))
+        line,reason=h._isolated_title_line(image,first)
+        self.assertIsNone(line)
+        self.assertEqual(reason,"title_bottom_boundary")
 
     def test_plain_title_ocr_sends_upscaled_padded_line_and_preserves_spacing(self):
         # 목적/방법: OCR 호출까지 실제 전처리를 실행하고, 괄호·공백을 임의 보정하지 않는다.

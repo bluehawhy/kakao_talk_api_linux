@@ -1954,8 +1954,9 @@
           const data=await step(payload);
           if(attempt!==version)return;
           if(action==="open"&&["opened","opened_not_maximized"].includes(data.state)){
-            line.textContent=data.state==="opened"?"채팅방을 열고 최대화했어요.":
-              "채팅방은 열었지만 최대화를 확인하지 못했어요.";
+            const kind=({one_to_one:"1:1 채팅",group:"그룹 채팅",self:"나와의 채팅"})[data.room_kind]||"채팅 유형 미확인";
+            line.textContent=(data.state==="opened"?"채팅방을 열고 최대화했어요.":
+              "채팅방은 열었지만 최대화를 확인하지 못했어요.")+" · "+kind;
             window.dispatchEvent(new Event("kakao-chat-window-changed"));
           }else if(action==="archive"&&data.state==="archive"){
             renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";

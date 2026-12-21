@@ -131,44 +131,108 @@ def title_rect(row):
             right-min(55,(right-x)//6), min(bottom,y+max(30,(bottom-y)//2)))
 
 
+def _title_left_after_avatar(image,row,legacy,top,bottom):
+    """Find a quiet separator; never discard ink that might be a title prefix."""
+    x,y,w,h=row[1:5]
+    stop=min(image.width,x+w,x+int(h*.94)+3)
+    if stop<=legacy+4 or y<0 or y+h>image.height:
+        return None
+    local=ImageOps.grayscale(image.crop((x,y,stop,y+h)))
+    px=local.load()
+    width=local.width
+    # The first row margin samples the actual surrounding panel. A softer
+    # cutoff ties photo/portrait colors to the avatar and catches title ink
+    # before the separator; it is never used to decide the OCR spelling.
+    sample=sorted(px[i,1] for i in range(max(0,legacy-x),width))
+    threshold=min(233,sample[len(sample)//2]-13)
+    if threshold<175:
+        return None
+    top-=y
+    bottom-=y
+    ink={
+        (i,j) for j in range(h) for i in range(width) if px[i,j]<threshold
+    }
+    anchored=set()
+    # An avatar component must reach into the dedicated left avatar slot
+    # and occupy more vertical space than a title glyph. An isolated dark
+    # mark on the left of a proposed gap would otherwise be silently lost.
+    pending=set(ink)
+    anchor=min(legacy-x-6,int(h*.51))
+    while pending:
+        root=pending.pop()
+        stack=[root]
+        component={root}
+        while stack:
+            a,b=stack.pop()
+            for di,dj in ((-1,-1),(-1,0),(-1,1),(0,-1),(0,1),(1,-1),(1,0),(1,1)):
+                p=(a+di,b+dj)
+                if p in pending:
+                    pending.remove(p)
+                    stack.append(p)
+                    component.add(p)
+        first_x=min(a for a,_ in component)
+        rows=[j for _,j in component]
+        if first_x<=anchor and max(rows)-min(rows)+1>=max(15,int(h*.42)):
+            anchored.update(component)
+    floor=legacy-x
+    last=min(width-3,int(h*.89))
+    for cut in range(floor,last+1):
+        if any(j>=cut and top<=k<bottom for j,k in anchored):
+            continue  # a gap inside the avatar is not a separator
+        if any((j,k) in ink for j in range(max(0,cut-1),cut+2)
+               for k in range(top,bottom)):
+            continue
+        if any((j,k) not in anchored for j,k in ink
+               if floor<=j<cut and top<=k<bottom):
+            # A later gap would remove this same unverified stroke too.
+            return None
+        return x+cut
+    return None
+
+
 def _isolated_title_line(image,row):
     """Keep the complete left-aligned first line, not an expected-name prefix."""
-    left,top,right,_=title_rect(row)
+    legacy,top,right,_=title_rect(row)
     _,y,w,h=row[1:5]
     bottom=y+int(h*.58)
-    if not (0<=left<right<=image.width and 0<=top<bottom<=image.height):
-        return None
+    if not (0<=legacy<right<=image.width and 0<=top<bottom<=image.height):
+        return None,"bounds"
+    left=_title_left_after_avatar(image,row,legacy,top,bottom)
+    if left is None:
+        return None,"avatar_separator"
     # Probe the beginning of the line, not the whole width of a maximized
     # result. A right-aligned timestamp or a lighter second-line preview
-    # cannot determine the band. Row scale sets bounds; no desktop positions.
+    # cannot determine the title band. The native row sets relative scale.
     gray=ImageOps.grayscale(image.crop((left,top,right,bottom)))
     seed_width=min(gray.width,max(90,int(h*1.8)))
     px=gray.load()
     lines=[j for j in range(gray.height) if sum(px[i,j]<125 for i in range(seed_width))>=2]
     if not lines:
-        return None
+        return None,"no_dark_band"
     first=last=lines[0]
     for j in lines[1:]:
         if j-last>2:
             break
         last=j
     if not (6<=last-first+1<=max(9,int(h*.36)) and top+first<=y+int(h*.44)):
-        return None
-    # Preserve punctuation and the low-contrast end of the same line; use a
-    # lighter cutoff for bounds than for finding the bold title band.
-    upper=max(0,first-2)
-    lower=min(gray.height,last+3)
+        return None,"band_shape"
+    # Preserve punctuation and the low-contrast end of the same line.
+    upper=max(0,first-3)
+    lower=min(gray.height,last+4)
     strip=gray.crop((0,upper,gray.width,lower))
     ink=strip.point(lambda v:255 if v<185 else 0).getbbox()
     if ink is None:
-        return None
+        return None,"empty_title"
     ink_left,ink_top,ink_right,ink_bottom=ink
-    if not (2<=ink_left<=min(w//4,max(30,int(h*.84))) and ink_right<=strip.width-2 and
-            ink_top>0 and ink_bottom<strip.height):
-        # Don't OCR an avatar, text clipped by the crop, or another UI theme
-        # whose boundaries cannot be separated from the title.
-        return None
-    return strip.crop((max(0,ink_left-4),0,min(strip.width,ink_right+4),strip.height))
+    if not (2<=ink_left<=min(w//4,max(30,int(h*.84)))):
+        return None,"title_left_boundary"
+    if ink_right>strip.width-2:
+        return None,"title_right_boundary"
+    if ink_top<=0:
+        return None,"title_top_boundary"
+    if ink_bottom>=strip.height:
+        return None,"title_bottom_boundary"
+    return strip.crop((max(0,ink_left-4),0,min(strip.width,ink_right+4),strip.height)),None
 
 
 def _plain_title_line(gray,language,*,threshold=None):
@@ -192,9 +256,9 @@ def _plain_title_line(gray,language,*,threshold=None):
 
 def _result_ocr_line(image,row):
     """Return a verified line or an anonymous reason; do not log room text."""
-    crop=_isolated_title_line(image,row)
+    crop,reason=_isolated_title_line(image,row)
     if crop is None:
-        return None,"layout"
+        return None,reason
     standard=_plain_title_line(crop,"kor+eng")
     contrast=_plain_title_line(crop,"kor",threshold=165)
     if standard is None or contrast is None:
@@ -289,7 +353,7 @@ def _row(data, name):
         # Preserve the separately verified decorative self badge behavior;
         # only the ordinary title path uses the two-profile tight crop.
         isolated,probe=(None,"jamo") if jamo else _result_ocr_line(img,row)
-        if probe not in {"layout","jamo"}:
+        if probe not in {"no_dark_band","jamo"}:
             ordinary=isolated is not None and (
                 isolated==expected or (bool(row[10]&4096) and isolated=="나 "+expected))
             # A pale participant count separated by space can be UI chrome,

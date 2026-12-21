@@ -13,6 +13,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <memory>
+#include <initializer_list>
 #include <utility>
 
 template<class T> struct Release { void operator()(T *p) const { if(p) p->Release(); } };
@@ -1482,6 +1483,100 @@ static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *e
     return 0;
 }
 
+enum class RoomKind { unknown, direct, group, self };
+
+static RoomKind semantic_room_type(BSTR label) {
+    if(same(label,L"1:1 채팅") || same(label,L"1:1 대화") || same(label,L"1:1 Chat") ||
+       same(label,L"Direct Chat") || same(label,L"Direct message")) return RoomKind::direct;
+    if(same(label,L"그룹채팅") || same(label,L"그룹 채팅") || same(label,L"단체 채팅") ||
+       same(label,L"그룹 대화") || same(label,L"Group Chat") || same(label,L"Group chat"))
+        return RoomKind::group;
+    if(same(label,L"나와의 채팅") || same(label,L"Chat with myself")) return RoomKind::self;
+    return RoomKind::unknown;
+}
+
+static unsigned room_member_count(BSTR value) {
+    if(!value || SysStringLen(value)>32 || SysStringLen(value)!=wcslen(value)) return 0;
+    const wchar_t *p=value;
+    // An isolated number, another UI badge, or user-supplied text is not a count.
+    const wchar_t *prefixes[]={L"대화상대 ",L"대화 상대 ",L"참여자 ",L"채팅방 참여자 ",
+                              L"Participants: ",L"Chat participants: "};
+    for(unsigned i=0;i<ARRAYSIZE(prefixes);i++) {
+        const size_t length=wcslen(prefixes[i]);
+        if(wcsncmp(p,prefixes[i],length)) continue;
+        p+=length;
+        unsigned n=0,digits=0;
+        while(*p>=L'0' && *p<=L'9' && digits<4) {
+            n=n*10+unsigned(*p++-L'0'); ++digits;
+        }
+        if(!digits || !n || (i<4 ? wcscmp(p,L"명")!=0 : *p!=0)) return 0;
+        return n;
+    }
+    return 0;
+}
+
+static int inspect_room_kind(const Client &c) {
+    // Only read metadata controls that are visible in the already-proven
+    // foreground room header. Never inspect chat-history items or click.
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    auto controls=all_controls(c);
+    const int total=count(controls.get());
+    if(!c.guard()) return 32;
+    if(total<0) { puts("unknown"); return 0; }
+    const LONG band=height/6<105?height/6:105;
+    RoomKind type=RoomKind::unknown;
+    bool conflict=false;
+    unsigned members=0;
+    for(int i=0;i<total;i++) {
+        auto e=at(controls.get(),i);
+        RECT r{};
+        CONTROLTYPEID role=0;
+        if(!e || FAILED(e->get_CurrentControlType(&role)) ||
+           (role!=UIA_ButtonControlTypeId && role!=UIA_TextControlTypeId &&
+            role!=UIA_HeaderControlTypeId && role!=UIA_HeaderItemControlTypeId) ||
+           FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+           r.top<c.bounds.top+8 || r.bottom>c.bounds.top+band ||
+           r.left<c.bounds.left || r.right>c.bounds.right ||
+           r.right-r.left<5 || r.right-r.left>width*3/4 ||
+           r.bottom-r.top<5 || r.bottom-r.top>42 || !c.visible(e.get(),r)) continue;
+        const POINT middle{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+        if(r.bottom>c.bounds.top+band || !native_owned_point(c,middle)) continue;
+        BSTR raw_name=nullptr,raw_help=nullptr;
+        e->get_CurrentName(&raw_name);
+        e->get_CurrentHelpText(&raw_help);
+        String name(raw_name),help(raw_help);
+        // The user can give a room any string, including our type labels.
+        // Accept an independent HelpText hint, or a semantic Name on a
+        // true header. An action button caption "1:1 Chat" can be an option
+        // inside a group; it is not itself evidence that this is a 1:1 room.
+        if(same(name.get(),c.title)) continue;
+        const RoomKind from_help=semantic_room_type(help.get());
+        const RoomKind from_name=(role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId)?
+            semantic_room_type(name.get()):RoomKind::unknown;
+        for(RoomKind candidate:{from_help,from_name}) {
+            if(candidate==RoomKind::unknown) continue;
+            if(type!=RoomKind::unknown && type!=candidate) conflict=true;
+            type=candidate;
+        }
+        const unsigned count_help=room_member_count(help.get());
+        const unsigned count_name=role==UIA_ButtonControlTypeId?room_member_count(name.get()):0;
+        for(unsigned n:{count_help,count_name}) {
+            if(!n) continue;
+            if(members && members!=n) conflict=true;
+            members=n;
+        }
+    }
+    if(!c.guard()) return 32;
+    if(conflict || (members>=3 && (type==RoomKind::direct || type==RoomKind::self)))
+        puts("unknown");
+    else if(type==RoomKind::direct) puts("one_to_one uia_type");
+    else if(type==RoomKind::self) puts("self uia_type");
+    else if(type==RoomKind::group) puts("group uia_type");
+    else if(members>=3) puts("group uia_member_count");
+    else puts("unknown");  // Two participants or no badge is not proof of 1:1.
+    return 0;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
@@ -1490,6 +1585,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
+    if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
     if(!wcscmp(mode,L"focus_room_composer")) return composer_focus(c,expected_text,true);
     if(!wcscmp(mode,L"check_room_composer_focus")) return composer_focus(c,expected_text,false);
@@ -1616,6 +1712,7 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
+    const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
@@ -1625,14 +1722,14 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=native_window || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||

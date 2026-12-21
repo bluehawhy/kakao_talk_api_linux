@@ -29,6 +29,23 @@ def _viewer_digest(viewer):
     return None if viewer is None else _digest(viewer)
 
 
+_KIND_RECEIPTS = {
+    b"one_to_one uia_type": ("one_to_one","uia_type"),
+    b"group uia_type": ("group","uia_type"),
+    b"group uia_member_count": ("group","uia_member_count"),
+    b"self uia_type": ("self","uia_type"),
+}
+
+
+def _read_room_kind(focus):
+    try:
+        receipt=_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room_kind",
+                     focus.title,timeout=3)
+    except (DesktopError,OSError,ValueError):
+        return "unknown",None
+    return _KIND_RECEIPTS.get(receipt.strip(),("unknown",None))
+
+
 class CurrentChat:
     def __init__(self, service):
         self.service = service
@@ -39,6 +56,7 @@ class CurrentChat:
         # paste or dispatch was attempted but there is no consumable proof.
         # Never treat that draft as a manually composed native draft.
         self._drafts = {}
+        self._last_open_kind = None
 
     def focus(self, authorize):
         authorize()
@@ -64,17 +82,34 @@ class CurrentChat:
         expected = window_maximize.Window(shell.id, shell.pid, shell.process_start, shell.title)
         window_maximize.ensure_for_work(authorize, expected)
 
+    def kind_for(self,focus):
+        observed=self._last_open_kind
+        if observed is None or observed[0]!=focus:
+            return {"room_kind":"unknown"}
+        _,kind,source=observed
+        return {"room_kind":kind,**({"room_kind_source":source} if source else {})}
+
     def _finish_open(self, focus, authorize):
         self.hybrid._guard_room(focus, authorize)
+        self._last_open_kind=None
         try:
             self._maximize_focus(focus, authorize)
         except NamedChatError as exc:
             if exc.code not in {"task_maximize_unconfirmed", "task_window_changed"}:
                 raise
-            # The open already happened. Do not treat a later resize failure
-            # as a reason to search or open the room a second time.
-            return {"state": "opened_not_maximized", "reason": exc.code}
-        return {"state": "opened"}
+            # The open already happened. Do not search or open a second time.
+            return {"state":"opened_not_maximized","reason":exc.code,"room_kind":"unknown"}
+        authorize()
+        kind,source=_read_room_kind(focus)
+        # If focus changed during this optional read, keep the verified open
+        # outcome but discard metadata rather than attaching it to another room.
+        try:
+            self.hybrid._guard_room(focus, authorize)
+        except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError):
+            kind,source="unknown",None
+        self._last_open_kind=(focus,kind,source)
+        print("KAKAO_ROOM_KIND",kind,source or "unverified",flush=True)
+        return {"state":"opened",**self.kind_for(focus)}
 
     def open_named(self, name, authorize):
         """Search/open one exact room name only for the explicit Open action."""

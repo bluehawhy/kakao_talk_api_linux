@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from app.current_chat import CurrentChat
+from app.current_chat import CurrentChat, _read_room_kind
 from app import window_maximize
 from app.internal_draft import Focus
 from app.internal_room_target import RoomTargetError
@@ -27,6 +27,7 @@ class CurrentChatTests(TestCase):
         self.current = CurrentChat(self.service)
         self.current.send_button=Mock()
         self.maximize=self.enterContext(patch.object(window_maximize,"ensure_for_work"))
+        self.read_kind=self.enterContext(patch("app.current_chat._read_room_kind",return_value=("unknown",None)))
         for name, args in [("desktop_transaction", {"return_value": nullcontext()}),
                            ("current_focus", {"return_value": self.focus}),
                            ("_crop", {"return_value": self.image})]:
@@ -65,7 +66,7 @@ class CurrentChatTests(TestCase):
             "app.current_chat.shell_identity",
             return_value=SimpleNamespace(id=5, pid=20, process_start="start", title="카카오톡"),
         ):
-            self.assertEqual(self.current.open_selected(self.auth), {"state": "opened"})
+            self.assertEqual(self.current.open_selected(self.auth), {"state": "opened","room_kind":"unknown"})
         self.assertEqual(run.call_args.args[-2:], ("open_selected", "채팅"))
         self.assertEqual([c.args[1].xid for c in self.maximize.call_args_list], [5,10])
 
@@ -74,7 +75,7 @@ class CurrentChatTests(TestCase):
         # 이미 열린 방이 없을 때만 검색하며, 정확한 창 검증 후에도 전송은 하지 않는다.
         with patch("app.current_chat.open_registered_room", side_effect=RoomTargetError("room_not_found")):
             self.h.open.return_value = self.focus
-            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened"})
+            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened","room_kind":"unknown"})
         self.h.open.assert_called_once()
         self.assertEqual(self.h.open.call_args.args, ("이름🩷",))
         self.h.open.call_args.kwargs["before_search"](SimpleNamespace(id=5,pid=20,process_start="start",title="카카오톡"))
@@ -99,12 +100,51 @@ class CurrentChatTests(TestCase):
              patch.object(main._current_chat,"send") as send:
             self.assertEqual(client.get(path).status_code,401)
             response = client.get(path,headers={"Authorization":"Bearer fixture"})
-            self.assertEqual(response.json(),{"state":"open","room_name":self.focus.title})
+            self.assertEqual(response.json(),{"state":"open","room_name":self.focus.title,"room_kind":"unknown"})
             focus.side_effect = NamedChatError("not_a_chat_window")
             self.assertEqual(client.get(path,headers={"Authorization":"Bearer fixture"}).json(),{"state":"none"})
             open_room.assert_not_called()
             send.assert_not_called()
 
+
+    def test_open_reports_read_only_kind_and_current_status_adds_no_new_probe(self):
+        # 목적/방법: 유형은 정확히 열린 같은 창의 조회 결과이고, 열기/상태 조회는 발송하지 않는다.
+        self.read_kind.return_value=("group","uia_member_count")
+        with patch("app.current_chat.open_registered_room",return_value=self.focus):
+            self.assertEqual(self.current.open_named(self.focus.title,self.auth),
+                {"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"})
+        self.read_kind.assert_called_once_with(self.focus)
+        self.assertEqual(self.current.kind_for(self.focus),
+                         {"room_kind":"group","room_kind_source":"uia_member_count"})
+        self.assertEqual(self.current.kind_for(Focus(99,99,self.focus.title,20,"start")),
+                         {"room_kind":"unknown"})
+        self.h.desktop.press.assert_not_called()
+        self.h.paste.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+
+    def test_open_keeps_verified_open_but_discards_kind_if_focus_changes(self):
+        # 목적/방법: 분류 중 방이 바뀌면 이전 방의 유형을 잘못 표시하지 않는다.
+        self.read_kind.return_value=("one_to_one","uia_type")
+        self.h._guard_room.side_effect=[None,None,NamedChatError("hybrid_window_unverified")]
+        with patch("app.current_chat.open_registered_room",return_value=self.focus):
+            self.assertEqual(self.current.open_named(self.focus.title,self.auth),
+                {"state":"opened","room_kind":"unknown"})
+
+    def test_kind_probe_parses_only_privacy_safe_explicit_receipts(self):
+        # 목적/방법: 숫자 2, 값 없음 또는 개인 텍스트를 1:1로 분류하거나 밖으로 내보내지 않는다.
+        from app import current_chat as m
+        for receipt,expected in (
+            (b"one_to_one uia_type\n",("one_to_one","uia_type")),
+            (b"group uia_type\n",("group","uia_type")),
+            (b"group uia_member_count\n",("group","uia_member_count")),
+            (b"self uia_type\n",("self","uia_type")),
+            (b"unknown\n",("unknown",None)),(b"2",("unknown",None)),
+            (b"group title fixture",("unknown",None)),
+        ):
+            with self.subTest(receipt=receipt),patch.object(m,"_run",return_value=receipt) as run:
+                self.assertEqual(_read_room_kind(self.focus),expected)
+                run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+                    "inspect_room_kind",self.focus.title,timeout=3)
 
     def test_work_maximizes_before_snapshot_or_paste(self):
         finished=[]
@@ -132,7 +172,7 @@ class CurrentChatTests(TestCase):
         self.maximize.side_effect=NamedChatError("task_maximize_unconfirmed")
         with patch("app.current_chat.open_registered_room",return_value=self.focus) as opener:
             self.assertEqual(self.current.open_named("정확한 이름",self.auth),{
-                "state":"opened_not_maximized","reason":"task_maximize_unconfirmed"})
+                "state":"opened_not_maximized","reason":"task_maximize_unconfirmed","room_kind":"unknown"})
         opener.assert_called_once()
         self.h.open.assert_not_called()
 
