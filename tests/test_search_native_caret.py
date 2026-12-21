@@ -82,7 +82,8 @@ class NativeCaretTests(TestCase):
             nav.target(data,"query_self")
 
     def test_owned_search_and_real_caret_choose_clipboard_before_win32(self):
-        # 목적/방법: 독립된 두 증거가 같은 Edit를 가리키면 클릭이나 Win32 키 없이 X 붙여넣기만 한 번 한다.
+        # 목적/방법: 독립된 두 증거가 같은 Edit를 가리키면 확인된 같은 입력칸만
+        # 한 번 클릭하고, Win32 입력을 병행하지 않고 X 붙여넣기한다.
         shell=Shell(10,20,"start","카카오톡",1280,800)
         owned=[*self.edit[:-1],48|16384]
         data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
@@ -91,14 +92,16 @@ class NativeCaretTests(TestCase):
              patch.object(room,"_click_main") as click,patch.object(h.time,"sleep"), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()) as clip,patch.object(h,"_run") as write:
             self.assertTrue(room._prepare_search_once(shell,"합성방",authorize=Mock())[2])
-        click.assert_not_called()
+        click.assert_called_once()
+        self.assertEqual(click.call_args.args[:3],(shell,data,owned))
         write.assert_not_called()
         clip.assert_called_once_with("합성방".encode())
         self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",),("ctrl+v",)])
 
-    def test_clipboard_owner_survives_delayed_wine_paste_until_exact_readback(self):
+    def test_click_activates_search_before_delayed_wine_paste_and_exact_readback(self):
         # 목적/방법: Ctrl+V가 반환된 뒤 Wine이 X 선택을 읽는 상황을 재현한다.
-        # xclip이 살아 있는 동안만 새 검색어가 반영되고, Ctrl+C는 해제 뒤 허용한다.
+        # 앱이 같은 Edit 클릭 후에만 X 키를 받으며, xclip이 살아 있는 동안에만
+        # 새 검색어가 반영되는 상태를 재현한다. Ctrl+C는 해제 뒤에만 허용한다.
         shell=Shell(10,20,"start","카카오톡",1280,800)
         strong={**self.data,"rows":[[*self.edit[:-1],48]],"_native_search_caret":self.caret,
                 "_verified_visual_chat":True}
@@ -106,6 +109,7 @@ class NativeCaretTests(TestCase):
         field="이전 검색어"
         owner=None
         pending=False
+        activated=False
         events=[]
         desktop=Mock()
         native=NativeSearch()
@@ -123,10 +127,15 @@ class NativeCaretTests(TestCase):
                 owner=None
                 events.append("release")
 
+        def activate(*_args):
+            nonlocal activated
+            activated=True
+            events.append("activate")
+
         def key(keys):
             nonlocal pending
             events.append(keys)
-            if keys=="ctrl+v":
+            if keys=="ctrl+v" and activated:
                 pending=True  # X key sent; Wine has not fetched the selection yet.
 
         def delayed_selection(_seconds):
@@ -148,21 +157,23 @@ class NativeCaretTests(TestCase):
              patch.object(native,"guard"),patch.object(native,"activate"), \
              patch.object(h,"temporary_clipboard",side_effect=xclip), \
              patch.object(h.time,"sleep",side_effect=delayed_selection), \
-             patch.object(h,"_run") as native_write,patch.object(room,"_click_main") as click:
+             patch.object(h,"_run") as native_write,patch.object(room,"_click_main",side_effect=activate) as click:
             self.assertEqual(room._prepare_search_once(shell,requested,authorize=Mock()),
                              (shell,strong,True))
         self.assertEqual(field,requested)
-        self.assertEqual(events,["claim","ctrl+a","ctrl+v","consume","release",
+        self.assertEqual(events,["activate","claim","ctrl+a","ctrl+v","consume","release",
                                  "Home","shift+End","copy","Right"])
         native_write.assert_not_called()
-        click.assert_not_called()
+        click.assert_called_once()
 
     def test_clipboard_transport_never_pastes_after_either_search_proof_is_lost(self):
-        # 목적/방법: 클립보드 준비 및 전체 선택 뒤 다시 소유권을 확인한다. 사라지면 입력 모드를 바꾸지 않는다.
+        # 목적/방법: 클릭, 클립보드 준비, 전체 선택 직후 각각 전체 소유권을 재확인한다.
+        # 하나라도 사라지면 다른 입력 모드를 시도하지 않는다.
         shell=Shell(10,20,"start","카카오톡",1280,800)
         weak={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
         strong={**weak,"rows":[[*self.edit[:-1],48]]}
-        for frames,key_count in (([strong,strong,weak],0),([strong,strong,strong,weak],1)):
+        for frames,key_count in (([strong,strong,weak],0),([strong,strong,strong,weak],0),
+                                 ([strong,strong,strong,strong,weak],1)):
             room=h.HybridRoom(desktop=Mock(),native=Mock())
             with self.subTest(key_count=key_count),patch.object(room,"_observe",side_effect=frames), \
                  patch.object(room,"_guard_shell"),patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
@@ -170,7 +181,7 @@ class NativeCaretTests(TestCase):
                  self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
                 room._prepare_search_once(shell,"합성방",authorize=Mock())
             native.assert_not_called()
-            click.assert_not_called()
+            click.assert_called_once()
             self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",)]*key_count)
 
     def test_clipboard_transport_requires_actual_query_readback(self):
@@ -182,6 +193,7 @@ class NativeCaretTests(TestCase):
             room.native.verify_query.side_effect=ClosedRoomError("search_text_unverified")
             with self.subTest(review=review),patch.object(room,"_observe",return_value=strong), \
                  patch.object(room,"_guard_shell"),patch.object(h.time,"sleep"), \
+                 patch.object(room,"_click_main") as click, \
                  patch.object(h,"temporary_clipboard",return_value=nullcontext()),patch.object(h,"_run") as native, \
                  patch.object(room,"select_open") as opener:
                 if review:
@@ -190,8 +202,27 @@ class NativeCaretTests(TestCase):
                     with self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
                         room._prepare_search_once(shell,"합성방",authorize=Mock())
             native.assert_not_called()
+            click.assert_called_once()
             opener.assert_not_called()
             self.assertEqual(room.desktop.press.call_count,2)
+
+    def test_unverified_search_click_cannot_stage_clipboard_or_try_another_transport(self):
+        # 목적/방법: 확인된 Edit가 보이더라도, 클릭 단계의 현 포인터 소유권
+        # 검사가 실패하면 키·클립보드·다른 네이티브 호출을 하지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        strong={**self.data,"rows":[[*self.edit[:-1],48]],"_native_search_caret":self.caret,
+                "_verified_visual_chat":True}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        with patch.object(room,"_observe",return_value=strong),patch.object(room,"_guard_shell"), \
+             patch.object(room,"_click_main",side_effect=h.NamedChatError("hybrid_control_unverified",409)) as click, \
+             patch.object(h,"temporary_clipboard") as clip,patch.object(h,"_run") as native, \
+             self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+            room._prepare_search_once(shell,"합성방",authorize=Mock())
+        click.assert_called_once()
+        clip.assert_not_called()
+        native.assert_not_called()
+        room.desktop.press.assert_not_called()
+        room.native.verify_query.assert_not_called()
 
     def test_lost_native_caret_never_retypes_or_reuses_result(self):
         # 목적/방법: 입력 전후에 현재 검색 Edit를 못 찾으면 새 쓰기나 클릭 없이 거부한다.
