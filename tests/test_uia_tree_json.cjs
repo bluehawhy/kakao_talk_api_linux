@@ -64,3 +64,19 @@ test("search diagnostics sends only the query and displays count and raw tree",a
   assert.match(f.el("status").textContent,/검색어 UIA 값 미확인/);
   assert.match(f.el("status").textContent,/이름 100% 일치 1개 \(ID 1\)/);
 });
+
+test("login diagnostics is read-only and keeps only field metadata",async()=>{
+  // 목적/방법: 로그인 요청 없이 전용 조회만 호출하고 원문·토큰·이미지를 표시하지 않는다.
+  const fields={bounds:[0,0,400,640],fields_verified:true,edits:[
+    {bounds:[80,220,240,30],is_password:false,enabled:true,focusable:true,focused:false},
+    {bounds:[80,250,240,30],is_password:true,enabled:true,focusable:true,focused:true},
+  ]};
+  const f=fixture(()=>({...fields,png:"discard",token:"discard",edits:
+    fields.edits.map(field=>({...field,value:"discard"}))}));
+  await f.el("login").fire("click");assert.equal(f.requests.length,0);
+  f.session("token");await f.el("login").fire("click");
+  assert.deepEqual(f.requests,["/v1/desktop/screenshot?login_fields=true"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),fields);
+  assert.match(f.el("status").textContent,/구분했습니다/);
+  f.el("dialog").close();assert.equal(f.el("json").value,"");
+});

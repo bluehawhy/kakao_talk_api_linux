@@ -152,3 +152,56 @@ class OverlayTests(unittest.TestCase):
         third=first.copy()
         ImageDraw.Draw(third).rectangle((10,133,11,151),fill="black")
         self.assertFalse(overlay.same_frame(first,third,data))
+
+
+    def test_login_diagnostic_classifies_both_fields_without_capturing_or_input(self):
+        # 목적/방법: 공개 진단은 UIA 유형만 반환하고 캡처·OCR·입력을 실행하지 않는다.
+        self.raw = json.dumps({"bounds":[10,20,400,640],"edits":[
+            [70,212,260,32,0,1,1,1], [70,244,260,32,1,1,1,0]
+        ]}).encode()
+        auth=Mock()
+        with patch.object(overlay, "DesktopControl") as desktop:
+            result=overlay.inspect_login(auth)
+        self.assertEqual(result, {"bounds":[10,20,400,640],"fields_verified":True,"edits":[
+            {"bounds":[70,212,260,32],"is_password":False,"enabled":True,"focusable":True,"focused":True},
+            {"bounds":[70,244,260,32],"is_password":True,"enabled":True,"focusable":True,"focused":False}
+        ]})
+        desktop.assert_not_called()
+        self.assertEqual(auth.call_count,2)
+        self.assertEqual(self.run.call_args.args[2],"inspect_login")
+
+    def test_login_diagnostic_never_guesses_unsupported_password_property(self):
+        # 목적/방법: UIA 제공자가 IsPassword를 제공하지 않으면 미확인으로만 표시한다.
+        self.raw=b'{"bounds":[10,20,400,640],"edits":[[70,210,260,32,0,1,1,1],[70,246,260,32,-1,1,1,0]]}'
+        result=overlay.inspect_login(Mock())
+        self.assertFalse(result["fields_verified"])
+        self.assertIsNone(result["edits"][1]["is_password"])
+
+    def test_login_diagnostic_rejects_window_switch_and_private_data(self):
+        # 목적/방법: 조회 중 창 전환을 거부하고 네이티브 결과에 문자열 값을 허용하지 않는다.
+        self.raw=b'{"bounds":[10,20,400,640],"edits":[[70,210,260,32,0,1,1,1,"raw"]]}'
+        with self.assertRaises(ValueError):
+            overlay.inspect_login(Mock())
+        self.raw=b'{"bounds":[10,20,400,640],"edits":[]}'
+        self.identity.side_effect=[self.shell,Shell(11,15,"4","카카오톡",400,640)]
+        with self.assertRaisesRegex(DesktopError,"window_changed"):
+            overlay.inspect_login(Mock())
+
+    def test_login_diagnostic_http_needs_viewer_session_and_never_issues_tickets(self):
+        # 목적/방법: 운영과 같은 HTTP 화면 경로에서 인증·캐시 차단·읽기 전용 동작을 검증한다.
+        client=TestClient(main.app)
+        def authorize(value):
+            if value!="Bearer fixture":
+                raise HTTPException(401,detail={"code":"viewer_session_required"})
+        data={"bounds":[10,20,400,640],"edits":[],"fields_verified":False}
+        with patch.object(main,"authorize_viewer_session",side_effect=authorize), \
+                patch.object(overlay,"inspect_login",return_value=data) as inspect, \
+                patch.object(overlay,"inspect") as image_overlay:
+            path="/v1/desktop/screenshot?login_fields=true"
+            self.assertEqual(client.get(path).status_code,401)
+            inspect.assert_not_called()
+            r=client.get(path,headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.headers["Cache-Control"],"no-store")
+            self.assertEqual(r.json(),data)
+            image_overlay.assert_not_called()

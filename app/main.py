@@ -989,10 +989,27 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
         _chat_scan_lock.release()
 
 
+def inspect_login_accessibility(authorization: str | None = Header(default=None)) -> Response:
+    """Return only authenticated, read-only login Edit metadata."""
+    def authorize():
+        authorize_viewer_session(authorization)
+
+    authorize()
+    try:
+        return JSONResponse(uia_overlay.inspect_login(authorize), headers=NO_STORE)
+    except (DesktopError, ValueError, OSError) as exc:
+        expected = {"accessibility_window_changed", "accessibility_geometry_mismatch"}
+        code = str(exc) if str(exc) in expected else "login_accessibility_unavailable"
+        return JSONResponse({"detail": {"code": code}}, status_code=409, headers=NO_STORE)
+
+
 @app.get("/v1/desktop/screenshot")
 def capture_desktop_screenshot(authorization: str | None = Header(default=None),
-                               bind_window: bool = False, accessibility_overlay: bool = False) -> Response:
-    """Capture the current KakaoTalk virtual desktop without saving it."""
+                               bind_window: bool = False, accessibility_overlay: bool = False,
+                               login_fields: bool = False) -> Response:
+    """Capture the desktop or inspect login field metadata without saving it."""
+    if login_fields:
+        return inspect_login_accessibility(authorization)
     authorize_viewer_session(authorization)
     if accessibility_overlay:
         try:

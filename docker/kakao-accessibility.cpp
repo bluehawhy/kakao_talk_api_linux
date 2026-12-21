@@ -771,9 +771,47 @@ static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
     return {};
 }
 
+// Login diagnosis only. Never read Edit Name, Text, Value or native handles.
+static int inspect_login_fields(const Client &c) {
+    auto edits=c.types(UIA_EditControlTypeId);
+    int n=count(edits.get());
+    if(n<0) return 31;
+    int rows[256][8]={}, size=0;
+    for(int i=0;i<n;i++) {
+        auto e=at(edits.get(),i); RECT r{};
+        if(!e || !c.visible(e.get(),r)) continue;
+        VARIANT v; VariantInit(&v);
+        int password=-1;
+        // Ignore UIA defaults: false is meaningful only when explicitly supplied.
+        if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_IsPasswordPropertyId,TRUE,&v)) &&
+           V_VT(&v)==VT_BOOL) password=V_BOOL(&v)!=VARIANT_FALSE?1:0;
+        VariantClear(&v);
+        BOOL enabled=FALSE, focusable=FALSE, focus=FALSE;
+        e->get_CurrentIsEnabled(&enabled);
+        e->get_CurrentIsKeyboardFocusable(&focusable);
+        e->get_CurrentHasKeyboardFocus(&focus);
+        int row[8]={int(r.left-c.bounds.left),int(r.top-c.bounds.top),
+                    int(r.right-r.left),int(r.bottom-r.top),password,
+                    int(enabled!=FALSE),int(focusable!=FALSE),int(focus!=FALSE)};
+        for(int j=0;j<8;j++) rows[size][j]=row[j];
+        ++size;
+    }
+    if(!c.guard()) return 32;
+    std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"edits\":[",c.bounds.left,c.bounds.top,
+        c.bounds.right-c.bounds.left,c.bounds.bottom-c.bounds.top);
+    for(int i=0;i<size;i++) {
+        std::printf("%s[",i?",":"");
+        for(int j=0;j<8;j++) std::printf("%s%d",j?",":"",rows[i][j]);
+        std::printf("]");
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
+    if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
@@ -841,7 +879,7 @@ int wmain(int argc,wchar_t **argv) {
     bool composer=!wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(!composer && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,composer?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;

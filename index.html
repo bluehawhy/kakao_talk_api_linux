@@ -210,6 +210,7 @@
             <button id="uia-hybrid-send" type="button" disabled>본인 방 메시지 전송 검증</button>
           </div>
           <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
+            <button id="uia-tree-login" type="button" disabled>로그인 입력칸 진단</button>
             <label>검색어 <input id="uia-tree-query" maxlength="32" autocomplete="off" placeholder="검색 결과 개수 확인" disabled></label>
             <button id="uia-tree-search" type="button" disabled>UIA 검색 개수</button></div>
         </section>
@@ -873,29 +874,42 @@
     (() => {
       const el = id => document.getElementById("uia-tree-" + id);
       const button = el("button"), dialog = el("dialog"), output = el("json"),
-            copy = el("copy"), state = el("status"), query = el("query"), search = el("search");
+            copy = el("copy"), state = el("status"), query = el("query"), search = el("search"), loginFields = el("login");
       let generation = 0, busy = false;
       // Never retain a previous session's diagnostics, including a late response.
       const reset = () => {
         generation++; busy = false; output.value = ""; copy.disabled = true;
         state.textContent = ""; button.disabled = search.disabled = query.disabled = !token;
+        if (loginFields) loginFields.disabled = !token;
       };
       const close = () => { if (dialog.open) dialog.close(); reset(); query.value = ""; };
       window.addEventListener("kakao-chat-session", close);
       window.addEventListener("pagehide", close);
       screenRefreshButton.addEventListener("click", close);
       dialog.addEventListener("close", () => { if (!dialog.open) reset(); });
-      const inspect = async (searchQuery) => {
+      const inspect = async (searchQuery, loginOnly = false) => {
         if (!token || busy) return;
         reset();
         const run = generation, session = token;
         busy = true; button.disabled = search.disabled = true;
+        if (loginFields) loginFields.disabled = true;
         dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : "현재 UIA 트리를 읽는 중…";
         try {
           const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
-            await api("/v1/desktop/screenshot?accessibility_overlay=true");
+            await api(loginOnly ? "/v1/desktop/screenshot?login_fields=true" : "/v1/desktop/screenshot?accessibility_overlay=true");
           const data = searchQuery ? result.tree : result;
           if (run !== generation || session !== token || !dialog.open) return;
+          if (loginOnly) {
+            if (!Array.isArray(data.bounds) || !Array.isArray(data.edits) ||
+                typeof data.fields_verified !== "boolean") throw new Error("invalid_login_metadata");
+            const edits = data.edits.map(({bounds, is_password, enabled, focusable, focused}) =>
+              ({bounds, is_password, enabled, focusable, focused}));
+            output.value = JSON.stringify({bounds:data.bounds, fields_verified:data.fields_verified, edits}, null, 2);
+            copy.disabled = false;
+            state.textContent = data.fields_verified ? "일반 입력칸과 비밀번호 입력칸을 구분했습니다." :
+              "유형을 확정할 수 없습니다. 입력이나 로그인은 실행하지 않았습니다.";
+            return;
+          }
           if (!Array.isArray(data.bounds) || !Number.isInteger(data.total) ||
               !Array.isArray(data.rows)) throw new Error("invalid_overlay");
           // Keep every numeric row and its ordering intact; do not export screenshots
@@ -916,10 +930,11 @@
           if (/expired|session/i.test(error.code || error.message)) expireSession();
           else state.textContent = "UIA 트리를 읽지 못했습니다: " + (error.code || "accessibility_snapshot_unavailable");
         } finally {
-          if (run === generation) { busy = false; button.disabled = search.disabled = !token; }
+          if (run === generation) { busy = false; button.disabled = search.disabled = !token; if (loginFields) loginFields.disabled = !token; }
         }
       };
       button.addEventListener("click", () => inspect(null));
+      loginFields?.addEventListener("click", () => inspect(null, true));
       search.addEventListener("click", () => { if (query.value.trim()) return inspect(query.value); });
       copy.addEventListener("click", async () => {
         if (!token || !dialog.open || !output.value) return;
