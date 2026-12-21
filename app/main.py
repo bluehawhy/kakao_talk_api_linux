@@ -41,7 +41,7 @@ from app.self_test_control import SelfChatCheck
 from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
-from app import window_maximize
+from app import bubble_preview, window_maximize
 from app.hybrid_review import HybridReview
 from app.hybrid_room import candidate_result_rows
 from app.settings import InvalidSettings, load_settings, update_desktop
@@ -1435,6 +1435,26 @@ class ChatStepRequest(BaseModel):
     request_id: UUID4 | None = None
     uia_only: StrictBool = False
     confirm_read: StrictBool = False
+
+
+@app.get("/v1/desktop/chat-send/bubble-preview")
+def preview_visible_chat_bubbles(authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        data=bubble_preview.capture(_web_chat_send.hybrid,auth)
+        return Response(data,media_type="image/png",headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        code=(exc.code if isinstance(exc,(NamedChatError,RoomTargetError,message_history.HistoryError))
+              else str(exc))
+        allowed={"history_region_unverified","history_region_ambiguous","hybrid_window_unverified",
+                 "hybrid_composer_unverified","hybrid_frame_changed","bubble_preview_window_changed",
+                 "bubble_preview_too_large","not_a_chat_window"}
+        if code not in allowed:
+            code="bubble_preview_unavailable"
+        print("KAKAO_BUBBLE_PREVIEW blocked",code,flush=True)
+        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
 
 
 @app.post("/v1/desktop/chat-send/maximize-active")

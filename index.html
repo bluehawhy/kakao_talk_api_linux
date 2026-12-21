@@ -169,6 +169,7 @@
             <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
             <button id="screen-refresh-button" type="button" disabled>새로고침</button>
             <button id="kakao-window-maximize" type="button" disabled>카카오톡 창 최대화</button>
+            <button id="bubble-preview-open" type="button" disabled>말풍선 보기</button>
             <button id="fullscreen" type="button">전체화면</button>
           </div>
           <p id="kakao-window-maximize-status" class="row-status" role="status" aria-live="polite"></p>
@@ -283,6 +284,15 @@
     <dialog id="screen-capture-dialog" class="capture-dialog" aria-label="카카오톡 화면 캡처">
       <form method="dialog"><strong>카카오톡 화면 캡처</strong><button type="submit">닫기</button></form>
       <img id="screen-capture-image" alt="현재 카카오톡 가상 화면">
+    </dialog>
+    <dialog id="bubble-preview-dialog" class="capture-dialog" aria-labelledby="bubble-preview-title" aria-describedby="bubble-preview-help">
+      <form method="dialog"><strong id="bubble-preview-title">말풍선 보기</strong>
+        <div class="controls"><button id="bubble-preview-refresh" type="button" disabled>다시 보기</button>
+        <button type="submit" autofocus>닫기</button></div>
+      </form>
+      <p id="bubble-preview-help">이미 열려 있는 채팅창에서 화면에 보이는 말풍선 영역만 보여줘요. 채팅을 열거나 OCR·저장·전송하지 않아요.</p>
+      <p id="bubble-preview-status" role="status" aria-live="polite"></p>
+      <img id="bubble-preview-image" hidden alt="현재 채팅창의 말풍선 영역" style="width:min(100%,1000px);height:auto;margin:auto">
     </dialog>
     <dialog id="uia-inspect-dialog" class="capture-dialog" aria-labelledby="uia-inspect-title">
       <form method="dialog"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
@@ -789,6 +799,62 @@
       lastViewerRefresh = Date.now();
       connectViewer({refresh: true});
     });
+    (() => {
+      const el=id=>document.getElementById("bubble-preview-"+id);
+      const button=el("open"), dialog=el("dialog"), refresh=el("refresh"), preview=el("image"), state=el("status");
+      let revision=0, url=null, pending=null;
+      const forget=()=>{
+        revision++;
+        if(pending)pending.abort();
+        pending=null;
+        if(url)URL.revokeObjectURL(url);
+        url=null;preview.hidden=true;preview.removeAttribute("src");
+      };
+      const sync=()=>{
+        button.disabled=!token||!!pending;
+        refresh.disabled=!token||!!pending;
+      };
+      const reset=()=>{forget();state.textContent="";sync();};
+      dialog.addEventListener("close",()=>{if(!dialog.open)reset();});
+      window.addEventListener("kakao-chat-session",()=>{if(dialog.open)dialog.close();reset();});
+      window.addEventListener("pagehide",reset);
+      const show=async ()=>{
+        if(!token||pending)return;
+        if(!dialog.open)dialog.showModal();
+        forget();const running=revision, session=token;
+        pending=new AbortController();sync();
+        state.textContent="열린 채팅창의 말풍선 영역을 확인하는 중…";
+        try{
+          const response=await fetch(apiBase+"/v1/desktop/chat-send/bubble-preview",{
+            headers:{Authorization:"Bearer "+session},cache:"no-store",signal:pending.signal
+          });
+          if(!response.ok){
+            const raw=await response.json().catch(()=>({}));
+            if(running!==revision||session!==token)return;
+            if(response.status===401){expireSession();return;}
+            throw Object.assign(new Error("bubble_preview_failed"),{code:raw.detail?.code});
+          }
+          if(!/^image\/png(?:;|$)/i.test(response.headers.get("Content-Type")||""))throw new Error("invalid_image");
+          const blob=await response.blob();
+          if(running!==revision||session!==token||!dialog.open)return;
+          url=URL.createObjectURL(blob);preview.src=url;preview.hidden=false;
+          state.textContent="현재 보이는 말풍선 영역이에요.";
+        }catch(error){
+          if(running!==revision||session!==token)return;
+          state.textContent=({
+            not_a_chat_window:"먼저 별도의 카카오톡 채팅창을 열어 주세요.",
+            hybrid_window_unverified:"채팅창이 바뀌었거나 앞에 있지 않아요. 대화창을 확인해 주세요.",
+            hybrid_composer_unverified:"말풍선과 입력칸을 구분하지 못해 전체 화면은 대신 표시하지 않았어요.",
+            history_region_unverified:"말풍선 영역을 확정하지 못했어요.",
+            history_region_ambiguous:"말풍선 영역을 하나로 특정하지 못했어요.",
+            bubble_preview_window_changed:"확인 중 창의 위치나 크기가 바뀌었어요. 다시 보기로 확인해 주세요."
+          })[error.code]||"말풍선 미리보기를 열지 못했어요.";
+        }finally{if(running===revision){pending=null;sync();}}
+      };
+      button.addEventListener("click",show);
+      refresh.addEventListener("click",show);
+      sync();
+    })();
     (() => {
       const button=document.getElementById("kakao-window-maximize");
       const result=document.getElementById("kakao-window-maximize-status");
