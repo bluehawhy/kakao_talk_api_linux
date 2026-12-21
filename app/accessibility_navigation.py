@@ -48,7 +48,7 @@ def _header_rows(data):
 
 
 def _header(data):
-    return bool(_header_rows(data))
+    return bool(_header_rows(data)) or data.get("_verified_visual_chat") is True
 
 
 def visually_chat(data):
@@ -74,7 +74,7 @@ def _refresh_logical_chat(data,shell,authorize,control,*,observer=None):
     # Repaint once, never click the tab a second time and never assume success.
     if not _header(data):
         return data,False
-    if visually_chat(data):
+    if data.get("_verified_visual_chat") is True or visually_chat(data):
         return data,True
     print("KAKAO_UIA_NAVIGATION repaint: logical_chat_render_mismatch",flush=True)
     authorize()

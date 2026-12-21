@@ -250,22 +250,32 @@ class HybridRoom:
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
     def _prepare_search_once(self,shell,name,*,authorize,strict=False):
+        def snapshot():
+            data=self._observe(authorize,name)
+            # Wine sometimes omits the Chats heading element on a maximized
+            # pane. Verify only the public heading in the just-captured frame.
+            # No click point, room name or query is inferred from this proof.
+            if not strict and data["bounds"][2]>=720 and not nav._header(data) and nav.visually_chat(data):
+                data={**data,"_verified_visual_chat":True}
+                print("KAKAO_HYBRID chats_heading_verified_in_frame",flush=True)
+            return data
+
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
             self.native.activate(shell)
-            data=self._observe(authorize,name)
+            data=snapshot()
             self._guard_shell(shell,data)
         with phase(Phase.UIA_TAB):
             if not nav._header(data):
                 r=nav.target(data,"chat_tab")
                 self._click_main(shell,data,r,authorize)
                 time.sleep(.5)
-                data=self._observe(authorize,name)
+                data=snapshot()
             if strict:
                 rendered=nav._header(data)
             else:
                 data,rendered=nav._refresh_logical_chat(data,shell,authorize,self.desktop,
-                    observer=lambda:self._observe(authorize,name))
+                    observer=snapshot)
             if not rendered or not nav._header(data):
                 print("KAKAO_HYBRID search_blocked header",len(nav._header_rows(data)),rendered,flush=True)
                 _reject("hybrid_chat_header_unverified")
@@ -293,11 +303,11 @@ class HybridRoom:
                     else:
                         self._click_main(shell,data,button,authorize)
                 time.sleep(.45)
-                data=self._observe(authorize,name)
+                data=snapshot()
             if not nav._search_edit(data):
                 authorize()
                 AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-                data=self._observe(authorize,name)
+                data=snapshot()
             if not nav._header(data) or not nav._search_edit(data):
                 print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)
                 _reject("strict_uia_search_unverified" if strict else "hybrid_search_field_unverified")
@@ -320,7 +330,7 @@ class HybridRoom:
                     pass  # A fixed OCR check follows; never retype.
             authorize()
             AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-            data=self._observe(authorize,name)
+            data=snapshot()
             if not nav._header(data) or not nav._search_edit(data):
                 _reject("hybrid_control_unverified")
             self._guard_shell(shell,data)

@@ -337,3 +337,20 @@ class HybridRoomTests(unittest.TestCase):
             with self.assertRaisesRegex(NamedChatError,"hybrid_window_geometry_changed"):
                 room._click_composer(focus,data,row,img,Mock())
             run.assert_not_called();control.click.assert_not_called();control.press.assert_not_called()
+
+    def test_maximized_public_heading_can_verify_chats_without_clicking_tab(self):
+        shell=h.Shell(10,20,"5","카카오톡",1280,800)
+        control=Mock()
+        native=Mock()
+        room=h.HybridRoom(desktop=control,native=native)
+        edit=[1,124,95,1050,25,50004,1,1,0,0,48|16384]
+        frame={"bounds":[0,0,1280,800],"rows":[edit]}
+        with patch.object(room,"_observe",return_value=frame), \
+             patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
+             patch.object(h.nav,"visually_chat",return_value=True), \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+             patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+            _,data,verified=room._prepare_search_once(shell,"합성방",authorize=Mock())
+        self.assertTrue(data["_verified_visual_chat"])
+        self.assertTrue(verified)
+        self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
