@@ -201,7 +201,9 @@ class HybridRoom:
         actual,path=_pointer_path()
         self._guard_shell(shell,data)
         if actual!=point or shell.id not in path:
-            print("KAKAO_HYBRID geometry_rejected pointer_owner",flush=True)
+            print("KAKAO_HYBRID geometry_rejected pointer_owner",
+                  "role",row[5],"expected_point",point,"actual_point",actual,
+                  "owner_present",shell.id in path,flush=True)
             _reject("hybrid_control_unverified")
         return point
 
@@ -352,19 +354,18 @@ class HybridRoom:
             # The exact owned UIA Edit is sufficient to replace the old query.
             # No OCR of a pale placeholder is required. Never do this in a room.
             if not nav._search_edit(data):
-                if strict:
-                    # The toolbar button can be unnamed and shift when the
-                    # chat pane changes width. The documented search shortcut
-                    # only runs in the already verified native Chats window.
+                if strict or data["bounds"][2]>=720:
+                    # On a wide Wine window the toolbar button may have a
+                    # different root under its center. Use the existing native
+                    # keyboard action only on the freshly verified Chats client.
                     authorize()
                     self._guard_shell(shell,data)
                     self.native.shortcut(shell)
+                    print("KAKAO_HYBRID search_shortcut verified_chat_window",flush=True)
                 else:
                     try:
                         button=nav.target(data,"search_button")
                     except nav.NavigationError:
-                        # The toolbar shifts with the window width. Use the
-                        # verified Chats shortcut, not guessed pixel locations.
                         self._guard_shell(shell,data)
                         self.native.shortcut(shell)
                         print("KAKAO_HYBRID search_shortcut toolbar_unverified",flush=True)

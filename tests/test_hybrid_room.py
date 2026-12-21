@@ -435,6 +435,7 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_observe",side_effect=[initial,chats,after,typed]), \
              patch.object(room,"_guard_shell"),patch.object(room,"_click_main",side_effect=click), \
              patch.object(h.nav,"visually_chat",side_effect=lambda data,**kw:bool(data.get("_test_chats"))), \
+             patch.object(h.nav,"_search_group",side_effect=AssertionError("wide toolbar must not be clicked")), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
              patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
             _,_,verified=room._prepare_search_once(shell,"합성방",authorize=Mock())
