@@ -1,6 +1,7 @@
 """Maximize only a verified foreground Kakao window via Openbox's EWMH API."""
 from dataclasses import dataclass
 import time
+import re
 
 from app.closed_room_target import ClosedRoomError, shell_identity
 from app.desktop_control import DesktopError, _run, desktop_transaction
@@ -84,22 +85,89 @@ def _window_axes(xid):
     return frozenset(a for a in ("vert", "horz") if "_NET_WM_STATE_MAXIMIZED_" + a.upper() in atoms)
 
 
+def _integers(raw, name):
+    prefix, sep, value = raw.partition("=")
+    if not sep or prefix.strip() != name:
+        return ()
+    try:
+        return tuple(int(part.strip()) for part in value.split(","))
+    except ValueError:
+        return ()
+
+
+def _covers_workarea(xid):
+    """Return True/False for a measured frame, or None if geometry is unavailable."""
+    # The project runs one Xvfb screen. EWMH workarea accounts for desktop panels.
+    root = _run("xprop", "-root", "-notype", "_NET_CURRENT_DESKTOP", "_NET_WORKAREA",
+                timeout=1.5).decode("ascii", errors="replace").splitlines()
+    props = {line.partition("=")[0].strip(): line for line in root}
+    current = _integers(props.get("_NET_CURRENT_DESKTOP", ""), "_NET_CURRENT_DESKTOP")
+    all_areas = _integers(props.get("_NET_WORKAREA", ""), "_NET_WORKAREA")
+    if len(current) != 1 or not 0 <= current[0] < len(all_areas) // 4 or len(all_areas) % 4:
+        return None
+    offset = current[0] * 4
+    ax, ay, aw, ah = all_areas[offset:offset + 4]
+    if aw < 100 or ah < 100:
+        return None
+    info = _run("env", "LC_ALL=C", "xwininfo", "-id", hex(xid), timeout=1.5).decode("ascii", errors="replace")
+    fields = dict(re.findall(r"^\s*(Absolute upper-left X|Absolute upper-left Y|Width|Height):\s*(-?\d+)\s*$", info, re.M))
+    if len(fields) != 4 or not re.search(r"^\s*Map State:\s*IsViewable\s*$", info, re.M):
+        return None
+    x, y, w, h = (int(fields[key]) for key in ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height"))
+    if w <= 0 or h <= 0:
+        return None
+    extents = _run("xprop", "-notype", "-id", hex(xid), "_NET_FRAME_EXTENTS",
+                   timeout=1.5).decode("ascii", errors="replace")
+    frame = _integers(extents.strip(), "_NET_FRAME_EXTENTS")
+    if len(frame) == 4 and all(0 <= n <= 150 for n in frame):
+        left, right, top, bottom = frame
+    else:
+        left = right = top = bottom = 0
+    outer = (x - left, y - top, x + w + right, y + h + bottom)
+    area = (ax, ay, ax + aw, ay + ah)
+    # Exactly matching all four edges (within a small rounding margin) is
+    # required; width alone, area percentage or a half-tiled window isn't enough.
+    return all(abs(edge - expected) <= 3 for edge, expected in zip(outer, area))
+
+
+def _effective_axes(xid):
+    try:
+        axes = _window_axes(xid)
+    except (NamedChatError, DesktopError, OSError):
+        axes = None
+    if axes is not None and len(axes) == 2:
+        return axes, "window_manager"
+    try:
+        covers = _covers_workarea(xid)
+    except (DesktopError, OSError):
+        covers = None
+    if covers is True:
+        return frozenset({"vert", "horz"}), "window_geometry"
+    if axes is not None:
+        return axes, "window_manager"
+    if covers is False:
+        return frozenset(), "window_geometry"
+    raise NamedChatError("window_state_unverified")
+
+
 def display_mode(approve, action=None):
     """Read or set the foreground Kakao window's real two-axis maximize state."""
     with desktop_transaction(timeout=5):
         approve()
         target = foreground_kakao()
+        logged_geometry = False
 
         def observe():
+            nonlocal logged_geometry
             approve()
             if foreground_kakao() != target:
                 raise NamedChatError("maximize_target_changed")
-            try:
-                axes = _window_axes(target.xid)
-            except (DesktopError, OSError):
-                raise NamedChatError("window_state_unverified") from None
+            axes, evidence = _effective_axes(target.xid)
             if foreground_kakao() != target:
                 raise NamedChatError("maximize_target_changed")
+            if evidence == "window_geometry" and len(axes) == 2 and not logged_geometry:
+                print("KAKAO_WINDOW_MODE verified_by_workarea", flush=True)
+                logged_geometry = True
             return axes
 
         def result(state, axes, reason=None):

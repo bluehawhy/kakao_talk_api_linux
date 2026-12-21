@@ -84,6 +84,7 @@ class DisplayModeTests(unittest.TestCase):
         self.active = self.enterContext(patch.object(wm, "foreground_kakao", return_value=self.target))
         self.run = self.enterContext(patch.object(wm, "_run"))
         self.axes = self.enterContext(patch.object(wm, "_window_axes"))
+        self.geometry = self.enterContext(patch.object(wm, "_covers_workarea", return_value=None))
         self.enterContext(patch.object(wm.time, "sleep"))
 
     def test_observation_and_existing_desired_state_do_not_resize(self):
@@ -134,3 +135,48 @@ class DisplayModeTests(unittest.TestCase):
             self.assertEqual(client.post(current,json={"action":"open","name":"이름"},headers=headers).status_code,200)
             self.assertEqual(open_name.call_args.args[0],"이름")
             self.assertEqual(client.post(current,json={"action":"read","name":"이름","request_id":"a7ce1884-351b-45ba-a884-d28668e7542f"},headers=headers).status_code,422)
+
+
+    def test_already_maximized_visual_frame_needs_no_new_command(self):
+        self.axes.return_value = frozenset()
+        self.geometry.return_value = True
+        self.assertEqual(wm.display_mode(self.auth, "maximize"), {"state":"unchanged","mode":"maximized"})
+        self.run.assert_not_called()
+
+    def test_resize_catches_geometry_before_window_manager_atoms(self):
+        self.axes.return_value = frozenset({"vert"})
+        self.geometry.side_effect = [False, True]
+        self.assertEqual(wm.display_mode(self.auth, "maximize"), {"state":"changed","mode":"maximized"})
+        self.run.assert_called_once_with("wmctrl","-i","-r","0x11","-b",
+            "add,maximized_vert,maximized_horz",timeout=2)
+
+    def test_restore_is_not_confirmed_while_frame_still_fills_workarea(self):
+        self.axes.return_value = frozenset()
+        self.geometry.return_value = True
+        self.assertEqual(wm.display_mode(self.auth, "restore"), {
+            "state":"blocked","mode":"maximized","reason":"window_restore_not_applied"})
+        self.geometry.side_effect = [True, False]
+        self.assertEqual(wm.display_mode(self.auth, "restore"), {"state":"changed","mode":"normal"})
+
+
+class WorkareaGeometryTests(unittest.TestCase):
+    root = b"_NET_CURRENT_DESKTOP = 1\n_NET_WORKAREA = 0, 0, 1280, 800, 5, 30, 1260, 760\n"
+    frame = b"_NET_FRAME_EXTENTS = 2, 2, 24, 3\n"
+
+    def _covers(self, *, x=7, y=54, width=1256, height=733, visible=True, root=None):
+        window = (f"  Absolute upper-left X: {x}\n  Absolute upper-left Y: {y}\n"
+                  f"  Width: {width}\n  Height: {height}\n"
+                  f"  Map State: {'IsViewable' if visible else 'IsUnMapped'}\n").encode()
+        with patch.object(wm, "_run", side_effect=[root or self.root, window, self.frame]):
+            return wm._covers_workarea(17)
+
+    def test_measures_frame_and_actual_active_workarea(self):
+        self.assertIs(self._covers(), True)
+        self.assertIs(self._covers(x=10), True)  # minor frame rounding
+        self.assertIs(self._covers(x=12), False)
+
+    def test_rejects_half_tile_offscreen_or_unmapped_windows(self):
+        self.assertIs(self._covers(width=600), False)
+        self.assertIs(self._covers(x=-350), False)
+        self.assertIsNone(self._covers(visible=False))
+        self.assertIsNone(self._covers(root=b"unexpected"))
