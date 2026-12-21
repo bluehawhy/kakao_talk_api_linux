@@ -546,20 +546,29 @@ class HybridRoom:
             point=self._main_target(shell,data,row,authorize,result=True)
             print("KAKAO_HYBRID result_selection_point",row[1:5],point,
                   "title_probe",_result_title_owned(row),flush=True)
-            self.desktop.click(*point)
-            time.sleep(.065)
-            try:
-                # Recheck only after first click. If it already opened the
-                # exact room, do not click twice into the new window.
+            if _result_title_owned(row):
+                # A search result opens via a double-click. On this freshly
+                # verified title point, issue one native double-click gesture;
+                # Wine can briefly move/reparent the row after the first click.
+                # No later click is attempted, even if window verification fails.
                 self._guard_shell(shell,data)
-            except ClosedRoomError:
-                pass
+                self.desktop.click(*point,count=2)
             else:
-                actual,path=_pointer_path()
-                if actual!=point or shell.id not in path:
-                    _reject("hybrid_control_unverified")
-                self._guard_shell(shell,data)
                 self.desktop.click(*point)
+                time.sleep(.065)
+                try:
+                    # Recheck only after first click. If it already opened the
+                    # exact room, do not click twice into the new window.
+                    self._guard_shell(shell,data)
+                except ClosedRoomError:
+                    pass
+                else:
+                    actual,path=_pointer_path()
+                    if actual==point and shell.id in path:
+                        self._guard_shell(shell,data)
+                        self.desktop.click(*point)
+                    # If the point disappeared, only observe the resulting
+                    # foreground instead of rejecting a possibly open room.
         with phase(Phase.VERIFY_NEW_WINDOW):
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:

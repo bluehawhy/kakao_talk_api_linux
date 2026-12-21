@@ -121,6 +121,22 @@ class HybridRoomTests(unittest.TestCase):
                 room._main_target(shell,data,target,Mock(),result=True)
         room.desktop.click.assert_not_called()
 
+    def test_title_result_one_double_click_then_exact_new_window(self):
+        # 목적/방법: 소유된 제목 좌표에 더블클릭 한 번만 하고, 같은 Kakao PID의 정확한 새 창을 확인한다.
+        shell=Shell(42,9,"10","카카오톡",1280,800)
+        focus=Focus(85,85,"합성방",9,"10")
+        target=[20,82,114,1184,70,50007,0,1,5,0,8192|524288]
+        data={"bounds":[0,0,1280,800],"rows":[target]}
+        control=Mock()
+        room=h.HybridRoom(desktop=control,native=Mock())
+        with patch.object(h,"_unique_candidate",side_effect=h.RoomTargetError("room_not_found")), \
+             patch.object(h,"verified_new_foreground",return_value=focus) as verify, \
+             patch.object(room,"_main_target",return_value=(163,136)),patch.object(room,"_guard_shell"), \
+             patch.object(room,"_guard_room"):
+            self.assertEqual(room.select_open(shell,data,target,"합성방",authorize=Mock()),focus)
+        control.click.assert_called_once_with(163,136,count=2)
+        verify.assert_called_once_with("합성방")
+
     def test_strict_room_requires_exact_accessible_name_without_ocr(self):
         # 목적: 접근성 전용 경로에선 이름 미확인 행을 OCR로 보완하지 않는다.
         # 방법: 구조 요소만 있고 정확한 Name이 없는 후보를 제공.
