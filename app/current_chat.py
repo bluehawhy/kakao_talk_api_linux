@@ -13,6 +13,7 @@ from app.internal_draft import DraftRejected, current_focus
 from app.internal_self_test import read_focused_draft
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
+from app.room_send_button import RoomSendButton
 from app.web_steps import ChatSteps
 from app.visual_composer import VisualComposer, VisualDraft, _digest
 
@@ -33,6 +34,7 @@ class CurrentChat:
         self.service = service
         self.hybrid = service.hybrid
         self.visual = VisualComposer(self.hybrid)
+        self.send_button = RoomSendButton(self.hybrid)
         # Per exact native room/window identity. A None entry means a web
         # paste or dispatch was attempted but there is no consumable proof.
         # Never treat that draft as a manually composed native draft.
@@ -190,6 +192,7 @@ class CurrentChat:
                     focused.get("native_geometry") != data.get("native_geometry") or
                     not _same_pixels(image, live_image)):
                 raise NamedChatError("current_draft_unverified")
+            plan=None
             if isinstance(proof,NativeDraft):
                 # Kakao/Wine can expose only a nonempty flag for an otherwise
                 # valid Edit. Confirm the exact requested text, not that flag,
@@ -206,12 +209,13 @@ class CurrentChat:
                 latest=_crop(h.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
                 if not _same_pixels(image,latest):
                     raise NamedChatError("hybrid_frame_changed")
+                plan=self.send_button.plan(focus,data,row,authorize)
             fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
             ledger.begin(request_id, fingerprint)
             ledger.change(request_id, "prepared", "dispatching")
             if isinstance(proof,NativeDraft):
                 self._drafts[focus] = None
-            key_attempted=False
+            action_attempted=False
             try:
                 if isinstance(proof,NativeDraft) and time.monotonic()>=proof.expires:
                     raise NamedChatError("current_draft_unverified")
@@ -220,17 +224,23 @@ class CurrentChat:
                 if not _same_pixels(image, latest):
                     raise NamedChatError("hybrid_frame_changed")
                 h._guard_composer_geometry(focus, data, authorize)
-                if method=="uia_focus":
-                    h._native_composer_focus(focus,data,row,authorize)
+                if plan is not None:
+                    # The helper rechecks the exact composer and button in
+                    # the same room. Never fall back to Return after trying.
+                    action_attempted=True
+                    self.send_button.dispatch(focus,data,row,plan,authorize)
                 else:
-                    h._guard_composer_pointer(focus,data,row)
-                key_attempted=True
-                print("KAKAO_CURRENT_SEND return_attempt",flush=True)
-                h.desktop.press("Return")
+                    if method=="uia_focus":
+                        h._native_composer_focus(focus,data,row,authorize)
+                    else:
+                        h._guard_composer_pointer(focus,data,row)
+                    action_attempted=True
+                    print("KAKAO_CURRENT_SEND return_attempt",flush=True)
+                    h.desktop.press("Return")
+                    print("KAKAO_CURRENT_SEND return_dispatched",flush=True)
             except (NamedChatError, DesktopError, OSError, ValueError):
-                print("KAKAO_CURRENT_SEND", "return_unconfirmed" if key_attempted else "pre_key_blocked",flush=True)
+                print("KAKAO_CURRENT_SEND", "action_unconfirmed" if action_attempted else "pre_action_blocked",flush=True)
                 ledger.change(request_id, "dispatching", "dispatch_unknown")
                 return {"state": "dispatch_unknown", "delivery_verified": False}
-            print("KAKAO_CURRENT_SEND return_dispatched",flush=True)
             ledger.change(request_id, "dispatching", "dispatched_unconfirmed")
             return {"state": "dispatched_unconfirmed", "delivery_verified": False}

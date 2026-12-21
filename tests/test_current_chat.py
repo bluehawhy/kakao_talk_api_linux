@@ -25,6 +25,7 @@ class CurrentChatTests(TestCase):
         self.h._snapshot_room.return_value = self.data, self.row, self.image
         self.h.desktop.screenshot_png.return_value = b"test"
         self.current = CurrentChat(self.service)
+        self.current.send_button=Mock()
         self.maximize=self.enterContext(patch.object(window_maximize,"ensure_for_work"))
         for name, args in [("desktop_transaction", {"return_value": nullcontext()}),
                            ("current_focus", {"return_value": self.focus}),
@@ -166,29 +167,31 @@ class CurrentChatTests(TestCase):
                 "state":"dispatched_unconfirmed","delivery_verified":False})
             with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
                 self.current.send("id4",self.auth,viewer="A")
-        self.h.desktop.press.assert_called_once_with("Return")
+        self.h.desktop.press.assert_not_called()
+        self.current.send_button.dispatch.assert_called_once()
         self.h.paste.assert_called_once()
 
 
     def test_native_focus_approved_instead_of_unowned_pointer_for_bound_web_draft(self):
         # 목적/방법: 교차 검증된 Edit 직접 포커스는 실제 커서 없이도 확인할
-        # 수 있다. 원문 일치, 동일 세션, 재확인 후 Return 한 번만 허용.
+        # 수 있다. 원문 일치, 동일 세션, 재확인 후 전송 버튼만 한 번 허용.
         self.current.draft("합성 초안",self.auth,viewer="A")
         self.h._click_composer.return_value="uia_focus"
         self.row[10]=48  # provider omits Value; an exact web digest is still required.
         with patch("app.current_chat.read_focused_draft",return_value="합성 초안"):
             self.assertEqual(self.current.send("id",self.auth,viewer="A"),{
                 "state":"dispatched_unconfirmed","delivery_verified":False})
-        self.assertEqual(self.h._native_composer_focus.call_count,2)
+        self.h._native_composer_focus.assert_called_once()
         self.h._guard_composer_pointer.assert_not_called()
-        self.h.desktop.press.assert_called_once_with("Return")
+        self.h.desktop.press.assert_not_called()
+        self.current.send_button.dispatch.assert_called_once()
 
     def test_focus_lost_between_recheck_and_dispatch_never_sends(self):
         # 목적/방법: 복사 후 마지막 네이티브 포커스 확인을 실패시킨다.
         # 발송 결과를 확인불가로 남기고 새 ID에도 발송하지 않는다.
         self.current.draft("합성 초안",self.auth,viewer="A")
         self.h._click_composer.return_value="uia_focus"
-        self.h._native_composer_focus.side_effect=[None,NamedChatError("hybrid_composer_unverified")]
+        self.current.send_button.dispatch.side_effect=NamedChatError("current_send_button_unverified")
         with patch("app.current_chat.read_focused_draft",return_value="합성 초안"):
             self.assertEqual(self.current.send("id1",self.auth,viewer="A"),{
                 "state":"dispatch_unknown","delivery_verified":False})
