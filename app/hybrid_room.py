@@ -737,19 +737,7 @@ class HybridRoom:
                     # still describe this same Edit after clipboard staging
                     # and after select-all. A lost proof cannot lead to paste.
                     print("KAKAO_HYBRID search_transport clipboard_owned_caret",flush=True)
-                    stage="activation"
                     try:
-                        # A native caret identifies the exact field, but does
-                        # not establish that Wine's search widget will consume
-                        # X key events after a shortcut. Use the existing owned
-                        # search path's verified click once to activate it.
-                        self._click_main(shell,checked,edit,authorize)
-                        stage="post_click_focus"
-                        active,current,_=focused_search(require_caret=True)
-                        if not strong_caret_edit(active,current):
-                            _reject("search_text_unverified")
-                        print("KAKAO_HYBRID search_transport clipboard_activation_checked",flush=True)
-                        stage="clipboard"
                         with temporary_clipboard(name.encode("utf-8")):
                             staged,current,_=focused_search(require_caret=True)
                             if not strong_caret_edit(staged,current):
@@ -766,9 +754,9 @@ class HybridRoom:
                             time.sleep(.75)
                         print("KAKAO_HYBRID search_transport clipboard_settled",flush=True)
                     except (NamedChatError,DesktopError):
-                        # A click or key may already have taken effect. Do
-                        # not switch transports or replay any physical action.
-                        print("KAKAO_HYBRID search_transport clipboard_not_verified",stage,flush=True)
+                        # Do not switch to native input or retry a physical
+                        # action after selection/paste may have started.
+                        print("KAKAO_HYBRID search_transport clipboard_not_verified",flush=True)
                         _reject("search_text_unverified")
                     exact=False  # A successful key call is not value proof.
                 else:
