@@ -539,12 +539,31 @@ class HybridRoom:
             if exc.kind=="exit" and exc.returncode in {92,93}:
                 return None
             _reject("search_text_unverified")
-        outcome=receipt.strip()
-        if outcome not in {b"search_input_exact",b"search_input_unconfirmed"}:
+        parts=receipt.split()
+        outcome=parts[0] if parts else b""
+        role=int(parts[-1]) if len(parts)==3 and parts[-1].isdigit() and len(parts[-1])<=5 else -1
+        if len(parts)==3 and outcome==b"search_prekey_focus":
+            role=int(parts[1]) if parts[1].isdigit() and len(parts[1])<=5 else -1
+            reason=parts[2]
+            allowed={b"role_unavailable",b"concrete_owner_conflict",b"distinct_edit",
+                     b"edit_alias_not_focused_or_writable",b"edit_alias_owner_unverified",
+                     b"unrelated_role",b"wrapper_owner_unverified",b"wrapper_rect_mismatch"}
+            if (role==0 or 50000<=role<=50100) and reason in allowed:
+                print("KAKAO_HYBRID native_search_replacement prekey_focus",
+                      "role",role,reason.decode("ascii"),flush=True)
+                if reason not in {b"concrete_owner_conflict",b"edit_alias_not_focused_or_writable"}:
+                    return None
+                _reject("search_text_unverified")
+        success={b"search_input_exact",b"search_input_unconfirmed"}
+        methods={b"win32_caret",b"uia_exact",b"uia_edit_alias",b"uia_ancestor",b"uia_native_root_wrapper"}
+        detailed=(len(parts)==3 and parts[1] in methods and (role==0 or 50000<=role<=50100))
+        if outcome not in success or (len(parts)!=1 and not detailed):
             print("KAKAO_HYBRID native_search_replacement invalid_receipt",flush=True)
             _reject("search_text_unverified")
         print("KAKAO_HYBRID native_search_replacement",
-              "exact" if outcome==b"search_input_exact" else "value_unconfirmed",flush=True)
+              "exact" if outcome==b"search_input_exact" else "value_unconfirmed",
+              parts[1].decode("ascii") if detailed else "legacy",
+              "role",role if detailed else 0,flush=True)
         return outcome==b"search_input_exact"
 
     def _prepare_search_once(self,shell,name,*,authorize,strict=False,require_exact_query=False):
@@ -644,6 +663,7 @@ class HybridRoom:
         def keyboard_edit(frame):
             return None if strict else nav._keyboard_search_edit(frame)
 
+        search_remapped=False
         with phase(Phase.FIND_SEARCH_FIELD):
             # Unlike a message composer, search text is a disposable filter.
             # The exact owned UIA Edit is sufficient to replace the old query.
@@ -671,6 +691,7 @@ class HybridRoom:
             if not nav._search_edit(data) and keyboard_edit(data) is None:
                 authorize()
                 AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
+                search_remapped=True
                 data=snapshot()
             owned=nav._search_edit(data)
             keyboard=keyboard_edit(data)
@@ -707,6 +728,22 @@ class HybridRoom:
                     data=snapshot()
                     self._guard_shell(shell,data)
                     strong=nav._search_edits(data)
+                    if not strong and not search_remapped and nav._header(data):
+                        # The native helper definitely did not write. One
+                        # same-client repaint can restore stale Wine hit tests
+                        # without targeting a control or opening another window.
+                        authorize()
+                        self._guard_shell(shell,data)
+                        try:
+                            AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
+                            data=snapshot()
+                            self._guard_shell(shell,data)
+                        except (NamedChatError,DesktopError):
+                            _reject("search_text_unverified")
+                        search_remapped=True
+                        strong=nav._search_edits(data)
+                        print("KAKAO_HYBRID native_search_fallback remapped",
+                              "owned_edits",len(strong),flush=True)
                     if (len(strong)!=1 or not nav._header(data) or not nav._hit(strong[0]) or
                             strong[0][1:6]!=edit[1:6]):
                         print("KAKAO_HYBRID native_search_fallback blocked_no_owned_edit",flush=True)

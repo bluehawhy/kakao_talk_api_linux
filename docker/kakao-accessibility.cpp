@@ -1616,6 +1616,84 @@ static bool exact_search_focus(const Client &c,HWND focused,const RECT &edit_rec
         composer_gui_focus(c)==focused;
 }
 
+static bool equivalent_search_client_link(const Client &c,IUIAutomationElement *e,HWND focus,
+                                          HWND &native) {
+    UIA_HWND handle=nullptr;
+    native=nullptr;
+    if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&handle)) && handle) {
+        native=reinterpret_cast<HWND>(handle);
+        // Contrary concrete native ownership always wins over UIA aliases.
+        return room_owns_hwnd(c,native) && (native==focus || IsChild(native,focus));
+    }
+    int process=0;
+    RECT caret{};
+    if(FAILED(e->get_CurrentProcessId(&process)) || process<=0 || DWORD(process)!=c.pid ||
+       !search_native_caret(c,caret)) return false;
+    return room_owns_hwnd(c,WindowFromPoint(POINT{caret.left,caret.top}));
+}
+
+static bool exact_root_wrapper_rect(const Client &c,const RECT &r,HWND native) {
+    if(native) {
+        RECT actual{};
+        if(!GetWindowRect(native,&actual) || !EqualRect(&actual,&r)) return false;
+    }
+    if(EqualRect(&c.bounds,&r)) return true;
+    RECT client{};
+    POINT origin{};
+    if(!GetClientRect(c.hwnd,&client) || !ClientToScreen(c.hwnd,&origin)) return false;
+    OffsetRect(&client,origin.x,origin.y);
+    return EqualRect(&client,&r);
+}
+
+// Equivalent provider records do not relax the keyboard target: both
+// alternatives retain independent Win32 GUI focus/caret checks in the exact
+// Edit. An unrelated focused Edit is contradictory even inside this client.
+static const char *search_focus_alias(const Client &c,IUIAutomationElement *selected,
+                                     IUIAutomationElement *reported,HWND native_focus,
+                                     const RECT &expected,int &role,const char *&rejection) {
+    CONTROLTYPEID kind=0;
+    if(FAILED(reported->get_CurrentControlType(&kind))) {
+        rejection="role_unavailable"; return nullptr;
+    }
+    role=int(kind);
+    BOOL exact=FALSE;
+    if(SUCCEEDED(c.uia->CompareElements(selected,reported,&exact)) && exact) return "uia_exact";
+    HWND native=nullptr;
+    UIA_HWND concrete=nullptr;
+    if(SUCCEEDED(reported->get_CurrentNativeWindowHandle(&concrete)) && concrete) {
+        HWND handle=reinterpret_cast<HWND>(concrete);
+        if(!room_owns_hwnd(c,handle) || (handle!=native_focus && !IsChild(handle,native_focus))) {
+            rejection="concrete_owner_conflict"; return nullptr;
+        }
+    }
+    if(kind==UIA_EditControlTypeId) {
+        RECT actual{};
+        if(FAILED(reported->get_CurrentBoundingRectangle(&actual)) || !EqualRect(&actual,&expected)) {
+            rejection="distinct_edit"; return nullptr;
+        }
+        if(!focus_is(reported) || !writable_composer(reported)) {
+            rejection="edit_alias_not_focused_or_writable"; return nullptr;
+        }
+        if(!equivalent_search_client_link(c,reported,native_focus,native)) {
+            rejection="edit_alias_owner_unverified"; return nullptr;
+        }
+        return "uia_edit_alias";
+    }
+    if(kind!=UIA_WindowControlTypeId && kind!=UIA_PaneControlTypeId &&
+       kind!=UIA_CustomControlTypeId && kind!=UIA_GroupControlTypeId) {
+        rejection="unrelated_role"; return nullptr;
+    }
+    if(is_focused_wrapper(c,selected,reported)) return "uia_ancestor";
+    if(!equivalent_search_client_link(c,reported,native_focus,native)) {
+        rejection="wrapper_owner_unverified"; return nullptr;
+    }
+    RECT actual{};
+    if(FAILED(reported->get_CurrentBoundingRectangle(&actual)) || !exact_root_wrapper_rect(c,actual,native)) {
+        rejection="wrapper_rect_mismatch"; return nullptr;
+    }
+    return "uia_native_root_wrapper";
+}
+
 static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded) {
     if(!c.guard() || !query || !valid_search_query(query)) return 90;
     RECT expected{};
@@ -1653,11 +1731,18 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
            (edit_handle!=focus && !IsChild(edit_handle,focus))) return 95;
     }
     IUIAutomationElement *reported=nullptr;
+    const char *method="win32_caret";
+    int focus_role=0;
     if(SUCCEEDED(c.uia->GetFocusedElement(&reported)) && reported) {
         Ptr<IUIAutomationElement> active(reported);
-        BOOL equal=FALSE;
-        if(FAILED(c.uia->CompareElements(selected.get(),active.get(),&equal)) ||
-           (!equal && !is_focused_wrapper(c,selected.get(),active.get()))) return 93;
+        const char *rejection="unknown";
+        method=search_focus_alias(c,selected.get(),active.get(),focus,expected,focus_role,rejection);
+        if(!method) {
+            // Fixed reasons and role ID only; no user labels/values. This
+            // literal receipt positively guarantees no key was attempted.
+            std::printf("search_prekey_focus %d %s\n",focus_role,rejection);
+            return 0;
+        }
     }
     // Never manufacture key-up for a modifier the operator already held.
     if(!exact_search_focus(c,focus,expected) || !physical_modifiers_idle()) return 96;
@@ -1699,7 +1784,8 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
     auto reported_value=accessible_value(selected.get());
     if(!reported_value) reported_value=msaa_read_at(c,expected,false);
     if(!exact_search_focus(c,focus,expected)) return 98;
-    puts(same(reported_value.get(),query)?"search_input_exact":"search_input_unconfirmed");
+    std::printf("%s %s %d\n",same(reported_value.get(),query)?"search_input_exact":"search_input_unconfirmed",
+                method,focus_role);
     return 0;
 }
 

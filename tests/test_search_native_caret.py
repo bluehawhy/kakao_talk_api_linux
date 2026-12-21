@@ -176,9 +176,9 @@ class NativeCaretTests(TestCase):
         moved={**data,"rows":[[16,124,83,*owned[3:]]]}
         for fresh in (weak,moved):
             room=h.HybridRoom(desktop=Mock(),native=Mock())
-            with self.subTest(fresh=fresh),patch.object(room,"_observe",side_effect=[data,data,fresh]), \
+            with self.subTest(fresh=fresh),patch.object(room,"_observe",side_effect=[data,data,fresh,fresh]), \
                  patch.object(room,"_guard_shell"),patch.object(room,"_click_main") as click, \
-                 patch.object(h,"temporary_clipboard") as clip, \
+                 patch.object(h.AutoSelfRoom,"repaint"),patch.object(h,"temporary_clipboard") as clip, \
                  patch.object(h,"_run",side_effect=DesktopCommandError("pre-key",kind="exit",returncode=92)), \
                  self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
                 room._prepare_search_once(shell,"합성방",authorize=Mock(),require_exact_query=True)
@@ -220,3 +220,61 @@ class NativeCaretTests(TestCase):
             room._prepare_search_once(shell,"합성방",authorize=Mock())
         click.assert_called_once()
         self.assertEqual(room.desktop.press.call_count,2)
+
+
+    def test_verified_provider_alias_receipts_can_complete_without_pointer(self):
+        # 목적/방법: 동일 Edit/검증된 네이티브 래퍼 증명은 실제 접근성 입력 한 번만 사용한다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        data={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        exact={**data,"rows":[[*self.edit[:-1],16384]]}
+        for raw in (b"search_input_exact uia_edit_alias 50004",
+                    b"search_input_exact uia_native_root_wrapper 50033"):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(raw=raw),patch.object(room,"_observe",side_effect=[data,data,exact]), \
+                 patch.object(room,"_guard_shell"),patch.object(h.time,"sleep"), \
+                 patch.object(room,"_click_main") as click,patch.object(h.AutoSelfRoom,"repaint") as remap, \
+                 patch.object(h,"_run",return_value=raw) as write:
+                self.assertTrue(room._prepare_search_once(shell,"합성방",authorize=Mock())[2])
+            write.assert_called_once()
+            click.assert_not_called()
+            remap.assert_not_called()
+            room.desktop.press.assert_not_called()
+
+    def test_native_focus_receipt_allows_one_remap_then_only_new_owned_target(self):
+        # 목적/방법: 독립적인 실제 창을 한 번 재표시한 뒤 같은 위치에서 소유권이 회복돼야 입력한다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        weak={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        owned={**weak,"rows":[[*self.edit[:-1],48]]}
+        exact={**owned,"rows":[[*self.edit[:-1],48|16384]]}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        with patch.object(room,"_observe",side_effect=[weak,weak,weak,owned,exact]), \
+             patch.object(room,"_guard_shell"),patch.object(h.time,"sleep"), \
+             patch.object(room,"_click_main") as click,patch.object(h.AutoSelfRoom,"repaint") as remap, \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+             patch.object(h,"_run",return_value=b"search_prekey_focus 50033 wrapper_rect_mismatch") as write:
+            self.assertTrue(room._prepare_search_once(shell,"합성방",authorize=Mock())[2])
+        write.assert_called_once()  # Never run native replace after remap.
+        click.assert_called_once()
+        self.assertEqual(click.call_args.args[1],owned)
+        self.assertEqual(remap.call_count,2)  # Once before input, once legacy refresh after paste.
+        self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",),("ctrl+v",)])
+
+    def test_concrete_conflict_and_forged_receipts_are_not_recoverable(self):
+        # 목적/방법: 다른 HWND, 안전하지 않은 Edit, 정의되지 않은 응답은 재표시나 입력을 하지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        data={**self.data,"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        for raw in (b"search_prekey_focus 50004 concrete_owner_conflict",
+                    b"search_prekey_focus 50004 edit_alias_not_focused_or_writable",
+                    b"search_prekey_focus 50033 unknown",
+                    b"search_input_exact unknown_method 50004",
+                    b"search_prekey_focus 14 wrapper_rect_mismatch"):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(raw=raw),patch.object(room,"_observe",return_value=data), \
+                 patch.object(room,"_guard_shell"),patch.object(h.time,"sleep"), \
+                 patch.object(room,"_click_main") as click,patch.object(h.AutoSelfRoom,"repaint") as remap, \
+                 patch.object(h,"_run",return_value=raw), \
+                 self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock())
+            click.assert_not_called()
+            remap.assert_not_called()
+            room.desktop.press.assert_not_called()
