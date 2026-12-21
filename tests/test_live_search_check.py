@@ -38,7 +38,7 @@ def frame(*,kind="chats",field=None,caret=False,results=(),ink=None):
                        fill="black" if row[10]&65536 else "gray")
     out=BytesIO()
     img.save(out,format="PNG")
-    return {"bounds":list(GEO),"total":28,"rows":[TAB,HEADER,LIST,*([field] if field else []),*results],
+    return {"bounds":list(GEO),"total":28,"rows":[TAB,*([HEADER] if kind=="chats" else []),LIST,*([field] if field else []),*results],
             "png":base64.b64encode(out.getvalue()).decode(),"_native_geometry":GEO,"_native_shell":SHELL,
             "_test_kind":kind,**({"_native_search_caret":CARET} if caret else {})}
 
@@ -50,9 +50,13 @@ class LiveSearchTests(TestCase):
         self.enterContext(patch.object(self.worker.native,"guard"))
         self.native_write=self.enterContext(patch.object(self.worker.hybrid,"_native_replace_search",return_value=None))
         self.snap=self.enterContext(patch.object(checks.nav,"_observe"))
-        self.enterContext(patch.object(checks,"shell_identity",return_value=SHELL))
-        self.enterContext(patch.object(checks,"_geometry",return_value=GEO))
+        self.current=[SHELL,GEO]
+        for module in (checks,checks.nav):
+            self.enterContext(patch.object(module,"shell_identity",side_effect=lambda *_a,**_k:self.current[0]))
+            self.enterContext(patch.object(module,"_geometry",side_effect=lambda *_:self.current[1]))
         self.commands=self.enterContext(patch.object(checks,"_run",return_value=b"8"))
+        self.enterContext(patch.object(checks.nav,"_run",self.commands))
+        self.enterContext(patch.object(checks.nav,"visually_chat",side_effect=lambda f,**_k:f["_test_kind"]=="chats"))
         self.enterContext(patch.object(checks,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks,"confirm_pointer",return_value=None))
         self.enterContext(patch.object(checks.time,"sleep"))
@@ -88,7 +92,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 친구→채팅 전환은 클릭 한 번뿐이고, 검색 입력/결과가 뒤의 별도 요청에만 실행되는지 확인.
         before,after=frame(kind="friends"),frame()
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
-        self.snap.side_effect=[before,after]
+        self.snap.side_effect=[before,before,after,after]
         tab=self.post("tab").json()
         self.assertEqual(tab["state"],"tab_verified")
         self.assertEqual((tab["before"],tab["after"]),("friends","chats"))
@@ -107,17 +111,25 @@ class LiveSearchTests(TestCase):
         self.assertEqual(self.desktop.press.call_count,2)
         self.assertNotIn("합성검색",result.text)
 
-    def test_stage1_has_independently_guarded_win32_transport(self):
-        # 목적/방법: 물리 클릭 전에 소속을 확인하지 못하면 Warp/X 클릭을 재시도하지 않고 HWND 조작만 한 번 실행한다.
+    def test_stage1_calls_the_shared_transport_without_prewarming_pointer(self):
+        # 목적/방법: 실기기에서 통과한 기존 탭 전환 API 동작을 그대로 사용하고 사전 포인터 이동이나 두 번째 입력을 추가하지 않는다.
         before,after=frame(kind="friends"),frame()
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
-        self.snap.side_effect=[before,after]
-        with patch.object(checks,"settle_pointer",return_value="owner"):
+        self.snap.side_effect=[before,before,after,after]
+        with patch.object(checks,"settle_pointer") as move:
             r=self.post("tab")
-        self.assertEqual(r.json()["transport"],"native_chat_tab")
-        self.assertEqual(self.commands.call_args_list[-1],
-                         call("wine","/opt/kakao/kakao-accessibility.exe","click_main_chat_tab","가","6,82,62,138",timeout=8))
-        self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
+        self.assertEqual(r.json()["transport"],"shared_tab_navigation")
+        self.assertEqual(r.json()["navigation_receipt"],"navigation_verified")
+        move.assert_not_called()
+        self.desktop.click.assert_called_once_with(34,110)
+        self.desktop.press.assert_not_called()
+
+    def test_stage1_rejects_fresh_transition_without_click(self):
+        # 목적/방법: 기존 경로 내부의 새로운 관측에서 다른 탭이면 명시적 친구→채팅 클릭이나 성공 보고를 하지 않는다.
+        self.snap.side_effect=[frame(kind="friends"),frame()]
+        r=self.post("tab")
+        self.assertEqual(r.json()["detail"]["code"],"friends_view_changed_before_tab")
+        self.assertFalse(r.json()["detail"]["action_attempted"])
         self.desktop.click.assert_not_called()
         self.desktop.press.assert_not_called()
 
@@ -130,7 +142,7 @@ class LiveSearchTests(TestCase):
         detail=r.json()["detail"]
         self.assertEqual(detail["code"],"chat_view_unconfirmed_after_click")
         self.assertTrue(detail["action_attempted"])
-        self.assertEqual(detail["tab_trace"]["transport"],"legacy_owned_pointer")
+        self.assertEqual(detail["tab_trace"]["transport"],"shared_tab_navigation")
         self.assertEqual(detail["tab_trace"]["readbacks"],["friends"]*3)
         self.desktop.click.assert_called_once_with(34,110)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
@@ -143,18 +155,17 @@ class LiveSearchTests(TestCase):
         geo=(0,0,400,660)
         for data in (before,after):
             data["_native_shell"],data["_native_geometry"]=bigger,geo
-        self.snap.side_effect=[blank,before,after]
+        self.snap.side_effect=[blank,before,before,after,after]
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
         events=[]
         def resize(_,action,*,expected):
             self.assertEqual(action,"maximize")
             self.assertEqual(expected,checks.window_maximize.Window(8,15,"fixture-process","카카오톡"))
             events.append("resize")
+            self.current[:]=[bigger,geo]
             return {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}}
         self.desktop.click.side_effect=lambda *_:events.append("click")
-        with patch.object(checks,"shell_identity",side_effect=[SHELL,SHELL,SHELL,*([bigger]*8)]), \
-             patch.object(checks,"_geometry",side_effect=[GEO,GEO,GEO,*([geo]*8)]), \
-             patch.object(checks.window_maximize,"display_mode",side_effect=resize) as recovery:
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as recovery:
             r=self.post("tab")
         self.assertEqual(r.json()["state"],"tab_verified")
         self.assertEqual(r.json()["recovery"],"maximized")
@@ -221,7 +232,7 @@ class LiveSearchTests(TestCase):
         self.assertEqual(r.json()["query_steps"],[
             "chats_painted","search_shortcut_sent","repaint_maximize_requested","repaint_maximize_measured",
             "repaint_restore_requested","repaint_restore_measured","focus_ok","native_input_attempted",
-            "value_read","render_verified"])
+            "value_read_requested","value_read","render_verified"])
         self.assertEqual([c.args[1:] for c in resize.call_args_list],[(),("maximize",),("restore",)])
         self.desktop.press.assert_called_once_with("ctrl+f")
         self.native_write.assert_called_once()
@@ -261,7 +272,7 @@ class LiveSearchTests(TestCase):
         r=self.query(tab,frames=[self.empty,self.empty,self.exact,self.exact])
         self.assertEqual(r.json().get("evidence"),"native_exact")
         self.assertEqual(r.json()["query_steps"],
-                         ["chats_painted","focus_ok","native_input_attempted","value_read","render_verified"])
+                         ["chats_painted","focus_ok","native_input_attempted","value_read_requested","value_read","render_verified"])
         self.native_write.assert_called_once()
         self.desktop.press.assert_not_called()
 
@@ -274,6 +285,31 @@ class LiveSearchTests(TestCase):
         self.assertFalse(r.json()["detail"]["action_attempted"])
         self.native_write.assert_called_once()
         self.desktop.press.assert_not_called()
+
+    def test_virtual_pane_prekey_refusal_uses_one_owned_hangul_unicode_transport(self):
+        # 목적/방법: 실제 운영 로그에서 확인된 입력 전 오류에 한해 한글 키만 입력하고, 클립보드 전송이나 엔터는 사용하지 않는다.
+        tab=self.begin()
+        def refused(*_,prekey_refusal):
+            prekey_refusal("virtual_pane_rect_mismatch")
+            return None
+        self.native_write.side_effect=refused
+        self.snap.side_effect=[self.empty,self.empty,self.empty,self.empty,self.exact,self.exact]
+        r=self.post("query",tab_ticket=tab,query="ㄱㄴ",request_id=str(uuid4()))
+        self.assertEqual(r.json().get("state"),"query_verified",r.json())
+        self.assertIn("native_virtual_pane_rect_mismatch",r.json()["query_steps"])
+        self.assertIn("unicode_input_sent",r.json()["query_steps"])
+        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("U3131"),call("U3134")])
+        self.native_write.assert_called_once()
+
+    def test_focused_copy_marker_failure_reports_precise_phase_and_never_retypes(self):
+        # 목적/방법: 한 번 입력 요청 후 실제 값 복사가 되지 않으면 구체적 원인을 남기고 재입력하지 않는다.
+        tab=self.begin()
+        unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
+        self.desktop.copy_selection.side_effect=DesktopError("copy could not be confirmed")
+        r=self.query(tab,frames=[self.empty,self.empty,self.empty,self.empty,self.empty,*([unknown]*3)])
+        self.assertEqual(r.json()["detail"]["code"],"search_copy_unavailable")
+        self.assertEqual(r.json()["detail"]["query_steps"][-1],"copy_requested")
+        self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in ("ctrl+a","ctrl+v","Home","shift+End")])
 
     def test_native_possible_write_never_emits_second_input(self):
         # 목적/방법: 네이티브가 입력을 시도했을 가능성이 있으면 클립보드나 다른 입력을 허용하지 않는다.

@@ -513,7 +513,7 @@ class HybridRoom:
                 shell=stable
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
-    def _native_replace_search(self,shell,data,row,name,authorize):
+    def _native_replace_search(self,shell,data,row,name,authorize,*,prekey_refusal=None):
         # The screenshot is only an alignment witness. The native bridge
         # independently revalidates the actual foreground Edit and caret.
         focused=nav._keyboard_search_edit(data)
@@ -538,6 +538,8 @@ class HybridRoom:
             # override an unsafe Edit, a held modifier, or ambiguous/partial
             # execution by falling back to physical typing.
             if exc.kind=="exit" and exc.returncode in {92,93}:
+                if prekey_refusal is not None:
+                    prekey_refusal(reason)
                 return None
             _reject("search_text_unverified")
         parts=receipt.split()
@@ -554,6 +556,8 @@ class HybridRoom:
                 print("KAKAO_HYBRID native_search_replacement prekey_focus",
                       "role",role,reason.decode("ascii"),flush=True)
                 if reason not in {b"concrete_owner_conflict",b"edit_alias_not_focused_or_writable"}:
+                    if prekey_refusal is not None:
+                        prekey_refusal(reason.decode("ascii"))
                     return None
                 _reject("search_text_unverified")
         success={b"search_input_exact",b"search_input_unconfirmed"}

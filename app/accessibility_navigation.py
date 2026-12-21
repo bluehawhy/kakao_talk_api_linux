@@ -439,7 +439,9 @@ def _observe(authorize,control,**options):
         return inspect(authorize,control,**options)
 
 
-def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None):
+def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None,
+             stage_guard=None, dispatch_started=None):
+    """The shared menu transport; optional guards are trusted server-only callbacks."""
     control=control or DesktopControl()
     with desktop_transaction(timeout=2):
         authorize()
@@ -448,6 +450,8 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         geom=_geometry(shell)
         recovery=MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
         before=_observe(authorize,control)
+        if stage_guard is not None:
+            stage_guard(shell,geom,before)
         if main_render_missing(before):
             before=recovery()
             if before is None or main_render_missing(before):
@@ -511,6 +515,8 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
             except DesktopError:
                 return {"state":"navigation_unconfirmed","action":action}
             return {"state":"query_verified","action":action}
+        if dispatch_started is not None:
+            dispatch_started()
         print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
         try:
             control.click(px,py)

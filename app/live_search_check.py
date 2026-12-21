@@ -158,7 +158,7 @@ class LiveSearchCheck:
             return "friends" if heading[0]=="친구" else "chats"
         return "chats" if nav.visually_chat(data,structural=True) else "unknown"
 
-    def _click(self,shell,geometry,data,row,authorize,*,legacy_tab=False):
+    def _click(self,shell,geometry,data,row,authorize):
         self._guard(shell,geometry,authorize)
         x,y,w,h=data["bounds"]
         rx,ry,rw,rh=row[1:5]
@@ -182,13 +182,7 @@ class LiveSearchCheck:
             error.pointer=reason
             raise error
         try:
-            if legacy_tab:
-                # The regular web tab control uses one motion and one click
-                # with the standard server timing. Reuse that transport on
-                # this exact proved point, not the generic bare X click.
-                self.desktop.click(*point)
-            else:
-                _run("xdotool","click","1",timeout=2)
+            _run("xdotool","click","1",timeout=2)
         except DesktopError as exc:
             raise LiveSearchError("control_click_unconfirmed",True) from exc
 
@@ -318,16 +312,33 @@ class LiveSearchCheck:
             except nav.NavigationError as exc:
                 raise LiveSearchError("chat_tab_target_unverified") from exc
             trace["target_rect"]=row[1:5]
-            transport="legacy_owned_pointer"
-            try:
-                self._click(shell,geometry,frame,row,authorize,legacy_tab=True)
-            except LiveSearchError as exc:
-                if exc.reason!="control_pointer_unverified" or exc.attempted:
-                    raise
-                trace["pointer_rejection"]=exc.pointer
-                transport="native_chat_tab"
-                self._native_control(shell,geometry,frame,row,authorize,tab=True)
-            attempted=True
+            transport="shared_tab_navigation"
+
+            def guard_dispatch(selected,physical,fresh):
+                # Keep the already proven legacy route identical: no extra
+                # pointer warps or alternate click transports. For this QA
+                # path only, freshly prove the same Friends frame and its
+                # unique dynamically owned tab before legacy chooses it.
+                if selected!=shell or physical!=geometry:
+                    raise LiveSearchError("kakao_main_changed")
+                if self._view(fresh)!="friends":
+                    raise LiveSearchError("friends_view_changed_before_tab")
+                try:
+                    target=nav.target(fresh,"chat_tab")
+                except nav.NavigationError as exc:
+                    raise LiveSearchError("chat_tab_target_unverified") from exc
+                if target[1:6]!=row[1:6]:
+                    raise LiveSearchError("chat_tab_target_changed")
+
+            def mark_dispatch():
+                nonlocal attempted
+                attempted=True
+
+            landed=nav.navigate("chat_tab",authorize,self.desktop,stage_guard=guard_dispatch,
+                                 dispatch_started=mark_dispatch)
+            trace["navigation_receipt"]=landed["state"]
+            if not attempted:
+                raise LiveSearchError("tab_navigation_not_dispatched")
             trace["readbacks"]=[]
             for delay in (.50,.40,.32):
                 time.sleep(delay)
@@ -478,15 +489,19 @@ class LiveSearchCheck:
             # helper's explicit *pre-key* refusal; ambiguous native writes
             # are never followed by another write.
             checked,current=focused()
+            refusal=[]
             try:
                 native_exact=self.hybrid._native_replace_search(
-                    shell,{**checked,"_verified_visual_chat":True},current,query,authorize)
+                    shell,{**checked,"_verified_visual_chat":True},current,query,authorize,
+                    prekey_refusal=refusal.append)
             except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 attempted=True
                 steps.append("native_input_outcome_unknown")
                 raise LiveSearchError("native_search_input_unconfirmed",True) from exc
             if native_exact is None:
                 steps.append("native_prekey_refusal")
+                if refusal:
+                    steps.append("native_"+refusal[0])
 
                 def owned_focus():
                     frame,caret=focused()
@@ -497,21 +512,45 @@ class LiveSearchCheck:
                 # Win32's focus-only refusal is never permission to type
                 # into a weak virtual row. Require a separately owned hit.
                 owned_focus()
-                with temporary_clipboard(query.encode("utf-8")):
-                    steps.append("clipboard_ready")
-                    owned_focus()
+                direct=(refusal==["virtual_pane_rect_mismatch"] and self.native.unicode_keys(query))
+                if direct:
+                    # The deployed bridge positively reports this focus
+                    # refusal before ANY key. Its virtual Pane was wrong, not
+                    # the separately proven actual Win32 caret and editable
+                    # hit. Use a single established Hangul/X keysym transport
+                    # instead of the already observed blank paste.
                     attempted=True
                     self.desktop.press("ctrl+a")
                     steps.append("select_all_sent")
                     owned_focus()
-                    self.desktop.press("ctrl+v")
-                    steps.append("paste_sent")
-                    time.sleep(.75)  # Keep the X selection owner alive for Wine.
+                    steps.append("unicode_input_attempted")
+                    for char in query:
+                        self._guard(shell,geo,authorize)
+                        self.desktop.press(f"U{ord(char):04X}")
+                    steps.append("unicode_input_sent")
+                    time.sleep(.36)
+                else:
+                    with temporary_clipboard(query.encode("utf-8")):
+                        steps.append("clipboard_ready")
+                        owned_focus()
+                        attempted=True
+                        self.desktop.press("ctrl+a")
+                        steps.append("select_all_sent")
+                        owned_focus()
+                        self.desktop.press("ctrl+v")
+                        steps.append("paste_sent")
+                        time.sleep(.75)  # Keep the X selection owner alive for Wine.
             else:
                 attempted=True
                 steps.append("native_input_attempted")
                 time.sleep(.32)
-            after,field=focused()
+            steps.append("value_read_requested")
+            try:
+                after,field=focused()
+            except DesktopError as exc:
+                if isinstance(exc,LiveSearchError):
+                    raise
+                raise LiveSearchError("search_value_observation_failed",True) from exc
             steps.append("value_read")
             method="native_exact" if native_exact else "uia_value"
             if field[10]&1536 and not field[10]&16384:
@@ -522,7 +561,12 @@ class LiveSearchCheck:
                 focused()
                 self.desktop.press("shift+End")
                 focused()
-                copied=self.desktop.copy_selection(timeout=1.5)
+                steps.append("copy_requested")
+                try:
+                    copied=self.desktop.copy_selection(timeout=1.5)
+                except DesktopError as exc:
+                    raise LiveSearchError("search_copy_unavailable",True) from exc
+                steps.append("copy_read")
                 focused()
                 self.desktop.press("Right")
                 if copied!=query:
