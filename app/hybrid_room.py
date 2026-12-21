@@ -839,21 +839,70 @@ class HybridRoom:
         except (DesktopError,NamedChatError,ValueError,OSError):
             pass
 
+    def _verify_empty_composer_anchor(self,focus,data,row,image,authorize):
+        # Loaded lazily because the visual path shares _same_pixels from
+        # this module. It recognizes only the public empty-placeholder text.
+        from app.visual_composer import _anchor
+        if (data.get("prior_geometry") or row not in data.get("rows",()) or
+                row[5]!=50004 or not row[7] or not nav._hit(row) or row[10]&1024):
+            print("KAKAO_HYBRID composer_empty_anchor edit_unverified",flush=True)
+            return False
+        gx,gy,gw,gh=data["native_geometry"]
+        x,y,_,_=data["bounds"]
+        left,top,right,bottom=_rect(row)
+        # Convert the clipped relative UIA rect back to its original
+        # absolute position, then to this exact room capture's coordinates.
+        region=(x+left-gx,y+top-gy,x+right-gx,y+bottom-gy)
+        l,t,r,b=region
+        if not (0<=l<r<=gw and 0<=t<b<=gh):
+            print("KAKAO_HYBRID composer_empty_anchor bounds_unverified",flush=True)
+            return False
+        pins=[]
+        for attempt in range(2):
+            if attempt:
+                time.sleep(.12)
+            self._guard_composer_geometry(focus,data,authorize)
+            frame=_crop(self.desktop.screenshot_png(),(gx,gy,gw,gh))
+            self._guard_composer_geometry(focus,data,authorize)
+            if not _same_pixels(image,frame.crop(region)):
+                print("KAKAO_HYBRID composer_empty_anchor edit_changed",flush=True)
+                return False
+            anchor=_anchor(frame)
+            if anchor is None:
+                print("KAKAO_HYBRID composer_empty_anchor placeholder_unverified",flush=True)
+                return False
+            ax,ay=anchor
+            # The visual anchor (+ first glyph interior) must belong to the
+            # exact Edit and its upper-left entry line, not a history bubble.
+            if not (l<=ax<min(r-4,l+100) and t<=ay<min(b-7,t+42)):
+                print("KAKAO_HYBRID composer_empty_anchor overlap_unverified",flush=True)
+                return False
+            pins.append(anchor)
+        if max(abs(a-b) for a,b in zip(*pins))>3:
+            print("KAKAO_HYBRID composer_empty_anchor unstable",flush=True)
+            return False
+        print("KAKAO_HYBRID composer_empty_anchor matched_twice",flush=True)
+        return True
+
     def paste(self,focus,text,*,authorize,allow_native_focus=False):
         data,row,image=self._snapshot_room(focus,authorize,allow_equivalent=True)
         if row[10]&1024:
             print("KAKAO_HYBRID composer_rejected nonempty_before_paste",flush=True)
             _reject("hybrid_composer_not_empty")
-        if not row[10]&512 and not _exact_ocr(image,(0,0,*image.size),"메시지 입력"):
-            # Unknown is not a positive nonempty value. With no trustworthy
-            # UIA value or wide-crop OCR, the current-action caller may try
-            # its narrower two-frame visual placeholder proof before writing.
-            print("KAKAO_HYBRID composer_rejected empty_unverified",flush=True)
-            _reject("hybrid_composer_unverified")
+        if not row[10]&512:
+            empty=(self._verify_empty_composer_anchor(focus,data,row,image,authorize)
+                   if allow_native_focus else _exact_ocr(image,(0,0,*image.size),"메시지 입력"))
+            if not empty:
+                print("KAKAO_HYBRID composer_rejected empty_unverified",flush=True)
+                _reject("hybrid_composer_unverified")
         if allow_native_focus:
             method=self._click_composer(focus,data,row,image,authorize,allow_native_focus=True)
             if method=="uia_focus":
                 self._native_composer_focus(focus,data,row,authorize)
+                current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
+                if not _same_pixels(image,current):
+                    _reject("hybrid_frame_changed")
+                self._guard_composer_geometry(focus,data,authorize)
         else:
             self._click_composer(focus,data,row,image,authorize)
         paste_draft(text,window_id=focus.window,expected_title=focus.title)

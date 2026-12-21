@@ -724,3 +724,59 @@ class HybridRoomTests(unittest.TestCase):
             room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True)
         bridge.assert_not_called()
         room.desktop.click.assert_not_called()
+
+
+    def test_tight_placeholder_reaches_native_focus_when_wine_hides_value(self):
+        # 목적/방법: 이동·클리핑된 채팅창에서 빈 Value가 없어도 정확한 안내
+        # 문구 2회와 동일 UIA Edit 좌표가 일치하면 직접 포커스를 검증한다.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        focus=Focus(42,42,"합성방",9,"10")
+        data={"bounds":[42,55,398,635],"native_geometry":(40,50,400,640)}
+        row=[1,3,514,385,110,50004,1,1,0,0,48]
+        data["rows"]=[row]
+        img=Image.new("RGB",(385,110),"white")
+        room_frame=Image.new("RGB",(400,640),"white")
+        with patch.object(room,"_snapshot_room",return_value=(data,row,img)), \
+             patch.object(room,"_guard_composer_geometry"),patch.object(h,"_crop",return_value=room_frame), \
+             patch("app.visual_composer._anchor",side_effect=[(13,521),(13,522)]) as anchor, \
+             patch.object(h,"_exact_ocr") as wide,patch.object(room,"_click_composer",return_value="uia_focus") as editor, \
+             patch.object(room,"_native_composer_focus") as check,patch.object(h,"paste_draft") as paste, \
+             patch.object(room,"_repaint"),patch.object(h.time,"sleep"):
+            auth=Mock()
+            room.paste(focus,"합성 초안",authorize=auth,allow_native_focus=True)
+        self.assertEqual(anchor.call_count,2)
+        wide.assert_not_called()
+        editor.assert_called_once_with(focus,data,row,img,auth,allow_native_focus=True)
+        check.assert_called_once_with(focus,data,row,auth)
+        paste.assert_called_once_with("합성 초안",window_id=42,expected_title="합성방")
+        room.desktop.press.assert_not_called()
+
+    def test_empty_anchor_never_overrides_nonempty_changed_or_foreign_edit(self):
+        # 목적/방법: 비어 있지 않다는 UIA 값, Edit 밖 문구, 새로 바뀐
+        # 입력 픽셀, 두 프레임의 불안정한 좌표를 각각 반드시 차단한다.
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        focus=Focus(42,42,"합성방",9,"10")
+        data={"bounds":[0,0,400,640],"native_geometry":(0,0,400,640)}
+        initial=Image.new("RGB",(380,110),"white")
+        white=Image.new("RGB",(400,640),"white")
+        changed=Image.new("RGB",(400,640),"black")
+        cases=[
+            (1024|48,[white],[(20,530)],"hybrid_composer_not_empty",0),
+            (48,[white],[(20,505)],"hybrid_composer_unverified",1),
+            (48,[white,changed],[(20,530)],"hybrid_composer_unverified",1),
+            (48,[white,white],[(20,530),(35,530)],"hybrid_composer_unverified",2),
+            (16,[white],[(20,530)],"hybrid_composer_unverified",0),
+        ]
+        for flags,frames,anchors,expected,n in cases:
+            row=[1,10,520,380,110,50004,1,1,0,0,flags]
+            data["rows"]=[row]
+            with self.subTest(flags=flags,anchors=anchors), \
+                 patch.object(room,"_snapshot_room",return_value=(data,row,initial)), \
+                 patch.object(room,"_guard_composer_geometry"),patch.object(h,"_crop",side_effect=frames), \
+                 patch("app.visual_composer._anchor",side_effect=anchors) as anchor, \
+                 patch.object(room,"_click_composer") as editor,patch.object(h,"paste_draft") as paste, \
+                 patch.object(h.time,"sleep"),self.assertRaisesRegex(NamedChatError,expected):
+                room.paste(focus,"합성 초안",authorize=Mock(),allow_native_focus=True)
+            self.assertEqual(anchor.call_count,n)
+            editor.assert_not_called()
+            paste.assert_not_called()
