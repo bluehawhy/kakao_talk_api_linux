@@ -101,6 +101,12 @@ def candidate_result_rows(data):
 def result_rows(data):
     rows=candidate_result_rows(data)
     if not rows or len(rows)>12 or any(not nav._hit(r) or r[8] not in {4,5} for r in rows):
+        # Only the anonymous role, geometry and boolean match/ownership flags
+        # are needed to distinguish the result detector from name rejection.
+        print("KAKAO_HYBRID result_geometry_unverified",len(rows),[
+            {"row":r[0],"rect":r[1:5],"role":r[5],"label_code":r[8],
+             "owned_hit":nav._hit(r),"exact":bool(r[10]&65536)}
+            for r in rows[:12]],flush=True)
         _reject("hybrid_result_unverified")
     return rows
 

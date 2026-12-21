@@ -20,6 +20,37 @@ class VisualComposerTests(TestCase):
             page.paste((170,198,220),(430,716,1279,799))
             self.assertIsNone(v._anchor(page))
 
+    def test_composer_uses_measured_boundary_for_gray_placeholder(self):
+        # 목적/방법: 두 창 높이에서 경계 기반 작은 크롭과 대비 보강만으로
+        # 흐린 기본 안내 문구를 찾는다. 좌표는 현재 창 안 좌표여야 한다.
+        for h,edge in ((800,709),(690,591)):
+            page=Image.new("RGB",(1280,h),(173,195,214))
+            draw=ImageDraw.Draw(page)
+            draw.rectangle((0,edge,1279,h-1),fill="white")
+            draw.rectangle((13,edge+11,80,edge+25),fill=(218,218,218))
+            def recognize(image,area,*,psm,language):
+                self.assertEqual(area,(5,edge+3,125,edge+32))
+                self.assertEqual(language,"kor")
+                if image.getpixel((13,edge+11))==(0,0,0):
+                    return [[Word("메시지",75,13,edge+11,33,13),
+                             Word("입력",75,50,edge+11,30,13)]]
+                return []
+            with self.subTest(h=h),patch.object(v,"_ocr",side_effect=recognize) as ocr:
+                self.assertEqual(v._anchor(page),(13,edge+11))
+                self.assertEqual(ocr.call_count,2)
+
+    def test_composer_rejects_out_of_band_or_inexact_placeholder_and_redacts_log(self):
+        # 목적/방법: 정확한 기본 문구라도 경계 위면 선택하지 않는다. 이미 있는
+        # 초안/모의 계정은 로그에 남기지 않고 단계 코드만 기록한다.
+        page=Image.new("RGB",(1280,800),(173,195,214))
+        ImageDraw.Draw(page).rectangle((0,709,1279,799),fill="white")
+        for text,y in (("메시지 입력",700),("개인초안",720)):
+            with patch.object(v,"_ocr",return_value=[[Word(text,90,13,y,55,13)]]), \
+                 patch("builtins.print") as log:
+                self.assertIsNone(v._anchor(page))
+                log.assert_called_once_with("KAKAO_VISUAL_COMPOSER anchor text_unverified",flush=True)
+                self.assertNotIn("개인초안",str(log.call_args_list))
+
     def test_fallback_checks_exact_text_and_viewer_before_dispatch(self):
         h=Mock()
         vcomposer=v.VisualComposer(h)
