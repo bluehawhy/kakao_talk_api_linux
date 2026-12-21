@@ -134,6 +134,7 @@
             <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" aria-describedby="web-active-chat-room" disabled></label>
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
             <button id="web-open-review-start" type="button" hidden disabled>검색 결과 보고 열기</button>
+            <label id="web-open-review-mode" hidden><input id="web-open-review-ignore-emoji" type="checkbox" disabled> 이모지가 달라도 포함 (열기만)</label>
             <button id="web-chat-send-maximize" type="button" disabled>카카오톡 창 최대화</button>
             <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
           </div>
@@ -141,7 +142,7 @@
           <p id="web-chat-window-status" class="row-status" role="status" aria-live="polite"></p>
           <div id="web-open-review-panel" hidden>
             <p id="web-open-review-target"></p>
-            <p>제목 전체와 이모지까지 같고, 일치하는 항목이 하나일 때만 선택하세요. 채팅창을 열면 읽음으로 표시될 수 있어요. 메시지는 보내지 않아요.</p>
+            <p id="web-open-review-instruction">제목 전체와 이모지까지 같고, 일치하는 항목이 하나일 때만 선택하세요. 채팅창을 열면 읽음으로 표시될 수 있어요. 메시지는 보내지 않아요.</p>
             <div id="web-open-review-query" class="open-review-crop"></div>
             <p><label><input id="web-open-review-query-agree" type="checkbox"> 검색 칸의 이름 전체가 같은지 확인했어요.</label></p>
             <p><label><input id="web-open-review-agree" type="checkbox"> 일치하는 결과가 하나인지 확인했어요.</label></p>
@@ -2018,7 +2019,7 @@
             hybrid_result_unverified:"검색 결과에서 이름이 정확히 일치하는 채팅방을 확인하지 못했어요."
           };
           if(action==="send"&&blocked[error.code])remember(null);
-          if(action==="open"&&payload.name&&["hybrid_result_unverified","search_text_unverified"].includes(error.code)){
+          if(action==="open"&&payload.name&&["hybrid_result_unverified","search_text_unverified","room_not_found"].includes(error.code)){
             window.dispatchEvent(new CustomEvent("kakao-open-review-offer",{detail:payload.name}));
           }
           line.textContent=blocked[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":
@@ -2044,6 +2045,7 @@
     (() => {
       const el=id=>document.getElementById("web-open-review-"+id);
       const start=el("start"), panel=el("panel"), target=el("target"), agree=el("agree"),
+        mode=el("mode"),ignoreEmoji=el("ignore-emoji"),instruction=el("instruction"),
         query=el("query"),queryAgree=el("query-agree"),results=el("results"),
         cancel=el("cancel"),state=el("status"),
         room=document.getElementById("web-chat-send-room");
@@ -2052,13 +2054,14 @@
         method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
       });
       function sync(){
-        start.hidden=!offered;
+        start.hidden=mode.hidden=!offered;
         start.disabled=!token||busy||room.value.trim()!==offered;
+        ignoreEmoji.disabled=start.disabled||!!review;
         for(const button of choices)button.disabled=!agree.checked||!queryAgree.checked||busy;
       }
       function clear(){
         revision++;offered="";review=null;busy=false;panel.hidden=true;choices=[];
-        agree.checked=queryAgree.checked=false;query.replaceChildren();
+        ignoreEmoji.checked=agree.checked=queryAgree.checked=false;query.replaceChildren();
         results.replaceChildren();target.textContent="";state.textContent="";sync();
       }
       function explain(error){
@@ -2069,7 +2072,8 @@
           open_review_expired:"확인 시간이 지났어요. 검색 결과를 다시 확인해 주세요.",
           open_review_frame_changed:"검색 결과나 창이 바뀌어서 열지 않았어요. 다시 확인해 주세요.",
           open_review_title_unverified:"열린 창의 제목을 확인하지 못했어요.",
-          room_ambiguous:"같은 이름 후보가 있어 자동이나 수동 확인으로 열지 않았어요."
+          room_ambiguous:"같은 이름 후보가 있어 열지 않았어요.",
+          open_review_emoji_ambiguous:"이모지를 제외한 검색에서 여러 항목이 나와 열지 않았어요."
         })[error.code]||"채팅방 열기를 확인하지 못했어요.";
       }
       window.addEventListener("kakao-open-review-offer",event=>{
@@ -2085,20 +2089,24 @@
       cancel.addEventListener("click",clear);
       start.addEventListener("click",async()=>{
         if(!token||busy||!offered||offered!==room.value.trim())return;
-        const name=offered, attempt=++revision;
+        const name=offered,relax=ignoreEmoji.checked===true,attempt=++revision;
         review=null;busy=true;panel.hidden=true;choices=[];agree.checked=queryAgree.checked=false;
         query.replaceChildren();results.replaceChildren();
         state.textContent="검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
         try{
-          const data=await request("start",{name});
+          const data=await request("start",relax?{name,ignore_emoji:true}:{name});
           if(attempt!==revision||!token)return;
           const isPng=value=>typeof value==="string"&&/^[A-Za-z0-9+/]+=*$/.test(value);
           if(data.state!=="review_required"||typeof data.ticket!=="string"||!isPng(data.query_png)||
             !Array.isArray(data.candidates)||!data.candidates.length||data.candidates.length>6||
+            (relax&&(data.ignore_emoji!==true||typeof data.query_name!=="string"||data.candidates.length!==1))||
             data.candidates.some((candidate,i)=>candidate.index!==i||
                 !isPng(candidate.title_png)))throw {};
-          review={name,ticket:data.ticket};
-          target.textContent="열 채팅방: "+name;
+          review={name,ticket:data.ticket,relax};
+          target.textContent="열 채팅방: "+name+(relax?" · 검색한 글자: "+data.query_name:"");
+          instruction.textContent=(relax?"이모지 또는 화면의 빈 네모만 제외하고, 글자와 공백·괄호까지 모두 같은지 확인하세요.":
+            "제목 전체와 이모지까지 같고, 일치하는 항목이 하나일 때만 선택하세요.")+
+            " 채팅창을 열면 읽음으로 표시될 수 있어요. 메시지는 보내지 않아요.";
           const queryImage=document.createElement("img");
           queryImage.alt="카카오톡 검색 칸의 내용";queryImage.src="data:image/png;base64,"+data.query_png;
           query.append(queryImage);
@@ -2119,12 +2127,13 @@
       });
       async function confirm(index){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
-        const {name,ticket}=review,attempt=++revision;
+        const {name,ticket,relax}=review,attempt=++revision;
         review=null;busy=true;choices=[];
         panel.hidden=true;agree.checked=queryAgree.checked=false;query.replaceChildren();results.replaceChildren();
         state.textContent="확인한 채팅방을 여는 중이에요.";sync();
         try{
-          const data=await request("confirm",{name,ticket,index,confirmed:true,query_confirmed:true});
+          const data=await request("confirm",{name,ticket,index,confirmed:true,query_confirmed:true,
+            ...(relax?{ignore_emoji:true}:{})});
           if(attempt!==revision||!token)return;
           if(!["opened","opened_not_maximized"].includes(data.state))throw {};
           offered="";

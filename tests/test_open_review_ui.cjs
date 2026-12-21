@@ -64,3 +64,21 @@ test("editing a target or logout clears pending preview and ignores late images"
   await f.window.fire("kakao-chat-session");
   assert.equal(f.el("start").hidden,true);
 });
+test("emoji opt-in is scoped to open-review requests and changes the displayed literal query",async()=>{
+  const f=fixture(path=>path.endsWith("start")?
+    {...previewResult,ignore_emoji:true,query_name:"합성방",candidates:[previewResult.candidates[0]]}:
+    {state:"opened",room_kind:"unknown",ignore_emoji:true});
+  f.room.value="합성방🩷";
+  await f.window.fire("kakao-open-review-offer",f.room.value);
+  f.el("ignore-emoji").checked=true;
+  await f.el("start").fire("click");
+  assert.deepEqual(f.requests[0].body,{name:"합성방🩷",ignore_emoji:true});
+  assert.match(f.el("target").textContent,/검색한 글자: 합성방$/);
+  assert.match(f.el("instruction").textContent,/이모지 또는 화면의 빈 네모만/);
+  assert.equal(f.el("ignore-emoji").disabled,true);
+  f.el("query-agree").checked=f.el("agree").checked=true;
+  await f.el("results").querySelectorAll("button")[0].fire("click");
+  assert.deepEqual(f.requests[1].body,{name:"합성방🩷",ticket:"fixture ticket",index:0,
+    confirmed:true,query_confirmed:true,ignore_emoji:true});
+  assert.ok(f.requests.every(item=>item.path.includes("/open-review/")));
+});

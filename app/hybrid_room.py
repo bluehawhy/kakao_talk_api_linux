@@ -863,32 +863,7 @@ class HybridRoom:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            point=self._main_target(shell,data,row,authorize,result=True)
-            print("KAKAO_HYBRID result_selection_point",row[1:5],point,
-                  "title_probe",_result_title_owned(row),flush=True)
-            if _result_title_owned(row):
-                # A search result opens via a double-click. On this freshly
-                # verified title point, issue one native double-click gesture;
-                # Wine can briefly move/reparent the row after the first click.
-                # No later click is attempted, even if window verification fails.
-                self._guard_shell(shell,data)
-                self.desktop.click(*point,count=2)
-            else:
-                self.desktop.click(*point)
-                time.sleep(.065)
-                try:
-                    # Recheck only after first click. If it already opened the
-                    # exact room, do not click twice into the new window.
-                    self._guard_shell(shell,data)
-                except ClosedRoomError:
-                    pass
-                else:
-                    actual,path=_pointer_path()
-                    if actual==point and shell.id in path:
-                        self._guard_shell(shell,data)
-                        self.desktop.click(*point)
-                    # If the point disappeared, only observe the resulting
-                    # foreground instead of rejecting a possibly open room.
+            self._click_verified_result(shell,data,row,authorize)
         with phase(Phase.VERIFY_NEW_WINDOW):
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
@@ -906,6 +881,59 @@ class HybridRoom:
                     return focus
                 time.sleep(.15)
             _reject("hybrid_window_unverified")
+
+    def select_open_for_emoji_review(self,shell,data,row,name,*,authorize):
+        # This entry point is only consumed by an explicit one-use Open
+        # Review. Named sending must continue to use the exact selector above.
+        from app.room_title import emoji_review_title_matches
+        with phase(Phase.SELECT_ROOM):
+            rows=result_rows(data)
+            if len(rows)!=1 or row!=rows[0]:
+                _reject("open_review_emoji_ambiguous")
+            self._click_verified_result(shell,data,row,authorize)
+        with phase(Phase.VERIFY_NEW_WINDOW):
+            deadline=time.monotonic()+4
+            while time.monotonic()<deadline:
+                try:
+                    focus=current_focus()
+                except DesktopError:
+                    focus=None
+                if focus is not None and focus.window!=shell.id:
+                    if ((focus.pid,focus.process_start)!=(shell.pid,shell.process_start) or
+                            not emoji_review_title_matches(name,focus.title)):
+                        _reject("open_review_title_unverified")
+                    self._guard_room(focus,authorize)
+                    return focus
+                time.sleep(.15)
+            _reject("open_review_title_unverified")
+
+    def _click_verified_result(self,shell,data,row,authorize):
+        point=self._main_target(shell,data,row,authorize,result=True)
+        print("KAKAO_HYBRID result_selection_point",row[1:5],point,
+              "title_probe",_result_title_owned(row),flush=True)
+        if _result_title_owned(row):
+            # A search result opens via a double-click. On this freshly
+            # verified title point, issue one native double-click gesture;
+            # Wine can briefly move/reparent the row after the first click.
+            # No later click is attempted, even if window verification fails.
+            self._guard_shell(shell,data)
+            self.desktop.click(*point,count=2)
+        else:
+            self.desktop.click(*point)
+            time.sleep(.065)
+            try:
+                # Recheck only after first click. If it already opened the
+                # exact room, do not click twice into the new window.
+                self._guard_shell(shell,data)
+            except ClosedRoomError:
+                pass
+            else:
+                actual,path=_pointer_path()
+                if actual==point and shell.id in path:
+                    self._guard_shell(shell,data)
+                    self.desktop.click(*point)
+                # If the point disappeared, only observe the resulting
+                # foreground instead of rejecting a possibly open room.
 
     def _guard_room(self,focus,authorize):
         authorize()

@@ -13,6 +13,7 @@ import time
 from app import accessibility_navigation as nav
 from app.desktop_control import desktop_transaction
 from app.hybrid_room import _image, _rect, _reject, result_rows, title_rect
+from app.room_title import emoji_review_query, emoji_review_title_matches
 
 
 _TTL = 120
@@ -33,6 +34,8 @@ class Evidence:
 class Ticket:
     viewer: bytes
     name: str
+    query_name: str
+    ignore_emoji: bool
     expires: float
     shell: object
     evidence: Evidence
@@ -109,17 +112,25 @@ class OpenReview:
         self.lock=Lock()
         self.pending={}
 
-    def start(self,session,name,authorize):
-        if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
-            _reject("invalid_chat_request")
+    def start(self,session,name,authorize,*,ignore_emoji=False):
+        if ignore_emoji:
+            query_name=emoji_review_query(name)
+            if query_name is None:
+                _reject("invalid_chat_request")
+        else:
+            if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
+                _reject("invalid_chat_request")
+            query_name=name
         with desktop_transaction(timeout=5):
             authorize()
             h=self.hybrid
             shell,data,query_verified=h.prepare_search(
-                name,authorize=authorize,require_exact_query=True,
+                query_name,authorize=authorize,require_exact_query=True,
                 before_search=lambda shell:self.current._maximize_shell(shell,authorize))
             h._guard_shell(shell,data)
             evidence,query,images,rows=_snapshot_evidence(data)
+            if ignore_emoji and len(rows)!=1:
+                _reject("open_review_emoji_ambiguous")
             authorize()
             h._guard_shell(shell,data)
             candidates=[{"index":i,"title_png":_png(image),"uia_exact":bool(rows[i][10]&65536)}
@@ -134,12 +145,13 @@ class OpenReview:
                         del self.pending[key]
                 while len(self.pending)>=6:
                     del self.pending[next(iter(self.pending))]
-                self.pending[token]=Ticket(viewer,name,now+_TTL,shell,evidence)
+                self.pending[token]=Ticket(viewer,name,query_name,ignore_emoji,now+_TTL,shell,evidence)
             print("KAKAO_OPEN_REVIEW prepared candidates",len(rows),"query_exact",query_verified,flush=True)
             return {"state":"review_required","ticket":token,"expires_in":_TTL,
-                    "query_png":_png(query),"query_exact":query_verified,"candidates":candidates}
+                    "query_png":_png(query),"query_exact":query_verified,"candidates":candidates,
+                    **({"ignore_emoji":True,"query_name":query_name} if ignore_emoji else {})}
 
-    def _take(self,session,token,name,index,confirmed,query_confirmed):
+    def _take(self,session,token,name,index,confirmed,query_confirmed,ignore_emoji):
         viewer=_digest(session.encode())
         with self.lock:
             item=self.pending.get(token)
@@ -148,7 +160,7 @@ class OpenReview:
             # Consume even if this same viewer supplies stale or mismatched
             # input; a failed confirmation never enables a second click.
             del self.pending[token]
-        if (name!=item.name or type(index) is not int or not 0<=index<len(item.evidence.rows) or
+        if (name!=item.name or ignore_emoji is not item.ignore_emoji or type(index) is not int or not 0<=index<len(item.evidence.rows) or
                 confirmed is not True or query_confirmed is not True):
             _reject("open_review_confirmation_required")
         exact=[i for i,row in enumerate(item.evidence.rows) if row[10]&65536]
@@ -156,13 +168,13 @@ class OpenReview:
             _reject("open_review_confirmation_required")
         return item
 
-    def open(self,session,token,name,index,confirmed,query_confirmed,authorize):
+    def open(self,session,token,name,index,confirmed,query_confirmed,authorize,*,ignore_emoji=False):
         with desktop_transaction(timeout=5):
             authorize()
-            item=self._take(session,token,name,index,confirmed,query_confirmed)
+            item=self._take(session,token,name,index,confirmed,query_confirmed,ignore_emoji)
             h=self.hybrid
             for attempt in range(3):
-                data=h._observe(authorize,item.name)
+                data=h._observe(authorize,item.query_name)
                 h._guard_shell(item.shell,data)
                 after,_,_,rows=_snapshot_evidence(data,authorized_recheck=True)
                 if _same_evidence(item.evidence,after):
@@ -175,6 +187,14 @@ class OpenReview:
                 time.sleep(.22)
             authorize()
             h._guard_shell(item.shell,data)
+            if item.ignore_emoji:
+                if len(rows)!=1:
+                    _reject("open_review_emoji_ambiguous")
+                focus=h.select_open_for_emoji_review(item.shell,data,rows[index],item.name,authorize=authorize)
+                if not emoji_review_title_matches(item.name,focus.title):
+                    _reject("open_review_title_unverified")
+                print("KAKAO_OPEN_REVIEW exact_native_name_text_verified",flush=True)
+                return {**self.current._finish_open(focus,authorize),"ignore_emoji":True}
             focus=h.select_open(item.shell,data,rows[index],item.name,authorize=authorize)
             if focus.title!=item.name:
                 _reject("open_review_title_unverified")

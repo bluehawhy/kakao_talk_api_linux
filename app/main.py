@@ -1515,6 +1515,7 @@ def close_active_kakao_window(authorization: str | None = Header(default=None)):
 class OpenReviewStartRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
     name: StrictStr = Field(min_length=1,max_length=120)
+    ignore_emoji: StrictBool = False
 
 
 class OpenReviewConfirmRequest(OpenReviewStartRequest):
@@ -1530,7 +1531,7 @@ def start_open_review(body: OpenReviewStartRequest, authorization: str | None = 
         authorize_viewer_session(authorization)
     auth()
     try:
-        return JSONResponse(_open_review.start(authorization,body.name,auth),headers=NO_STORE)
+        return JSONResponse(_open_review.start(authorization,body.name,auth,ignore_emoji=body.ignore_emoji),headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -1542,7 +1543,7 @@ def confirm_open_review(body: OpenReviewConfirmRequest, authorization: str | Non
     auth()
     try:
         return JSONResponse(_open_review.open(authorization,body.ticket,body.name,body.index,
-                                               body.confirmed,body.query_confirmed,auth),headers=NO_STORE)
+                                               body.confirmed,body.query_confirmed,auth,ignore_emoji=body.ignore_emoji),headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
