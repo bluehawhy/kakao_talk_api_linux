@@ -32,6 +32,7 @@
     .control-row > input { flex:1 0 160px; width:1px; }
     .control-row .row-status { flex:1 1 auto; min-width:120px; overflow:hidden; text-overflow:ellipsis; color:#cbd5e1; font-size:13px; }
     .control-row .row-title { min-width:max-content; }
+    .room-target-note:not(.sr-only) { display:block; margin-top:6px; color:#f5d87a; font-size:13px; }
     .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
     .screen-toolbar { justify-content:flex-start; }
     .screen-label { padding:9px 16px; color:#cbd5e1; font-size:13px; border-top:1px solid #30394d; }
@@ -133,7 +134,7 @@
             <button id="web-chat-send-maximize" type="button" disabled>카카오톡 창 최대화</button>
             <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
           </div>
-          <span id="web-active-chat-room" class="sr-only" role="status" aria-live="polite"></span>
+          <span id="web-active-chat-room" class="room-target-note sr-only" role="status" aria-live="polite"></span>
           <p id="web-chat-window-status" class="row-status" role="status" aria-live="polite"></p>
           <p class="ocr-summary">열린 방은 이름이 자동으로 표시돼요. 다른 방을 열려면 이름을 바꿔 검색하세요.</p>
         </section>
@@ -1838,10 +1839,27 @@
       const name=document.getElementById("web-active-chat-room");
       const field=document.getElementById("web-chat-send-room");
       let revision=0,busy=false,manual=false,session=null;
-      function show(text){if(name.textContent!==text)name.textContent=text;}
-      function display(value){
+      let state="unknown",activeRoom="";
+      function show(text,visible=false){
+        if(name.textContent!==text)name.textContent=text;
+        name.classList.toggle("sr-only",!visible);
+      }
+      function render(){
+        const query=field.value.trim();
+        if(!token){show("");return;}
+        if(state==="open"){
+          const different=query!==activeRoom;
+          show("현재 열린 채팅방: "+activeRoom+(different?" · 메시지 작업은 이 방에서 실행돼요.":""),different);
+        }else if(state==="none"){
+          show(query?"열린 채팅방이 없어요. 입력한 이름은 검색어예요.":"현재 열린 채팅방이 없어요.",!!query);
+        }else{
+          show("현재 열린 채팅방을 확인하지 못했어요.",!!query);
+        }
+      }
+      function display(next,value=""){
+        state=next;activeRoom=value;
         if(!manual&&field.value!==value)field.value=value;
-        show(value?"현재 열린 채팅방: "+value:"현재 열린 채팅방이 없어요.");
+        render();
       }
       async function refresh(){
         if(busy||!token||document.hidden)return;
@@ -1851,25 +1869,26 @@
           const room=await api("/v1/desktop/chat-send/current-room");
           if(attempt!==revision)return;
           if(room.state==="open"&&typeof room.room_name==="string"&&room.room_name){
-            display(room.room_name);
+            display("open",room.room_name);
           }else if(room.state==="none"){
-            display("");
-          }else show("현재 채팅방을 확인하지 못했어요.");
+            display("none");
+          }else display("unknown");
         }catch(error){
           if(attempt!==revision)return;
           if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
-          show("현재 채팅방을 확인하지 못했어요.");
+          display("unknown");
         }finally{if(attempt===revision)busy=false;}
       }
       function reopen(){
-        revision++;busy=false;manual=false;refresh();
+        revision++;busy=false;manual=false;state="unknown";activeRoom="";
+        render();refresh();
       }
-      field.addEventListener("input",()=>{manual=true;});
+      field.addEventListener("input",()=>{manual=true;render();});
       window.addEventListener("kakao-chat-session",()=>{
         if(session===token)return;
         session=token;revision++;busy=false;manual=false;
+        display("unknown");
         if(token)refresh();
-        else{field.value="";show("");}
       });
       window.addEventListener("kakao-chat-window-changed",reopen);
       window.addEventListener("kakao-chat-window-closed",reopen);
