@@ -57,6 +57,7 @@ class LiveSearchTests(TestCase):
         self.commands=self.enterContext(patch.object(checks,"_run",return_value=b"8"))
         self.enterContext(patch.object(checks.nav,"_run",self.commands))
         self.enterContext(patch.object(checks.nav,"visually_chat",side_effect=lambda f,**_k:f["_test_kind"]=="chats"))
+        self.enterContext(patch.object(checks.nav,"main_render_missing",side_effect=lambda f:f["_test_kind"]=="blank"))
         self.enterContext(patch.object(checks,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks,"confirm_pointer",return_value=None))
         self.enterContext(patch.object(checks.time,"sleep"))
@@ -92,7 +93,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 친구→채팅 전환은 클릭 한 번뿐이고, 검색 입력/결과가 뒤의 별도 요청에만 실행되는지 확인.
         before,after=frame(kind="friends"),frame()
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
-        self.snap.side_effect=[before,before,after,after]
+        self.snap.side_effect=[before,after]
         tab=self.post("tab").json()
         self.assertEqual(tab["state"],"tab_verified")
         self.assertEqual((tab["before"],tab["after"]),("friends","chats"))
@@ -115,7 +116,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 실기기에서 통과한 기존 탭 전환 API 동작을 그대로 사용하고 사전 포인터 이동이나 두 번째 입력을 추가하지 않는다.
         before,after=frame(kind="friends"),frame()
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
-        self.snap.side_effect=[before,before,after,after]
+        self.snap.side_effect=[before,after]
         with patch.object(checks,"settle_pointer") as move:
             r=self.post("tab")
         self.assertEqual(r.json()["transport"],"shared_tab_navigation")
@@ -124,14 +125,35 @@ class LiveSearchTests(TestCase):
         self.desktop.click.assert_called_once_with(34,110)
         self.desktop.press.assert_not_called()
 
-    def test_stage1_rejects_fresh_transition_without_click(self):
-        # 목적/방법: 기존 경로 내부의 새로운 관측에서 다른 탭이면 명시적 친구→채팅 클릭이나 성공 보고를 하지 않는다.
-        self.snap.side_effect=[frame(kind="friends"),frame()]
+    def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
+        # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.
+        before,after=frame(kind="unknown"),frame()
+        self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
+        self.snap.side_effect=[before,after]
         r=self.post("tab")
-        self.assertEqual(r.json()["detail"]["code"],"friends_view_changed_before_tab")
-        self.assertFalse(r.json()["detail"]["action_attempted"])
-        self.desktop.click.assert_not_called()
+        self.assertEqual(r.json()["detail"]["code"],"friends_view_not_observed_before_tab")
+        self.assertTrue(r.json()["detail"]["action_attempted"])
+        self.assertNotIn("tab_ticket",r.json())
+        self.desktop.click.assert_called_once_with(34,110)
         self.desktop.press.assert_not_called()
+
+    def test_stage1_resize_between_native_before_and_after_cannot_claim_same_view(self):
+        # 목적/방법: 기존 클릭이 성공을 반환해도 중간에 창 크기가 바뀌면 전환 검수 토큰을 발급하지 않는다.
+        before,after=frame(kind="friends"),frame()
+        bigger=Shell(8,15,"fixture-process","카카오톡",400,660)
+        geo=(0,0,400,660)
+        def transport(action,authorize,desktop,*,blank_setup,observe_frame,dispatch_started):
+            observe_frame("initial",SHELL,GEO,before,None)
+            observe_frame("before_click",SHELL,GEO,before,TAB)
+            dispatch_started()
+            self.current[:]=[bigger,geo]
+            observe_frame("after_click",bigger,geo,after,None)
+            return {"state":"navigation_verified"}
+        with patch.object(checks.nav,"navigate",side_effect=transport) as shared:
+            r=self.post("tab")
+        self.assertEqual(r.json()["detail"]["code"],"tab_geometry_changed_during_action")
+        self.assertNotIn("tab_ticket",r.json())
+        shared.assert_called_once()
 
     def test_stage1_stale_view_never_reclicks(self):
         # 목적/방법: 친구 화면이 클릭 후에도 남아도 전환 성공으로 오인하거나 재클릭하지 않는다.
@@ -143,7 +165,7 @@ class LiveSearchTests(TestCase):
         self.assertEqual(detail["code"],"chat_view_unconfirmed_after_click")
         self.assertTrue(detail["action_attempted"])
         self.assertEqual(detail["tab_trace"]["transport"],"shared_tab_navigation")
-        self.assertEqual(detail["tab_trace"]["readbacks"],["friends"]*3)
+        self.assertEqual(detail["tab_trace"]["readbacks"],["friends"])
         self.desktop.click.assert_called_once_with(34,110)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.desktop.press.assert_not_called()
@@ -155,7 +177,7 @@ class LiveSearchTests(TestCase):
         geo=(0,0,400,660)
         for data in (before,after):
             data["_native_shell"],data["_native_geometry"]=bigger,geo
-        self.snap.side_effect=[blank,before,before,before,after,after]
+        self.snap.side_effect=[blank,before,before,after]
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
         events=[]
         def resize(_,action,*,expected):
@@ -296,13 +318,13 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         def refused(*_,prekey_refusal,staged):
             self.assertTrue(staged)
-            prekey_refusal("value_pattern_unsupported")
+            prekey_refusal("value_pattern_native_edit_class_unverified")
             return None
         self.native_write.side_effect=refused
         self.snap.side_effect=[self.empty,self.empty]
         r=self.post("query",tab_ticket=tab,query="ㄱㄴ",request_id=str(uuid4()))
         self.assertEqual(r.json()["detail"]["code"],"search_value_pattern_unavailable")
-        self.assertIn("native_value_pattern_unsupported",r.json()["detail"]["query_steps"])
+        self.assertIn("native_value_pattern_native_edit_class_unverified",r.json()["detail"]["query_steps"])
         self.assertFalse(r.json()["detail"]["action_attempted"])
         self.desktop.press.assert_not_called()
         self.native_write.assert_called_once()
@@ -336,17 +358,24 @@ class LiveSearchTests(TestCase):
         evidence={**self.empty,"_verified_visual_chat":True}
         values=[
             b"search_value_prekey value_pattern_unsupported",
+            b"search_value_prekey value_pattern_native_edit_owner_unverified",
+            b"search_value_prekey value_pattern_native_edit_style_unverified",
             b"search_input_unconfirmed uia_value_pattern 50004",
+            b"search_input_unconfirmed native_standard_edit 50004",
+            b"search_input_exact native_standard_edit 50004",
             b"search_input_exact uia_value_pattern 50004",
         ]
         refusals=[]
         with patch.object(obj,"_guard_shell"),patch.object(hybrid_room,"_run",side_effect=values) as cmd:
-            for expected in (None,False,True):
+            for expected in (None,None,None,False,False,True,True):
                 actual=obj._native_replace_search(SHELL,evidence,EDIT,"합성검색",lambda:None,
                                                   staged=True,prekey_refusal=refusals.append)
                 self.assertIs(actual,expected)
-        self.assertEqual(refusals,["value_pattern_unsupported"])
-        self.assertTrue(all(request.args[2]=="staged_search_query" for request in cmd.call_args_list))
+        self.assertEqual(refusals,["value_pattern_unsupported","value_pattern_native_edit_owner_unverified",
+                                  "value_pattern_native_edit_style_unverified"])
+        self.assertTrue(all(request.args==("wine","/opt/kakao/kakao-accessibility.exe",
+                         "staged_search_query","합성검색","122,83,286,102")
+                            for request in cmd.call_args_list))
 
     def test_focused_copy_marker_failure_reports_precise_phase_and_never_retypes(self):
         # 목적/방법: 한 번 입력 요청 후 실제 값 복사가 되지 않으면 구체적 원인을 남기고 재입력하지 않는다.

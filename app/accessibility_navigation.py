@@ -440,8 +440,8 @@ def _observe(authorize,control,**options):
 
 
 def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None,
-             stage_guard=None, dispatch_started=None):
-    """The shared menu transport; optional guards are trusted server-only callbacks."""
+             blank_setup=None, observe_frame=None, dispatch_started=None):
+    """The shared menu transport; optional observation callbacks are server-only."""
     control=control or DesktopControl()
     with desktop_transaction(timeout=2):
         authorize()
@@ -450,9 +450,11 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         geom=_geometry(shell)
         recovery=MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
         before=_observe(authorize,control)
-        if stage_guard is not None:
-            stage_guard(shell,geom,before)
+        if observe_frame is not None:
+            observe_frame("initial",shell,geom,before,None)
         if main_render_missing(before):
+            if blank_setup is not None:
+                return blank_setup(shell,geom)
             before=recovery()
             if before is None or main_render_missing(before):
                 return {"state":"render_unconfirmed","action":action}
@@ -469,6 +471,8 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                     before,shown=_refresh_search(before,shell,authorize,control,recovery=recovery)
                     if not shown:
                         return {"state":"render_unconfirmed","action":action}
+                if observe_frame is not None:
+                    observe_frame("already",shell,geom,before,None)
                 return {"state":"already_verified","action":action}
         row=target(before,action)
         x,y,w,h=before["bounds"]
@@ -477,6 +481,8 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         gx,gy,gw,gh=geom
         if not (gx<=px<gx+gw and gy<=py<gy+gh):
             raise NavigationError("navigation_target_unverified")
+        if observe_frame is not None:
+            observe_frame("before_click",shell,geom,before,row)
         # Before any click, recheck both the main-window identity and the exact
         # same captured pixels. Authorization precedes the final read-only check.
         authorize()
@@ -540,6 +546,8 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
             return {"state":"navigation_unconfirmed","action":action}
         if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
             return {"state":"navigation_unconfirmed","action":action}
+        if observe_frame is not None:
+            observe_frame("after_click",shell,geom,after,None)
         if _state(after,action):
             if action=="search_button":
                 try:

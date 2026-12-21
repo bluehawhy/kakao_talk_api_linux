@@ -295,95 +295,80 @@ class LiveSearchCheck:
         return shell,geo,frame
 
     def _tab(self,session,authorize):
-        xid=int(_run("xdotool","getactivewindow",timeout=1))
-        shell=shell_identity(xid,focused=True)
-        geometry=_geometry(shell)
-        frame=self._snapshot(shell,geometry,authorize)
-        size=list(geometry[2:])
-        state=self._view(frame)
-        trace={"initial_view":state,"initial_client_size":size}
-        transport=None
         attempted=False
+        captured={}
+        trace={"transport":"shared_tab_navigation"}
+
+        def capture(when,shell,geometry,frame,row):
+            # Do not run UIA, OCR or move the pointer in either callback.
+            # Evidence is evaluated after the genuine legacy action, never
+            # by introducing a second preflight or new post-click sampling.
+            captured[when]=(shell,geometry,frame,row)
+
+        def prepare_blank(shell,geometry):
+            trace.update(initial_view="blank",initial_client_size=list(geometry[2:]),
+                         recovery="maximize_requested")
+            fresh,actual,frame=self._measured_resize(
+                shell,geometry,authorize,"maximize","main_blank_recovery_unconfirmed")
+            state=self._view(frame)
+            trace.update(recovery="maximized",view_after_recovery=state,
+                         client_size=list(actual[2:]))
+            if state not in {"friends","chats"}:
+                raise LiveSearchError("main_render_blank")
+            return {"state":"repaint_ready","after":state,**trace}
+
+        def mark_dispatch():
+            nonlocal attempted
+            attempted=True
+
         try:
-            if state=="blank":
-                trace["recovery"]="maximize_requested"
-                shell,geometry,frame=self._measured_resize(
-                    shell,geometry,authorize,"maximize","main_blank_recovery_unconfirmed")
-                size=list(geometry[2:])
-                state=self._view(frame)
-                trace["recovery"]="maximized"
-                trace["view_after_recovery"]=state
-                if state in {"friends","chats"}:
-                    # Real Wine sometimes accepts the first click after a
-                    # reflow without switching. A new explicit action is
-                    # required; repaint is never a tab transition receipt.
-                    return {"state":"repaint_ready","after":state,"client_size":size,**trace}
-            if state=="chats":
-                return {"state":"already_on_chats","after":"chats","client_size":size,
-                        "tab_ticket":self._tab_receipt(session,shell,geometry),**trace}
-            if state!="friends":
-                raise LiveSearchError("friends_view_unconfirmed" if state!="blank" else "main_render_blank")
-            try:
-                row=nav.target(frame,"chat_tab")
-            except nav.NavigationError as exc:
-                raise LiveSearchError("chat_tab_target_unverified") from exc
-            trace["target_rect"]=row[1:5]
-            transport="shared_tab_navigation"
-
-            def guard_dispatch(selected,physical,fresh):
-                # Keep the already proven legacy route identical: no extra
-                # pointer warps or alternate click transports. For this QA
-                # path only, freshly prove the same Friends frame and its
-                # unique dynamically owned tab before legacy chooses it.
-                if selected!=shell or physical!=geometry:
-                    raise LiveSearchError("kakao_main_changed")
-                if self._view(fresh)!="friends":
-                    raise LiveSearchError("friends_view_changed_before_tab")
-                try:
-                    target=nav.target(fresh,"chat_tab")
-                except nav.NavigationError as exc:
-                    raise LiveSearchError("chat_tab_target_unverified") from exc
-                if target[1:6]!=row[1:6]:
-                    raise LiveSearchError("chat_tab_target_changed")
-
-            def mark_dispatch():
-                nonlocal attempted
-                attempted=True
-
-            landed=nav.navigate("chat_tab",authorize,self.desktop,stage_guard=guard_dispatch,
-                                 dispatch_started=mark_dispatch)
+            landed=nav.navigate("chat_tab",authorize,self.desktop,blank_setup=prepare_blank,
+                                observe_frame=capture,dispatch_started=mark_dispatch)
+            if landed["state"]=="repaint_ready":
+                return landed
             trace["navigation_receipt"]=landed["state"]
+            record=captured.get("before_click") or captured.get("initial")
+            if record is None:
+                raise LiveSearchError("tab_window_observation_unavailable")
+            shell,geometry,frame,row=record
+            before=self._view(frame)
+            trace.update(initial_view=before,initial_client_size=list(geometry[2:]))
+            if row is not None:
+                trace["target_rect"]=row[1:5]
+
+            evidence=captured.get("after_click" if attempted else "already")
+            if evidence is None:
+                raise LiveSearchError("chat_view_unconfirmed_after_click" if attempted else
+                                      "tab_navigation_not_dispatched")
+            fresh,actual,after,_=evidence
+            size=list(actual[2:])
+            self._guard(fresh,actual,authorize)
+            if self._tab_identity(shell)!=self._tab_identity(fresh):
+                raise LiveSearchError("kakao_main_changed")
+            state=self._view(after)
+            trace.update(client_size=size,readbacks=[state])
             if not attempted:
-                raise LiveSearchError("tab_navigation_not_dispatched")
-            trace["readbacks"]=[]
-            for delay in (.50,.40,.32):
-                time.sleep(delay)
-                try:
-                    after=self._snapshot(shell,geometry,authorize)
-                except DesktopError as exc:
-                    if str(exc)!="accessibility_frame_changed":
-                        raise
-                    trace["readbacks"].append("changing")
-                    continue
-                current_view=self._view(after)
-                if current_view=="chats":
-                    # Positive rendered Chats heading plus visible list pane,
-                    # not merely an accessibility state/accepted click.
-                    if not any(r[5]==50008 and r[1]>=nav._layout(after)[2] and r[3]>=size[0]//3
-                               and r[4]>=size[1]//4 and r[2]>=65 for r in after["rows"]):
-                        trace["readbacks"].append("chats_header_only")
-                        continue
-                    trace["readbacks"].append(current_view)
-                    return {"state":"tab_verified","before":"friends","after":"chats","transport":transport,
-                            "client_size":size,"tab_ticket":self._tab_receipt(session,shell,geometry),**trace}
-                trace["readbacks"].append(current_view)
-            raise LiveSearchError("chat_view_unconfirmed_after_click",True)
+                if landed["state"]!="already_verified" or state!="chats":
+                    raise LiveSearchError("chat_view_unconfirmed")
+                return {"state":"already_on_chats","after":"chats",
+                        "tab_ticket":self._tab_receipt(session,fresh,actual),**trace}
+            if geometry!=actual:
+                # Rendering recovery inside the legacy action cannot make
+                # the pre-reflow tab proof transferable to a resized pane.
+                raise LiveSearchError("tab_geometry_changed_during_action")
+            if before!="friends":
+                raise LiveSearchError("friends_view_not_observed_before_tab")
+            if landed["state"]!="navigation_verified" or state!="chats":
+                raise LiveSearchError("chat_view_unconfirmed_after_click")
+            if not any(r[5]==50008 and r[1]>=nav._layout(after)[2] and r[3]>=size[0]//3
+                       and r[4]>=size[1]//4 and r[2]>=65 for r in after["rows"]):
+                raise LiveSearchError("chat_list_unconfirmed_after_click")
+            return {"state":"tab_verified","before":"friends","after":"chats",
+                    "tab_ticket":self._tab_receipt(session,fresh,actual),**trace}
         except (ValueError,DesktopError,OSError) as exc:
             reason=exc.reason if isinstance(exc,LiveSearchError) else "chat_tab_readback_failed"
             error=LiveSearchError(reason,attempted or getattr(exc,"attempted",False))
-            error.tab_trace={"client_size":size,**trace}
-            if transport:
-                error.tab_trace["transport"]=transport
+            error.tab_trace=trace
             raise error from exc
 
     def _query(self,book,query,request,authorize):

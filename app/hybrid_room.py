@@ -562,7 +562,9 @@ class HybridRoom:
                 _reject("search_text_unverified")
         capability={b"value_pattern_owner_unverified",b"value_pattern_edit_not_confirmed",
                     b"value_pattern_unsupported",b"value_pattern_writability_unverified",
-                    b"value_pattern_read_unavailable",b"value_pattern_already_exact"}
+                    b"value_pattern_read_unavailable",b"value_pattern_already_exact",
+                    b"value_pattern_native_edit_class_unverified",b"value_pattern_native_edit_owner_unverified",
+                    b"value_pattern_native_edit_style_unverified",b"value_pattern_native_edit_read_unavailable"}
         if staged and len(parts)==2 and outcome==b"search_value_prekey" and parts[1] in capability:
             reason=parts[1].decode("ascii")
             print("KAKAO_HYBRID native_search_replacement prekey_value_capability",reason,flush=True)
@@ -574,7 +576,7 @@ class HybridRoom:
                  b"uia_native_root_wrapper",b"uia_owned_virtual_pane"}
         detailed=(len(parts)==3 and parts[1] in methods and (role==0 or 50000<=role<=50100)
                   and (parts[1]!=b"uia_owned_virtual_pane" or role==50033))
-        if staged and len(parts)==3 and parts[1]==b"uia_value_pattern":
+        if staged and len(parts)==3 and parts[1] in {b"uia_value_pattern",b"native_standard_edit"}:
             detailed=role==50004
         if outcome not in success or (len(parts)!=1 and not detailed):
             print("KAKAO_HYBRID native_search_replacement invalid_receipt",flush=True)

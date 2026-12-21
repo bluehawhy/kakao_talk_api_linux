@@ -1779,6 +1779,72 @@ static int live_main_control(const Client &c,const wchar_t *encoded,bool chat_ta
     return 78;
 }
 
+static int search_value_no_write(const char *reason) {
+    std::printf("search_value_prekey %s\n",reason);
+    return 0;
+}
+
+// Use text messages only on an independently proven, focused Unicode Edit
+// child. On a custom/popup/root HWND WM_SETTEXT could change a title, so
+// neither a rectangle nor a matching app process is sufficient by itself.
+static int set_standard_search_edit(const Client &c,IUIAutomationElement *edit,HWND focus,
+                                    const RECT &expected,const wchar_t *query) {
+    if(!focus || focus==c.hwnd || !IsWindowUnicode(focus))
+        return search_value_no_write("value_pattern_native_edit_class_unverified");
+    wchar_t klass[24]{};
+    const auto standard=[&] {
+        return GetClassNameW(focus,klass,ARRAYSIZE(klass)) &&
+               !_wcsicmp(klass,L"Edit");
+    };
+    if(!standard()) return search_value_no_write("value_pattern_native_edit_class_unverified");
+    const auto owned=[&] {
+        RECT rect{};
+        return win32_owned_search_hit(c,focus,expected) && !composer_hit(c,edit,expected) &&
+               standard() && IsWindowUnicode(focus) && GetWindowRect(focus,&rect) &&
+               EqualRect(&rect,&expected) && c.guard();
+    };
+    const auto writable=[&] {
+        const LONG_PTR style=GetWindowLongPtrW(focus,GWL_STYLE);
+        return (style&WS_CHILD) && !(style&(WS_DISABLED|ES_READONLY|ES_PASSWORD|ES_MULTILINE)) &&
+               native_composer_control_safe(focus);
+    };
+    if(!owned()) return search_value_no_write("value_pattern_native_edit_owner_unverified");
+    if(!writable()) return search_value_no_write("value_pattern_native_edit_style_unverified");
+    const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+    const auto read=[&](bool &exact) {
+        wchar_t buffer[241]{};
+        DWORD_PTR length=0,copied=0;
+        const bool copied_ok=owned() && writable() &&
+            SendMessageTimeoutW(focus,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+            length<ARRAYSIZE(buffer) &&
+            SendMessageTimeoutW(focus,WM_GETTEXT,ARRAYSIZE(buffer),
+                reinterpret_cast<LPARAM>(buffer),flags,150,&copied);
+        buffer[ARRAYSIZE(buffer)-1]=0;
+        const bool ok=copied_ok && length==copied && copied==wcslen(buffer) && owned() && writable();
+        exact=ok && !wcscmp(buffer,query);
+        SecureZeroMemory(buffer,sizeof(buffer));
+        return ok;
+    };
+    bool already=false;
+    if(!read(already)) return search_value_no_write("value_pattern_native_edit_read_unavailable");
+    if(already) return search_value_no_write("value_pattern_already_exact");
+    if(!owned()) return search_value_no_write("value_pattern_native_edit_owner_unverified");
+    if(!writable()) return search_value_no_write("value_pattern_native_edit_style_unverified");
+    DWORD_PTR receipt=0;
+    const bool called=SendMessageTimeoutW(focus,WM_SETTEXT,0,
+                        reinterpret_cast<LPARAM>(query),flags,400,&receipt);
+    if(called && receipt==TRUE) {
+        bool exact=false;
+        if(read(exact) && exact) {
+            puts("search_input_exact native_standard_edit 50004");
+            return 0;
+        }
+    }
+    // Do not retry or fall back: the window may have processed WM_SETTEXT.
+    puts("search_input_unconfirmed native_standard_edit 50004");
+    return 0;
+}
+
 // Narrow alternative for staged QA on a broken virtual-Pane focus
 // wrapper. SetValue targets the proven Edit itself (not a global key).
 // A returned prekey receipt means SetValue was never called. Anything
@@ -1797,7 +1863,7 @@ static int set_verified_search_value(const Client &c,IUIAutomationElement *edit,
        explicit_bool(edit,UIA_IsPasswordPropertyId)!=0)
         return no_write("value_pattern_edit_not_confirmed");
     auto value=pattern<IUIAutomationValuePattern>(edit,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
-    if(!value) return no_write("value_pattern_unsupported");
+    if(!value) return set_standard_search_edit(c,edit,focus,rect,query);
     BOOL read_only=TRUE;
     if(FAILED(value->get_CurrentIsReadOnly(&read_only)) || read_only)
         return no_write("value_pattern_writability_unverified");
