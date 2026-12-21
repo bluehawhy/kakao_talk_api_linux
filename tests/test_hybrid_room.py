@@ -359,7 +359,9 @@ class HybridRoomTests(unittest.TestCase):
         shell=h.Shell(10,20,"5","카카오톡",1280,800)
         control,native=Mock(),Mock()
         room=h.HybridRoom(desktop=control,native=native)
-        initial={"bounds":[0,0,1280,800],"rows":[]}
+        pixels=BytesIO()
+        Image.new("RGB",(1280,800),"white").save(pixels,format="PNG")
+        initial={"bounds":[0,0,1280,800],"rows":[],"png":base64.b64encode(pixels.getvalue()).decode()}
         edit=[1,124,95,1050,25,50004,1,1,0,0,48|512]
         after={**initial,"rows":[edit]}
         typed={**initial,"rows":[[*edit[:-1],48|1024|16384]]}
