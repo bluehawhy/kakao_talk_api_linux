@@ -8,13 +8,14 @@ import time
 
 from PIL import ImageChops, ImageDraw
 
-from app import accessibility_navigation as nav
+from app import accessibility_navigation as nav, window_maximize
 from app.accessibility_overlay import _crop, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
-from app.hybrid_room import _image, _result_hit, candidate_result_rows, title_rect
+from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
 from app.internal_draft import temporary_clipboard
+from app.named_chat import NamedChatError
 
 
 class LiveSearchError(DesktopError):
@@ -42,6 +43,19 @@ class QueryProof:
     caret: tuple | None
     before: bytes
     expiry: float
+
+
+def _search_edits(data):
+    # A Wine placeholder Edit with y~=33 can overlap the tab heading even
+    # when UIA says owner matches. Never treat it as the displayed filter.
+    return [r for r in nav._search_edits(data) if 58<=r[2]<=125 and 12<=r[4]<=48]
+
+
+def _title_overlap_edit(data):
+    rail=nav._layout(data)[2]
+    edits=[r for r in data["rows"] if r[5]==50004 and r[7] and r[1]>=rail and
+           26<=r[2]<58 and 12<=r[4]<=32 and r[3]>=90]
+    return len(edits)==1 and not _search_edits(data) and nav._keyboard_search_edit(data) is None
 
 
 def _same_field(a,b):
@@ -113,6 +127,7 @@ class LiveSearchCheck:
         self.desktop=desktop or DesktopControl()
         self.native=NativeSearch()
         self.native.desktop=self.desktop
+        self.hybrid=HybridRoom(desktop=self.desktop,native=self.native)
         self.clock=clock
         # Serialization uses the same desktop lock as other Kakao actions.
         # A worker restart intentionally invalidates all transient proofs.
@@ -143,7 +158,7 @@ class LiveSearchCheck:
             return "friends" if heading[0]=="친구" else "chats"
         return "chats" if nav.visually_chat(data,structural=True) else "unknown"
 
-    def _click(self,shell,geometry,data,row,authorize):
+    def _click(self,shell,geometry,data,row,authorize,*,legacy_tab=False):
         self._guard(shell,geometry,authorize)
         x,y,w,h=data["bounds"]
         rx,ry,rw,rh=row[1:5]
@@ -153,16 +168,27 @@ class LiveSearchCheck:
                 not (gx<=x+rx<x+rx+rw<=gx+gw and gy<=y+ry<y+ry+rh<=gy+gh)):
             raise LiveSearchError("control_rectangle_unverified")
         point=(x+rx+rw//2,y+ry+rh//2)
-        if settle_pointer(point,shell.id,move=_run,observe=_pointer_path):
-            raise LiveSearchError("control_pointer_unverified")
+        reason=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
+        if reason:
+            error=LiveSearchError("control_pointer_unverified")
+            error.pointer=reason
+            raise error
         if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
             raise LiveSearchError("control_frame_changed")
         self._guard(shell,geometry,authorize)
-        if confirm_pointer(point,shell.id,observe=_pointer_path):
-            raise LiveSearchError("control_pointer_unverified")
+        reason=confirm_pointer(point,shell.id,observe=_pointer_path)
+        if reason:
+            error=LiveSearchError("control_pointer_unverified")
+            error.pointer=reason
+            raise error
         try:
-            # Keep the proven point; DesktopControl.click moves again.
-            _run("xdotool","click","1",timeout=2)
+            if legacy_tab:
+                # The regular web tab control uses one motion and one click
+                # with the standard server timing. Reuse that transport on
+                # this exact proved point, not the generic bare X click.
+                self.desktop.click(*point)
+            else:
+                _run("xdotool","click","1",timeout=2)
         except DesktopError as exc:
             raise LiveSearchError("control_click_unconfirmed",True) from exc
 
@@ -194,7 +220,7 @@ class LiveSearchCheck:
             raise LiveSearchError("search_focus_unverified")
         # A stale title/toolbar Edit is excluded by the caret verifier. A
         # second distinct native-owned candidate is still a contradiction.
-        owned=nav._search_edits(data)
+        owned=_search_edits(data)
         if owned and (len(owned)!=1 or not _same_field(owned[0],edit)):
             raise LiveSearchError("search_focus_unverified")
         return edit
@@ -206,6 +232,63 @@ class LiveSearchCheck:
         self.tabs[token]=TabProof(session,shell,geometry,self.clock()+900)
         return token
 
+    @staticmethod
+    def _tab_identity(shell):
+        return (shell.id,shell.pid,shell.process_start,shell.title)
+
+    def _measured_resize(self,shell,geometry,authorize,action,reason,query=None):
+        self._guard(shell,geometry,authorize)
+        expected=window_maximize.Window(*self._tab_identity(shell))
+        try:
+            receipt=window_maximize.display_mode(authorize,action,expected=expected)
+        except (DesktopError,NamedChatError,ValueError,OSError) as exc:
+            raise LiveSearchError(reason) from exc
+        sizes=receipt.get("geometry",{})
+        mode="maximized" if action=="maximize" else "normal"
+        if (receipt.get("state")!="changed" or receipt.get("mode")!=mode or
+                sizes.get("before")!=list(geometry[2:]) or sizes.get("after")==sizes.get("before")):
+            raise LiveSearchError(reason)
+        fresh=shell_identity(shell.id,focused=True)
+        if self._tab_identity(fresh)!=self._tab_identity(shell):
+            raise LiveSearchError("kakao_main_changed")
+        after=_geometry(fresh)
+        if sizes.get("after")!=list(after[2:]):
+            raise LiveSearchError(reason)
+        # Re-observe; the application's previously blank contents, its new
+        # dynamic UIA targets and the actual position must all be fresh.
+        time.sleep(.28)
+        return fresh,after,self._snapshot(fresh,after,authorize,query)
+
+    def _query_repaint(self,shell,geo,authorize,query,steps):
+        # Paint-only recovery after one search activation. No toggle, focus
+        # click, selection or text is replayed during the resize/readback.
+        expected=window_maximize.Window(*self._tab_identity(shell))
+        reason="search_repaint_unconfirmed"
+        self._guard(shell,geo,authorize)
+        try:
+            initial=window_maximize.display_mode(authorize,expected=expected)
+        except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+            raise LiveSearchError(reason) from exc
+        if initial.get("state")!="observed" or initial.get("geometry",{}).get("after")!=list(geo[2:]):
+            raise LiveSearchError(reason)
+        if initial.get("mode")=="normal":
+            plan=("maximize","restore")
+        elif initial.get("mode")=="maximized":
+            plan=("restore",)
+        else:
+            raise LiveSearchError(reason)
+        for index,action in enumerate(plan):
+            steps.append("repaint_"+action+"_requested")
+            shell,geo,frame=self._measured_resize(shell,geo,authorize,action,reason,query=query)
+            steps.append("repaint_"+action+"_measured")
+            current_view=self._view(frame)
+            # Intermediate maximize can itself paint blank; restore is still
+            # safe on the same measured native window, with no keyboard I/O.
+            # A positively different view means another interaction intervened.
+            if current_view=="friends" or (index==len(plan)-1 and current_view!="chats"):
+                raise LiveSearchError(reason)
+        return shell,geo,frame
+
     def _tab(self,session,authorize):
         xid=int(_run("xdotool","getactivewindow",timeout=1))
         shell=shell_identity(xid,focused=True)
@@ -213,39 +296,68 @@ class LiveSearchCheck:
         frame=self._snapshot(shell,geometry,authorize)
         size=list(geometry[2:])
         state=self._view(frame)
-        if state=="chats":
-            return {"state":"already_on_chats","after":"chats","client_size":size,
-                    "tab_ticket":self._tab_receipt(session,shell,geometry)}
-        if state!="friends":
-            raise LiveSearchError("friends_view_unconfirmed" if state!="blank" else "main_render_blank")
+        trace={"initial_view":state,"initial_client_size":size}
+        transport=None
+        attempted=False
         try:
-            row=nav.target(frame,"chat_tab")
-        except nav.NavigationError as exc:
-            raise LiveSearchError("chat_tab_target_unverified") from exc
-        transport="owned_pointer"
-        try:
-            self._click(shell,geometry,frame,row,authorize)
-        except LiveSearchError as exc:
-            if exc.reason!="control_pointer_unverified" or exc.attempted:
-                raise
-            transport="native_chat_tab"
-            self._native_control(shell,geometry,frame,row,authorize,tab=True)
-        try:
-            for delay in (.50,.40):
+            if state=="blank":
+                trace["recovery"]="maximize_requested"
+                shell,geometry,frame=self._measured_resize(
+                    shell,geometry,authorize,"maximize","main_blank_recovery_unconfirmed")
+                size=list(geometry[2:])
+                state=self._view(frame)
+                trace["recovery"]="maximized"
+                trace["view_after_recovery"]=state
+            if state=="chats":
+                return {"state":"already_on_chats","after":"chats","client_size":size,
+                        "tab_ticket":self._tab_receipt(session,shell,geometry),**trace}
+            if state!="friends":
+                raise LiveSearchError("friends_view_unconfirmed" if state!="blank" else "main_render_blank")
+            try:
+                row=nav.target(frame,"chat_tab")
+            except nav.NavigationError as exc:
+                raise LiveSearchError("chat_tab_target_unverified") from exc
+            trace["target_rect"]=row[1:5]
+            transport="legacy_owned_pointer"
+            try:
+                self._click(shell,geometry,frame,row,authorize,legacy_tab=True)
+            except LiveSearchError as exc:
+                if exc.reason!="control_pointer_unverified" or exc.attempted:
+                    raise
+                trace["pointer_rejection"]=exc.pointer
+                transport="native_chat_tab"
+                self._native_control(shell,geometry,frame,row,authorize,tab=True)
+            attempted=True
+            trace["readbacks"]=[]
+            for delay in (.50,.40,.32):
                 time.sleep(delay)
-                after=self._snapshot(shell,geometry,authorize)
-                if self._view(after)=="chats":
+                try:
+                    after=self._snapshot(shell,geometry,authorize)
+                except DesktopError as exc:
+                    if str(exc)!="accessibility_frame_changed":
+                        raise
+                    trace["readbacks"].append("changing")
+                    continue
+                current_view=self._view(after)
+                if current_view=="chats":
                     # Positive rendered Chats heading plus visible list pane,
                     # not merely an accessibility state/accepted click.
                     if not any(r[5]==50008 and r[1]>=nav._layout(after)[2] and r[3]>=size[0]//3
                                and r[4]>=size[1]//4 and r[2]>=65 for r in after["rows"]):
+                        trace["readbacks"].append("chats_header_only")
                         continue
+                    trace["readbacks"].append(current_view)
                     return {"state":"tab_verified","before":"friends","after":"chats","transport":transport,
-                            "client_size":size,"tab_ticket":self._tab_receipt(session,shell,geometry)}
+                            "client_size":size,"tab_ticket":self._tab_receipt(session,shell,geometry),**trace}
+                trace["readbacks"].append(current_view)
+            raise LiveSearchError("chat_view_unconfirmed_after_click",True)
         except (ValueError,DesktopError,OSError) as exc:
             reason=exc.reason if isinstance(exc,LiveSearchError) else "chat_tab_readback_failed"
-            raise LiveSearchError(reason,True) from exc
-        raise LiveSearchError("chat_view_unconfirmed_after_click",True)
+            error=LiveSearchError(reason,attempted or getattr(exc,"attempted",False))
+            error.tab_trace={"client_size":size,**trace}
+            if transport:
+                error.tab_trace["transport"]=transport
+            raise error from exc
 
     def _query(self,book,query,request,authorize):
         if request in book.requests or len(book.requests)>=32:
@@ -259,11 +371,13 @@ class LiveSearchCheck:
             raise LiveSearchError("chat_view_unconfirmed")
         attempted=False
         focus_method="native_caret"
+        steps=["chats_painted"]
+        initial_size=list(geo[2:])
         try:
             try:
                 edit=self._focus(before)
             except LiveSearchError:
-                edits=nav._search_edits(before)
+                edits=_search_edits(before)
                 if len(edits)>1 or nav._keyboard_search_edit(before) is not None:
                     raise LiveSearchError("search_edit_ambiguous")
                 if edits:
@@ -290,12 +404,23 @@ class LiveSearchCheck:
                         # corroborated by the actual magnifier. Never press a
                         # shortcut after this click, even if readback fails.
                         focus_method="owned_magnifier"
-                        self._click(shell,geo,before,button,authorize)
+                        try:
+                            self._click(shell,geo,before,button,authorize)
+                        except LiveSearchError as exc:
+                            if exc.reason!="control_pointer_unverified" or exc.attempted:
+                                raise
+                            steps.append("magnifier_pointer_refused_preclick")
+                            button=None
+                        else:
+                            steps.append("magnifier_click_sent")
                     else:
+                        button=None
+                    if button is None:
                         focus_method="guarded_shortcut"
                         self._guard(shell,geo,authorize)
                         attempted=True
                         self.native.shortcut(shell)
+                        steps.append("search_shortcut_sent")
                 attempted=True
                 for delay in (.45,.36):
                     time.sleep(delay)
@@ -308,13 +433,29 @@ class LiveSearchCheck:
                     except LiveSearchError:
                         pass
                 else:
-                    if nav._search_edits(before):
-                        reason="search_focus_missing_after_activation"
+                    if _title_overlap_edit(before):
+                        try:
+                            shell,geo,before=self._query_repaint(shell,geo,authorize,query,steps)
+                        except LiveSearchError as exc:
+                            if exc.reason!="search_repaint_unconfirmed":
+                                raise
+                            if len(steps)>1 and steps[-1].startswith("repaint_"):
+                                raise
+                            raise LiveSearchError("search_edit_not_in_search_band") from exc
+                        # Both the ongoing query proof and subsequent read-only
+                        # result verification must target the measured new size.
+                        book.shell,book.geometry=shell,geo
+                        try:
+                            edit=self._focus(before)
+                        except LiveSearchError as exc:
+                            raise LiveSearchError("search_focus_missing_after_repaint") from exc
+                    elif _search_edits(before):
+                        raise LiveSearchError("search_focus_missing_after_activation")
                     elif any(r[5]==50004 and r[7] for r in before["rows"]):
-                        reason="search_edit_not_in_search_band"
+                        raise LiveSearchError("search_edit_not_in_search_band")
                     else:
-                        reason="search_edit_missing_after_activation"
-                    raise LiveSearchError(reason)
+                        raise LiveSearchError("search_edit_missing_after_activation")
+            steps.append("focus_ok")
             first=nav._edit_crop(before,edit)
             caret_before=_caret_crop(before,edit)
             baseline=_viewport(before)[1]
@@ -332,21 +473,50 @@ class LiveSearchCheck:
                     raise LiveSearchError("chat_view_changed_during_search")
                 return frame,current
 
-            # Do not use a clipboard alone as proof: no new fetch reuses the
-            # requested string as clipboard evidence. Only a guarded actual
-            # UIA value or freshly copied focused field is accepted.
-            with temporary_clipboard(query.encode("utf-8")):
-                focused()
+            # A native one-shot input requires its exact Edit and actual
+            # caret again. Clipboard can replace it only on the native
+            # helper's explicit *pre-key* refusal; ambiguous native writes
+            # are never followed by another write.
+            checked,current=focused()
+            try:
+                native_exact=self.hybrid._native_replace_search(
+                    shell,{**checked,"_verified_visual_chat":True},current,query,authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 attempted=True
-                self.desktop.press("ctrl+a")
-                focused()
-                self.desktop.press("ctrl+v")
-                time.sleep(.75)  # Keep the X selection owner alive for Wine.
+                steps.append("native_input_outcome_unknown")
+                raise LiveSearchError("native_search_input_unconfirmed",True) from exc
+            if native_exact is None:
+                steps.append("native_prekey_refusal")
+
+                def owned_focus():
+                    frame,caret=focused()
+                    edits=_search_edits(frame)
+                    if len(edits)!=1 or not _same_field(edits[0],caret):
+                        raise LiveSearchError("clipboard_search_owner_unverified")
+
+                # Win32's focus-only refusal is never permission to type
+                # into a weak virtual row. Require a separately owned hit.
+                owned_focus()
+                with temporary_clipboard(query.encode("utf-8")):
+                    steps.append("clipboard_ready")
+                    owned_focus()
+                    attempted=True
+                    self.desktop.press("ctrl+a")
+                    steps.append("select_all_sent")
+                    owned_focus()
+                    self.desktop.press("ctrl+v")
+                    steps.append("paste_sent")
+                    time.sleep(.75)  # Keep the X selection owner alive for Wine.
+            else:
+                attempted=True
+                steps.append("native_input_attempted")
+                time.sleep(.32)
             after,field=focused()
-            method="uia_value"
-            if not field[10]&16384:
-                if field[10]&1024:
-                    raise LiveSearchError("search_value_mismatch")
+            steps.append("value_read")
+            method="native_exact" if native_exact else "uia_value"
+            if field[10]&1536 and not field[10]&16384:
+                raise LiveSearchError("search_value_mismatch")
+            if not field[10]&16384 and not native_exact:
                 method="focused_copy"
                 self.desktop.press("Home")
                 focused()
@@ -372,12 +542,15 @@ class LiveSearchCheck:
             key=secrets.token_urlsafe(24)
             book.result=QueryProof(key,query,tuple(confirmed[1:6]),nav._edit_crop(final,confirmed),
                                    final_caret,baseline,self.clock()+120)
+            steps.append("render_verified")
             return {"state":"query_verified","evidence":method,"focus":focus_method,
-                    "client_size":list(geo[2:]),"query_ticket":key}
+                    "client_size":list(geo[2:]),"initial_client_size":initial_size,
+                    "query_steps":steps,"query_ticket":key}
         except (ValueError,DesktopError,OSError) as exc:
             reason=exc.reason if isinstance(exc,LiveSearchError) else "search_input_unconfirmed"
             error=LiveSearchError(reason,attempted or getattr(exc,"attempted",False))
             error.focus=focus_method
+            error.query_steps=steps
             raise error from exc
 
     def _results(self,book,key,kind,authorize):
@@ -387,7 +560,7 @@ class LiveSearchCheck:
         # No activation, keyboard, pointer motion, or selection in this stage.
         def frame():
             data=self._snapshot(book.shell,book.geometry,authorize,proof.query)
-            edits=nav._search_edits(data)
+            edits=_search_edits(data)
             caret=nav._keyboard_search_edit(data)
             edit=edits[0] if len(edits)==1 else caret if not edits else None
             if (edit is None or tuple(edit[1:6])!=proof.edit or

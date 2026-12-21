@@ -1785,6 +1785,12 @@ def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(d
         focus=getattr(exc,"focus",None)
         if focus:
             reason["focus"]=focus
+        tab_trace=getattr(exc,"tab_trace",None)
+        if tab_trace:
+            reason["tab_trace"]=tab_trace
+        query_steps=getattr(exc,"query_steps",None)
+        if query_steps:
+            reason["query_steps"]=query_steps
         print("KAKAO_LIVE_SEARCH",body.stage,reason,flush=True)
         return JSONResponse({"detail":reason},status_code=409,headers=NO_STORE)
     # Anonymous QA receipt. Only the authenticated response receives tickets.

@@ -48,6 +48,7 @@ class LiveSearchTests(TestCase):
         self.desktop=Mock()
         self.worker=checks.LiveSearchCheck(self.desktop)
         self.enterContext(patch.object(self.worker.native,"guard"))
+        self.native_write=self.enterContext(patch.object(self.worker.hybrid,"_native_replace_search",return_value=None))
         self.snap=self.enterContext(patch.object(checks.nav,"_observe"))
         self.enterContext(patch.object(checks,"shell_identity",return_value=SHELL))
         self.enterContext(patch.object(checks,"_geometry",return_value=GEO))
@@ -80,7 +81,7 @@ class LiveSearchTests(TestCase):
 
     def query(self,tab,request=None,frames=None):
         self.snap.side_effect=(frames if frames is not None else
-                               [self.empty,self.empty,self.empty,self.exact,self.exact])
+                               [self.empty,self.empty,self.empty,self.empty,self.empty,self.exact,self.exact])
         return self.post("query",tab_ticket=tab,query="합성검색",request_id=str(request or uuid4()))
 
     def test_real_route_three_independent_stages(self):
@@ -91,8 +92,8 @@ class LiveSearchTests(TestCase):
         tab=self.post("tab").json()
         self.assertEqual(tab["state"],"tab_verified")
         self.assertEqual((tab["before"],tab["after"]),("friends","chats"))
-        self.assertEqual([i for i in self.commands.call_args_list if i.args[:2]==("xdotool","click")],
-                         [call("xdotool","click","1",timeout=2)])
+        self.desktop.click.assert_called_once_with(34,110)
+        self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.desktop.press.assert_not_called()
         query=self.query(tab["tab_ticket"]).json()
         self.assertEqual(query["state"],"query_verified")
@@ -117,6 +118,7 @@ class LiveSearchTests(TestCase):
         self.assertEqual(self.commands.call_args_list[-1],
                          call("wine","/opt/kakao/kakao-accessibility.exe","click_main_chat_tab","가","6,82,62,138",timeout=8))
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
+        self.desktop.click.assert_not_called()
         self.desktop.press.assert_not_called()
 
     def test_stage1_stale_view_never_reclicks(self):
@@ -125,9 +127,53 @@ class LiveSearchTests(TestCase):
         self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
         self.snap.return_value=before
         r=self.post("tab")
-        self.assertEqual(r.json()["detail"],{"code":"chat_view_unconfirmed_after_click","action_attempted":True})
-        self.assertEqual([i for i in self.commands.call_args_list if i.args[:2]==("xdotool","click")],
-                         [call("xdotool","click","1",timeout=2)])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"chat_view_unconfirmed_after_click")
+        self.assertTrue(detail["action_attempted"])
+        self.assertEqual(detail["tab_trace"]["transport"],"legacy_owned_pointer")
+        self.assertEqual(detail["tab_trace"]["readbacks"],["friends"]*3)
+        self.desktop.click.assert_called_once_with(34,110)
+        self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
+        self.desktop.press.assert_not_called()
+
+    def test_blank_main_real_resize_is_before_tab_input_and_reverified_at_new_size(self):
+        # 목적/방법: 빈 정상 크기 창을 한 번만 최대화하고, 새 프레임과 위치를 증명한 뒤 탭을 한 번 클릭한다.
+        blank,before,after=frame(kind="blank"),frame(kind="friends"),frame()
+        bigger=Shell(8,15,"fixture-process","카카오톡",400,660)
+        geo=(0,0,400,660)
+        for data in (before,after):
+            data["_native_shell"],data["_native_geometry"]=bigger,geo
+        self.snap.side_effect=[blank,before,after]
+        self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
+        events=[]
+        def resize(_,action,*,expected):
+            self.assertEqual(action,"maximize")
+            self.assertEqual(expected,checks.window_maximize.Window(8,15,"fixture-process","카카오톡"))
+            events.append("resize")
+            return {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}}
+        self.desktop.click.side_effect=lambda *_:events.append("click")
+        with patch.object(checks,"shell_identity",side_effect=[SHELL,SHELL,SHELL,*([bigger]*8)]), \
+             patch.object(checks,"_geometry",side_effect=[GEO,GEO,GEO,*([geo]*8)]), \
+             patch.object(checks.window_maximize,"display_mode",side_effect=resize) as recovery:
+            r=self.post("tab")
+        self.assertEqual(r.json()["state"],"tab_verified")
+        self.assertEqual(r.json()["recovery"],"maximized")
+        self.assertEqual(r.json()["initial_client_size"],[400,640])
+        self.assertEqual(r.json()["client_size"],[400,660])
+        self.assertEqual(events,["resize","click"])
+        recovery.assert_called_once()
+
+    def test_blank_main_no_change_never_clicks_and_reports_recovery(self):
+        # 목적/방법: 크기 변경이 입증되지 않으면 하얀 화면에서 탭 선택을 시도하지 않는다.
+        self.snap.return_value=frame(kind="blank")
+        with patch.object(checks.window_maximize,"display_mode",return_value={
+                "state":"unchanged","mode":"maximized","geometry":{"before":[400,640],"after":[400,640]}}) as resize:
+            r=self.post("tab")
+        self.assertEqual(r.json()["detail"]["code"],"main_blank_recovery_unconfirmed")
+        self.assertEqual(r.json()["detail"]["tab_trace"]["recovery"],"maximize_requested")
+        self.assertFalse(r.json()["detail"]["action_attempted"])
+        resize.assert_called_once()
+        self.desktop.click.assert_not_called()
         self.desktop.press.assert_not_called()
 
     def test_cross_session_input_and_invalid_payload_never_dispatch(self):
@@ -146,10 +192,98 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 제목에 겹친 가짜 Edit는 입력 대상이 아니며 Ctrl+F 후에도 그대로면 한 번만 실행한다.
         tab=self.begin()
         stale=frame(field=STALE_EDIT)
-        r=self.query(tab,frames=[stale,stale,stale])
+        with patch.object(self.worker,"_query_repaint",side_effect=checks.LiveSearchError("search_repaint_unconfirmed")):
+            r=self.query(tab,frames=[stale,stale,stale])
         self.assertEqual(r.json()["detail"],{"code":"search_edit_not_in_search_band",
-                                             "action_attempted":True,"focus":"guarded_shortcut"})
+                                             "action_attempted":True,"focus":"guarded_shortcut",
+                                             "query_steps":["chats_painted","search_shortcut_sent"]})
         self.desktop.press.assert_called_once_with("ctrl+f")
+
+    def test_repaint_after_title_overlap_uses_normal_resize_cycle_without_search_retry(self):
+        # 목적/방법: 검색 활성화 한 번 뒤 제목에 겹친 Edit가 남으면 동일 창의 최대화·복원만 하고 자연스러운 커서가 나타난 뒤 입력한다.
+        tab=self.begin()
+        stale=frame(field=STALE_EDIT)
+        self.native_write.return_value=True
+        transient=frame(kind="blank")
+        big=Shell(8,15,"fixture-process","카카오톡",400,660)
+        geo=(0,0,400,660)
+        transient["_native_shell"],transient["_native_geometry"]=big,geo
+        responses=[
+            {"state":"observed","mode":"normal","geometry":{"after":[400,640]}},
+            {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}},
+            {"state":"changed","mode":"normal","geometry":{"before":[400,660],"after":[400,640]}},
+        ]
+        with patch.object(checks.window_maximize,"display_mode",side_effect=responses) as resize, \
+             patch.object(checks,"shell_identity",side_effect=[*([SHELL]*6),*([big]*3),*([SHELL]*12)]), \
+             patch.object(checks,"_geometry",side_effect=[*([GEO]*6),*([geo]*3),*([GEO]*12)]):
+            r=self.query(tab,frames=[stale,stale,stale,transient,self.empty,self.empty,self.exact,self.exact])
+        self.assertEqual(r.json().get("state"),"query_verified",r.json())
+        self.assertEqual(r.json()["query_steps"],[
+            "chats_painted","search_shortcut_sent","repaint_maximize_requested","repaint_maximize_measured",
+            "repaint_restore_requested","repaint_restore_measured","focus_ok","native_input_attempted",
+            "value_read","render_verified"])
+        self.assertEqual([c.args[1:] for c in resize.call_args_list],[(),("maximize",),("restore",)])
+        self.desktop.press.assert_called_once_with("ctrl+f")
+        self.native_write.assert_called_once()
+
+    def test_magnifier_preclick_refusal_only_then_one_shortcut(self):
+        # 목적/방법: 현재 돋보기 위치에서 마우스 소속 확인이 막힌 경우에만 검색 단축키 하나로 대체한다.
+        tab=self.begin()
+        blank=frame()
+        btn=[13,310,32,32,32,50000,0,1,2,0,48]
+        blank["rows"].append(btn)
+        self.native_write.return_value=True
+        with patch.object(checks.nav,"_visual_search",return_value=True), \
+             patch.object(checks,"settle_pointer",return_value="owner"):
+            r=self.query(tab,frames=[blank,self.empty,self.empty,self.exact,self.exact])
+        self.assertEqual(r.json().get("state"),"query_verified",r.json())
+        self.assertIn("magnifier_pointer_refused_preclick",r.json()["query_steps"])
+        self.desktop.press.assert_called_once_with("ctrl+f")
+        self.desktop.click.assert_not_called()
+
+    def test_ambiguous_magnifier_click_is_not_followed_by_shortcut(self):
+        # 목적/방법: 돋보기 클릭이 이미 실행됐을 가능성이 있으면 단축키나 붙여넣기를 반복하지 않는다.
+        tab=self.begin()
+        blank=frame()
+        blank["rows"].append([13,310,32,32,32,50000,0,1,2,0,48])
+        with patch.object(checks.nav,"_visual_search",return_value=True), \
+             patch.object(self.worker,"_click",side_effect=checks.LiveSearchError("control_click_unconfirmed",True)):
+            r=self.query(tab,frames=[blank])
+        self.assertEqual(r.json()["detail"]["code"],"control_click_unconfirmed")
+        self.assertTrue(r.json()["detail"]["action_attempted"])
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
+
+    def test_native_exact_replacement_never_falls_through_to_clipboard(self):
+        # 목적/방법: 실제 커서를 확인한 후 네이티브가 정확히 입력했다고 검증되면 새로운 화면만 읽고 다시 입력하지 않는다.
+        tab=self.begin()
+        self.native_write.return_value=True
+        r=self.query(tab,frames=[self.empty,self.empty,self.exact,self.exact])
+        self.assertEqual(r.json().get("evidence"),"native_exact")
+        self.assertEqual(r.json()["query_steps"],
+                         ["chats_painted","focus_ok","native_input_attempted","value_read","render_verified"])
+        self.native_write.assert_called_once()
+        self.desktop.press.assert_not_called()
+
+    def test_native_prekey_refusal_requires_independent_owned_hit_before_clipboard(self):
+        # 목적/방법: Wine 커서는 보이는데 실제 소속 증거가 빈약하면 입력 전 거절 후에도 클립보드를 쓰지 않는다.
+        tab=self.begin()
+        weak=frame(field=[*EDIT[:-1],512],caret=True)
+        r=self.query(tab,frames=[weak,weak,weak])
+        self.assertEqual(r.json()["detail"]["code"],"clipboard_search_owner_unverified")
+        self.assertFalse(r.json()["detail"]["action_attempted"])
+        self.native_write.assert_called_once()
+        self.desktop.press.assert_not_called()
+
+    def test_native_possible_write_never_emits_second_input(self):
+        # 목적/방법: 네이티브가 입력을 시도했을 가능성이 있으면 클립보드나 다른 입력을 허용하지 않는다.
+        tab=self.begin()
+        self.native_write.side_effect=checks.NamedChatError("synthetic ambiguous native input")
+        r=self.query(tab,frames=[self.empty,self.empty])
+        self.assertEqual(r.json()["detail"]["code"],"native_search_input_unconfirmed")
+        self.assertTrue(r.json()["detail"]["action_attempted"])
+        self.assertEqual(r.json()["detail"]["query_steps"][-1],"native_input_outcome_unknown")
+        self.desktop.press.assert_not_called()
 
     def test_native_focus_only_when_x_pointer_rejected_before_click(self):
         # 목적/방법: X11 소유 확인 실패 후 Wine의 동일 Edit만 겨냥하고, 실제 커서 검증 뒤 붙여넣는다.
@@ -157,7 +291,7 @@ class LiveSearchTests(TestCase):
         no_caret=frame(field=EDIT)
         self.desktop.screenshot_png.return_value=base64.b64decode(no_caret["png"])
         with patch.object(checks,"settle_pointer",return_value="owner"):
-            r=self.query(tab,frames=[no_caret,self.empty,self.empty,self.empty,self.exact,self.exact])
+            r=self.query(tab,frames=[no_caret,self.empty,self.empty,self.empty,self.empty,self.empty,self.exact,self.exact])
         self.assertEqual(r.json()["focus"],"native_edit_focus")
         self.assertIn(call("wine","/opt/kakao/kakao-accessibility.exe","focus_main_search","가","122,83,286,102",timeout=8),
                       self.commands.call_args_list)
@@ -169,7 +303,7 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         req=uuid4()
         wrong=frame(field=[*EDIT[:-1],48|1024],caret=True,ink=True)
-        r=self.query(tab,req,frames=[self.empty,self.empty,self.empty,wrong])
+        r=self.query(tab,req,frames=[self.empty,self.empty,self.empty,self.empty,self.empty,wrong])
         self.assertEqual(r.json()["detail"]["code"],"search_value_mismatch")
         self.assertTrue(r.json()["detail"]["action_attempted"])
         r=self.query(tab,req,frames=[])
@@ -181,7 +315,7 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
         self.desktop.copy_selection.return_value="합성검색"
-        r=self.query(tab,frames=[self.empty,self.empty,self.empty,*([unknown]*6)])
+        r=self.query(tab,frames=[self.empty,self.empty,self.empty,self.empty,self.empty,*([unknown]*6)])
         self.assertEqual(r.json().get("evidence"),"focused_copy")
         self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in
                          ("ctrl+a","ctrl+v","Home","shift+End","Right")])
@@ -190,7 +324,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 순서/두 프레임 검증, 동명이실, 표시 유형 미확인 및 빈 트리와 실제 0건을 분리한다.
         tab=self.begin()
         old=frame(field=EDIT,caret=True,results=[ALT])
-        result=self.query(tab,frames=[old,old,old,self.exact,self.exact]).json()["query_ticket"]
+        result=self.query(tab,frames=[old,old,old,old,old,self.exact,self.exact]).json()["query_ticket"]
         latest_field=[*EDIT[:-1],48|1024|16384]
         duplicate=frame(field=latest_field,caret=True,ink=True,results=[
             [21,82,184,304,70,*ROW[5:]],ROW])
@@ -228,7 +362,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 새 입력이 맞더라도 목록이 이전 프레임과 동일하면 성공/0건으로 간주하지 않는다.
         tab=self.begin()
         old=frame(field=EDIT,caret=True,results=[ROW])
-        result=self.query(tab,frames=[old,old,old,self.exact,self.exact]).json()["query_ticket"]
+        result=self.query(tab,frames=[old,old,old,old,old,self.exact,self.exact]).json()["query_ticket"]
         self.snap.side_effect=[self.exact,self.exact]
         r=self.post("results",tab_ticket=tab,query_ticket=result)
         self.assertEqual(r.json()["detail"]["code"],"results_freshness_unverified")
