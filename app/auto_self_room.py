@@ -135,6 +135,29 @@ def _pointer_path():
     raise AutoSelfError("self_chat_tab_unverified")
 
 
+def confirm_pointer(point, window, *, observe):
+    """Require the exact point and the exact native window in its X11 path."""
+    actual,path=observe()
+    if actual!=point:
+        return "position"
+    return None if window in path else "owner"
+
+
+def settle_pointer(point, window, *, move, observe):
+    """Wait only for queued motion, never send input or relax ownership."""
+    reason=confirm_pointer(point,window,observe=observe)
+    if reason!="position":
+        return reason
+    move("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+    for attempt in range(4):
+        reason=confirm_pointer(point,window,observe=observe)
+        if reason!="position":
+            return reason
+        if attempt<3:
+            time.sleep(.05)
+    return reason
+
+
 def _main_shell(*,adaptive=False):
     cutoff = time.monotonic() + 2.2
     candidates=[]

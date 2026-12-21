@@ -643,3 +643,32 @@ class HybridRoomTests(unittest.TestCase):
         bad=[*row[:2],380,*row[3:]]
         with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
             self._inspect_composer([bad])
+
+
+    def test_composer_pointer_settles_before_click_and_rejects_late_owner_change(self):
+        # 목적/방법: 늦게 반영된 포인터가 정확한 중심과 같은 방일 때만 클릭.
+        # 최종 스냅숏 중 다른 창이 포인터를 가리면 클릭·키 입력 금지.
+        focus=Focus(42,42,"합성방",9,"10")
+        control=Mock()
+        room=h.HybridRoom(desktop=control,native=Mock())
+        data,row,im=self._prior_composer()
+        x,y,w,ht=row[1:5]
+        point=(data["bounds"][0]+x+w//2,data["bounds"][1]+y+ht//2)
+        stale=((1,1),(99,))
+        exact=(point,(42,))
+        for final in (exact,(point,(99,))):
+            control.reset_mock()
+            with self.subTest(same_room=final==exact),patch.object(room,"_guard_composer_geometry"), \
+                 patch.object(h,"_crop",return_value=Image.new("RGB",(400,640),"white")), \
+                 patch.object(h,"_same_pixels",return_value=True), \
+                 patch.object(h,"_pointer_path",side_effect=[stale,stale,exact,final]), \
+                 patch.object(h,"_run") as move,patch.object(h.time,"sleep"):
+                if final==exact:
+                    room._click_composer(focus,data,row,im,Mock())
+                    control.click.assert_called_once_with(*point)
+                else:
+                    with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                        room._click_composer(focus,data,row,im,Mock())
+                    control.click.assert_not_called()
+                move.assert_called_once()
+                control.press.assert_not_called()

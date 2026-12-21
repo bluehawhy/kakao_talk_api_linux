@@ -18,7 +18,7 @@ from PIL import ImageChops, ImageOps
 
 from app import accessibility_navigation as nav
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
-from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path
+from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, shell_identity, verified_new_foreground
 from app.desktop_control import DesktopError, DesktopControl, _run
 from app.internal_draft import current_focus, paste_draft, temporary_clipboard
@@ -730,23 +730,35 @@ class HybridRoom:
             print("KAKAO_HYBRID composer_rejected moved_before_action",flush=True)
             _reject("hybrid_window_geometry_changed")
 
+    @staticmethod
+    def _composer_point(data,row):
+        x,y,_,_=data["bounds"]
+        a,b,w,h=row[1:5]
+        return x+a+w//2,y+b+h//2
+
+    def _guard_composer_pointer(self,focus,data,row):
+        reason=confirm_pointer(self._composer_point(data,row),focus.window,observe=_pointer_path)
+        if reason is not None:
+            print("KAKAO_HYBRID composer_pointer_changed",reason,flush=True)
+            _reject("hybrid_composer_unverified")
+
     def _click_composer(self,focus,data,row,image,authorize):
         self._guard_composer_geometry(focus,data,authorize)
         current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
         if not _same_pixels(image,current):
             _reject("hybrid_frame_changed")
-        x,y,_,_=data["bounds"]
-        a,b,w,h=row[1:5]
-        point=(x+a+w//2,y+b+h//2)
-        # Even an accessible Edit may move after a successful probe.
-        # Validate the real current pointer root before dispatching input.
-        _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
-        actual,path=_pointer_path()
-        if actual!=point or focus.window not in path:
+        point=self._composer_point(data,row)
+        # The X11 move may be queued; poll the exact point without re-clicking
+        # or accepting another window. Read geometry/pixels and then verify the
+        # pointer again because those guards take longer than the motion.
+        reason=settle_pointer(point,focus.window,move=_run,observe=_pointer_path)
+        if reason is not None:
+            print("KAKAO_HYBRID composer_pointer_unverified",reason,flush=True)
             _reject("hybrid_composer_unverified")
         self._guard_composer_geometry(focus,data,authorize)
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
+        self._guard_composer_pointer(focus,data,row)
         self.desktop.click(*point)
         self._guard_composer_geometry(focus,data,authorize)
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):

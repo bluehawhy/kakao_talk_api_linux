@@ -1,6 +1,8 @@
 """Independent operator actions scoped to the current native Kakao window."""
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hmac
 import time
 
 from app import window_maximize
@@ -8,10 +10,22 @@ from app.closed_room_target import shell_identity
 from app.desktop_control import DesktopError, _run, desktop_transaction
 from app.hybrid_room import _crop, _rect, _same_pixels
 from app.internal_draft import DraftRejected, current_focus
+from app.internal_self_test import read_focused_draft
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
 from app.web_steps import ChatSteps
-from app.visual_composer import VisualComposer
+from app.visual_composer import VisualComposer, VisualDraft, _digest
+
+
+@dataclass(frozen=True)
+class NativeDraft:
+    viewer: bytes | None
+    digest: bytes
+    expires: float
+
+
+def _viewer_digest(viewer):
+    return None if viewer is None else _digest(viewer)
 
 
 class CurrentChat:
@@ -19,7 +33,10 @@ class CurrentChat:
         self.service = service
         self.hybrid = service.hybrid
         self.visual = VisualComposer(self.hybrid)
-        self._visual_draft = None
+        # Per exact native room/window identity. A None entry means a web
+        # paste or dispatch was attempted but there is no consumable proof.
+        # Never treat that draft as a manually composed native draft.
+        self._drafts = {}
 
     def focus(self, authorize):
         authorize()
@@ -102,15 +119,26 @@ class CurrentChat:
         ChatSteps.valid_text(text)
         with desktop_transaction(timeout=5):
             focus = self.focus_for_work(authorize)
-            self._visual_draft = None
+            untracked=object()
+            prior=self._drafts.get(focus,untracked)
+            self._drafts[focus] = None
             try:
                 before = self.hybrid.paste(focus, text, authorize=authorize)
             except NamedChatError as exc:
+                if exc.code=="hybrid_composer_not_empty":
+                    # This code is emitted before any click or paste. Existing
+                    # manual drafts must remain usable when this request did
+                    # not attempt any write.
+                    if prior is untracked:
+                        del self._drafts[focus]
+                    else:
+                        self._drafts[focus]=prior
                 if not viewer or exc.code != "hybrid_composer_unverified":
                     raise
-                self._visual_draft = self.visual.draft(focus,text,viewer,authorize)
+                self._drafts[focus] = self.visual.draft(focus,text,viewer,authorize)
             else:
                 self.hybrid.verify(focus, text, authorize=authorize, fallback=before)
+                self._drafts[focus] = NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
             return {"state": "draft_verified"}
 
     def send(self, request_id, authorize, *, viewer=None):
@@ -127,23 +155,30 @@ class CurrentChat:
             if previous is not None:
                 return {"state": self.service._visible(previous[1]), "delivery_verified": False}
             focus = self.focus_for_work(authorize)
-            proof = self._visual_draft
-            if proof is not None and proof.focus == focus:
+            proof = self._drafts.get(focus)
+            if focus in self._drafts and proof is None:
+                print("KAKAO_CURRENT_SEND draft_attempt_unverified",flush=True)
+                raise NamedChatError("current_draft_unverified")
+            if isinstance(proof,VisualDraft):
                 if not viewer:
                     raise NamedChatError("current_draft_unverified")
-                self.visual.verify(proof,focus,viewer,authorize)
+                reviewed=self.visual.verify(proof,focus,viewer,authorize)
                 fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
                 ledger.begin(request_id,fingerprint)
                 ledger.change(request_id,"prepared","dispatching")
-                self._visual_draft = None
+                self._drafts[focus] = None
                 try:
-                    self.visual.dispatch(proof,focus,authorize)
+                    self.visual.dispatch(proof,focus,authorize,reviewed=reviewed)
                 except (NamedChatError,DesktopError,OSError,ValueError):
                     ledger.change(request_id,"dispatching","dispatch_unknown")
                     return {"state":"dispatch_unknown","delivery_verified":False}
                 ledger.change(request_id,"dispatching","dispatched_unconfirmed")
                 return {"state":"dispatched_unconfirmed","delivery_verified":False}
-            self._visual_draft = None
+            if isinstance(proof,NativeDraft):
+                actual=_viewer_digest(viewer)
+                if (time.monotonic()>=proof.expires or ((actual is None)!=(proof.viewer is None)) or
+                        (actual is not None and not hmac.compare_digest(actual,proof.viewer))):
+                    raise NamedChatError("current_draft_unverified")
             data, row, image = h._snapshot_room(focus, authorize, allow_equivalent=True)
             if not row[10] & 1024 or row[10] & 512:
                 raise NamedChatError("current_draft_unverified")
@@ -154,15 +189,34 @@ class CurrentChat:
                     focused.get("native_geometry") != data.get("native_geometry") or
                     not _same_pixels(image, live_image)):
                 raise NamedChatError("current_draft_unverified")
+            if isinstance(proof,NativeDraft):
+                # Kakao/Wine can expose only a nonempty flag for an otherwise
+                # valid Edit. Confirm the exact requested text, not that flag,
+                # and verify the same pixels again after clipboard comparison.
+                h._guard_composer_geometry(focus,data,authorize)
+                try:
+                    observed=read_focused_draft(focus)
+                except DesktopError:
+                    raise NamedChatError("current_draft_unverified") from None
+                if not hmac.compare_digest(_digest(observed),proof.digest):
+                    raise NamedChatError("current_draft_unverified")
+                latest=_crop(h.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
+                if not _same_pixels(image,latest):
+                    raise NamedChatError("hybrid_frame_changed")
             fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
             ledger.begin(request_id, fingerprint)
             ledger.change(request_id, "prepared", "dispatching")
+            if isinstance(proof,NativeDraft):
+                self._drafts[focus] = None
             try:
+                if isinstance(proof,NativeDraft) and time.monotonic()>=proof.expires:
+                    raise NamedChatError("current_draft_unverified")
                 h._guard_composer_geometry(focus, data, authorize)
                 latest = _crop(h.desktop.screenshot_png(), data["bounds"]).crop(_rect(row))
                 if not _same_pixels(image, latest):
                     raise NamedChatError("hybrid_frame_changed")
                 h._guard_composer_geometry(focus, data, authorize)
+                h._guard_composer_pointer(focus,data,row)
                 h.desktop.press("Return")
             except (NamedChatError, DesktopError, OSError, ValueError):
                 ledger.change(request_id, "dispatching", "dispatch_unknown")

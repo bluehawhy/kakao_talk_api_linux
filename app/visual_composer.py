@@ -9,9 +9,10 @@ import time
 from PIL import ImageOps
 
 from app.accessibility_overlay import _crop
-from app.auto_self_room import _geometry, _pointer_path
+from app.auto_self_room import _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import Shell
 from app.desktop_control import DesktopError, _run
+from app.hybrid_room import _same_pixels
 from app.internal_draft import Focus, paste_draft
 from app.internal_self_test import read_focused_draft
 from app.named_chat import NamedChatError
@@ -127,22 +128,40 @@ class VisualComposer:
         if self._geometry(focus,authorize)!=geometry:
             print("KAKAO_VISUAL_COMPOSER guard geometry_changed",flush=True)
             _fail("hybrid_window_geometry_changed")
-        if not _band(_crop(self.desktop.screenshot_png(),geometry),*local):
+        frame=_crop(self.desktop.screenshot_png(),geometry)
+        if not _band(frame,*local):
             print("KAKAO_VISUAL_COMPOSER guard band_changed",flush=True)
             _fail("hybrid_composer_unverified")
         self.hybrid._guard_room(focus,authorize)
+        # Include the editor's first line, not the conversation, in the
+        # short-lived in-memory check against a mid-operation draft change.
+        return frame.crop((4,local[1]-4,frame.width-4,local[1]+25))
 
-    def _click(self,focus,geometry,local,authorize):
+    @staticmethod
+    def _point(geometry,local):
+        return geometry[0]+local[0]+4,geometry[1]+local[1]+7
+
+    @staticmethod
+    def _guard_pointer(focus,point,code):
+        reason=confirm_pointer(point,focus.window,observe=_pointer_path)
+        if reason is not None:
+            print("KAKAO_VISUAL_COMPOSER guard pointer_unverified",reason,flush=True)
+            _fail(code)
+
+    def _click(self,focus,geometry,local,authorize,*,reference=None):
         self._ensure(focus,geometry,local,authorize)
-        point=(geometry[0]+local[0]+4,geometry[1]+local[1]+7)
-        _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
-        actual,path=_pointer_path()
-        if actual!=point or focus.window not in path:
-            print("KAKAO_VISUAL_COMPOSER guard pointer_unverified",flush=True)
+        point=self._point(geometry,local)
+        reason=settle_pointer(point,focus.window,move=_run,observe=_pointer_path)
+        if reason is not None:
+            print("KAKAO_VISUAL_COMPOSER guard pointer_unverified",reason,flush=True)
             _fail()
-        self._ensure(focus,geometry,local,authorize)
+        before=self._ensure(focus,geometry,local,authorize)
+        if reference is not None and not _same_pixels(reference,before):
+            _fail("hybrid_frame_changed")
+        self._guard_pointer(focus,point,"hybrid_composer_unverified")
         self.desktop.click(*point)
         self._ensure(focus,geometry,local,authorize)
+        self._guard_pointer(focus,point,"hybrid_composer_unverified")
 
     def draft(self,focus,text,viewer,authorize):
         geometry=self._geometry(focus,authorize)
@@ -150,39 +169,62 @@ class VisualComposer:
         if first is None or self._geometry(focus,authorize)!=geometry:
             print("KAKAO_VISUAL_COMPOSER draft first_frame_unverified",flush=True)
             _fail()
-        second=_anchor(_crop(self.desktop.screenshot_png(),geometry))
+        frame=_crop(self.desktop.screenshot_png(),geometry)
+        second=_anchor(frame)
         if second is None or max(abs(a-b) for a,b in zip(first,second))>3:
             print("KAKAO_VISUAL_COMPOSER draft second_frame_unverified",flush=True)
             _fail("hybrid_frame_changed")
-        self._click(focus,geometry,second,authorize)
+        empty=frame.crop((4,second[1]-4,frame.width-4,second[1]+25))
+        self._click(focus,geometry,second,authorize,reference=empty)
         print("KAKAO_VISUAL_COMPOSER draft empty_anchor_confirmed",flush=True)
         paste_draft(text,window_id=focus.window,expected_title=focus.title)
         print("KAKAO_VISUAL_COMPOSER draft paste_attempt_completed",flush=True)
         proof=VisualDraft(focus,geometry,second,_digest(text),_digest(viewer),time.monotonic()+180)
-        self.verify(proof,focus,viewer,authorize)
+        # This transaction already focused the exact composer. Re-clicking
+        # after paste is unnecessary; verify current pixels, pointer and the
+        # exact clipboard read. Do not reopen, replace or paste again.
+        self._read_exact(proof,focus,authorize)
         print("KAKAO_VISUAL_COMPOSER draft_verified",flush=True)
         return proof
+
+    def _read_exact(self,proof,focus,authorize):
+        point=self._point(proof.geometry,proof.local)
+        for attempt in range(2):
+            first=self._ensure(focus,proof.geometry,proof.local,authorize)
+            self._guard_pointer(focus,point,"current_draft_unverified")
+            try:
+                observed=read_focused_draft(focus)
+            except DesktopError:
+                print("KAKAO_VISUAL_COMPOSER verify focused_read_unavailable",flush=True)
+                _fail("current_draft_unverified")
+            if not hmac.compare_digest(_digest(observed),proof.digest):
+                print("KAKAO_VISUAL_COMPOSER verify text_mismatch",flush=True)
+                _fail("current_draft_unverified")
+            second=self._ensure(focus,proof.geometry,proof.local,authorize)
+            self._guard_pointer(focus,point,"current_draft_unverified")
+            if _same_pixels(first,second):
+                return second
+            # Releasing the selection can relocate the caret. Retry only
+            # the exact read with the caret now already at the end. Never
+            # mask changed pixels or repeat a click, paste or send.
+            if not attempt:
+                print("KAKAO_VISUAL_COMPOSER verify recheck_after_selection",flush=True)
+        _fail("hybrid_frame_changed")
 
     def verify(self,proof,focus,viewer,authorize):
         if (time.monotonic()>=proof.expires or proof.focus!=focus or
                 not hmac.compare_digest(proof.viewer,_digest(viewer))):
             _fail("current_draft_unverified")
+        # A separate web request may follow operator input. Focus the proven
+        # composer again in that case, then compare exact text and pixels.
         self._click(focus,proof.geometry,proof.local,authorize)
-        try:
-            observed=read_focused_draft(focus)
-        except DesktopError:
-            print("KAKAO_VISUAL_COMPOSER verify focused_read_unavailable",flush=True)
-            _fail("current_draft_unverified")
-        if not hmac.compare_digest(_digest(observed),proof.digest):
-            print("KAKAO_VISUAL_COMPOSER verify text_mismatch",flush=True)
-            _fail("current_draft_unverified")
-        self._ensure(focus,proof.geometry,proof.local,authorize)
+        return self._read_exact(proof,focus,authorize)
 
-    def dispatch(self,proof,focus,authorize):
-        self._ensure(focus,proof.geometry,proof.local,authorize)
-        point=(proof.geometry[0]+proof.local[0]+4,proof.geometry[1]+proof.local[1]+7)
-        actual,path=_pointer_path()
-        if actual!=point or focus.window not in path:
+    def dispatch(self,proof,focus,authorize,*,reviewed):
+        if proof.focus!=focus or time.monotonic()>=proof.expires:
             _fail("current_draft_unverified")
-        self.hybrid._guard_room(focus,authorize)
+        latest=self._ensure(focus,proof.geometry,proof.local,authorize)
+        if not _same_pixels(reviewed,latest):
+            _fail("hybrid_frame_changed")
+        self._guard_pointer(focus,self._point(proof.geometry,proof.local),"current_draft_unverified")
         self.desktop.press("Return")

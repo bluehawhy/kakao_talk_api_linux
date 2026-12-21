@@ -134,3 +134,37 @@ class CurrentChatTests(TestCase):
                 "state":"opened_not_maximized","reason":"task_maximize_unconfirmed"})
         opener.assert_called_once()
         self.h.open.assert_not_called()
+
+
+    def test_uncertain_web_paste_never_becomes_a_manual_draft(self):
+        # 목적/방법: 붙여넣기는 끝났지만 확인에 실패한 상황. UIA가 값 있음
+        # 을 보고해도 동일 방의 발송 요청을 기존 수동초안 경로로 보내지 않는다.
+        self.h.verify.side_effect=NamedChatError("hybrid_draft_unverified")
+        with self.assertRaisesRegex(NamedChatError,"hybrid_draft_unverified"):
+            self.current.draft("합성 초안",self.auth,viewer="A")
+        with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+            self.current.send("새 ID",self.auth,viewer="A")
+        self.h.paste.assert_called_once()
+        self.h._snapshot_room.assert_not_called()
+        self.h.desktop.press.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_native_web_draft_is_same_viewer_same_exact_text_and_one_use(self):
+        # 목적/방법: 네이티브 창이 같은 것으로 확인되어도 다른 웹 인증/문구는
+        # 차단하고, 동일한 문구만 한 번 전송하되 배달 결과는 확인하지 않는다.
+        self.current.draft("합성 초안",self.auth,viewer="A")
+        with patch("app.current_chat.read_focused_draft",return_value="다른 문구") as read:
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+                self.current.send("id1",self.auth,viewer="B")
+            read.assert_not_called()
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+                self.current.send("id2",self.auth,viewer="A")
+            self.h.desktop.press.assert_not_called()
+            self.service.ledger.begin.assert_not_called()
+            read.return_value="합성 초안"
+            self.assertEqual(self.current.send("id3",self.auth,viewer="A"),{
+                "state":"dispatched_unconfirmed","delivery_verified":False})
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+                self.current.send("id4",self.auth,viewer="A")
+        self.h.desktop.press.assert_called_once_with("Return")
+        self.h.paste.assert_called_once()
