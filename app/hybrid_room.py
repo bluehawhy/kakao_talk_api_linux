@@ -27,6 +27,7 @@ from app.internal_self_test import SendUnconfirmed, verify_test_draft
 from app.named_chat import NamedChatError
 from app.operation_log import Phase, phase
 from app.wine_list_previews import _ocr
+from app.window_render import recover_room, room_surface_state
 
 
 def _reject(code):
@@ -649,7 +650,7 @@ class HybridRoom:
                                 bool(nav._heading_candidates(data)))
                 blank=nav.main_render_missing(data)
                 if needs_recovery or blank:
-                    refreshed=recover()
+                    refreshed=recover() if blank else snapshot()
                     if refreshed is not None:
                         data=refreshed
                         nav.record_chat_tab(tab_trace,"after_tab_render_recovery",data)
@@ -671,7 +672,6 @@ class HybridRoom:
         def keyboard_edit(frame):
             return None if strict else nav._keyboard_search_edit(frame)
 
-        search_remapped=False
         with phase(Phase.FIND_SEARCH_FIELD):
             # Unlike a message composer, search text is a disposable filter.
             # The exact owned UIA Edit is sufficient to replace the old query.
@@ -695,11 +695,6 @@ class HybridRoom:
                     else:
                         self._click_main(shell,data,button,authorize)
                 time.sleep(.45)
-                data=snapshot()
-            if not nav._search_edit(data) and keyboard_edit(data) is None:
-                authorize()
-                AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-                search_remapped=True
                 data=snapshot()
             data=require_rendered_client(data)
             owned=nav._search_edit(data)
@@ -774,21 +769,11 @@ class HybridRoom:
                     data=snapshot()
                     self._guard_shell(shell,data)
                     strong=nav._search_edits(data)
-                    if not strong and not search_remapped and nav._header(data):
-                        # The native helper definitely did not write. One
-                        # same-client repaint can restore stale Wine hit tests
-                        # without targeting a control or opening another window.
-                        authorize()
+                    if not strong and nav._header(data):
+                        data=require_rendered_client(data) if nav.main_render_missing(data) else snapshot()
                         self._guard_shell(shell,data)
-                        try:
-                            AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-                            data=snapshot()
-                            self._guard_shell(shell,data)
-                        except (NamedChatError,DesktopError):
-                            _reject("search_text_unverified")
-                        search_remapped=True
                         strong=nav._search_edits(data)
-                        print("KAKAO_HYBRID native_search_fallback remapped",
+                        print("KAKAO_HYBRID native_search_fallback reobserved",
                               "owned_edits",len(strong),flush=True)
                     if (len(strong)!=1 or not nav._header(data) or not nav._hit(strong[0]) or
                             strong[0][1:6]!=edit[1:6]):
@@ -820,9 +805,9 @@ class HybridRoom:
                         # rerun query replacement against a new desktop state.
                         _reject("hybrid_search_field_unverified")
                     if nav.main_render_missing(result):
-                        # A search write may already have happened. Never
-                        # re-enter it or reuse a stale result from a blank frame.
-                        _reject("main_render_unconfirmed")
+                        # Recover and re-read ownership/value only. No search write is replayed.
+                        result=require_rendered_client(result)
+                        exact=bool(nav.target(result,"query_self")[10]&16384)
                     print("KAKAO_HYBRID query_verified",exact,
                           "clipboard_owned_caret" if clipboard_first else "native_search_caret",flush=True)
                     if not exact and not require_exact_query:
@@ -853,11 +838,7 @@ class HybridRoom:
                         copied=True
                     except DesktopError:
                         pass  # A fixed OCR check follows; never retype.
-                authorize()
-                AutoSelfRoom(desktop=self.desktop,native=self.native).repaint(shell)
-                data=snapshot()
-                if nav.main_render_missing(data):
-                    _reject("main_render_unconfirmed")
+                data=require_rendered_client(snapshot())
                 if not nav._header(data) or not nav._search_edit(data):
                     _reject("hybrid_control_unverified")
                 self._guard_shell(shell,data)
@@ -1005,6 +986,17 @@ class HybridRoom:
             print("KAKAO_HYBRID composer_rejected window_geometry",flush=True)
             _reject("hybrid_window_unverified")
         data["native_geometry"]=g1
+        if room_surface_state(_crop(before,rect))=="white_blank":
+            evidence,_=recover_room(self,focus,authorize,evidence="white_blank")
+            if evidence!="rendered" or _geometry(shell)!=g1:
+                _reject("room_render_unconfirmed")
+            # The previous accessibility tree predates a geometry change.
+            before=self.desktop.screenshot_png()
+            data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16),room=True),g1)
+            if _geometry(shell)!=g1 or data["bounds"]!=rect or room_surface_state(_crop(before,rect))!="rendered":
+                _reject("room_render_unconfirmed")
+            data["native_geometry"]=g1
+
 
         def edits(snapshot,probe):
             # Count sequential rejection reasons, not names, content or UI coordinates.
@@ -1112,14 +1104,9 @@ class HybridRoom:
         return data,row,second
 
     def _repaint(self,focus,authorize):
-        self._guard_room(focus,authorize)
-        _run("xdotool","windowminimize",str(focus.window),timeout=1)
-        time.sleep(.22)
-        if _unique_candidate(focus.title)!=focus:
-            _reject("hybrid_window_unverified")
-        self.desktop.activate_window(focus.window)
-        time.sleep(.55)
-        self._guard_room(focus,authorize)
+        evidence,_=recover_room(self,focus,authorize)
+        if evidence in {"white_blank","window_unverified"}:
+            _reject("room_render_unconfirmed")
 
     def _guard_composer_geometry(self,focus,data,authorize):
         self._guard_room(focus,authorize)
@@ -1388,5 +1375,5 @@ class HybridRoom:
         # Cosmetic repaint cannot trigger another send.
         try:
             self._repaint(focus,authorize)
-        except DesktopError:
+        except (DesktopError,NamedChatError):
             pass

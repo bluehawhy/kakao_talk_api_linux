@@ -82,11 +82,13 @@ class HybridSelfTests(unittest.TestCase):
             self.control.press.assert_called_once()
 
     def test_repaint_preserves_exact_room_identity(self):
-        # 목적/방법: 실제 입력이 보이지 않을 때 동일 창만 최소화·복원하고 추가 입력은 하지 않는다.
-        with patch.object(self.service,"_focus",return_value=self.room),patch.object(h,"_unique_candidate",return_value=self.room),patch.object(h,"_run") as run,patch.object(h.time,"sleep"):
-            self.service.repaint_room(self.session,Mock())
-        run.assert_called_once_with("xdotool","windowminimize",str(self.room.window),timeout=1)
-        self.control.activate_window.assert_called_once_with(self.room.window)
+        # 목적/방법: 자동 복구는 확인한 나와의 채팅만 넘기며 직접 활성화나 전송을 하지 않는다.
+        auth=Mock()
+        with patch.object(self.service,"_focus",return_value=self.room), \
+             patch("app.window_render.recover_room",return_value=("rendered",True)) as recover:
+            self.service.repaint_room(self.session,auth)
+        self.assertEqual(recover.call_args.args[1:],(self.room,auth))
+        self.control.activate_window.assert_not_called()
         self.control.press.assert_not_called()
 
     def test_nonempty_composer_blocks_draft(self):

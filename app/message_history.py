@@ -494,9 +494,23 @@ class Reader:
                     rect=visual_history_region((x,y,w,h),first,second)
                     print("KAKAO_HISTORY region visual_boundary",flush=True)
 
+            recovered_during_scan=False
             def capture():
+                nonlocal recovered_during_scan
+                from app.window_render import recover_room, room_surface_state
                 guard()
                 png=self.desktop.screenshot_png()
+                if room_surface_state(_crop(png,(x,y,w,h)))=="white_blank":
+                    if recovered_during_scan:
+                        raise HistoryError("room_render_unconfirmed")
+                    recovered_during_scan=True
+                    evidence,_=recover_room(self.hybrid,focus,authorize,evidence="white_blank")
+                    if evidence!="rendered":
+                        raise HistoryError("room_render_unconfirmed")
+                    guard()
+                    png=self.desktop.screenshot_png()
+                    if room_surface_state(_crop(png,(x,y,w,h)))!="rendered":
+                        raise HistoryError("room_render_unconfirmed")
                 if composer is None:
                     frame=_crop(png,(x,y,w,h))
                     if _boundary(frame)!=rect[3]-y+5:

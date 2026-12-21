@@ -313,9 +313,8 @@ class NativeCaretTests(TestCase):
         data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
         room=h.HybridRoom(desktop=Mock(),native=Mock())
         weak={**data,"rows":[self.edit]}
-        with patch.object(room,"_observe",side_effect=[weak,weak,data]),patch.object(room,"_guard_shell"), \
+        with patch.object(room,"_observe",side_effect=[weak,weak,data,h.NamedChatError("hybrid_window_geometry_changed")]),patch.object(room,"_guard_shell"), \
              patch.object(room,"_click_main") as click,patch.object(h.time,"sleep"), \
-             patch.object(h.AutoSelfRoom,"repaint",side_effect=h.NamedChatError("hybrid_window_geometry_changed")), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
              patch.object(h,"_run",side_effect=DesktopCommandError("pre-key",kind="exit",returncode=92)), \
              self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
@@ -359,7 +358,7 @@ class NativeCaretTests(TestCase):
         write.assert_called_once()  # Never run native replace after remap.
         click.assert_called_once()
         self.assertEqual(click.call_args.args[1],owned)
-        self.assertEqual(remap.call_count,2)  # Once before input, once legacy refresh after paste.
+        remap.assert_not_called()  # Reobserve ownership without touching a painted window.
         self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",),("ctrl+v",)])
 
     def test_concrete_conflict_and_forged_receipts_are_not_recoverable(self):
@@ -398,7 +397,7 @@ class NativeCaretTests(TestCase):
                  self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
                 room._prepare_search_once(shell,"합성방",authorize=Mock())
             write.assert_called_once()
-            remap.assert_called_once()
+            remap.assert_not_called()
             click.assert_not_called()
             room.desktop.press.assert_not_called()
 

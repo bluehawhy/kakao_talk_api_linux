@@ -15,6 +15,7 @@ from app.closed_room_target import ClosedRoomError, NativeSearch, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import _LOCAL_DISPLAY, temporary_clipboard
 from app.internal_room_target import _client_ids, _window_title
+from app.named_chat import NamedChatError
 from app.operation_log import Event, Phase, Reason, Step, emit, legacy_line, phase, traced
 from app.wine_list_previews import _ocr
 
@@ -330,16 +331,20 @@ class AutoSelfRoom:
             raise AutoSelfError("self_chat_result_unverified") from None
         legacy_line("KAKAO_AUTO_SELF phase=search state=wine_unicode_delivered")
 
-    def repaint(self,shell):
-        # Wine may keep showing stale pixels after activating the chat tab.
-        # A controlled unmap/remap of this exact native main window requests
-        # a full repaint without touching a chat row or another window.
+    def repaint(self,shell,frame,authorize):
+        from app import accessibility_navigation as nav, window_maximize
+        from base64 import b64encode
+        payload=BytesIO()
+        frame.image.save(payload,format="PNG")
+        if not nav.main_render_missing({"bounds":[0,0,*frame.image.size],"png":b64encode(payload.getvalue())}):
+            return self.frame(shell)
         self.native.guard(shell)
-        _run("xdotool","windowminimize",str(shell.id),timeout=.65)
-        time.sleep(.22)
-        self.native.guard(shell,focused=False)
-        self.native.activate(shell)
-        time.sleep(.42)
+        try:
+            window_maximize.repaint_shortcut(authorize,
+                window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title))
+        except NamedChatError as exc:
+            raise AutoSelfError("self_chat_window_unverified") from exc
+        time.sleep(.30)
         return self.frame(shell)
 
     @staticmethod
@@ -535,7 +540,7 @@ class AutoSelfRoom:
         before=self.frame(shell)
         heading=self.header(before)
         if heading is None:
-            before=self.repaint(shell)
+            before=self.repaint(shell,before,authorize)
             heading=self.header(before)
         if heading is None:
             legacy_line("KAKAO_AUTO_SELF phase=tab state=unrecognized_header")
@@ -552,14 +557,14 @@ class AutoSelfRoom:
             heading=self.header(before)
             if not heading or heading[0]!="채팅":
                 # Wine may expose the new view on a later frame; give it
-                # a second capture before minimizing it for a repaint.
+                # a second capture before considering shortcut recovery.
                 time.sleep(.34)
                 late=self.frame(shell)
                 label=self.header(late)
                 if label:
                     before,heading=late,label
                 elif not heading:
-                    before=self.repaint(shell)
+                    before=self.repaint(shell,late,authorize)
                     heading=self.header(before)
             if heading and heading[0]=="친구":
                 # Use a different input mechanism only on a fresh

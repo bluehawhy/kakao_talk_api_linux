@@ -26,7 +26,7 @@ class CurrentChatTests(TestCase):
         self.h.desktop.screenshot_png.return_value = b"test"
         self.current = CurrentChat(self.service)
         self.current.send_button=Mock()
-        self.maximize=self.enterContext(patch.object(window_maximize,"ensure_for_work"))
+        self.resize=self.enterContext(patch.object(window_maximize,"repaint_shortcut"))
         self.room_render=self.enterContext(patch("app.current_chat.room_render_evidence",return_value="rendered"))
         self.read_kind=self.enterContext(patch("app.current_chat._read_room_kind",return_value=("unknown",None)))
         for name, args in [("desktop_transaction", {"return_value": nullcontext()}),
@@ -66,10 +66,10 @@ class CurrentChatTests(TestCase):
         with patch("app.current_chat._run", side_effect=[b"5", b""]) as run, patch(
             "app.current_chat.shell_identity",
             return_value=SimpleNamespace(id=5, pid=20, process_start="start", title="카카오톡"),
-        ):
+        ), patch("app.accessibility_navigation._observe",return_value={}):
             self.assertEqual(self.current.open_selected(self.auth), {"state": "opened","room_kind":"unknown"})
         self.assertEqual(run.call_args.args[-2:], ("open_selected", "채팅"))
-        self.assertEqual([c.args[1].xid for c in self.maximize.call_args_list], [5])
+        self.resize.assert_not_called()
 
 
     def test_open_named_falls_back_only_when_no_existing_room(self):
@@ -80,7 +80,7 @@ class CurrentChatTests(TestCase):
         self.h.open.assert_called_once()
         self.assertEqual(self.h.open.call_args.args, ("이름🩷",))
         self.assertNotIn("before_search",self.h.open.call_args.kwargs)
-        self.maximize.assert_not_called()
+        self.resize.assert_not_called()
         self.assertEqual(self.h._guard_room.call_args.args,(self.focus,self.auth))
         self.h.desktop.press.assert_not_called()
 
@@ -147,57 +147,54 @@ class CurrentChatTests(TestCase):
                 run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
                     "inspect_room_kind",self.focus.title,timeout=3)
 
-    def test_work_maximizes_before_snapshot_or_paste(self):
-        finished=[]
-        self.maximize.side_effect=lambda *_: finished.append("max")
-        self.h._snapshot_room.side_effect=lambda *_a,**_k: (
-            self.assertIn("max",finished) or (self.data,self.row,self.image))
+    def test_painted_window_is_not_resized_before_send(self):
+        # 목적/방법: 이미 그려진 채팅창에서는 크기를 바꾸지 않고 기존 전송 검증을 사용한다.
         self.current.send("id",self.auth)
-        self.assertEqual(self.maximize.call_args.args[1].xid,self.focus.window)
+        self.resize.assert_not_called()
         self.h.desktop.press.assert_called_once_with("Return")
 
-    def test_failed_maximize_blocks_draft_send_and_read_context(self):
-        self.maximize.side_effect=NamedChatError("task_maximize_unconfirmed")
+    def test_failed_shortcut_blocks_draft_send_and_read_context(self):
+        # 목적/방법: 흰 화면에 대한 단축키 복구를 확인하지 못하면 어떠한 입력도 하지 않는다.
+        self.room_render.return_value="white_blank"
+        self.resize.side_effect=NamedChatError("render_resize_unconfirmed")
         for invoke in (
             lambda:self.current.draft("검사",self.auth),
             lambda:self.current.send("id",self.auth),
             lambda:self.current.focus_for_work(self.auth),
         ):
-            with self.assertRaisesRegex(NamedChatError,"task_maximize_unconfirmed"):
+            with self.assertRaisesRegex(NamedChatError,"render_resize_unconfirmed"):
                 invoke()
         self.h._snapshot_room.assert_not_called()
         self.h.paste.assert_not_called()
         self.service.ledger.begin.assert_not_called()
 
     def test_open_already_done_not_retried_if_final_resize_fails(self):
-        self.room_render.return_value="content_unverified"
-        self.maximize.side_effect=NamedChatError("task_maximize_unconfirmed")
+        self.room_render.return_value="white_blank"
+        self.resize.side_effect=NamedChatError("render_resize_unconfirmed")
         with patch("app.current_chat.open_registered_room",return_value=self.focus) as opener:
             self.assertEqual(self.current.open_named("정확한 이름",self.auth),{
-                "state":"opened_render_unconfirmed","reason":"task_maximize_unconfirmed","room_kind":"unknown"})
+                "state":"opened_render_unconfirmed","reason":"render_resize_unconfirmed","room_kind":"unknown"})
         opener.assert_called_once()
         self.h.open.assert_not_called()
 
 
     def test_room_open_render_recovery_checks_same_window_once(self):
         # 목적/방법: 현재 정확한 방 내용만 비어 있으면 그 창만 최대화하고 두 번째 픽셀을 확인한다.
-        self.maximize.return_value={"state":"changed","mode":"maximized"}
-        self.room_render.side_effect=["content_unverified","rendered"]
-        with patch("app.current_chat.time.sleep"),patch("app.current_chat.open_registered_room",return_value=self.focus):
+        self.room_render.side_effect=["white_blank","rendered"]
+        with patch("app.window_render.time.sleep"),patch("app.current_chat.open_registered_room",return_value=self.focus):
             self.assertEqual(self.current.open_named(self.focus.title,self.auth),
                              {"state":"opened","room_kind":"unknown","render_recovered":True})
-        self.maximize.assert_called_once_with(self.auth,window_maximize.Window(10,20,"start",self.focus.title))
+        self.resize.assert_called_once_with(self.auth,window_maximize.Window(10,20,"start",self.focus.title))
         self.assertEqual(self.room_render.call_count,2)
         self.h.desktop.press.assert_not_called()
 
     def test_room_open_blank_or_changed_after_recovery_is_not_a_render_success(self):
-        # 목적/방법: 최대화 상태 그대로이거나 두 번째 화면도 비었으면 열림만 보고하고 후속 입력하지 않는다.
-        self.maximize.return_value={"state":"unchanged","mode":"maximized"}
-        self.room_render.side_effect=["content_unverified","content_unverified"]
-        with patch("app.current_chat.time.sleep"):
+        # 목적/방법: 단축키 뒤 두 번째 화면도 비었으면 열림만 보고하고 후속 입력하지 않는다.
+        self.room_render.side_effect=["white_blank","white_blank"]
+        with patch("app.window_render.time.sleep"):
             self.assertEqual(self.current._finish_open(self.focus,self.auth),
-                             {"state":"opened_render_unconfirmed","reason":"content_unverified","room_kind":"unknown"})
-        self.maximize.assert_called_once()
+                             {"state":"opened_render_unconfirmed","reason":"white_blank","room_kind":"unknown"})
+        self.resize.assert_called_once()
         self.read_kind.assert_not_called()
         self.h.desktop.press.assert_not_called()
 
@@ -206,7 +203,7 @@ class CurrentChatTests(TestCase):
         self.room_render.return_value="window_unverified"
         self.assertEqual(self.current._finish_open(self.focus,self.auth),
                          {"state":"opened_render_unconfirmed","reason":"window_unverified","room_kind":"unknown"})
-        self.maximize.assert_not_called()
+        self.resize.assert_not_called()
         self.read_kind.assert_not_called()
         self.h.desktop.press.assert_not_called()
 

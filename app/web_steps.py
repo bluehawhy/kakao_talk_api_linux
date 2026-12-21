@@ -11,6 +11,7 @@ from app.internal_draft import DraftRejected, current_focus
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.internal_self_test import SendUnconfirmed
 from app.named_chat import NamedChatError
+from app.window_render import retry_white_login_form
 
 
 @dataclass(frozen=True)
@@ -89,9 +90,21 @@ class LoginSteps:
                         not hmac.compare_digest(digest,self.slot.digest(account))):
                     raise NamedChatError("stage_expired_or_changed")
 
+            recovery_used=False
+
             def check(mode, error, *, account=None):
-                if desktop.active_window() != current or self.native(mode, account=account):
+                nonlocal recovery_used
+                if desktop.active_window() != current:
                     raise NamedChatError(error)
+                if not self.native(mode, account=account):
+                    return
+                # The only retries here are read-only native probes, not
+                # focusing an Edit, pasting a secret or submitting credentials.
+                if not recovery_used and mode in {"login_fields","login_verify_account","login_check_password"}:
+                    recovery_used=True
+                    if retry_white_login_form(desktop,current,authorize) and not self.native(mode,account=account):
+                        return
+                raise NamedChatError(error)
 
             if action in {"account","password"}:
                 check("login_fields","kakao_login_fields_not_detected")

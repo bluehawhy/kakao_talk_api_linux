@@ -422,3 +422,59 @@ def ensure_for_work(approve, expected):
     if status["mode"] != "maximized" or status["state"] not in {"changed", "unchanged"}:
         raise NamedChatError("task_maximize_unconfirmed")
     return status
+
+
+REPAINT_SHORTCUT = "ctrl+alt+F10"
+_FULL_AXES = frozenset({"vert", "horz"})
+
+
+def repaint_shortcut(approve, expected):
+    """Resize and return to the original bounds, without replaying UI actions."""
+    with desktop_transaction(timeout=5):
+        def guard():
+            approve()
+            if foreground_kakao() != expected:
+                raise NamedChatError("render_window_changed")
+
+        def measure():
+            guard()
+            atoms = _window_atoms(expected.xid)
+            geometry = _safe_geometry(expected.xid)
+            guard()
+            if geometry is None or atoms & {"_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_HIDDEN",
+                                           "_NET_WM_STATE_SHADED"}:
+                raise NamedChatError("render_resize_unconfirmed")
+            axes = frozenset(a for a in _FULL_AXES if "_NET_WM_STATE_MAXIMIZED_" + a.upper() in atoms)
+            return axes, geometry
+
+        def toggle():
+            guard()
+            # This is a WM binding, not a click or an application shortcut.
+            _run("xdotool", "key", "--clearmodifiers", REPAINT_SHORTCUT, timeout=2)
+
+        try:
+            original, before = measure()
+            if (original not in (frozenset(), _FULL_AXES) or
+                    before.covers() != (original == _FULL_AXES)):
+                raise NamedChatError("render_resize_unconfirmed")
+            opposite = frozenset() if original else _FULL_AXES
+            toggle()
+            for _ in range(10):
+                axes, changed = measure()
+                if axes == opposite and changed.area == before.area and changed.client_size != before.client_size:
+                    break
+                time.sleep(.1)
+            else:
+                # No proven resize; don't blindly send a second key.
+                raise NamedChatError("render_resize_unconfirmed")
+            time.sleep(.15)
+            toggle()
+            for _ in range(10):
+                axes, final = measure()
+                if axes == original and final == before:
+                    print("KAKAO_RENDER shortcut_resize_restored", flush=True)
+                    return
+                time.sleep(.1)
+            raise NamedChatError("render_restore_unconfirmed")
+        except (DesktopError, OSError):
+            raise NamedChatError("render_resize_unconfirmed") from None

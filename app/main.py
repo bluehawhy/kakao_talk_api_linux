@@ -1510,7 +1510,8 @@ def preview_visible_chat_bubbles(authorization: str | None = Header(default=None
               else str(exc))
         allowed={"history_region_unverified","history_region_ambiguous","hybrid_window_unverified",
                  "hybrid_composer_unverified","hybrid_frame_changed","bubble_preview_window_changed",
-                 "bubble_preview_too_large","not_a_chat_window"}
+                 "bubble_preview_too_large","not_a_chat_window","room_render_unconfirmed",
+                 "render_window_changed","render_resize_unconfirmed","render_restore_unconfirmed"}
         if code not in allowed:
             code="bubble_preview_unavailable"
         print("KAKAO_BUBBLE_PREVIEW blocked",code,flush=True)
@@ -2217,8 +2218,11 @@ def login(
                     return _native_login(mode, account=account)
 
                 if guarded("login_form"):
-                    emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
-                    raise HTTPException(status_code=409, detail={"code":"kakao_login_fields_not_detected"})
+                    from app.window_render import retry_white_login_form
+                    if (not retry_white_login_form(control,window,lambda:authorize_viewer_session(authorization)) or
+                            guarded("login_form")):
+                        emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
+                        raise HTTPException(status_code=409, detail={"code":"kakao_login_fields_not_detected"})
 
             def paste(value: str, mode: str, step: Event):
                 if guarded("login_" + mode):

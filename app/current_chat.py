@@ -16,7 +16,7 @@ from app.named_chat import NamedChatError
 from app.room_send_button import RoomSendButton
 from app.web_steps import ChatSteps
 from app.visual_composer import VisualComposer, VisualDraft, _digest
-from app.window_render import room_render_evidence
+from app.window_render import recover_room, room_render_evidence
 
 
 @dataclass(frozen=True)
@@ -68,21 +68,13 @@ class CurrentChat:
         self.hybrid._guard_room(focus, authorize)
         return focus
 
-    def _maximize_focus(self, focus, authorize):
-        expected = window_maximize.Window(focus.window, focus.pid, focus.process_start, focus.title)
-        result=window_maximize.ensure_for_work(authorize, expected)
-        self.hybrid._guard_room(focus, authorize)
-        return result
-
     def focus_for_work(self, authorize):
         focus = self.focus(authorize)
-        self._maximize_focus(focus, authorize)
+        evidence,_=recover_room(self.hybrid,focus,authorize,inspect=room_render_evidence)
+        if evidence in {"white_blank","window_unverified"}:
+            raise NamedChatError("room_render_unconfirmed")
+        self.hybrid._guard_room(focus, authorize)
         return focus
-
-    @staticmethod
-    def _maximize_shell(shell, authorize):
-        expected = window_maximize.Window(shell.id, shell.pid, shell.process_start, shell.title)
-        window_maximize.ensure_for_work(authorize, expected)
 
     def kind_for(self,focus):
         observed=self._last_open_kind
@@ -94,24 +86,13 @@ class CurrentChat:
     def _finish_open(self, focus, authorize):
         self.hybrid._guard_room(focus, authorize)
         self._last_open_kind=None
-        evidence=room_render_evidence(self.hybrid,focus,authorize)
-        recovered=False
-        action="not_needed"
-        if evidence=="content_unverified":
-            try:
-                # Recovery only: the normal-size, already painted room does
-                # not move. The WM action refuses any other exact window.
-                result=self._maximize_focus(focus,authorize)
-                action=result.get("state","unverified") if isinstance(result,dict) else "unverified"
-            except NamedChatError as exc:
-                if exc.code not in {"task_maximize_unconfirmed","task_window_changed"}:
-                    raise
-                print("KAKAO_RENDER room_maximize_unverified",exc.code,flush=True)
-                return {"state":"opened_render_unconfirmed","reason":exc.code,"room_kind":"unknown"}
-            time.sleep(.30)
-            evidence=room_render_evidence(self.hybrid,focus,authorize)
-            recovered=evidence=="rendered"
-        print("KAKAO_RENDER room",evidence,"maximize",action,"recovered",recovered,flush=True)
+        try:
+            evidence,recovered=recover_room(self.hybrid,focus,authorize,inspect=room_render_evidence)
+        except NamedChatError as exc:
+            if exc.code not in {"render_window_changed","render_resize_unconfirmed","render_restore_unconfirmed"}:
+                raise
+            print("KAKAO_RENDER room_shortcut_unverified",exc.code,flush=True)
+            return {"state":"opened_render_unconfirmed","reason":exc.code,"room_kind":"unknown"}
         if evidence!="rendered":
             return {"state":"opened_render_unconfirmed","reason":evidence,"room_kind":"unknown"}
         authorize()
@@ -151,7 +132,15 @@ class CurrentChat:
                 authorize()
                 if shell_identity(xid, focused=True) != shell:
                     raise NamedChatError("selected_chat_unverified")
-                self._maximize_shell(shell, authorize)
+                # Opening a selected row shares the main-client render guard.
+                from app import accessibility_navigation as nav
+                control=self.hybrid.desktop
+                observe=lambda:nav._observe(authorize,control)
+                frame=observe()
+                if nav.main_render_missing(frame):
+                    frame=nav.MainRenderRecovery(shell,authorize,observe)()
+                    if frame is None or nav.main_render_missing(frame):
+                        raise NamedChatError("main_render_unconfirmed")
                 _run("wine", "/opt/kakao/kakao-accessibility.exe", "open_selected", "채팅", timeout=8)
             except (DesktopError, ValueError, OSError):
                 raise NamedChatError("selected_chat_unverified") from None

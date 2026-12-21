@@ -82,15 +82,14 @@ class RenderRecoveryTests(unittest.TestCase):
              patch.object(nav,"_geometry",side_effect=lambda s:(0,0,s.width,s.height)), \
              patch.object(nav,"_observe",side_effect=[frame((400,640),"wallet"),frame((1280,800),"main")]), \
              patch.object(nav,"visually_chat",return_value=True),patch.object(nav.time,"sleep"), \
-             patch.object(nav.window_maximize,"display_mode",
-                          return_value={"state":"changed","mode":"maximized"}) as maximize:
+             patch.object(nav.window_maximize,"repaint_shortcut") as maximize:
             client=TestClient(main.app)
             path="/v1/desktop/chat-send/navigation"
             self.assertEqual(client.post(path,json={"action":"chat_tab"}).status_code,401)
             result=client.post(path,json={"action":"chat_tab"},headers={"Authorization":"Bearer fixture"})
             self.assertEqual(result.json(),{"state":"already_verified","action":"chat_tab"})
         maximize.assert_called_once()
-        self.assertEqual(maximize.call_args.kwargs["expected"],nav.window_maximize.Window(10,20,"5","카카오톡"))
+        self.assertEqual(maximize.call_args.args[1],nav.window_maximize.Window(10,20,"5","카카오톡"))
         desktop.click.assert_not_called()
         desktop.press.assert_not_called()
 
@@ -98,15 +97,92 @@ class RenderRecoveryTests(unittest.TestCase):
         # 목적/방법: 창 정체성이 바뀌거나 최대화가 거절되면 픽셀/검색/입력으로 넘어가지 않는다.
         shell=Shell(10,20,"5","카카오톡",400,640)
         other=Shell(10,21,"6","카카오톡",400,640)
-        for identities,status in (([other],{"mode":"maximized","state":"changed"}),
-                                  ([shell,other],{"mode":"maximized","state":"changed"}),
-                                  ([shell],{"mode":"normal","state":"blocked"})):
+        for identities,error in (([other],None),([shell,other],None),
+                                 ([shell],nav.NamedChatError("render_resize_unconfirmed"))):
             observe=Mock()
             recovery=nav.MainRenderRecovery(shell,Mock(),observe)
-            with self.subTest(identities=identities,status=status), \
+            with self.subTest(identities=identities,error=error), \
                  patch.object(nav,"shell_identity",side_effect=identities),patch.object(nav.time,"sleep"), \
-                 patch.object(nav.window_maximize,"display_mode",return_value=status) as maximize:
+                 patch.object(nav.window_maximize,"repaint_shortcut",side_effect=error) as maximize:
                 self.assertIsNone(recovery())
                 self.assertIsNone(recovery())
                 self.assertLessEqual(maximize.call_count,1)
             observe.assert_not_called()
+
+
+class ShortcutResizeTests(unittest.TestCase):
+    # Synthetic Openbox states: real keyboard commands remain mocked.
+    def setUp(self):
+        from app import window_maximize as wm
+        self.wm=wm
+        self.auth=Mock()
+        self.target=wm.Window(10,20,"5","합성")
+        self.normal=wm.Geometry((0,0,1280,800),(440,80,840,720),(400,640))
+        self.full=wm.Geometry((0,0,1280,800),(0,0,1280,800),(1280,800))
+        self.zoomed=frozenset({"_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ"})
+        self.enterContext(patch.object(wm,"desktop_transaction",return_value=nullcontext()))
+        self.foreground=self.enterContext(patch.object(wm,"foreground_kakao",return_value=self.target))
+        self.atoms=self.enterContext(patch.object(wm,"_window_atoms"))
+        self.geom=self.enterContext(patch.object(wm,"_safe_geometry"))
+        self.key=self.enterContext(patch.object(wm,"_run"))
+        self.enterContext(patch.object(wm.time,"sleep"))
+
+    def test_normal_and_maximized_both_change_real_dimensions_and_return(self):
+        # 목적/방법: 두 시작 상태 모두 다른 크기를 확인한 뒤 정확한 이전 위치와 크기로 돌아온다.
+        for normal_first in (True,False):
+            states=(frozenset(),self.zoomed) if normal_first else (self.zoomed,frozenset())
+            sizes=(self.normal,self.full) if normal_first else (self.full,self.normal)
+            self.atoms.side_effect=[*states,states[0]]
+            self.geom.side_effect=[*sizes,sizes[0]]
+            self.key.reset_mock()
+            self.wm.repaint_shortcut(self.auth,self.target)
+            self.assertEqual([c.args for c in self.key.call_args_list],
+                             [("xdotool","key","--clearmodifiers","ctrl+alt+F10")]*2)
+
+    def test_atom_change_without_pixel_resize_never_sends_second_shortcut(self):
+        # 목적/방법: 최대화 플래그만 바뀌고 크기가 같으면 키를 또 보내지 않고 실패로 남긴다.
+        self.atoms.side_effect=[frozenset()]+[self.zoomed]*10
+        self.geom.return_value=self.normal
+        with self.assertRaisesRegex(self.wm.NamedChatError,"render_resize_unconfirmed"):
+            self.wm.repaint_shortcut(self.auth,self.target)
+        self.key.assert_called_once()
+
+    def test_focus_changes_after_first_key_never_restores_another_window(self):
+        # 목적/방법: 첫 키 직후 다른 창으로 포커스가 바뀌면 복원 키를 다른 창에 보내지 않는다.
+        self.foreground.side_effect=[self.target]*3+[self.wm.Window(11,9,"8","다른 창")]
+        self.atoms.return_value=frozenset()
+        self.geom.return_value=self.normal
+        with self.assertRaisesRegex(self.wm.NamedChatError,"render_window_changed"):
+            self.wm.repaint_shortcut(self.auth,self.target)
+        self.key.assert_called_once()
+
+    def test_geometry_after_restore_must_match_original(self):
+        # 목적/방법: 정상 상태라도 위치가 바뀌었으면 이전 좌표의 재사용을 막는다.
+        shifted=self.wm.Geometry(self.normal.area,(450,80,850,720),self.normal.client_size)
+        self.atoms.side_effect=[frozenset(),self.zoomed]+[frozenset()]*10
+        self.geom.side_effect=[self.normal,self.full]+[shifted]*10
+        with self.assertRaisesRegex(self.wm.NamedChatError,"render_restore_unconfirmed"):
+            self.wm.repaint_shortcut(self.auth,self.target)
+        self.assertEqual(self.key.call_count,2)
+
+    def test_openbox_binding_survives_default_xml_namespace(self):
+        # 목적/방법: 실제 시작 스크립트의 XML 변환으로 중복 키를 제거하고 토글 동작을 등록한다.
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tempfile
+        from xml.etree import ElementTree as ET
+        script=(Path(__file__).resolve().parents[1]/"docker"/"entrypoint.sh").read_text()
+        code=script.split('python - "$openbox_config" <<\'PY\'\n',1)[1].split("\nPY\n",1)[0]
+        for namespace in ("","http://openbox.org/3.4/rc"):
+            with tempfile.TemporaryDirectory() as directory:
+                config=Path(directory)/"rc.xml"
+                ns_attr=f' xmlns="{namespace}"' if namespace else ""
+                config.write_text(f'<openbox_config{ns_attr}><keyboard><keybind key="C-A-F10">'
+                                  '<action name="Close"/></keybind></keyboard></openbox_config>')
+                subprocess.run([sys.executable,"-c",code,str(config)],check=True)
+                root=ET.parse(config).getroot()
+                ns="{"+namespace+"}" if namespace else ""
+                binds=root.findall(f"{ns}keyboard/{ns}keybind[@key='C-A-F10']")
+                self.assertEqual(len(binds),1)
+                self.assertEqual(binds[0].find(ns+"action").get("name"),"ToggleMaximize")

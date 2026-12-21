@@ -172,22 +172,20 @@ class HybridSelf:
         return focus
 
     def repaint_room(self,session,authorize):
-        """Request full repaint of the same verified room without typing."""
+        """Recover white content only; never minimize or activate another window."""
+        from app.hybrid_room import HybridRoom
+        from app.named_chat import NamedChatError
+        from app.window_render import recover_room
         authorize()
         focus=self._focus(session)
-        _run("xdotool","windowminimize",str(focus.window),timeout=1)
-        time.sleep(.22)
-        # Minimized window cannot have focus; exact managed-window identity is
-        # independently enumerated before restoring only that window.
-        if _unique_candidate(focus.title)!=focus:
-            raise DesktopError("self_window_unverified")
-        DesktopControl().activate_window(focus.window)
-        time.sleep(.55)
-        authorize()
-        if self._focus(session)!=focus:
+        try:
+            evidence,_=recover_room(HybridRoom(),focus,authorize)
+        except NamedChatError:
+            raise DesktopError("self_window_unverified") from None
+        if evidence in {"white_blank","window_unverified"} or self._focus(session)!=focus:
             raise DesktopError("self_window_unverified")
 
-    def _room_snapshot(self,session,authorize):
+    def _room_snapshot(self,session,authorize,*,allow_repaint=True):
         authorize()
         focus=self._focus(session)
         control=DesktopControl()
@@ -206,6 +204,12 @@ class HybridSelf:
             raise DesktopError("self_composer_unverified")
         row=rows[0]
         first=_crop(before,rect)
+        from app.window_render import room_surface_state
+        if room_surface_state(first)=="white_blank":
+            if not allow_repaint:
+                raise DesktopError("self_window_unverified")
+            self.repaint_room(session,authorize)
+            return self._room_snapshot(session,authorize,allow_repaint=False)
         second=_crop(control.screenshot_png(),rect)
         box=(row[1],row[2],row[1]+row[3],row[2]+row[4])
         if self._focus(session)!=focus or _geometry(shell)!=g1 or not _same_crop(first.crop(box),second.crop(box)):

@@ -15,13 +15,14 @@ import time
 
 from PIL import Image
 
-from app import chat_ocr, message_history as history
+from app import chat_ocr, message_history as history, window_maximize
 from app.closed_room_target import NativeSearch
 from app.current_chat import _read_room_kind
 from app.desktop_control import DesktopControl, DesktopError, desktop_transaction
 from app.internal_draft import Focus, current_focus
 from app.internal_room_target import assert_unique_room
-from app.window_render import chat_surface_edge
+from app.named_chat import NamedChatError
+from app.window_render import chat_surface_edge, room_surface_state
 
 
 def owner_name():
@@ -91,7 +92,8 @@ class Reviews:
                 desktop=DesktopControl()
                 pictures=[]
                 geometry=None
-                for _ in range(2):
+                retry=False
+                while len(pictures)<2:
                     payload,bounds,context=desktop.capture_foreground_png(expected_window_id=focus.window)
                     xid,title,x,y,w,h=context
                     if (xid!=window_id or title not in {_hash(name.encode()),_hash((name+"\n").encode())}
@@ -102,7 +104,23 @@ class Reviews:
                         raise history.HistoryError("history_review_frame_changed")
                     geometry=measured
                     with Image.open(BytesIO(payload)) as image:
-                        pictures.append(image.crop(bounds).convert("RGB"))
+                        frame=image.crop(bounds).convert("RGB")
+                    if room_surface_state(frame)=="white_blank":
+                        # Only the initial preview can recover. Never resize
+                        # while validating a previously approved save ticket.
+                        if expected is not None or retry:
+                            raise history.HistoryError("history_review_region_unverified")
+                        assert_unique_room(name,focus)
+                        try:
+                            window_maximize.repaint_shortcut(authorize,
+                                window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title))
+                        except NamedChatError as exc:
+                            raise history.HistoryError(exc.code) from None
+                        time.sleep(.30)
+                        retry=True
+                        pictures.clear()
+                        continue
+                    pictures.append(frame)
                 x,y,w,h=geometry
                 edges=[chat_surface_edge(frame) for frame in pictures]
                 if edges[0] is None or edges[0]!=edges[1]:

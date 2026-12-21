@@ -160,7 +160,7 @@ def main_render_missing(data):
 
 
 class MainRenderRecovery:
-    """One exact maximize/reobserve for a server-initiated action, never a remap."""
+    """One exact shortcut resize/reobserve for a server-initiated action, never a remap."""
     def __init__(self,shell,authorize,observer):
         self.shell=shell
         self.authorize=authorize
@@ -182,11 +182,7 @@ class MainRenderRecovery:
             if shell_identity(old.id,focused=True)!=old:
                 raise NavigationError("navigation_window_changed")
             expected=window_maximize.Window(*self._identity(old))
-            # display_mode makes no WM write if both axes are already max.
-            receipt=window_maximize.display_mode(self.authorize,"maximize",expected=expected)
-            maximized=receipt["state"]
-            if receipt["mode"]!="maximized" or maximized not in {"changed","unchanged"}:
-                raise NavigationError("render_maximize_unconfirmed")
+            window_maximize.repaint_shortcut(self.authorize,expected)
             time.sleep(.30)
             fresh=shell_identity(old.id,focused=True)
             if self._identity(fresh)!=self._identity(old):
@@ -198,7 +194,7 @@ class MainRenderRecovery:
                 raise NavigationError("navigation_window_changed")
             self.shell=fresh
             self.geometry=geometry
-            print("KAKAO_RENDER main_rechecked maximize",maximized,
+            print("KAKAO_RENDER main_rechecked shortcut",
                   "state","blank" if main_render_missing(observed) else "surface_present",flush=True)
             return observed
         except (DesktopError,NamedChatError,OSError,ValueError):
@@ -225,8 +221,16 @@ def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=Non
     if rendered(data,"before_render_recovery"):
         print("KAKAO_RENDER chats rendered_before_recovery",flush=True)
         return data,True
-    recover=recovery or MainRenderRecovery(shell,authorize,observer or (lambda:_observe(authorize,control)))
-    refreshed=recover()
+    observe=observer or (lambda:_observe(authorize,control))
+    if main_render_missing(data):
+        recover=recovery or MainRenderRecovery(shell,authorize,observe)
+        refreshed=recover()
+    else:
+        # A mismatched heading without a white frame merits only another read.
+        geometry=_geometry(shell)
+        refreshed=observe()
+        if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=geometry:
+            return data,False
     if refreshed is None:
         return data,False
     confirmed=_header(refreshed) and rendered(refreshed,"after_render_recovery")
@@ -288,6 +292,8 @@ def visually_empty_search(data):
 def _refresh_search(data,shell,authorize,control,*,recovery=None):
     if visually_empty_search(data):
         return data,True
+    if not main_render_missing(data):
+        return data,False
     recover=recovery or MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
     refreshed=recover()
     if refreshed is None:

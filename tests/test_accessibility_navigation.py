@@ -33,8 +33,7 @@ class NavigationTests(unittest.TestCase):
         self.enterContext(patch.object(nav,"_geometry",return_value=(0,0,400,640)))
         self.enterContext(patch.object(nav.time,"sleep"))
         self.render=self.enterContext(patch.object(nav,"visually_chat",return_value=True))
-        self.maximize=self.enterContext(patch.object(nav.window_maximize,"display_mode",
-            return_value={"state":"unchanged","mode":"maximized"}))
+        self.maximize=self.enterContext(patch.object(nav.window_maximize,"repaint_shortcut"))
 
     def test_fresh_label_and_role_select_dynamic_center(self):
         # 목적/방법: 번호에 의존하지 않고 정확한 탭 역할·이름·소유 창 위치를 선택해 기존 클릭 한 번 실행.
@@ -69,13 +68,13 @@ class NavigationTests(unittest.TestCase):
         self.maximize.assert_not_called()
 
     def test_logical_chat_stale_render_recovers_once_no_second_click(self):
-        # 목적/방법: UIA는 채팅인데 그려진 화면이 친구면 기존 창 갱신만 한 번 실행.
+        # 목적/방법: UIA는 채팅인데 그려진 화면이 친구면 크기 변경 없이 다시 확인한다.
         self.render.side_effect=[False,True]
         with patch.object(nav,"inspect",side_effect=[self.before,self.after,self.after]),patch.object(nav,"AutoSelfRoom") as room:
             result=nav.navigate("chat_tab",Mock(),self.control)
         self.assertEqual(result["state"],"navigation_verified")
         room.return_value.repaint.assert_not_called()
-        self.maximize.assert_called_once()
+        self.maximize.assert_not_called()
         self.control.click.assert_called_once()
 
     def test_stale_render_after_maximize_stops_without_search_or_repeat(self):
@@ -85,7 +84,7 @@ class NavigationTests(unittest.TestCase):
             result=nav.navigate("search_button",Mock(),self.control)
         self.assertEqual(result["state"],"render_unconfirmed")
         room.return_value.repaint.assert_not_called()
-        self.maximize.assert_called_once()
+        self.maximize.assert_not_called()
         self.control.click.assert_not_called()
 
     def test_changed_frame_blocks_click(self):

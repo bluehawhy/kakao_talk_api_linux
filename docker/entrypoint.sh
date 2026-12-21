@@ -132,23 +132,42 @@ import xml.etree.ElementTree as ET
 path = sys.argv[1]
 tree = ET.parse(path)
 root = tree.getroot()
-desktops = root.find("./desktops")
+# Openbox's shipped XML can use a default namespace.
+ns = root.tag.split("}")[0] + "}" if root.tag.startswith("{") else ""
+def tag(name):
+    return ns + name
+
+desktops = root.find(tag("desktops"))
 if desktops is None:
-    desktops = ET.SubElement(root, "desktops")
-number = desktops.find("number")
+    desktops = ET.SubElement(root, tag("desktops"))
+number = desktops.find(tag("number"))
 if number is None:
-    number = ET.SubElement(desktops, "number")
+    number = ET.SubElement(desktops, tag("number"))
 number.text = "1"
-names = desktops.find("names")
+names = desktops.find(tag("names"))
 if names is not None:
     for name in list(names)[1:]:
         names.remove(name)
-root_context = root.find("./mouse/context[@name='Root']")
-if root_context is not None:
-    for binding in list(root_context.findall("mousebind")):
-        actions = [binding.get("action", "")] + [action.get("name", "") for action in binding.findall("action")]
-        if binding.get("button") in {"Up", "Down"} and any(action.startswith("Desktop") for action in actions):
-            root_context.remove(binding)
+mouse = root.find(tag("mouse"))
+if mouse is not None:
+    for context in mouse.findall(tag("context")):
+        if context.get("name") != "Root":
+            continue
+        for binding in list(context.findall(tag("mousebind"))):
+            actions = [binding.get("action", "")] + [action.get("name", "") for action in binding.findall(tag("action"))]
+            if binding.get("button") in {"Up", "Down"} and any(action.startswith("Desktop") for action in actions):
+                context.remove(binding)
+
+keyboard = root.find(tag("keyboard"))
+if keyboard is None:
+    keyboard = ET.SubElement(root, tag("keyboard"))
+for binding in list(keyboard.findall(tag("keybind"))):
+    if binding.get("key") == "C-A-F10":
+        keyboard.remove(binding)
+binding = ET.SubElement(keyboard, tag("keybind"), {"key": "C-A-F10"})
+ET.SubElement(binding, tag("action"), {"name": "ToggleMaximize"})
+if ns:
+    ET.register_namespace("", ns[1:-1])
 tree.write(path, encoding="UTF-8", xml_declaration=True)
 PY
 echo 'Openbox configured with one workspace and no root-window scroll switching.'
