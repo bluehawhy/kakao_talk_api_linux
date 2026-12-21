@@ -747,6 +747,12 @@ class HybridRoom:
                             if not strong_caret_edit(selected,current):
                                 _reject("search_text_unverified")
                             self.desktop.press("ctrl+v")
+                            # Wine requests the X selection asynchronously. Keep
+                            # xclip alive through the same settling interval as
+                            # the established owned-click search. Do not copy
+                            # here: the exact readback replaces the X selection.
+                            time.sleep(.75)
+                        print("KAKAO_HYBRID search_transport clipboard_settled",flush=True)
                     except (NamedChatError,DesktopError):
                         # Do not switch to native input or retry a physical
                         # action after selection/paste may have started.
@@ -787,7 +793,8 @@ class HybridRoom:
                     print("KAKAO_HYBRID native_search_fallback verified_owned_edit",flush=True)
                 else:
                     try:
-                        time.sleep(.65)
+                        if not clipboard_first:
+                            time.sleep(.65)
                         result,current,still_focused=focused_search(require_caret=False)
                         if current[10]&1024 and not current[10]&16384:
                             exact=False  # fresh UIA explicitly disagrees

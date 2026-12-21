@@ -1,5 +1,5 @@
 import json
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -8,7 +8,7 @@ from PIL import Image, ImageDraw
 from app import accessibility_navigation as nav
 from app import accessibility_overlay as overlay
 from app import hybrid_room as h
-from app.closed_room_target import ClosedRoomError, Shell
+from app.closed_room_target import ClosedRoomError, NativeSearch, Shell
 from app.desktop_control import DesktopCommandError
 
 
@@ -95,6 +95,67 @@ class NativeCaretTests(TestCase):
         write.assert_not_called()
         clip.assert_called_once_with("합성방".encode())
         self.assertEqual([call.args for call in room.desktop.press.call_args_list],[("ctrl+a",),("ctrl+v",)])
+
+    def test_clipboard_owner_survives_delayed_wine_paste_until_exact_readback(self):
+        # 목적/방법: Ctrl+V가 반환된 뒤 Wine이 X 선택을 읽는 상황을 재현한다.
+        # xclip이 살아 있는 동안만 새 검색어가 반영되고, Ctrl+C는 해제 뒤 허용한다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        strong={**self.data,"rows":[[*self.edit[:-1],48]],"_native_search_caret":self.caret,
+                "_verified_visual_chat":True}
+        requested="합성 새 방"
+        field="이전 검색어"
+        owner=None
+        pending=False
+        events=[]
+        desktop=Mock()
+        native=NativeSearch()
+        native.desktop=desktop
+        room=h.HybridRoom(desktop=desktop,native=native)
+
+        @contextmanager
+        def xclip(payload):
+            nonlocal owner
+            owner=payload
+            events.append("claim")
+            try:
+                yield
+            finally:
+                owner=None
+                events.append("release")
+
+        def key(keys):
+            nonlocal pending
+            events.append(keys)
+            if keys=="ctrl+v":
+                pending=True  # X key sent; Wine has not fetched the selection yet.
+
+        def delayed_selection(_seconds):
+            nonlocal pending,field
+            if pending:
+                if owner is not None:
+                    field=owner.decode("utf-8")
+                    events.append("consume")
+                pending=False
+
+        def copied(*,timeout):
+            self.assertIsNone(owner, "copy would supersede the active paste selection")
+            events.append("copy")
+            return field
+
+        desktop.press.side_effect=key
+        desktop.copy_selection.side_effect=copied
+        with patch.object(room,"_observe",return_value=strong),patch.object(room,"_guard_shell"), \
+             patch.object(native,"guard"),patch.object(native,"activate"), \
+             patch.object(h,"temporary_clipboard",side_effect=xclip), \
+             patch.object(h.time,"sleep",side_effect=delayed_selection), \
+             patch.object(h,"_run") as native_write,patch.object(room,"_click_main") as click:
+            self.assertEqual(room._prepare_search_once(shell,requested,authorize=Mock()),
+                             (shell,strong,True))
+        self.assertEqual(field,requested)
+        self.assertEqual(events,["claim","ctrl+a","ctrl+v","consume","release",
+                                 "Home","shift+End","copy","Right"])
+        native_write.assert_not_called()
+        click.assert_not_called()
 
     def test_clipboard_transport_never_pastes_after_either_search_proof_is_lost(self):
         # 목적/방법: 클립보드 준비 및 전체 선택 뒤 다시 소유권을 확인한다. 사라지면 입력 모드를 바꾸지 않는다.
