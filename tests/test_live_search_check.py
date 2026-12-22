@@ -704,7 +704,7 @@ class LiveSearchTests(TestCase):
         self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
             self.worker,*args,**kw)
         raw=(b"search_clip_step publish_unicode\nsearch_clipboard attempted paste_sent\n"
-             b"search_clip_step cleanup_empty\n")
+             b"search_clip_step cleanup_empty\nsearch_clip_step lease_released\n")
         proc=checks.subprocess.CompletedProcess([],0,stdout=raw)
         unpainted=frame(field=[*EDIT[:-1],48],caret=True)
         with patch.object(checks.subprocess,"run",return_value=proc):
@@ -712,6 +712,43 @@ class LiveSearchTests(TestCase):
         self.assertEqual(r.json()["detail"]["code"],"search_input_not_rendered")
         self.assertIn("native_clipboard_attempted_paste_sent",r.json()["detail"]["query_steps"])
         self.assertNotIn("query_ticket",r.json())
+        self.desktop.press.assert_not_called()
+
+    def test_paste_receipt_without_later_lease_release_does_not_reobserve_uia(self):
+        # 목적/방법: 붙여넣기 키 영수증 뒤 해제 증표가 없거나 순서가
+        # 뒤집히면 값 확인을 시작하지 않고 같은 요청에서도 재입력하지 않는다.
+        tab=self.begin()
+        self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
+            self.worker,*args,**kw)
+        for raw in (b"search_clipboard attempted paste_sent\n",
+                    b"search_clip_step lease_released\nsearch_clipboard attempted paste_sent\n"):
+            with self.subTest(raw=raw):
+                req=uuid4()
+                proc=checks.subprocess.CompletedProcess([],0,stdout=raw)
+                with patch.object(checks.subprocess,"run",return_value=proc) as command:
+                    r=self.query(tab,req,frames=[self.empty]*3)
+                detail=r.json()["detail"]
+                self.assertEqual(detail["code"],"native_search_clipboard_unconfirmed")
+                self.assertTrue(detail["action_attempted"])
+                self.assertNotIn("value_read_requested",detail["query_steps"])
+                self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],
+                                 "search_request_already_used")
+                command.assert_called_once()
+        self.native_read.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_postlease_requires_independently_owned_edit_not_only_caret_or_exact_flag(self):
+        # 목적/방법: 붙여넣기 뒤 같은 영역의 실제 커서와 일치 플래그를
+        # 주되 Edit 소유권을 빼면 성공 티켓이나 추가 키 동작이 없어야 한다.
+        tab=self.begin()
+        weak=frame(field=[*EDIT[:-1],1024|16384],caret=True,ink=True)
+        r=self.query(tab,frames=[self.empty]*3+[weak])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"clipboard_search_owner_unverified")
+        self.assertTrue(detail["action_attempted"])
+        self.assertNotIn("query_ticket",r.json())
+        self.native_paste.assert_called_once()
+        self.native_read.assert_not_called()
         self.desktop.press.assert_not_called()
 
     def test_late_native_clipboard_never_starts_or_retries_input(self):

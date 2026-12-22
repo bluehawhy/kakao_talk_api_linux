@@ -2271,54 +2271,38 @@ static bool same_search_anchor(const SearchKeyAnchor &before,const SearchKeyAnch
                        EqualRect(&before.caret,&after.caret));
 }
 
-static int paste_verified_search_native(const Client &c,IUIAutomationElement *edit,HWND focus,
-                                        const RECT &rect,const wchar_t *query) {
-    const auto result=[](const char *phase,const char *reason) {
-        std::printf("search_clipboard %s %s\n",phase,reason);
-        std::fflush(stdout);  // cleanup is also a possible point of blockage
-        return 0;
-    };
-    search_clip_step("preflight_foreground");
-    if(!c.guard()) return result("prekey","focus_unverified");
-    search_clip_step("preflight_uia_composer_hit");
-    if(composer_hit(c,edit,rect)) return result("prekey","focus_unverified");
-    search_clip_step("preflight_enabled");
-    if(explicit_bool(edit,UIA_IsEnabledPropertyId)!=1) return result("prekey","focus_unverified");
-    search_clip_step("preflight_password");
-    if(explicit_bool(edit,UIA_IsPasswordPropertyId)!=0) return result("prekey","focus_unverified");
-    SearchKeyAnchor anchor{};
-    search_clip_step("preflight_win32_focus_hit");
-    if(!search_key_anchor(c,focus,rect,anchor)) return result("prekey","focus_unverified");
-    search_clip_step("preflight_modifier");
-    if(!physical_modifiers_idle()) return result("prekey","focus_unverified");
+static int search_clipboard_result(const char *phase,const char *reason) {
+    std::printf("search_clipboard %s %s\n",phase,reason);
+    std::fflush(stdout);  // cleanup is also a possible point of blockage
+    return 0;
+}
 
+// No UIA provider/element is queried in this function. Wine can block in
+// a synchronous COM call while the helper holds its clipboard lease, even
+// on the already-proven Edit's BoundingRectangle. The separate preflight
+// supplies the exact UIA rectangle and native owner/caret anchor.
+static int paste_native_clipboard_lease(const Client &c,HWND focus,const RECT &rect,
+                                       const SearchKeyAnchor &anchor,const wchar_t *query) {
     search_clip_step("create_owner");
     SearchClipboard clipboard;
-    if(!clipboard.publish(query)) return result("prekey","clipboard_publish_failed");
-    if(!clipboard.exact(query)) return result("prekey","clipboard_payload_unverified");
+    if(!clipboard.publish(query)) return search_clipboard_result("prekey","clipboard_publish_failed");
+    if(!clipboard.exact(query)) return search_clipboard_result("prekey","clipboard_payload_unverified");
 
     const auto guard=[&](bool selected) {
-        // Revalidate the bound Edit, not every Value/MSAA provider again
-        // while Wine owns the clipboard. The HWND/caret/hit and their
-        // actual rectangles must stay identical; only selection can move
-        // the caret horizontally *inside* the exact same one-line Edit.
+        // Recheck only the foreground and exact Win32 anchor. HWND/caret/hit
+        // and their rectangles must remain identical; Select-All can move
+        // the caret horizontally *inside* this same one-line Edit.
         search_clip_step(selected?"guard_paste_foreground":"guard_select_foreground");
         if(!c.guard()) return false;
-        RECT fresh{};
-        search_clip_step(selected?"guard_paste_uia_geometry":"guard_select_uia_geometry");
-        if(FAILED(edit->get_CurrentBoundingRectangle(&fresh)) || !EqualRect(&fresh,&rect)) return false;
-        search_clip_step(selected?"guard_paste_enabled":"guard_select_enabled");
-        if(explicit_bool(edit,UIA_IsEnabledPropertyId)!=1 ||
-           explicit_bool(edit,UIA_ValueIsReadOnlyPropertyId)==1) return false;
-        search_clip_step(selected?"guard_paste_password":"guard_select_password");
-        if(explicit_bool(edit,UIA_IsPasswordPropertyId)!=0) return false;
         search_clip_step(selected?"guard_paste_clipboard_owner":"guard_select_clipboard_owner");
         if(!clipboard.owns()) return false;
         search_clip_step(selected?"guard_paste_win32_focus_hit":"guard_select_win32_focus_hit");
         SearchKeyAnchor current{};
         if(!search_key_anchor(c,focus,rect,current) || !same_search_anchor(anchor,current,selected)) return false;
         search_clip_step(selected?"guard_paste_modifier":"guard_select_modifier");
-        return physical_modifiers_idle() && c.guard();
+        if(!physical_modifiers_idle() || !c.guard()) return false;
+        search_clip_step(selected?"guard_paste_clipboard_owner_final":"guard_select_clipboard_owner_final");
+        return clipboard.owns();
     };
     const auto chord=[&](WORD key) {
         INPUT keys[]={search_key(VK_CONTROL),search_key(key),
@@ -2331,21 +2315,43 @@ static int paste_verified_search_native(const Client &c,IUIAutomationElement *ed
         }
         return n==ARRAYSIZE(keys);
     };
-    if(!guard(false)) return result("prekey","focus_or_lease_changed");
+    if(!guard(false)) return search_clipboard_result("prekey","focus_or_lease_changed");
     search_clip_step("dispatch_select");
-    if(!chord('A')) return result("attempted","selection_unconfirmed");
+    if(!chord('A')) return search_clipboard_result("attempted","selection_unconfirmed");
     Sleep(60);
     search_clip_step("verify_after_select");
-    if(!clipboard.exact(query)) return result("attempted","clipboard_payload_unverified_after_select");
-    if(!guard(true)) return result("attempted","focus_or_lease_changed_after_select");
+    if(!clipboard.exact(query)) return search_clipboard_result("attempted","clipboard_payload_unverified_after_select");
+    if(!guard(true)) return search_clipboard_result("attempted","focus_or_lease_changed_after_select");
     search_clip_step("dispatch_paste");
-    if(!chord('V')) return result("attempted","paste_unconfirmed");
+    if(!chord('V')) return search_clipboard_result("attempted","paste_unconfirmed");
     // Let Qt consume the owned selection before cleanup. Successful delivery
     // of the key stream does not prove the Edit accepted the clipboard text.
     Sleep(500);
     search_clip_step("focus_after_paste");
-    if(!win32_owned_search_hit(c,focus,rect)) return result("attempted","focus_changed_after_paste");
-    return result("attempted","paste_sent");
+    if(!win32_owned_search_hit(c,focus,rect)) return search_clipboard_result("attempted","focus_changed_after_paste");
+    return search_clipboard_result("attempted","paste_sent");
+}
+
+static int paste_verified_search_native(const Client &c,IUIAutomationElement *edit,HWND focus,
+                                        const RECT &rect,const wchar_t *query) {
+    search_clip_step("preflight_foreground");
+    if(!c.guard()) return search_clipboard_result("prekey","focus_unverified");
+    search_clip_step("preflight_uia_composer_hit");
+    if(composer_hit(c,edit,rect)) return search_clipboard_result("prekey","focus_unverified");
+    search_clip_step("preflight_enabled");
+    if(explicit_bool(edit,UIA_IsEnabledPropertyId)!=1) return search_clipboard_result("prekey","focus_unverified");
+    search_clip_step("preflight_readonly");
+    if(explicit_bool(edit,UIA_ValueIsReadOnlyPropertyId)==1) return search_clipboard_result("prekey","focus_unverified");
+    search_clip_step("preflight_password");
+    if(explicit_bool(edit,UIA_IsPasswordPropertyId)!=0) return search_clipboard_result("prekey","focus_unverified");
+    SearchKeyAnchor anchor{};
+    search_clip_step("preflight_win32_focus_hit");
+    if(!search_key_anchor(c,focus,rect,anchor)) return search_clipboard_result("prekey","focus_unverified");
+    search_clip_step("preflight_modifier");
+    if(!physical_modifiers_idle()) return search_clipboard_result("prekey","focus_unverified");
+    const int result=paste_native_clipboard_lease(c,focus,rect,anchor,query);
+    search_clip_step("lease_released"); // Destructor has run before any COM resumes.
+    return result;
 }
 
 static int move_search_focus(const Client &c,IUIAutomationElement *edit,HWND focus,const RECT &rect) {

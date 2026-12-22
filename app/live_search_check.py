@@ -35,12 +35,13 @@ _CLIPBOARD_PROGRESS=frozenset((
     b"verify_after_select",b"guard_paste",b"dispatch_paste",b"focus_after_paste",b"cleanup_open",
     b"cleanup_empty",b"cleanup_close",b"destroy_owner",b"finish_com",
     b"preflight_foreground",b"preflight_uia_composer_hit",b"preflight_enabled",
-    b"preflight_password",b"preflight_win32_focus_hit",b"preflight_modifier",
+    b"preflight_password",b"preflight_readonly",b"preflight_win32_focus_hit",
+    b"preflight_modifier",b"lease_released",
 )) | frozenset(
     b"guard_"+action+b"_"+check
     for action in (b"select",b"paste")
     for check in (b"foreground",b"uia_geometry",b"enabled",b"password",
-                  b"clipboard_owner",b"win32_focus_hit",b"modifier")
+                  b"clipboard_owner",b"clipboard_owner_final",b"win32_focus_hit",b"modifier")
 )
 
 
@@ -451,7 +452,8 @@ class LiveSearchCheck:
             return "prekey","native_target_refused"
         if proc.returncode or len(proc.stdout)>8192:
             raise LiveSearchError("native_search_clipboard_unconfirmed",True)
-        receipts=[line for line in proc.stdout.splitlines()
+        lines=proc.stdout.splitlines()
+        receipts=[(i,line) for i,line in enumerate(lines)
                   if line and _clipboard_progress_line(line) is None]
         stages={
             b"prekey":{b"focus_unverified",b"clipboard_publish_failed",b"clipboard_payload_unverified",
@@ -460,8 +462,13 @@ class LiveSearchCheck:
                           b"focus_or_lease_changed_after_select",b"paste_unconfirmed",
                           b"focus_changed_after_paste",b"paste_sent"},
         }
-        parts=receipts[0].split() if len(receipts)==1 else []
+        parts=receipts[0][1].split() if len(receipts)==1 else []
         if len(parts)!=3 or parts[0]!=b"search_clipboard" or parts[2] not in stages.get(parts[1],set()):
+            raise LiveSearchError("native_search_clipboard_unconfirmed",True)
+        if (parts[2]==b"paste_sent" and not any(
+                _clipboard_progress_line(line)==b"lease_released" for line in lines[receipts[0][0]+1:])):
+            # A paste receipt printed before native cleanup is not a safe
+            # point at which to resume querying the active UIA provider.
             raise LiveSearchError("native_search_clipboard_unconfirmed",True)
         return parts[1].decode("ascii"),parts[2].decode("ascii")
 
@@ -684,13 +691,18 @@ class LiveSearchCheck:
                 steps.append("native_input_attempted")
                 time.sleep(.32)
             steps.append("value_read_requested")
+            # This is a separate guarded UIA observation after the helper
+            # exited and its native clipboard lease was released.
+            read_focused=owned_focus if transport=="native_clipboard" else focused
             try:
-                after,field=focused()
+                after,field=read_focused()
             except DesktopError as exc:
                 if isinstance(exc,LiveSearchError):
                     raise
                 raise LiveSearchError("search_value_observation_failed",True) from exc
             steps.append("value_read")
+            if transport=="native_clipboard":
+                steps.append("native_clipboard_owned_edit_rechecked")
             timing("value_snapshot")
             method=(sources[0] if sources else "native_exact") if native_exact else "uia_value"
 
@@ -716,7 +728,7 @@ class LiveSearchCheck:
                 if _matching_edit(first,nav._edit_crop(after,field),caret_before,_caret_crop(after,field)):
                     steps.append("input_pixels_unchanged")
                     time.sleep(.22)  # Permit one delayed paint, without regaining focus or typing.
-                    after,field=focused()
+                    after,field=read_focused()
                     timing("unchanged_resnapshot")
                     reject_mismatch(field)
                     if (not field[10]&16384 and _matching_edit(first,nav._edit_crop(after,field),
@@ -755,14 +767,14 @@ class LiveSearchCheck:
                             raise LiveSearchError("search_copy_selection_unconfirmed",True)
                         if method=="unavailable":
                             raise LiveSearchError("search_copy_unavailable",True)
-                        after,field=focused()
+                        after,field=read_focused()
                     reject_mismatch(field)
             pixels=nav._edit_crop(after,field)
             if _matching_edit(first,pixels,caret_before,_caret_crop(after,field)):
                 steps.append("provider_exact_but_pixels_unchanged")
                 raise LiveSearchError("search_rendered_value_unconfirmed",True)
             time.sleep(.22)
-            final,confirmed=focused()
+            final,confirmed=read_focused()
             final_caret=_caret_crop(final,confirmed)
             final_pixels=nav._edit_crop(final,confirmed)
             if native_exact is not None and not _painted_edit(final_pixels,final_caret):
