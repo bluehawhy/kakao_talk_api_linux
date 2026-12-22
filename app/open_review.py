@@ -170,12 +170,12 @@ class OpenReview:
             _reject("open_review_confirmation_required")
         return item
 
-    def open(self,session,token,name,index,confirmed,query_confirmed,authorize,*,ignore_emoji=False,direct_only=False):
+    def open(self,session,token,name,index,confirmed,query_confirmed,authorize,*,ignore_emoji=False,direct_only=False,diagnose_only=False):
         with desktop_transaction(timeout=5):
             authorize()
             item=self._take(session,token,name,index,confirmed,query_confirmed,ignore_emoji)
-            if direct_only and (item.ignore_emoji or len(item.evidence.rows)!=1 or
-                    name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")):
+            if (direct_only and diagnose_only) or ((direct_only or diagnose_only) and (item.ignore_emoji or len(item.evidence.rows)!=1 or
+                    name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME"))):
                 _reject("direct_uia_row_unverified")
             h=self.hybrid
             for attempt in range(3):
@@ -192,6 +192,23 @@ class OpenReview:
                 time.sleep(.22)
             authorize()
             h._guard_shell(item.shell,data)
+            if diagnose_only:
+                if len(rows)!=1:
+                    _reject("direct_uia_row_unverified")
+                from app.ownership_probe import inspect
+                row=rows[index]
+                x,y,w,height=row[1:5]
+                ox,oy,_,_=data["bounds"]
+                point=(ox+x+min(w//4,81),oy+y+min(height//3,22))
+                spec=f"{ox+x},{oy+y},{w},{height},{row[5]}"
+                def guard():
+                    authorize()
+                    h._guard_shell(item.shell,data)
+                evidence=inspect(item.shell.id,point,spec,guard)
+                return {"state":"ownership_diagnosed",
+                        "x11_owned":evidence["x11"]["target_in_path"],
+                        "win32_owned":bool(evidence["win32"]["title_hit_owned"]),
+                        "uia_owned":bool(evidence["win32"]["uia_owned"])}
             if item.ignore_emoji:
                 if len(rows)!=1:
                     _reject("open_review_emoji_ambiguous")

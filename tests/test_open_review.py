@@ -100,6 +100,22 @@ class OpenReviewTests(TestCase):
                                                    self.name,authorize=self.auth,direct_only=True)
         self.assert_no_message_action()
 
+    def test_owner_diagnostic_consumes_self_ticket_but_does_not_open(self):
+        # 목적/방법: 두 OS의 소유권만 비교하는 독립 요청이다.
+        # 단일 본인 방의 확인된 현재 UIA 행만 진단하고 방 열기·전송 금지.
+        import os
+        self.data["rows"].pop()
+        evidence={"x11":{"target_in_path":False},"win32":{"title_hit_owned":1,"uia_owned":0}}
+        with patch.dict(os.environ,{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":self.name}), \
+             patch("app.ownership_probe.inspect",return_value=evidence) as probe:
+            ticket=self.start()["ticket"]
+            self.assertEqual(self.confirm(ticket,diagnose_only=True),{"state":"ownership_diagnosed",
+                "x11_owned":False,"win32_owned":True,"uia_owned":False})
+            self.assertEqual(probe.call_args.args[:3],(1,(163,136),"82,114,1184,70,50007"))
+        self.h.select_open.assert_not_called()
+        self.current._finish_open.assert_not_called()
+        self.assert_no_message_action()
+
     def test_direct_uia_rejects_non_self_even_if_unique(self):
         # 목적/방법: 본인 전용 시험을 다른 방 이름으로 호출해도 실행하지 않는다.
         import os

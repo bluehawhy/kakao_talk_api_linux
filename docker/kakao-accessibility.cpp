@@ -8,6 +8,7 @@
 #include <oleauto.h>
 #include <oleacc.h>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 #include <uiautomationclient.h>
 #include <cwchar>
@@ -1208,7 +1209,50 @@ template<class T> static Ptr<T> reviewed_pattern(IUIAutomationElement *e,PATTERN
     if(FAILED(unknown->QueryInterface(iid,reinterpret_cast<void **>(&typed))) || !typed) return {};
     return Ptr<T>(typed);
 }
-static int direct_reviewed_open(const Client &c,const wchar_t *spec) {
+// Numeric HWND evidence only, never window captions or messages.
+static unsigned long long handle_id(HWND hwnd) {
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(hwnd));
+}
+static void probe_hwnd(HWND hwnd) {
+    DWORD pid=0;
+    RECT r{};
+    HWND root=hwnd?GetAncestor(hwnd,GA_ROOT):nullptr;
+    if(hwnd) { GetWindowThreadProcessId(hwnd,&pid); GetWindowRect(hwnd,&r); }
+    const LONG_PTR ex=hwnd?GetWindowLongPtrW(hwnd,GWL_EXSTYLE):0;
+    std::printf("{\"hwnd\":%llu,\"root\":%llu,\"parent\":%llu,\"pid\":%lu,\"rect\":[%ld,%ld,%ld,%ld],\"visible\":%d,\"transparent\":%d}",
+        handle_id(hwnd),handle_id(root),handle_id(hwnd?GetParent(hwnd):nullptr),pid,
+        r.left,r.top,r.right,r.bottom,int(hwnd&&IsWindowVisible(hwnd)),int((ex&WS_EX_TRANSPARENT)!=0));
+}
+static int reviewed_owner_probe(const Client &c,const RECT &rect,IUIAutomationElement *row,int matches) {
+    if(!c.guard()) return 32;
+    POINT point=result_title_point(rect);
+    HWND hit=WindowFromPoint(point);
+    UIA_HWND row_handle=nullptr;
+    int row_pid=0,hit_role=0;
+    BOOL equal=FALSE,enabled=FALSE,offscreen=TRUE;
+    IUIAutomationElement *raw=nullptr;
+    if(SUCCEEDED(c.uia->ElementFromPoint(point,&raw)) && raw) {
+        Ptr<IUIAutomationElement> under(raw);
+        under->get_CurrentControlType(&hit_role);
+        if(row) c.uia->CompareElements(row,under.get(),&equal);
+    }
+    bool owned=false;
+    if(row) {
+        row->get_CurrentNativeWindowHandle(&row_handle);
+        row->get_CurrentProcessId(&row_pid);
+        row->get_CurrentIsEnabled(&enabled);
+        row->get_CurrentIsOffscreen(&offscreen);
+        owned=c.owns(row);
+    }
+    if(!c.guard()) return 32;
+    std::printf("{\"point\":[%ld,%ld],\"matches\":%d,\"foreground\":",point.x,point.y,matches);
+    probe_hwnd(c.hwnd); std::printf(",\"hit\":"); probe_hwnd(hit);
+    std::printf(",\"uia_native\":"); probe_hwnd(reinterpret_cast<HWND>(row_handle));
+    std::printf(",\"uia_pid\":%d,\"uia_hit_role\":%d,\"uia_hit_same\":%d,\"uia_owned\":%d,\"uia_enabled\":%d,\"uia_offscreen\":%d,\"title_hit_owned\":%d}\n",
+        row_pid,hit_role,int(equal!=FALSE),int(owned),int(enabled!=FALSE),int(offscreen!=FALSE),int(native_owned_point(c,point)));
+    return 0;
+}
+static int direct_reviewed_open(const Client &c,const wchar_t *spec,bool probe_only=false) {
     LONG x=0,y=0,w=0,h=0,role=0; wchar_t extra=0;
     if(!spec || wcslen(spec)>96 || swscanf(spec,L"%ld,%ld,%ld,%ld,%ld%lc",&x,&y,&w,&h,&role,&extra)!=5 ||
        (role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) ||
@@ -1228,6 +1272,7 @@ static int direct_reviewed_open(const Client &c,const wchar_t *spec) {
             ++matches; row=std::move(e);
         }
     }
+    if(probe_only) return reviewed_owner_probe(c,expected,matches==1?row.get():nullptr,matches);
     if(n<0 || matches!=1 || !row || !c.guard()) { puts("row_unverified"); return 0; }
     // Probe providers even if ownership subsequently fails; no text is logged.
     auto invoke_pattern=reviewed_pattern<IUIAutomationInvokePattern>(row.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
@@ -2181,6 +2226,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
+    if(!wcscmp(mode,L"probe_reviewed_owner")) return direct_reviewed_open(c,expected_text,true);
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
@@ -2319,7 +2365,7 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
-    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open");
+    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open") || !wcscmp(mode,L"probe_reviewed_owner");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");

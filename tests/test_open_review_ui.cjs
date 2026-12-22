@@ -90,7 +90,7 @@ test("direct UIA button is a distinct one-use, confirmed, open-only request",asy
   await f.window.fire("kakao-open-review-offer",f.room.value);
   await f.el("start").fire("click");
   const buttons=f.el("results").querySelectorAll("button");
-  assert.equal(buttons.length,2);
+  assert.equal(buttons.length,3);
   assert.match(buttons[1].textContent,/UIA 직접 열기/);
   await buttons[1].fire("click");
   assert.equal(f.requests.length,1);
@@ -98,4 +98,19 @@ test("direct UIA button is a distinct one-use, confirmed, open-only request",asy
   await buttons[1].fire("click");
   assert.equal(f.requests[1].body.direct_only,true);
   assert.equal(f.requests.length,2);
+});
+
+test("ownership probe uses distinct read-only request and does not signal an opened room",async()=>{
+  const f=fixture(path=>path.endsWith("start")?{...previewResult,direct_uia_available:true,
+    candidates:[previewResult.candidates[0]]}:{state:"ownership_diagnosed",x11_owned:false,win32_owned:true,uia_owned:false});
+  f.room.value="합성방";
+  await f.window.fire("kakao-open-review-offer",f.room.value);
+  await f.el("start").fire("click");
+  const button=f.el("results").querySelectorAll("button")[2];
+  assert.match(button.textContent,/창 소유권 비교/);
+  f.el("agree").checked=f.el("query-agree").checked=true;
+  await button.fire("click");
+  assert.equal(f.requests[1].body.diagnose_only,true);
+  assert.equal(f.requests[1].body.direct_only,undefined);
+  assert.match(f.el("status").textContent,/X11 불일치 · Win32 일치/);
 });

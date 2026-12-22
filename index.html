@@ -2367,23 +2367,33 @@
               const direct=document.createElement("button");
               direct.type="button";direct.textContent="UIA 직접 열기 검수 (좌표 클릭 없음)";
               direct.addEventListener("click",()=>confirm(candidate.index,true));
-              row.append(direct);choices.push(direct);
+              const diagnose=document.createElement("button");
+              diagnose.type="button";diagnose.textContent="Linux·Wine 창 소유권 비교 (읽기 전용)";
+              diagnose.addEventListener("click",()=>confirm(candidate.index,false,true));
+              row.append(direct,diagnose);choices.push(direct,diagnose);
             }
           }
           panel.hidden=false;state.textContent="검색 결과 "+data.candidates.length+"개 · 아직 열지 않았어요.";
         }catch(error){if(attempt===revision)explain(error);}
         finally{if(attempt===revision){busy=false;sync();}}
       });
-      async function confirm(index,directOnly=false){
+      async function confirm(index,directOnly=false,diagnoseOnly=false){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
         const {name,ticket,relax}=review,attempt=++revision;
         review=null;busy=true;choices=[];
         panel.hidden=true;agree.checked=queryAgree.checked=false;query.replaceChildren();results.replaceChildren();
-        state.textContent="확인한 채팅방을 여는 중이에요.";sync();
+        state.textContent=diagnoseOnly?"창 소유권을 비교하는 중이에요.":"확인한 채팅방을 여는 중이에요.";sync();
         try{
           const data=await request("confirm",{name,ticket,index,confirmed:true,query_confirmed:true,
-            ...(relax?{ignore_emoji:true}:{}),...(directOnly?{direct_only:true}:{})});
+            ...(relax?{ignore_emoji:true}:{}),...(directOnly?{direct_only:true}:{}),...(diagnoseOnly?{diagnose_only:true}:{})});
           if(attempt!==revision||!token)return;
+          if(diagnoseOnly){
+            if(data.state!=="ownership_diagnosed")throw {};
+            state.textContent="창 소유권 비교 완료 · X11 "+(data.x11_owned?"일치":"불일치")+
+              " · Win32 "+(data.win32_owned?"일치":"불일치")+" · UIA "+(data.uia_owned?"일치":"불일치")+
+              " · 채팅방은 열지 않았어요.";
+            return;
+          }
           if(!["opened","opened_not_maximized","opened_render_unconfirmed"].includes(data.state))throw {};
           offered="";
           const kind=({one_to_one:"1:1 채팅",group:"그룹 채팅",self:"나와의 채팅"})[data.room_kind]||"채팅 유형 미확인";
