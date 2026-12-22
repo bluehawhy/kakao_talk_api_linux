@@ -2051,22 +2051,28 @@ static int inspect_chat_tree(const Client &c,bool flat) {
         row[0]=nodes[i].parent;
         RECT r{};
         CONTROLTYPEID type=0;
-        BOOL off=TRUE;
         element->get_CurrentControlType(&type);
         row[1]=type;
         if(SUCCEEDED(element->get_CurrentBoundingRectangle(&r))) {
             row[2]=r.left-c.bounds.left; row[3]=r.top-c.bounds.top;
             row[4]=r.right-r.left; row[5]=r.bottom-r.top;
         }
-        row[6]=SUCCEEDED(element->get_CurrentIsOffscreen(&off))&&!off;
-        if(i && row[6] && row[3]>=60 && row[3]+row[5]<=height &&
-           row[4]>0 && row[5]>0 && type!=UIA_EditControlTypeId &&
-           type!=UIA_ButtonControlTypeId && c.owns(element)) {
+        // Wine can leave convenience visibility/ownership getters unimplemented.
+        // For this metadata-only diagnostic, the already verified UIA subtree
+        // plus an in-bounds hit in the same native window is sufficient. An
+        // explicit offscreen result always wins; never loosen action guards.
+        const bool in_bounds=row[2]>=0 && row[3]>=0 && row[4]>0 && row[5]>0 &&
+            row[2]+row[4]<=width && row[3]+row[5]<=height;
+        POINT point{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+        row[6]=in_bounds && explicit_bool(element,UIA_IsOffscreenPropertyId)!=1 &&
+            native_owned_point(c,point);
+        if(i && row[6] && row[3]>=60 &&
+           type!=UIA_EditControlTypeId && type!=UIA_ButtonControlTypeId) {
             auto name=accessible_name(element);
             row[7]=name&&SysStringLen(name.get())?1:0;
             row[10]=markers(name.get());
             auto text=pattern<IUIAutomationTextPattern>(element,UIA_TextPatternId,IID_IUIAutomationTextPattern);
-            row[8]=text?1:0;
+            row[8]=text||explicit_bool(element,UIA_IsTextPatternAvailablePropertyId)==1;
             if(text) {
                 IUIAutomationTextRange *range=nullptr;
                 if(SUCCEEDED(text->get_DocumentRange(&range)) && range) {
