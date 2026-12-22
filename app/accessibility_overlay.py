@@ -18,13 +18,24 @@ from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
+TITLE_SCOPE_REASONS=frozenset({
+    "verified","focus_unverified","caret_unverified","native_chat_view_unverified",
+    "search_edit_ambiguous","search_edit_missing","search_edit_owner_or_safety_unverified",
+    "search_edit_enabled_unverified","search_edit_nonpassword_unverified","search_edit_win32_hit_unverified",
+})
+TITLE_CHAT_PROVEN=frozenset({"uia_header","msaa_header","msaa_selected_tab"})
+TITLE_CHAT_UNPROVEN=frozenset({"msaa_ambiguous","msaa_tab_not_selected","no_native_chats_proof","msaa_unavailable",
+                              "uia_visibility_unavailable","uia_visibility_and_msaa_unavailable"})
+
+
 def parse(raw, *, room=False, result_titles=False):
     if len(raw) > 65536:
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
     if result_titles and not room:
-        optional.update(("result_title_evidence","result_title_scope"))
+        optional.update(("result_title_evidence","result_title_scope",
+                         "result_title_scope_reason","result_title_chat_view_proof"))
     if (not isinstance(data,dict) or not {"bounds","total","rows"}<=data.keys()<=
             {"bounds","total","rows"}|optional or
             result_titles!=("result_title_evidence" in data)):
@@ -93,6 +104,20 @@ def parse(raw, *, room=False, result_titles=False):
         scope=data.get("result_title_scope")
         if type(scope) is not bool or not scope and titles:
             raise ValueError("invalid result title scope")
+        reason_present="result_title_scope_reason" in data
+        view_present="result_title_chat_view_proof" in data
+        if reason_present!=view_present:
+            raise ValueError("incomplete result title scope diagnostic")
+        if reason_present:
+            reason=data["result_title_scope_reason"]
+            view=data["result_title_chat_view_proof"]
+            if type(reason) is not str or reason not in TITLE_SCOPE_REASONS or (reason=="verified")!=scope:
+                raise ValueError("invalid result title scope diagnostic")
+            allowed_view=({"not_sampled"} if reason in {"focus_unverified","caret_unverified"}
+                          else TITLE_CHAT_UNPROVEN if reason=="native_chat_view_unverified"
+                          else TITLE_CHAT_PROVEN)
+            if type(view) is not str or view not in allowed_view:
+                raise ValueError("invalid result title scope chat proof")
         eligible={r[0]:r for r in rows if r[5] in {50007,50029} and r[7] and r[8] in {4,5}
                   and r[10]&524288 and (not r[10]&1 or r[10]&6==6)}
         if not isinstance(titles,list) or len(titles)>min(len(eligible),12):
@@ -244,9 +269,13 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         caret=data.pop("search_caret",None)
         titles=data.pop("result_title_evidence",None)
         title_scope=data.pop("result_title_scope",None)
+        title_reason=data.pop("result_title_scope_reason",None)
+        title_chat_view=data.pop("result_title_chat_view_proof",None)
         if titles is not None:
             data["_result_title_evidence"]=titles
             data["_result_title_scope"]=title_scope
+            data["_result_title_scope_reason"]=title_reason
+            data["_result_title_chat_view_proof"]=title_chat_view
         if caret is not None and not same_frame(first,second,data):
             print("KAKAO_UIA_OVERLAY native_caret_frame_verified",flush=True)
         if native_context:

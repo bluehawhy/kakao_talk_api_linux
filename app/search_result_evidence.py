@@ -13,7 +13,7 @@ from app.hybrid_room import (_image, _isolated_title_line, _result_hit, _title_l
 from app.wine_list_previews import _ocr
 
 _CHANNELS=("raw_uia","control_view","msaa","win32")
-_STATES=("unavailable","no_title_node","empty","ambiguous","title_present","unreadable")
+_STATES=("unsupported","no_title_node","empty","ambiguous","title_present","unreadable")
 _MAX_RESULT_ROWS=12
 
 
@@ -259,6 +259,8 @@ def scan_titles(first,second,query,key,*,deadline):
     return {"visible_rows":after[0],"owned_rows":after[1],"verified_titles":verified,"exact_rows":exact,
             "visible_titles_complete":complete,
             "native_search_scope":[first.get("_result_title_scope"),second.get("_result_title_scope")],
+            "native_search_scope_reasons":[frame.get("_result_title_scope_reason") for frame in (first,second)],
+            "native_search_chat_proof":[frame.get("_result_title_chat_view_proof") for frame in (first,second)],
             "title_match":("duplicate" if len(exact)>1 else "one_exact" if len(exact)==1 and complete else
                            "one_exact_other_titles_unverified" if exact else
                            "no_exact" if complete else "unverified"),

@@ -820,6 +820,112 @@ class LiveSearchTests(TestCase):
         self.assertFalse(data["_result_title_scope"])
         self.assertNotIn("result_title_evidence",data)
 
+    def test_title_scope_diagnostic_only_reports_fixed_proof_stops(self):
+        # 목적/방법: 실제 차단 단계와 미탐침을 구분하는 메타데이터만
+        # 통과시키고, 상태와 모순되거나 임의 문자열인 값은 거절한다.
+        import json
+        from app import accessibility_overlay as overlay
+        base={k:self.empty[k] for k in ("bounds","total","rows")}
+        base["result_title_evidence"]=[]
+        for scope,reason,view in (
+                (False,"native_chat_view_unverified","msaa_unavailable"),
+                (False,"native_chat_view_unverified","msaa_tab_not_selected"),
+                (False,"native_chat_view_unverified","uia_visibility_unavailable"),
+                (False,"native_chat_view_unverified","uia_visibility_and_msaa_unavailable"),
+                (False,"focus_unverified","not_sampled"),
+                (False,"search_edit_ambiguous","msaa_header"),
+                (True,"verified","uia_header")):
+            with self.subTest(reason=reason,view=view):
+                payload={**base,"result_title_scope":scope,"result_title_scope_reason":reason,
+                         "result_title_chat_view_proof":view}
+                raw=json.dumps(payload).encode()
+                self.assertEqual(overlay.parse(raw,result_titles=True),payload)
+                with self.assertRaises(ValueError):
+                    overlay.parse(raw)
+        for scope,reason,view in (
+                (True,"native_chat_view_unverified","msaa_unavailable"),
+                (False,"native_chat_view_unverified","uia_header"),
+                (False,"focus_unverified","msaa_selected_tab"),
+                (False,"synthetic-private-label","not_sampled"),
+                (False,"focus_unverified",[]),
+                (True,"verified","not_sampled")):
+            with self.subTest(reason=reason,view=view):
+                payload={**base,"result_title_scope":scope,"result_title_scope_reason":reason,
+                         "result_title_chat_view_proof":view}
+                with self.assertRaises(ValueError):
+                    overlay.parse(json.dumps(payload).encode(),result_titles=True)
+
+    def test_title_native_wine_paths_use_supported_provider_calls(self):
+        # 목적/방법: Wine에서 미구현된 두 API가 제목 진단 경로에
+        # 되돌아오지 않도록, native 실행 모드가 사용하는 API와 경계 검사를 확인한다.
+        from pathlib import Path
+        cpp=(Path(__file__).resolve().parents[1]/"docker"/"kakao-accessibility.cpp").read_text()
+        visibility=cpp.split("static bool owned_public_header_visible",1)[1].split("static Ptr<",1)[0]
+        self.assertIn("explicit_bool(e,UIA_IsOffscreenPropertyId)",visibility)
+        self.assertIn("if(off<0) visibility_unknown=true",visibility)
+        self.assertIn("return off==0",visibility)
+        self.assertIn("room_owns_hwnd(c,WindowFromPoint(center))",visibility)
+        probe=cpp.split("class SearchTitleProbe",1)[1].split("// Diagnostic-only:",1)[0]
+        self.assertIn("get_ControlViewCondition(&ptr)",probe)
+        self.assertIn("CreateTreeWalker(view.get(),&walker)",probe)
+        self.assertNotIn("CreateAndCondition(",probe)
+        self.assertIn("search_title_control_view(client,element,r,control.get()",probe)
+        walk=cpp.split("static int collect_control_title",1)[1].split("static TitleRead search_title_msaa",1)[0]
+        self.assertIn("GetFirstChildElement(parent,&raw)",walk)
+        self.assertIn("GetNextSiblingElement(child.get(),&raw)",walk)
+        self.assertIn("depth>6 || scan.remaining--<=0",walk)
+        self.assertIn("search_title_bounds(c,row,rect)",walk)
+        self.assertIn("if(scan.node) return title_ambiguous",walk)
+        self.assertIn("if(state!=title_absent || !scan.node) return {state",walk)
+
+    def test_title_scan_reports_control_view_unavailability_without_fabricating_absence(self):
+        # 목적/방법: 읽기 전용 API에서 미지원, 노드 없음, 빈 값,
+        # 읽기 오류가 각각 다른 판정이고 어느 것도 정확 제목이 되지 않는지 확인한다.
+        frame=self.title_witness(result_panel([(2,48|8192)]),((0,5,1,2),0,0,""))
+        tab=self.begin(frame)
+        self.commands.reset_mock()
+        frame.update(_result_title_scope=True,_result_title_scope_reason="verified",
+                     _result_title_chat_view_proof="uia_header")
+        self.snap.side_effect=[frame,frame]
+        with patch.object(checks.search_result_evidence,"_ocr",return_value=[]):
+            r=self.post("title_scan",tab_ticket=tab,query="합성 참조")
+        self.assertEqual(r.status_code,200)
+        result=r.json()
+        self.assertEqual(result["native_search_chat_proof"],["uia_header","uia_header"])
+        self.assertEqual(result["rows"][0]["sources"],{"raw_uia":"unsupported",
+                         "control_view":"unreadable","msaa":"no_title_node","win32":"empty"})
+        self.assertEqual(result["verified_titles"],0)
+        self.assertEqual(result["exact_rows"],[])
+        self.assertFalse(result["action_attempted"])
+        self.desktop.press.assert_not_called()
+        self.commands.assert_not_called()
+        self.native_write.assert_not_called()
+
+    def test_title_scope_report_is_read_only_and_tracks_each_snapshot(self):
+        # 목적/방법: 운영과 같은 title_scan API에서 두 번의 차단 경로를
+        # 익명 코드로 분리하고, 키/네이티브 쓰기/결과 티켓이 없는지 확인한다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        first={**self.empty,"_result_title_scope":False,
+               "_result_title_scope_reason":"native_chat_view_unverified",
+               "_result_title_chat_view_proof":"msaa_unavailable"}
+        second={**first,"_result_title_scope_reason":"search_edit_win32_hit_unverified",
+                "_result_title_chat_view_proof":"msaa_header"}
+        self.snap.side_effect=[first,second]
+        r=self.post("title_scan",tab_ticket=tab,query="합성 참조")
+        self.assertEqual(r.status_code,200)
+        result=r.json()
+        self.assertEqual(result["native_search_scope"],[False,False])
+        self.assertEqual(result["native_search_scope_reasons"],
+                         ["native_chat_view_unverified","search_edit_win32_hit_unverified"])
+        self.assertEqual(result["native_search_chat_proof"],["msaa_unavailable","msaa_header"])
+        self.assertFalse(result["action_attempted"])
+        self.assertNotIn("합성 참조",r.text)
+        self.assertNotIn("query_ticket",result)
+        self.desktop.press.assert_not_called()
+        self.commands.assert_not_called()
+        self.native_write.assert_not_called()
+
     def test_visible_title_invalid_receipt_does_not_hide_the_probe_failure_or_type(self):
         # 목적/방법: 잘못된 네이티브 제목 메타데이터를 받은 경우 안전하게
         # 종료하고 일반 포커스 오류 대신 원인 분류를 익명으로 제공한다.
@@ -847,7 +953,7 @@ class LiveSearchTests(TestCase):
         self.assertFalse(out["rows"][0]["exact"])
         self.assertEqual(out["rows"][0]["state"],"localized_title_ocr")
         self.assertEqual(out["rows"][0]["sources"],{
-            "raw_uia":"no_title_node","control_view":"unavailable","msaa":"empty","win32":"no_title_node"})
+            "raw_uia":"no_title_node","control_view":"unsupported","msaa":"empty","win32":"no_title_node"})
         self.assertNotIn("합성제목",r.text)
         self.assertEqual([c.kwargs["psm"] for c in ocr.call_args_list],[6,11,6,11])
         for c in ocr.call_args_list:

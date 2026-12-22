@@ -549,7 +549,21 @@ static LONG chat_rail(LONG width) {
     return width/7<68 ? width/7 : 68;
 }
 
-static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int zone) {
+// The convenience visibility getter is unavailable in Wine 11.8. Ask
+// for an explicit provider value, never presume unsupported means visible.
+static bool owned_public_header_visible(const Client &c,IUIAutomationElement *e,const RECT &r,
+                                        bool &visibility_unknown) {
+    if(!c.owns(e) || r.left<c.bounds.left || r.top<c.bounds.top ||
+       r.right>c.bounds.right || r.bottom>c.bounds.bottom || IsRectEmpty(&r)) return false;
+    const POINT center{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    if(!room_owns_hwnd(c,WindowFromPoint(center)) || !c.guard()) return false;
+    const int off=explicit_bool(e,UIA_IsOffscreenPropertyId);
+    if(off<0) visibility_unknown=true;
+    return off==0;
+}
+
+static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int zone,
+                                            bool *title_visibility_unknown=nullptr) {
     auto a=all_controls(c);
     const int n=count(a.get());
     Ptr<IUIAutomationElement> found;
@@ -563,7 +577,12 @@ static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int 
         if(r.right-r.left>w*2/3 || r.bottom-r.top>100) continue;
         bool in_zone=zone==0?(x>=chat_rail(w) && x<w*3/5 && y>=0 && y<76 && r.bottom-r.top<=48):
                      zone==1?(x<chat_rail(w) && y>=45 && y<145):(x>=w*65/100 && y>=0 && y<76);
-        if(!in_zone || !c.visible(e.get(),r) || FAILED(e->get_CurrentControlType(&type))) continue;
+        if(!in_zone) continue;
+        // Only the read-only title scope uses this Wine-aware provider path.
+        if(title_visibility_unknown && zone==0) {
+            if(!owned_public_header_visible(c,e.get(),r,*title_visibility_unknown)) continue;
+        } else if(!c.visible(e.get(),r)) continue;
+        if(FAILED(e->get_CurrentControlType(&type))) continue;
         auto ntext=accessible_name(e.get());
         if(zone==2?!search_name(ntext.get()):!chat_name(ntext.get())) continue;
         bool matches=zone==0?(type==UIA_TextControlTypeId || type==UIA_HeaderControlTypeId ||
@@ -691,13 +710,24 @@ static bool msaa_action(const Client &c,MsMatch &m,int zone) {
 static Ptr<IUIAutomationElement> chat_zone(const Client &c,int zone) {
     return named_zone(c,L"채팅",zone);
 }
-static bool chat_view(const Client &c) {
-    if(chat_zone(c,0)) return true;
+static bool chat_view(const Client &c,const char **receipt=nullptr) {
+    auto finish=[&](bool verified,const char *proof) {
+        if(receipt) *receipt=proof;
+        return verified;
+    };
+    bool visibility_unknown=false;
+    auto uia_header=receipt?named_zone(c,L"채팅",0,&visibility_unknown):chat_zone(c,0);
+    if(uia_header) return finish(true,"uia_header");
     int examined=0;
     auto header=msaa_nav(c,0,examined);
-    if(header.matches==1) return true;
+    if(header.matches==1) return finish(true,"msaa_header");
     auto tab=msaa_nav(c,1,examined);
-    return tab.matches==1 && tab.selected;
+    if(tab.matches==1 && tab.selected) return finish(true,"msaa_selected_tab");
+    if(header.matches>1 || tab.matches>1) return finish(false,"msaa_ambiguous");
+    if(tab.matches==1) return finish(false,"msaa_tab_not_selected");
+    if(visibility_unknown)
+        return finish(false,examined>0?"uia_visibility_unavailable":"uia_visibility_and_msaa_unavailable");
+    return finish(false,examined>0?"no_native_chats_proof":"msaa_unavailable");
 }
 static int probe(const Client &c) {
     // One bounded pass: avoid repeated UIA traversal/COM round trips and never
@@ -886,11 +916,12 @@ static TitleRead search_title_uia(const Client &c,IUIAutomationElement *row,cons
     IUIAutomationElementArray *items_raw=nullptr;
     const HRESULT status=row->FindAll(TreeScope_Descendants,condition,&items_raw);
     Ptr<IUIAutomationElementArray> items(items_raw);
-    if(FAILED(status) || !items) return {};
+    if(FAILED(status) || !items)
+        return {status==E_NOTIMPL||status==E_NOINTERFACE?title_unsupported:title_unreadable,{},{}};
     Ptr<IUIAutomationElement> selected;
     RECT actual{};
     const int n=count(items.get());
-    if(n<0) return {};
+    if(n<0) return {title_unreadable,{},{}};
     if(n>24) return {title_ambiguous,{},{}};
     for(int i=0;i<n;++i) {
         auto node=at(items.get(),i);
@@ -909,6 +940,69 @@ static TitleRead search_title_uia(const Client &c,IUIAutomationElement *row,cons
     BSTR value=nullptr;
     const HRESULT read=selected->get_CurrentName(&value);
     String owned(value);
+    return SUCCEEDED(read) ? checked_search_title(std::move(owned),actual) :
+                            TitleRead{read==E_NOTIMPL?title_unsupported:title_unreadable,{},actual};
+}
+
+struct ControlTitleWalk {
+    Ptr<IUIAutomationElement> node;
+    RECT rect{};
+    int remaining=24;
+};
+
+static int collect_control_title(const Client &c,IUIAutomationTreeWalker *walker,IUIAutomationElement *parent,
+                                 const RECT &row,ControlTitleWalk &scan,int depth) {
+    if(!c.guard()) return title_unreadable;
+    IUIAutomationElement *raw=nullptr;
+    HRESULT status=walker->GetFirstChildElement(parent,&raw);
+    Ptr<IUIAutomationElement> child(raw);
+    while(true) {
+        if(FAILED(status))
+            return status==E_NOTIMPL||status==E_NOINTERFACE?title_unsupported:title_unreadable;
+        if(!child) return title_absent; // Complete branch; candidate remains in scan.
+        if(depth>6 || scan.remaining--<=0) return title_ambiguous;
+        CONTROLTYPEID role=0;
+        if(FAILED(child->get_CurrentControlType(&role))) return title_unreadable;
+        if(role==UIA_TextControlTypeId) {
+            RECT rect{};
+            if(FAILED(child->get_CurrentBoundingRectangle(&rect))) return title_unreadable;
+            if(search_title_bounds(c,row,rect)) {
+                UIA_HWND native=nullptr;
+                if(SUCCEEDED(child->get_CurrentNativeWindowHandle(&native)) && native &&
+                   !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) return title_ambiguous;
+                if(scan.node) return title_ambiguous;
+                child->AddRef();
+                scan.node.reset(child.get());
+                scan.rect=rect;
+            }
+        } else {
+            const int nested=collect_control_title(c,walker,child.get(),row,scan,depth+1);
+            if(nested!=title_absent) return nested;
+        }
+        if(!c.guard()) return title_unreadable;
+        raw=nullptr;
+        status=walker->GetNextSiblingElement(child.get(),&raw);
+        child.reset(raw);
+    }
+}
+
+static TitleRead search_title_control_view(const Client &c,IUIAutomationElement *row,const RECT &rect,
+                                            IUIAutomationTreeWalker *walker,int unavailable) {
+    if(!walker) return {unavailable,{},{}};
+    if(!row || !c.guard()) return {title_unreadable,{},{}};
+    ControlTitleWalk scan;
+    const int state=collect_control_title(c,walker,row,rect,scan,1);
+    // A partial traversal is neither a successful title nor a completed
+    // absence. Read a Name only on one verified, independently owned upper Text.
+    if(state!=title_absent || !scan.node) return {state,{},{}};
+    RECT actual{};
+    if(!c.guard() || FAILED(scan.node->get_CurrentBoundingRectangle(&actual)) ||
+       !EqualRect(&scan.rect,&actual) || !search_title_bounds(c,rect,actual))
+        return {title_unreadable,{},{}};
+    BSTR value=nullptr;
+    const HRESULT read=scan.node->get_CurrentName(&value);
+    String owned(value);
+    if(!c.guard()) return {title_unreadable,{},{}};
     return SUCCEEDED(read) ? checked_search_title(std::move(owned),actual) :
                             TitleRead{read==E_NOTIMPL?title_unsupported:title_unreadable,{},actual};
 }
@@ -974,7 +1068,9 @@ static TitleRead search_title_win32(const Client &c,const RECT &r) {
 class SearchTitleProbe {
     const Client &client;
     const wchar_t *query;
-    Ptr<IUIAutomationCondition> raw,control;
+    Ptr<IUIAutomationCondition> raw;
+    Ptr<IUIAutomationTreeWalker> control;
+    int control_unavailable=title_unsupported;
     BCRYPT_ALG_HANDLE algorithm=nullptr;
     std::array<UCHAR,16> key{};
     ULONG object_size=0;
@@ -1013,13 +1109,18 @@ public:
         IUIAutomationCondition *ptr=nullptr;
         if(SUCCEEDED(c.uia->CreatePropertyCondition(UIA_ControlTypePropertyId,kind,&ptr))) raw.reset(ptr);
         else if(ptr) ptr->Release();
+        // Use the supported standard Control View factory on Wine. The
+        // convenience walker and condition conjunction are not implemented.
         ptr=nullptr;
-        if(raw && SUCCEEDED(c.uia->get_ControlViewCondition(&ptr)) && ptr) {
-            Ptr<IUIAutomationCondition> view(ptr);
-            ptr=nullptr;
-            if(SUCCEEDED(c.uia->CreateAndCondition(raw.get(),view.get(),&ptr))) control.reset(ptr);
-            else if(ptr) ptr->Release();
-        } else if(ptr) ptr->Release();
+        HRESULT status=c.uia->get_ControlViewCondition(&ptr);
+        Ptr<IUIAutomationCondition> view(ptr);
+        if(SUCCEEDED(status) && view) {
+            IUIAutomationTreeWalker *walker=nullptr;
+            status=c.uia->CreateTreeWalker(view.get(),&walker);
+            if(SUCCEEDED(status)) control.reset(walker);
+            else if(walker) walker->Release();
+        }
+        control_unavailable=status==E_NOTIMPL||status==E_NOINTERFACE?title_unsupported:title_unreadable;
         ULONG size=0;
         ready=BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,BCRYPT_ALG_HANDLE_HMAC_FLAG)>=0 &&
               BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&object_size),
@@ -1033,7 +1134,7 @@ public:
         TitleEvidence ev{};
         ev.id=id;
         TitleRead sources[]={search_title_uia(client,element,r,raw.get()),
-                             search_title_uia(client,element,r,control.get()),
+                             search_title_control_view(client,element,r,control.get(),control_unavailable),
                              search_title_msaa(client,r),search_title_win32(client,r)};
         for(int i=0;i<4;++i) ev.states[i]=sources[i].state;
         for(int i=0;i<4;++i) if(sources[i].state==title_available) {
@@ -1133,10 +1234,26 @@ static bool native_composer_row(const Client &c,const wchar_t *expected,int id,i
 
 static bool win32_owned_search_hit(const Client &c,HWND focus,const RECT &edit);
 
-static bool result_title_search_scope(const Client &c,IUIAutomationElementArray *controls) {
+struct ResultTitleScope {
+    const char *reason="not_requested";
+    const char *chat_view_proof="not_sampled";
+    bool verified=false;
+};
+
+static ResultTitleScope result_title_search_scope(const Client &c,IUIAutomationElementArray *controls) {
+    // Keep all previous short-circuit gates. Record only which proof stopped
+    // inspection, never a title, field value, process identity or raw provider error.
+    ResultTitleScope scope;
+    auto finish=[&](const char *reason,bool verified=false) {
+        scope.reason=reason;
+        scope.verified=verified;
+        return scope;
+    };
     const HWND focus=composer_gui_focus(c);
+    if(!focus) return finish("focus_unverified");
     RECT caret{};
-    if(!focus || !search_native_caret(c,caret) || !chat_view(c)) return false;
+    if(!search_native_caret(c,caret)) return finish("caret_unverified");
+    if(!chat_view(c,&scope.chat_view_proof)) return finish("native_chat_view_unverified");
     const LONG width=c.bounds.right-c.bounds.left;
     Ptr<IUIAutomationElement> edit;
     RECT chosen{};
@@ -1151,19 +1268,23 @@ static bool result_title_search_scope(const Client &c,IUIAutomationElementArray 
            top<58 || top>125 || r.bottom-r.top<12 || r.bottom-r.top>48 ||
            r.right-r.left<(width/8<120?width/8:120) ||
            caret.left<r.left || caret.right>r.right || caret.top<r.top || caret.bottom>r.bottom) continue;
-        if(edit) return false;
+        if(edit) return finish("search_edit_ambiguous");
         edit=std::move(item);
         chosen=r;
     }
-    return edit && !composer_hit(c,edit.get(),chosen) &&
-           explicit_bool(edit.get(),UIA_IsEnabledPropertyId)==1 &&
-           explicit_bool(edit.get(),UIA_IsPasswordPropertyId)==0 && win32_owned_search_hit(c,focus,chosen);
+    if(!edit) return finish("search_edit_missing");
+    if(composer_hit(c,edit.get(),chosen)) return finish("search_edit_owner_or_safety_unverified");
+    if(explicit_bool(edit.get(),UIA_IsEnabledPropertyId)!=1) return finish("search_edit_enabled_unverified");
+    if(explicit_bool(edit.get(),UIA_IsPasswordPropertyId)!=0) return finish("search_edit_nonpassword_unverified");
+    if(!win32_owned_search_hit(c,focus,chosen)) return finish("search_edit_win32_hit_unverified");
+    return finish("verified",true);
 }
 
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr) {
     auto controls=all_controls(c);
-    const bool title_scope=title_key && result_title_search_scope(c,controls.get());
+    const auto title_proof=title_key?result_title_search_scope(c,controls.get()):ResultTitleScope{};
+    const bool title_scope=title_proof.verified;
     SearchTitleProbe title_probe(c,self_name,title_scope?title_key:nullptr);
     std::vector<TitleEvidence> title_rows;
     int n=count(controls.get());
@@ -1389,7 +1510,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     }
     std::printf("]");
     if(title_key) {
-        std::printf(",\"result_title_scope\":%s,\"result_title_evidence\":[",title_scope?"true":"false");
+        std::printf(",\"result_title_scope\":%s,\"result_title_scope_reason\":\"%s\","
+                    "\"result_title_chat_view_proof\":\"%s\",\"result_title_evidence\":[",
+                    title_scope?"true":"false",title_proof.reason,title_proof.chat_view_proof);
         for(size_t i=0;i<title_rows.size();++i) {
             const auto &ev=title_rows[i];
             const RECT r=ev.rect;
