@@ -108,3 +108,25 @@ test("Wine Tab, X11 Tab and literal X11 ASCII are independent explicit stages",a
     request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"});
   assert.match(f.get("status").textContent,/방을 열거나 전송하지/);
 });
+
+test("X11 search Edit refocus is explicit and never falls back to another key stage",async()=>{
+  // 목적/방법: 검색창 재포커스는 명시 버튼만 시작하고, 해당 검수 실패로
+  // 기존 X11 입력이나 결과 검수가 연쇄 실행되지 않는지 확인한다.
+  const f=setup(b=>{
+    if(b.stage==="tab") return {state:"already_on_chats",tab_ticket:"tab"};
+    throw {code:"server_keyboard_post_click_empty_unverified",
+      detail:{keyboard_preflight:{focus_click_attempted:true,key_attempted:false}}};
+  });
+  await f.get("ascii-focus-x11").fire("click");
+  assert.equal(f.calls.length,0);
+  await f.get("tab").fire("click");
+  f.get("query").value="무관한 내용";
+  await f.get("ascii-focus-x11").fire("click");
+  assert.deepEqual(f.calls[1],{stage:"ascii_focus_x11",tab_ticket:"tab",
+    request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"});
+  await f.get("ascii-x11").fire("click");
+  await f.get("results").fire("click");
+  assert.equal(f.calls.length,2);
+  assert.match(f.get("status").textContent,/자동 재시도하지 않아요/);
+  assert.match(f.get("status").textContent,/a는 누르지 않았어요/);
+});

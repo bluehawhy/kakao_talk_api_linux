@@ -257,6 +257,7 @@
             <button id="live-search-motion" type="button" disabled>Tab 이동 진단 · Wine</button>
             <button id="live-search-motion-x11" type="button" disabled>Tab 이동 진단 · X11</button>
             <button id="live-search-ascii-x11" type="button" disabled>빈 검색창에 a 입력 · X11</button>
+            <button id="live-search-ascii-focus-x11" type="button" disabled>검색창 다시 누른 후 a 입력 · X11</button>
             <p id="live-search-status" class="row-status" role="status" aria-live="polite">친구 탭 또는 이미 열린 채팅 검색창에서 시작하세요.</p>
           </fieldset>
           <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
@@ -1115,11 +1116,11 @@
       const el=id=>document.getElementById("live-search-"+id);
       const tab=el("tab"), query=el("query"), write=el("write"), kind=el("kind"),
             results=el("results"), motion=el("motion"), motionX11=el("motion-x11"),
-            asciiX11=el("ascii-x11"), status=el("status");
+            asciiX11=el("ascii-x11"), asciiFocusX11=el("ascii-focus-x11"), status=el("status");
       let tabProof=null, queryProof=null, busy=false, generation=0;
       const sync=()=>{
         tab.disabled=!token||busy;
-        query.disabled=motion.disabled=motionX11.disabled=asciiX11.disabled=!token||busy||!tabProof;
+        query.disabled=motion.disabled=motionX11.disabled=asciiX11.disabled=asciiFocusX11.disabled=!token||busy||!tabProof;
         write.disabled=query.disabled||!query.value.trim();
         results.disabled=kind.disabled=!token||busy||!queryProof;
       };
@@ -1140,7 +1141,7 @@
           if(stage==="query"){
             if(!query.value.trim()) return;
             queryProof=null;body.query=query.value;body.request_id=crypto.randomUUID();
-          }else if(stage==="motion"||stage==="motion_x11"||stage==="ascii_x11"){
+          }else if(stage==="motion"||stage==="motion_x11"||stage==="ascii_x11"||stage==="ascii_focus_x11"){
             tabProof=queryProof=null;body.request_id=crypto.randomUUID();
           }else{
             body.query_ticket=queryProof;
@@ -1181,6 +1182,9 @@
           status.textContent=error.code==="search_value_pattern_unavailable" ?
             "현재 검색창에서 접근성 값 설정을 확인하지 못했어요. 검색어는 입력하지 않았어요." :
             "검수 중단 ("+(error.code||"live_search_unavailable")+"). 자동 재시도하지 않아요.";
+          if(error.detail?.keyboard_preflight?.focus_click_attempted&&!error.detail.keyboard_preflight.key_attempted){
+            status.textContent+=" 검색창 클릭은 시도했지만 a는 누르지 않았어요.";
+          }
         }finally{
           if(id===generation){busy=false;sync();}
         }
@@ -1191,6 +1195,7 @@
       motion.addEventListener("click",()=>run("motion"));
       motionX11.addEventListener("click",()=>run("motion_x11"));
       asciiX11.addEventListener("click",()=>run("ascii_x11"));
+      asciiFocusX11.addEventListener("click",()=>run("ascii_focus_x11"));
       sync();
     })();
   </script>

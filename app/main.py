@@ -1770,7 +1770,7 @@ _live_search=LiveSearchCheck()
 
 class LiveSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stage: Literal["tab","query","results","motion","motion_x11","ascii_x11"]
+    stage: Literal["tab","query","results","motion","motion_x11","ascii_x11","ascii_focus_x11"]
     tab_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query: StrictStr | None = Field(default=None,min_length=1,max_length=32)
@@ -1786,8 +1786,7 @@ def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(d
     auth()
     present=body.model_fields_set-{"stage"}
     required={"tab":set(),"query":{"tab_ticket","query","request_id"},
-              "results":{"tab_ticket","query_ticket"},"motion":{"tab_ticket","request_id"},
-              "motion_x11":{"tab_ticket","request_id"},"ascii_x11":{"tab_ticket","request_id"}}[body.stage]
+              "results":{"tab_ticket","query_ticket"}}.get(body.stage,{"tab_ticket","request_id"})
     allowed=required|({"expected_kind"} if body.stage=="results" else set())
     if (not required<=present<=allowed or any(getattr(body,k) is None for k in present) or
             body.query is not None and (not body.query.isprintable() or not body.query.strip())):
@@ -1811,6 +1810,9 @@ def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(d
         query_steps=getattr(exc,"query_steps",None)
         if query_steps:
             reason["query_steps"]=query_steps
+        keyboard_preflight=getattr(exc,"keyboard_preflight",None)
+        if keyboard_preflight is not None:
+            reason["keyboard_preflight"]=keyboard_preflight
         print("KAKAO_LIVE_SEARCH",body.stage,reason,flush=True)
         return JSONResponse({"detail":reason},status_code=409,headers=NO_STORE)
     # Anonymous QA receipt. Only the authenticated response receives tickets.

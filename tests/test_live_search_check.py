@@ -63,7 +63,7 @@ class LiveSearchTests(TestCase):
         self.enterContext(patch.object(checks.nav,"visually_chat",side_effect=lambda f,**_k:f["_test_kind"]=="chats"))
         self.enterContext(patch.object(checks.nav,"main_render_missing",side_effect=lambda f:f["_test_kind"]=="blank"))
         self.enterContext(patch.object(checks,"settle_pointer",return_value=None))
-        self.enterContext(patch.object(checks,"confirm_pointer",return_value=None))
+        self.confirm_pointer=self.enterContext(patch.object(checks,"confirm_pointer",return_value=None))
         self.enterContext(patch.object(checks.nav,"confirm_pointer",return_value=None))
         self.enterContext(patch.object(checks.nav,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks.time,"sleep"))
@@ -310,7 +310,10 @@ class LiveSearchTests(TestCase):
         self.assertEqual(self.post("ascii_x11",query="임의 메시지",**payload).status_code,422)
         with patch.object(checks.AutoSelfRoom,"_search_label",return_value=("채팅방참여자검색",None)):
             r=self.post("ascii_x11",**payload)
-        self.assertEqual(r.json()["detail"],{"code":"server_keyboard_search_not_empty","action_attempted":False})
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"server_keyboard_search_not_empty")
+        self.assertFalse(detail["action_attempted"])
+        self.assertFalse(detail["keyboard_preflight"]["initial_empty"])
         self.desktop.press.assert_not_called()
 
     def test_x11_ascii_native_read_guard_failure_keeps_attempted_and_never_retries(self):
@@ -324,7 +327,10 @@ class LiveSearchTests(TestCase):
         with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
               patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
             r=self.post("ascii_x11",tab_ticket=tab,request_id=request)
-        self.assertEqual(r.json()["detail"],{"code":"server_keyboard_observation_failed","action_attempted":True})
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"server_keyboard_observation_failed")
+        self.assertTrue(detail["action_attempted"])
+        self.assertTrue(detail["keyboard_preflight"]["key_attempted"])
         self.assertEqual(self.post("ascii_x11",tab_ticket=tab,request_id=request).json()["detail"]["code"],
                          "search_request_already_used")
         self.desktop.press.assert_called_once_with("a")
@@ -344,6 +350,180 @@ class LiveSearchTests(TestCase):
         self.assertFalse(r.json()["result_view_changed"])
         ocr.assert_not_called()
         self.desktop.press.assert_called_once_with("a")
+
+    def test_x11_ascii_uses_latest_result_baseline_when_preflight_list_refreshes(self):
+        # 목적/방법: 입력칸·커서 소유권과 빈 값이 유지된 채 검색 목록만
+        # 달라져도 키 한 번을 허용하고, 두 번째 목록을 새 결과 비교 기준으로 삼는다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        latest=frame(field=EDIT,caret=True,results=[ROW])
+        observed=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,ink=True,results=[ROW])
+        self.snap.side_effect=[self.empty,latest,observed,observed]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(r.status_code,200)
+        self.assertTrue(out["keyboard_preflight"]["viewport_changed"])
+        self.assertTrue(out["keyboard_preflight"]["key_attempted"])
+        self.assertFalse(out["result_view_changed"])
+        self.desktop.press.assert_called_once_with("a")
+        self.commands.assert_not_called()
+
+    def test_x11_ascii_edit_paint_and_caret_changes_do_not_replace_two_empty_proofs(self):
+        # 목적/방법: 커서 이동과 동일 Edit의 포커스 색상 변화는 진단값이다.
+        # 독립된 두 빈 값과 동일 Edit를 확인한 경우에만 a를 한 번 보낸다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        latest=frame(field=EDIT,caret=True,ink=True)
+        latest["_native_search_caret"]=[16,152,84,1,17]
+        self.snap.side_effect=[self.empty,latest,latest,latest]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(r.status_code,200)
+        self.assertTrue(out["keyboard_preflight"]["same_edit"])
+        self.assertTrue(out["keyboard_preflight"]["prior_empty"])
+        self.assertFalse(out["keyboard_preflight"]["caret_rect_stable"])
+        self.assertFalse(out["keyboard_preflight"]["edit_pixels_stable"])
+        self.assertEqual(out["state"],"keyboard_ascii_inconclusive")
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_x11_ascii_changed_empty_evidence_blocks_dispatch_even_if_list_unchanged(self):
+        # 목적/방법: 첫 관측이 비어 있었어도 다음 동일 Edit에서 실제 값이
+        # 확인되면 목록·픽셀이 같더라도 절대로 키를 보내지 않는다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        populated=frame(field=[*EDIT[:-1],48|1024],caret=True)
+        self.snap.side_effect=[self.empty,populated]
+        r=self.post("ascii_x11",tab_ticket=tab,request_id=str(uuid4()))
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"server_keyboard_empty_proof_changed")
+        self.assertTrue(detail["keyboard_preflight"]["initial_empty"])
+        self.assertFalse(detail["keyboard_preflight"]["prior_empty"])
+        self.assertTrue(detail["keyboard_preflight"]["same_edit"])
+        self.assertFalse(detail["keyboard_preflight"]["viewport_changed"])
+        self.desktop.press.assert_not_called()
+        self.commands.assert_not_called()
+
+    def test_x11_ascii_ignores_only_owned_native_caret_pixels_in_placeholder_crop(self):
+        # 목적/방법: 빈 안내 문구 OCR 입력에서 관측된 커서 한 줄만 제거하고
+        # 그 바로 옆의 밝기/글자 픽셀은 건드리지 않는지 확인한다.
+        colors=[(15,24,33),(80,90,100),(35,45,55)]
+        pixels=Image.new("RGB",(5,3),"white")
+        for x in range(1,4):
+            pixels.putpixel((x,1),colors[x-1])
+        cleaned=self.worker._without_caret(pixels,(2,0,2,2))
+        self.assertEqual(cleaned.getpixel((2,1)),(255,255,255))
+        self.assertEqual(pixels.getpixel((2,1)),colors[1])
+        self.assertEqual(cleaned.getpixel((1,1)),colors[0])
+        self.assertEqual(cleaned.getpixel((3,1)),colors[2])
+
+    def test_x11_ascii_focus_explicit_click_then_fresh_owned_search_recheck_and_key(self):
+        # 목적/방법: 별도 버튼에서만 실제 마우스 클릭을 먼저 한 뒤 같은
+        # Win32 소유권·갱신된 caret·빈 상태를 재검증하고 a를 딱 한 번 보낸다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        after=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,ink=True,results=[ROW])
+        self.snap.side_effect=[self.empty,self.empty,self.empty,after,after]
+        self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
+        request=str(uuid4())
+        events=[]
+        def sample(_rect):
+            events.append("native")
+            return self.keyboard_sample()
+        self.commands.side_effect=lambda *_args,**_kwargs:events.append("click") or b""
+        self.desktop.press.side_effect=lambda key:events.append(key)
+        with (patch.object(checks.keyboard_focus,"native_sample",side_effect=sample),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_focus_x11",tab_ticket=tab,request_id=request)
+        out=r.json()
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(out["transport"],"x11_focus_click")
+        self.assertTrue(out["keyboard_preflight"]["focus_click_attempted"])
+        self.assertTrue(out["keyboard_preflight"]["post_click_empty"])
+        self.assertTrue(out["keyboard_preflight"]["key_attempted"])
+        self.assertNotIn("query_ticket",out)
+        self.assertEqual(events,["native","click","native","a"])
+        self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
+        self.desktop.press.assert_called_once_with("a")
+        self.assertEqual(self.post("ascii_focus_x11",tab_ticket=tab,request_id=request).json()["detail"]["code"],
+                         "search_request_already_used")
+
+    def test_x11_ascii_focus_foreign_pointer_blocks_click_and_key(self):
+        # 목적/방법: Win32 Edit·커서 상태는 맞지만 최종 X11 포인터가
+        # 다른 창이면 실제 클릭도 a도 시도하지 않는다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        self.snap.side_effect=[self.empty,self.empty]
+        self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
+        self.confirm_pointer.return_value="owner"
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_focus_x11",tab_ticket=tab,request_id=str(uuid4()))
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"control_pointer_unverified")
+        self.assertFalse(detail["action_attempted"])
+        self.assertFalse(detail["keyboard_preflight"]["focus_click_attempted"])
+        self.commands.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_x11_ascii_focus_refocus_failure_does_not_type_or_retry(self):
+        # 목적/방법: 실제 클릭 뒤 caret가 사라진 캡처를 공급하면
+        # 클릭 여부를 보고하지만 키는 시도하거나 재클릭하지 않는다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        self.snap.side_effect=[self.empty,self.empty,frame(field=EDIT,caret=False)]
+        self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_focus_x11",tab_ticket=tab,request_id=str(uuid4()))
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_focus_unverified")
+        self.assertTrue(detail["action_attempted"])
+        self.assertTrue(detail["keyboard_preflight"]["focus_click_attempted"])
+        self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
+        self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
+        self.desktop.press.assert_not_called()
+
+    def test_x11_ascii_focus_same_x11_but_different_native_root_rejects_key(self):
+        # 목적/방법: 클릭 직후 X11이 같아 보여도 독립 Win32 root/PID
+        # 변경을 주입하여 한 번 클릭 후 a 전송 없이 멈추는지 확인한다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        self.snap.side_effect=[self.empty,self.empty,self.empty]
+        self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
+        with (patch.object(checks.keyboard_focus,"native_sample",
+                           side_effect=[self.keyboard_sample(),self.keyboard_sample(root=590)]),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_focus_x11",tab_ticket=tab,request_id=str(uuid4()))
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"server_keyboard_window_changed")
+        self.assertTrue(detail["action_attempted"])
+        self.assertTrue(detail["keyboard_preflight"]["post_click_empty"])
+        self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
+        self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
+        self.desktop.press.assert_not_called()
+
+    def test_x11_ascii_focus_ambiguous_click_is_terminal_even_with_valid_search(self):
+        # 목적/방법: 클릭 호출 이후 오류가 나면 실행 여부가 모호하므로
+        # 키·네이티브 대체·추가 클릭 없이 그 요청을 한 번만 종료한다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        self.snap.side_effect=[self.empty,self.empty]
+        self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
+        self.commands.side_effect=DesktopError("ambiguous click")
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_focus_x11",tab_ticket=tab,request_id=str(uuid4()))
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"control_click_unconfirmed")
+        self.assertTrue(detail["action_attempted"])
+        self.assertTrue(detail["keyboard_preflight"]["focus_click_attempted"])
+        self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
+        self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
+        self.desktop.press.assert_not_called()
 
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
         # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.

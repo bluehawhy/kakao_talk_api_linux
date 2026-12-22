@@ -208,7 +208,7 @@ class LiveSearchCheck:
             return "friends" if heading[0]=="친구" else "chats"
         return "chats" if nav.visually_chat(data,structural=True) else "unknown"
 
-    def _click(self,shell,geometry,data,row,authorize):
+    def _click(self,shell,geometry,data,row,authorize,*,before_dispatch=None):
         self._guard(shell,geometry,authorize)
         x,y,w,h=data["bounds"]
         rx,ry,rw,rh=row[1:5]
@@ -227,6 +227,9 @@ class LiveSearchCheck:
         if reason=="owner":
             ClipRecovery().attempt(shell.id,point,frame_guard)
         frame_guard()
+        if before_dispatch is not None:
+            before_dispatch()
+            frame_guard()
         reason=confirm_pointer(point,shell.id,observe=_pointer_path)
         if reason:
             error=LiveSearchError("control_pointer_unverified")
@@ -571,12 +574,18 @@ class LiveSearchCheck:
             reason=exc.reason if isinstance(exc,LiveSearchError) else "server_keyboard_observation_failed"
             raise LiveSearchError(reason,attempted) from exc
 
-    def _one_x11_key(self,shell,geo,rect,key,authorize):
+    def _ready_x11_key(self,shell,geo,rect,authorize,*,owner=None):
         native,raw=self._key_sample(shell,geo,rect,authorize)
+        if owner is not None and owner!=(native["root"],native["pid"]):
+            raise LiveSearchError("server_keyboard_window_changed")
         if not native["search_focus"]:
             raise LiveSearchError("server_win32_search_caret_unverified")
         if not native["modifiers_idle"]:
             raise LiveSearchError("server_keyboard_modifiers_active")
+        return native,raw
+
+    def _one_x11_key(self,shell,geo,rect,key,authorize,*,owner=None):
+        native,raw=self._ready_x11_key(shell,geo,rect,authorize,owner=owner)
         # One XTEST key, no focus/click, no fallback after a possible dispatch.
         try:
             self.desktop.press(key)
@@ -605,13 +614,23 @@ class LiveSearchCheck:
                                   "win32_caret_changed":before["caret"]!=after["caret"]}}
 
     @staticmethod
+    def _without_caret(pixels,caret):
+        if caret is None:
+            return pixels
+        cleaned=pixels.copy()
+        # Ignore precisely the independently reported caret pixels, not a
+        # whole character cell or arbitrary ink in the narrow input crop.
+        ImageDraw.Draw(cleaned).rectangle(caret,fill=pixels.getpixel((0,0)))
+        return cleaned
+
+    @staticmethod
     def _empty_key_field(data,edit):
         flags=edit[10]
         if flags&(1024|16384):
             return False   # Never override native evidence of an existing value.
         if flags&512:
             return True
-        pixels=nav._edit_crop(data,edit)
+        pixels=LiveSearchCheck._without_caret(nav._edit_crop(data,edit),_caret_crop(data,edit))
         w,h=pixels.size
         label,_=AutoSelfRoom._search_label(Frame(pixels,0,0),(0,0,w,h))
         return label in {"채팅방참여자검색","참여자검색"}
@@ -622,22 +641,82 @@ class LiveSearchCheck:
         rows=_ocr(pixels,(0,0,w,h),psm=10,language="eng")
         return len(rows)==1 and len(rows[0])==1 and rows[0][0].text=="a" and rows[0][0].confidence>=68
 
-    def _x11_ascii(self,book,request,authorize):
-        self._claim_request(book,request)
-        shell,geo=book.shell,book.geometry
-        query="a"  # constant; this diagnostic never accepts an input string
+    def _prepare_ascii_key(self,shell,geo,authorize,query,checks,*,refocus):
         first,edit=self._key_edit(shell,geo,authorize,query)
-        if not self._empty_key_field(first,edit):
+        checks["initial_empty"]=self._empty_key_field(first,edit)
+        if not checks["initial_empty"]:
             raise LiveSearchError("server_keyboard_search_not_empty")
         time.sleep(.15)
         prior,row=self._key_edit(shell,geo,authorize,query,edit)
+        checks["same_edit"]=True
+        checks["prior_empty"]=self._empty_key_field(prior,row)
         baseline=nav._edit_crop(prior,row)
         marker=_caret_crop(prior,row)
         result_before=_viewport(prior)[1]
-        if (not self._empty_key_field(prior,row) or _viewport(first)[1]!=result_before or
-                not _matching_edit(nav._edit_crop(first,edit),baseline,_caret_crop(first,edit),marker)):
+        checks["viewport_changed"]=_viewport(first)[1]!=result_before
+        checks["caret_rect_stable"]=_caret_crop(first,edit)==marker
+        checks["edit_pixels_stable"]=_matching_edit(nav._edit_crop(first,edit),baseline,
+                                                     _caret_crop(first,edit),marker)
+        # The result list refreshes independently of the search field. Both
+        # fresh observations have the same independently owned Edit/caret;
+        # their explicit empty proofs, not list/caret/blink equality, gate a.
+        if not checks["prior_empty"]:
             raise LiveSearchError("server_keyboard_empty_proof_changed")
-        self._one_x11_key(shell,geo,self._edit_rect(prior,row),"a",authorize)
+        owner=None
+        if refocus:
+            rect=self._edit_rect(prior,row)
+            def ready():
+                nonlocal owner
+                native,_=self._ready_x11_key(shell,geo,rect,authorize)
+                owner=(native["root"],native["pid"])
+            try:
+                # Deliberate alternative chosen by the operator, not a
+                # fallback. No native click, shortcut, reflow or retry.
+                self._click(shell,geo,prior,row,authorize,before_dispatch=ready)
+            except LiveSearchError as exc:
+                checks["focus_click_attempted"]=exc.attempted
+                raise
+            checks["focus_click_attempted"]=True
+            time.sleep(.24)
+            prior,row=self._key_edit(shell,geo,authorize,query,row,attempted=True)
+            checks["post_click_empty"]=self._empty_key_field(prior,row)
+            if not checks["post_click_empty"]:
+                raise LiveSearchError("server_keyboard_post_click_empty_unverified",True)
+            baseline=nav._edit_crop(prior,row)
+            marker=_caret_crop(prior,row)
+            result_before=_viewport(prior)[1]
+        if refocus and owner is None:
+            raise LiveSearchError("server_keyboard_window_changed",True)
+        try:
+            self._one_x11_key(shell,geo,self._edit_rect(prior,row),"a",authorize,owner=owner)
+        except LiveSearchError as exc:
+            checks["key_attempted"]=exc.attempted
+            raise
+        checks["key_attempted"]=True
+        return row,baseline,marker,result_before
+
+    def _x11_ascii(self,book,request,authorize,*,refocus=False):
+        self._claim_request(book,request)
+        diagnostic={"initial_empty":None,"prior_empty":None,"same_edit":False,
+                    "viewport_changed":None,"caret_rect_stable":None,"edit_pixels_stable":None,
+                    "focus_click_attempted":False,"post_click_empty":None,"key_attempted":False}
+        try:
+            return self._read_x11_ascii(book,authorize,diagnostic,refocus=refocus)
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            attempted=diagnostic["focus_click_attempted"] or diagnostic["key_attempted"]
+            if isinstance(exc,LiveSearchError):
+                exc.attempted=exc.attempted or attempted
+                exc.keyboard_preflight=diagnostic
+                raise
+            error=LiveSearchError("server_keyboard_observation_failed",attempted)
+            error.keyboard_preflight=diagnostic
+            raise error from exc
+
+    def _read_x11_ascii(self,book,authorize,diagnostic,*,refocus):
+        shell,geo=book.shell,book.geometry
+        query="a"  # constant; this diagnostic never accepts an input string
+        row,baseline,marker,result_before=self._prepare_ascii_key(shell,geo,authorize,query,
+                                                                 diagnostic,refocus=refocus)
         time.sleep(.42)
         observed,seen=self._key_edit(shell,geo,authorize,query,row,attempted=True)
         time.sleep(.24)
@@ -661,11 +740,12 @@ class LiveSearchCheck:
             state="keyboard_ascii_verified" if stable_input and pixels_changed else "keyboard_ascii_received_unpainted"
             evidence=native
         elif (native=="unavailable" and stable_input and pixels_changed and result_changed and
-              self._ascii_a_visible(pixels)):
+              self._ascii_a_visible(self._without_caret(pixels,caret))):
             state,evidence="keyboard_ascii_verified","exact_edit_crop_and_new_results"
         else:
             state,evidence="keyboard_ascii_inconclusive",native
-        return {"state":state,"transport":"x11","evidence":evidence,"action_attempted":True,
+        return {"state":state,"transport":"x11_focus_click" if refocus else "x11",
+                "evidence":evidence,"action_attempted":True,"keyboard_preflight":diagnostic,
                 "edit_pixels_changed":pixels_changed,"edit_pixels_stable":stable_input,
                 "result_view_changed":result_changed}
 
@@ -1050,6 +1130,6 @@ class LiveSearchCheck:
                 return self._motion(book,request,authorize)
             if stage=="motion_x11":
                 return self._x11_motion(book,request,authorize)
-            if stage=="ascii_x11":
-                return self._x11_ascii(book,request,authorize)
+            if stage in {"ascii_x11","ascii_focus_x11"}:
+                return self._x11_ascii(book,request,authorize,refocus=stage=="ascii_focus_x11")
             return self._results(book,result,kind,authorize)
