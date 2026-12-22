@@ -10,7 +10,7 @@ import time
 
 from PIL import ImageChops, ImageDraw
 
-from app import accessibility_navigation as nav, keyboard_focus, window_maximize
+from app import accessibility_navigation as nav, keyboard_focus, search_result_evidence, window_maximize
 from app.accessibility_overlay import _crop, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _ocr, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
@@ -149,7 +149,7 @@ def _viewport(data):
     return rows,digest.digest()
 
 
-def _has_empty_label(data):
+def _has_empty_label(data, *, deadline=None):
     """Public empty-state text only, in the result pane; never OCR candidate names."""
     img=_image(data)
     w,h=img.size
@@ -158,6 +158,9 @@ def _has_empty_label(data):
     half=min(172,(w-rail)//2)
     # Kakao versions center the public label near the upper list or midpane.
     for center in (142,(110+h-45)//2):
+        # One public label check can run both bounded OCR modes (1.7s each).
+        if deadline is not None and time.monotonic()+3.5>=deadline:
+            return False
         area=(cx-half,max(112,center-21),cx+half,min(h-45,center+21))
         label,_=AutoSelfRoom._search_label(Frame(img,0,0),area)
         if label.rstrip(".") not in {"검색결과가없습니다","검색결과가없어요","검색결과없음"}:
@@ -677,7 +680,11 @@ class LiveSearchCheck:
         if not allow_existing and not checks["prior_empty"]:
             raise LiveSearchError("server_keyboard_empty_proof_changed")
         owner=None
+        initial_proof=first
         if refocus:
+            # Both pre-key frames must agree even across the optional focus
+            # click; do not attribute a focus-driven list change to the key.
+            initial_proof=prior
             rect=self._edit_rect(prior,row)
             def ready():
                 nonlocal owner
@@ -708,15 +715,16 @@ class LiveSearchCheck:
             checks["key_attempted"]=exc.attempted
             raise
         checks["key_attempted"]=True
-        return row,baseline,marker,result_before
+        return row,baseline,marker,result_before,(initial_proof,prior)
 
-    def _x11_ascii(self,book,request,authorize,*,refocus=False,allow_existing=False):
+    def _x11_ascii(self,book,request,authorize,*,started,refocus=False,allow_existing=False):
         self._claim_request(book,request)
         diagnostic={"initial_empty":None,"prior_empty":None,"same_edit":False,
                     "viewport_changed":None,"caret_rect_stable":None,"edit_pixels_stable":None,
                     "focus_click_attempted":False,"post_click_empty":None,"key_attempted":False}
         try:
-            return self._read_x11_ascii(book,authorize,diagnostic,refocus=refocus,allow_existing=allow_existing)
+            return self._read_x11_ascii(book,authorize,diagnostic,started=started,
+                                        refocus=refocus,allow_existing=allow_existing)
         except (DesktopError,NamedChatError,OSError,ValueError) as exc:
             attempted=diagnostic["focus_click_attempted"] or diagnostic["key_attempted"]
             if isinstance(exc,LiveSearchError):
@@ -727,11 +735,11 @@ class LiveSearchCheck:
             error.keyboard_preflight=diagnostic
             raise error from exc
 
-    def _read_x11_ascii(self,book,authorize,diagnostic,*,refocus,allow_existing):
+    def _read_x11_ascii(self,book,authorize,diagnostic,*,started,refocus,allow_existing):
         shell,geo=book.shell,book.geometry
         query="a"  # constant; this diagnostic never accepts an input string
-        row,baseline,marker,result_before=self._prepare_ascii_key(shell,geo,authorize,query,
-                                                                 diagnostic,refocus=refocus,allow_existing=allow_existing)
+        row,baseline,marker,result_before,before_pair=self._prepare_ascii_key(
+            shell,geo,authorize,query,diagnostic,refocus=refocus,allow_existing=allow_existing)
         time.sleep(.42)
         observed,seen=self._key_edit(shell,geo,authorize,query,row,attempted=True)
         time.sleep(.24)
@@ -753,21 +761,29 @@ class LiveSearchCheck:
                 raise LiveSearchError("server_keyboard_observation_failed",True) from exc
         exact_native=native in {"uia_value","msaa_value","win32_value"}
         new_generation=stable_input and pixels_changed and result_changed
+        result_proof=None
         if allow_existing:
+            result_proof=search_result_evidence.compare(before_pair,(observed,final),
+                explicit_empty=lambda frame:_has_empty_label(frame,deadline=started+27.0))
+            # Read-only OCR/crop computation cannot extend a stale desktop
+            # authorization. The helper never selects a result or types again.
+            self._guard(shell,geo,authorize)
             # This diagnostic may edit an existing filter at the caret or
             # replace its selection. A persisted letter a is not a new input
             # receipt; list/field change without an exact a is only partial.
             before_exact=bool(row[10]&16384) if row[10]&(512|1024|16384) else None
             diagnostic["exact_a_before_key"]=before_exact
-            if exact_native and before_exact is False:
+            independently_changed=result_proof["basis"] in search_result_evidence.VERIFIED
+            result_proof["native_input_value"]=native
+            if exact_native and (before_exact is False or before_exact is None and stable_input and pixels_changed):
                 state="keyboard_ascii_verified" if stable_input and pixels_changed else "keyboard_ascii_received_unpainted"
                 evidence=native
-            elif (before_exact is not True and new_generation and native!="blocked" and
-                  (exact_native or native=="unavailable" and
-                   self._ascii_a_visible(self._without_caret(pixels,caret)) and
-                   not self._ascii_a_visible(self._without_caret(baseline,marker)))):
-                state="keyboard_ascii_verified"
-                evidence=native if exact_native else "exact_edit_crop_and_new_results"
+            elif (before_exact is not True and independently_changed and stable_input and pixels_changed and
+                  native=="unavailable" and self._ascii_a_visible(self._without_caret(pixels,caret)) and
+                  not self._ascii_a_visible(self._without_caret(baseline,marker))):
+                state,evidence="keyboard_ascii_verified","exact_edit_crop_and_new_results"
+            elif independently_changed and native!="blocked":
+                state,evidence="keyboard_search_results_changed",result_proof["basis"]
             elif new_generation and native!="blocked":
                 state,evidence="keyboard_ascii_partial","edit_and_results_changed_without_new_exact_value"
             else:
@@ -784,7 +800,8 @@ class LiveSearchCheck:
         return {"state":state,"transport":"x11_focus_click" if refocus else "x11",
                 "evidence":evidence,"action_attempted":True,"keyboard_preflight":diagnostic,
                 "edit_pixels_changed":pixels_changed,"edit_pixels_stable":stable_input,
-                "result_view_changed":result_changed}
+                "result_view_changed":result_changed,
+                **({"search_results_probe":result_proof} if result_proof is not None else {})}
 
     def _query(self,book,query,request,authorize,*,started):
         self._claim_request(book,request)
@@ -1168,7 +1185,7 @@ class LiveSearchCheck:
             if stage=="motion_x11":
                 return self._x11_motion(book,request,authorize)
             if stage in {"ascii_x11","ascii_focus_x11","ascii_append_x11","ascii_focus_append_x11"}:
-                return self._x11_ascii(book,request,authorize,
+                return self._x11_ascii(book,request,authorize,started=started,
                                        refocus=stage in {"ascii_focus_x11","ascii_focus_append_x11"},
                                        allow_existing=stage in {"ascii_append_x11","ascii_focus_append_x11"})
             return self._results(book,result,kind,authorize)

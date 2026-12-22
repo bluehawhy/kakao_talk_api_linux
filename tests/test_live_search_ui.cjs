@@ -146,7 +146,7 @@ test("editing an existing search is explicit and field/list change is only parti
   await f.get("ascii-append-x11").fire("click");
   assert.deepEqual(f.calls[1],{stage:"ascii_append_x11",tab_ticket:"tab",
     request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"});
-  assert.match(f.get("status").textContent,/a가 들어갔는지는 확인하지 못했어요/);
+  assert.match(f.get("status").textContent,/a 입력과 실제 검색 목록 변화는 확인하지 못했어요/);
   await f.get("results").fire("click");
   await f.get("ascii-focus-append-x11").fire("click");
   assert.equal(f.calls.length,2);
@@ -154,4 +154,17 @@ test("editing an existing search is explicit and field/list change is only parti
   await f.get("ascii-focus-append-x11").fire("click");
   assert.equal(f.calls[3].stage,"ascii_focus_append_x11");
   assert.match(f.get("status").textContent,/^검색창에서/);
+});
+
+test("owned result changes do not claim input text or grant an open action",async()=>{
+  // 목적/방법: 결과 행 변화가 확인돼도 검색칸 a는 확인되지 않았다고
+  // 알리고, 방 열기나 별도 결과 요청을 자동 실행하지 않는다.
+  const f=setup(b=>({tab:{state:"already_on_chats",tab_ticket:"tab"},
+    ascii_append_x11:{state:"keyboard_search_results_changed"}})[b.stage]);
+  await f.get("tab").fire("click");
+  await f.get("ascii-append-x11").fire("click");
+  assert.match(f.get("status").textContent,/실제 검색 목록이 달라진 건 확인/);
+  assert.match(f.get("status").textContent,/검색칸에 a가 들어갔는지는 확인하지 못했어요/);
+  await f.get("results").fire("click");
+  assert.equal(f.calls.length,2);
 });

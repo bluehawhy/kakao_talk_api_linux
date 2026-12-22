@@ -44,6 +44,33 @@ def frame(*,kind="chats",field=None,caret=False,results=(),ink=None,shell=SHELL,
             "_test_kind":kind,**({"_native_search_caret":CARET} if caret else {})}
 
 
+def result_panel(entries=(),*,noise=False,unknown_field=True):
+    """Synthetic room list pixels; no other panel pixels or result names."""
+    field=[*EDIT[:-1],48] if unknown_field else EDIT
+    result=frame(field=field,caret=True)
+    img=checks._image(result)
+    draw=ImageDraw.Draw(img)
+    for i,(shape,flags) in enumerate(entries):
+        y=114+i*70
+        label=4 if flags&65536 else 5
+        row=[25+i,82,y,304,70,50007,0,1,label,0,flags]
+        result["rows"].append(row)
+        # Only the first line is eligible. The lower preview and right
+        # timestamp can differ without changing this visual identity.
+        x=82+75
+        draw.rectangle((x,y+13,x+17,y+24),fill="black")
+        draw.rectangle((x+3,y+16,x+3+shape,y+19),fill="white")
+        if noise:
+            draw.rectangle((386-34,y+26,386-23,y+30),fill="black")
+            draw.rectangle((x,y+50,x+44,y+54),fill="black")
+    if noise:
+        draw.rectangle((225,539,280,580),fill="black")
+    out=BytesIO()
+    img.save(out,format="PNG")
+    result["png"]=base64.b64encode(out.getvalue()).decode()
+    return result
+
+
 class LiveSearchTests(TestCase):
     def setUp(self):
         self.desktop=Mock()
@@ -632,6 +659,105 @@ class LiveSearchTests(TestCase):
         self.assertEqual(receipt,self.keyboard_sample())
         run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
                                     "staged_public_search_edit_probe","가",rect,timeout=5)
+
+    def test_ascii_append_verified_filtered_rows_without_input_repaint_are_not_literal_a(self):
+        # 목적/방법: 검색칸 픽셀과 UIA 값은 그대로인 상태에서,
+        # 두 번 안정적으로 보인 소유 결과의 진부분집합만 독립 증거로 받는다.
+        prior=result_panel([(2,48|8192),(8,48|8192)])
+        after=result_panel([(8,48|8192)])
+        tab=self.begin(prior)
+        self.snap.side_effect=[prior,prior,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(out["state"],"keyboard_search_results_changed")
+        self.assertEqual(out["evidence"],"owned_results_filtered_subset")
+        self.assertFalse(out["edit_pixels_changed"])
+        self.assertEqual(out["search_results_probe"]["native_input_value"],"unavailable")
+        self.assertEqual(out["search_results_probe"]["before_key"]["owned"],2)
+        self.assertEqual(out["search_results_probe"]["after"]["owned"],1)
+        self.assertNotIn("query_ticket",out)
+        self.assertNotIn("stamp",r.text)
+        self.desktop.press.assert_called_once_with("a")
+        self.native_write.assert_not_called()
+
+    def test_ascii_append_whole_viewport_px_change_alone_is_still_inconclusive(self):
+        # 목적/방법: 접근성 결과 행이 없는 상태에서 목록 영역 한 조각만
+        # 바꿔 이전 전체 해시는 달라도 결과 변화로 통과하지 않도록 한다.
+        prior,after=result_panel(),result_panel(noise=True)
+        tab=self.begin(prior)
+        self.snap.side_effect=[prior,prior,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id),
+              patch.object(checks,"_has_empty_label") as empty):
+            r=self.post("ascii_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(out["state"],"keyboard_ascii_inconclusive")
+        self.assertTrue(out["result_view_changed"])
+        self.assertEqual(out["search_results_probe"]["basis"],"baseline_rows_unverified")
+        empty.assert_not_called()
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_ascii_append_natively_owned_new_exact_result_is_independent_evidence(self):
+        # 목적/방법: 새 행 전체 이름에 대한 네이티브 일치 플래그와
+        # 구분되는 제목 글자 영역이 선후 두 번 확인된 경우만 별도 표시한다.
+        old=result_panel([(2,48|8192)])
+        after=result_panel([(8,48|2048|65536)])
+        tab=self.begin(old)
+        self.snap.side_effect=[old,old,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        self.assertEqual(r.json()["evidence"],"new_exact_owned_result")
+        self.assertEqual(r.json()["state"],"keyboard_search_results_changed")
+        self.assertNotIn("query_ticket",r.json())
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_result_comparison_rejects_unstable_reorder_badges_and_unknown_replacements(self):
+        # 목적/방법: 순서, 미리보기/시간, 관측 중 변한 구성, 전혀
+        # 다른 행 교체는 실제 검색 필터 적용의 증거가 아니다.
+        compare=checks.search_result_evidence.compare
+        fallback=Mock(return_value=True)
+        base=result_panel([(2,48|8192),(8,48|8192)])
+        reordered=result_panel([(8,48|8192),(2,48|8192)],noise=True)
+        unstable=result_panel([(2,48|8192)])
+        unrelated=result_panel([(5,48|8192)])
+        flags_only=result_panel([(2,48|2048|65536)])
+        self.assertEqual(compare((base,base),(reordered,reordered),explicit_empty=fallback)["basis"],
+                         "no_verified_filter_change")
+        self.assertEqual(compare((base,base),(base,unstable),explicit_empty=fallback)["basis"],
+                         "observations_unstable")
+        self.assertEqual(compare((unstable,base),(unstable,unstable),explicit_empty=fallback)["basis"],
+                         "observations_unstable")
+        self.assertEqual(compare((base,base),(unrelated,unrelated),explicit_empty=fallback)["basis"],
+                         "no_verified_filter_change")
+        self.assertEqual(compare((unstable,unstable),(flags_only,flags_only),explicit_empty=fallback)["basis"],
+                         "no_verified_filter_change")
+        fallback.assert_not_called()
+
+    def test_result_comparison_needs_owned_unambiguous_rows_and_explicit_empty_twice(self):
+        # 목적/방법: 기존 소유 행이 있어도 새 화면에서 행을 못 찾는 것만
+        # 으로 빈 결과를 단정하지 않고, 공개 안내 문구를 두 번 검증할 때만 인정한다.
+        compare=checks.search_result_evidence.compare
+        old=result_panel([(2,48|8192),(8,48|8192)])
+        no_rows=result_panel()
+        foreign=result_panel([(2,8192)])
+        duplicate=result_panel([(2,48|8192),(2,48|8192)])
+        changing_label=Mock(side_effect=[True,False])
+        stable_label=Mock(return_value=True)
+        self.assertEqual(compare((old,old),(foreign,foreign),explicit_empty=stable_label)["basis"],
+                         "new_rows_unverified")
+        self.assertEqual(compare((duplicate,duplicate),(old,old),explicit_empty=stable_label)["basis"],
+                         "baseline_rows_unverified")
+        stable_label.assert_not_called()
+        self.assertEqual(compare((old,old),(no_rows,no_rows),explicit_empty=changing_label)["basis"],
+                         "empty_label_unverified")
+        self.assertEqual(changing_label.call_count,2)
+        self.assertEqual(compare((old,old),(no_rows,no_rows),explicit_empty=stable_label)["basis"],
+                         "owned_rows_to_explicit_empty")
+        self.assertEqual(stable_label.call_count,2)
 
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
         # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.
