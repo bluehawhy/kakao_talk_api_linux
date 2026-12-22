@@ -1,5 +1,6 @@
 """LIVE-03 checks through the production FastAPI route with a simulated Wine desktop."""
 import base64
+from dataclasses import replace
 from io import BytesIO
 from unittest import TestCase
 from unittest.mock import ANY, Mock, call, patch
@@ -27,8 +28,8 @@ ROW=[20,82,114,304,70,50007,0,1,4,0,48|2048|65536]
 ALT=[21,82,184,304,70,50007,0,1,5,0,48|8192]
 
 
-def frame(*,kind="chats",field=None,caret=False,results=(),ink=None):
-    img=Image.new("RGB",(400,640),"white")
+def frame(*,kind="chats",field=None,caret=False,results=(),ink=None,shell=SHELL,geo=GEO):
+    img=Image.new("RGB",geo[2:],"white")
     draw=ImageDraw.Draw(img)
     draw.rectangle((88,38,110,55),fill="black")
     if field and ink:
@@ -38,8 +39,8 @@ def frame(*,kind="chats",field=None,caret=False,results=(),ink=None):
                        fill="black" if row[10]&65536 else "gray")
     out=BytesIO()
     img.save(out,format="PNG")
-    return {"bounds":list(GEO),"total":28,"rows":[TAB,*([HEADER] if kind=="chats" else []),LIST,*([field] if field else []),*results],
-            "png":base64.b64encode(out.getvalue()).decode(),"_native_geometry":GEO,"_native_shell":SHELL,
+    return {"bounds":list(geo),"total":28,"rows":[TAB,*([HEADER] if kind=="chats" else []),LIST,*([field] if field else []),*results],
+            "png":base64.b64encode(out.getvalue()).decode(),"_native_geometry":geo,"_native_shell":shell,
             "_test_kind":kind,**({"_native_search_caret":CARET} if caret else {})}
 
 
@@ -81,9 +82,9 @@ class LiveSearchTests(TestCase):
     def post(self,stage,auth="Bearer owner",**fields):
         return self.client.post(ROUTE,headers={"Authorization":auth or ""},json={"stage":stage,**fields})
 
-    def begin(self):
+    def begin(self,view=None):
         self.snap.side_effect=None
-        self.snap.return_value=frame()
+        self.snap.return_value=frame() if view is None else view
         r=self.post("tab")
         self.assertEqual(r.json()["state"],"already_on_chats")
         return r.json()["tab_ticket"]
@@ -231,46 +232,173 @@ class LiveSearchTests(TestCase):
         self.desktop.press.assert_not_called()
 
     def test_phantom_or_missing_edit_stops_without_query(self):
-        # 목적/방법: 제목에 겹친 가짜 Edit는 입력 대상이 아니며 Ctrl+F 후에도 그대로면 한 번만 실행한다.
+        # 목적/방법: 제목 가짜 Edit만 있고 크기 확인이 실패하면
+        # Ctrl+F 한 번 외에는 어떠한 입력도 실행하지 않는다.
         tab=self.begin()
         stale=frame(field=STALE_EDIT)
         with patch.object(self.worker,"_query_repaint",side_effect=checks.LiveSearchError("search_repaint_unconfirmed")):
             r=self.query(tab,frames=[stale,stale,stale])
-        self.assertEqual(r.json()["detail"],{"code":"search_edit_not_in_search_band",
+        self.assertEqual(r.json()["detail"],{"code":"search_repaint_unconfirmed",
                                              "action_attempted":True,"focus":"guarded_shortcut",
-                                             "query_steps":["chats_painted","search_shortcut_sent"]})
+                                             "query_steps":["chats_painted","search_shortcut_sent",
+                                                            "repaint_activated_search_field_not_observed"]})
         self.desktop.press.assert_called_once_with("ctrl+f")
+        self.native_write.assert_not_called()
 
     def test_white_repaint_does_not_leave_maximized_search_or_repeat_input(self):
-        # 목적/방법: 실제 흰 화면일 때만 동일 창의 크기 재그리기를 하고,
-        # 최종 최대화 영역에서 커서를 다시 확인해 검색어를 한 번만 입력한다.
+        # 목적/방법: 흰 화면으로 바뀌는 경우 최대화, 복원, 재최대화의
+        # 각 실제 크기와 최종 커서를 확인한 뒤 검색어를 한 번만 입력한다.
         tab=self.begin()
         stale=frame(field=STALE_EDIT)
         self.native_write.return_value=True
-        big=Shell(8,15,"fixture-process","카카오톡",400,660)
-        geo=(0,0,400,660)
-        def at_maximum(view):
-            return {**view,"_native_shell":big,"_native_geometry":geo}
+        big=replace(SHELL,width=1280,height=800)
+        geo=(0,0,1280,800)
+        transitions=[]
         def resize(auth,action=None,*,expected):
+            before=self.current[1]
             if action is None:
-                return {"state":"observed","mode":"normal","geometry":{"after":[400,640]}}
-            self.assertEqual(action,"maximize")
-            self.current[:]=[big,geo]
-            return {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}}
-        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as display, \
-             patch.object(checks.window_maximize,"repaint_shortcut") as repaint:
-            r=self.query(tab,frames=[stale,stale,stale,at_maximum(frame(kind="blank")),
-                at_maximum(self.empty),at_maximum(self.empty),at_maximum(self.exact),at_maximum(self.exact)])
+                return {"state":"observed","mode":"normal","geometry":{"after":list(before[2:])}}
+            transitions.append(action)
+            self.current[:]=[big,geo] if action=="maximize" else [SHELL,GEO]
+            return {"state":"changed","mode":"maximized" if action=="maximize" else "normal",
+                    "geometry":{"before":list(before[2:]),"after":list(self.current[1][2:])}}
+        blank=frame(kind="blank",shell=big,geo=geo)
+        fresh=frame(field=EDIT,caret=True,shell=big,geo=geo)
+        exact=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,results=[ROW],ink=True,shell=big,geo=geo)
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize):
+            r=self.query(tab,frames=[stale,stale,stale,blank,self.empty,fresh,fresh,exact,exact])
         self.assertEqual(r.json().get("state"),"query_verified",r.json())
-        self.assertEqual(r.json()["client_size"],[400,660])
+        self.assertEqual(r.json()["client_size"],[1280,800])
         self.assertEqual(r.json()["query_steps"],[
-            "chats_painted","search_shortcut_sent","repaint_maximize_requested","repaint_maximize_measured",
-            "repaint_maximized_cycle_verified","focus_ok","native_input_attempted","value_read_requested",
-            "value_read","render_verified"])
-        self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("maximize",)])
-        repaint.assert_called_once()
+            "chats_painted","search_shortcut_sent","repaint_activated_search_field_not_observed",
+            "repaint_maximize_requested","repaint_maximize_measured","repaint_maximum_blank",
+            "repaint_restore_requested","repaint_restore_measured","repaint_restored_focused",
+            "repaint_remaximize_requested","repaint_remaximize_measured","repaint_final_focused",
+            "focus_ok","native_input_attempted","value_read_requested","value_read","render_verified"])
+        self.assertEqual(transitions,["maximize","restore","maximize"])
         self.desktop.press.assert_called_once_with("ctrl+f")
         self.native_write.assert_called_once()
+
+    def _maximized_activation(self):
+        big=replace(SHELL,width=1280,height=800)
+        geo=(0,0,1280,800)
+        self.current[:]=[big,geo]
+        wide=frame(field=STALE_EDIT,shell=big,geo=geo)
+        wide["rows"].append([13,1190,32,32,32,50000,0,1,2,0,48])
+        self.desktop.screenshot_png.return_value=base64.b64decode(wide["png"])
+        self.native_write.return_value=True
+        return self.begin(wide),big,geo,wide
+
+    def test_painted_wide_search_recovers_field_after_single_magnifier_click(self):
+        # 목적/방법: 운영의 최대화+그려진 채팅 제목+y=33 가짜 Edit를
+        # 재현한다. 복원에서 커서, 재최대화에서 다시 커서를 확인하여 한 번만 입력한다.
+        tab,big,geo,wide=self._maximized_activation()
+        actions=[]
+        def resize(auth,action=None,*,expected):
+            self.assertEqual(expected.xid,big.id)
+            before=self.current[1]
+            actions.append(action)
+            if action is None:
+                return {"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}}
+            self.current[:]=[big,geo] if action=="maximize" else [SHELL,GEO]
+            return {"state":"changed","mode":"maximized" if action=="maximize" else "normal",
+                    "geometry":{"before":list(before[2:]),"after":list(self.current[1][2:])}}
+        fresh=frame(field=EDIT,caret=True,shell=big,geo=geo)
+        wide_row=[*ROW[:3],1100,*ROW[4:]]
+        exact=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,results=[wide_row],ink=True,shell=big,geo=geo)
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize),              patch.object(checks.nav,"_visual_search",return_value=True):
+            r=self.query(tab,frames=[wide,wide,wide,self.empty,fresh,fresh,exact,exact])
+        self.assertEqual(r.json().get("state"),"query_verified",r.json())
+        self.assertEqual(r.json()["client_size"],[1280,800])
+        self.assertEqual(r.json()["query_steps"][1:9],[
+            "magnifier_click_sent","repaint_activated_search_field_not_observed","repaint_initial_maximized",
+            "repaint_restore_requested","repaint_restore_measured","repaint_restored_focused",
+            "repaint_remaximize_requested","repaint_remaximize_measured"])
+        self.assertIn("repaint_final_focused",r.json()["query_steps"])
+        self.assertEqual(actions,[None,"restore","maximize"])
+        self.assertEqual([c for c in self.commands.call_args_list if c.args[:2]==("xdotool","click")],
+                         [call("xdotool","click","1",timeout=2)])
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_called_once()
+        self.snap.side_effect=[exact,exact]
+        self.assertEqual(self.post("results",tab_ticket=tab,query_ticket=r.json()["query_ticket"]).json()["state"],
+                         "results_exact")
+
+    def test_repaint_midpoint_focus_never_authorizes_input_or_reactivation(self):
+        # 목적/방법: 복원 시 정상 커서가 보여도 복귀한 최대화 화면에서는
+        # 사라지는 경우를 재현하고, 같은 요청을 재시도해도 클릭·입력이 없는지 검증한다.
+        tab,big,geo,wide=self._maximized_activation()
+        def resize(auth,action=None,*,expected):
+            before=list(self.current[1][2:])
+            if action is None:
+                return {"state":"observed","mode":"maximized","geometry":{"after":before}}
+            self.current[:]=([SHELL,GEO] if action=="restore" else [big,geo])
+            return {"state":"changed","mode":"normal" if action=="restore" else "maximized",
+                    "geometry":{"before":before,"after":list(self.current[1][2:])}}
+        request=uuid4()
+        missing=frame(shell=big,geo=geo)
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as display,              patch.object(checks.nav,"_visual_search",return_value=True):
+            r=self.query(tab,request=request,frames=[wide,missing,missing,self.empty,missing])
+            detail=r.json()["detail"]
+            self.assertEqual(detail["code"],"search_focus_missing_after_repaint")
+            self.assertTrue(detail["action_attempted"])
+            self.assertIn("repaint_restored_focused",detail["query_steps"])
+            self.assertEqual(detail["query_steps"][-1],"repaint_final_focus_missing")
+            self.assertEqual(self.query(tab,request=request,frames=[]).json()["detail"]["code"],
+                             "search_request_already_used")
+        self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("restore",),("maximize",)])
+        self.assertEqual(self.current,[big,geo])
+        self.assertEqual(sum(c.args[:2]==("xdotool","click") for c in self.commands.call_args_list),1)
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
+
+    def test_repaint_refuses_second_resize_when_restore_is_unconfirmed_or_owner_changes(self):
+        # 목적/방법: 창 복원 실패 또는 복원 직후 활성 XID/PID 교체를
+        # 모사한다. 같은 창임이 확인되지 않으면 재최대화·검색 입력 모두 금지한다.
+        for owner_changes in (False,True):
+            with self.subTest(owner_changes=owner_changes):
+                tab,big,geo,wide=self._maximized_activation()
+                self.commands.reset_mock()
+                def resize(auth,action=None,*,expected):
+                    if action is None:
+                        return {"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}}
+                    if owner_changes:
+                        self.current[:]=[replace(SHELL,pid=99),GEO]
+                        return {"state":"changed","mode":"normal","geometry":{
+                            "before":[1280,800],"after":[400,640]}}
+                    return {"state":"blocked","mode":"maximized","geometry":{
+                        "before":[1280,800],"after":[1280,800]}}
+                with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as display,                      patch.object(checks.nav,"_visual_search",return_value=True):
+                    r=self.query(tab,frames=[wide,wide,wide])
+                detail=r.json()["detail"]
+                self.assertEqual(detail["code"],"search_repaint_unconfirmed")
+                self.assertTrue(detail["action_attempted"])
+                self.assertEqual(detail["query_steps"][-1],
+                                 "repaint_window_changed" if owner_changes else "repaint_restore_unconfirmed")
+                self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("restore",)])
+                self.assertEqual(sum(c.args[:2]==("xdotool","click") for c in self.commands.call_args_list),1)
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
+
+    def test_interrupted_midpoint_observation_does_not_remaximize(self):
+        # 목적/방법: 복원 자체는 성공했지만 중간 관찰에서 잠깐 소유권이
+        # 바뀐 경우, 다시 같은 창이 보여도 같은 요청은 다음 동작을 내리지 않는다.
+        tab,big,geo,wide=self._maximized_activation()
+        def resize(auth,action=None,*,expected):
+            if action is None:
+                return {"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}}
+            self.assertEqual(action,"restore")
+            self.current[:]=[SHELL,GEO]
+            return {"state":"changed","mode":"normal","geometry":{"before":[1280,800],"after":[400,640]}}
+        with (patch.object(checks.window_maximize,"display_mode",side_effect=resize) as display,
+              patch.object(checks.nav,"_visual_search",return_value=True)):
+            r=self.query(tab,frames=[wide,wide,wide,checks.LiveSearchError("kakao_main_changed")])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_repaint_unconfirmed")
+        self.assertEqual(detail["query_steps"][-1],"repaint_restored_observation_unavailable")
+        self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("restore",)])
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
 
     def test_magnifier_preclick_refusal_only_then_one_shortcut(self):
         # 목적/방법: 현재 돋보기 위치에서 마우스 소속 확인이 막힌 경우에만 검색 단축키 하나로 대체한다.

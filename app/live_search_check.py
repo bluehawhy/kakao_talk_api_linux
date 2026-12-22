@@ -52,13 +52,6 @@ def _search_edits(data):
     return [r for r in nav._search_edits(data) if 58<=r[2]<=125 and 12<=r[4]<=48]
 
 
-def _title_overlap_edit(data):
-    rail=nav._layout(data)[2]
-    edits=[r for r in data["rows"] if r[5]==50004 and r[7] and r[1]>=rail and
-           26<=r[2]<58 and 12<=r[4]<=32 and r[3]>=90]
-    return len(edits)==1 and not _search_edits(data) and nav._keyboard_search_edit(data) is None
-
-
 def _same_field(a,b):
     return a[1:6]==b[1:6]
 
@@ -267,43 +260,25 @@ class LiveSearchCheck:
         return fresh,after,self._snapshot(fresh,after,authorize,query)
 
     def _query_repaint(self,shell,geo,authorize,query,steps):
-        # Paint-only recovery after one search activation. No toggle, focus
-        # click, selection or text is replayed during the resize/readback.
-        expected=window_maximize.Window(*self._tab_identity(shell))
-        reason="search_repaint_unconfirmed"
-        self._guard(shell,geo,authorize)
-        try:
-            initial=window_maximize.display_mode(authorize,expected=expected)
-        except (NamedChatError,DesktopError,OSError,ValueError) as exc:
-            raise LiveSearchError(reason) from exc
-        if initial.get("state")!="observed" or initial.get("geometry",{}).get("after")!=list(geo[2:]):
-            raise LiveSearchError(reason)
-        if initial.get("mode")=="normal":
-            steps.append("repaint_maximize_requested")
-            shell,geo,frame=self._measured_resize(shell,geo,authorize,"maximize",reason,query=query)
-            steps.append("repaint_maximize_measured")
-        elif initial.get("mode")=="maximized":
-            steps.append("repaint_keep_maximized")
-            frame=self._snapshot(shell,geo,authorize,query)
-        else:
-            raise LiveSearchError(reason)
-
-        if self._view(frame)=="blank":
-            # Only a proved white surface permits the same-window shortcut
-            # cycle. Its native checks prove return to the original size.
-            expected=window_maximize.Window(*self._tab_identity(shell))
+        def field_state(frame):
+            view=self._view(frame)
+            if view!="chats":
+                if view in {"blank","friends"}:
+                    return "blank" if view=="blank" else "different_view"
+                return ("caret_view_unconfirmed" if nav._keyboard_search_edit(frame) is not None
+                        else "view_unconfirmed")
             try:
-                self._guard(shell,geo,authorize)
-                window_maximize.repaint_shortcut(authorize,expected)
-                self._guard(shell,geo,authorize)
-            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
-                raise LiveSearchError(reason) from exc
-            steps.append("repaint_maximized_cycle_verified")
-            frame=self._snapshot(shell,geo,authorize,query)
-        if self._view(frame)!="chats":
-            raise LiveSearchError(reason)
-        self._focus(frame)
-        return shell,geo,frame
+                self._focus(frame)
+            except LiveSearchError:
+                return "focus_missing"
+            return "focused"
+
+        try:
+            return nav.recover_activated_search(
+                shell,geo,authorize,lambda fresh,size:self._snapshot(fresh,size,authorize,query),
+                field_state,steps.append)
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            raise LiveSearchError("search_repaint_unconfirmed") from exc
 
     def _tab(self,session,authorize):
         attempted=False
@@ -451,7 +426,10 @@ class LiveSearchCheck:
                 for delay in (.45,.36):
                     time.sleep(delay)
                     before=self._snapshot(shell,geo,authorize,query)
-                    if self._view(before)!="chats":
+                    after_view=self._view(before)
+                    if after_view=="blank":
+                        continue  # A pending repaint is not evidence to type.
+                    if after_view!="chats":
                         raise LiveSearchError("chat_view_unconfirmed")
                     try:
                         edit=self._focus(before,edits[0] if edits else None)
@@ -459,22 +437,17 @@ class LiveSearchCheck:
                     except LiveSearchError:
                         pass
                 else:
-                    if _title_overlap_edit(before):
-                        try:
-                            shell,geo,before=self._query_repaint(shell,geo,authorize,query,steps)
-                        except LiveSearchError as exc:
-                            if exc.reason!="search_repaint_unconfirmed":
-                                raise
-                            if len(steps)>1 and steps[-1].startswith("repaint_"):
-                                raise
-                            raise LiveSearchError("search_edit_not_in_search_band") from exc
-                        # Both the ongoing query proof and subsequent read-only
-                        # result verification must target the measured new size.
+                    activated=focus_method in {"owned_magnifier","guarded_shortcut"}
+                    if activated and (after_view=="blank" or nav.search_activation_needs_redraw(before)):
+                        steps.append("repaint_activated_search_field_not_observed")
+                        shell,geo,before,field_state=self._query_repaint(shell,geo,authorize,query,steps)
+                        # Old tab/result proofs cannot be reused at old bounds.
                         book.shell,book.geometry=shell,geo
-                        try:
-                            edit=self._focus(before)
-                        except LiveSearchError as exc:
-                            raise LiveSearchError("search_focus_missing_after_repaint") from exc
+                        if field_state in {"blank","different_view","view_unconfirmed","caret_view_unconfirmed"}:
+                            raise LiveSearchError("search_view_unconfirmed_after_repaint")
+                        if field_state!="focused":
+                            raise LiveSearchError("search_focus_missing_after_repaint")
+                        edit=self._focus(before)
                     elif _search_edits(before):
                         raise LiveSearchError("search_focus_missing_after_activation")
                     elif any(r[5]==50004 and r[7] for r in before["rows"]):

@@ -204,6 +204,118 @@ class MainRenderRecovery:
             return None
 
 
+def search_activation_needs_redraw(data):
+    """Missing filter evidence after dispatch; a title-overlap Edit never counts."""
+    width,_,rail,_,search_top=_layout(data)
+    return (main_render_missing(data) or
+            (_keyboard_search_edit(data) is None and not any(
+                r[5]==50004 and r[7] and r[1]>=rail and 58<=r[2]<=search_top and
+                r[3]>=min(width/8,120) and 12<=r[4]<=48 for r in data["rows"])))
+
+
+def recover_activated_search(shell,geometry,authorize,observe,field_state,record):
+    """Read-only UI observations around one measured restore/re-maximize.
+
+    Only a caller with one guarded search-activation dispatch may use this
+    recovery. It sends no search controls or text. A normal observation is
+    useful diagnostically, but only the fresh maximized observation can be used.
+    """
+    expected=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
+
+    def fail(receipt):
+        record(receipt)
+        raise NavigationError("search_repaint_unconfirmed")
+
+    def current():
+        authorize()
+        try:
+            fresh=shell_identity(shell.id,focused=True)
+            identity=(fresh.id,fresh.pid,fresh.process_start,fresh.title)
+            if identity!=(shell.id,shell.pid,shell.process_start,shell.title):
+                fail("repaint_window_changed")
+            actual=_geometry(fresh)
+        except (DesktopError,OSError,ValueError) as exc:
+            if isinstance(exc,NavigationError):
+                raise
+            record("repaint_window_unconfirmed")
+            raise NavigationError("search_repaint_unconfirmed") from exc
+        if tuple(actual[2:])!=(fresh.width,fresh.height):
+            fail("repaint_window_changed")
+        return fresh,actual
+
+    def guard(geo):
+        if current()[1]!=geo:
+            fail("repaint_window_changed")
+
+    def size(action,previous,stage):
+        guard(previous)
+        record(f"repaint_{stage}_requested")
+        try:
+            receipt=window_maximize.display_mode(authorize,action,expected=expected)
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            record(f"repaint_{stage}_unconfirmed")
+            raise NavigationError("search_repaint_unconfirmed") from exc
+        target_mode="normal" if action=="restore" else "maximized"
+        measured=receipt.get("geometry",{})
+        fresh,after=current()
+        if (receipt.get("state")!="changed" or receipt.get("mode")!=target_mode or
+                measured.get("before")!=list(previous[2:]) or measured.get("after")!=list(after[2:]) or
+                previous[2:]==after[2:]):
+            fail(f"repaint_{stage}_unconfirmed")
+        record(f"repaint_{stage}_measured")
+        time.sleep(.28)
+        guard(after)
+        return fresh,after
+
+    def read(fresh,geo):
+        guard(geo)
+        frame=observe(fresh,geo)
+        guard(geo)
+        return frame,field_state(frame)
+
+    guard(geometry)
+    try:
+        initial=window_maximize.display_mode(authorize,expected=expected)
+    except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+        record("repaint_initial_mode_unconfirmed")
+        raise NavigationError("search_repaint_unconfirmed") from exc
+    guard(geometry)
+    if (initial.get("state")!="observed" or
+            initial.get("geometry",{}).get("after")!=list(geometry[2:]) or
+            initial.get("mode") not in {"normal","maximized"}):
+        fail("repaint_initial_mode_unconfirmed")
+
+    if initial["mode"]=="normal":
+        fresh,maximum=size("maximize",geometry,"maximize")
+        frame,state=read(fresh,maximum)
+        record("repaint_maximum_"+state)
+        if (state in {"focused","owned_unfocused","different_view","view_unconfirmed",
+                      "caret_view_unconfirmed"} or not search_activation_needs_redraw(frame)):
+            return fresh,maximum,frame,state
+    else:
+        maximum=geometry
+        record("repaint_initial_maximized")
+
+    restored,normal=size("restore",maximum,"restore")
+    try:
+        _,mid_state=read(restored,normal)
+    except (DesktopError,NamedChatError,OSError,ValueError):
+        # A lost intermediate owner/geometry might appear to recover before
+        # a second check. Don't issue another resize after inconclusive proof.
+        record("repaint_restored_observation_unavailable")
+        raise
+    record("repaint_restored_"+mid_state)
+
+    fresh,after=size("maximize",normal,"remaximize")
+    if after!=maximum:
+        fail("repaint_final_geometry_changed")
+    if mid_state=="different_view":
+        fail("repaint_context_changed")
+    frame,state=read(fresh,after)
+    record("repaint_final_"+state)
+    return fresh,after,frame,state
+
+
 def _refresh_logical_chat(data,shell,authorize,control,*,observer=None,trace=None,recovery=None):
     # Only the public rendered Chats heading can resolve UIA/pixel mismatch.
     def rendered(snapshot,stage):
@@ -247,7 +359,9 @@ def _search_edits(data):
     # Chats heading. Do not paste into an Edit overlaying the title, even
     # when its HWND hit root and process are correct.
     headings=_header_rows(data)
-    bottom=max((r[2]+r[4] for r in headings),default=25)
+    # Even when only the public image proves Chats, a y~=33 title
+    # overlap is not the room-list filter and must never receive input.
+    bottom=max(58,max((r[2]+r[4] for r in headings),default=0))
     return [r for r in data["rows"] if r[5]==50004 and r[7] and _hit(r) and r[1]>=rail
             and bottom<=r[2]<=search_top and r[4]<=max(100,min(130,height*.16)) and r[3]>=min(width/8,120)]
 

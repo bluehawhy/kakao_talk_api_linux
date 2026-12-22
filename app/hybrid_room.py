@@ -977,6 +977,7 @@ class HybridRoom:
             return None if strict else nav._keyboard_search_edit(frame)
 
         with phase(Phase.FIND_SEARCH_FIELD):
+            search_activated=False
             # Unlike a message composer, search text is a disposable filter.
             # The exact owned UIA Edit is sufficient to replace the old query.
             # No OCR of a pale placeholder is required. Never do this in a room.
@@ -1000,31 +1001,64 @@ class HybridRoom:
                         print("KAKAO_HYBRID search_shortcut toolbar_unverified",flush=True)
                     else:
                         self._click_main(shell,data,button,authorize,on_dispatch=on_dispatch)
+                search_activated=True
                 time.sleep(.45)
                 data=snapshot()
-            data=require_rendered_client(data)
-            owned=nav._search_edit(data)
-            keyboard=keyboard_edit(data)
-            if not strict and recover_query_paint and not owned and keyboard is None:
-                # Wine may open an Edit in the toolbar instead of the list
-                # filter or expose an unowned stale Edit. Do not type into it.
-                # First allow the existing search action to finish; then try
-                # the same main window at its alternate verified size.
+            recovery_allowed=search_activated and recover_query_paint and not strict
+            if not recovery_allowed:
+                data=require_rendered_client(data)
+            blank=nav.main_render_missing(data)
+            owned=not blank and nav._search_edit(data)
+            keyboard=keyboard_edit(data) if not blank else None
+            if recovery_allowed and not owned and keyboard is None:
+                # The public heading can stay painted while the activated
+                # search filter never appears. Do not accept the y~=33 title
+                # overlap, replay activation, or go on from a narrow frame.
                 time.sleep(.35)
                 data=snapshot()
                 self._guard_shell(shell,data)
                 data,rendered=verify_chat_view(data,allow_recovery=False)
-                self._guard_shell(shell,data)
+                before=self._guard_shell(shell,data)
                 owned=rendered and nav._search_edit(data)
                 keyboard=keyboard_edit(data) if rendered else None
-                if not room_reflow_used and not owned and keyboard is None and nav._header(data):
+                if (not owned and keyboard is None and (rendered or nav.main_render_missing(data)) and
+                        nav.search_activation_needs_redraw(data)):
                     nav.record_chat_tab(tab_trace,"search_edit_before_resize",data)
-                    data=recover_returned_main("search_edit_unverified",explicit_preparation=True)
-                    data,rendered=verify_chat_view(data,allow_recovery=False)
-                    self._guard_shell(shell,data)
+                    recovery.used=True  # no second resize cycle in this request
+                    def observe_search(fresh,size):
+                        frame=snapshot()
+                        if self._guard_shell(fresh,frame)!=size:
+                            _reject("hybrid_window_geometry_changed")
+                        return frame
+                    def field_state(frame):
+                        if nav.main_render_missing(frame):
+                            return "blank"
+                        caret=keyboard_edit(frame)
+                        if not nav._header(frame) or not (
+                                frame.get("_verified_visual_chat") is True or
+                                nav.visually_chat(frame,structural=True)):
+                            x,y,_,_=frame["bounds"]
+                            heading=AutoSelfRoom.header(Frame(_image(frame),x,y))
+                            if heading and heading[0]=="친구":
+                                return "different_view"
+                            return "caret_view_unconfirmed" if caret is not None else "view_unconfirmed"
+                        edits=nav._search_edits(frame)
+                        if len(edits)>1 or (edits and caret is not None and edits[0][1:6]!=caret[1:6]):
+                            return "focus_missing"
+                        if caret is not None:
+                            return "focused"
+                        return "owned_unfocused" if len(edits)==1 else "focus_missing"
+                    def receipt(code):
+                        print("KAKAO_HYBRID search_activation_repaint",code,flush=True)
+                    try:
+                        shell,_,data,state=nav.recover_activated_search(
+                            shell,before,authorize,observe_search,field_state,receipt)
+                    except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                        log_tab_failure("search_edit_resize_unconfirmed")
+                        raise NamedChatError("hybrid_search_field_unverified",409) from exc
                     nav.record_chat_tab(tab_trace,"search_edit_after_resize",data)
-                    owned=rendered and nav._search_edit(data)
-                    keyboard=keyboard_edit(data) if rendered else None
+                    owned=state in {"focused","owned_unfocused"} and nav._search_edit(data)
+                    keyboard=keyboard_edit(data) if state=="focused" else None
                     print("KAKAO_HYBRID search_edit_resize_verified",bool(owned or keyboard is not None),flush=True)
             if not nav._header(data) or (not owned and keyboard is None):
                 print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)

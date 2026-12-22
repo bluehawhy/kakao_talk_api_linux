@@ -792,22 +792,92 @@ class HybridRoomTests(unittest.TestCase):
         new={"bounds":[0,0,1280,800],"rows":[header,edit]}
         focused={**new,"_native_search_caret":[16,160,97,1,19]}
         typed={**focused,"rows":[header,[*edit[:-1],48|1024|16384]]}
+        active=[shell]
+        def resize(auth,action=None,*,expected):
+            if action is None:
+                return {"state":"observed","mode":"normal","geometry":{"after":[400,640]}}
+            self.assertEqual(action,"maximize")
+            active[0]=fresh
+            return {"state":"changed","mode":"maximized",
+                    "geometry":{"before":[400,640],"after":[1280,800]}}
         with patch.object(room,"_observe",side_effect=[initial,failed,failed,new,focused,focused,typed,typed]), \
              patch.object(room,"_guard_shell",side_effect=lambda sh,*a:(0,0,sh.width,sh.height)), \
              patch.object(room,"_click_main") as click, \
              patch.object(h.nav,"visually_chat",return_value=True), \
-             patch.object(h.window_maximize,"display_mode",return_value={"state":"changed","mode":"maximized",
-                 "geometry":{"before":[400,640],"after":[1280,800]}}) as resize, \
-             patch.object(h,"shell_identity",return_value=fresh), \
-             patch.object(h,"_geometry",return_value=(0,0,1280,800)), \
+             patch.object(h.window_maximize,"display_mode",side_effect=resize) as display, \
+             patch.object(h.nav,"shell_identity",side_effect=lambda *a,**k:active[0]), \
+             patch.object(h.nav,"_geometry",side_effect=lambda sh:(0,0,sh.width,sh.height)), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
              patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
             _,_,verified=room._prepare_search_once(shell,"합성방",authorize=Mock(),recover_query_paint=True)
         self.assertTrue(verified)
-        resize.assert_called_once()
-        self.assertEqual(resize.call_args.args[1],"maximize")
+        self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("maximize",)])
         self.assertEqual([c.args[2] for c in click.call_args_list],[button,edit])
         native.shortcut.assert_not_called()
+
+    def test_wide_shortcut_repaints_painted_missing_field_before_one_query(self):
+        # 목적/방법: 최대화된 동일 창에서 Ctrl+F 1회 후 필터가 그려지지
+        # 않는 상황을 만들고, 복원·재최대화 뒤에만 검색어를 입력한다.
+        wide=Shell(10,20,"5","카카오톡",1280,800)
+        narrow=Shell(10,20,"5","카카오톡",400,640)
+        active=[wide]
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        geometry=lambda sh:(0,0,sh.width,sh.height)
+        header=[11,88,36,50,25,50019,0,1,1,0,48]
+        stale=[16,102,33,219,19,50004,0,1,0,0,48]
+        edit=[16,124,95,220,25,50004,1,1,0,0,48|512]
+        cached={"bounds":list(geometry(wide)),"rows":[header,stale]}
+        restored={"bounds":list(geometry(narrow)),"rows":[header,edit],
+                  "_native_search_caret":[16,160,97,1,19]}
+        current={**restored,"bounds":list(geometry(wide))}
+        typed={**current,"rows":[header,[*edit[:-1],48|1024|16384]]}
+        readings=[cached,cached,cached,restored,current,current,current,current,typed,typed]
+        def resize(auth,action=None,*,expected):
+            self.assertEqual((expected.xid,expected.pid),(wide.id,wide.pid))
+            before=list(geometry(active[0])[2:])
+            if action is None:
+                return {"state":"observed","mode":"maximized","geometry":{"after":before}}
+            active[0]=narrow if action=="restore" else wide
+            return {"state":"changed","mode":"normal" if action=="restore" else "maximized",
+                    "geometry":{"before":before,"after":list(geometry(active[0])[2:])}}
+        with patch.object(h,"_main_shell",return_value=wide), \
+             patch.object(h,"current_focus",return_value=None), \
+             patch.object(room,"_guard_shell",side_effect=lambda sh,*a:geometry(sh)), \
+             patch.object(room,"_observe",side_effect=readings), \
+             patch.object(room,"_click_main") as click, \
+             patch.object(h.nav,"visually_chat",return_value=True), \
+             patch.object(h.nav,"shell_identity",side_effect=lambda *a,**k:active[0]), \
+             patch.object(h.nav,"_geometry",side_effect=geometry), \
+             patch.object(h.window_maximize,"display_mode",side_effect=resize) as display, \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+             patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+            final,frame,verified=room.prepare_search("합성방",authorize=Mock(),recover_query_paint=True)
+        self.assertEqual(final,wide)
+        self.assertIs(frame,typed)
+        self.assertTrue(verified)
+        self.assertEqual(active,[wide])
+        self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("restore",),("maximize",)])
+        room.native.shortcut.assert_called_once_with(wide)
+        self.assertEqual([c.args[0] for c in room.desktop.press.call_args_list],["ctrl+a","ctrl+v"])
+        click.assert_not_called()
+
+    def test_strict_search_neither_repaints_painted_missing_field_nor_uses_ocr(self):
+        # 목적/방법: 제목에 겹치는 가짜 요소를 주고, 엄격 모드에서는
+        # 복구·OCR·좌표 클릭·검색어 입력 없이 중단하는지 검증한다.
+        shell=Shell(10,20,"5","카카오톡",1280,800)
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        frame={"bounds":[0,0,1280,800],"rows":[[11,88,36,50,25,50019,0,1,1,0,48],
+                                               [16,102,33,219,19,50004,0,1,0,0,48]]}
+        with patch.object(room,"_guard_shell"),patch.object(room,"_observe",return_value=frame), \
+             patch.object(h.nav,"recover_activated_search") as recover, \
+             patch.object(h.nav,"visually_chat") as ocr,patch.object(h.time,"sleep"):
+            with self.assertRaisesRegex(NamedChatError,"strict_uia_search_unverified"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock(),strict=True,recover_query_paint=True)
+        room.native.shortcut.assert_called_once_with(shell)
+        room.desktop.press.assert_not_called()
+        room.desktop.click.assert_not_called()
+        recover.assert_not_called()
+        ocr.assert_not_called()
 
     def test_narrow_main_recovers_stale_nonwhite_surface_before_search(self):
         # 목적/방법: 방에서 복귀했든 처음부터 메인에 있었든 같은 카카오
