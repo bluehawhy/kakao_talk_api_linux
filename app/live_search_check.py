@@ -21,6 +21,10 @@ from app.named_chat import NamedChatError
 
 
 _OPTIONAL_COPY_CUTOFF=22.0  # seconds; leave headroom below the 30s gateway read timeout
+_CLIPBOARD_GATEWAY_CUTOFF=24.0
+_CLIPBOARD_OPEN_FIELD_TIMEOUT=13.0
+_CLIPBOARD_ACTIVATED_FIELD_TIMEOUT=7.0
+_CLIPBOARD_MINIMUM_BUDGET=2.0
 
 
 _CLIPBOARD_PROGRESS=frozenset((
@@ -30,7 +34,14 @@ _CLIPBOARD_PROGRESS=frozenset((
     b"verify_owner",b"verify_unicode",b"verify_close",b"guard_select",b"dispatch_select",
     b"verify_after_select",b"guard_paste",b"dispatch_paste",b"focus_after_paste",b"cleanup_open",
     b"cleanup_empty",b"cleanup_close",b"destroy_owner",b"finish_com",
-))
+    b"preflight_foreground",b"preflight_uia_composer_hit",b"preflight_enabled",
+    b"preflight_password",b"preflight_win32_focus_hit",b"preflight_modifier",
+)) | frozenset(
+    b"guard_"+action+b"_"+check
+    for action in (b"select",b"paste")
+    for check in (b"foreground",b"uia_geometry",b"enabled",b"password",
+                  b"clipboard_owner",b"win32_focus_hit",b"modifier")
+)
 
 
 def _clipboard_progress_line(line):
@@ -420,7 +431,7 @@ class LiveSearchCheck:
         left,top,w,h=edit[1:5]
         return ",".join(map(str,(x+left,y+top,x+left+w,y+top+h)))
 
-    def _native_clipboard(self,shell,geo,data,edit,query,authorize):
+    def _native_clipboard(self,shell,geo,data,edit,query,authorize,*,timeout):
         # X11 foreground/keyboard window and geometry must still match the
         # freshly checked owned Edit; Wine independently proves Win32 focus.
         self._guard(shell,geo,authorize)
@@ -428,7 +439,8 @@ class LiveSearchCheck:
         try:
             proc=subprocess.run(
                 ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard",query,rect],
-                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=7,check=False)
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                timeout=timeout,check=False)
         except subprocess.TimeoutExpired as exc:
             error=LiveSearchError("native_search_clipboard_unconfirmed",True)
             error.clipboard_progress=_clipboard_last_progress(exc.output)
@@ -488,10 +500,9 @@ class LiveSearchCheck:
         return {"state":"keyboard_motion_verified","evidence":evidence[receipt[2]],
                 "action_attempted":True,"focus_restored":False}
 
-    def _query(self,book,query,request,authorize):
+    def _query(self,book,query,request,authorize,*,started):
         self._claim_request(book,request)
         shell,geo=book.shell,book.geometry
-        started=time.monotonic()
         phase_ms={}
         def timing(stage):
             phase_ms[stage]=int((time.monotonic()-started)*1000)
@@ -643,8 +654,19 @@ class LiveSearchCheck:
                 # clipboard/physical keys instead of the X11 xclip bridge.
                 checked,current=owned_focus()
                 transport="native_clipboard"
+                limit=(_CLIPBOARD_OPEN_FIELD_TIMEOUT if focus_method=="native_caret" and not attempted
+                       else _CLIPBOARD_ACTIVATED_FIELD_TIMEOUT)
+                # Measure from request entry, including the desktop-lock wait.
+                # A view that already had a proven caret can allow a slower
+                # COM call. Activation/repaint never earns a longer budget.
+                remaining=min(limit,_CLIPBOARD_GATEWAY_CUTOFF-(time.monotonic()-started))
+                if remaining<_CLIPBOARD_MINIMUM_BUDGET:
+                    steps.append("native_clipboard_budget_exhausted")
+                    raise LiveSearchError("search_clipboard_budget_exhausted")
+                phase_ms["native_clipboard_budget_ms"]=int(remaining*1000)
                 try:
-                    phase,reason=self._native_clipboard(shell,geo,checked,current,query,authorize)
+                    phase,reason=self._native_clipboard(shell,geo,checked,current,query,authorize,
+                                                       timeout=remaining)
                 except LiveSearchError as exc:
                     progress=getattr(exc,"clipboard_progress",None)
                     if progress is not None:
@@ -805,6 +827,7 @@ class LiveSearchCheck:
         return {"state":"results_unconfirmed",**fields}
 
     def run(self,stage,authorization,authorize,*,tab=None,query=None,request=None,result=None,kind=None):
+        started=time.monotonic()
         authorize()
         session=hashlib.sha256(authorization.encode()).digest()
         with desktop_transaction(timeout=5):
@@ -820,7 +843,7 @@ class LiveSearchCheck:
             if not book or not secrets.compare_digest(book.session,session):
                 raise LiveSearchError("search_ticket_invalid")
             if stage=="query":
-                return self._query(book,query,request,authorize)
+                return self._query(book,query,request,authorize,started=started)
             if stage=="motion":
                 return self._motion(book,request,authorize)
             return self._results(book,result,kind,authorize)

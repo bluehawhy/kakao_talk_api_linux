@@ -368,6 +368,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 운영의 최대화+그려진 채팅 제목+y=33 가짜 Edit를
         # 재현한다. 복원에서 커서, 재최대화에서 다시 커서를 확인하여 한 번만 입력한다.
         tab,big,geo,wide=self._maximized_activation()
+        self.native_write.return_value=None
         actions=[]
         def resize(auth,action=None,*,expected):
             self.assertEqual(expected.xid,big.id)
@@ -382,7 +383,7 @@ class LiveSearchTests(TestCase):
         wide_row=[*ROW[:3],1100,*ROW[4:]]
         exact=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,results=[wide_row],ink=True,shell=big,geo=geo)
         with patch.object(checks.window_maximize,"display_mode",side_effect=resize),              patch.object(checks.nav,"_visual_search",return_value=True):
-            r=self.query(tab,frames=[wide,wide,wide,self.empty,fresh,fresh,exact,exact])
+            r=self.query(tab,frames=[wide,wide,wide,self.empty,fresh,fresh,fresh,exact,exact])
         self.assertEqual(r.json().get("state"),"query_verified",r.json())
         self.assertEqual(r.json()["client_size"],[1280,800])
         self.assertEqual(r.json()["query_steps"][1:9],[
@@ -395,6 +396,8 @@ class LiveSearchTests(TestCase):
                          [call("xdotool","click","1",timeout=2)])
         self.desktop.press.assert_not_called()
         self.native_write.assert_called_once()
+        self.native_paste.assert_called_once()
+        self.assertEqual(self.native_paste.call_args.kwargs["timeout"],7.0)
         self.snap.side_effect=[exact,exact]
         self.assertEqual(self.post("results",tab_ticket=tab,query_ticket=r.json()["query_ticket"]).json()["state"],
                          "results_exact")
@@ -670,7 +673,7 @@ class LiveSearchTests(TestCase):
         command.assert_called_once_with(
             ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard","합성검색","122,83,286,102"],
             stdin=checks.subprocess.DEVNULL,stdout=checks.subprocess.PIPE,
-            stderr=checks.subprocess.DEVNULL,timeout=7,check=False)
+            stderr=checks.subprocess.DEVNULL,timeout=13.0,check=False)
         self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
         self.desktop.press.assert_not_called()
 
@@ -680,14 +683,14 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
             self.worker,*args,**kw)
-        raw=(b"search_clip_step publish_open\nsearch_clip_step publish_empty\n"
-             b"some-private-data\nsearch_clip_step wrong-tag\nsearch_clip_step publish_unicode")
-        exp=checks.subprocess.TimeoutExpired("hidden-command-arg",7,output=raw)
+        raw=(b"search_clip_step publish_open\nsearch_clip_step guard_select_uia_geometry\n"
+             b"some-private-data\nsearch_clip_step wrong-tag\nsearch_clip_step guard_select_enabled")
+        exp=checks.subprocess.TimeoutExpired("hidden-command-arg",13,output=raw)
         with patch.object(checks.subprocess,"run",side_effect=exp) as command:
             r=self.query(tab,frames=[self.empty]*3)
         detail=r.json()["detail"]
         self.assertEqual(detail["code"],"native_search_clipboard_unconfirmed")
-        self.assertEqual(detail["query_steps"][-1],"native_clipboard_timeout_publish_empty")
+        self.assertEqual(detail["query_steps"][-1],"native_clipboard_timeout_guard_select_uia_geometry")
         self.assertNotIn("private",r.text)
         self.assertNotIn("hidden-command",r.text)
         self.assertTrue(detail["action_attempted"])
@@ -709,6 +712,21 @@ class LiveSearchTests(TestCase):
         self.assertEqual(r.json()["detail"]["code"],"search_input_not_rendered")
         self.assertIn("native_clipboard_attempted_paste_sent",r.json()["detail"]["query_steps"])
         self.assertNotIn("query_ticket",r.json())
+        self.desktop.press.assert_not_called()
+
+    def test_late_native_clipboard_never_starts_or_retries_input(self):
+        # 목적/방법: 게이트웨이 마감 직전으로 예산을 강제하고,
+        # 네이티브가 입력 전 거절했어도 예산 미달에 키를 보내지 않는지 확인한다.
+        tab=self.begin()
+        request=uuid4()
+        with patch.object(checks,"_CLIPBOARD_GATEWAY_CUTOFF",1.0):
+            r=self.query(tab,request,frames=[self.empty]*3)
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_clipboard_budget_exhausted")
+        self.assertEqual(detail["query_steps"][-1],"native_clipboard_budget_exhausted")
+        self.assertFalse(detail["action_attempted"])
+        self.assertEqual(self.query(tab,request,frames=[]).json()["detail"]["code"],"search_request_already_used")
+        self.native_paste.assert_not_called()
         self.desktop.press.assert_not_called()
 
     def test_late_copy_readback_never_starts_keyboard_dispatch(self):
