@@ -8,7 +8,8 @@ import time
 
 from PIL import Image, ImageOps
 
-from app.hybrid_room import _image, _isolated_title_line, _result_hit, candidate_result_rows
+from app.hybrid_room import (_image, _isolated_title_line, _result_hit, _title_left_after_avatar,
+                             candidate_result_rows, title_rect)
 from app.wine_list_previews import _ocr
 
 _CHANNELS=("raw_uia","control_view","msaa","win32")
@@ -34,9 +35,13 @@ def _tight_title(image,row):
     # child. Inspect only a conservative first-line band after the avatar,
     # well before time/counts. Do not OCR a band touching any crop edge.
     x,y,w,h=row[1:5]
-    left=x+max(46,int(h*.82))
-    right=min(x+w-max(55,w//6),left+320)
-    top,bottom=y+4,y+min(30,int(h*.46))
+    legacy,top,far_right,_=title_rect(row)
+    separated=_title_left_after_avatar(image,row,legacy,top,y+int(h*.58))
+    # Preserve any independently observed avatar/title separator. The
+    # original wider strip may still be rejected because of time text.
+    left=separated if separated is not None else x+max(46,int(h*.82))
+    right=min(far_right,left+320)
+    bottom=y+min(30,int(h*.46))
     if not 0<=left<right<=image.width or not 0<=top<bottom<=image.height:
         return None,reason
     part=ImageOps.grayscale(image.crop((left,top,right,bottom)))

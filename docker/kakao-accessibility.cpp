@@ -3166,7 +3166,9 @@ int wmain(int argc,wchar_t **argv) {
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode||result_title_mode||main_search_focus||direct_open_mode||clip_mode)!=(argc==4)) return 30;
+    const bool accepts_extra=message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+                             result_title_mode||main_search_focus||direct_open_mode||clip_mode;
+    if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     if(result_title_mode && (wcslen(argv[3])!=32 || wcsspn(argv[3],L"0123456789abcdef")!=32)) return 30;
     const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
@@ -3209,7 +3211,8 @@ int wmain(int argc,wchar_t **argv) {
         if(search_clipboard_mode) search_clip_step("acquire_uia_root");
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
-            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus||direct_open_mode)?argv[3]:nullptr);
+            // Dispatch with the same arity rule already proved above.
+            result=act(c,mode,argv[2],accepts_extra?argv[3]:nullptr);
         }
     }
     if(search_clipboard_mode) search_clip_step("finish_com");

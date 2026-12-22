@@ -578,7 +578,17 @@ class LiveSearchCheck:
             field=self._owned_search_focus(data,expected)
             return data,field
         except (DesktopError,OSError,ValueError) as exc:
-            reason=exc.reason if isinstance(exc,LiveSearchError) else "server_keyboard_observation_failed"
+            if isinstance(exc,LiveSearchError):
+                reason=exc.reason
+            elif title_key is not None and isinstance(exc,ValueError):
+                reason="search_title_receipt_invalid"
+            elif title_key is not None and isinstance(exc,DesktopCommandError):
+                reason="search_title_native_probe_unconfirmed"
+            elif title_key is not None and str(exc) in {"accessibility_frame_changed",
+                    "accessibility_window_changed","accessibility_geometry_mismatch"}:
+                reason=str(exc)
+            else:
+                reason="server_keyboard_observation_failed"
             raise LiveSearchError(reason,attempted) from exc
 
     def _ready_x11_key(self,shell,geo,rect,authorize,*,owner=None,require_verified_edit=False):

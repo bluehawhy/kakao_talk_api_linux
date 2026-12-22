@@ -795,6 +795,41 @@ class LiveSearchTests(TestCase):
         self.native_write.assert_not_called()
         self.assertEqual(self.post("title_scan",tab_ticket=tab,query="합성",request_id=str(uuid4())).status_code,422)
 
+    def test_native_title_cli_receives_validated_extra_argument_and_returns_required_schema(self):
+        # 목적/방법: 운영에서 검증한 CLI 4번째 인자가 호출부에서 누락된
+        # 회귀가 반복되지 않도록 arity와 dispatch가 같은 조건을 쓰는지 확인한다.
+        import json
+        from pathlib import Path
+        from app import accessibility_overlay as overlay
+        cpp=(Path(__file__).resolve().parents[1]/"docker"/"kakao-accessibility.cpp").read_text()
+        self.assertIn("result_title_mode||main_search_focus||direct_open_mode||clip_mode;",cpp)
+        self.assertIn("if(accepts_extra!=(argc==4)) return 30;",cpp)
+        self.assertIn("act(c,mode,argv[2],accepts_extra?argv[3]:nullptr)",cpp)
+        def native(*argv,**_):
+            if argv[:2]==("xdotool","getactivewindow"):
+                return b"8"
+            self.assertEqual(argv[2:],("inspect_result_titles","a","3"*32))
+            data={k:self.empty[k] for k in ("bounds","total","rows")}
+            return json.dumps({**data,"result_title_scope":False,"result_title_evidence":[]}).encode()
+        self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
+        with (patch.object(overlay,"shell_identity",return_value=SHELL),
+              patch.object(overlay,"_geometry",return_value=GEO),
+              patch.object(overlay,"_run",side_effect=native)):
+            data=overlay.inspect(lambda:None,self.desktop,target_name="a",native_context=True,result_title_key="3"*32)
+        self.assertEqual(data["_result_title_evidence"],[])
+        self.assertFalse(data["_result_title_scope"])
+        self.assertNotIn("result_title_evidence",data)
+
+    def test_visible_title_invalid_receipt_does_not_hide_the_probe_failure_or_type(self):
+        # 목적/방법: 잘못된 네이티브 제목 메타데이터를 받은 경우 안전하게
+        # 종료하고 일반 포커스 오류 대신 원인 분류를 익명으로 제공한다.
+        tab=self.begin(self.empty)
+        self.snap.side_effect=ValueError("malformed receipt")
+        r=self.post("title_scan",tab_ticket=tab,query="a")
+        self.assertEqual(r.json()["detail"],{"code":"search_title_receipt_invalid","action_attempted":False})
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
+
     def test_visible_title_scan_two_scoped_ocr_reads_cannot_promote_prefix_or_leak(self):
         # 목적/방법: 제목 영역에 국한된 서로 다른 두 OCR이 일치하더라도
         # 전체 문자열만 비교하고, 접두어·이름 원문은 API 결과에 포함하지 않는다.
@@ -861,6 +896,24 @@ class LiveSearchTests(TestCase):
         payload["rows"][-1][10]&=~524288
         with self.assertRaises(ValueError):
             ui.parse(raw(),result_titles=True)
+
+    def test_title_crop_keeps_verified_avatar_gap_and_excludes_timestamp(self):
+        # 목적/방법: 와인형 긴 채팅행에 왼쪽 아바타, 실제 제목 선, 오른쪽
+        # 시각 및 아래 미리보기를 그린다. 읽기 범위가 제목만 남기는지 확인한다.
+        e=checks.search_result_evidence
+        im=Image.new("RGB",(1280,800),"white")
+        draw=ImageDraw.Draw(im)
+        draw.ellipse((79,123,124,168),fill=(68,96,148))
+        draw.rectangle((145,126,198,140),fill="black")
+        draw.rectangle((155,130,173,134),fill="white")
+        draw.rectangle((1170,128,1212,142),fill="black")
+        draw.rectangle((145,151,226,165),fill="gray")
+        row=[1,68,114,1200,68,50007,1,1,5,0,8240]
+        crop,reason=e._tight_title(im,row)
+        self.assertIsNone(reason)
+        self.assertEqual(crop.size,(58,17))
+        self.assertEqual(crop.getpixel((0,0)),255)
+        self.assertGreater(sum(crop.histogram()[:10]),20)
 
     def test_verified_provider_titles_can_prove_row_subset_without_reading_rendered_value(self):
         # 목적/방법: 같은 요청 안의 안전한 제목 증거로 빠진 행을
