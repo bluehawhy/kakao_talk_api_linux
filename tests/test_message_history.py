@@ -162,8 +162,20 @@ class ReaderTests(unittest.TestCase):
              patch.object(h,"_run") as run,patch("builtins.print") as log:
             h._position_history_wheel((2,83,398,515),42,Mock())
         run.assert_called_once_with("xdotool","mousemove","101","299",timeout=1)
-        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_verified",2,3,
+        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_verified",2,9,
             "position_rejected",0,"owner_rejected",1,flush=True)
+
+    def test_wheel_searches_above_a_fully_covered_middle_band(self):
+        # 목적/방법: 중앙 가로 3점이 모두 가려져도 상단 가로 지점의 소유권을 별도로 확인.
+        point=[(200,299)]
+        def move(*args,**kwargs):
+            point[0]=tuple(map(int,args[2:]))
+        def pointer():
+            return point[0],(1,42) if point[0][1]<299 else (1,99)
+        with patch.object(h,"_run",side_effect=move),patch.object(h,"_pointer_path",side_effect=pointer), \
+             patch.object(h.time,"sleep"):
+            h._position_history_wheel((2,83,398,515),42,Mock())
+        self.assertEqual(point[0],(200,191))
 
     def test_history_all_wheel_targets_unowned_never_scrolls_or_decodes(self):
         # 목적/방법: 모든 지점이 다른 창에 속하면 실제 Reader 경로에서
@@ -189,8 +201,8 @@ class ReaderTests(unittest.TestCase):
                 h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus)
         desktop.scroll.assert_not_called()
         decode.assert_not_called()
-        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_unverified",3,
-            "position_rejected",0,"owner_rejected",3,flush=True)
+        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_unverified",9,
+            "position_rejected",0,"owner_rejected",9,flush=True)
 
     def test_covered_history_raises_only_same_window_and_rechecks_pointer(self):
         # 목적/방법: 첫 스크롤 전 포인터 경로가 다른 창이면 정확한 활성 창만 앞으로

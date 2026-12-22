@@ -438,11 +438,12 @@ def visual_history_region(geometry,first,second):
 def _position_history_wheel(rect, room_window, guard):
     """Settle the pointer at an exact, verified X11 room point before scrolling."""
     left,top,right,bottom=rect
-    y=(top+bottom)//2
-    # Try the middle first, then two interior points if an X11 overlay owns
-    # that center. Only mouse movement occurs during these bounded probes.
-    points=tuple(dict.fromkeys(((left+(right-left)//2,y),
-        (left+(right-left)//4,y),(left+3*(right-left)//4,y))))
+    # Search a 3×3 grid: a popup or another window can cover an entire
+    # horizontal band. The exact room XID must still own the chosen point,
+    # both before and after the geometry/focus guard. No click occurs.
+    xs=(left+(right-left)//2,left+(right-left)//4,left+3*(right-left)//4)
+    ys=(top+(bottom-top)//2,top+(bottom-top)//4,top+3*(bottom-top)//4)
+    points=tuple(dict.fromkeys((x,y) for y in ys for x in xs))
     failures={"position":0,"owner":0}
     for i,point in enumerate(points):
         guard()
