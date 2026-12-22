@@ -9,6 +9,7 @@ import base64
 from io import BytesIO
 import json
 import os
+import re
 
 from PIL import Image, ImageChops
 
@@ -17,11 +18,16 @@ from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
-def parse(raw, *, room=False):
+def parse(raw, *, room=False, result_titles=False):
     if len(raw) > 65536:
         raise ValueError("oversized")
     data = json.loads(raw)
-    if not isinstance(data, dict) or not {"bounds", "total", "rows"} <= set(data) <= {"bounds", "total", "rows", "name_evidence", "client_bounds", "search_caret"}:
+    optional={"name_evidence","client_bounds","search_caret"}
+    if result_titles and not room:
+        optional.update(("result_title_evidence","result_title_scope"))
+    if (not isinstance(data,dict) or not {"bounds","total","rows"}<=data.keys()<=
+            {"bounds","total","rows"}|optional or
+            result_titles!=("result_title_evidence" in data)):
         raise ValueError("invalid schema")
     bounds, total, rows = data["bounds"], data["total"], data["rows"]
     if (not isinstance(bounds, list) or len(bounds) != 4 or
@@ -82,6 +88,34 @@ def parse(raw, *, room=False):
                 not -1<=children<=256 or any(v not in (0,1) for v in (title,badge,legacy_badge))):
             raise ValueError("invalid name evidence")
         seen.add(idx)
+    if result_titles:
+        titles=data["result_title_evidence"]
+        scope=data.get("result_title_scope")
+        if type(scope) is not bool or not scope and titles:
+            raise ValueError("invalid result title scope")
+        eligible={r[0]:r for r in rows if r[5] in {50007,50029} and r[7] and r[8] in {4,5}
+                  and r[10]&524288 and (not r[10]&1 or r[10]&6==6)}
+        if not isinstance(titles,list) or len(titles)>min(len(eligible),12):
+            raise ValueError("invalid result title metadata")
+        seen=set()
+        for row in titles:
+            if (not isinstance(row,list) or len(row)!=9 or any(type(v) is not int for v in row[:7])
+                    or not isinstance(row[7],list) or len(row[7])!=4 or
+                    any(type(v) is not int for v in row[7]) or not isinstance(row[8],str)):
+                raise ValueError("invalid result title row")
+            idx,*states,source,exact,rect,digest=row
+            if (idx not in eligible or idx in seen or any(not 0<=v<=5 for v in states)
+                    or not -1<=source<=4 or exact not in (0,1)):
+                raise ValueError("invalid result title provenance")
+            x,y,w,h=rect
+            _,rx,ry,rw,rh,*_=eligible[idx]
+            if source>0:
+                if (states[source-1]!=4 or not re.fullmatch("[0-9a-f]{64}",digest) or
+                        not (rx<=x<x+w<=rx+rw and ry<=y<y+h<=ry+rh*58/100 and 6<=h<=32)):
+                    raise ValueError("invalid exact result title evidence")
+            elif exact or digest or any(rect):
+                raise ValueError("unproven result title receipt")
+            seen.add(idx)
     return data
 
 
@@ -116,9 +150,17 @@ def align_snapshot(data, geometry):
         ax,ay=x+caret[1],y+caret[2]
         if ax>=left and ay>=top and ax+caret[3]<=right and ay+caret[4]<=bottom:
             result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
+    retained={row[0] for row in rows}
     if "name_evidence" in result:
-        retained={row[0] for row in rows}
         result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
+    if "result_title_evidence" in result:
+        title_rows=[]
+        for ev in result["result_title_evidence"]:
+            if ev[0] not in retained:
+                continue
+            ax,ay,w1,h1=ev[7]
+            title_rows.append([*ev[:7],[x+ax-left,y+ay-top,w1,h1] if ev[5]>0 else ev[7],ev[8]])
+        result["result_title_evidence"]=title_rows
     return result
 
 
@@ -163,7 +205,7 @@ def same_frame(first, second, data):
             abs(top-cy)<=2 and abs(bottom-(cy+ch))<=2)
 
 
-def inspect(authorize, control=None, *, target_name=None, native_context=False):
+def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None):
     control = control or DesktopControl()
     # Never activate any window; the owner chooses the visible Kakao main screen.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
@@ -176,7 +218,12 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False):
         owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
         args=(("inspect_target",target_name) if target_name is not None else
               ("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가"))
-        data = parse(_run("wine", "/opt/kakao/kakao-accessibility.exe", *args, timeout=16))
+        if result_title_key is not None:
+            if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
+                raise ValueError("invalid result title probe")
+            args=("inspect_result_titles",target_name,result_title_key)
+        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16),
+                   result_titles=result_title_key is not None)
         g2 = _geometry(shell)
         if shell_identity(xid, focused=True) != shell or g1 != g2:
             raise DesktopError("accessibility_window_changed")
@@ -195,6 +242,11 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False):
         second.save(stream, format="PNG")
         data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
         caret=data.pop("search_caret",None)
+        titles=data.pop("result_title_evidence",None)
+        title_scope=data.pop("result_title_scope",None)
+        if titles is not None:
+            data["_result_title_evidence"]=titles
+            data["_result_title_scope"]=title_scope
         if caret is not None and not same_frame(first,second,data):
             print("KAKAO_UIA_OVERLAY native_caret_frame_verified",flush=True)
         if native_context:

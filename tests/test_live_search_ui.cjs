@@ -168,3 +168,20 @@ test("owned result changes do not claim input text or grant an open action",asyn
   await f.get("results").fire("click");
   assert.equal(f.calls.length,2);
 });
+
+test("title scan reads only current rows and never triggers search or room actions",async()=>{
+  // 목적/방법: 읽기만 버튼이 입력값을 서버 비교 기준으로만 보내고
+  // 새 검색 실행, 결과 열기 또는 메시지 전송 요청으로 이어지지 않는다.
+  const f=setup(b=>({tab:{state:"already_on_chats",tab_ticket:"tab"},
+    title_scan:{state:"visible_result_title_scan",visible_rows:7,verified_titles:5,exact_rows:[2],
+      visible_titles_complete:false}})[b.stage]);
+  await f.get("tab").fire("click");
+  f.get("query").value="비교 기준";
+  f.get("query").fire("input");
+  await f.get("title-scan").fire("click");
+  assert.deepEqual(f.calls,[{stage:"tab"},{stage:"title_scan",tab_ticket:"tab",query:"비교 기준"}]);
+  assert.match(f.get("status").textContent,/7건 중 제목 5건 확인/);
+  assert.match(f.get("status").textContent,/미확인 제목 있음/);
+  assert.match(f.get("status").textContent,/검색어를 입력하거나 방을 열지 않았어요/);
+  assert.equal(f.get("results").disabled,true);
+});

@@ -759,6 +759,120 @@ class LiveSearchTests(TestCase):
                          "owned_rows_to_explicit_empty")
         self.assertEqual(stable_label.call_count,2)
 
+    @staticmethod
+    def title_witness(data,*receipts):
+        data["_result_title_evidence"]=[
+            [25+i,*channels,source,exact,[154,126+70*i,25,13] if source>0 else [0]*4,digest]
+            for i,(channels,source,exact,digest) in enumerate(receipts)]
+        return data
+
+    def test_visible_title_scan_returns_only_stable_verdicts_and_never_types(self):
+        # 목적/방법: 네이티브 제목이 두 관측에서 전체 일치한 경우만
+        # 번호·제공자 판정만 넘기고 원문·해시·키·클릭·티켓은 만들지 않는다.
+        pre=self.title_witness(result_panel([(2,48|8192)]),((4,4,1,1),1,1,"a"*64))
+        tab=self.begin(pre)
+        self.commands.reset_mock()
+        self.snap.side_effect=[pre,pre]
+        with (patch.object(checks.secrets,"token_hex",return_value="b"*32),
+              patch.object(checks.search_result_evidence,"_ocr") as ocr):
+            r=self.post("title_scan",tab_ticket=tab,query="합성 참조")
+        self.assertEqual(r.status_code,200)
+        result=r.json()
+        self.assertEqual(result["state"],"visible_result_title_scan")
+        self.assertFalse(result["action_attempted"])
+        self.assertEqual(result["title_match"],"one_exact")
+        self.assertEqual(result["rows"],[{"row":1,"sources":{
+            "raw_uia":"title_present","control_view":"title_present","msaa":"no_title_node","win32":"no_title_node"},
+            "state":"native_title","visual":"not_used","verified":True,"exact":True}])
+        self.assertNotIn("합성 참조",r.text)
+        self.assertNotIn("a"*64,r.text)
+        self.assertNotIn("query_ticket",result)
+        supplied=[call.kwargs["result_title_key"] for call in self.snap.call_args_list[-2:]]
+        self.assertEqual(supplied,["b"*32]*2)
+        ocr.assert_not_called()
+        self.desktop.press.assert_not_called()
+        self.commands.assert_not_called()
+        self.native_write.assert_not_called()
+        self.assertEqual(self.post("title_scan",tab_ticket=tab,query="합성",request_id=str(uuid4())).status_code,422)
+
+    def test_visible_title_scan_two_scoped_ocr_reads_cannot_promote_prefix_or_leak(self):
+        # 목적/방법: 제목 영역에 국한된 서로 다른 두 OCR이 일치하더라도
+        # 전체 문자열만 비교하고, 접두어·이름 원문은 API 결과에 포함하지 않는다.
+        from types import SimpleNamespace
+        row=self.title_witness(result_panel([(4,48|8192)]),((1,0,2,1),0,0,""))
+        tab=self.begin(row)
+        self.snap.side_effect=[row,row]
+        token=SimpleNamespace(text="합성제목",x=16,y=11,height=10,confidence=93)
+        with patch.object(checks.search_result_evidence,"_ocr",return_value=[[token]]) as ocr:
+            r=self.post("title_scan",tab_ticket=tab,query="합성")
+        out=r.json()
+        self.assertEqual(out["visible_rows"],1)
+        self.assertEqual(out["verified_titles"],1)
+        self.assertEqual(out["title_match"],"no_exact")
+        self.assertFalse(out["rows"][0]["exact"])
+        self.assertEqual(out["rows"][0]["state"],"localized_title_ocr")
+        self.assertEqual(out["rows"][0]["sources"],{
+            "raw_uia":"no_title_node","control_view":"unavailable","msaa":"empty","win32":"no_title_node"})
+        self.assertNotIn("합성제목",r.text)
+        self.assertEqual([c.kwargs["psm"] for c in ocr.call_args_list],[6,11,6,11])
+        for c in ocr.call_args_list:
+            image,rect=c.args
+            self.assertLess(image.width,100)
+            self.assertEqual(image.height,48)
+            self.assertEqual(rect,(0,0,image.width,image.height))
+        self.desktop.press.assert_not_called()
+
+    def test_visible_title_scan_never_uses_ocr_to_override_native_conflict_or_unstable_title(self):
+        # 목적/방법: 두 제공자의 제목 충돌과 시점에 따라 다른 값은
+        # 화면에 행이 보이더라도 확인 또는 정확히 일치했다고 표시하지 않는다.
+        e=checks.search_result_evidence
+        first=self.title_witness(result_panel([(2,48|8192)]),((4,4,1,1),1,1,"a"*64))
+        different=self.title_witness(result_panel([(2,48|8192)]),((4,4,1,1),1,1,"c"*64))
+        conflict=self.title_witness(result_panel([(2,48|8192)]),((4,4,1,1),-1,0,""))
+        with patch.object(e,"_ocr",side_effect=AssertionError("private OCR")):
+            unstable=e.scan_titles(first,different,"합성",b"x"*16,deadline=checks.time.monotonic()+5)
+            conflicted=e.scan_titles(conflict,conflict,"합성",b"x"*16,deadline=checks.time.monotonic()+5)
+        self.assertEqual(unstable["verified_titles"],0)
+        self.assertEqual(unstable["title_match"],"unverified")
+        self.assertEqual(conflicted["rows"][0]["state"],"native_title_conflict")
+        self.assertEqual(conflicted["exact_rows"],[])
+
+    def test_visible_title_parser_rejects_public_native_receipts_and_unowned_geometry(self):
+        # 목적/방법: 내부 전용 제목 증거를 기본 스키마나 미소유 행,
+        # 잘못된 제목 사각형에 끼워 넣을 수 없는지 확인한다.
+        import json
+        from app import accessibility_overlay as ui
+        draft=self.title_witness(result_panel([(2,48|8192|524288)]),((4,1,0,0),1,1,"7"*64))
+        payload={k:draft[k] for k in ("bounds","total","rows")}
+        payload["result_title_evidence"]=draft["_result_title_evidence"]
+        payload["result_title_scope"]=True
+        raw=lambda:json.dumps(payload).encode()
+        with self.assertRaises(ValueError):
+            ui.parse(raw())
+        self.assertEqual(ui.parse(raw(),result_titles=True)["result_title_evidence"][0][8],"7"*64)
+        payload["result_title_scope"]=False
+        with self.assertRaises(ValueError):
+            ui.parse(raw(),result_titles=True)
+        payload["result_title_scope"]=True
+        payload["result_title_evidence"][0][7]=[20,20,22,13]
+        with self.assertRaises(ValueError):
+            ui.parse(raw(),result_titles=True)
+        payload["result_title_evidence"][0][7]=[154,126,25,13]
+        payload["rows"][-1][10]&=~524288
+        with self.assertRaises(ValueError):
+            ui.parse(raw(),result_titles=True)
+
+    def test_verified_provider_titles_can_prove_row_subset_without_reading_rendered_value(self):
+        # 목적/방법: 같은 요청 안의 안전한 제목 증거로 빠진 행을
+        # 구분하지만 결과 수나 전체 화면 해시만으로 비교하지 않는다.
+        e=checks.search_result_evidence
+        old=self.title_witness(result_panel([(2,48|8192),(8,48|8192)]),
+            ((4,1,1,1),1,0,"a"*64),((1,1,4,1),3,0,"b"*64))
+        new=self.title_witness(result_panel([(8,48|8192)]),((1,1,4,1),3,0,"b"*64))
+        with patch.object(e,"_tight_title",side_effect=AssertionError("rendered proof must not be required")):
+            proof=e.compare((old,old),(new,new),explicit_empty=lambda _:False)
+        self.assertEqual(proof["basis"],"owned_results_filtered_subset")
+
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
         # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.
         before,after=frame(kind="unknown"),frame()

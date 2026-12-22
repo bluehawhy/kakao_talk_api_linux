@@ -191,8 +191,9 @@ class LiveSearchCheck:
         if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=geometry:
             raise LiveSearchError("kakao_main_changed")
 
-    def _snapshot(self,shell,geometry,authorize,query=None):
-        frame=nav._observe(authorize,self.desktop,target_name=query,native_context=True)
+    def _snapshot(self,shell,geometry,authorize,query=None,*,title_key=None):
+        options={"result_title_key":title_key} if title_key is not None else {}
+        frame=nav._observe(authorize,self.desktop,target_name=query,native_context=True,**options)
         self._guard(shell,geometry,authorize)
         if frame.get("_native_shell")!=shell or tuple(frame.get("_native_geometry",()))!=geometry:
             raise LiveSearchError("kakao_main_changed")
@@ -569,9 +570,9 @@ class LiveSearchCheck:
         guard()
         return native,raw
 
-    def _key_edit(self,shell,geo,authorize,query=None,expected=None,*,attempted=False):
+    def _key_edit(self,shell,geo,authorize,query=None,expected=None,*,attempted=False,title_key=None):
         try:
-            data=self._snapshot(shell,geo,authorize,query)
+            data=self._snapshot(shell,geo,authorize,query,title_key=title_key)
             if self._view(data)!="chats":
                 raise LiveSearchError("chat_view_unconfirmed")
             field=self._owned_search_focus(data,expected)
@@ -653,16 +654,16 @@ class LiveSearchCheck:
         rows=_ocr(pixels,(0,0,w,h),psm=10,language="eng")
         return len(rows)==1 and len(rows[0])==1 and rows[0][0].text=="a" and rows[0][0].confidence>=68
 
-    def _prepare_ascii_key(self,shell,geo,authorize,query,checks,*,refocus,allow_existing):
+    def _prepare_ascii_key(self,shell,geo,authorize,query,checks,*,refocus,allow_existing,title_key):
         def empty_status(data,edit):
             return self._native_empty(edit) if allow_existing else self._empty_key_field(data,edit)
 
-        first,edit=self._key_edit(shell,geo,authorize,query)
+        first,edit=self._key_edit(shell,geo,authorize,query,title_key=title_key)
         checks["initial_empty"]=empty_status(first,edit)
         if not allow_existing and not checks["initial_empty"]:
             raise LiveSearchError("server_keyboard_search_not_empty")
         time.sleep(.15)
-        prior,row=self._key_edit(shell,geo,authorize,query,edit)
+        prior,row=self._key_edit(shell,geo,authorize,query,edit,title_key=title_key)
         checks["same_edit"]=True
         checks["prior_empty"]=empty_status(prior,row)
         baseline=nav._edit_crop(prior,row)
@@ -699,7 +700,7 @@ class LiveSearchCheck:
                 raise
             checks["focus_click_attempted"]=True
             time.sleep(.24)
-            prior,row=self._key_edit(shell,geo,authorize,query,row,attempted=True)
+            prior,row=self._key_edit(shell,geo,authorize,query,row,attempted=True,title_key=title_key)
             checks["post_click_empty"]=empty_status(prior,row)
             if not allow_existing and not checks["post_click_empty"]:
                 raise LiveSearchError("server_keyboard_post_click_empty_unverified",True)
@@ -738,12 +739,13 @@ class LiveSearchCheck:
     def _read_x11_ascii(self,book,authorize,diagnostic,*,started,refocus,allow_existing):
         shell,geo=book.shell,book.geometry
         query="a"  # constant; this diagnostic never accepts an input string
+        title_key=secrets.token_hex(16) if allow_existing else None
         row,baseline,marker,result_before,before_pair=self._prepare_ascii_key(
-            shell,geo,authorize,query,diagnostic,refocus=refocus,allow_existing=allow_existing)
+            shell,geo,authorize,query,diagnostic,refocus=refocus,allow_existing=allow_existing,title_key=title_key)
         time.sleep(.42)
-        observed,seen=self._key_edit(shell,geo,authorize,query,row,attempted=True)
+        observed,seen=self._key_edit(shell,geo,authorize,query,row,attempted=True,title_key=title_key)
         time.sleep(.24)
-        final,confirmed=self._key_edit(shell,geo,authorize,query,row,attempted=True)
+        final,confirmed=self._key_edit(shell,geo,authorize,query,row,attempted=True,title_key=title_key)
         pixels=nav._edit_crop(final,confirmed)
         caret=_caret_crop(final,confirmed)
         pixels_changed=not _matching_edit(baseline,pixels,marker,caret)
@@ -802,6 +804,19 @@ class LiveSearchCheck:
                 "edit_pixels_changed":pixels_changed,"edit_pixels_stable":stable_input,
                 "result_view_changed":result_changed,
                 **({"search_results_probe":result_proof} if result_proof is not None else {})}
+
+    def _title_scan(self,book,query,authorize,*,started):
+        # Compare with a reference supplied by the operator; do not write it
+        # into KakaoTalk, select a row, or issue an action/result ticket.
+        shell,geo=book.shell,book.geometry
+        digest_key=secrets.token_hex(16)
+        first,edit=self._key_edit(shell,geo,authorize,query,title_key=digest_key)
+        time.sleep(.18)
+        second,_=self._key_edit(shell,geo,authorize,query,edit,title_key=digest_key)
+        proof=search_result_evidence.scan_titles(first,second,query,bytes.fromhex(digest_key),
+                                               deadline=started+24.0)
+        self._guard(shell,geo,authorize)
+        return {"state":"visible_result_title_scan","action_attempted":False,**proof}
 
     def _query(self,book,query,request,authorize,*,started):
         self._claim_request(book,request)
@@ -1180,6 +1195,8 @@ class LiveSearchCheck:
                 raise LiveSearchError("search_ticket_invalid")
             if stage=="query":
                 return self._query(book,query,request,authorize,started=started)
+            if stage=="title_scan":
+                return self._title_scan(book,query,authorize,started=started)
             if stage=="motion":
                 return self._motion(book,request,authorize)
             if stage=="motion_x11":

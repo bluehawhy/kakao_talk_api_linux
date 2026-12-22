@@ -254,6 +254,7 @@
             <button id="live-search-write" type="button" disabled>2. 검색창에 입력</button>
             <label>방 유형 <select id="live-search-kind" disabled><option value="">이름만 확인</option><option value="direct">1:1</option><option value="group">그룹</option></select></label>
             <button id="live-search-results" type="button" disabled>3. 검색 결과 확인</button>
+            <button id="live-search-title-scan" type="button" disabled>보이는 결과의 제목 대조 · 읽기만</button>
             <button id="live-search-motion" type="button" disabled>Tab 이동 진단 · Wine</button>
             <button id="live-search-motion-x11" type="button" disabled>Tab 이동 진단 · X11</button>
             <button id="live-search-ascii-x11" type="button" disabled>빈 검색창에 a 입력 · X11</button>
@@ -1117,7 +1118,7 @@
     (() => {
       const el=id=>document.getElementById("live-search-"+id);
       const tab=el("tab"), query=el("query"), write=el("write"), kind=el("kind"),
-            results=el("results"), motion=el("motion"), motionX11=el("motion-x11"),
+            results=el("results"), titleScan=el("title-scan"), motion=el("motion"), motionX11=el("motion-x11"),
             asciiX11=el("ascii-x11"), asciiFocusX11=el("ascii-focus-x11"),
             asciiAppendX11=el("ascii-append-x11"), asciiFocusAppendX11=el("ascii-focus-append-x11"),
             status=el("status");
@@ -1128,7 +1129,7 @@
         tab.disabled=!token||busy;
         query.disabled=!token||busy||!tabProof;
         for(const button of Object.values(diagnostics)) button.disabled=query.disabled;
-        write.disabled=query.disabled||!query.value.trim();
+        write.disabled=titleScan.disabled=query.disabled||!query.value.trim();
         results.disabled=kind.disabled=!token||busy||!queryProof;
       };
       const reset=()=>{
@@ -1149,6 +1150,9 @@
           if(stage==="query"){
             if(!query.value.trim()) return;
             queryProof=null;body.query=query.value;body.request_id=crypto.randomUUID();
+          }else if(stage==="title_scan"){
+            if(!query.value.trim()) return;
+            body.query=query.value;
           }else if(Object.hasOwn(diagnostics,stage)){
             tabProof=queryProof=null;body.request_id=crypto.randomUUID();
           }else{
@@ -1165,7 +1169,13 @@
           if(r.state==="query_verified"&&stage==="query") queryProof=r.query_ticket;
           const counts=Number.isInteger(r.visible_rows)&&Array.isArray(r.exact_rows) ?
             " (현재 표시 "+r.visible_rows+"건 · 전체 이름 일치 순번 "+(r.exact_rows.join(", ")||"없음")+")":"";
+          const titleCheck=stage==="title_scan" && r.state==="visible_result_title_scan" &&
+            Number.isInteger(r.visible_rows)&&Number.isInteger(r.verified_titles)&&Array.isArray(r.exact_rows);
           const messages={
+            visible_result_title_scan:titleCheck ?
+              "보이는 "+r.visible_rows+"건 중 제목 "+r.verified_titles+"건 확인. 전체 이름 일치 "+r.exact_rows.length+
+                "건"+(r.visible_titles_complete?"":" (미확인 제목 있음)")+". 검색어를 입력하거나 방을 열지 않았어요." :
+              "결과 제목 검수를 확인하지 못했어요.",
             tab_verified:"친구에서 채팅 탭으로 실제 전환됐어요. 다음으로 검색어를 입력하세요.",
             repaint_ready:"카카오톡 화면만 복구했어요. 1번을 다시 눌러 탭 전환을 따로 확인하세요.",
             already_on_chats:"이미 채팅 탭이에요. 전환 검수는 미실행이며 검색창 검수는 따로 진행할 수 있어요.",
@@ -1184,7 +1194,7 @@
             result_kind_unconfirmed:"이름 일치가 보이지만 방을 열지 않고는 유형을 확인하지 못했어요.",
             results_unconfirmed:"갱신된 목록은 읽었지만 전체 이름을 확인하지 못한 후보가 있어요."
           };
-          status.textContent=(messages[r.state]||"검수 결과를 확인하지 못했어요.")+counts+
+          status.textContent=(messages[r.state]||"검수 결과를 확인하지 못했어요.")+(titleCheck?"":counts)+
             (stage==="results"?" 방은 열지 않았어요.":"");
         }catch(error){
           if(id!==generation||session!==token) return;
@@ -1202,6 +1212,7 @@
       tab.addEventListener("click",()=>run("tab"));
       write.addEventListener("click",()=>run("query"));
       results.addEventListener("click",()=>run("results"));
+      titleScan.addEventListener("click",()=>run("title_scan"));
       for(const [stage,button] of Object.entries(diagnostics)) button.addEventListener("click",()=>run(stage));
       sync();
     })();

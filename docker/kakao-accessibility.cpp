@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <oleauto.h>
 #include <oleacc.h>
+#include <bcrypt.h>
+#include <array>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -838,6 +840,218 @@ static String msaa_read_at(const Client &c,const RECT &r,bool list_item,bool tit
     return String(value);
 }
 
+// Read only a distinct, bounded title control. A list item's accessible
+// Name can contain a preview or participant list and is never a title.
+enum TitleState { title_unsupported=0,title_absent=1,title_empty=2,title_ambiguous=3,
+                  title_available=4,title_unreadable=5 };
+struct TitleRead {
+    int state=title_unsupported;
+    String text;
+    RECT rect{};
+};
+struct TitleEvidence {
+    int id=0;
+    int states[4]={};
+    int source=0; // 1 raw UIA, 2 Control View, 3 MSAA, 4 Win32; -1 conflicting
+    bool exact=false;
+    RECT rect{};
+    char digest[65]={};
+};
+
+static bool search_title_bounds(const Client &c,const RECT &row,const RECT &rect) {
+    const LONG width=row.right-row.left,height=row.bottom-row.top;
+    return rect.left>=row.left+(width/5<45?width/5:45) &&
+           rect.right<=row.right-(width/6<55?width/6:55) &&
+           rect.top>=row.top && rect.bottom<=row.top+height*58/100 &&
+           rect.right-rect.left>=3 && rect.right-rect.left<=430 &&
+           rect.bottom-rect.top>=6 && rect.bottom-rect.top<=32 &&
+           native_owned_point(c,{rect.left+(rect.right-rect.left)/2,
+                                   rect.top+(rect.bottom-rect.top)/2});
+}
+
+static TitleRead checked_search_title(String text,const RECT &rect) {
+    if(!text) return {title_unreadable,{},rect};
+    const UINT length=SysStringLen(text.get());
+    if(!length) return {title_empty,{},rect};
+    if(length>120 || length!=wcslen(text.get()) || iswspace(text.get()[0]) ||
+       iswspace(text.get()[length-1])) return {title_ambiguous,{},rect};
+    for(const wchar_t *p=text.get();*p;++p)
+        if(*p<32 || (*p>=127 && *p<=159)) return {title_ambiguous,{},rect};
+    return {title_available,std::move(text),rect};
+}
+
+static TitleRead search_title_uia(const Client &c,IUIAutomationElement *row,const RECT &rect,
+                                  IUIAutomationCondition *condition) {
+    if(!row || !condition || !c.guard()) return {};
+    IUIAutomationElementArray *items_raw=nullptr;
+    const HRESULT status=row->FindAll(TreeScope_Descendants,condition,&items_raw);
+    Ptr<IUIAutomationElementArray> items(items_raw);
+    if(FAILED(status) || !items) return {};
+    Ptr<IUIAutomationElement> selected;
+    RECT actual{};
+    const int n=count(items.get());
+    if(n<0) return {};
+    if(n>24) return {title_ambiguous,{},{}};
+    for(int i=0;i<n;++i) {
+        auto node=at(items.get(),i);
+        RECT bounds{};
+        CONTROLTYPEID kind=0;
+        if(!node || FAILED(node->get_CurrentControlType(&kind)) || kind!=UIA_TextControlTypeId ||
+           FAILED(node->get_CurrentBoundingRectangle(&bounds)) || !search_title_bounds(c,rect,bounds)) continue;
+        UIA_HWND native=nullptr;
+        if(SUCCEEDED(node->get_CurrentNativeWindowHandle(&native)) && native &&
+           !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) return {title_ambiguous,{},{}};
+        if(selected) return {title_ambiguous,{},{}};
+        selected=std::move(node);
+        actual=bounds;
+    }
+    if(!selected) return {title_absent,{},{}};
+    BSTR value=nullptr;
+    const HRESULT read=selected->get_CurrentName(&value);
+    String owned(value);
+    return SUCCEEDED(read) ? checked_search_title(std::move(owned),actual) :
+                            TitleRead{read==E_NOTIMPL?title_unsupported:title_unreadable,{},actual};
+}
+
+static TitleRead search_title_msaa(const Client &c,const RECT &r) {
+    const POINT point=result_title_point(r);
+    if(!c.guard() || !native_owned_point(c,point)) return {};
+    IAccessible *raw=nullptr;
+    VARIANT child,role,state;
+    VariantInit(&child); VariantInit(&role); VariantInit(&state);
+    const HRESULT hit=AccessibleObjectFromPoint(point,&raw,&child);
+    Ptr<IAccessible> acc(raw);
+    int reason=title_unsupported;
+    String title;
+    RECT rect{};
+    if(SUCCEEDED(hit) && acc && SUCCEEDED(acc->get_accRole(child,&role)) && V_VT(&role)==VT_I4) {
+        reason=title_absent;
+        if(V_I4(&role)==ROLE_SYSTEM_STATICTEXT) {
+            reason=title_unreadable;
+            LONG x=0,y=0,w=0,h=0;
+            if(SUCCEEDED(acc->get_accState(child,&state)) && V_VT(&state)==VT_I4 &&
+               !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|
+                              STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE)) &&
+               SUCCEEDED(acc->accLocation(&x,&y,&w,&h,child)) && w>0 && h>0) {
+                RECT possible{x,y,x+w,y+h};
+                if(search_title_bounds(c,r,possible)&&PtInRect(&possible,point)&&c.guard()) {
+                    rect=possible;
+                    BSTR value=nullptr;
+                    if(SUCCEEDED(acc->get_accName(child,&value))) {
+                        title.reset(value);
+                        reason=title_available;
+                    } else SysFreeString(value);
+                }
+            }
+        }
+    }
+    VariantClear(&state); VariantClear(&role); VariantClear(&child);
+    return reason==title_available ? checked_search_title(std::move(title),rect):TitleRead{reason,{},rect};
+}
+
+static TitleRead search_title_win32(const Client &c,const RECT &r) {
+    const POINT point=result_title_point(r);
+    if(!c.guard()) return {};
+    const HWND hit=WindowFromPoint(point);
+    if(!hit || hit==c.hwnd || !room_owns_hwnd(c,hit)) return {title_absent,{},{}};
+    wchar_t klass[32]{};
+    RECT rect{};
+    if(!GetClassNameW(hit,klass,ARRAYSIZE(klass)) || _wcsicmp(klass,L"Static") ||
+       !IsWindowVisible(hit) || !GetWindowRect(hit,&rect) || !search_title_bounds(c,r,rect))
+        return {title_absent,{},{}};
+    wchar_t text[121]{};
+    const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+    DWORD_PTR length=0,copied=0;
+    String value;
+    if(SendMessageTimeoutW(hit,WM_GETTEXTLENGTH,0,0,flags,120,&length) && length<ARRAYSIZE(text) &&
+       SendMessageTimeoutW(hit,WM_GETTEXT,ARRAYSIZE(text),reinterpret_cast<LPARAM>(text),flags,120,&copied) &&
+       copied==length && copied==wcslen(text) && c.guard() && WindowFromPoint(point)==hit)
+        value.reset(SysAllocStringLen(text,static_cast<UINT>(copied)));
+    SecureZeroMemory(text,sizeof(text));
+    return checked_search_title(std::move(value),rect);
+}
+
+class SearchTitleProbe {
+    const Client &client;
+    const wchar_t *query;
+    Ptr<IUIAutomationCondition> raw,control;
+    BCRYPT_ALG_HANDLE algorithm=nullptr;
+    std::array<UCHAR,16> key{};
+    ULONG object_size=0;
+    bool ready=false;
+
+    static int hex(wchar_t c) { return c>=L'0'&&c<=L'9'?c-L'0':c>=L'a'&&c<=L'f'?c-L'a'+10:-1; }
+    bool digest(BSTR title,char *out) {
+        if(!ready || !title) return false;
+        std::vector<UCHAR> object(object_size);
+        std::array<UCHAR,32> checksum{};
+        BCRYPT_HASH_HANDLE hash=nullptr;
+        if(BCryptCreateHash(algorithm,&hash,object.data(),object_size,key.data(),key.size(),0)<0) return false;
+        const bool ok=BCryptHashData(hash,reinterpret_cast<PUCHAR>(title),SysStringByteLen(title),0)>=0 &&
+                      BCryptFinishHash(hash,checksum.data(),checksum.size(),0)>=0;
+        BCryptDestroyHash(hash);
+        SecureZeroMemory(object.data(),object.size());
+        if(!ok) return false;
+        const char *digits="0123456789abcdef";
+        for(size_t i=0;i<checksum.size();++i) {
+            out[2*i]=digits[checksum[i]>>4]; out[2*i+1]=digits[checksum[i]&15];
+        }
+        out[64]=0;
+        return true;
+    }
+public:
+    SearchTitleProbe(const Client &c,const wchar_t *q,const wchar_t *salt):client(c),query(q) {
+        if(!salt || wcslen(salt)!=32) return;
+        for(size_t i=0;i<key.size();++i) {
+            const int high=hex(salt[2*i]),low=hex(salt[2*i+1]);
+            if(high<0 || low<0) return;
+            key[i]=static_cast<UCHAR>(high*16+low);
+        }
+        VARIANT kind;
+        VariantInit(&kind);
+        V_VT(&kind)=VT_I4; V_I4(&kind)=UIA_TextControlTypeId;
+        IUIAutomationCondition *ptr=nullptr;
+        if(SUCCEEDED(c.uia->CreatePropertyCondition(UIA_ControlTypePropertyId,kind,&ptr))) raw.reset(ptr);
+        else if(ptr) ptr->Release();
+        ptr=nullptr;
+        if(raw && SUCCEEDED(c.uia->get_ControlViewCondition(&ptr)) && ptr) {
+            Ptr<IUIAutomationCondition> view(ptr);
+            ptr=nullptr;
+            if(SUCCEEDED(c.uia->CreateAndCondition(raw.get(),view.get(),&ptr))) control.reset(ptr);
+            else if(ptr) ptr->Release();
+        } else if(ptr) ptr->Release();
+        ULONG size=0;
+        ready=BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,BCRYPT_ALG_HANDLE_HMAC_FLAG)>=0 &&
+              BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&object_size),
+                                sizeof(object_size),&size,0)>=0 && object_size>0 && object_size<65536;
+    }
+    ~SearchTitleProbe() {
+        SecureZeroMemory(key.data(),key.size());
+        if(algorithm) BCryptCloseAlgorithmProvider(algorithm,0);
+    }
+    TitleEvidence observe(int id,IUIAutomationElement *element,const RECT &r) {
+        TitleEvidence ev{};
+        ev.id=id;
+        TitleRead sources[]={search_title_uia(client,element,r,raw.get()),
+                             search_title_uia(client,element,r,control.get()),
+                             search_title_msaa(client,r),search_title_win32(client,r)};
+        for(int i=0;i<4;++i) ev.states[i]=sources[i].state;
+        for(int i=0;i<4;++i) if(sources[i].state==title_available) {
+            if(!ev.source) ev.source=i+1;
+            else if(!same(sources[i].text.get(),sources[ev.source-1].text.get())) {
+                ev.source=-1;
+                return ev;
+            }
+        }
+        if(ev.source>0) {
+            const TitleRead &found=sources[ev.source-1];
+            if(!client.guard() || !digest(found.text.get(),ev.digest)) ev.source=0;
+            else { ev.exact=same(found.text.get(),query); ev.rect=found.rect; }
+        }
+        return ev;
+    }
+};
+
 // Diagnostic-only: export geometry even when ownership is unverified.
 // No private labels, values, handles or raw process IDs leave this helper.
 // IDs are indices in this snapshot, never durable selectors or action targets.
@@ -917,8 +1131,41 @@ static bool native_composer_row(const Client &c,const wchar_t *expected,int id,i
     return c.guard();
 }
 
-static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,const wchar_t *expected_text=nullptr) {
+static bool win32_owned_search_hit(const Client &c,HWND focus,const RECT &edit);
+
+static bool result_title_search_scope(const Client &c,IUIAutomationElementArray *controls) {
+    const HWND focus=composer_gui_focus(c);
+    RECT caret{};
+    if(!focus || !search_native_caret(c,caret) || !chat_view(c)) return false;
+    const LONG width=c.bounds.right-c.bounds.left;
+    Ptr<IUIAutomationElement> edit;
+    RECT chosen{};
+    for(int i=0;i<count(controls);++i) {
+        auto item=at(controls,i);
+        CONTROLTYPEID type=0;
+        RECT r{};
+        if(!item || FAILED(item->get_CurrentControlType(&type)) || type!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&r))) continue;
+        const LONG top=r.top-c.bounds.top;
+        if(r.left<c.bounds.left+chat_rail(width) || r.right>c.bounds.right ||
+           top<58 || top>125 || r.bottom-r.top<12 || r.bottom-r.top>48 ||
+           r.right-r.left<(width/8<120?width/8:120) ||
+           caret.left<r.left || caret.right>r.right || caret.top<r.top || caret.bottom>r.bottom) continue;
+        if(edit) return false;
+        edit=std::move(item);
+        chosen=r;
+    }
+    return edit && !composer_hit(c,edit.get(),chosen) &&
+           explicit_bool(edit.get(),UIA_IsEnabledPropertyId)==1 &&
+           explicit_bool(edit.get(),UIA_IsPasswordPropertyId)==0 && win32_owned_search_hit(c,focus,chosen);
+}
+
+static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
+                   const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr) {
     auto controls=all_controls(c);
+    const bool title_scope=title_key && result_title_search_scope(c,controls.get());
+    SearchTitleProbe title_probe(c,self_name,title_scope?title_key:nullptr);
+    std::vector<TitleEvidence> title_rows;
     int n=count(controls.get());
     if(n<0 && !room) return 31;
     if(n<0) n=0;
@@ -943,6 +1190,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         bool direct_badge=false, legacy_badge=false, title_child_exact=false;
         if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
            x>=chat_rail(width) && y>=110 && w>=width/3 && h<=110) {
+            if(title_key) structural_self=true;
+            else {
             // Compare only the owner's configured name. Never expose other
             // chat names, messages, or composite descriptions.
             wchar_t combined[128]{};
@@ -993,6 +1242,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             // match: the operator must see the exact self badge and name in
             // the stable screenshot before accepting its one-use ticket.
             structural_self=!self_candidate && exact<=1 && prefixed<=1;
+            }
         }
         // Read-only evidence of chat contents; do not expose actual private values.
         bool chat_value=room && expected_text && y>=76 && y+h<=height*65/100 &&
@@ -1036,7 +1286,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 auto name=accessible_name(e.get());
                 label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
                 supported=actions(e.get());
-            } else {
+            } else if(!title_key || title_scope) {
                 // Property access can work without an actionable ValuePattern.
                 // Only report empty/nonempty, never the value itself. Ignore
                 // provider defaults so unsupported is never mistaken for empty.
@@ -1072,8 +1322,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         int row[11]={i+1,int(x),int(y),int(w),int(h),int(type),int(!off),int(nav),label,supported,flags};
         // Sign of the role is not changed; encode ID presence as independent flag.
         if(id_present) row[10]|=256;
-        if((label==4 || label==5) && native_owned_point(c,result_title_point(r)))
+        if((label==4 || label==5) && native_owned_point(c,result_title_point(r))) {
             row[10]|=RESULT_TITLE_OWNED;
+            if(title_scope && (!native || (flags&6)==6) && title_rows.size()<12)
+                title_rows.push_back(title_probe.observe(row[0],e.get(),r));
+        }
         // Limit diagnostics to matching candidates owned by the current window.
         if(self_candidate && (flags&48)==48) {
             int ev[7]={i+1,direct_shape,legacy_shape,exact_children,
@@ -1134,7 +1387,20 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         for(int j=0;j<7;j++) std::printf("%s%d",j?",":"",evidence[i][j]);
         std::printf("]");
     }
-    std::printf("]}\n");
+    std::printf("]");
+    if(title_key) {
+        std::printf(",\"result_title_scope\":%s,\"result_title_evidence\":[",title_scope?"true":"false");
+        for(size_t i=0;i<title_rows.size();++i) {
+            const auto &ev=title_rows[i];
+            const RECT r=ev.rect;
+            std::printf("%s[%d,%d,%d,%d,%d,%d,%d,[%ld,%ld,%ld,%ld],\"%s\"]",i?",":"",
+                        ev.id,ev.states[0],ev.states[1],ev.states[2],ev.states[3],ev.source,int(ev.exact),
+                        ev.source>0?r.left-c.bounds.left:0,ev.source>0?r.top-c.bounds.top:0,
+                        r.right-r.left,r.bottom-r.top,ev.digest);
+        }
+        std::printf("]");
+    }
+    std::printf("}\n");
     return 0;
 }
 
@@ -2740,6 +3006,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
+    if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
@@ -2892,20 +3159,22 @@ int wmain(int argc,wchar_t **argv) {
                                    search_clipboard_mode || !wcscmp(mode,L"staged_search_motion") ||
                                    !wcscmp(mode,L"staged_search_focus_probe") ||
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
+    const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus||direct_open_mode||clip_mode)!=(argc==4)) return 30;
+    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode||result_title_mode||main_search_focus||direct_open_mode||clip_mode)!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
+    if(result_title_mode && (wcslen(argv[3])!=32 || wcsspn(argv[3],L"0123456789abcdef")!=32)) return 30;
     const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=clip_room || chat_tree_mode || replace_search_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
-    if(replace_search_mode ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
+    bool generic=clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
@@ -2918,7 +3187,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
        (clip_room && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
-    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
