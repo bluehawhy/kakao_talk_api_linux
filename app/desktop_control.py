@@ -48,6 +48,14 @@ class DesktopCommandError(DesktopError):
         self.returncode = returncode
 
 
+class ClipboardProofError(DesktopError):
+    """A fixed phase code, without clipboard text, markers or command output."""
+
+    def __init__(self, reason):
+        super().__init__("copy could not be confirmed")
+        self.reason=reason
+
+
 class DesktopLockTimeout(DesktopError):
     """Another automation operation held the desktop lock too long."""
 
@@ -634,11 +642,40 @@ class DesktopControl:
             if guard is not None:
                 guard()
             marker = "kakao-copy-marker-" + uuid4().hex
-            self.set_clipboard(marker)
+            try:
+                self.set_clipboard(marker)
+            except (DesktopError,OSError) as exc:
+                if guard is None:
+                    raise
+                raise ClipboardProofError("marker_write_failed") from exc
             if guard is not None:
                 guard()
-            self.press("ctrl+c")
+                # Writing the marker is not enough: otherwise an old
+                # clipboard value might be mistaken for this exact copy.
+                marker_ready=False
+                read_marker=False
+                for _ in range(3):
+                    try:
+                        actual=self.get_clipboard(timeout=.3)
+                    except (DesktopError,OSError):
+                        time.sleep(.03)
+                        continue
+                    read_marker=True
+                    if actual==marker:
+                        marker_ready=True
+                        break
+                    time.sleep(.03)
+                if not marker_ready:
+                    raise ClipboardProofError("marker_unverified" if read_marker else "marker_read_failed")
+                guard()
+            try:
+                self.press("ctrl+c")
+            except (DesktopError,OSError) as exc:
+                if guard is None:
+                    raise
+                raise ClipboardProofError("copy_key_unconfirmed") from exc
             deadline = time.monotonic() + timeout
+            marker_still_owned=False
             while time.monotonic() < deadline:
                 try:
                     value = self.get_clipboard(timeout=min(0.5, max(0.05, deadline - time.monotonic())))
@@ -649,5 +686,8 @@ class DesktopControl:
                     guard()
                 if value != marker:
                     return value
+                marker_still_owned=True
                 time.sleep(0.05)
+            if guard is not None:
+                raise ClipboardProofError("copy_marker_unchanged_timeout" if marker_still_owned else "copy_read_failed")
             raise DesktopError("copy could not be confirmed")

@@ -1,5 +1,6 @@
 import json
 from contextlib import contextmanager, nullcontext
+from itertools import count
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -57,6 +58,55 @@ class NativeCaretTests(TestCase):
                 desktop.copy_selection(timeout=.01,guard=guard)
             keys.assert_not_called()
 
+    def test_clipboard_failure_receipts_distinguish_marker_key_read_and_timeout(self):
+        # 목적/방법: 쓰기·마커 검증·Ctrl+C·응답 단계별로 실패를 주입해
+        # 고정 코드만 남기고 과거 클립보드 값을 반환하지 않는지 확인.
+        desktop=desktop_api.DesktopControl()
+        scenarios=(
+            ("marker_write_failed",False),("marker_read_failed",False),
+            ("marker_unverified",False),("copy_key_unconfirmed",True),
+            ("copy_read_failed",True),("copy_marker_unchanged_timeout",True),
+        )
+        for reason,dispatch in scenarios:
+            marker=[]
+            sent=[]
+            def write(value):
+                if reason=="marker_write_failed":
+                    raise h.DesktopError("clipboard data not for logs")
+                marker.append(value)
+            def read(**_):
+                if reason=="marker_read_failed" or (sent and reason=="copy_read_failed"):
+                    raise h.DesktopError("clipboard read did not yield a value")
+                if reason=="marker_unverified":
+                    return "stale clipboard value"
+                return marker[-1]
+            def press(key):
+                sent.append(key)
+                if reason=="copy_key_unconfirmed":
+                    raise h.DesktopError("clipboard key outcome unknown")
+            clock=count(0,.05)
+            with self.subTest(reason=reason),patch.object(desktop_api,"desktop_transaction",return_value=nullcontext()), \
+                 patch.object(desktop,"set_clipboard",side_effect=write), \
+                 patch.object(desktop,"get_clipboard",side_effect=read), \
+                 patch.object(desktop,"press",side_effect=press), \
+                 patch.object(desktop_api.time,"monotonic",side_effect=lambda:next(clock)), \
+                 patch.object(desktop_api.time,"sleep"):
+                with self.assertRaises(desktop_api.ClipboardProofError) as failed:
+                    desktop.copy_selection(timeout=.2,guard=Mock())
+                self.assertEqual(failed.exception.reason,reason)
+                self.assertNotIn("clipboard data not for logs",str(failed.exception))
+            self.assertEqual(sent,["ctrl+c"] if dispatch else [])
+
+    def test_search_copy_selection_failure_does_not_retry_or_read_clipboard(self):
+        # 목적/방법: 선택 끝을 확인하지 못하면 Ctrl+C나 재입력을 시도하지 않는다.
+        control=Mock()
+        control.press.side_effect=[None,h.DesktopError("selection unconfirmed")]
+        receipt=Mock()
+        self.assertEqual(copy_guarded_search(control,Mock(),"확인할 값",receipt=receipt),"blocked")
+        receipt.assert_called_once_with("selection_range_unconfirmed")
+        control.copy_selection.assert_not_called()
+        self.assertEqual([c.args[0] for c in control.press.call_args_list],["Home","shift+End"])
+
     def test_search_native_read_connects_exact_edit_to_fixed_provenance(self):
         # 목적/방법: 검색칸 전체 좌표를 넘기고 네이티브 고정 영수증만
         # 사용한다. 충돌 또는 소유권 없는 결과를 일치로 해석하지 않는다.
@@ -72,6 +122,23 @@ class NativeCaretTests(TestCase):
                 self.assertEqual(room._native_read_search_value(shell,data,owned,"합성 이름🩷",Mock()),expected)
                 native.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","read_search_value",
                                                "합성 이름🩷","122,83,1166,102",timeout=5)
+        room.desktop.press.assert_not_called()
+
+    def test_readback_after_resize_does_not_repeat_an_attempted_copy(self):
+        # 목적/방법: 첫 복사 실패 뒤 같은 창을 다시 관찰해도 쓰기와 복사
+        # 키를 다시 보내지 않는다. 새 네이티브 증거 조회만 가능하다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[*self.edit[:-1],48]
+        data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        used=[False]
+        with patch.object(room,"_native_read_search_value",return_value="unavailable") as read, \
+             patch.object(h,"copy_guarded_search",return_value="unavailable") as copy:
+            for _ in range(2):
+                self.assertEqual(room._owned_search_readback(
+                    shell,data,owned,"합성 검색",Mock(),lambda:data,copy_used=used),"unavailable")
+        self.assertEqual(read.call_count,2)
+        copy.assert_called_once()
         room.desktop.press.assert_not_called()
 
     def test_observed_search_caret_needs_independent_native_proof(self):
@@ -522,27 +589,28 @@ class NativeCaretTests(TestCase):
         room.desktop.press.assert_not_called()
 
     def test_repaint_uses_only_exact_crop_and_does_not_override_provider_conflict(self):
-        # 목적/방법: UIA가 값을 못 읽을 때만 편집칸 크롭을 비교한다. 공백·이모지 차이를 허용하지 않는다.
+        # 목적/방법: UIA 값이 없을 때만 현재 최대화 검색칸을 비교하며
+        # 기존 크기를 복원하거나 공백·이모지 차이를 허용하지 않는다.
         window=Shell(10,20,"start","카카오톡",1280,800)
-        restored=Shell(10,20,"start","카카오톡",400,640)
         room=h.HybridRoom(desktop=Mock(),native=Mock())
-        receipts=[{"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}},
-                  {"state":"changed","mode":"normal","geometry":{"before":[1280,800],"after":[400,640]}}]
+        receipt={"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}}
         for flags,reads,exact,uses_ocr in ((48,{"합성방"},False,True),
                                            (48,{"합성방🩷"},True,True),
                                            (48|1024,{"합성방🩷"},False,False)):
-            frame={"bounds":[440,80,400,640],"rows":[[16,122,83,164,19,50004,0,1,0,0,flags]],
+            frame={"bounds":[0,0,1280,800],"rows":[[16,122,83,164,19,50004,0,1,0,0,flags]],
                    "_verified_visual_chat":True}
             with self.subTest(flags=flags,exact=exact),patch.object(room,"_guard_shell",return_value=(0,0,1280,800)), \
-                 patch.object(h,"shell_identity",return_value=restored),patch.object(h.time,"sleep"), \
-                 patch.object(h.window_maximize,"display_mode",side_effect=receipts), \
+                 patch.object(h,"shell_identity",return_value=window),patch.object(h.time,"sleep"), \
+                 patch.object(h.window_maximize,"display_mode",return_value=receipt) as display, \
                  patch.object(h,"_image"),patch.object(h,"_ocr_names",return_value=reads) as ocr:
                 if flags&1024:
                     with self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
                         room._repaint_search_readback(window,{},"합성방🩷",Mock(),lambda:frame)
                 else:
                     self.assertEqual(room._repaint_search_readback(window,{}, "합성방🩷",Mock(),lambda:frame),
-                                     (restored,frame,exact))
+                                     (window,frame,exact))
                 self.assertEqual(ocr.called,uses_ocr)
+                display.assert_called_once()
+                self.assertEqual(len(display.call_args.args),1)
         room.desktop.press.assert_not_called()
         room.native.verify_query.assert_not_called()

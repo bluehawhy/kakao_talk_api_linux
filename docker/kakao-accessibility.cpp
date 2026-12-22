@@ -279,7 +279,8 @@ static bool search_native_caret(const Client &c,RECT &caret) {
         EqualRect(&next.rcCaret,&info.rcCaret) && c.guard();
 }
 
-static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected) {
+static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected,BSTR *read_value=nullptr) {
+    if(read_value) *read_value=nullptr;
     IAccessible *raw=nullptr;
     if(FAILED(AccessibleObjectFromWindow(hwnd,OBJID_CLIENT,IID_IAccessible,
                                       reinterpret_cast<void **>(&raw))) || !raw) return false;
@@ -307,8 +308,17 @@ static bool focused_by_msaa(const Client &c,HWND hwnd,const RECT &expected) {
         (state.lVal&STATE_SYSTEM_FOCUSED) &&
         !(state.lVal&(STATE_SYSTEM_READONLY|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE|
                       STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN)) &&
-        SUCCEEDED(target->accLocation(&x,&y,&w,&h,child)) &&
-        x==expected.left && y==expected.top && w==expected.right-expected.left && h==expected.bottom-expected.top;
+         SUCCEEDED(target->accLocation(&x,&y,&w,&h,child)) &&
+         x==expected.left && y==expected.top && w==expected.right-expected.left && h==expected.bottom-expected.top;
+    // The search-value caller already verified its exact Win32 field and
+    // foreground. Only that caller requests a value; composer focus checks
+    // still never read this property.
+    if(ok && read_value && c.guard()) {
+        BSTR value=nullptr;
+        if(SUCCEEDED(target->get_accValue(child,&value)) && c.guard())
+            *read_value=value;
+        else SysFreeString(value);
+    }
     VariantClear(&focus); VariantClear(&role); VariantClear(&state);
     return ok;
 }
@@ -2093,6 +2103,14 @@ static int read_search_value(const Client &c,const wchar_t *query,const wchar_t 
     // Native hit+role+accLocation remain independent of the provider Value.
     const auto msaa=msaa_read_at(c,rect,false);
     witness(msaa.get(),2);
+    // A point lookup can land on the Qt wrapper. The separately verified
+    // MSAA focus child may expose the value for the exact same edit.
+    BSTR msaa_focused=nullptr;
+    if(win32_owned_search_hit(c,focus,rect)) {
+        focused_by_msaa(c,focus,rect,&msaa_focused);
+        const String focused_value(msaa_focused);
+        witness(focused_value.get(),2);
+    }
 
     // WM_GETTEXT can return the wrong title for an arbitrary Qt/native
     // wrapper. Use it on the exact, focused, real Unicode Edit child only.

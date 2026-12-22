@@ -279,21 +279,30 @@ class LiveSearchCheck:
         if initial.get("state")!="observed" or initial.get("geometry",{}).get("after")!=list(geo[2:]):
             raise LiveSearchError(reason)
         if initial.get("mode")=="normal":
-            plan=("maximize","restore")
+            steps.append("repaint_maximize_requested")
+            shell,geo,frame=self._measured_resize(shell,geo,authorize,"maximize",reason,query=query)
+            steps.append("repaint_maximize_measured")
         elif initial.get("mode")=="maximized":
-            plan=("restore",)
+            steps.append("repaint_keep_maximized")
+            frame=self._snapshot(shell,geo,authorize,query)
         else:
             raise LiveSearchError(reason)
-        for index,action in enumerate(plan):
-            steps.append("repaint_"+action+"_requested")
-            shell,geo,frame=self._measured_resize(shell,geo,authorize,action,reason,query=query)
-            steps.append("repaint_"+action+"_measured")
-            current_view=self._view(frame)
-            # Intermediate maximize can itself paint blank; restore is still
-            # safe on the same measured native window, with no keyboard I/O.
-            # A positively different view means another interaction intervened.
-            if current_view=="friends" or (index==len(plan)-1 and current_view!="chats"):
-                raise LiveSearchError(reason)
+
+        if self._view(frame)=="blank":
+            # Only a proved white surface permits the same-window shortcut
+            # cycle. Its native checks prove return to the original size.
+            expected=window_maximize.Window(*self._tab_identity(shell))
+            try:
+                self._guard(shell,geo,authorize)
+                window_maximize.repaint_shortcut(authorize,expected)
+                self._guard(shell,geo,authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                raise LiveSearchError(reason) from exc
+            steps.append("repaint_maximized_cycle_verified")
+            frame=self._snapshot(shell,geo,authorize,query)
+        if self._view(frame)!="chats":
+            raise LiveSearchError(reason)
+        self._focus(frame)
         return shell,geo,frame
 
     def _tab(self,session,authorize):
@@ -560,10 +569,13 @@ class LiveSearchCheck:
                     raise LiveSearchError("search_value_observation_failed",True)
                 if method=="unavailable":
                     steps.append("copy_requested")
-                    method=copy_guarded_search(self.desktop,owned_focus,query)
+                    method=copy_guarded_search(self.desktop,owned_focus,query,
+                                               receipt=lambda code:steps.append("clipboard_"+code))
                     steps.append("copy_"+method)
                     if method=="mismatch":
                         raise LiveSearchError("search_copy_mismatch")
+                    if method=="blocked":
+                        raise LiveSearchError("search_copy_selection_unconfirmed",True)
                     if method=="unavailable":
                         # LIVE-03 remains an accessibility/clipboard check;
                         # regular open review may explicitly validate pixels.

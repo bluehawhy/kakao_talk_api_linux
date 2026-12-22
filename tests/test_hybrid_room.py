@@ -786,7 +786,8 @@ class HybridRoomTests(unittest.TestCase):
         header=[11,88,36,50,25,50019,0,1,1,0,48]
         wrong=[16,102,33,219,19,50004,0,1,0,0,0]
         edit=[16,124,95,1050,25,50004,1,1,0,0,48|512]
-        initial={"bounds":[0,0,400,640],"rows":[header]}
+        button=[13,275,40,34,32,50000,1,1,2,0,48]
+        initial={"bounds":[0,0,400,640],"rows":[header,button]}
         failed={**initial,"rows":[header,wrong]}
         new={"bounds":[0,0,1280,800],"rows":[header,edit]}
         focused={**new,"_native_search_caret":[16,160,97,1,19]}
@@ -795,7 +796,8 @@ class HybridRoomTests(unittest.TestCase):
              patch.object(room,"_guard_shell",side_effect=lambda sh,*a:(0,0,sh.width,sh.height)), \
              patch.object(room,"_click_main") as click, \
              patch.object(h.nav,"visually_chat",return_value=True), \
-             patch.object(h.window_maximize,"alternate_verified_mode",return_value=True) as resize, \
+             patch.object(h.window_maximize,"display_mode",return_value={"state":"changed","mode":"maximized",
+                 "geometry":{"before":[400,640],"after":[1280,800]}}) as resize, \
              patch.object(h,"shell_identity",return_value=fresh), \
              patch.object(h,"_geometry",return_value=(0,0,1280,800)), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
@@ -803,36 +805,43 @@ class HybridRoomTests(unittest.TestCase):
             _,_,verified=room._prepare_search_once(shell,"합성방",authorize=Mock(),recover_query_paint=True)
         self.assertTrue(verified)
         resize.assert_called_once()
-        self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
-        native.shortcut.assert_called_once_with(shell)
+        self.assertEqual(resize.call_args.args[1],"maximize")
+        self.assertEqual([c.args[2] for c in click.call_args_list],[button,edit])
+        native.shortcut.assert_not_called()
 
-    def test_returned_main_recovers_stale_nonwhite_surface_before_search(self):
-        # 목적/방법: 1:1 채팅에서 복귀한 메인 화면이 하얗지는 않아도
-        # 탭 제목이 보이지 않으면 먼저 동일 메인 크기를 한 번 검증 변경한다.
+    def test_narrow_main_recovers_stale_nonwhite_surface_before_search(self):
+        # 목적/방법: 방에서 복귀했든 처음부터 메인에 있었든 같은 카카오
+        # 좁은 창의 탭 소유권이 없으면 입력 전 한 번만 최대화한다.
         shell=Shell(42,9,"10","카카오톡",400,640)
         fresh=Shell(42,9,"10","카카오톡",1280,800)
         prior=Focus(85,85,"합성 채팅방",9,"10")
         data={"bounds":[0,0,400,640],"rows":[]}
         current={"bounds":[0,0,1280,800],"rows":[[11,88,36,50,25,50019,0,1,1,0,48]]}
-        room=h.HybridRoom(desktop=Mock(),native=Mock())
-        room.native.shortcut.side_effect=h.DesktopError("stop_after_confirmed_recovery")
-        with patch.object(h,"current_focus",return_value=prior), \
-             patch.object(h,"assert_unique_room") as prior_guard, \
-             patch.object(room,"_guard_shell",side_effect=lambda sh,*a:(0,0,sh.width,sh.height)), \
-             patch.object(room,"_observe",side_effect=[data,current]) as read, \
-             patch.object(h,"shell_identity",return_value=fresh), \
-             patch.object(h,"_geometry",return_value=(0,0,1280,800)), \
-             patch.object(h.AutoSelfRoom,"header",return_value=None),patch.object(h,"_image"), \
-             patch.object(h.nav,"visually_chat",return_value=True),patch.object(h.time,"sleep"), \
-             patch.object(h.window_maximize,"alternate_verified_mode",return_value=True) as resize:
-            with self.assertRaisesRegex(h.DesktopError,"stop_after_confirmed_recovery"):
-                room._prepare_search_once(shell,"합성",authorize=Mock(),recover_query_paint=True)
-        self.assertEqual(read.call_count,2)
-        prior_guard.assert_called_once_with(prior.title,prior)
-        resize.assert_called_once()
-        room.native.shortcut.assert_called_once_with(fresh)
-        room.desktop.click_positioned.assert_not_called()
-        room.desktop.press.assert_not_called()
+        for previous in (None,prior):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            room.native.shortcut.side_effect=h.DesktopError("stop_after_confirmed_recovery")
+            with self.subTest(previous=previous),patch.object(h,"current_focus",return_value=previous), \
+                 patch.object(h,"assert_unique_room") as prior_guard, \
+                 patch.object(room,"_guard_shell",side_effect=lambda sh,*a:(0,0,sh.width,sh.height)), \
+                 patch.object(room,"_observe",side_effect=[data,current]) as read, \
+                 patch.object(h,"shell_identity",return_value=fresh), \
+                 patch.object(h,"_geometry",return_value=(0,0,1280,800)), \
+                 patch.object(h.AutoSelfRoom,"header",return_value=("채팅",40)),patch.object(h,"_image"), \
+                 patch.object(h.nav,"visually_chat",return_value=True),patch.object(h.time,"sleep"), \
+                 patch.object(h.window_maximize,"display_mode",return_value={"state":"changed","mode":"maximized",
+                     "geometry":{"before":[400,640],"after":[1280,800]}}) as resize:
+                with self.assertRaisesRegex(h.DesktopError,"stop_after_confirmed_recovery"):
+                    room._prepare_search_once(shell,"합성",authorize=Mock(),recover_query_paint=True)
+            self.assertEqual(read.call_count,2)
+            if previous is None:
+                prior_guard.assert_not_called()
+            else:
+                prior_guard.assert_called_once_with(prior.title,prior)
+            resize.assert_called_once()
+            self.assertEqual(resize.call_args.args[1],"maximize")
+            room.native.shortcut.assert_called_once_with(fresh)
+            room.desktop.click_positioned.assert_not_called()
+            room.desktop.press.assert_not_called()
 
     def test_return_recovery_rejects_replaced_main_without_any_input(self):
         # 목적/방법: 클라이언트가 교체됐거나 창 위치가 검증대로 바뀌지
@@ -848,7 +857,9 @@ class HybridRoomTests(unittest.TestCase):
                  patch.object(h,"_geometry",return_value=(0,0,1280,800)), \
                  patch.object(h.AutoSelfRoom,"header",return_value=None),patch.object(h,"_image"), \
                  patch.object(h.time,"sleep"), \
-                 patch.object(h.window_maximize,"alternate_verified_mode",return_value=resize_ok) as resize:
+                 patch.object(h.window_maximize,"display_mode",return_value=(
+                     {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[1280,800]}}
+                     if resize_ok else {"state":"unconfirmed","mode":"normal"})) as resize:
                 with self.assertRaisesRegex(NamedChatError,
                         "task_window_changed" if resize_ok else "main_reactivation_render_unverified"):
                     room._prepare_search_once(shell,"합성",authorize=Mock(),recover_query_paint=True)

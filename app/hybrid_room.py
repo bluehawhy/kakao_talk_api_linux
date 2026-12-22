@@ -654,7 +654,7 @@ class HybridRoom:
         print("KAKAO_SEARCH_READ verdict",verdict,flush=True)
         return verdict
 
-    def _owned_search_readback(self,shell,data,edit,name,authorize,observe):
+    def _owned_search_readback(self,shell,data,edit,name,authorize,observe,*,copy_used=None):
         """Use native readback, then exact copy only from the same owned Edit."""
         if edit[10]&1536:
             return "uia_value" if edit[10]&16384 else "mismatch"
@@ -677,9 +677,13 @@ class HybridRoom:
         items=nav._search_edits(data)
         if len(items)!=1 or items[0][1:6]!=edit[1:6] or nav._keyboard_search_edit(data) is None:
             return "unavailable"
+        if copy_used is not None:
+            if copy_used[0]:
+                return "unavailable"
+            copy_used[0]=True
         return copy_guarded_search(self.desktop,same_owned_edit,name)
 
-    def _repaint_search_readback(self,shell,data,name,authorize,observe):
+    def _repaint_search_readback(self,shell,data,name,authorize,observe,*,copy_used=None):
         """Repaint the same client once after a write; never enter text again."""
         try:
             authorize()
@@ -690,17 +694,23 @@ class HybridRoom:
             if (mode.get("state")!="observed" or initial not in {"normal","maximized"} or
                     mode.get("geometry",{}).get("after")!=list(before[2:])):
                 _reject("search_repaint_unconfirmed")
-            action="maximize" if initial=="normal" else "restore"
-            print("KAKAO_HYBRID search_readback_repaint",action,flush=True)
-            resized=window_maximize.display_mode(authorize,action,expected=expected)
-            measured=resized.get("geometry",{})
-            if (resized.get("state")!="changed" or
-                    resized.get("mode")!=("maximized" if initial=="normal" else "normal") or
-                    measured.get("before")!=list(before[2:]) or measured.get("after")==measured.get("before")):
-                _reject("search_repaint_unconfirmed")
+            expected_size=list(before[2:])
+            if initial=="normal":
+                print("KAKAO_HYBRID search_readback_repaint maximize",flush=True)
+                resized=window_maximize.display_mode(authorize,"maximize",expected=expected)
+                measured=resized.get("geometry",{})
+                if (resized.get("state")!="changed" or resized.get("mode")!="maximized" or
+                        measured.get("before")!=expected_size or measured.get("after")==expected_size):
+                    _reject("search_repaint_unconfirmed")
+                expected_size=measured.get("after")
+            else:
+                # A readback failure does not justify discarding working
+                # geometry. Restoring here strands subsequent requests in a
+                # narrow Wine pane whose heading/control hits may disappear.
+                print("KAKAO_HYBRID search_readback_keep_maximized",flush=True)
             time.sleep(.28)
             fresh=shell_identity(shell.id,focused=True)
-            if not self._same_client(shell,fresh) or measured.get("after")!=[fresh.width,fresh.height]:
+            if not self._same_client(shell,fresh) or expected_size!=[fresh.width,fresh.height]:
                 _reject("search_repaint_unconfirmed")
 
             def read():
@@ -725,7 +735,8 @@ class HybridRoom:
             else:
                 method="unavailable"
                 if focused:
-                    method=self._owned_search_readback(fresh,result,edit,name,authorize,observe)
+                    method=self._owned_search_readback(fresh,result,edit,name,authorize,observe,
+                                                       copy_used=copy_used)
                     again,current,_=read()
                     if current[1:6]!=edit[1:6]:
                         _reject("search_repaint_unconfirmed")
@@ -755,6 +766,7 @@ class HybridRoom:
     def _prepare_search_once(self,shell,name,*,authorize,strict=False,require_exact_query=False,
                              recover_query_paint=False,on_dispatch=lambda:None):
         tab_trace=[]
+        copy_used=[False]
 
         def log_tab_failure(reason):
             print("KAKAO_CHAT_TAB_DIAG "+json.dumps(
@@ -788,20 +800,30 @@ class HybridRoom:
             heading=AutoSelfRoom.header(Frame(img,x,y))
             return bool(heading and heading[0]=="친구")
 
-        def recover_returned_main(reason):
+        def recover_returned_main(reason,*,explicit_preparation=False,white=False):
             nonlocal shell,room_reflow_used,recovery
-            if not returning_from_room or room_reflow_used:
+            if room_reflow_used or (not returning_from_room and not explicit_preparation):
                 _reject("main_reactivation_render_unverified")
             room_reflow_used=True
             authorize()
             before=self._guard_shell(shell)
             chosen=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
-            if not window_maximize.alternate_verified_mode(authorize,chosen):
+            result=window_maximize.display_mode(authorize,"maximize",expected=chosen)
+            measured=result.get("geometry",{})
+            state=result.get("state")
+            if (result.get("mode")!="maximized" or state not in {"changed","unchanged"} or
+                    measured.get("before")!=list(before[2:]) or not measured.get("after") or
+                    (measured.get("before")==measured.get("after"))!=(state=="unchanged")):
                 _reject("main_reactivation_render_unverified")
+            if state=="unchanged" and white:
+                # The same-window shortcut proves both resize edges and
+                # returns to the original maximized geometry before use.
+                window_maximize.repaint_shortcut(authorize,chosen)
             time.sleep(.30)
             fresh=shell_identity(shell.id,focused=True)
             after=_geometry(fresh)
-            if not self._same_client(fresh,shell) or after[2:]==before[2:]:
+            if (not self._same_client(fresh,shell) or measured.get("after")!=list(after[2:]) or
+                    (state=="unchanged" and after!=before)):
                 _reject("task_window_changed")
             shell=fresh
             try:
@@ -817,6 +839,33 @@ class HybridRoom:
             recovery.used=True  # only one measured resize in this recovery
             print("KAKAO_HYBRID main_reactivation recovered",reason,after[2:],flush=True)
             return result
+
+        def narrow_main_needs_preparation(frame):
+            if not recover_query_paint or strict or frame["bounds"][2]>=720:
+                return False
+            if nav.main_render_missing(frame):
+                return True
+            if nav._header(frame):
+                if nav._search_edit(frame):
+                    return False
+                try:
+                    nav.target(frame,"search_button",visual=False)
+                    return False
+                except nav.NavigationError:
+                    return True
+            # The narrow public Friends heading can make a confirmed,
+            # independently owned tab actionable without maximizing.
+            # Visible Chats pixels alone never authorize a click or a key.
+            img=_image(frame)
+            x,y,_,_=frame["bounds"]
+            heading=AutoSelfRoom.header(Frame(img,x,y))
+            if heading and heading[0]=="친구":
+                try:
+                    nav.target(frame,"chat_tab",visual=False)
+                    return False
+                except nav.NavigationError:
+                    pass
+            return True
 
         def recover():
             nonlocal shell
@@ -854,12 +903,20 @@ class HybridRoom:
             try:
                 data=snapshot()
             except DesktopError as exc:
-                if not returning_from_room or str(exc)!="accessibility_frame_changed":
+                if str(exc)!="accessibility_frame_changed":
                     raise
-                data=recover_returned_main("frame_changed")
+                if recover_query_paint and not strict and shell.width<720:
+                    data=recover_returned_main("narrow_frame_changed",explicit_preparation=True)
+                elif returning_from_room:
+                    data=recover_returned_main("frame_changed")
+                else:
+                    raise
             self._guard_shell(shell,data)
-            if returning_from_room and not public_main_ready(data):
-                data=recover_returned_main("main_surface_unverified")
+            if narrow_main_needs_preparation(data):
+                data=recover_returned_main("narrow_controls_unverified",explicit_preparation=True,
+                                           white=nav.main_render_missing(data))
+            elif returning_from_room and not public_main_ready(data):
+                data=recover_returned_main("main_surface_unverified",white=nav.main_render_missing(data))
             data=require_rendered_client(data)
             nav.record_chat_tab(tab_trace,"activated",data)
 
@@ -960,26 +1017,15 @@ class HybridRoom:
                 self._guard_shell(shell,data)
                 owned=rendered and nav._search_edit(data)
                 keyboard=keyboard_edit(data) if rendered else None
-                if not owned and keyboard is None and nav._header(data):
+                if not room_reflow_used and not owned and keyboard is None and nav._header(data):
                     nav.record_chat_tab(tab_trace,"search_edit_before_resize",data)
-                    target=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
-                    old_geometry=self._guard_shell(shell,data)
-                    if window_maximize.alternate_verified_mode(authorize,target):
-                        fresh=shell_identity(shell.id,focused=True)
-                        if not self._same_client(shell,fresh) or _geometry(fresh)==old_geometry:
-                            _reject("hybrid_window_geometry_changed")
-                        shell=fresh
-                        # Repaint and UIA enumeration lag behind the resize.
-                        # Reacquire the heading and Edit; never reuse old row.
-                        time.sleep(.30)
-                        data=snapshot()
-                        self._guard_shell(shell,data)
-                        data,rendered=verify_chat_view(data,allow_recovery=False)
-                        self._guard_shell(shell,data)
-                        nav.record_chat_tab(tab_trace,"search_edit_after_resize",data)
-                        owned=rendered and nav._search_edit(data)
-                        keyboard=keyboard_edit(data) if rendered else None
-                        print("KAKAO_HYBRID search_edit_resize_verified",bool(owned or keyboard is not None),flush=True)
+                    data=recover_returned_main("search_edit_unverified",explicit_preparation=True)
+                    data,rendered=verify_chat_view(data,allow_recovery=False)
+                    self._guard_shell(shell,data)
+                    nav.record_chat_tab(tab_trace,"search_edit_after_resize",data)
+                    owned=rendered and nav._search_edit(data)
+                    keyboard=keyboard_edit(data) if rendered else None
+                    print("KAKAO_HYBRID search_edit_resize_verified",bool(owned or keyboard is not None),flush=True)
             if not nav._header(data) or (not owned and keyboard is None):
                 print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)
                 nav.record_chat_tab(tab_trace,"search_edit_unverified",data)
@@ -1077,7 +1123,8 @@ class HybridRoom:
                         exact=exact or bool(current[10]&16384)
                         if not exact and still_focused and not strict:
                             if recover_query_paint:
-                                method=self._owned_search_readback(shell,result,current,name,authorize,snapshot)
+                                method=self._owned_search_readback(shell,result,current,name,authorize,snapshot,
+                                                                   copy_used=copy_used)
                                 if method in {"mismatch","blocked"}:
                                     _reject("search_text_unverified")
                                 exact=method in {"uia_value","msaa_value","win32_value","clipboard"}
@@ -1098,7 +1145,8 @@ class HybridRoom:
                         # rerun query replacement against a new desktop state.
                         _reject("hybrid_search_field_unverified")
                     if not exact and recover_query_paint and not strict:
-                        shell,result,exact=self._repaint_search_readback(shell,result,name,authorize,snapshot)
+                        shell,result,exact=self._repaint_search_readback(shell,result,name,authorize,snapshot,
+                                                                        copy_used=copy_used)
                     elif nav.main_render_missing(result):
                         # Recover and re-read ownership/value only. No search write is replayed.
                         result=require_rendered_client(result)
@@ -1146,7 +1194,7 @@ class HybridRoom:
                 copied=False
                 if recover_query_paint and not strict:
                     checked,edit=keep_search_focus()
-                    method=self._owned_search_readback(shell,checked,edit,name,authorize,snapshot)
+                    method=self._owned_search_readback(shell,checked,edit,name,authorize,snapshot,copy_used=copy_used)
                     if method in {"mismatch","blocked"}:
                         _reject("search_text_unverified")
                     copied=method in {"uia_value","msaa_value","win32_value","clipboard"}
@@ -1159,7 +1207,7 @@ class HybridRoom:
                 try:
                     data=snapshot()
                     if recover_query_paint and not strict and nav.main_render_missing(data):
-                        return self._repaint_search_readback(shell,data,name,authorize,snapshot)
+                        return self._repaint_search_readback(shell,data,name,authorize,snapshot,copy_used=copy_used)
                     data=require_rendered_client(data)
                 except (NamedChatError,DesktopError) as exc:
                     if recover_query_paint:
@@ -1175,7 +1223,7 @@ class HybridRoom:
                 search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
                 query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
                 if not query_verified and recover_query_paint and not strict:
-                    return self._repaint_search_readback(shell,data,name,authorize,snapshot)
+                    return self._repaint_search_readback(shell,data,name,authorize,snapshot,copy_used=copy_used)
                 print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
             return shell,data,query_verified
 

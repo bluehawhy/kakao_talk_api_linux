@@ -17,7 +17,7 @@ import time
 from PIL import Image
 
 from app.operation_log import legacy_line
-from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
+from app.desktop_control import ClipboardProofError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.internal_draft import _LOCAL_DISPLAY, _proc_identity, current_focus, temporary_clipboard
 from app.internal_room_target import RoomTargetError, assert_unique_room
 
@@ -45,7 +45,7 @@ class ClosedRoomError(DesktopError):
         self.status = self._STATUS[code]
 
 
-def copy_guarded_search(control, guard, expected):
+def copy_guarded_search(control, guard, expected, *, receipt=None):
     """Compare an owned one-line search Edit without exposing its text."""
     guarded_error=[]
     def checked():
@@ -54,24 +54,39 @@ def copy_guarded_search(control, guard, expected):
         except Exception as exc:
             guarded_error.append(exc)
             raise
+    def report(code):
+        print("KAKAO_SEARCH_COPY",code,flush=True)
+        if receipt is not None:
+            receipt(code)
     checked()
-    control.press("Home")
+    try:
+        control.press("Home")
+    except DesktopError:
+        report("selection_start_unconfirmed")
+        return "blocked"
     checked()
-    control.press("shift+End")
+    try:
+        control.press("shift+End")
+    except DesktopError:
+        report("selection_range_unconfirmed")
+        return "blocked"
     checked()
     try:
         copied=control.copy_selection(timeout=1.5,guard=checked)
-    except DesktopError:
+    except DesktopError as exc:
         if guarded_error:
             raise guarded_error[0]
         checked()
         control.press("Right")
         checked()
+        report(exc.reason if isinstance(exc,ClipboardProofError) else "copy_unavailable")
         return "unavailable"
     checked()
     control.press("Right")
     checked()
-    return "clipboard" if copied==expected else "mismatch"
+    verdict="clipboard" if copied==expected else "mismatch"
+    report("copy_exact" if verdict=="clipboard" else "copy_value_mismatch")
+    return verdict
 
 
 @dataclass(frozen=True)

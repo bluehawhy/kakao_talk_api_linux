@@ -241,30 +241,34 @@ class LiveSearchTests(TestCase):
                                              "query_steps":["chats_painted","search_shortcut_sent"]})
         self.desktop.press.assert_called_once_with("ctrl+f")
 
-    def test_repaint_after_title_overlap_uses_normal_resize_cycle_without_search_retry(self):
-        # 목적/방법: 검색 활성화 한 번 뒤 제목에 겹친 Edit가 남으면 동일 창의 최대화·복원만 하고 자연스러운 커서가 나타난 뒤 입력한다.
+    def test_white_repaint_does_not_leave_maximized_search_or_repeat_input(self):
+        # 목적/방법: 실제 흰 화면일 때만 동일 창의 크기 재그리기를 하고,
+        # 최종 최대화 영역에서 커서를 다시 확인해 검색어를 한 번만 입력한다.
         tab=self.begin()
         stale=frame(field=STALE_EDIT)
         self.native_write.return_value=True
-        transient=frame(kind="blank")
         big=Shell(8,15,"fixture-process","카카오톡",400,660)
         geo=(0,0,400,660)
-        transient["_native_shell"],transient["_native_geometry"]=big,geo
-        responses=[
-            {"state":"observed","mode":"normal","geometry":{"after":[400,640]}},
-            {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}},
-            {"state":"changed","mode":"normal","geometry":{"before":[400,660],"after":[400,640]}},
-        ]
-        with patch.object(checks.window_maximize,"display_mode",side_effect=responses) as resize, \
-             patch.object(checks,"shell_identity",side_effect=[*([SHELL]*6),*([big]*3),*([SHELL]*12)]), \
-             patch.object(checks,"_geometry",side_effect=[*([GEO]*6),*([geo]*3),*([GEO]*12)]):
-            r=self.query(tab,frames=[stale,stale,stale,transient,self.empty,self.empty,self.exact,self.exact])
+        def at_maximum(view):
+            return {**view,"_native_shell":big,"_native_geometry":geo}
+        def resize(auth,action=None,*,expected):
+            if action is None:
+                return {"state":"observed","mode":"normal","geometry":{"after":[400,640]}}
+            self.assertEqual(action,"maximize")
+            self.current[:]=[big,geo]
+            return {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}}
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as display, \
+             patch.object(checks.window_maximize,"repaint_shortcut") as repaint:
+            r=self.query(tab,frames=[stale,stale,stale,at_maximum(frame(kind="blank")),
+                at_maximum(self.empty),at_maximum(self.empty),at_maximum(self.exact),at_maximum(self.exact)])
         self.assertEqual(r.json().get("state"),"query_verified",r.json())
+        self.assertEqual(r.json()["client_size"],[400,660])
         self.assertEqual(r.json()["query_steps"],[
             "chats_painted","search_shortcut_sent","repaint_maximize_requested","repaint_maximize_measured",
-            "repaint_restore_requested","repaint_restore_measured","focus_ok","native_input_attempted",
-            "value_read_requested","value_read","render_verified"])
-        self.assertEqual([c.args[1:] for c in resize.call_args_list],[(),("maximize",),("restore",)])
+            "repaint_maximized_cycle_verified","focus_ok","native_input_attempted","value_read_requested",
+            "value_read","render_verified"])
+        self.assertEqual([c.args[1:] for c in display.call_args_list],[(),("maximize",)])
+        repaint.assert_called_once()
         self.desktop.press.assert_called_once_with("ctrl+f")
         self.native_write.assert_called_once()
 
