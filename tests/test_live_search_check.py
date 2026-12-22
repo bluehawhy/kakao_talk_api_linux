@@ -68,9 +68,8 @@ class LiveSearchTests(TestCase):
         self.enterContext(patch.object(checks.nav,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks.time,"sleep"))
         self.enterContext(patch.object(self.worker,"_view",side_effect=lambda f:f["_test_kind"]))
-        self.clipboard=self.enterContext(patch.object(checks,"temporary_clipboard"))
-        self.verify_clipboard=Mock(side_effect=lambda *,guard:guard())
-        self.clipboard.return_value.__enter__.return_value=self.verify_clipboard
+        self.native_paste=self.enterContext(patch.object(
+            self.worker,"_native_clipboard",return_value=("attempted","paste_sent")))
         self.enterContext(patch.object(main,"_live_search",self.worker))
         self.enterContext(patch.object(main,"authorize_viewer_session",side_effect=self.authorize))
         self.client=TestClient(main.app)
@@ -99,7 +98,7 @@ class LiveSearchTests(TestCase):
 
     def query(self,tab,request=None,frames=None):
         self.snap.side_effect=(frames if frames is not None else
-                               [self.empty,self.empty,self.empty,self.empty,self.empty,self.exact,self.exact])
+                               [self.empty,self.empty,self.empty,self.exact,self.exact])
         return self.post("query",tab_ticket=tab,query="합성검색",request_id=str(request or uuid4()))
 
     def test_real_route_three_independent_stages(self):
@@ -116,13 +115,15 @@ class LiveSearchTests(TestCase):
         query=self.query(tab["tab_ticket"]).json()
         self.assertEqual(query["state"],"query_verified")
         self.assertEqual(query["evidence"],"uia_value")
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
         n=self.commands.call_count
         self.snap.side_effect=[self.exact,self.exact]
         result=self.post("results",tab_ticket=tab["tab_ticket"],query_ticket=query["query_ticket"])
         self.assertEqual(result.json(),{"state":"results_exact","visible_rows":1,"exact_rows":[1],"client_size":[400,640]})
         self.assertEqual(self.commands.call_count,n)
-        self.assertEqual(self.desktop.press.call_count,2)
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
         self.assertNotIn("합성검색",result.text)
 
     def test_stage1_calls_the_shared_transport_without_prewarming_pointer(self):
@@ -485,11 +486,12 @@ class LiveSearchTests(TestCase):
         self.native_write.side_effect=refused
         self.native_read.return_value="msaa_value"
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True,results=[ROW])
-        r=self.query(tab,frames=[self.empty]*5+[unknown,unknown])
+        r=self.query(tab,frames=[self.empty]*3+[unknown,unknown])
         self.assertEqual(r.json().get("evidence"),"msaa_value",r.json())
-        self.assertEqual(r.json()["input_transport"],"clipboard")
+        self.assertEqual(r.json()["input_transport"],"native_clipboard")
         self.desktop.copy_selection.assert_not_called()
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_staged_virtual_pane_native_no_write_receipt_uses_owned_clipboard(self):
         # 목적/방법: 실서비스 단계 API가 Wine 가상 Pane에서 네이티브
@@ -503,13 +505,13 @@ class LiveSearchTests(TestCase):
                            b"search_value_prekey value_pattern_native_edit_class_unverified") as bridge):
             r=self.query(tab)
         self.assertEqual(r.json().get("state"),"query_verified",r.json())
-        self.assertEqual(r.json()["input_transport"],"clipboard")
-        self.assertIn("clipboard_payload_verified",r.json()["query_steps"])
+        self.assertEqual(r.json()["input_transport"],"native_clipboard")
+        self.assertIn("native_clipboard_attempted_paste_sent",r.json()["query_steps"])
         self.assertNotIn("native_input_attempted",r.json()["query_steps"])
         bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","staged_search_query",
                                        "합성검색","122,83,286,102",timeout=9)
-        self.verify_clipboard.assert_called_once()
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_focus_refusal_and_unattested_return_never_grant_clipboard(self):
         # 목적/방법: 명시된 컨트롤 소유권 충돌 또는 사전 거절 증명
@@ -525,49 +527,96 @@ class LiveSearchTests(TestCase):
                 r=self.query(tab,frames=[self.empty,self.empty])
                 self.assertEqual(r.json()["detail"]["code"],
                     "search_native_focus_unverified" if refusal else "native_search_input_unconfirmed")
-        self.clipboard.assert_not_called()
+        self.native_paste.assert_not_called()
         self.desktop.press.assert_not_called()
 
-    def test_displaced_clipboard_payload_prevents_paste_without_repeating_select(self):
-        # 목적/방법: Ctrl+A 뒤 X 선택에 다른 값이 들어오도록 모사한다.
-        # Ctrl+V는 실행하지 않고 동일 요청 재시도에서도 다시 입력하지 않는다.
+    def test_displaced_native_clipboard_after_select_is_terminal_without_retry(self):
+        # 목적/방법: Win32 선택 후 클립보드 임대가 바뀐 경우를 모사한다.
+        # 다른 키 입력 경로를 쓰지 않으며, 동일 요청을 보내도 다시 실행하지 않는다.
         tab=self.begin()
-        self.verify_clipboard.side_effect=checks.DraftRejected("synthetic displaced payload")
+        self.native_paste.return_value=("attempted","clipboard_payload_unverified_after_select")
         req=uuid4()
-        r=self.query(tab,req,frames=[self.empty]*4)
+        r=self.query(tab,req,frames=[self.empty]*3)
         detail=r.json()["detail"]
-        self.assertEqual(detail["code"],"search_clipboard_payload_unverified")
+        self.assertEqual(detail["code"],"native_search_clipboard_unconfirmed")
         self.assertTrue(detail["action_attempted"])
-        self.assertEqual(detail["query_steps"][-1],"clipboard_payload_unverified")
+        self.assertEqual(detail["query_steps"][-1],"native_clipboard_attempted_clipboard_payload_unverified_after_select")
         self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
-        self.desktop.press.assert_called_once_with("ctrl+a")
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
-    def test_caret_conflict_during_clipboard_read_prevents_paste(self):
-        # 목적/방법: 임시 X 클립보드가 맞더라도 재확인에서 실제
-        # Windows 커서가 사라졌다면 선택을 반복하거나 붙여넣지 않는다.
+    def test_caret_conflict_before_native_clipboard_prevents_paste(self):
+        # 목적/방법: 사전 거절 이후 실제 Windows 커서를 없애고,
+        # 이 경우 네이티브 붙여넣기 자체를 호출하지 않는지 검증한다.
         tab=self.begin()
         no_caret=frame(field=EDIT)
-        r=self.query(tab,frames=[self.empty]*4+[no_caret])
+        r=self.query(tab,frames=[self.empty,self.empty,no_caret])
         detail=r.json()["detail"]
         self.assertEqual(detail["code"],"search_focus_unverified")
-        self.assertTrue(detail["action_attempted"])
-        self.verify_clipboard.assert_called_once()
-        self.desktop.press.assert_called_once_with("ctrl+a")
+        self.assertFalse(detail["action_attempted"])
+        self.native_paste.assert_not_called()
+        self.desktop.press.assert_not_called()
 
-    def test_unconfirmed_native_dispatch_diagnoses_empty_pixels_and_unchanged_marker(self):
-        # 목적/방법: 기존 Wine Unicode 경로가 내용과 클립보드를 모두
-        # 바꾸지 않아도 입력을 두 번 시도하지 않고 원인을 분리해 남긴다.
+    def test_unconfirmed_native_input_with_unchanged_pixels_skips_slow_copy(self):
+        # 목적/방법: Wine이 입력을 접수해도 기존 빈 화면이 두 번
+        # 그대로면 Ctrl+C 또는 다른 입력으로 넘어가지 않고 즉시 중단한다.
         tab=self.begin()
-        self.native_write.return_value=False
         unavailable=frame(field=[*EDIT[:-1],48],caret=True)
-        self.desktop.copy_selection.side_effect=ClipboardProofError("copy_marker_unchanged_timeout")
-        r=self.query(tab,frames=[self.empty,self.empty]+[unavailable]*8)
+        r=self.query(tab,frames=[self.empty]*3+[unavailable,unavailable])
         detail=r.json()["detail"]
-        self.assertEqual(detail["code"],"search_copy_unavailable")
+        self.assertEqual(detail["code"],"search_input_not_rendered")
         self.assertIn("input_pixels_unchanged",detail["query_steps"])
-        self.assertIn("clipboard_copy_marker_unchanged_timeout",detail["query_steps"])
-        self.clipboard.assert_not_called()
-        self.assertEqual(self.desktop.press.call_args_list,[call("Home"),call("shift+End"),call("Right")])
+        self.assertIn("input_pixels_still_unchanged",detail["query_steps"])
+        self.native_paste.assert_called_once()
+        self.native_read.assert_called_once()
+        self.assertIn("native_read_unavailable",detail["query_steps"])
+        self.desktop.copy_selection.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_native_value_exact_without_paint_is_partial_not_a_result_ticket(self):
+        # 목적/방법: 입력값은 MSAA에 있지만 픽셀이 갱신되지 않는 경우를
+        # 만든다. 성공 티켓이나 추가 입력·복사는 실행하지 않고 부분 실패를 보고한다.
+        tab=self.begin()
+        self.native_read.return_value="msaa_value"
+        unpainted=frame(field=[*EDIT[:-1],48],caret=True)
+        r=self.query(tab,frames=[self.empty]*3+[unpainted,unpainted])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_rendered_value_unconfirmed")
+        self.assertIn("native_read_msaa_value",detail["query_steps"])
+        self.assertIn("provider_exact_but_pixels_unchanged",detail["query_steps"])
+        self.assertNotIn("query_ticket",r.json())
+        self.native_paste.assert_called_once()
+        self.native_read.assert_called_once()
+        self.desktop.press.assert_not_called()
+
+    def test_native_clipboard_bridge_refuses_unknown_receipts_no_replay(self):
+        # 목적/방법: 실제 브리지 호출의 필드 좌표와 실패 영수증을
+        # 검사하고, 정의되지 않은 영수증 뒤 다른 입력이 금지되는지 확인한다.
+        tab=self.begin()
+        self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
+            self.worker,*args,**kw)
+        self.commands.return_value=b"search_clipboard attempted unknown"
+        self.commands.reset_mock()
+        req=uuid4()
+        r=self.query(tab,req,frames=[self.empty]*3)
+        self.assertEqual(r.json()["detail"]["code"],"native_search_clipboard_unconfirmed")
+        self.assertTrue(r.json()["detail"]["action_attempted"])
+        self.commands.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+                                             "staged_search_clipboard","합성검색","122,83,286,102",timeout=7)
+        self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
+        self.desktop.press.assert_not_called()
+
+    def test_late_copy_readback_never_starts_keyboard_dispatch(self):
+        # 목적/방법: 게이트웨이 시간 한계에 가까운 경우를 모사해
+        # 입력 후 보조 복사 검증을 생략하고 타임아웃 이유만 남기는지 본다.
+        tab=self.begin()
+        painted=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
+        with patch.object(checks,"_OPTIONAL_COPY_CUTOFF",-1):
+            r=self.query(tab,frames=[self.empty]*3+[painted])
+        self.assertEqual(r.json()["detail"]["code"],"search_copy_read_budget_exhausted")
+        self.assertEqual(r.json()["detail"]["query_steps"][-1],"copy_read_budget_exhausted")
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_qt_missing_standard_edit_with_only_virtual_caret_sends_no_keys(self):
         # 목적/방법: 쓰기 이전의 안전한 실패 코드더라도 소유권이 없는
@@ -590,11 +639,12 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True,results=[ROW])
         self.native_read.return_value="mismatch"
-        r=self.query(tab,frames=[self.empty]*5+[unknown])
+        r=self.query(tab,frames=[self.empty]*3+[unknown])
         self.assertEqual(r.json()["detail"]["code"],"search_value_mismatch")
         self.assertNotIn("query_ticket",r.json())
         self.desktop.copy_selection.assert_not_called()
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_native_exact_value_with_now_blank_field_is_not_render_proof(self):
         # 목적/방법: 값 설정이 일치 값을 반환해도 화면에 글자가 없으면 검수 성공이나 결과 접근권을 주지 않는다.
@@ -648,11 +698,13 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 한 번 입력 요청 후 실제 값 복사가 되지 않으면 구체적 원인을 남기고 재입력하지 않는다.
         tab=self.begin()
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
-        self.desktop.copy_selection.side_effect=DesktopError("copy could not be confirmed")
-        r=self.query(tab,frames=[self.empty]*5+[unknown]*10)
+        self.desktop.copy_selection.side_effect=ClipboardProofError("copy_marker_unchanged_timeout")
+        r=self.query(tab,frames=[self.empty]*3+[unknown]*10)
         self.assertEqual(r.json()["detail"]["code"],"search_copy_unavailable")
         self.assertEqual(r.json()["detail"]["query_steps"][-1],"copy_unavailable")
-        self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in ("ctrl+a","ctrl+v","Home","shift+End","Right")])
+        self.assertIn("clipboard_copy_marker_unchanged_timeout",r.json()["detail"]["query_steps"])
+        self.native_paste.assert_called_once()
+        self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in ("Home","shift+End","Right")])
 
     def test_native_possible_write_never_emits_second_input(self):
         # 목적/방법: 네이티브가 입력을 시도했을 가능성이 있으면 클립보드나 다른 입력을 허용하지 않는다.
@@ -671,12 +723,13 @@ class LiveSearchTests(TestCase):
         self.desktop.screenshot_png.return_value=base64.b64decode(no_caret["png"])
         with patch.object(checks,"settle_pointer",return_value="position"), \
              patch.object(checks,"confirm_pointer",return_value="position"):
-            r=self.query(tab,frames=[no_caret,self.empty,self.empty,self.empty,self.empty,self.empty,self.exact,self.exact])
+            r=self.query(tab,frames=[no_caret,self.empty,self.empty,self.empty,self.exact,self.exact])
         self.assertEqual(r.json()["focus"],"native_edit_focus")
         self.assertIn(call("wine","/opt/kakao/kakao-accessibility.exe","focus_main_search","가","122,83,286,102",timeout=8),
                       self.commands.call_args_list)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_foreign_search_owner_does_not_bypass_with_native_or_keys(self):
         # 목적/방법: 정체를 증명 못한 오버레이는 클릭/네이티브 입력·붙여넣기 어느 것도 허용하지 않는다.
@@ -699,29 +752,30 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         req=uuid4()
         wrong=frame(field=[*EDIT[:-1],48|1024],caret=True,ink=True)
-        r=self.query(tab,req,frames=[self.empty,self.empty,self.empty,self.empty,self.empty,wrong])
+        r=self.query(tab,req,frames=[self.empty,self.empty,self.empty,wrong])
         self.assertEqual(r.json()["detail"]["code"],"search_value_mismatch")
         self.assertTrue(r.json()["detail"]["action_attempted"])
         r=self.query(tab,req,frames=[])
         self.assertEqual(r.json()["detail"]["code"],"search_request_already_used")
-        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_uia_without_exact_value_copies_actual_focused_text_not_staged_clipboard(self):
         # 목적/방법: UIA 값 미제공 때 실제 Edit 선택을 복사해 전체 일치 확인하며 Enter를 보내지 않는다.
         tab=self.begin()
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
         self.desktop.copy_selection.return_value="합성검색"
-        r=self.query(tab,frames=[self.empty]*5+[unknown]*10)
+        r=self.query(tab,frames=[self.empty]*3+[unknown]*10)
         self.assertEqual(r.json().get("evidence"),"clipboard")
-        self.assertEqual(r.json()["input_transport"],"clipboard")
+        self.assertEqual(r.json()["input_transport"],"native_clipboard")
         self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in
-                         ("ctrl+a","ctrl+v","Home","shift+End","Right")])
+                         ("Home","shift+End","Right")])
 
     def test_stale_order_unread_empty_duplicate_and_kind_are_distinct(self):
         # 목적/방법: 순서/두 프레임 검증, 동명이실, 표시 유형 미확인 및 빈 트리와 실제 0건을 분리한다.
         tab=self.begin()
         old=frame(field=EDIT,caret=True,results=[ALT])
-        result=self.query(tab,frames=[old,old,old,old,old,self.exact,self.exact]).json()["query_ticket"]
+        result=self.query(tab,frames=[old,old,old,self.exact,self.exact]).json()["query_ticket"]
         latest_field=[*EDIT[:-1],48|1024|16384]
         duplicate=frame(field=latest_field,caret=True,ink=True,results=[
             [21,82,184,304,70,*ROW[5:]],ROW])
@@ -743,7 +797,8 @@ class LiveSearchTests(TestCase):
         self.snap.side_effect=[self.empty,self.empty]
         self.assertEqual(self.post("results",tab_ticket=tab,query_ticket=result).json()["detail"]["code"],
                          "search_query_changed")
-        self.assertEqual(self.desktop.press.call_count,2)
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
 
     def test_only_native_caret_pixels_can_differ_during_verification(self):
         # 목적/방법: 실제 Win32 커서 이외의 가는 문자 변화는 동일한 검색어로 오인하지 않는다.
@@ -759,7 +814,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: 새 입력이 맞더라도 목록이 이전 프레임과 동일하면 성공/0건으로 간주하지 않는다.
         tab=self.begin()
         old=frame(field=EDIT,caret=True,results=[ROW])
-        result=self.query(tab,frames=[old,old,old,old,old,self.exact,self.exact]).json()["query_ticket"]
+        result=self.query(tab,frames=[old,old,old,self.exact,self.exact]).json()["query_ticket"]
         self.snap.side_effect=[self.exact,self.exact]
         r=self.post("results",tab_ticket=tab,query_ticket=result)
         self.assertEqual(r.json()["detail"]["code"],"results_freshness_unverified")

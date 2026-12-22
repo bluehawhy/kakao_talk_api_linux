@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import secrets
 import time
 
@@ -14,9 +15,11 @@ from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, co
 from app.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
-from app.internal_draft import DraftRejected, temporary_clipboard
 from app.ownership_probe import ClipRecovery
 from app.named_chat import NamedChatError
+
+
+_OPTIONAL_COPY_CUTOFF=22.0  # seconds; leave headroom below the 30s gateway read timeout
 
 
 class LiveSearchError(DesktopError):
@@ -358,6 +361,32 @@ class LiveSearchCheck:
             error.tab_trace=trace
             raise error from exc
 
+    def _native_clipboard(self,shell,geo,data,edit,query,authorize):
+        # X11 foreground/keyboard window and geometry must still match the
+        # freshly checked owned Edit; Wine independently proves Win32 focus.
+        x,y,_,_=data["bounds"]
+        left,top,w,h=edit[1:5]
+        rect=",".join(map(str,(x+left,y+top,x+left+w,y+top+h)))
+        self._guard(shell,geo,authorize)
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard",
+                     query,rect,timeout=7)
+        except DesktopCommandError as exc:
+            if exc.kind=="exit" and exc.returncode in {30,31,32,90,91,92,93,94,95,96}:
+                return "prekey","native_target_refused"
+            raise LiveSearchError("native_search_clipboard_unconfirmed",True) from exc
+        stages={
+            b"prekey":{b"focus_unverified",b"clipboard_publish_failed",b"clipboard_payload_unverified",
+                       b"focus_or_lease_changed",b"provider_changed"},
+            b"attempted":{b"selection_unconfirmed",b"clipboard_payload_unverified_after_select",
+                          b"focus_or_lease_changed_after_select",b"paste_unconfirmed",
+                          b"focus_changed_after_paste",b"paste_sent"},
+        }
+        parts=raw.split()
+        if len(parts)!=3 or parts[0]!=b"search_clipboard" or parts[2] not in stages.get(parts[1],set()):
+            raise LiveSearchError("native_search_clipboard_unconfirmed",True)
+        return parts[1].decode("ascii"),parts[2].decode("ascii")
+
     def _query(self,book,query,request,authorize):
         if request in book.requests or len(book.requests)>=32:
             raise LiveSearchError("search_request_already_used")
@@ -365,7 +394,12 @@ class LiveSearchCheck:
         book.requests.add(request)
         book.result=None
         shell,geo=book.shell,book.geometry
+        started=time.monotonic()
+        phase_ms={}
+        def timing(stage):
+            phase_ms[stage]=int((time.monotonic()-started)*1000)
         before=self._snapshot(shell,geo,authorize,query)
+        timing("initial_snapshot")
         if self._view(before)!="chats":
             raise LiveSearchError("chat_view_unconfirmed")
         attempted=False
@@ -441,6 +475,7 @@ class LiveSearchCheck:
                     if activated and (after_view=="blank" or nav.search_activation_needs_redraw(before)):
                         steps.append("repaint_activated_search_field_not_observed")
                         shell,geo,before,field_state=self._query_repaint(shell,geo,authorize,query,steps)
+                        timing("repaint")
                         # Old tab/result proofs cannot be reused at old bounds.
                         book.shell,book.geometry=shell,geo
                         if field_state in {"blank","different_view","view_unconfirmed","caret_view_unconfirmed"}:
@@ -455,6 +490,7 @@ class LiveSearchCheck:
                     else:
                         raise LiveSearchError("search_edit_missing_after_activation")
             steps.append("focus_ok")
+            timing("focus")
             first=nav._edit_crop(before,edit)
             caret_before=_caret_crop(before,edit)
             baseline=_viewport(before)[1]
@@ -483,6 +519,7 @@ class LiveSearchCheck:
                 native_exact=self.hybrid._native_replace_search(
                     shell,{**checked,"_verified_visual_chat":True},current,query,authorize,
                     prekey_refusal=refusal.append,staged=True,value_source=sources.append)
+                timing("native_provider")
             except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 attempted=True
                 steps.append("native_input_outcome_unknown")
@@ -507,38 +544,19 @@ class LiveSearchCheck:
                              reason=="virtual_pane_rect_mismatch" else "search_native_focus_unverified")
                     raise LiveSearchError(blocked)
 
-                # This exact no-write receipt says a standard Unicode Edit
-                # doesn't exist. A merely unavailable/failing focus proof
-                # never permits any fallback. Prove owned Edit AND actual
-                # caret separately again before every key.
-                owned_focus()
-                try:
-                    with temporary_clipboard(query.encode("utf-8")) as verify_payload:
-                        steps.append("clipboard_ready")
-                        owned_focus()
-                        attempted=True
-                        self.desktop.press("ctrl+a")
-                        steps.append("select_all_sent")
-                        try:
-                            # Query the live X selection, then reacquire the
-                            # actual caret + independently owned Edit before
-                            # dispatch. The lease also checks its process
-                            # after those potentially slow UI observations.
-                            verify_payload(guard=owned_focus)
-                        except DraftRejected as exc:
-                            steps.append("clipboard_payload_unverified")
-                            raise LiveSearchError("search_clipboard_payload_unverified",True) from exc
-                        # Reject a move or app switch during the selection
-                        # read. A read-only xclip check never sends text.
-                        self._guard(shell,geo,authorize)
-                        steps.append("clipboard_payload_verified")
-                        self.desktop.press("ctrl+v")
-                        steps.append("paste_sent")
-                        time.sleep(.75)  # Keep the X selection owner alive for Wine.
-                except DraftRejected as exc:
-                    steps.append("clipboard_staging_unconfirmed")
-                    raise LiveSearchError("search_clipboard_staging_unconfirmed") from exc
+                # A proven pre-key refusal allows selection of one other
+                # transport, never a second input attempt. Use Win32's own
+                # clipboard/physical keys instead of the X11 xclip bridge.
+                checked,current=owned_focus()
+                transport="native_clipboard"
+                phase,reason=self._native_clipboard(shell,geo,checked,current,query,authorize)
+                timing("native_clipboard")
+                attempted=attempted or phase=="attempted"
+                steps.append("native_clipboard_"+phase+"_"+reason)
+                if phase!="attempted" or reason!="paste_sent":
+                    raise LiveSearchError("native_search_clipboard_unconfirmed",attempted)
             else:
+                transport="native"
                 attempted=True
                 steps.append("native_input_attempted")
                 time.sleep(.32)
@@ -550,40 +568,76 @@ class LiveSearchCheck:
                     raise
                 raise LiveSearchError("search_value_observation_failed",True) from exc
             steps.append("value_read")
+            timing("value_snapshot")
             method=(sources[0] if sources else "native_exact") if native_exact else "uia_value"
-            if field[10]&1536 and not field[10]&16384:
-                if field[10]&512 and not field[10]&1024:
-                    steps.append("value_empty_after_dispatch")
-                raise LiveSearchError("search_value_mismatch")
+
+            def reject_mismatch(candidate):
+                if candidate[10]&1536 and not candidate[10]&16384:
+                    if candidate[10]&512 and not candidate[10]&1024:
+                        steps.append("value_empty_after_dispatch")
+                    raise LiveSearchError("search_value_mismatch")
+
+            def read_native(frame,candidate):
+                source=self.hybrid._native_read_search_value(
+                    shell,{**frame,"_verified_visual_chat":True},candidate,query,authorize)
+                timing("native_read")
+                steps.append("native_read_"+source)
+                if source=="mismatch":
+                    raise LiveSearchError("search_value_mismatch")
+                if source=="blocked":
+                    raise LiveSearchError("search_value_observation_failed",True)
+                return source
+
+            reject_mismatch(field)
             if not field[10]&16384 and not native_exact:
                 if _matching_edit(first,nav._edit_crop(after,field),caret_before,_caret_crop(after,field)):
                     steps.append("input_pixels_unchanged")
-                method=self.hybrid._native_read_search_value(
-                    shell,{**after,"_verified_visual_chat":True},field,query,authorize)
-                steps.append("native_read_"+method)
-                if method=="mismatch":
-                    raise LiveSearchError("search_value_mismatch")
-                if method=="blocked":
-                    raise LiveSearchError("search_value_observation_failed",True)
-                if method=="unavailable":
-                    steps.append("copy_requested")
-                    method=copy_guarded_search(self.desktop,owned_focus,query,
-                                               receipt=lambda code:steps.append("clipboard_"+code))
-                    steps.append("copy_"+method)
-                    if method=="mismatch":
-                        raise LiveSearchError("search_copy_mismatch")
-                    if method=="blocked":
-                        raise LiveSearchError("search_copy_selection_unconfirmed",True)
-                    if method=="unavailable":
-                        # LIVE-03 remains an accessibility/clipboard check;
-                        # regular open review may explicitly validate pixels.
-                        raise LiveSearchError("search_copy_unavailable",True)
+                    time.sleep(.22)  # Permit one delayed paint, without regaining focus or typing.
                     after,field=focused()
-                if field[10]&1536 and not field[10]&16384:
-                    raise LiveSearchError("search_value_mismatch")
+                    timing("unchanged_resnapshot")
+                    reject_mismatch(field)
+                    if (not field[10]&16384 and _matching_edit(first,nav._edit_crop(after,field),
+                                                              caret_before,_caret_crop(after,field))):
+                        steps.append("input_pixels_still_unchanged")
+                        # No paint doesn't mean no text. One independent native
+                        # read may prove functionality without authorizing any
+                        # result operation. Skip the expensive X11 read-copy.
+                        if time.monotonic()-started<_OPTIONAL_COPY_CUTOFF:
+                            observed=read_native(after,field)
+                            if observed in {"uia_value","msaa_value","win32_value"}:
+                                steps.append("provider_exact_but_pixels_unchanged")
+                                raise LiveSearchError("search_rendered_value_unconfirmed",True)
+                        else:
+                            steps.append("native_read_budget_exhausted")
+                        raise LiveSearchError("search_input_not_rendered",True)
+                if not field[10]&16384:
+                    method=read_native(after,field)
+                    if method=="unavailable":
+                        # The public gateway uses a 30s upstream timeout.
+                        # Do not start/continue an optional multi-snapshot
+                        # readback near that deadline. Never re-enter text.
+                        def copy_focus():
+                            if time.monotonic()-started>=_OPTIONAL_COPY_CUTOFF:
+                                steps.append("copy_read_budget_exhausted")
+                                raise LiveSearchError("search_copy_read_budget_exhausted",True)
+                            return owned_focus()
+                        steps.append("copy_requested")
+                        method=copy_guarded_search(self.desktop,copy_focus,query,
+                                                   receipt=lambda code:steps.append("clipboard_"+code))
+                        timing("copy_read")
+                        steps.append("copy_"+method)
+                        if method=="mismatch":
+                            raise LiveSearchError("search_copy_mismatch")
+                        if method=="blocked":
+                            raise LiveSearchError("search_copy_selection_unconfirmed",True)
+                        if method=="unavailable":
+                            raise LiveSearchError("search_copy_unavailable",True)
+                        after,field=focused()
+                    reject_mismatch(field)
             pixels=nav._edit_crop(after,field)
             if _matching_edit(first,pixels,caret_before,_caret_crop(after,field)):
-                raise LiveSearchError("search_pixels_unconfirmed")
+                steps.append("provider_exact_but_pixels_unchanged")
+                raise LiveSearchError("search_rendered_value_unconfirmed",True)
             time.sleep(.22)
             final,confirmed=focused()
             final_caret=_caret_crop(final,confirmed)
@@ -598,7 +652,7 @@ class LiveSearchCheck:
                                    final_caret,baseline,self.clock()+120)
             steps.append("render_verified")
             return {"state":"query_verified","evidence":method,"focus":focus_method,
-                    "input_transport":"clipboard" if native_exact is None else "native",
+                    "input_transport":transport,
                     "client_size":list(geo[2:]),"initial_client_size":initial_size,
                     "query_steps":steps,"query_ticket":key}
         except (ValueError,DesktopError,OSError) as exc:
@@ -607,6 +661,9 @@ class LiveSearchCheck:
             error.focus=focus_method
             error.query_steps=steps
             raise error from exc
+        finally:
+            timing("total")
+            print("KAKAO_LIVE_SEARCH_TIMING "+json.dumps(phase_ms,separators=(",",":")),flush=True)
 
     def _results(self,book,key,kind,authorize):
         proof=book.result
