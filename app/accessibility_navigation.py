@@ -213,12 +213,12 @@ def search_activation_needs_redraw(data):
                 r[3]>=min(width/8,120) and 12<=r[4]<=48 for r in data["rows"])))
 
 
-def recover_activated_search(shell,geometry,authorize,observe,field_state,record):
+def recover_activated_search(shell,geometry,authorize,observe,field_state,record,*,require_maximized=False):
     """Read-only UI observations around one measured restore/re-maximize.
 
-    Only a caller with one guarded search-activation dispatch may use this
-    recovery. It sends no search controls or text. A normal observation is
-    useful diagnostically, but only the fresh maximized observation can be used.
+    Only a caller with a guarded search activation or completed search write
+    may use this recovery. It sends no search controls or text. A normal
+    observation is diagnostic; only the fresh maximum can be used.
     """
     expected=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
 
@@ -286,6 +286,8 @@ def recover_activated_search(shell,geometry,authorize,observe,field_state,record
         fail("repaint_initial_mode_unconfirmed")
 
     if initial["mode"]=="normal":
+        if require_maximized:
+            fail("repaint_initial_not_maximized")
         fresh,maximum=size("maximize",geometry,"maximize")
         frame,state=read(fresh,maximum)
         record("repaint_maximum_"+state)

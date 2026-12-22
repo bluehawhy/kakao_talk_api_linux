@@ -631,9 +631,11 @@ class LiveSearchTests(TestCase):
         # 그대로면 Ctrl+C 또는 다른 입력으로 넘어가지 않고 즉시 중단한다.
         tab=self.begin()
         unavailable=frame(field=[*EDIT[:-1],48],caret=True)
-        r=self.query(tab,frames=[self.empty]*3+[unavailable,unavailable])
+        with patch.object(checks,"_POST_WRITE_REPAINT_START_CUTOFF",0):
+            r=self.query(tab,frames=[self.empty]*3+[unavailable,unavailable])
         detail=r.json()["detail"]
         self.assertEqual(detail["code"],"search_input_not_rendered")
+        self.assertIn("post_write_repaint_budget_exhausted",detail["query_steps"])
         self.assertIn("input_pixels_unchanged",detail["query_steps"])
         self.assertIn("input_pixels_still_unchanged",detail["query_steps"])
         self.native_paste.assert_called_once()
@@ -641,6 +643,94 @@ class LiveSearchTests(TestCase):
         self.assertIn("native_read_unavailable",detail["query_steps"])
         self.desktop.copy_selection.assert_not_called()
         self.desktop.press.assert_not_called()
+
+    def _postpaint_setup(self):
+        big=replace(SHELL,width=1280,height=800)
+        geo=(0,0,1280,800)
+        self.current[:]=[big,geo]
+        before=frame(field=EDIT,caret=True,shell=big,geo=geo)
+        unpainted=frame(field=[*EDIT[:-1],48],caret=True,shell=big,geo=geo)
+        painted=frame(field=[*EDIT[:-1],48],caret=True,ink=True,shell=big,geo=geo)
+
+        def resize(auth,action=None,*,expected):
+            self.assertEqual(expected.xid,big.id)
+            old=list(self.current[1][2:])
+            if action is None:
+                return {"state":"observed","mode":"maximized","geometry":{"after":old}}
+            self.current[:]=[big,geo] if action=="maximize" else [SHELL,GEO]
+            return {"state":"changed","mode":"maximized" if action=="maximize" else "normal",
+                    "geometry":{"before":old,"after":list(self.current[1][2:])}}
+
+        return self.begin(before),before,unpainted,painted,resize
+
+    def test_post_write_repaint_accepts_fresh_native_value_and_paint_without_second_input(self):
+        # 목적/방법: 기존 최대화의 검색창에 1회 입력했으나 안 보이다가
+        # 복원→재최대화 후 실제 값과 화면이 확인되면 결과 검수용 증표만 발급한다.
+        tab,before,unpainted,painted,resize=self._postpaint_setup()
+        self.native_read.side_effect=["unavailable","msaa_value"]
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as mode:
+            r=self.query(tab,frames=[before]*3+[unpainted,unpainted,self.empty,painted,painted])
+        out=r.json()
+        self.assertEqual(out.get("state"),"query_verified",out)
+        self.assertEqual(out["evidence"],"msaa_value")
+        self.assertEqual(out["client_size"],[1280,800])
+        self.assertIn("post_write_repaint_restored_focused",out["query_steps"])
+        self.assertIn("post_write_repaint_final_focused",out["query_steps"])
+        self.assertEqual([c.args[1:] for c in mode.call_args_list],[(),("restore",),("maximize",)])
+        self.assertEqual(self.native_read.call_count,2)
+        self.native_write.assert_called_once()
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
+        self.desktop.click_positioned.assert_not_called()
+        self.desktop.copy_selection.assert_not_called()
+
+    def test_post_write_exact_value_still_unpainted_at_maximum_does_not_issue_ticket(self):
+        # 목적/방법: 다시 그린 후 제공자 값이 일치하더라도 최대화 화면의
+        # 픽셀이 여전히 비어 있으면 부분 검증으로 남기고 티켓이나 키를 내지 않는다.
+        tab,before,unpainted,_,resize=self._postpaint_setup()
+        self.native_read.side_effect=["unavailable","uia_value"]
+        middle=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,ink=True)
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as mode:
+            r=self.query(tab,frames=[before]*3+[unpainted,unpainted,middle,unpainted])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_rendered_value_unconfirmed")
+        self.assertIn("post_write_restored_exact_value_observed",detail["query_steps"])
+        self.assertIn("provider_exact_but_pixels_unchanged",detail["query_steps"])
+        self.assertNotIn("query_ticket",r.json())
+        self.assertEqual([c.args[1:] for c in mode.call_args_list],[(),("restore",),("maximize",)])
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
+        self.desktop.copy_selection.assert_not_called()
+
+    def test_post_write_repaint_with_missing_restored_field_remaximizes_but_refuses_result(self):
+        # 목적/방법: 중간 복원 창의 독립 소유 Edit/커서가 없으면
+        # 같은 창의 최대화 상태만 복구한 뒤 값을 다시 입력하거나 검증 성공을 선언하지 않는다.
+        tab,before,unpainted,painted,resize=self._postpaint_setup()
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as mode:
+            r=self.query(tab,frames=[before]*3+[unpainted,unpainted,frame(),painted])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_post_write_focus_unconfirmed")
+        self.assertIn("post_write_repaint_restored_focus_missing",detail["query_steps"])
+        self.assertIn("post_write_repaint_final_focused",detail["query_steps"])
+        self.assertEqual(self.current[1],(0,0,1280,800))
+        self.assertEqual([c.args[1:] for c in mode.call_args_list],[(),("restore",),("maximize",)])
+        self.native_read.assert_called_once()
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
+        self.desktop.copy_selection.assert_not_called()
+
+    def test_post_write_paint_without_exact_provider_value_does_not_copy_or_retype(self):
+        # 목적/방법: 화면만 달라지고 공급자 값은 두 번 미제공이면
+        # OCR이나 클립보드/키 재입력으로 검증을 우회하지 않는다.
+        tab,before,unpainted,painted,resize=self._postpaint_setup()
+        with patch.object(checks.window_maximize,"display_mode",side_effect=resize):
+            r=self.query(tab,frames=[before]*3+[unpainted,unpainted,self.empty,painted])
+        self.assertEqual(r.json()["detail"]["code"],"search_value_unverified_after_repaint")
+        self.assertNotIn("query_ticket",r.json())
+        self.assertEqual(self.native_read.call_count,2)
+        self.native_paste.assert_called_once()
+        self.desktop.press.assert_not_called()
+        self.desktop.copy_selection.assert_not_called()
 
     def test_native_value_exact_without_paint_is_partial_not_a_result_ticket(self):
         # 목적/방법: 입력값은 MSAA에 있지만 픽셀이 갱신되지 않는 경우를
@@ -707,7 +797,8 @@ class LiveSearchTests(TestCase):
              b"search_clip_step cleanup_empty\nsearch_clip_step lease_released\n")
         proc=checks.subprocess.CompletedProcess([],0,stdout=raw)
         unpainted=frame(field=[*EDIT[:-1],48],caret=True)
-        with patch.object(checks.subprocess,"run",return_value=proc):
+        with (patch.object(checks.subprocess,"run",return_value=proc),
+              patch.object(checks,"_POST_WRITE_REPAINT_START_CUTOFF",0)):
             r=self.query(tab,frames=[self.empty]*3+[unpainted,unpainted])
         self.assertEqual(r.json()["detail"]["code"],"search_input_not_rendered")
         self.assertIn("native_clipboard_attempted_paste_sent",r.json()["detail"]["query_steps"])

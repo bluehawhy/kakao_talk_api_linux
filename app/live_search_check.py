@@ -25,6 +25,8 @@ _CLIPBOARD_GATEWAY_CUTOFF=24.0
 _CLIPBOARD_OPEN_FIELD_TIMEOUT=13.0
 _CLIPBOARD_ACTIVATED_FIELD_TIMEOUT=7.0
 _CLIPBOARD_MINIMUM_BUDGET=2.0
+_POST_WRITE_REPAINT_START_CUTOFF=10.0  # preserve measured resize and readback headroom
+_POST_WRITE_FINAL_PROOF_CUTOFF=26.0
 
 
 _CLIPBOARD_PROGRESS=frozenset((
@@ -345,6 +347,39 @@ class LiveSearchCheck:
                 field_state,steps.append)
         except (DesktopError,NamedChatError,OSError,ValueError) as exc:
             raise LiveSearchError("search_repaint_unconfirmed") from exc
+
+    def _post_write_repaint(self,shell,geo,edit,query,authorize,steps):
+        # Resize only. The helper ends at the same maximum geometry or
+        # refuses; none of its observers can dispatch search keys or clicks.
+        receipts=set()
+
+        def report(code):
+            receipts.add(code)
+            steps.append("post_write_"+code)
+
+        def field_state(data):
+            view=self._view(data)
+            if view!="chats":
+                return {"friends":"different_view","blank":"blank"}.get(view,"view_unconfirmed")
+            restored=tuple(data["_native_geometry"])!=geo
+            try:
+                candidate=self._owned_search_focus(data,None if restored else edit)
+            except LiveSearchError:
+                return "focus_missing"
+            if restored and candidate[10]&16384:
+                report("restored_exact_value_observed")
+            return "focused"
+
+        try:
+            fresh,actual,frame,state=nav.recover_activated_search(
+                shell,geo,authorize,lambda fresh,size:self._snapshot(fresh,size,authorize,query),
+                field_state,report,require_maximized=True)
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            raise LiveSearchError("search_post_write_repaint_unconfirmed",True) from exc
+        if state!="focused" or "repaint_restored_focused" not in receipts:
+            raise LiveSearchError("search_post_write_focus_unconfirmed",True)
+        field=self._owned_search_focus(frame,edit)
+        return fresh,actual,frame,field
 
     def _tab(self,session,authorize):
         attempted=False
@@ -723,6 +758,7 @@ class LiveSearchCheck:
                     raise LiveSearchError("search_value_observation_failed",True)
                 return source
 
+            post_write_repainted=False
             reject_mismatch(field)
             if not field[10]&16384 and not native_exact:
                 if _matching_edit(first,nav._edit_crop(after,field),caret_before,_caret_crop(after,field)):
@@ -744,8 +780,32 @@ class LiveSearchCheck:
                                 raise LiveSearchError("search_rendered_value_unconfirmed",True)
                         else:
                             steps.append("native_read_budget_exhausted")
-                        raise LiveSearchError("search_input_not_rendered",True)
-                if not field[10]&16384:
+                        if (transport!="native_clipboard" or focus_method!="native_caret" or
+                                time.monotonic()-started>=_POST_WRITE_REPAINT_START_CUTOFF):
+                            if transport=="native_clipboard" and focus_method=="native_caret":
+                                steps.append("post_write_repaint_budget_exhausted")
+                            raise LiveSearchError("search_input_not_rendered",True)
+
+                        # One read-only resize cycle to test the repaint
+                        # hypothesis. No search, selection, or paste is redone.
+                        steps.append("post_write_repaint_requested")
+                        try:
+                            shell,geo,after,field=self._post_write_repaint(
+                                shell,geo,edit,query,authorize,steps)
+                        finally:
+                            timing("post_write_repaint")
+                        post_write_repainted=True
+                        reject_mismatch(field)
+                        if field[10]&16384:
+                            method="uia_value"
+                        elif time.monotonic()-started<_OPTIONAL_COPY_CUTOFF:
+                            method=read_native(after,field)
+                            if method=="unavailable":
+                                raise LiveSearchError("search_value_unverified_after_repaint",True)
+                        else:
+                            steps.append("post_write_value_read_budget_exhausted")
+                            raise LiveSearchError("search_value_unverified_after_repaint",True)
+                if not field[10]&16384 and not post_write_repainted:
                     method=read_native(after,field)
                     if method=="unavailable":
                         # The public gateway uses a 30s upstream timeout.
@@ -773,11 +833,14 @@ class LiveSearchCheck:
             if _matching_edit(first,pixels,caret_before,_caret_crop(after,field)):
                 steps.append("provider_exact_but_pixels_unchanged")
                 raise LiveSearchError("search_rendered_value_unconfirmed",True)
+            if post_write_repainted and time.monotonic()-started>=_POST_WRITE_FINAL_PROOF_CUTOFF:
+                steps.append("post_write_final_proof_budget_exhausted")
+                raise LiveSearchError("search_rendered_value_unconfirmed",True)
             time.sleep(.22)
             final,confirmed=read_focused()
             final_caret=_caret_crop(final,confirmed)
             final_pixels=nav._edit_crop(final,confirmed)
-            if native_exact is not None and not _painted_edit(final_pixels,final_caret):
+            if (native_exact is not None or post_write_repainted) and not _painted_edit(final_pixels,final_caret):
                 raise LiveSearchError("search_rendered_value_unconfirmed")
             if (not _matching_edit(pixels,final_pixels,_caret_crop(after,field),final_caret) or
                     (confirmed[10]&1536 and not confirmed[10]&16384)):
