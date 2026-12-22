@@ -1223,9 +1223,8 @@ static void probe_hwnd(HWND hwnd) {
         handle_id(hwnd),handle_id(root),handle_id(hwnd?GetParent(hwnd):nullptr),pid,
         r.left,r.top,r.right,r.bottom,int(hwnd&&IsWindowVisible(hwnd)),int((ex&WS_EX_TRANSPARENT)!=0));
 }
-static int reviewed_owner_probe(const Client &c,const RECT &rect,IUIAutomationElement *row,int matches) {
+static int reviewed_owner_probe(const Client &c,IUIAutomationElement *row,int matches,POINT point) {
     if(!c.guard()) return 32;
-    POINT point=result_title_point(rect);
     HWND hit=WindowFromPoint(point);
     UIA_HWND row_handle=nullptr;
     int row_pid=0,hit_role=0;
@@ -1252,12 +1251,23 @@ static int reviewed_owner_probe(const Client &c,const RECT &rect,IUIAutomationEl
         row_pid,hit_role,int(equal!=FALSE),int(owned),int(enabled!=FALSE),int(offscreen!=FALSE),int(native_owned_point(c,point)));
     return 0;
 }
-static int direct_reviewed_open(const Client &c,const wchar_t *spec,bool probe_only=false) {
-    LONG x=0,y=0,w=0,h=0,role=0; wchar_t extra=0;
-    if(!spec || wcslen(spec)>96 || swscanf(spec,L"%ld,%ld,%ld,%ld,%ld%lc",&x,&y,&w,&h,&role,&extra)!=5 ||
+static int direct_reviewed_open(const Client &c,const wchar_t *spec,bool probe_only=false,bool alternate_point=false) {
+    LONG x=0,y=0,w=0,h=0,role=0,px=0,py=0; wchar_t extra=0;
+    if(!spec || wcslen(spec)>96) return 30;
+    const int parsed=alternate_point?
+        swscanf(spec,L"%ld,%ld,%ld,%ld,%ld,%ld,%ld%lc",&x,&y,&w,&h,&role,&px,&py,&extra):
+        swscanf(spec,L"%ld,%ld,%ld,%ld,%ld%lc",&x,&y,&w,&h,&role,&extra);
+    if(parsed!=(alternate_point?7:5) ||
        (role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) ||
        w<=0 || h<=0 || w>4096 || h>160 || x<-64 || y<-64 || x>10000 || y>10000) return 30;
     RECT expected{x,y,x+w,y+h};
+    POINT point=result_title_point(expected);
+    if(alternate_point) {
+        if(px<point.x-14 || px>point.x+14 || py<point.y-6 || py>point.y+6 ||
+           px<=expected.left+15 || px>=expected.right-15 ||
+           py<=expected.top+4 || py>=expected.top+h/2) return 30;
+        point={px,py};
+    }
     if(!c.guard() || expected.left<c.bounds.left+chat_rail(c.bounds.right-c.bounds.left) ||
        expected.top<c.bounds.top+100 || expected.right>c.bounds.right ||
        expected.bottom>c.bounds.bottom || w<(c.bounds.right-c.bounds.left)/3) return 32;
@@ -1272,7 +1282,7 @@ static int direct_reviewed_open(const Client &c,const wchar_t *spec,bool probe_o
             ++matches; row=std::move(e);
         }
     }
-    if(probe_only) return reviewed_owner_probe(c,expected,matches==1?row.get():nullptr,matches);
+    if(probe_only) return reviewed_owner_probe(c,matches==1?row.get():nullptr,matches,point);
     if(n<0 || matches!=1 || !row || !c.guard()) { puts("row_unverified"); return 0; }
     // Probe providers even if ownership subsequently fails; no text is logged.
     auto invoke_pattern=reviewed_pattern<IUIAutomationInvokePattern>(row.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
@@ -2227,6 +2237,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
     if(!wcscmp(mode,L"probe_reviewed_owner")) return direct_reviewed_open(c,expected_text,true);
+    if(!wcscmp(mode,L"probe_result_hit")) return direct_reviewed_open(c,expected_text,true,true);
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
@@ -2365,7 +2376,7 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
-    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open") || !wcscmp(mode,L"probe_reviewed_owner");
+    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open") || !wcscmp(mode,L"probe_reviewed_owner") || !wcscmp(mode,L"probe_result_hit");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");

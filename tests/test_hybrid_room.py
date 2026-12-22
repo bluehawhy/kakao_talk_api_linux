@@ -267,11 +267,83 @@ class HybridRoomTests(unittest.TestCase):
         room=h.HybridRoom(desktop=control,native=Mock())
         with patch.object(h,"_unique_candidate",side_effect=h.RoomTargetError("room_not_found")), \
              patch.object(h,"verified_new_foreground",return_value=focus) as verify, \
-             patch.object(room,"_main_target",return_value=(163,136)),patch.object(room,"_guard_shell"), \
+             patch.object(room,"_dual_result_point",return_value=(163,136)),patch.object(room,"_guard_shell"), \
              patch.object(room,"_guard_room"):
             self.assertEqual(room.select_open(shell,data,target,"합성방",authorize=Mock()),focus)
         control.click.assert_called_once_with(163,136,count=2)
         verify.assert_called_once_with("합성방")
+
+    def test_dual_result_uses_same_x11_and_win32_point_even_if_uia_metadata_missing(self):
+        # 목적/방법: UIA HWND/PID 0 자체는 실패 근거가 아님. X11 경로,
+        # Win32 동일 루트·PID·행 1개, 최신 프레임 모두 확인 후 한 번 클릭.
+        target=row(flags=8192|524288)
+        data=snapshot(target)
+        shell=Shell(42,9,"10","카카오톡",400,640)
+        control=Mock()
+        room=h.HybridRoom(desktop=control,native=Mock())
+        anchor=(150,142)
+        fg={"hwnd":30,"root":30,"parent":0,"pid":99,"rect":[0,0,400,640],"visible":1,"transparent":0}
+        zero={"hwnd":0,"root":0,"parent":0,"pid":0,"rect":[0,0,0,0],"visible":0,"transparent":0}
+        receipt=lambda pt:{"point":list(pt),"matches":1,"foreground":fg,"hit":fg,"uia_native":zero,
+                            "uia_pid":0,"uia_hit_role":0,"uia_hit_same":0,"uia_owned":0,
+                            "uia_enabled":0,"uia_offscreen":1,"title_hit_owned":1}
+        with patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
+             patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
+             patch.object(h,"_run",side_effect=[b"",json.dumps(receipt(anchor)).encode()]) as run, \
+             patch.object(h,"settle_pointer",return_value=None),patch.object(h,"_pointer_path",return_value=(anchor,[42])):
+            room._click_verified_result(shell,data,target,Mock())
+        self.assertEqual(run.call_args_list[1].args[-1],"70,122,320,60,50007,150,142")
+        control.click.assert_called_once_with(*anchor,count=2)
+
+    def test_dual_result_rejects_wrong_win32_root_and_late_x11_ownership(self):
+        # 목적/방법: 실제 점이 같더라도 Win32 PID/root 불일치 또는
+        # 네이티브 비교 뒤 X11 창 변경이 생기면 어떤 점도 클릭하지 않는다.
+        target=row(flags=8192|524288)
+        data=snapshot(target)
+        shell=Shell(42,9,"10","카카오톡",400,640)
+        fg={"hwnd":30,"root":30,"parent":0,"pid":99,"rect":[0,0,400,640],"visible":1,"transparent":0}
+        zero={"hwnd":0,"root":0,"parent":0,"pid":0,"rect":[0,0,0,0],"visible":0,"transparent":0}
+        for invalid in ("root","pid","uia","late_x11"):
+            with self.subTest(invalid=invalid):
+                control=Mock();room=h.HybridRoom(desktop=control,native=Mock())
+                current=[None]
+                def run(*args,**kwargs):
+                    if args[0]=="xdotool":
+                        current[0]=tuple(map(int,args[-2:]))
+                        return b""
+                    hit={**fg,**({"root":31} if invalid=="root" else {"pid":100} if invalid=="pid" else {})}
+                    uia={**fg,"pid":100} if invalid=="uia" else zero
+                    return json.dumps({"point":list(current[0]),"matches":1,"foreground":fg,"hit":hit,"uia_native":uia,
+                        "uia_pid":0,"uia_hit_role":0,"uia_hit_same":0,"uia_owned":0,
+                        "uia_enabled":0,"uia_offscreen":1,"title_hit_owned":1}).encode()
+                with patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
+                     patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
+                     patch.object(h,"_run",side_effect=run),patch.object(h,"settle_pointer",return_value=None), \
+                     patch.object(h,"_pointer_path",side_effect=lambda:(current[0],[99] if invalid=="late_x11" else [42])):
+                    with self.assertRaisesRegex(NamedChatError,"hybrid_control_unverified"):
+                        room._click_verified_result(shell,data,target,Mock())
+                control.click.assert_not_called()
+
+    def test_dual_result_alternate_point_still_requires_both_layers(self):
+        # 목적/방법: 첫 제목 지점이 X11에서 가려지면 같은 행의 가까운 지점만
+        # 새로 검증. Win32 증거·최종 X11 일치 없이 대체 좌표를 사용하지 않는다.
+        target=row(flags=8192|524288)
+        data=snapshot(target)
+        shell=Shell(42,9,"10","카카오톡",400,640)
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        chosen=(136,142)
+        fg={"hwnd":30,"root":30,"parent":0,"pid":99,"rect":[0,0,400,640],"visible":1,"transparent":0}
+        receipt={"point":list(chosen),"matches":1,"foreground":fg,"hit":fg,"uia_native":fg,
+                 "uia_pid":99,"uia_hit_role":50007,"uia_hit_same":1,"uia_owned":1,
+                 "uia_enabled":1,"uia_offscreen":0,"title_hit_owned":1}
+        with patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
+             patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
+             patch.object(h,"_run",side_effect=[b"",b"",json.dumps(receipt).encode()]) as run, \
+             patch.object(h,"settle_pointer",side_effect=["owner",None]), \
+             patch.object(h,"_pointer_path",return_value=(chosen,[42])):
+            room._click_verified_result(shell,data,target,Mock())
+        self.assertEqual(run.call_count,3)
+        room.desktop.click.assert_called_once_with(*chosen,count=2)
 
     def test_strict_room_requires_exact_accessible_name_without_ocr(self):
         # 목적: 접근성 전용 경로에선 이름 미확인 행을 OCR로 보완하지 않는다.

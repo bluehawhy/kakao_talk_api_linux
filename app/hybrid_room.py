@@ -1130,33 +1130,81 @@ class HybridRoom:
                 time.sleep(.15)
             _reject("open_review_title_unverified")
 
-    def _click_verified_result(self,shell,data,row,authorize):
-        point=self._main_target(shell,data,row,authorize,result=True)
-        print("KAKAO_HYBRID result_selection_point",row[1:5],point,
-              "title_probe",_result_title_owned(row),flush=True)
-        if _result_title_owned(row):
-            # A search result opens via a double-click. On this freshly
-            # verified title point, issue one native double-click gesture;
-            # Wine can briefly move/reparent the row after the first click.
-            # No later click is attempted, even if window verification fails.
+    def _dual_result_point(self,shell,data,row,authorize):
+        """Prove the current reviewed row's hit in both window systems.
+
+        UIA's anonymous list item can report HWND/PID zero. Its rectangle
+        remains a selector, not proof of ownership: require a freshly
+        enumerated unique native row, Win32 foreground-root/PID equality,
+        and the actual X11 pointer path through the exact active client.
+        """
+        from app.ownership_probe import parse_win32
+        authorize()
+        geom=self._guard_shell(shell,data)
+        ox,oy,vw,vh=data["bounds"]
+        x,y,w,h=row[1:5]
+        gx,gy,gw,gh=geom
+        if (row not in result_rows(data) or
+                not (0<=x<x+w<=vw and 0<=y<y+h<=vh) or
+                not (gx<=ox+x<ox+x+w<=gx+gw and gy<=oy+y<oy+y+h<=gy+gh)):
+            _reject("hybrid_result_unverified")
+        anchor=(ox+x+min(w//4,81),oy+y+min(h//3,22))
+        points=tuple(dict.fromkeys((anchor[0]+dx,anchor[1]+dy) for dx,dy in
+            ((0,0),(-14,0),(14,0),(0,-6),(0,6),(-14,-6),(14,6))
+            if ox+x+15<anchor[0]+dx<ox+x+w-15 and oy+y+4<anchor[1]+dy<oy+y+h//2))
+        expected_frame=_image(data)
+        for point in points:
+            authorize()
             self._guard_shell(shell,data)
-            self.desktop.click(*point,count=2)
-        else:
-            self.desktop.click(*point)
-            time.sleep(.065)
+            if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+                _reject("hybrid_frame_changed")
+            _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
+            why=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
+            if why is not None:
+                print("KAKAO_DUAL_RESULT x11_rejected",point,why,flush=True)
+                continue
+            self._guard_shell(shell,data)
+            spec=f"{ox+x},{oy+y},{w},{h},{row[5]},{point[0]},{point[1]}"
             try:
-                # Recheck only after first click. If it already opened the
-                # exact room, do not click twice into the new window.
-                self._guard_shell(shell,data)
-            except ClosedRoomError:
-                pass
-            else:
-                actual,path=_pointer_path()
-                if actual==point and shell.id in path:
-                    self._guard_shell(shell,data)
-                    self.desktop.click(*point)
-                # If the point disappeared, only observe the resulting
-                # foreground instead of rejecting a possibly open room.
+                evidence=parse_win32(_run("wine","/opt/kakao/kakao-accessibility.exe",
+                    "probe_result_hit","채팅",spec,timeout=8),point)
+            except (DesktopError,OSError,ValueError):
+                print("KAKAO_DUAL_RESULT win32_probe_unconfirmed",flush=True)
+                _reject("hybrid_control_unverified")
+            foreground,hit=evidence["foreground"],evidence["hit"]
+            # Never compare HWND numerically to an XID. Verify their own
+            # respective root/identity relations and exact shared point.
+            win_ok=(evidence["matches"]==1 and evidence["title_hit_owned"]==1 and
+                    foreground["hwnd"]!=0 and foreground["root"]==foreground["hwnd"] and
+                    hit["hwnd"]!=0 and hit["root"]==foreground["hwnd"] and
+                    foreground["pid"]!=0 and foreground["pid"]==hit["pid"] and
+                    foreground["visible"]==1 and hit["visible"]==1)
+            # Concrete UIA HWND evidence, if supplied, may not contradict the root.
+            uia=evidence["uia_native"]
+            if uia["hwnd"] and (uia["root"]!=foreground["hwnd"] or uia["pid"]!=foreground["pid"]):
+                win_ok=False
+            if not win_ok:
+                print("KAKAO_DUAL_RESULT win32_rejected",point,
+                      "matches",evidence["matches"],"hit_owned",evidence["title_hit_owned"],flush=True)
+                continue
+            authorize()
+            self._guard_shell(shell,data)
+            if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+                _reject("hybrid_frame_changed")
+            actual,path=_pointer_path()
+            if actual!=point or shell.id not in path:
+                print("KAKAO_DUAL_RESULT final_x11_rejected",point,actual,flush=True)
+                continue
+            print("KAKAO_DUAL_RESULT verified",point,"x11",shell.id,"win32",foreground["hwnd"],
+                  "uia_native",uia["hwnd"],flush=True)
+            return point
+        _reject("hybrid_control_unverified")
+
+    def _click_verified_result(self,shell,data,row,authorize):
+        point=self._dual_result_point(shell,data,row,authorize)
+        # A single native double-click gesture in the verified title band.
+        # Do not replay after a dispatch or click a second newly opened window.
+        self.desktop.click(*point,count=2)
 
     def _guard_room(self,focus,authorize):
         authorize()
