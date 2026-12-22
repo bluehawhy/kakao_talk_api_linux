@@ -80,3 +80,17 @@ test("login diagnostics is read-only and keeps only field metadata",async()=>{
   assert.match(f.el("status").textContent,/구분했습니다/);
   f.el("dialog").close();assert.equal(f.el("json").value,"");
 });
+
+test("owner chat standard control tree is a read-only separate diagnostic",async()=>{
+  // 목적/방법: 인증된 본인 방의 숫자 트리만 표시하고 본문·이미지·동작 토큰을 복사하지 않는다.
+  const meta={view:"ControlView",bounds:[0,0,1280,800],complete:true,columns:["parent"],rows:[
+    [-1,50032,0,0,1280,800,1,0,0,0,0],[0,50030,0,100,1200,600,1,0,1,1,4],
+  ]};
+  const f=fixture(()=>({...meta,text:"private",png:"discard"}));
+  await f.el("chat").fire("click");assert.equal(f.requests.length,0);
+  f.session("token");await f.el("chat").fire("click");
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/uia-tree"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),meta);
+  assert.match(f.el("status").textContent,/TextPattern 본문 1개/);
+  assert.equal(f.el("chat").disabled,false);
+});

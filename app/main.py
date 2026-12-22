@@ -42,7 +42,7 @@ from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
 from app.current_chat import CurrentChat
-from app import bubble_preview, window_maximize
+from app import bubble_preview, chat_tree, window_maximize
 from app.hybrid_review import HybridReview
 from app.open_review import OpenReview
 from app.live_search_check import LiveSearchCheck, LiveSearchError
@@ -1496,6 +1496,21 @@ class ChatStepRequest(BaseModel):
     request_id: UUID4 | None = None
     uia_only: StrictBool = False
     confirm_read: StrictBool = False
+
+
+@app.get("/v1/desktop/chat-send/uia-tree")
+def inspect_owner_chat_tree(authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        return JSONResponse(chat_tree.inspect(_web_chat_send.hybrid,auth),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        code=getattr(exc,"code",str(exc))
+        if code not in {"self_room_required_for_tree","not_a_chat_window",
+                        "accessibility_window_changed","accessibility_geometry_mismatch"}:
+            code="chat_tree_unavailable"
+        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
 
 
 @app.get("/v1/desktop/chat-send/bubble-preview")

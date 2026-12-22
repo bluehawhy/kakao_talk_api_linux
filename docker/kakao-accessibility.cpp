@@ -15,6 +15,7 @@
 #include <memory>
 #include <initializer_list>
 #include <utility>
+#include <vector>
 
 template<class T> struct Release { void operator()(T *p) const { if(p) p->Release(); } };
 template<class T> using Ptr = std::unique_ptr<T, Release<T>>;
@@ -1998,6 +1999,88 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
     return 0;
 }
 
+// Walk the standard UIA Control View rooted at the verified chat window.
+// Never export a Name, Value, or TextPattern string; only report sample hits.
+struct ChatTreeNode {
+    Ptr<IUIAutomationElement> element;
+    int parent, depth;
+};
+static int inspect_chat_tree(const Client &c) {
+    IUIAutomationTreeWalker *raw=nullptr;
+    if(FAILED(c.uia->get_ControlViewWalker(&raw)) || !raw) return 38;
+    Ptr<IUIAutomationTreeWalker> walk(raw);
+    c.root->AddRef();
+    std::vector<ChatTreeNode> nodes;
+    nodes.reserve(256);
+    nodes.push_back({Ptr<IUIAutomationElement>(c.root.get()),-1,0});
+    bool complete=true;
+    int rows[256][11]{};
+    const LONG width=c.bounds.right-c.bounds.left, height=c.bounds.bottom-c.bounds.top;
+    auto markers=[](BSTR text) {
+        return (text && wcsstr(text,L"테스트 성공!")?1:0) |
+               (text && wcsstr(text,L"TEST")?2:0);
+    };
+    for(size_t i=0;i<nodes.size();++i) {
+        if(!c.guard()) return 32;
+        auto *element=nodes[i].element.get();
+        auto &row=rows[i];
+        row[0]=nodes[i].parent;
+        RECT r{};
+        CONTROLTYPEID type=0;
+        BOOL off=TRUE;
+        element->get_CurrentControlType(&type);
+        row[1]=type;
+        if(SUCCEEDED(element->get_CurrentBoundingRectangle(&r))) {
+            row[2]=r.left-c.bounds.left; row[3]=r.top-c.bounds.top;
+            row[4]=r.right-r.left; row[5]=r.bottom-r.top;
+        }
+        row[6]=SUCCEEDED(element->get_CurrentIsOffscreen(&off))&&!off;
+        if(i && row[6] && row[3]>=60 && row[3]+row[5]<=height &&
+           row[4]>0 && row[5]>0 && type!=UIA_EditControlTypeId &&
+           type!=UIA_ButtonControlTypeId && c.owns(element)) {
+            auto name=accessible_name(element);
+            row[7]=name&&SysStringLen(name.get())?1:0;
+            row[10]=markers(name.get());
+            auto text=pattern<IUIAutomationTextPattern>(element,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+            row[8]=text?1:0;
+            if(text) {
+                IUIAutomationTextRange *range=nullptr;
+                if(SUCCEEDED(text->get_DocumentRange(&range)) && range) {
+                    Ptr<IUIAutomationTextRange> document(range);
+                    BSTR value=nullptr;
+                    HRESULT status=document->GetText(2048,&value);
+                    String body(value);
+                    if(SUCCEEDED(status) && body && SysStringLen(body.get())) {
+                        row[9]=1;
+                        row[10]|=markers(body.get())<<2;
+                    }
+                }
+            }
+        }
+        IUIAutomationElement *child_raw=nullptr;
+        if(FAILED(walk->GetFirstChildElement(element,&child_raw))) {complete=false; continue;}
+        Ptr<IUIAutomationElement> child(child_raw);
+        while(child) {
+            if(nodes.size()>=256 || nodes[i].depth>=24) {complete=false;break;}
+            IUIAutomationElement *sibling=nullptr;
+            HRESULT status=walk->GetNextSiblingElement(child.get(),&sibling);
+            nodes.push_back({std::move(child),static_cast<int>(i),nodes[i].depth+1});
+            child.reset(sibling);
+            if(FAILED(status)) {complete=false;break;}
+        }
+    }
+    if(!c.guard()) return 32;
+    std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"complete\":%s,\"rows\":[",
+        c.bounds.left,c.bounds.top,width,height,complete?"true":"false");
+    for(size_t i=0;i<nodes.size();++i) {
+        auto &r=rows[i];
+        std::printf("%s[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",i?",":"",
+            r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],r[8],r[9],r[10]);
+    }
+    std::printf("]}\n");
+    return 0;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
@@ -2007,6 +2090,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
+    if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c);
     if(!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query"))
         return replace_search_query(c,name,expected_text,!wcscmp(mode,L"staged_search_query"));
     if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
@@ -2139,6 +2223,7 @@ int wmain(int argc,wchar_t **argv) {
     bool message_mode=!wcscmp(mode,L"inspect_message");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
+    const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
@@ -2149,14 +2234,14 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=replace_search_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=chat_tree_mode || replace_search_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if(replace_search_mode ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=chat_tree_mode || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||

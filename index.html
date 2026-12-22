@@ -257,6 +257,7 @@
             <p id="live-search-status" class="row-status" role="status" aria-live="polite">카카오톡 친구 탭에서 시작하세요.</p>
           </fieldset>
           <div class="controls"><button id="uia-tree-button" type="button" disabled>UIA 트리</button>
+            <button id="uia-tree-chat" type="button" disabled>본인 채팅창 UIA 트리</button>
             <button id="uia-tree-login" type="button" disabled>로그인 입력칸 진단</button>
             <label>검색어 <input id="uia-tree-query" maxlength="32" autocomplete="off" placeholder="검색 결과 개수 확인" disabled></label>
             <button id="uia-tree-search" type="button" disabled>UIA 검색 개수</button></div>
@@ -381,7 +382,7 @@
     </dialog>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">현재 카카오톡 창의 접근성 서버 응답(bounds, total, rows)을 가공하지 않고 표시합니다. 화면 이미지와 동작 승인 토큰은 포함하지 않습니다. 이름·입력값 원문은 포함하지 않고, 이름의 뒤쪽 구분자 유형(name_evidence)만 추가로 제공합니다.</p>
+        <p class="ocr-summary">현재 카카오톡 창의 접근성 서버 응답(bounds, total, rows)을 가공하지 않고 표시합니다. 화면 이미지와 동작 승인 토큰은 포함하지 않습니다. 이름·입력값 원문은 포함하지 않고, 메인 창은 이름 구분자 유형을, 본인 채팅창은 표준 트리와 Name·TextPattern 표본 일치 여부만 추가로 제공합니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -1183,31 +1184,47 @@
     (() => {
       const el = id => document.getElementById("uia-tree-" + id);
       const button = el("button"), dialog = el("dialog"), output = el("json"),
-            copy = el("copy"), state = el("status"), query = el("query"), search = el("search"), loginFields = el("login");
+            copy = el("copy"), state = el("status"), query = el("query"), search = el("search"), loginFields = el("login"), chat = el("chat");
       let generation = 0, busy = false;
       // Never retain a previous session's diagnostics, including a late response.
       const reset = () => {
         generation++; busy = false; output.value = ""; copy.disabled = true;
         state.textContent = ""; button.disabled = search.disabled = query.disabled = !token;
         if (loginFields) loginFields.disabled = !token;
+        if (chat) chat.disabled = !token;
       };
       const close = () => { if (dialog.open) dialog.close(); reset(); query.value = ""; };
       window.addEventListener("kakao-chat-session", close);
       window.addEventListener("pagehide", close);
       screenRefreshButton.addEventListener("click", close);
       dialog.addEventListener("close", () => { if (!dialog.open) reset(); });
-      const inspect = async (searchQuery, loginOnly = false) => {
+      const inspect = async (searchQuery, loginOnly = false, chatOnly = false) => {
         if (!token || busy) return;
         reset();
         const run = generation, session = token;
         busy = true; button.disabled = search.disabled = true;
         if (loginFields) loginFields.disabled = true;
+        if (chat) chat.disabled = true;
         dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : "현재 UIA 트리를 읽는 중…";
         try {
           const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
-            await api(loginOnly ? "/v1/desktop/screenshot?login_fields=true" : "/v1/desktop/screenshot?accessibility_overlay=true");
+            await api(chatOnly ? "/v1/desktop/chat-send/uia-tree" : loginOnly ? "/v1/desktop/screenshot?login_fields=true" : "/v1/desktop/screenshot?accessibility_overlay=true");
           const data = searchQuery ? result.tree : result;
           if (run !== generation || session !== token || !dialog.open) return;
+          if (chatOnly) {
+            const {view,bounds,complete,columns,rows}=data;
+            if (view !== "ControlView" || !Array.isArray(bounds) ||
+                typeof complete !== "boolean" || !Array.isArray(columns) || !Array.isArray(rows) ||
+                !rows.every(row => Array.isArray(row) && row.length === 11 && row.every(Number.isInteger)))
+              throw new Error("invalid_chat_tree");
+            output.value=JSON.stringify({view,bounds,complete,columns,rows},null,2);
+            copy.disabled=false;
+            const sampled=rows.filter(row=>row[10]!==0).length;
+            const ranges=rows.filter(row=>row[9]===1).length;
+            state.textContent="표준 트리 "+rows.length+"개"+(complete?"":" (일부)")+
+              " · TextPattern 본문 "+ranges+"개 · 표본 일치 요소 "+sampled+"개";
+            return;
+          }
           if (loginOnly) {
             if (!Array.isArray(data.bounds) || !Array.isArray(data.edits) ||
                 typeof data.fields_verified !== "boolean") throw new Error("invalid_login_metadata");
@@ -1239,10 +1256,15 @@
           if (/expired|session/i.test(error.code || error.message)) expireSession();
           else state.textContent = "UIA 트리를 읽지 못했습니다: " + (error.code || "accessibility_snapshot_unavailable");
         } finally {
-          if (run === generation) { busy = false; button.disabled = search.disabled = !token; if (loginFields) loginFields.disabled = !token; }
+          if (run === generation) {
+            busy = false; button.disabled = search.disabled = !token;
+            if (loginFields) loginFields.disabled = !token;
+            if (chat) chat.disabled = !token;
+          }
         }
       };
       button.addEventListener("click", () => inspect(null));
+      chat?.addEventListener("click", () => inspect(null, false, true));
       loginFields?.addEventListener("click", () => inspect(null, true));
       search.addEventListener("click", () => { if (query.value.trim()) return inspect(query.value); });
       copy.addEventListener("click", async () => {
