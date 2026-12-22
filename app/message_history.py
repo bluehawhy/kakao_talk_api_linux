@@ -445,6 +445,7 @@ def _position_history_wheel(rect, room_window, guard):
     ys=(top+(bottom-top)//2,top+(bottom-top)//4,top+3*(bottom-top)//4)
     points=tuple(dict.fromkeys((x,y) for y in ys for x in xs))
     failures={"position":0,"owner":0}
+    rejected_paths=set()
     for i,point in enumerate(points):
         guard()
         actual,path=_pointer_path()
@@ -463,6 +464,7 @@ def _position_history_wheel(rect, room_window, guard):
             continue
         if room_window not in path:
             failures["owner"]+=1
+            rejected_paths.add(tuple(path))
             continue
         # Focus and exact room geometry may change while the pointer settles.
         # Recheck after that guard so any last movement cannot pass as verified.
@@ -473,6 +475,7 @@ def _position_history_wheel(rect, room_window, guard):
             continue
         if room_window not in path:
             failures["owner"]+=1
+            rejected_paths.add(tuple(path))
             continue
         if i:
             print("KAKAO_HISTORY wheel pointer_verified",i+1,len(points),
@@ -480,6 +483,11 @@ def _position_history_wheel(rect, room_window, guard):
         return
     print("KAKAO_HISTORY wheel pointer_unverified",len(points),
           "position_rejected",failures["position"],"owner_rejected",failures["owner"],flush=True)
+    if rejected_paths:
+        # Numeric XIDs and crop coordinates only. Never log window titles,
+        # pixels, OCR text, or any chat contents.
+        print("KAKAO_HISTORY pointer_paths", "expected",room_window,
+              "rect",rect,"paths",sorted(rejected_paths),flush=True)
     raise HistoryError("history_pointer_unverified")
 
 
@@ -488,7 +496,7 @@ class Reader:
         self.hybrid=hybrid or HybridRoom()
         self.desktop=self.hybrid.desktop
 
-    def scan(self,room,tail,known,authorize,deadline,*,focus=None,_blue_restored=False):
+    def scan(self,room,tail,known,authorize,deadline,*,focus=None,_blue_restored=False,_wheel_resized=False):
         # A send commonly needs 10–20 seconds. Wait for its exact desktop
         # transaction to finish; never race it or retry an executed read.
         with desktop_transaction(timeout=DESKTOP_WAIT_SECONDS):
@@ -586,7 +594,22 @@ class Reader:
             # clipboard input. Two stable down-scroll observations are required.
             page=capture(); steady=0
             for _ in range(8):
-                next_page=scroll("down",8)
+                try:
+                    next_page=scroll("down",8)
+                except HistoryError as exc:
+                    # Once a wheel was dispatched, do not replay a scan after
+                    # reflow: its scroll endpoint and old anchor are uncertain.
+                    if exc.code!="history_pointer_unverified" or wheel_sent or _wheel_resized:
+                        raise
+                    guard()
+                    target=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+                    if not window_maximize.alternate_verified_mode(authorize,target):
+                        raise
+                    self.hybrid._guard_room(focus,authorize)
+                    print("KAKAO_HISTORY wheel_resize_retry",flush=True)
+                    time.sleep(.30)
+                    return self.scan(room,tail,known,authorize,deadline,focus=focus,
+                                     _blue_restored=_blue_restored,_wheel_resized=True)
                 steady=steady+1 if same(page,next_page) else 0
                 page=next_page
                 if steady>=2: break
@@ -605,7 +628,7 @@ class Reader:
                 # Nothing was decoded or stored. Reacquire region and scroll
                 # evidence under the same lock, using the original deadline.
                 time.sleep(.30)
-                return self.scan(room,tail,known,authorize,deadline,focus=focus,_blue_restored=True)
+                return self.scan(room,tail,known,authorize,deadline,focus=focus,_blue_restored=True,_wheel_resized=_wheel_resized)
             if _blue_restored:
                 print("KAKAO_HISTORY blue_restore_bubbles_verified",flush=True)
             all_items=prior

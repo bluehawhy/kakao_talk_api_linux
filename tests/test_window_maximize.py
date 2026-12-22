@@ -20,6 +20,21 @@ class MaximizeTests(unittest.TestCase):
         self.state=self.enterContext(patch.object(wm,"_maximized",side_effect=[False,True]))
         self.authorize=Mock()
 
+    def test_alternate_mode_requires_verified_size_change(self):
+        # 목적/방법: 최대화·복원 응답만으로 성공 처리하지 않고 실제 크기 변화와
+        # 같은 exact target을 요구한다. 부분 최대화 상태에서는 실행하지 않는다.
+        for old,new,action in (("normal","maximized","maximize"),("maximized","normal","restore")):
+            for actual_change in (True,False):
+                result={"mode":new,"state":"changed","geometry":{
+                    "before":[400,640],"after":[1280,800] if actual_change else [400,640]}}
+                with patch.object(wm,"display_mode",side_effect=[{"mode":old},result]) as mode:
+                    self.assertEqual(wm.alternate_verified_mode(self.authorize,self.target),actual_change)
+                self.assertEqual(mode.call_args_list,[call(self.authorize,expected=self.target),
+                    call(self.authorize,action,expected=self.target)])
+        with patch.object(wm,"display_mode",return_value={"mode":"partial"}) as mode:
+            self.assertFalse(wm.alternate_verified_mode(self.authorize,self.target))
+        mode.assert_called_once_with(self.authorize,expected=self.target)
+
     def test_maximize_updates_both_axes_with_no_input(self):
         # 목적/방법: 창 ID만 지정하고 키·마우스·메시지 조작 없이 수직·수평 최대화를 검증한다.
         self.assertEqual(wm.maximize(self.authorize),{"state":"maximized"})

@@ -801,6 +801,38 @@ class HybridRoom:
             data=require_rendered_client(data)
             owned=nav._search_edit(data)
             keyboard=keyboard_edit(data)
+            if not strict and recover_query_paint and not owned and keyboard is None:
+                # Wine may open an Edit in the toolbar instead of the list
+                # filter or expose an unowned stale Edit. Do not type into it.
+                # First allow the existing search action to finish; then try
+                # the same main window at its alternate verified size.
+                time.sleep(.35)
+                data=snapshot()
+                self._guard_shell(shell,data)
+                data,rendered=verify_chat_view(data,allow_recovery=False)
+                self._guard_shell(shell,data)
+                owned=rendered and nav._search_edit(data)
+                keyboard=keyboard_edit(data) if rendered else None
+                if not owned and keyboard is None and nav._header(data):
+                    nav.record_chat_tab(tab_trace,"search_edit_before_resize",data)
+                    target=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
+                    old_geometry=self._guard_shell(shell,data)
+                    if window_maximize.alternate_verified_mode(authorize,target):
+                        fresh=shell_identity(shell.id,focused=True)
+                        if not self._same_client(shell,fresh) or _geometry(fresh)==old_geometry:
+                            _reject("hybrid_window_geometry_changed")
+                        shell=fresh
+                        # Repaint and UIA enumeration lag behind the resize.
+                        # Reacquire the heading and Edit; never reuse old row.
+                        time.sleep(.30)
+                        data=snapshot()
+                        self._guard_shell(shell,data)
+                        data,rendered=verify_chat_view(data,allow_recovery=False)
+                        self._guard_shell(shell,data)
+                        nav.record_chat_tab(tab_trace,"search_edit_after_resize",data)
+                        owned=rendered and nav._search_edit(data)
+                        keyboard=keyboard_edit(data) if rendered else None
+                        print("KAKAO_HYBRID search_edit_resize_verified",bool(owned or keyboard is not None),flush=True)
             if not nav._header(data) or (not owned and keyboard is None):
                 print("KAKAO_HYBRID search_blocked edit",len(nav._header_rows(data)),len(nav._search_edits(data)),flush=True)
                 nav.record_chat_tab(tab_trace,"search_edit_unverified",data)

@@ -196,13 +196,16 @@ class ReaderTests(unittest.TestCase):
         with patch.object(h,"_geometry",return_value=(0,0,400,640)), \
              patch.object(h,"_pointer_path",side_effect=lambda:(actual[0],(1,99))), \
              patch.object(h,"_run",side_effect=move),patch.object(h,"decode_received") as decode, \
-             patch("builtins.print") as log:
+             patch("builtins.print") as log, \
+             patch.object(h.window_maximize,"alternate_verified_mode",return_value=False):
             with self.assertRaisesRegex(h.HistoryError,"history_pointer_unverified"):
                 h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus)
         desktop.scroll.assert_not_called()
         decode.assert_not_called()
-        log.assert_called_once_with("KAKAO_HISTORY wheel pointer_unverified",9,
+        log.assert_any_call("KAKAO_HISTORY wheel pointer_unverified",9,
             "position_rejected",0,"owner_rejected",9,flush=True)
+        log.assert_any_call("KAKAO_HISTORY pointer_paths","expected",42,
+            "rect",(2,83,398,515),"paths",[(1,99)],flush=True)
 
     def test_covered_history_raises_only_same_window_and_rechecks_pointer(self):
         # 목적/방법: 첫 스크롤 전 포인터 경로가 다른 창이면 정확한 활성 창만 앞으로
@@ -235,7 +238,8 @@ class ReaderTests(unittest.TestCase):
                 desktop.scroll.side_effect=wheel
                 with patch.object(h,"_geometry",return_value=g), \
                      patch.object(h,"_pointer_path",side_effect=lambda:(point[0],(1,42) if raised[0] and recovered else (1,99))), \
-                     patch.object(h,"_run",side_effect=move),patch.object(h.time,"sleep"):
+                     patch.object(h,"_run",side_effect=move),patch.object(h.time,"sleep"), \
+                     patch.object(h.window_maximize,"alternate_verified_mode",return_value=False):
                     if recovered:
                         self.assertEqual(h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus),("initial",[]))
                     else:
@@ -244,6 +248,43 @@ class ReaderTests(unittest.TestCase):
                         desktop.scroll.assert_not_called()
                 desktop.raise_active_window.assert_called_once()
                 desktop.click.assert_not_called()
+
+    def test_wheel_unowned_resize_reacquires_same_room_before_first_scroll(self):
+        # 목적/방법: 9점과 창 올리기가 모두 실패하면 같은 창의 크기만 한 번 변경.
+        # 새 크기에서 캡처, 포인터 검증이 통과하기 전엔 스크롤하지 않는다.
+        desktop=Mock()
+        desktop.raise_active_window.return_value=True
+        hybrid=Mock(desktop=desktop)
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="합성방")
+        state={"g":(0,0,400,640),"point":(200,299),"resized":False}
+        def snap(*args,**kw):
+            g=state["g"]
+            return ({"bounds":g,"native_geometry":g,"rows":[]},
+                    [3,0,g[3]-120,g[2],90,50004,1,1,0,0,48],None)
+        hybrid._snapshot_room.side_effect=snap
+        def screenshot():
+            pic=Image.new("RGB",state["g"][2:],"#b4c8d8")
+            ImageDraw.Draw(pic).rounded_rectangle((250,160,350,200),radius=7,fill="#ffeb37")
+            out=BytesIO();pic.save(out,format="PNG");return out.getvalue()
+        desktop.screenshot_png.side_effect=screenshot
+        def resize(auth,target):
+            self.assertEqual(target.xid,42)
+            desktop.scroll.assert_not_called()
+            state.update(g=(0,0,600,640),resized=True)
+            return True
+        def move(*args,**kw):
+            state["point"]=tuple(map(int,args[2:]))
+        def pointer():
+            return state["point"],(1,42) if state["resized"] else (1,99)
+        desktop.scroll.side_effect=lambda *a,**k:self.assertTrue(state["resized"])
+        with patch.object(h,"_geometry",side_effect=lambda *_:state["g"]), \
+             patch.object(h,"_pointer_path",side_effect=pointer),patch.object(h,"_run",side_effect=move), \
+             patch.object(h.window_maximize,"alternate_verified_mode",side_effect=resize) as change, \
+             patch.object(h.time,"sleep"):
+            self.assertEqual(h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus),("initial",[]))
+        change.assert_called_once()
+        self.assertEqual(hybrid._snapshot_room.call_count,2)
+        desktop.click.assert_not_called()
 
     def test_real_desktop_lock_serializes_send_and_read(self):
         # 목적/방법: 실제 데스크톱 잠금을 다른 스레드에서 점유한 동안 수신 작업이 인증/창 열기 단계에 진입하지 못하고,

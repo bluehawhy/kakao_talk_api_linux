@@ -655,6 +655,36 @@ class HybridRoomTests(unittest.TestCase):
         self.assertTrue(verified)
         self.assertEqual(actions,[4,"shortcut",16,"ctrl+a","ctrl+v"])
 
+    def test_unowned_toolbar_edit_changes_mode_before_query_and_reacquires(self):
+        # 목적/방법: 실제 로그의 y=33, hit=false Edit는 사용 금지.
+        # 크기 변경 이후 새 채팅 제목·Edit가 확인된 경우에만 입력한다.
+        shell=h.Shell(10,20,"5","카카오톡",400,640)
+        fresh=h.Shell(10,20,"5","카카오톡",1280,800)
+        control,native=Mock(),Mock()
+        room=h.HybridRoom(desktop=control,native=native)
+        control.raise_active_window.return_value=True
+        header=[11,88,36,50,25,50019,0,1,1,0,48]
+        wrong=[16,102,33,219,19,50004,0,1,0,0,0]
+        edit=[16,124,95,1050,25,50004,1,1,0,0,48|512]
+        initial={"bounds":[0,0,400,640],"rows":[header]}
+        failed={**initial,"rows":[header,wrong]}
+        new={"bounds":[0,0,1280,800],"rows":[header,edit]}
+        typed={**new,"rows":[header,[*edit[:-1],48|1024|16384]]}
+        with patch.object(room,"_observe",side_effect=[initial,failed,failed,new,typed]), \
+             patch.object(room,"_guard_shell",side_effect=lambda sh,*a:(0,0,sh.width,sh.height)), \
+             patch.object(room,"_click_main") as click, \
+             patch.object(h.nav,"visually_chat",return_value=True), \
+             patch.object(h.window_maximize,"alternate_verified_mode",return_value=True) as resize, \
+             patch.object(h,"shell_identity",return_value=fresh), \
+             patch.object(h,"_geometry",return_value=(0,0,1280,800)), \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()), \
+             patch.object(h.AutoSelfRoom,"repaint"),patch.object(h.time,"sleep"):
+            _,_,verified=room._prepare_search_once(shell,"합성방",authorize=Mock(),recover_query_paint=True)
+        self.assertTrue(verified)
+        resize.assert_called_once()
+        self.assertEqual([c.args[2] for c in click.call_args_list],[edit])
+        native.shortcut.assert_called_once_with(shell)
+
     def test_wide_unverified_tab_never_searches(self):
         # 목적/방법: 탭 후보 없음과 한 번 클릭했지만 전환되지 않은 경우 모두 검색·입력을 금지한다.
         shell=h.Shell(10,20,"5","카카오톡",1280,800)

@@ -516,6 +516,26 @@ def display_mode(approve, action=None, *, expected=None):
         return result("blocked",after,reason)
 
 
+def alternate_verified_mode(approve, expected):
+    """Change the exact foreground window once; never guess or toggle twice.
+
+    Wine may paint correctly at only one size. Unlike repaint_shortcut this
+    deliberately stays at the verified alternate size, so callers must discard
+    their old rectangles and acquire a fresh snapshot before any input.
+    """
+    old=display_mode(approve,expected=expected)
+    action={"normal":"maximize","maximized":"restore"}.get(old["mode"])
+    if action is None:
+        return False
+    wanted="maximized" if action=="maximize" else "normal"
+    result=display_mode(approve,action,expected=expected)
+    return (result["state"]=="changed" and result["mode"]==wanted and
+            result.get("geometry",{}).get("before") is not None and
+            result.get("geometry",{}).get("after") is not None and
+            result["geometry"]["before"]!=result["geometry"]["after"])
+
+
+
 def ensure_for_work(approve, expected):
     """Never proceed with a chat action unless its exact window is maximized."""
     try:
