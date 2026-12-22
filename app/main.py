@@ -1770,7 +1770,7 @@ _live_search=LiveSearchCheck()
 
 class LiveSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stage: Literal["tab","query","results"]
+    stage: Literal["tab","query","results","motion"]
     tab_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query: StrictStr | None = Field(default=None,min_length=1,max_length=32)
@@ -1786,7 +1786,7 @@ def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(d
     auth()
     present=body.model_fields_set-{"stage"}
     required={"tab":set(),"query":{"tab_ticket","query","request_id"},
-              "results":{"tab_ticket","query_ticket"}}[body.stage]
+              "results":{"tab_ticket","query_ticket"},"motion":{"tab_ticket","request_id"}}[body.stage]
     allowed=required|({"expected_kind"} if body.stage=="results" else set())
     if (not required<=present<=allowed or any(getattr(body,k) is None for k in present) or
             body.query is not None and (not body.query.isprintable() or not body.query.strip())):

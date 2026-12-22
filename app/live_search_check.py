@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import secrets
+import subprocess
 import time
 
 from PIL import ImageChops, ImageDraw
@@ -20,6 +21,33 @@ from app.named_chat import NamedChatError
 
 
 _OPTIONAL_COPY_CUTOFF=22.0  # seconds; leave headroom below the 30s gateway read timeout
+
+
+_CLIPBOARD_PROGRESS=frozenset((
+    b"foreground",b"initialize_com",b"create_uia",b"acquire_uia_root",b"initial_target",b"find_edit",
+    b"verify_edit",b"verify_native_focus",b"ready_for_lease",b"create_owner",b"publish_open",
+    b"publish_empty",b"publish_unicode",b"publish_close",b"publish_sequence",b"verify_open",
+    b"verify_owner",b"verify_unicode",b"verify_close",b"guard_select",b"dispatch_select",
+    b"verify_after_select",b"guard_paste",b"dispatch_paste",b"focus_after_paste",b"cleanup_open",
+    b"cleanup_empty",b"cleanup_close",b"destroy_owner",b"finish_com",
+))
+
+
+def _clipboard_progress_line(line):
+    prefix=b"search_clip_step "
+    marker=line[len(prefix):] if line.startswith(prefix) else b""
+    return marker if marker in _CLIPBOARD_PROGRESS else None
+
+
+def _clipboard_last_progress(raw):
+    # Wine stdout is never returned or logged. Only a known complete line
+    # can report a stage, including when the subprocess is killed on timeout.
+    for line in reversed((raw or b"")[-8192:].splitlines(keepends=True)):
+        if line.endswith(b"\n"):
+            marker=_clipboard_progress_line(line.rstrip(b"\r\n"))
+            if marker is not None:
+                return marker.decode("ascii")
+    return "unavailable"
 
 
 class LiveSearchError(DesktopError):
@@ -228,6 +256,29 @@ class LiveSearchCheck:
             raise LiveSearchError("search_focus_unverified")
         return edit
 
+    def _owned_search_focus(self,frame,row=None):
+        caret=self._focus(frame,row)
+        edits=_search_edits(frame)
+        if len(edits)!=1 or not _same_field(edits[0],caret):
+            raise LiveSearchError("clipboard_search_owner_unverified")
+        return caret
+
+    def _existing_search(self,session,shell,geometry,frame,authorize):
+        if nav._keyboard_search_edit(frame) is None:
+            return None
+        # An already active search is not a Friends→Chats transition.
+        # Suppress navigation when its public view/owner is in doubt.
+        self._guard(shell,geometry,authorize)
+        if frame.get("_native_shell")!=shell or tuple(frame.get("_native_geometry",()))!=geometry:
+            raise LiveSearchError("kakao_main_changed")
+        if self._view(frame)!="chats":
+            raise LiveSearchError("open_search_chat_view_unconfirmed")
+        self._owned_search_focus(frame)
+        return {"state":"already_on_chats","after":"chats","transport":"owned_search_observation",
+                "navigation_receipt":"already_open_search","initial_view":"chats",
+                "client_size":list(geometry[2:]),"search_caret_verified":True,
+                "tab_ticket":self._tab_receipt(session,shell,geometry)}
+
     def _tab_receipt(self,session,shell,geometry):
         token=secrets.token_urlsafe(24)
         while len(self.tabs)>=8:
@@ -312,8 +363,10 @@ class LiveSearchCheck:
 
         try:
             landed=nav.navigate("chat_tab",authorize,self.desktop,blank_setup=prepare_blank,
-                                observe_frame=capture,dispatch_started=mark_dispatch)
-            if landed["state"]=="repaint_ready":
+                                observe_frame=capture,dispatch_started=mark_dispatch,
+                                existing_search=lambda shell,geo,frame:self._existing_search(
+                                    session,shell,geo,frame,authorize))
+            if landed["state"] in {"repaint_ready","already_on_chats"}:
                 return landed
             trace["navigation_receipt"]=landed["state"]
             record=captured.get("before_click") or captured.get("initial")
@@ -361,20 +414,33 @@ class LiveSearchCheck:
             error.tab_trace=trace
             raise error from exc
 
+    @staticmethod
+    def _edit_rect(data,edit):
+        x,y,_,_=data["bounds"]
+        left,top,w,h=edit[1:5]
+        return ",".join(map(str,(x+left,y+top,x+left+w,y+top+h)))
+
     def _native_clipboard(self,shell,geo,data,edit,query,authorize):
         # X11 foreground/keyboard window and geometry must still match the
         # freshly checked owned Edit; Wine independently proves Win32 focus.
-        x,y,_,_=data["bounds"]
-        left,top,w,h=edit[1:5]
-        rect=",".join(map(str,(x+left,y+top,x+left+w,y+top+h)))
         self._guard(shell,geo,authorize)
+        rect=self._edit_rect(data,edit)
         try:
-            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard",
-                     query,rect,timeout=7)
-        except DesktopCommandError as exc:
-            if exc.kind=="exit" and exc.returncode in {30,31,32,90,91,92,93,94,95,96}:
-                return "prekey","native_target_refused"
-            raise LiveSearchError("native_search_clipboard_unconfirmed",True) from exc
+            proc=subprocess.run(
+                ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard",query,rect],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=7,check=False)
+        except subprocess.TimeoutExpired as exc:
+            error=LiveSearchError("native_search_clipboard_unconfirmed",True)
+            error.clipboard_progress=_clipboard_last_progress(exc.output)
+            raise error from None
+        except OSError:
+            raise LiveSearchError("native_search_clipboard_unconfirmed",True) from None
+        if proc.returncode in {30,31,32,90,91,92,93,94,95,96}:
+            return "prekey","native_target_refused"
+        if proc.returncode or len(proc.stdout)>8192:
+            raise LiveSearchError("native_search_clipboard_unconfirmed",True)
+        receipts=[line for line in proc.stdout.splitlines()
+                  if line and _clipboard_progress_line(line) is None]
         stages={
             b"prekey":{b"focus_unverified",b"clipboard_publish_failed",b"clipboard_payload_unverified",
                        b"focus_or_lease_changed",b"provider_changed"},
@@ -382,17 +448,48 @@ class LiveSearchCheck:
                           b"focus_or_lease_changed_after_select",b"paste_unconfirmed",
                           b"focus_changed_after_paste",b"paste_sent"},
         }
-        parts=raw.split()
+        parts=receipts[0].split() if len(receipts)==1 else []
         if len(parts)!=3 or parts[0]!=b"search_clipboard" or parts[2] not in stages.get(parts[1],set()):
             raise LiveSearchError("native_search_clipboard_unconfirmed",True)
         return parts[1].decode("ascii"),parts[2].decode("ascii")
 
-    def _query(self,book,query,request,authorize):
+    @staticmethod
+    def _claim_request(book,request):
         if request in book.requests or len(book.requests)>=32:
             raise LiveSearchError("search_request_already_used")
-        # A new attempt invalidates any older result, including a failed write.
+        # Even a focus-only action makes previous result proof stale.
         book.requests.add(request)
         book.result=None
+
+    def _motion(self,book,request,authorize):
+        self._claim_request(book,request)
+        shell,geo=book.shell,book.geometry
+        frame=self._snapshot(shell,geo,authorize)
+        if self._view(frame)!="chats":
+            raise LiveSearchError("chat_view_unconfirmed")
+        edit=self._owned_search_focus(frame)
+        rect=self._edit_rect(frame,edit)
+        self._guard(shell,geo,authorize)
+        try:
+            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe","staged_search_motion",
+                         "가",rect,timeout=6).split()
+        except DesktopCommandError as exc:
+            refused=exc.kind=="exit" and exc.returncode in {30,31,32,90,91,92,93,94,95,96}
+            raise LiveSearchError("search_motion_unconfirmed",not refused) from exc
+        if receipt==[b"search_motion",b"prekey",b"focus_unverified"]:
+            raise LiveSearchError("search_focus_unverified")
+        evidence={b"win32_focus_moved":"win32_focus_moved",b"uia_focus_moved":"uia_focus_moved"}
+        if len(receipt)!=3 or receipt[:2]!=[b"search_motion",b"verified"] or receipt[2] not in evidence:
+            raise LiveSearchError("search_motion_unconfirmed",True)
+        try:
+            self._guard(shell,geo,authorize)
+        except LiveSearchError as exc:
+            raise LiveSearchError(exc.reason,True) from exc
+        return {"state":"keyboard_motion_verified","evidence":evidence[receipt[2]],
+                "action_attempted":True,"focus_restored":False}
+
+    def _query(self,book,query,request,authorize):
+        self._claim_request(book,request)
         shell,geo=book.shell,book.geometry
         started=time.monotonic()
         phase_ms={}
@@ -526,10 +623,7 @@ class LiveSearchCheck:
                 raise LiveSearchError("native_search_input_unconfirmed",True) from exc
             def owned_focus():
                 frame,caret=focused()
-                edits=_search_edits(frame)
-                if len(edits)!=1 or not _same_field(edits[0],caret):
-                    raise LiveSearchError("clipboard_search_owner_unverified")
-                return frame,caret
+                return frame,self._owned_search_focus(frame,caret)
 
             if native_exact is None:
                 steps.append("native_prekey_refusal")
@@ -549,8 +643,15 @@ class LiveSearchCheck:
                 # clipboard/physical keys instead of the X11 xclip bridge.
                 checked,current=owned_focus()
                 transport="native_clipboard"
-                phase,reason=self._native_clipboard(shell,geo,checked,current,query,authorize)
-                timing("native_clipboard")
+                try:
+                    phase,reason=self._native_clipboard(shell,geo,checked,current,query,authorize)
+                except LiveSearchError as exc:
+                    progress=getattr(exc,"clipboard_progress",None)
+                    if progress is not None:
+                        steps.append("native_clipboard_timeout_"+progress)
+                    raise
+                finally:
+                    timing("native_clipboard")
                 attempted=attempted or phase=="attempted"
                 steps.append("native_clipboard_"+phase+"_"+reason)
                 if phase!="attempted" or reason!="paste_sent":
@@ -720,4 +821,6 @@ class LiveSearchCheck:
                 raise LiveSearchError("search_ticket_invalid")
             if stage=="query":
                 return self._query(book,query,request,authorize)
+            if stage=="motion":
+                return self._motion(book,request,authorize)
             return self._results(book,result,kind,authorize)

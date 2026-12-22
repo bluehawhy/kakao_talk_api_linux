@@ -65,3 +65,25 @@ test("a repaint is setup, not tab success or automatic click",async()=>{
   assert.equal(f.calls.length,2);
   assert.match(f.get("status").textContent,/실제 전환/);
 });
+
+test("keyboard motion requires its own click and discards old proofs",async()=>{
+  // 목적/방법: 별도 키보드 검수의 요청에 검색어나 결과 티켓이 없고
+  // 이전 입력·결과 증표를 사용해 추가 동작을 하지 않는지 확인한다.
+  const f=setup(b=>({tab:{state:"already_on_chats",tab_ticket:"tab"},
+    query:{state:"query_verified",query_ticket:"query"},
+    motion:{state:"keyboard_motion_verified",focus_restored:false}})[b.stage]);
+  await f.get("motion").fire("click");
+  assert.equal(f.calls.length,0);
+  await f.get("tab").fire("click");
+  f.get("query").value="합성 검색";
+  f.get("query").fire("input");
+  await f.get("write").fire("click");
+  await f.get("motion").fire("click");
+  assert.deepEqual(f.calls[2],{stage:"motion",tab_ticket:"tab",
+    request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"});
+  assert.match(f.get("status").textContent,/입력이나 전송은 하지 않았어요/);
+  assert.equal(f.get("results").disabled,true);
+  assert.equal(f.get("motion").disabled,true);
+  await f.get("results").fire("click");
+  assert.equal(f.calls.length,3);
+});

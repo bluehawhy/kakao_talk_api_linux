@@ -555,7 +555,7 @@ def _observe(authorize,control,**options):
 
 
 def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None,
-             blank_setup=None, observe_frame=None, dispatch_started=None):
+             blank_setup=None, observe_frame=None, dispatch_started=None, existing_search=None):
     """The shared menu transport; optional observation callbacks are server-only."""
     control=control or DesktopControl()
     with desktop_transaction(timeout=2):
@@ -564,9 +564,14 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         shell=shell_identity(xid,focused=True)
         geom=_geometry(shell)
         recovery=MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
-        before=_observe(authorize,control)
+        before=(_observe(authorize,control,native_context=True) if existing_search is not None
+                else _observe(authorize,control))
         if observe_frame is not None:
             observe_frame("initial",shell,geom,before,None)
+        if action=="chat_tab" and existing_search is not None:
+            receipt=existing_search(shell,geom,before)
+            if receipt is not None:
+                return receipt
         if main_render_missing(before):
             if blank_setup is not None:
                 return blank_setup(shell,geom)

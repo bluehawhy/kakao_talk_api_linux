@@ -2140,6 +2140,13 @@ static int read_search_value(const Client &c,const wchar_t *query,const wchar_t 
     return 0;
 }
 
+// Fixed diagnostics visible even if a Wine clipboard call never returns.
+// Never print clipboard bytes, query text, a HWND, or a provider value.
+static void search_clip_step(const char *stage) {
+    std::printf("search_clip_step %s\n",stage);
+    std::fflush(stdout);
+}
+
 // A non-activating clipboard owner inside Wine; no reuse of X11 xclip data.
 // Eager CF_UNICODETEXT and exact readback; never read or restore a previous
 // clipboard value, and never clear a newer owner on cleanup.
@@ -2154,10 +2161,16 @@ public:
     SearchClipboard &operator=(const SearchClipboard &)=delete;
     ~SearchClipboard() {
         if(!window_) return;
+        search_clip_step("cleanup_open");
         if(owns_ && OpenClipboard(window_)) {
-            if(GetClipboardOwner()==window_ && GetClipboardSequenceNumber()==sequence_) EmptyClipboard();
+            if(GetClipboardOwner()==window_ && GetClipboardSequenceNumber()==sequence_) {
+                search_clip_step("cleanup_empty");
+                EmptyClipboard();
+            }
+            search_clip_step("cleanup_close");
             CloseClipboard();
         }
+        search_clip_step("destroy_owner");
         DestroyWindow(window_);
     }
     bool publish(const wchar_t *text) {
@@ -2168,23 +2181,32 @@ public:
         if(!out) { GlobalFree(value); return false; }
         std::memcpy(out,text,bytes);
         GlobalUnlock(value);
+        search_clip_step("publish_open");
         if(!window_ || !OpenClipboard(window_)) { GlobalFree(value); return false; }
-        const bool accepted=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,value);
+        search_clip_step("publish_empty");
+        const bool empty=EmptyClipboard();
+        search_clip_step("publish_unicode");
+        const bool accepted=empty && SetClipboardData(CF_UNICODETEXT,value);
         if(!accepted) GlobalFree(value);
+        search_clip_step("publish_close");
         const bool closed=CloseClipboard();
         if(accepted) {
             owns_=true;
+            search_clip_step("publish_sequence");
             sequence_=GetClipboardSequenceNumber();
         }
         return accepted && closed;
     }
     bool exact(const wchar_t *text) const {
+        search_clip_step("verify_open");
         if(!owns_ || !OpenClipboard(window_)) return false;
         const auto owned=[&] {
             return GetClipboardOwner()==window_ && GetClipboardSequenceNumber()==sequence_;
         };
         bool equal=false;
+        search_clip_step("verify_owner");
         if(owned()) {
+            search_clip_step("verify_unicode");
             HGLOBAL value=GetClipboardData(CF_UNICODETEXT);
             const SIZE_T bytes=(wcslen(text)+1)*sizeof(wchar_t);
             if(value && GlobalSize(value)>=bytes) {
@@ -2195,6 +2217,7 @@ public:
                 }
             }
         }
+        search_clip_step("verify_close");
         return CloseClipboard() && equal;
     }
     bool owns() const {
@@ -2212,9 +2235,12 @@ static int paste_verified_search_native(const Client &c,IUIAutomationElement *ed
     };
     const auto result=[](const char *phase,const char *reason) {
         std::printf("search_clipboard %s %s\n",phase,reason);
+        std::fflush(stdout);  // cleanup is also a possible point of blockage
         return 0;
     };
+    search_clip_step("ready_for_lease");
     if(!ready()) return result("prekey","focus_unverified");
+    search_clip_step("create_owner");
     SearchClipboard clipboard;
     if(!clipboard.publish(query)) return result("prekey","clipboard_publish_failed");
     if(!clipboard.exact(query)) return result("prekey","clipboard_payload_unverified");
@@ -2229,25 +2255,80 @@ static int paste_verified_search_native(const Client &c,IUIAutomationElement *ed
         }
         return n==ARRAYSIZE(keys);
     };
+    search_clip_step("guard_select");
     if(!ready() || !clipboard.owns()) return result("prekey","focus_or_lease_changed");
+    search_clip_step("dispatch_select");
     if(!chord('A')) return result("attempted","selection_unconfirmed");
     Sleep(60);
+    search_clip_step("verify_after_select");
     if(!clipboard.exact(query)) return result("attempted","clipboard_payload_unverified_after_select");
+    search_clip_step("guard_paste");
     if(!ready() || !clipboard.owns()) return result("attempted","focus_or_lease_changed_after_select");
+    search_clip_step("dispatch_paste");
     if(!chord('V')) return result("attempted","paste_unconfirmed");
     // Let Qt consume the owned selection before cleanup. Successful delivery
     // of the key stream does not prove the Edit accepted the clipboard text.
     Sleep(500);
+    search_clip_step("focus_after_paste");
     if(!win32_owned_search_hit(c,focus,rect)) return result("attempted","focus_changed_after_paste");
     return result("attempted","paste_sent");
 }
 
-enum class SearchWrite { Ordinary, Staged, NativeClipboard };
+static int move_search_focus(const Client &c,IUIAutomationElement *edit,HWND focus,const RECT &rect) {
+    if(!c.guard() || !win32_owned_search_hit(c,focus,rect) || composer_hit(c,edit,rect) ||
+       explicit_bool(edit,UIA_IsEnabledPropertyId)!=1 ||
+       explicit_bool(edit,UIA_IsPasswordPropertyId)!=0 || !physical_modifiers_idle()) {
+        puts("search_motion prekey focus_unverified");
+        return 0;
+    }
+    INPUT tab[]={search_key(VK_TAB),search_key(VK_TAB,0,KEYEVENTF_KEYUP)};
+    if(SendInput(ARRAYSIZE(tab),tab,sizeof(INPUT))!=ARRAYSIZE(tab)) {
+        puts("search_motion attempted key_unconfirmed");
+        return 0;
+    }
+    // Only one Tab; no key, click, restoration or input if it didn't
+    // positively move to another control within this exact native client.
+    for(int i=0;i<5;++i) {
+        Sleep(50);
+        if(!c.guard()) {
+            puts("search_motion attempted window_changed");
+            return 0;
+        }
+        HWND current=composer_gui_focus(c);
+        if(current && current!=focus && room_owns_hwnd(c,current) && c.guard()) {
+            puts("search_motion verified win32_focus_moved");
+            return 0;
+        }
+        if(!current) continue;
+        IUIAutomationElement *raw=nullptr;
+        if(FAILED(c.uia->GetFocusedElement(&raw)) || !raw) continue;
+        Ptr<IUIAutomationElement> moved(raw);
+        RECT destination{},overlap{};
+        CONTROLTYPEID type=0;
+        if(FAILED(moved->get_CurrentControlType(&type)) ||
+           (type!=UIA_ButtonControlTypeId && type!=UIA_ListItemControlTypeId &&
+            type!=UIA_MenuItemControlTypeId && type!=UIA_EditControlTypeId &&
+            type!=UIA_TabItemControlTypeId && type!=UIA_HyperlinkControlTypeId) ||
+           FAILED(moved->get_CurrentBoundingRectangle(&destination)) ||
+           IsRectEmpty(&destination) || IntersectRect(&overlap,&rect,&destination) ||
+           destination.left<c.bounds.left || destination.top<c.bounds.top ||
+           destination.right>c.bounds.right || destination.bottom>c.bounds.bottom ||
+           !focus_is(moved.get()) || !c.owns(moved.get()) || !c.guard()) continue;
+        puts("search_motion verified uia_focus_moved");
+        return 0;
+    }
+    puts("search_motion attempted movement_unverified");
+    return 0;
+}
+
+enum class SearchWrite { Ordinary, Staged, NativeClipboard, Motion };
 
 static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded,
                                 SearchWrite mode) {
     const bool staged=mode!=SearchWrite::Ordinary;
     const bool paste=mode==SearchWrite::NativeClipboard;
+    const bool motion=mode==SearchWrite::Motion;
+    if(paste) search_clip_step("initial_target");
     if(!c.guard() || !query || !valid_search_query(query)) return 90;
     RECT expected{};
     wchar_t trailing=0;
@@ -2262,6 +2343,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         return 91;
     HWND focus=composer_gui_focus(c);
     if(!exact_search_focus(c,focus,expected)) return 92;
+    if(paste) search_clip_step("find_edit");
     auto tree=all_controls(c);
     const int n=count(tree.get());
     if(n<1) return 94;
@@ -2276,6 +2358,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         selected=std::move(item);
     }
     if(!selected) return 94;
+    if(paste) search_clip_step("verify_edit");
     if(!writable_composer(selected.get())) return 95;
     UIA_HWND owner_handle=nullptr;
     if(SUCCEEDED(selected->get_CurrentNativeWindowHandle(&owner_handle)) && owner_handle) {
@@ -2286,6 +2369,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
     IUIAutomationElement *reported=nullptr;
     const char *method="win32_caret";
     int focus_role=0;
+    if(paste) search_clip_step("verify_native_focus");
     if(SUCCEEDED(c.uia->GetFocusedElement(&reported)) && reported) {
         Ptr<IUIAutomationElement> active(reported);
         const char *rejection="unknown";
@@ -2298,6 +2382,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
                !std::strcmp(rejection,"virtual_pane_rect_mismatch")) {
                 if(!physical_modifiers_idle()) return 96;
                 if(paste) return paste_verified_search_native(c,selected.get(),focus,expected,query);
+                if(motion) return move_search_focus(c,selected.get(),focus,expected);
                 return set_verified_search_value(c,selected.get(),focus,expected,query);
             }
             // Fixed reasons and role ID only; no user labels/values. This
@@ -2307,6 +2392,7 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         }
     }
     const bool needs_owned_hit=!std::strcmp(method,"uia_owned_virtual_pane");
+    if(motion) return move_search_focus(c,selected.get(),focus,expected);
     if(staged && needs_owned_hit) {
         // Qt can expose an authentic search caret through a virtual Pane yet
         // silently discard VK_PACKET. A focus proof isn't a Unicode transport
@@ -2504,6 +2590,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
         return replace_search_query(c,name,expected_text,SearchWrite::Staged);
     if(!wcscmp(mode,L"staged_search_clipboard"))
         return replace_search_query(c,name,expected_text,SearchWrite::NativeClipboard);
+    if(!wcscmp(mode,L"staged_search_motion"))
+        return replace_search_query(c,name,expected_text,SearchWrite::Motion);
     if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
         return live_main_control(c,expected_text,!wcscmp(mode,L"click_main_chat_tab"));
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
@@ -2636,8 +2724,10 @@ int wmain(int argc,wchar_t **argv) {
     const bool clip_room=!wcscmp(mode,L"release_verified_room_clip") || !wcscmp(mode,L"probe_verified_room_clip");
     const bool clip_main=!wcscmp(mode,L"release_verified_clip") || !wcscmp(mode,L"probe_verified_clip");
     const bool clip_mode=clip_room || clip_main;
+    const bool search_clipboard_mode=!wcscmp(mode,L"staged_search_clipboard");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query") ||
-                                   !wcscmp(mode,L"staged_search_clipboard") || !wcscmp(mode,L"read_search_value");
+                                   search_clipboard_mode || !wcscmp(mode,L"staged_search_motion") ||
+                                   !wcscmp(mode,L"read_search_value");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
@@ -2667,24 +2757,29 @@ int wmain(int argc,wchar_t **argv) {
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+    if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;
     if(native_window) return native_window_action(c,mode);
     // X11 clip ownership is Win32 evidence, independent of UIA support.
     if(clip_mode) return verify_clip(c,argv[3],!wcsncmp(mode,L"release_",8));
+    if(search_clipboard_mode) search_clip_step("initialize_com");
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 31;
     int result=31;
     IUIAutomation *uia=nullptr;
+    if(search_clipboard_mode) search_clip_step("create_uia");
     if(SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,
                                   IID_IUIAutomation,reinterpret_cast<void **>(&uia))) && uia) {
         c.uia.reset(uia);
         IUIAutomationElement *root=nullptr;
+        if(search_clipboard_mode) search_clip_step("acquire_uia_root");
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
             result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus||direct_open_mode)?argv[3]:nullptr);
         }
     }
+    if(search_clipboard_mode) search_clip_step("finish_com");
     c.root.reset();
     c.uia.reset();
     CoUninitialize();

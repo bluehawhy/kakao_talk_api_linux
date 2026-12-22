@@ -139,6 +139,72 @@ class LiveSearchTests(TestCase):
         self.desktop.click_positioned.assert_called_once_with(guard=ANY)
         self.desktop.press.assert_not_called()
 
+    def test_stage1_existing_owned_search_uses_one_native_read_without_transition(self):
+        # 목적/방법: 이미 열린 검색 입력칸의 실제 커서로만 새 티켓을
+        # 만든다. 기존 채팅 탭 전환·클릭·창 크기 변경은 실행하지 않는다.
+        self.snap.return_value=self.empty
+        with (patch.object(checks.nav,"_refresh_logical_chat") as legacy,
+              patch.object(checks.window_maximize,"display_mode") as resize):
+            r=self.post("tab")
+        payload=r.json()
+        self.assertEqual(payload["state"],"already_on_chats")
+        self.assertEqual(payload["navigation_receipt"],"already_open_search")
+        self.assertTrue(payload["search_caret_verified"])
+        self.assertIn("tab_ticket",payload)
+        self.assertNotIn("before",payload)
+        self.snap.assert_called_once_with(ANY,self.desktop,native_context=True)
+        legacy.assert_not_called()
+        resize.assert_not_called()
+        self.desktop.click_positioned.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_stage1_existing_caret_without_owned_edit_never_clicks(self):
+        # 목적/방법: 실제 커서가 있어도 UIA Edit에 독립적인 소유권이
+        # 없으면 새 티켓이나 탭 클릭을 허용하지 않는다.
+        self.snap.return_value=frame(field=[*EDIT[:-1],512],caret=True)
+        r=self.post("tab")
+        self.assertEqual(r.json()["detail"]["code"],"clipboard_search_owner_unverified")
+        self.assertFalse(r.json()["detail"]["action_attempted"])
+        self.assertNotIn("tab_ticket",r.json())
+        self.desktop.click_positioned.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_motion_only_one_native_tab_and_no_token_for_cross_session(self):
+        # 목적/방법: 실제 검색칸을 확인한 뒤 Tab 1회와 긍정적 이동
+        # 응답만 허용한다. 다른 세션·같은 요청의 재실행·리턴 키 모두 금지한다.
+        self.snap.return_value=self.empty
+        tab=self.post("tab").json()["tab_ticket"]
+        self.commands.reset_mock()
+        self.commands.return_value=b"search_motion verified win32_focus_moved"
+        request=str(uuid4())
+        payload={"tab_ticket":tab,"request_id":request}
+        self.assertEqual(self.post("motion",auth="Bearer second",**payload).json()["detail"]["code"],
+                         "search_ticket_invalid")
+        self.commands.assert_not_called()
+        result=self.post("motion",**payload).json()
+        self.assertEqual(result,{"state":"keyboard_motion_verified","evidence":"win32_focus_moved",
+                                 "action_attempted":True,"focus_restored":False})
+        self.assertEqual(self.post("motion",**payload).json()["detail"]["code"],"search_request_already_used")
+        self.commands.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","staged_search_motion",
+                                              "가","122,83,286,102",timeout=6)
+        self.native_write.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_ambiguous_motion_never_restores_or_accepts_text_payload(self):
+        # 목적/방법: 모호한 이동 응답 이후 자동 복원, 재실행, 텍스트
+        # 입력이 없도록 한다. 모션 요청에 검색어 자체가 들어오면 거절한다.
+        self.snap.return_value=self.empty
+        tab=self.post("tab").json()["tab_ticket"]
+        self.commands.reset_mock()
+        self.commands.return_value=b"search_motion attempted movement_unverified"
+        payload={"tab_ticket":tab,"request_id":str(uuid4())}
+        self.assertEqual(self.post("motion",query="보내지 않음",**payload).status_code,422)
+        r=self.post("motion",**payload)
+        self.assertEqual(r.json()["detail"],{"code":"search_motion_unconfirmed","action_attempted":True})
+        self.commands.assert_called_once()
+        self.native_write.assert_not_called()
+        self.desktop.press.assert_not_called()
+
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
         # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.
         before,after=frame(kind="unknown"),frame()
@@ -156,7 +222,7 @@ class LiveSearchTests(TestCase):
         before,after=frame(kind="friends"),frame()
         bigger=Shell(8,15,"fixture-process","카카오톡",400,660)
         geo=(0,0,400,660)
-        def transport(action,authorize,desktop,*,blank_setup,observe_frame,dispatch_started):
+        def transport(action,authorize,desktop,*,blank_setup,observe_frame,dispatch_started,existing_search):
             observe_frame("initial",SHELL,GEO,before,None)
             observe_frame("before_click",SHELL,GEO,before,TAB)
             dispatch_started()
@@ -595,15 +661,54 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
             self.worker,*args,**kw)
-        self.commands.return_value=b"search_clipboard attempted unknown"
-        self.commands.reset_mock()
         req=uuid4()
-        r=self.query(tab,req,frames=[self.empty]*3)
+        proc=checks.subprocess.CompletedProcess([],0,stdout=b"search_clipboard attempted unknown")
+        with patch.object(checks.subprocess,"run",return_value=proc) as command:
+            r=self.query(tab,req,frames=[self.empty]*3)
         self.assertEqual(r.json()["detail"]["code"],"native_search_clipboard_unconfirmed")
         self.assertTrue(r.json()["detail"]["action_attempted"])
-        self.commands.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
-                                             "staged_search_clipboard","합성검색","122,83,286,102",timeout=7)
+        command.assert_called_once_with(
+            ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard","합성검색","122,83,286,102"],
+            stdin=checks.subprocess.DEVNULL,stdout=checks.subprocess.PIPE,
+            stderr=checks.subprocess.DEVNULL,timeout=7,check=False)
         self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
+        self.desktop.press.assert_not_called()
+
+    def test_native_clipboard_timeout_only_reports_fixed_complete_progress(self):
+        # 목적/방법: 시간 초과 응답에 다른 내용과 불완전한 영수증을
+        # 섞고, 마지막 완전한 허용 단계만 API 및 로그에 실리도록 한다.
+        tab=self.begin()
+        self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
+            self.worker,*args,**kw)
+        raw=(b"search_clip_step publish_open\nsearch_clip_step publish_empty\n"
+             b"some-private-data\nsearch_clip_step wrong-tag\nsearch_clip_step publish_unicode")
+        exp=checks.subprocess.TimeoutExpired("hidden-command-arg",7,output=raw)
+        with patch.object(checks.subprocess,"run",side_effect=exp) as command:
+            r=self.query(tab,frames=[self.empty]*3)
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"native_search_clipboard_unconfirmed")
+        self.assertEqual(detail["query_steps"][-1],"native_clipboard_timeout_publish_empty")
+        self.assertNotIn("private",r.text)
+        self.assertNotIn("hidden-command",r.text)
+        self.assertTrue(detail["action_attempted"])
+        command.assert_called_once()
+        self.desktop.press.assert_not_called()
+
+    def test_native_clipboard_completed_protocol_allows_fixed_progress_around_receipt(self):
+        # 목적/방법: 최종 성공 영수증 앞뒤에 고정 진행 로그를 심고
+        # 그 자체가 검색어 성공으로 취급되지 않음을 확인한다.
+        tab=self.begin()
+        self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
+            self.worker,*args,**kw)
+        raw=(b"search_clip_step publish_unicode\nsearch_clipboard attempted paste_sent\n"
+             b"search_clip_step cleanup_empty\n")
+        proc=checks.subprocess.CompletedProcess([],0,stdout=raw)
+        unpainted=frame(field=[*EDIT[:-1],48],caret=True)
+        with patch.object(checks.subprocess,"run",return_value=proc):
+            r=self.query(tab,frames=[self.empty]*3+[unpainted,unpainted])
+        self.assertEqual(r.json()["detail"]["code"],"search_input_not_rendered")
+        self.assertIn("native_clipboard_attempted_paste_sent",r.json()["detail"]["query_steps"])
+        self.assertNotIn("query_ticket",r.json())
         self.desktop.press.assert_not_called()
 
     def test_late_copy_readback_never_starts_keyboard_dispatch(self):
