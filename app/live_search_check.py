@@ -14,7 +14,7 @@ from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, co
 from app.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
-from app.internal_draft import temporary_clipboard
+from app.internal_draft import DraftRejected, temporary_clipboard
 from app.ownership_probe import ClipRecovery
 from app.named_chat import NamedChatError
 
@@ -496,27 +496,48 @@ class LiveSearchCheck:
 
             if native_exact is None:
                 steps.append("native_prekey_refusal")
-                if refusal:
-                    steps.append("native_"+refusal[0])
-                    if refusal[0]=="value_pattern_already_exact":
-                        return {"state":"query_already_exact","client_size":list(geo[2:]),"query_steps":steps}
-                    if (refusal[0].startswith("value_pattern_") and
-                            refusal[0]!="value_pattern_native_edit_class_unverified") or refusal[0]=="virtual_pane_rect_mismatch":
-                        raise LiveSearchError("search_value_pattern_unavailable")
+                if len(refusal)!=1:
+                    raise LiveSearchError("native_search_input_unconfirmed",True)
+                reason=refusal[0]
+                steps.append("native_"+reason)
+                if reason=="value_pattern_already_exact":
+                    return {"state":"query_already_exact","client_size":list(geo[2:]),"query_steps":steps}
+                if reason!="value_pattern_native_edit_class_unverified":
+                    blocked=("search_value_pattern_unavailable" if reason.startswith("value_pattern_") or
+                             reason=="virtual_pane_rect_mismatch" else "search_native_focus_unverified")
+                    raise LiveSearchError(blocked)
 
-                # Win32's focus-only refusal is never permission to type
-                # into a weak virtual row. Require a separately owned hit.
+                # This exact no-write receipt says a standard Unicode Edit
+                # doesn't exist. A merely unavailable/failing focus proof
+                # never permits any fallback. Prove owned Edit AND actual
+                # caret separately again before every key.
                 owned_focus()
-                with temporary_clipboard(query.encode("utf-8")):
-                    steps.append("clipboard_ready")
-                    owned_focus()
-                    attempted=True
-                    self.desktop.press("ctrl+a")
-                    steps.append("select_all_sent")
-                    owned_focus()
-                    self.desktop.press("ctrl+v")
-                    steps.append("paste_sent")
-                    time.sleep(.75)  # Keep the X selection owner alive for Wine.
+                try:
+                    with temporary_clipboard(query.encode("utf-8")) as verify_payload:
+                        steps.append("clipboard_ready")
+                        owned_focus()
+                        attempted=True
+                        self.desktop.press("ctrl+a")
+                        steps.append("select_all_sent")
+                        try:
+                            # Query the live X selection, then reacquire the
+                            # actual caret + independently owned Edit before
+                            # dispatch. The lease also checks its process
+                            # after those potentially slow UI observations.
+                            verify_payload(guard=owned_focus)
+                        except DraftRejected as exc:
+                            steps.append("clipboard_payload_unverified")
+                            raise LiveSearchError("search_clipboard_payload_unverified",True) from exc
+                        # Reject a move or app switch during the selection
+                        # read. A read-only xclip check never sends text.
+                        self._guard(shell,geo,authorize)
+                        steps.append("clipboard_payload_verified")
+                        self.desktop.press("ctrl+v")
+                        steps.append("paste_sent")
+                        time.sleep(.75)  # Keep the X selection owner alive for Wine.
+                except DraftRejected as exc:
+                    steps.append("clipboard_staging_unconfirmed")
+                    raise LiveSearchError("search_clipboard_staging_unconfirmed") from exc
             else:
                 attempted=True
                 steps.append("native_input_attempted")
@@ -531,8 +552,12 @@ class LiveSearchCheck:
             steps.append("value_read")
             method=(sources[0] if sources else "native_exact") if native_exact else "uia_value"
             if field[10]&1536 and not field[10]&16384:
+                if field[10]&512 and not field[10]&1024:
+                    steps.append("value_empty_after_dispatch")
                 raise LiveSearchError("search_value_mismatch")
             if not field[10]&16384 and not native_exact:
+                if _matching_edit(first,nav._edit_crop(after,field),caret_before,_caret_crop(after,field)):
+                    steps.append("input_pixels_unchanged")
                 method=self.hybrid._native_read_search_value(
                     shell,{**after,"_verified_visual_chat":True},field,query,authorize)
                 steps.append("native_read_"+method)

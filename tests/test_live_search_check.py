@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw
 
 from app import live_search_check as checks, main
 from app.closed_room_target import Shell
-from app.desktop_control import DesktopError
+from app.desktop_control import ClipboardProofError, DesktopError
 
 
 ROUTE="/v1/desktop/chat-send/live-search"
@@ -51,6 +51,7 @@ class LiveSearchTests(TestCase):
         self.worker=checks.LiveSearchCheck(self.desktop)
         self.enterContext(patch.object(self.worker.native,"guard"))
         self.native_write=self.enterContext(patch.object(self.worker.hybrid,"_native_replace_search",return_value=None))
+        self.native_write.side_effect=self.native_write_result
         self.native_read=self.enterContext(patch.object(self.worker.hybrid,"_native_read_search_value",return_value="unavailable"))
         self.snap=self.enterContext(patch.object(checks.nav,"_observe"))
         self.current=[SHELL,GEO]
@@ -67,12 +68,19 @@ class LiveSearchTests(TestCase):
         self.enterContext(patch.object(checks.nav,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks.time,"sleep"))
         self.enterContext(patch.object(self.worker,"_view",side_effect=lambda f:f["_test_kind"]))
-        self.enterContext(patch.object(checks,"temporary_clipboard"))
+        self.clipboard=self.enterContext(patch.object(checks,"temporary_clipboard"))
+        self.verify_clipboard=Mock(side_effect=lambda *,guard:guard())
+        self.clipboard.return_value.__enter__.return_value=self.verify_clipboard
         self.enterContext(patch.object(main,"_live_search",self.worker))
         self.enterContext(patch.object(main,"authorize_viewer_session",side_effect=self.authorize))
         self.client=TestClient(main.app)
         self.empty=frame(field=EDIT,caret=True)
         self.exact=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,results=[ROW],ink=True)
+
+    def native_write_result(self,*_args,prekey_refusal,**_kwargs):
+        if self.native_write.return_value is None:
+            prekey_refusal("value_pattern_native_edit_class_unverified")
+        return self.native_write.return_value
 
     @staticmethod
     def authorize(header):
@@ -482,6 +490,84 @@ class LiveSearchTests(TestCase):
         self.assertEqual(r.json()["input_transport"],"clipboard")
         self.desktop.copy_selection.assert_not_called()
         self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+
+    def test_staged_virtual_pane_native_no_write_receipt_uses_owned_clipboard(self):
+        # 목적/방법: 실서비스 단계 API가 Wine 가상 Pane에서 네이티브
+        # 키를 재시도하지 않고 실제 사전 거절 응답에만 한 번 붙여넣는다.
+        from app import hybrid_room
+        tab=self.begin()
+        self.native_write.side_effect=lambda *args,**kw:hybrid_room.HybridRoom._native_replace_search(
+            self.worker.hybrid,*args,**kw)
+        with (patch.object(self.worker.hybrid,"_guard_shell"),
+              patch.object(hybrid_room,"_run",return_value=
+                           b"search_value_prekey value_pattern_native_edit_class_unverified") as bridge):
+            r=self.query(tab)
+        self.assertEqual(r.json().get("state"),"query_verified",r.json())
+        self.assertEqual(r.json()["input_transport"],"clipboard")
+        self.assertIn("clipboard_payload_verified",r.json()["query_steps"])
+        self.assertNotIn("native_input_attempted",r.json()["query_steps"])
+        bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","staged_search_query",
+                                       "합성검색","122,83,286,102",timeout=9)
+        self.verify_clipboard.assert_called_once()
+        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+
+    def test_focus_refusal_and_unattested_return_never_grant_clipboard(self):
+        # 목적/방법: 명시된 컨트롤 소유권 충돌 또는 사전 거절 증명
+        # 누락을 모의하여 어떠한 클립보드·키 동작도 하지 않는지 본다.
+        for refusal in ("distinct_edit","virtual_pane_edit_hit_unverified",None):
+            with self.subTest(refusal=refusal):
+                tab=self.begin()
+                def refuse(*_,prekey_refusal,**__):
+                    if refusal is not None:
+                        prekey_refusal(refusal)
+                    return None
+                self.native_write.side_effect=refuse
+                r=self.query(tab,frames=[self.empty,self.empty])
+                self.assertEqual(r.json()["detail"]["code"],
+                    "search_native_focus_unverified" if refusal else "native_search_input_unconfirmed")
+        self.clipboard.assert_not_called()
+        self.desktop.press.assert_not_called()
+
+    def test_displaced_clipboard_payload_prevents_paste_without_repeating_select(self):
+        # 목적/방법: Ctrl+A 뒤 X 선택에 다른 값이 들어오도록 모사한다.
+        # Ctrl+V는 실행하지 않고 동일 요청 재시도에서도 다시 입력하지 않는다.
+        tab=self.begin()
+        self.verify_clipboard.side_effect=checks.DraftRejected("synthetic displaced payload")
+        req=uuid4()
+        r=self.query(tab,req,frames=[self.empty]*4)
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_clipboard_payload_unverified")
+        self.assertTrue(detail["action_attempted"])
+        self.assertEqual(detail["query_steps"][-1],"clipboard_payload_unverified")
+        self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
+        self.desktop.press.assert_called_once_with("ctrl+a")
+
+    def test_caret_conflict_during_clipboard_read_prevents_paste(self):
+        # 목적/방법: 임시 X 클립보드가 맞더라도 재확인에서 실제
+        # Windows 커서가 사라졌다면 선택을 반복하거나 붙여넣지 않는다.
+        tab=self.begin()
+        no_caret=frame(field=EDIT)
+        r=self.query(tab,frames=[self.empty]*4+[no_caret])
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_focus_unverified")
+        self.assertTrue(detail["action_attempted"])
+        self.verify_clipboard.assert_called_once()
+        self.desktop.press.assert_called_once_with("ctrl+a")
+
+    def test_unconfirmed_native_dispatch_diagnoses_empty_pixels_and_unchanged_marker(self):
+        # 목적/방법: 기존 Wine Unicode 경로가 내용과 클립보드를 모두
+        # 바꾸지 않아도 입력을 두 번 시도하지 않고 원인을 분리해 남긴다.
+        tab=self.begin()
+        self.native_write.return_value=False
+        unavailable=frame(field=[*EDIT[:-1],48],caret=True)
+        self.desktop.copy_selection.side_effect=ClipboardProofError("copy_marker_unchanged_timeout")
+        r=self.query(tab,frames=[self.empty,self.empty]+[unavailable]*8)
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"search_copy_unavailable")
+        self.assertIn("input_pixels_unchanged",detail["query_steps"])
+        self.assertIn("clipboard_copy_marker_unchanged_timeout",detail["query_steps"])
+        self.clipboard.assert_not_called()
+        self.assertEqual(self.desktop.press.call_args_list,[call("Home"),call("shift+End"),call("Right")])
 
     def test_qt_missing_standard_edit_with_only_virtual_caret_sends_no_keys(self):
         # 목적/방법: 쓰기 이전의 안전한 실패 코드더라도 소유권이 없는

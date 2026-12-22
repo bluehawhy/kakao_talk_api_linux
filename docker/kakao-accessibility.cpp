@@ -2017,8 +2017,8 @@ static int set_standard_search_edit(const Client &c,IUIAutomationElement *edit,H
     return 0;
 }
 
-// Narrow alternative for staged QA on a broken virtual-Pane focus
-// wrapper. SetValue targets the proven Edit itself (not a global key).
+// Staged QA writes a virtual-Pane search only through the proven
+// Edit's SetValue/standard Win32 Edit, not global Unicode keys.
 // A returned prekey receipt means SetValue was never called. Anything
 // after calling it is terminal regardless of HRESULT or delayed painting.
 static int set_verified_search_value(const Client &c,IUIAutomationElement *edit,HWND focus,
@@ -2189,8 +2189,10 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
             // exact-target alternative. A distinct Edit or contrary HWND
             // never reaches ValuePattern and does not redirect the action.
             if(staged && focus_role==UIA_PaneControlTypeId &&
-               !std::strcmp(rejection,"virtual_pane_rect_mismatch"))
+               !std::strcmp(rejection,"virtual_pane_rect_mismatch")) {
+                if(!physical_modifiers_idle()) return 96;
                 return set_verified_search_value(c,selected.get(),focus,expected,query);
+            }
             // Fixed reasons and role ID only; no user labels/values. This
             // literal receipt positively guarantees no key was attempted.
             std::printf("search_prekey_focus %d %s\n",focus_role,rejection);
@@ -2198,6 +2200,13 @@ static int replace_search_query(const Client &c,const wchar_t *query,const wchar
         }
     }
     const bool needs_owned_hit=!std::strcmp(method,"uia_owned_virtual_pane");
+    if(staged && needs_owned_hit) {
+        // Qt can expose an authentic search caret through a virtual Pane yet
+        // silently discard VK_PACKET. A focus proof isn't a Unicode transport
+        // proof. Return before selection/SendInput when no targeted writer exists.
+        if(!physical_modifiers_idle()) return 96;
+        return set_verified_search_value(c,selected.get(),focus,expected,query);
+    }
     const auto still_focused=[&]() {
         return needs_owned_hit?win32_owned_search_hit(c,focus,expected):
             exact_search_focus(c,focus,expected);

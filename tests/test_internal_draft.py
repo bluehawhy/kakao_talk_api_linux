@@ -75,6 +75,37 @@ class InternalDraftTests(unittest.TestCase):
         lookup.assert_called_once()
         process.terminate.assert_called_once()
 
+    def test_clipboard_lease_rejects_replaced_payload_and_never_restores_prior_value(self):
+        # 목적/방법: 임시 준비 뒤 외부 선택 값이 들어온 경우 읽기
+        # 검증만 실패하고 이전 값을 재설정하거나 외부 선택을 지우지 않는다.
+        payload="한글🩷".encode()
+        process=MagicMock()
+        process.poll.return_value=None
+        with (patch.object(draft.subprocess,"Popen",return_value=process) as popen,
+              patch.object(draft,"_run",side_effect=[payload,b"other owner"]) as lookup):
+            with draft.temporary_clipboard(payload) as verify:
+                with self.assertRaisesRegex(draft.DraftRejected,"utf8_clipboard_payload_unverified"):
+                    verify()
+        popen.assert_called_once()
+        self.assertEqual(lookup.call_count,2)
+        self.assertTrue(all("-out" in call.args and "-in" not in call.args for call in lookup.call_args_list))
+        process.terminate.assert_called_once()
+
+    def test_clipboard_lease_detects_loss_during_final_focus_guard(self):
+        # 목적/방법: UTF-8 값은 일치했으나 눈앞에서 원래 선택 프로세스가
+        # 종료되었다면 더는 자신의 페이로드라고 사용하지 않는다.
+        payload=b"fixture"
+        process=MagicMock()
+        process.poll.return_value=None
+        def focus_guard():
+            process.poll.return_value=0
+        with (patch.object(draft.subprocess,"Popen",return_value=process),
+              patch.object(draft,"_run",return_value=payload)):
+            with draft.temporary_clipboard(payload) as verify:
+                with self.assertRaisesRegex(draft.DraftRejected,"utf8_clipboard_payload_unverified"):
+                    verify(guard=focus_guard)
+        process.terminate.assert_not_called()
+
     def test_remote_display_and_installer_do_not_pass_guard(self):
         # 목적: 컨테이너의 실제 로컬 X 세션 및 채팅창만 대상으로 함.
         # 방법: 원격 DISPLAY와 설치 창 제목을 각각 공급해 거부 확인.

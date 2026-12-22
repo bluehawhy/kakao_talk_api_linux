@@ -71,7 +71,11 @@ def current_focus() -> Focus:
 
 @contextmanager
 def temporary_clipboard(payload: bytes):
-    """Set UTF-8 on the container X display and release ownership at completion."""
+    """Own a temporary UTF-8 selection; yield a read-only exact-payload check.
+
+    No previous clipboard contents are persisted/restored, and exiting never
+    overwrites another owner. The caller may recheck after its UI focus proof.
+    """
     process = subprocess.Popen(
         ["xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-quiet", "-in"],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -80,18 +84,33 @@ def temporary_clipboard(payload: bytes):
         assert process.stdin is not None
         process.stdin.write(payload)
         process.stdin.close()
+        def exact_payload():
+            if process.poll() is not None:
+                return False
+            try:
+                actual = _run("xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out", timeout=.25)
+            except (DesktopError,OSError):
+                return False
+            return actual == payload and process.poll() is None
+
+        def verify(*, guard=None):
+            if not exact_payload():
+                raise DraftRejected("utf8_clipboard_payload_unverified")
+            if guard is not None:
+                guard()
+            # If validating focus took long enough to lose X ownership,
+            # stopping our original process must not leave a stale paste.
+            if process.poll() is not None:
+                raise DraftRejected("utf8_clipboard_payload_unverified")
+
         deadline = time.monotonic() + 1.8
         while time.monotonic() < deadline and process.poll() is None:
-            try:
-                key = _run("xclip", "-selection", "clipboard", "-target", "UTF8_STRING", "-out", timeout=.25)
-                if key == payload and process.poll() is None:
-                    break
-            except DesktopError:
-                pass
+            if exact_payload():
+                break
             time.sleep(.04)
         else:
             raise DraftRejected("utf8_clipboard_unavailable")
-        yield
+        yield verify
     finally:
         if process.poll() is None:
             process.terminate()
