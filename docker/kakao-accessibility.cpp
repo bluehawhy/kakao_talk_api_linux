@@ -2404,7 +2404,30 @@ static int move_search_focus(const Client &c,IUIAutomationElement *edit,HWND foc
 // Observe the same foreground main with no key, pointer, clipboard or
 // room operation. Handles/PID are only internal identity witnesses; the
 // viewer gets anonymous roles/relative rectangles and change flags.
-static int observe_search_focus(const Client &c,const wchar_t *encoded) {
+static bool verified_public_search_edit(const Client &c,HWND focus,const RECT &rect) {
+    auto tree=all_controls(c);
+    Ptr<IUIAutomationElement> edit;
+    for(int i=0;i<count(tree.get());++i) {
+        auto item=at(tree.get(),i);
+        RECT actual{};
+        CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&actual)) || !EqualRect(&actual,&rect)) continue;
+        if(edit) return false;
+        edit=std::move(item);
+    }
+    if(!edit || composer_hit(c,edit.get(),rect) || explicit_bool(edit.get(),UIA_IsEnabledPropertyId)!=1 ||
+       explicit_bool(edit.get(),UIA_IsPasswordPropertyId)!=0 ||
+       explicit_bool(edit.get(),UIA_ValueIsReadOnlyPropertyId)==1) return false;
+    UIA_HWND handle=nullptr;
+    if(SUCCEEDED(edit->get_CurrentNativeWindowHandle(&handle)) && handle) {
+        HWND target=reinterpret_cast<HWND>(handle);
+        if(!room_owns_hwnd(c,target) || (target!=focus && !IsChild(target,focus))) return false;
+    }
+    return win32_owned_search_hit(c,focus,rect);
+}
+
+static int observe_search_focus(const Client &c,const wchar_t *encoded,bool require_verified_edit=false) {
     RECT wanted{};
     wchar_t extra=0;
     if(!encoded || wcslen(encoded)>63 ||
@@ -2420,6 +2443,10 @@ static int observe_search_focus(const Client &c,const wchar_t *encoded) {
     RECT caret{};
     const bool has_caret=search_native_caret(c,caret);
     const bool search_focus=has_caret && win32_owned_search_hit(c,focus,wanted);
+    // This mode permits only a diagnostic key in an existing search value.
+    // Positively prove the unique enabled, non-password Edit before the
+    // X11 client may dispatch anything. Never read a value in this probe.
+    if(require_verified_edit && (!search_focus || !verified_public_search_edit(c,focus,wanted))) return 95;
     CONTROLTYPEID role=0;
     RECT bounds{};
     bool owned=false;
@@ -2435,7 +2462,8 @@ static int observe_search_focus(const Client &c,const wchar_t *encoded) {
             role=0; bounds={};
         }
     }
-    if(!c.guard() || composer_gui_focus(c)!=focus) return 92;
+    if(!c.guard() || composer_gui_focus(c)!=focus ||
+       (require_verified_edit && !win32_owned_search_hit(c,focus,wanted))) return 92;
     const auto relative=[&](RECT r,bool valid) {
         if(!valid) return RECT{};
         OffsetRect(&r,-c.bounds.left,-c.bounds.top);
@@ -2725,8 +2753,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
         return replace_search_query(c,name,expected_text,SearchWrite::NativeClipboard);
     if(!wcscmp(mode,L"staged_search_motion"))
         return replace_search_query(c,name,expected_text,SearchWrite::Motion);
-    if(!wcscmp(mode,L"staged_search_focus_probe"))
-        return observe_search_focus(c,expected_text);
+    if(!wcscmp(mode,L"staged_search_focus_probe") || !wcscmp(mode,L"staged_public_search_edit_probe"))
+        return observe_search_focus(c,expected_text,!wcscmp(mode,L"staged_public_search_edit_probe"));
     if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
         return live_main_control(c,expected_text,!wcscmp(mode,L"click_main_chat_tab"));
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
@@ -2862,7 +2890,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool search_clipboard_mode=!wcscmp(mode,L"staged_search_clipboard");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query") ||
                                    search_clipboard_mode || !wcscmp(mode,L"staged_search_motion") ||
-                                   !wcscmp(mode,L"staged_search_focus_probe") || !wcscmp(mode,L"read_search_value");
+                                   !wcscmp(mode,L"staged_search_focus_probe") ||
+                                   !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");

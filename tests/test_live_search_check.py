@@ -525,6 +525,114 @@ class LiveSearchTests(TestCase):
         self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
         self.desktop.press.assert_not_called()
 
+    def test_append_ascii_without_empty_provider_or_ocr_dispatches_once(self):
+        # 목적/방법: 빈 안내 문구를 OCR로 판독할 수 없는 검색칸에서,
+        # 별도 동작의 강화된 네이티브 증명이 있을 때만 a를 한 번 보낸다.
+        tab=self.begin(self.empty)
+        unavailable=frame(field=[*EDIT[:-1],48],caret=True)
+        after=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,ink=True,results=[ROW])
+        self.snap.side_effect=[unavailable,unavailable,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()) as sample,
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id),
+              patch.object(self.worker,"_empty_key_field",side_effect=AssertionError("empty OCR"))):
+            r=self.post("ascii_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(r.status_code,200)
+        self.assertEqual(out["state"],"keyboard_ascii_verified")
+        self.assertEqual(out["evidence"],"uia_value")
+        self.assertTrue(out["keyboard_preflight"]["key_attempted"])
+        self.assertIsNone(out["keyboard_preflight"]["prior_empty"])
+        self.assertNotIn("query_ticket",out)
+        sample.assert_called_once_with("122,83,286,102",require_verified_edit=True)
+        self.desktop.press.assert_called_once_with("a")
+        self.native_write.assert_not_called()
+
+    def test_append_ascii_changed_edit_and_results_without_exact_a_is_partial(self):
+        # 목적/방법: 기존 검색어와 a가 섞일 수 있는 상태에서 입력칸과
+        # 목록 모두 변해도 실제 a를 증명하지 못하면 부분 확인으로만 보고한다.
+        tab=self.begin(self.empty)
+        prior=frame(field=[*EDIT[:-1],48|1024],caret=True)
+        after=frame(field=[*EDIT[:-1],48|1024],caret=True,ink=True,results=[ROW])
+        self.snap.side_effect=[prior,prior,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(out["state"],"keyboard_ascii_partial")
+        self.assertEqual(out["evidence"],"edit_and_results_changed_without_new_exact_value")
+        self.assertFalse(out["keyboard_preflight"]["prior_empty"])
+        self.assertFalse(out["keyboard_preflight"]["exact_a_before_key"])
+        self.assertTrue(out["result_view_changed"])
+        self.assertNotIn("query_ticket",out)
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_append_ascii_already_exact_a_is_not_a_new_accepted_key(self):
+        # 목적/방법: 초기 검색어가 정확히 a인 상태를 재현한다.
+        # 이후 같은 값이 남아 있으면 키 전달 성공으로 꾸미지 않는다.
+        tab=self.begin(self.exact)
+        self.snap.side_effect=[self.exact,self.exact,self.exact,self.exact]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(out["state"],"keyboard_ascii_inconclusive")
+        self.assertTrue(out["keyboard_preflight"]["exact_a_before_key"])
+        self.assertEqual(out["evidence"],"existing_a_not_newly_verified")
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_append_ascii_fails_closed_without_positive_public_edit_safety(self):
+        # 목적/방법: 일반 창·커서 형태는 맞지만 비밀번호가 아닌 검색 Edit
+        # 를 네이티브가 증명하지 못하면 키나 대체 경로가 실행되지 않아야 한다.
+        tab=self.begin(self.empty)
+        payload={"tab_ticket":tab,"request_id":str(uuid4())}
+        self.assertEqual(self.post("ascii_append_x11",query="대체 글자",**payload).status_code,422)
+        self.assertEqual(self.post("ascii_append_x11",auth="Bearer second",**payload).status_code,409)
+        with (patch.object(checks.keyboard_focus,"native_sample",
+                           side_effect=DesktopError("unverified specific Edit")) as sample,
+              patch.object(checks.keyboard_focus,"raw_x11_focus") as raw):
+            r=self.post("ascii_append_x11",**payload)
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"server_public_search_edit_unverified")
+        self.assertFalse(detail["action_attempted"])
+        self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
+        sample.assert_called_once_with("122,83,286,102",require_verified_edit=True)
+        raw.assert_not_called()
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
+
+    def test_append_focus_reconfirms_public_edit_at_click_and_key(self):
+        # 목적/방법: 진단용 클릭 전·후에 강화된 Edit 검사가 각각 호출되고,
+        # 클릭 후 네이티브 확인이 사라지면 a가 전송되지 않음을 검증한다.
+        tab=self.begin(self.empty)
+        self.commands.reset_mock()
+        prior=frame(field=[*EDIT[:-1],48|1024],caret=True)
+        self.snap.side_effect=[prior,prior,prior]
+        self.desktop.screenshot_png.return_value=base64.b64decode(prior["png"])
+        with (patch.object(checks.keyboard_focus,"native_sample",side_effect=[
+                    self.keyboard_sample(),DesktopError("unverified specific Edit")]) as sample,
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_focus_append_x11",tab_ticket=tab,request_id=str(uuid4()))
+        detail=r.json()["detail"]
+        self.assertEqual(detail["code"],"server_public_search_edit_unverified")
+        self.assertTrue(detail["action_attempted"])
+        self.assertTrue(detail["keyboard_preflight"]["focus_click_attempted"])
+        self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
+        self.assertEqual(sample.call_args_list,[call("122,83,286,102",require_verified_edit=True)]*2)
+        self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
+        self.desktop.press.assert_not_called()
+
+    def test_exact_search_native_sample_only_accepts_readonly_selected_mode(self):
+        # 목적/방법: 강화 진단이 이름·텍스트를 받지 않고 지정된 조회
+        # 명령과 정확한 입력칸 경계만 네이티브 헬퍼에 전달하는지 확인한다.
+        import json
+        rect="122,83,286,102"
+        with patch.object(checks.keyboard_focus,"_run",
+                          return_value=json.dumps(self.keyboard_sample()).encode()) as run:
+            receipt=checks.keyboard_focus.native_sample(rect,require_verified_edit=True)
+        self.assertEqual(receipt,self.keyboard_sample())
+        run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+                                    "staged_public_search_edit_probe","가",rect,timeout=5)
+
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
         # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.
         before,after=frame(kind="unknown"),frame()

@@ -1770,7 +1770,8 @@ _live_search=LiveSearchCheck()
 
 class LiveSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    stage: Literal["tab","query","results","motion","motion_x11","ascii_x11","ascii_focus_x11"]
+    stage: Literal["tab","query","results","motion","motion_x11","ascii_x11","ascii_focus_x11",
+                   "ascii_append_x11","ascii_focus_append_x11"]
     tab_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query: StrictStr | None = Field(default=None,min_length=1,max_length=32)

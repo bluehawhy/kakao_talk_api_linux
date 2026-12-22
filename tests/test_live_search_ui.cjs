@@ -130,3 +130,28 @@ test("X11 search Edit refocus is explicit and never falls back to another key st
   assert.match(f.get("status").textContent,/자동 재시도하지 않아요/);
   assert.match(f.get("status").textContent,/a는 누르지 않았어요/);
 });
+
+test("editing an existing search is explicit and field/list change is only partial",async()=>{
+  // 목적/방법: 기존 검색어를 바꿀 수 있는 버튼은 경고 제목으로 구별한다.
+  // 두 버튼은 다른 명시 요청이며 저장이나 검색결과 선택으로 이어지지 않는다.
+  assert.match(html,/id="live-search-ascii-append-x11"[^>]*>[^<]*검색어 바뀔 수 있음/);
+  assert.match(html,/id="live-search-ascii-focus-append-x11"[^>]*>[^<]*검색어 바뀔 수 있음/);
+  const f=setup(b=>({tab:{state:"already_on_chats",tab_ticket:"tab"},
+    ascii_append_x11:{state:"keyboard_ascii_partial"},
+    ascii_focus_append_x11:{state:"keyboard_ascii_verified"}})[b.stage]);
+  await f.get("ascii-append-x11").fire("click");
+  assert.equal(f.calls.length,0);
+  await f.get("tab").fire("click");
+  f.get("query").value="전달하지 않는 기존 UI 문구";
+  await f.get("ascii-append-x11").fire("click");
+  assert.deepEqual(f.calls[1],{stage:"ascii_append_x11",tab_ticket:"tab",
+    request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"});
+  assert.match(f.get("status").textContent,/a가 들어갔는지는 확인하지 못했어요/);
+  await f.get("results").fire("click");
+  await f.get("ascii-focus-append-x11").fire("click");
+  assert.equal(f.calls.length,2);
+  await f.get("tab").fire("click");
+  await f.get("ascii-focus-append-x11").fire("click");
+  assert.equal(f.calls[3].stage,"ascii_focus_append_x11");
+  assert.match(f.get("status").textContent,/^검색창에서/);
+});
