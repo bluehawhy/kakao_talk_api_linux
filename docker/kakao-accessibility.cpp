@@ -2053,6 +2053,75 @@ static int set_verified_search_value(const Client &c,IUIAutomationElement *edit,
     return 0;
 }
 
+// Compare only the unique focused search Edit. Return fixed verdicts,
+// never the requested query, provider value, class name or window IDs.
+static int read_search_value(const Client &c,const wchar_t *query,const wchar_t *encoded) {
+    RECT rect{}; wchar_t extra=0;
+    if(!valid_search_query(query) || !encoded || wcslen(encoded)>63 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4)
+        return 91;
+    const LONG width=c.bounds.right-c.bounds.left, y=rect.top-c.bounds.top;
+    if(rect.left<c.bounds.left+chat_rail(width) || rect.right>c.bounds.right ||
+       rect.bottom>c.bounds.bottom || y<58 || y>125 || rect.bottom-rect.top<12 ||
+       rect.bottom-rect.top>48 || rect.right-rect.left<(width/8<120?width/8:120)) return 91;
+    HWND focus=composer_gui_focus(c);
+    if(!c.guard() || !win32_owned_search_hit(c,focus,rect)) return 92;
+    auto tree=all_controls(c);
+    Ptr<IUIAutomationElement> edit;
+    for(int i=0;i<count(tree.get());++i) {
+        auto item=at(tree.get(),i);
+        RECT bounds{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&bounds)) || !EqualRect(&bounds,&rect)) continue;
+        if(edit) return 94;
+        edit=std::move(item);
+    }
+    if(!edit || composer_hit(c,edit.get(),rect) || !writable_composer(edit.get())) return 95;
+    UIA_HWND concrete=nullptr;
+    if(SUCCEEDED(edit->get_CurrentNativeWindowHandle(&concrete)) && concrete) {
+        HWND target=reinterpret_cast<HWND>(concrete);
+        if(!room_owns_hwnd(c,target) || (target!=focus && !IsChild(target,focus))) return 95;
+    }
+    if(explicit_bool(edit.get(),UIA_IsPasswordPropertyId)!=0) return 95;
+
+    unsigned matched=0,mismatched=0;
+    const auto witness=[&](BSTR value,unsigned channel) {
+        if(value) (same(value,query)?matched:mismatched)|=channel;
+    };
+    const auto ui=accessible_value(edit.get());
+    witness(ui.get(),1);
+    // Native hit+role+accLocation remain independent of the provider Value.
+    const auto msaa=msaa_read_at(c,rect,false);
+    witness(msaa.get(),2);
+
+    // WM_GETTEXT can return the wrong title for an arbitrary Qt/native
+    // wrapper. Use it on the exact, focused, real Unicode Edit child only.
+    wchar_t cls[24]{};
+    RECT win_rect{};
+    const LONG_PTR style=GetWindowLongPtrW(focus,GWL_STYLE);
+    if(focus!=c.hwnd && IsWindowUnicode(focus) && GetClassNameW(focus,cls,ARRAYSIZE(cls)) &&
+       !_wcsicmp(cls,L"Edit") && (style&WS_CHILD) && !(style&(WS_DISABLED|ES_PASSWORD|ES_MULTILINE)) &&
+       GetWindowRect(focus,&win_rect) && EqualRect(&win_rect,&rect) && win32_owned_search_hit(c,focus,rect)) {
+        const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+        DWORD_PTR length=0,copied=0;
+        wchar_t text[241]{};
+        if(SendMessageTimeoutW(focus,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+           length<ARRAYSIZE(text) &&
+           SendMessageTimeoutW(focus,WM_GETTEXT,ARRAYSIZE(text),reinterpret_cast<LPARAM>(text),flags,150,&copied) &&
+           copied==length && copied==wcslen(text)) {
+            if(!wcscmp(text,query)) matched|=4;
+            else mismatched|=4;
+        }
+        SecureZeroMemory(text,sizeof(text));
+    }
+    if(!c.guard() || !win32_owned_search_hit(c,focus,rect) || composer_hit(c,edit.get(),rect)) return 92;
+    if(matched && mismatched) puts("search_value_read conflict");
+    else if(mismatched) puts("search_value_read mismatch");
+    else if(matched) puts((matched&1)?"search_value_read uia":(matched&2)?"search_value_read msaa":"search_value_read win32");
+    else puts("search_value_read unavailable");
+    return 0;
+}
+
 static int replace_search_query(const Client &c,const wchar_t *query,const wchar_t *encoded,
                                 bool staged=false) {
     if(!c.guard() || !query || !valid_search_query(query)) return 90;
@@ -2287,6 +2356,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
     if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
+    if(!wcscmp(mode,L"read_search_value")) return read_search_value(c,name,expected_text);
     if(!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query"))
         return replace_search_query(c,name,expected_text,!wcscmp(mode,L"staged_search_query"));
     if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
@@ -2421,7 +2491,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool clip_room=!wcscmp(mode,L"release_verified_room_clip") || !wcscmp(mode,L"probe_verified_room_clip");
     const bool clip_main=!wcscmp(mode,L"release_verified_clip") || !wcscmp(mode,L"probe_verified_clip");
     const bool clip_mode=clip_room || clip_main;
-    const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
+    const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query") ||
+                                   !wcscmp(mode,L"read_search_value");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");

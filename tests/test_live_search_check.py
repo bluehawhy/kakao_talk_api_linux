@@ -50,6 +50,7 @@ class LiveSearchTests(TestCase):
         self.worker=checks.LiveSearchCheck(self.desktop)
         self.enterContext(patch.object(self.worker.native,"guard"))
         self.native_write=self.enterContext(patch.object(self.worker.hybrid,"_native_replace_search",return_value=None))
+        self.native_read=self.enterContext(patch.object(self.worker.hybrid,"_native_read_search_value",return_value="unavailable"))
         self.snap=self.enterContext(patch.object(checks.nav,"_observe"))
         self.current=[SHELL,GEO]
         for module in (checks,checks.nav):
@@ -321,18 +322,61 @@ class LiveSearchTests(TestCase):
     def test_virtual_pane_without_value_pattern_cannot_retry_keyboard_or_clipboard(self):
         # 목적/방법: 접근성 쓰기 능력 미확인은 즉시 중단하고, 이미 실패한 한글 키/붙여넣기를 재사용하지 않는다.
         tab=self.begin()
-        def refused(*_,prekey_refusal,staged):
+        def refused(*_,prekey_refusal,staged,value_source):
             self.assertTrue(staged)
-            prekey_refusal("value_pattern_native_edit_class_unverified")
+            prekey_refusal("value_pattern_native_edit_owner_unverified")
             return None
         self.native_write.side_effect=refused
         self.snap.side_effect=[self.empty,self.empty]
         r=self.post("query",tab_ticket=tab,query="ㄱㄴ",request_id=str(uuid4()))
         self.assertEqual(r.json()["detail"]["code"],"search_value_pattern_unavailable")
-        self.assertIn("native_value_pattern_native_edit_class_unverified",r.json()["detail"]["query_steps"])
+        self.assertIn("native_value_pattern_native_edit_owner_unverified",r.json()["detail"]["query_steps"])
         self.assertFalse(r.json()["detail"]["action_attempted"])
         self.desktop.press.assert_not_called()
         self.native_write.assert_called_once()
+
+    def test_qt_missing_standard_edit_uses_one_owned_clipboard_write_and_exact_msaa(self):
+        # 목적/방법: Wine Qt에 네이티브 Edit가 없다는 pre-key 응답은
+        # 동일한 실제 커서와 소유된 Edit가 있을 때만 한 번 붙여넣는다.
+        tab=self.begin()
+        def refused(*_,prekey_refusal,**__):
+            prekey_refusal("value_pattern_native_edit_class_unverified")
+            return None
+        self.native_write.side_effect=refused
+        self.native_read.return_value="msaa_value"
+        unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True,results=[ROW])
+        r=self.query(tab,frames=[self.empty]*5+[unknown,unknown])
+        self.assertEqual(r.json().get("evidence"),"msaa_value",r.json())
+        self.assertEqual(r.json()["input_transport"],"clipboard")
+        self.desktop.copy_selection.assert_not_called()
+        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+
+    def test_qt_missing_standard_edit_with_only_virtual_caret_sends_no_keys(self):
+        # 목적/방법: 쓰기 이전의 안전한 실패 코드더라도 소유권이 없는
+        # 가상 Pane/커서 후보만 있으면 클립보드 입력을 허용하지 않는다.
+        tab=self.begin()
+        def refused(*_,prekey_refusal,**__):
+            prekey_refusal("value_pattern_native_edit_class_unverified")
+            return None
+        self.native_write.side_effect=refused
+        weak=frame(field=[*EDIT[:-1],512],caret=True)
+        r=self.query(tab,frames=[weak,weak,weak])
+        self.assertEqual(r.json()["detail"]["code"],"clipboard_search_owner_unverified")
+        self.assertFalse(r.json()["detail"]["action_attempted"])
+        self.desktop.press.assert_not_called()
+        self.desktop.copy_selection.assert_not_called()
+
+    def test_qt_native_owner_conflict_after_input_never_copies_or_issues_ticket(self):
+        # 목적/방법: 한 채널의 정확한 결과도 다른 채널의 명시된 불일치와
+        # 충돌하면 검색 목록을 확인했더라도 검증으로 처리하지 않는다.
+        tab=self.begin()
+        unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True,results=[ROW])
+        self.native_read.return_value="mismatch"
+        r=self.query(tab,frames=[self.empty]*5+[unknown])
+        self.assertEqual(r.json()["detail"]["code"],"search_value_mismatch")
+        self.assertNotIn("query_ticket",r.json())
+        self.desktop.copy_selection.assert_not_called()
+        self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
 
     def test_native_exact_value_with_now_blank_field_is_not_render_proof(self):
         # 목적/방법: 값 설정이 일치 값을 반환해도 화면에 글자가 없으면 검수 성공이나 결과 접근권을 주지 않는다.
@@ -387,10 +431,10 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
         self.desktop.copy_selection.side_effect=DesktopError("copy could not be confirmed")
-        r=self.query(tab,frames=[self.empty,self.empty,self.empty,self.empty,self.empty,*([unknown]*3)])
+        r=self.query(tab,frames=[self.empty]*5+[unknown]*10)
         self.assertEqual(r.json()["detail"]["code"],"search_copy_unavailable")
-        self.assertEqual(r.json()["detail"]["query_steps"][-1],"copy_requested")
-        self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in ("ctrl+a","ctrl+v","Home","shift+End")])
+        self.assertEqual(r.json()["detail"]["query_steps"][-1],"copy_unavailable")
+        self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in ("ctrl+a","ctrl+v","Home","shift+End","Right")])
 
     def test_native_possible_write_never_emits_second_input(self):
         # 목적/방법: 네이티브가 입력을 시도했을 가능성이 있으면 클립보드나 다른 입력을 허용하지 않는다.
@@ -449,8 +493,9 @@ class LiveSearchTests(TestCase):
         tab=self.begin()
         unknown=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
         self.desktop.copy_selection.return_value="합성검색"
-        r=self.query(tab,frames=[self.empty,self.empty,self.empty,self.empty,self.empty,*([unknown]*6)])
-        self.assertEqual(r.json().get("evidence"),"focused_copy")
+        r=self.query(tab,frames=[self.empty]*5+[unknown]*10)
+        self.assertEqual(r.json().get("evidence"),"clipboard")
+        self.assertEqual(r.json()["input_transport"],"clipboard")
         self.assertEqual(self.desktop.press.call_args_list,[call(x) for x in
                          ("ctrl+a","ctrl+v","Home","shift+End","Right")])
 

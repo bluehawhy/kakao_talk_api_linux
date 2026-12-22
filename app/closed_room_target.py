@@ -45,6 +45,35 @@ class ClosedRoomError(DesktopError):
         self.status = self._STATUS[code]
 
 
+def copy_guarded_search(control, guard, expected):
+    """Compare an owned one-line search Edit without exposing its text."""
+    guarded_error=[]
+    def checked():
+        try:
+            guard()
+        except Exception as exc:
+            guarded_error.append(exc)
+            raise
+    checked()
+    control.press("Home")
+    checked()
+    control.press("shift+End")
+    checked()
+    try:
+        copied=control.copy_selection(timeout=1.5,guard=checked)
+    except DesktopError:
+        if guarded_error:
+            raise guarded_error[0]
+        checked()
+        control.press("Right")
+        checked()
+        return "unavailable"
+    checked()
+    control.press("Right")
+    checked()
+    return "clipboard" if copied==expected else "mismatch"
+
+
 @dataclass(frozen=True)
 class Shell:
     id: int

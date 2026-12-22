@@ -626,13 +626,17 @@ class DesktopControl:
             self.set_clipboard(text)
             self.press("ctrl+v")
 
-    def copy_selection(self, *, timeout: float = 3.0) -> str:
+    def copy_selection(self, *, timeout: float = 3.0, guard=None) -> str:
         """Copy the current selection; reject unchanged clipboard on failure."""
         if not 0 < timeout <= 30:
             raise ValueError("invalid copy timeout")
         with desktop_transaction(timeout=max(15.0, timeout + 5.0)):
+            if guard is not None:
+                guard()
             marker = "kakao-copy-marker-" + uuid4().hex
             self.set_clipboard(marker)
+            if guard is not None:
+                guard()
             self.press("ctrl+c")
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
@@ -641,6 +645,8 @@ class DesktopControl:
                 except DesktopError:
                     time.sleep(0.05)
                     continue
+                if guard is not None:
+                    guard()
                 if value != marker:
                     return value
                 time.sleep(0.05)

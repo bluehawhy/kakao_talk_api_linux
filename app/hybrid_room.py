@@ -18,8 +18,8 @@ from PIL import Image, ImageChops, ImageOps
 
 from app import accessibility_navigation as nav, window_maximize
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
-from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
-from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, shell_identity, verified_new_foreground
+from app.auto_self_room import AutoSelfError, AutoSelfRoom, Frame, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
+from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, copy_guarded_search, shell_identity, verified_new_foreground
 from app.desktop_control import DesktopCommandError, DesktopError, DesktopControl, _run
 from app.internal_draft import current_focus, paste_draft, temporary_clipboard
 from app.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
@@ -544,7 +544,8 @@ class HybridRoom:
                 shell=stable
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
 
-    def _native_replace_search(self,shell,data,row,name,authorize,*,prekey_refusal=None,staged=False):
+    def _native_replace_search(self,shell,data,row,name,authorize,*,prekey_refusal=None,staged=False,
+                               value_source=None):
         # The screenshot is only an alignment witness. The native bridge
         # independently revalidates the actual foreground Edit and caret.
         focused=nav._keyboard_search_edit(data)
@@ -616,7 +617,67 @@ class HybridRoom:
               "exact" if outcome==b"search_input_exact" else "value_unconfirmed",
               parts[1].decode("ascii") if detailed else "legacy",
               "role",role if detailed else 0,flush=True)
+        if value_source is not None and outcome==b"search_input_exact" and detailed:
+            value_source({b"uia_value_pattern":"uia_value",b"native_standard_edit":"win32_value"}
+                         .get(parts[1],"native_exact"))
         return outcome==b"search_input_exact"
+
+    def _native_read_search_value(self,shell,data,row,name,authorize):
+        """Read a single proven focused Edit; the helper returns a fixed verdict."""
+        caret=nav._keyboard_search_edit(data)
+        if (caret is None or caret[1:6]!=row[1:6] or not nav._header(data) or
+                not 58<=row[2]<=125 or not 12<=row[4]<=48):
+            return "unavailable"
+        x,y,_,_=data["bounds"]
+        l,t,r,b=_rect(row)
+        rect=",".join(map(str,(x+l,y+t,x+r,y+b)))
+        self._guard_shell(shell,data)
+        authorize()
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","read_search_value",name,rect,timeout=5)
+        except DesktopCommandError as exc:
+            self._guard_shell(shell,data)
+            authorize()
+            # Old helper/COM capability absent is an unavailable provider,
+            # not permission to use a different or unsafe field.
+            if exc.kind=="exit" and exc.returncode in {30,31}:
+                return "unavailable"
+            print("KAKAO_SEARCH_READ failed",exc.kind,
+                  exc.returncode if type(exc.returncode) is int else 0,flush=True)
+            return "blocked"
+        self._guard_shell(shell,data)
+        authorize()
+        receipts={b"search_value_read uia":"uia_value",b"search_value_read msaa":"msaa_value",
+                  b"search_value_read win32":"win32_value",b"search_value_read mismatch":"mismatch",
+                  b"search_value_read conflict":"mismatch",b"search_value_read unavailable":"unavailable"}
+        verdict=receipts.get(raw.strip(),"blocked")
+        print("KAKAO_SEARCH_READ verdict",verdict,flush=True)
+        return verdict
+
+    def _owned_search_readback(self,shell,data,edit,name,authorize,observe):
+        """Use native readback, then exact copy only from the same owned Edit."""
+        if edit[10]&1536:
+            return "uia_value" if edit[10]&16384 else "mismatch"
+        method=self._native_read_search_value(shell,data,edit,name,authorize)
+        if method!="unavailable":
+            return method
+        def same_owned_edit():
+            frame=observe()
+            self._guard_shell(shell,frame)
+            items=nav._search_edits(frame)
+            caret=nav._keyboard_search_edit(frame)
+            authorize()
+            if (not nav._header(frame) or len(items)!=1 or caret is None or
+                    items[0][1:6]!=caret[1:6] or caret[1:6]!=edit[1:6]):
+                _reject("search_copy_target_changed")
+            if caret[10]&1536 and not caret[10]&16384:
+                _reject("search_value_mismatch")
+            return frame,caret
+        # A caret-only wrapped Pane does not authorize physical copy keys.
+        items=nav._search_edits(data)
+        if len(items)!=1 or items[0][1:6]!=edit[1:6] or nav._keyboard_search_edit(data) is None:
+            return "unavailable"
+        return copy_guarded_search(self.desktop,same_owned_edit,name)
 
     def _repaint_search_readback(self,shell,data,name,authorize,observe):
         """Repaint the same client once after a write; never enter text again."""
@@ -662,23 +723,18 @@ class HybridRoom:
             elif edit[10]&1536:
                 method="mismatch"
             else:
-                method="unverified"
+                method="unavailable"
                 if focused:
-                    try:
-                        self.native.verify_query(fresh,name)
-                    except DesktopError:
-                        pass
-                    else:
-                        method="exact_copy"
+                    method=self._owned_search_readback(fresh,result,edit,name,authorize,observe)
                     again,current,_=read()
                     if current[1:6]!=edit[1:6]:
                         _reject("search_repaint_unconfirmed")
                     result,edit=again,current
                 if edit[10]&1536 and not edit[10]&16384:
                     method="mismatch"
-                elif edit[10]&16384:
+                elif edit[10]&16384 and method not in {"mismatch","blocked"}:
                     method="uia"
-                elif method=="unverified":
+                elif method=="unavailable":
                     # Visual evidence is restricted to the proven Edit and
                     # must preserve every character (including spaces/emoji).
                     if _norm(name) in _ocr_names(_image(result),_rect(edit)):
@@ -687,7 +743,9 @@ class HybridRoom:
                 authorize()
                 self._guard_shell(fresh,result)
             print("KAKAO_HYBRID search_readback_repaint_result",method,flush=True)
-            return fresh,result,method in {"uia","exact_copy","exact_crop"}
+            if method in {"mismatch","blocked"}:
+                _reject("search_text_unverified")
+            return fresh,result,method in {"uia","uia_value","msaa_value","win32_value","clipboard","exact_crop"}
         except (NamedChatError,DesktopError,OSError,ValueError):
             # The outer search loop may retry pre-input geometry failures.
             # It must never repeat a write because this repaint/readback failed.
@@ -717,6 +775,48 @@ class HybridRoom:
             return data
 
         recovery=nav.MainRenderRecovery(shell,authorize,snapshot)
+        returning_from_room=False
+        room_reflow_used=False
+
+        def public_main_ready(frame):
+            if nav.main_render_missing(frame):
+                return False
+            if nav._header(frame):
+                return nav.visually_chat(frame,structural=True) or frame.get("_verified_visual_chat") is True
+            img=_image(frame)
+            x,y,_,_=frame["bounds"]
+            heading=AutoSelfRoom.header(Frame(img,x,y))
+            return bool(heading and heading[0]=="친구")
+
+        def recover_returned_main(reason):
+            nonlocal shell,room_reflow_used,recovery
+            if not returning_from_room or room_reflow_used:
+                _reject("main_reactivation_render_unverified")
+            room_reflow_used=True
+            authorize()
+            before=self._guard_shell(shell)
+            chosen=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
+            if not window_maximize.alternate_verified_mode(authorize,chosen):
+                _reject("main_reactivation_render_unverified")
+            time.sleep(.30)
+            fresh=shell_identity(shell.id,focused=True)
+            after=_geometry(fresh)
+            if not self._same_client(fresh,shell) or after[2:]==before[2:]:
+                _reject("task_window_changed")
+            shell=fresh
+            try:
+                result=snapshot()
+                self._guard_shell(shell,result)
+            except DesktopError as exc:
+                # The measured alternate size has already been applied.
+                # Don't return a geometry code that restarts the outer search.
+                raise NamedChatError("main_reactivation_render_unverified",409) from exc
+            if not public_main_ready(result):
+                _reject("main_reactivation_render_unverified")
+            recovery=nav.MainRenderRecovery(shell,authorize,snapshot)
+            recovery.used=True  # only one measured resize in this recovery
+            print("KAKAO_HYBRID main_reactivation recovered",reason,after[2:],flush=True)
+            return result
 
         def recover():
             nonlocal shell
@@ -735,6 +835,15 @@ class HybridRoom:
 
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
+            if recover_query_paint and not strict:
+                try:
+                    previous=current_focus()
+                except DesktopError:
+                    previous=None
+                if (previous is not None and previous.window!=shell.id and
+                        (previous.pid,previous.process_start)==(shell.pid,shell.process_start)):
+                    assert_unique_room(previous.title,previous)
+                    returning_from_room=True
             self.native.activate(shell)
             if recover_query_paint and not strict:
                 def same_active_main():
@@ -742,8 +851,15 @@ class HybridRoom:
                     self._guard_shell(shell)
                 raised=self.desktop.raise_active_window(shell.id,guard=same_active_main)
                 print("KAKAO_HYBRID main_raise",bool(raised),flush=True)
-            data=snapshot()
+            try:
+                data=snapshot()
+            except DesktopError as exc:
+                if not returning_from_room or str(exc)!="accessibility_frame_changed":
+                    raise
+                data=recover_returned_main("frame_changed")
             self._guard_shell(shell,data)
+            if returning_from_room and not public_main_ready(data):
+                data=recover_returned_main("main_surface_unverified")
             data=require_rendered_client(data)
             nav.record_chat_tab(tab_trace,"activated",data)
 
@@ -955,17 +1071,27 @@ class HybridRoom:
                             time.sleep(.65)
                         result,current,still_focused=focused_search(require_caret=False)
                         if current[10]&1024 and not current[10]&16384:
+                            if recover_query_paint:
+                                _reject("search_value_mismatch")
                             exact=False  # fresh UIA explicitly disagrees
                         exact=exact or bool(current[10]&16384)
-                        if not exact and still_focused:
-                            try:
-                                self.native.verify_query(shell,name)  # Read-only clipboard check.
-                            except DesktopError:
-                                pass
+                        if not exact and still_focused and not strict:
+                            if recover_query_paint:
+                                method=self._owned_search_readback(shell,result,current,name,authorize,snapshot)
+                                if method in {"mismatch","blocked"}:
+                                    _reject("search_text_unverified")
+                                exact=method in {"uia_value","msaa_value","win32_value","clipboard"}
                             else:
-                                exact=True
+                                try:
+                                    self.native.verify_query(shell,name)
+                                except DesktopError:
+                                    pass
+                                else:
+                                    exact=True
                             result,current,_=focused_search(require_caret=False)
                             if current[10]&1024 and not current[10]&16384:
+                                if recover_query_paint:
+                                    _reject("search_value_mismatch")
                                 exact=False
                     except (NamedChatError,DesktopError):
                         # A geometry/focus failure after possible input must not
@@ -995,16 +1121,36 @@ class HybridRoom:
                 if isinstance(clicked,tuple):
                     print("KAKAO_NAV_POINT search_edit",data["bounds"],row[1:5],clicked,flush=True)
                 self._guard_shell(shell,data)
+                def keep_search_focus():
+                    checked=snapshot()
+                    current=nav._keyboard_search_edit(checked)
+                    owned=nav._search_edits(checked)
+                    self._guard_shell(shell,checked)
+                    authorize()
+                    if (not nav._header(checked) or current is None or
+                            len(owned)!=1 or owned[0][1:6]!=row[1:6] or current[1:6]!=row[1:6]):
+                        _reject("search_copy_target_changed")
+                    return checked,current
+                if recover_query_paint and not strict:
+                    keep_search_focus()
                 self.desktop.press("ctrl+a")
                 with temporary_clipboard(name.encode("utf-8")):
                     self._guard_shell(shell,data)
+                    if recover_query_paint and not strict:
+                        keep_search_focus()
                     self.desktop.press("ctrl+v")
                     if owned_fallback:
                         print("KAKAO_HYBRID native_search_fallback paste_issued",flush=True)
                     time.sleep(.75)
                 self._guard_shell(shell,data)
                 copied=False
-                if not strict:
+                if recover_query_paint and not strict:
+                    checked,edit=keep_search_focus()
+                    method=self._owned_search_readback(shell,checked,edit,name,authorize,snapshot)
+                    if method in {"mismatch","blocked"}:
+                        _reject("search_text_unverified")
+                    copied=method in {"uia_value","msaa_value","win32_value","clipboard"}
+                elif not strict:
                     try:
                         self.native.verify_query(shell,name)
                         copied=True
@@ -1022,7 +1168,10 @@ class HybridRoom:
                 if not nav._header(data) or not nav._search_edit(data):
                     _reject("hybrid_control_unverified")
                 self._guard_shell(shell,data)
-                query_uia=bool(nav.target(data,"query_self")[10]&16384)
+                value_flags=nav.target(data,"query_self")[10]
+                query_uia=bool(value_flags&16384)
+                if recover_query_paint and not strict and value_flags&1536 and not query_uia:
+                    _reject("search_value_mismatch")
                 search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
                 query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
                 if not query_verified and recover_query_paint and not strict:

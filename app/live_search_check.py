@@ -11,7 +11,7 @@ from PIL import ImageChops, ImageDraw
 from app import accessibility_navigation as nav, window_maximize
 from app.accessibility_overlay import _crop, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, confirm_pointer, settle_pointer
-from app.closed_room_target import NativeSearch, shell_identity
+from app.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
 from app.internal_draft import temporary_clipboard
@@ -496,28 +496,31 @@ class LiveSearchCheck:
             # are never followed by another write.
             checked,current=focused()
             refusal=[]
+            sources=[]
             try:
                 native_exact=self.hybrid._native_replace_search(
                     shell,{**checked,"_verified_visual_chat":True},current,query,authorize,
-                    prekey_refusal=refusal.append,staged=True)
+                    prekey_refusal=refusal.append,staged=True,value_source=sources.append)
             except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 attempted=True
                 steps.append("native_input_outcome_unknown")
                 raise LiveSearchError("native_search_input_unconfirmed",True) from exc
+            def owned_focus():
+                frame,caret=focused()
+                edits=_search_edits(frame)
+                if len(edits)!=1 or not _same_field(edits[0],caret):
+                    raise LiveSearchError("clipboard_search_owner_unverified")
+                return frame,caret
+
             if native_exact is None:
                 steps.append("native_prekey_refusal")
                 if refusal:
                     steps.append("native_"+refusal[0])
                     if refusal[0]=="value_pattern_already_exact":
                         return {"state":"query_already_exact","client_size":list(geo[2:]),"query_steps":steps}
-                    if refusal[0].startswith("value_pattern_") or refusal[0]=="virtual_pane_rect_mismatch":
+                    if (refusal[0].startswith("value_pattern_") and
+                            refusal[0]!="value_pattern_native_edit_class_unverified") or refusal[0]=="virtual_pane_rect_mismatch":
                         raise LiveSearchError("search_value_pattern_unavailable")
-
-                def owned_focus():
-                    frame,caret=focused()
-                    edits=_search_edits(frame)
-                    if len(edits)!=1 or not _same_field(edits[0],caret):
-                        raise LiveSearchError("clipboard_search_owner_unverified")
 
                 # Win32's focus-only refusal is never permission to type
                 # into a weak virtual row. Require a separately owned hit.
@@ -544,26 +547,28 @@ class LiveSearchCheck:
                     raise
                 raise LiveSearchError("search_value_observation_failed",True) from exc
             steps.append("value_read")
-            method="native_exact" if native_exact else "uia_value"
+            method=(sources[0] if sources else "native_exact") if native_exact else "uia_value"
             if field[10]&1536 and not field[10]&16384:
                 raise LiveSearchError("search_value_mismatch")
             if not field[10]&16384 and not native_exact:
-                method="focused_copy"
-                self.desktop.press("Home")
-                focused()
-                self.desktop.press("shift+End")
-                focused()
-                steps.append("copy_requested")
-                try:
-                    copied=self.desktop.copy_selection(timeout=1.5)
-                except DesktopError as exc:
-                    raise LiveSearchError("search_copy_unavailable",True) from exc
-                steps.append("copy_read")
-                focused()
-                self.desktop.press("Right")
-                if copied!=query:
-                    raise LiveSearchError("search_copy_mismatch")
-                after,field=focused()
+                method=self.hybrid._native_read_search_value(
+                    shell,{**after,"_verified_visual_chat":True},field,query,authorize)
+                steps.append("native_read_"+method)
+                if method=="mismatch":
+                    raise LiveSearchError("search_value_mismatch")
+                if method=="blocked":
+                    raise LiveSearchError("search_value_observation_failed",True)
+                if method=="unavailable":
+                    steps.append("copy_requested")
+                    method=copy_guarded_search(self.desktop,owned_focus,query)
+                    steps.append("copy_"+method)
+                    if method=="mismatch":
+                        raise LiveSearchError("search_copy_mismatch")
+                    if method=="unavailable":
+                        # LIVE-03 remains an accessibility/clipboard check;
+                        # regular open review may explicitly validate pixels.
+                        raise LiveSearchError("search_copy_unavailable",True)
+                    after,field=focused()
                 if field[10]&1536 and not field[10]&16384:
                     raise LiveSearchError("search_value_mismatch")
             pixels=nav._edit_crop(after,field)
@@ -583,6 +588,7 @@ class LiveSearchCheck:
                                    final_caret,baseline,self.clock()+120)
             steps.append("render_verified")
             return {"state":"query_verified","evidence":method,"focus":focus_method,
+                    "input_transport":"clipboard" if native_exact is None else "native",
                     "client_size":list(geo[2:]),"initial_client_size":initial_size,
                     "query_steps":steps,"query_ticket":key}
         except (ValueError,DesktopError,OSError) as exc:

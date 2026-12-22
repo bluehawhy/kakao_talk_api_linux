@@ -7,8 +7,9 @@ from PIL import Image, ImageDraw
 
 from app import accessibility_navigation as nav
 from app import accessibility_overlay as overlay
+from app import desktop_control as desktop_api
 from app import hybrid_room as h
-from app.closed_room_target import ClosedRoomError, NativeSearch, Shell
+from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, copy_guarded_search
 from app.desktop_control import DesktopCommandError
 
 
@@ -17,6 +18,61 @@ class NativeCaretTests(TestCase):
         self.edit=[16,122,83,1044,19,50004,0,1,0,0,0]
         self.data={"bounds":[0,0,1280,800],"rows":[self.edit]}
         self.caret=[16,170,83,1,19]
+
+    def test_guarded_copy_refuses_moved_focus_before_copy(self):
+        # 목적/방법: 실제 Ctrl+C를 보내기 직전에 Edit가 바뀌면
+        # 이전 검색값을 읽지도, 다른 필드에서 선택을 정리하지도 않는다.
+        control=Mock()
+        checked=Mock(side_effect=[None,None,None,h.DesktopError("search_copy_owner_changed")])
+        def copy(*,guard,timeout):
+            guard()
+            self.fail("다른 Edit로 Ctrl+C 전송")
+        control.copy_selection.side_effect=copy
+        with self.assertRaisesRegex(h.DesktopError,"search_copy_owner_changed"):
+            copy_guarded_search(control,checked,"편집칸")
+        self.assertEqual([c.args[0] for c in control.press.call_args_list],["Home","shift+End"])
+
+    def test_guarded_copy_rejects_stale_value_even_with_matching_name_prefix(self):
+        # 목적/방법: 클립보드 과거 값이나 이모지 빠진 이름을 정확 일치로 처리하지 않는다.
+        control=Mock()
+        control.copy_selection.return_value="합성 이름"
+        self.assertEqual(copy_guarded_search(control,Mock(),"합성 이름🩷"),"mismatch")
+        self.assertEqual([c.args[0] for c in control.press.call_args_list],["Home","shift+End","Right"])
+
+    def test_clipboard_marker_does_not_count_as_copy_and_moved_focus_blocks_ctrl_c(self):
+        # 목적/방법: 검사 마커가 그대로면 실제 선택 복사가 없었다.
+        # 마커 설정 직후 창이 바뀐 경우에는 Ctrl+C 자체를 보내지 않는다.
+        desktop=desktop_api.DesktopControl()
+        marker=[]
+        with patch.object(desktop_api,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(desktop,"set_clipboard",side_effect=marker.append), \
+             patch.object(desktop,"get_clipboard",side_effect=lambda **_:marker[-1]), \
+             patch.object(desktop,"press") as keys:
+            with self.assertRaisesRegex(h.DesktopError,"copy could not be confirmed"):
+                desktop.copy_selection(timeout=.01,guard=Mock())
+            keys.assert_called_once_with("ctrl+c")
+            keys.reset_mock()
+            guard=Mock(side_effect=[None,h.DesktopError("verified_focus_changed")])
+            with self.assertRaisesRegex(h.DesktopError,"verified_focus_changed"):
+                desktop.copy_selection(timeout=.01,guard=guard)
+            keys.assert_not_called()
+
+    def test_search_native_read_connects_exact_edit_to_fixed_provenance(self):
+        # 목적/방법: 검색칸 전체 좌표를 넘기고 네이티브 고정 영수증만
+        # 사용한다. 충돌 또는 소유권 없는 결과를 일치로 해석하지 않는다.
+        shell=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[*self.edit[:-1],48]
+        data={**self.data,"rows":[owned],"_native_search_caret":self.caret,"_verified_visual_chat":True}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        values=((b"search_value_read msaa","msaa_value"),(b"search_value_read conflict","mismatch"),
+                (b"search_value_read unexpected-value","blocked"))
+        for evidence,expected in values:
+            with self.subTest(expected=expected),patch.object(room,"_guard_shell"), \
+                 patch.object(h,"_run",return_value=evidence) as native:
+                self.assertEqual(room._native_read_search_value(shell,data,owned,"합성 이름🩷",Mock()),expected)
+                native.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","read_search_value",
+                                               "합성 이름🩷","122,83,1166,102",timeout=5)
+        room.desktop.press.assert_not_called()
 
     def test_observed_search_caret_needs_independent_native_proof(self):
         # 목적/방법: 실측 1×19 깜빡임은 약한 UIA Edit만으로는 거부.
@@ -438,6 +494,7 @@ class NativeCaretTests(TestCase):
                   {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[1280,800]}}]
         with patch.object(room,"_observe",side_effect=[normal]*6+[fresh]), \
              patch.object(room,"_guard_shell",return_value=(440,80,400,640)), \
+             patch.object(room,"_owned_search_readback",return_value="unavailable"), \
              patch.object(h,"shell_identity",return_value=maximized),patch.object(h.time,"sleep"), \
              patch.object(h,"temporary_clipboard",return_value=nullcontext()) as clip, \
              patch.object(h.window_maximize,"display_mode",side_effect=receipts) as resize:
@@ -480,8 +537,12 @@ class NativeCaretTests(TestCase):
                  patch.object(h,"shell_identity",return_value=restored),patch.object(h.time,"sleep"), \
                  patch.object(h.window_maximize,"display_mode",side_effect=receipts), \
                  patch.object(h,"_image"),patch.object(h,"_ocr_names",return_value=reads) as ocr:
-                self.assertEqual(room._repaint_search_readback(window,{}, "합성방🩷",Mock(),lambda:frame),
-                                 (restored,frame,exact))
+                if flags&1024:
+                    with self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                        room._repaint_search_readback(window,{},"합성방🩷",Mock(),lambda:frame)
+                else:
+                    self.assertEqual(room._repaint_search_readback(window,{}, "합성방🩷",Mock(),lambda:frame),
+                                     (restored,frame,exact))
                 self.assertEqual(ocr.called,uses_ocr)
         room.desktop.press.assert_not_called()
         room.native.verify_query.assert_not_called()
