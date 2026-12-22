@@ -85,6 +85,32 @@ class OpenReviewTests(TestCase):
             self.confirm(ticket)
         self.assert_no_message_action()
 
+    def test_direct_uia_is_only_offered_for_single_confirmed_self_row(self):
+        # 목적/방법: UIA 실험은 설정된 본인 방 하나에만 노출하고 일반 클릭과 구분한다.
+        import os
+        with patch.dict(os.environ,{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":self.name}):
+            with self.assertRaisesRegex(NamedChatError,"direct_uia_row_unverified"):
+                self.confirm(self.start()["ticket"],direct_only=True)
+            self.data["rows"].pop()
+            preview=self.start()
+            self.assertTrue(preview["direct_uia_available"])
+            self.assertEqual(self.confirm(preview["ticket"],direct_only=True),
+                             {"state":"opened","room_kind":"unknown"})
+        self.h.select_open.assert_called_once_with(self.shell,self.data,self.data["rows"][2],
+                                                   self.name,authorize=self.auth,direct_only=True)
+        self.assert_no_message_action()
+
+    def test_direct_uia_rejects_non_self_even_if_unique(self):
+        # 목적/방법: 본인 전용 시험을 다른 방 이름으로 호출해도 실행하지 않는다.
+        import os
+        self.data["rows"].pop()
+        with patch.dict(os.environ,{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":"다른이름"}):
+            offered=self.start()
+            self.assertNotIn("direct_uia_available",offered)
+            with self.assertRaisesRegex(NamedChatError,"direct_uia_row_unverified"):
+                self.confirm(offered["ticket"],direct_only=True)
+        self.h.select_open.assert_not_called()
+
     def test_decline_or_wrong_viewer_name_index_cannot_open(self):
         # 목적/방법: 다른 인증 세션, 다른 방 이름, 잘못된 행 번호, 명시적 미승인을 각각 거부한다.
         for options in ({"session":"viewer B"},{"name":"다른 합성방"},{"index":-1},{"confirmed":False},{"query_confirmed":False}):

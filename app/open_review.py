@@ -5,6 +5,7 @@ import base64
 from dataclasses import dataclass
 import hashlib
 import hmac
+import os
 from io import BytesIO
 import secrets
 from threading import Lock
@@ -148,6 +149,8 @@ class OpenReview:
             print("KAKAO_OPEN_REVIEW prepared candidates",len(rows),"query_exact",query_verified,flush=True)
             return {"state":"review_required","ticket":token,"expires_in":_TTL,
                     "query_png":_png(query),"query_exact":query_verified,"candidates":candidates,
+                    **({"direct_uia_available":True} if not ignore_emoji and len(rows)==1 and
+                       name==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME") else {}),
                     **({"ignore_emoji":True,"query_name":query_name} if ignore_emoji else {})}
 
     def _take(self,session,token,name,index,confirmed,query_confirmed,ignore_emoji):
@@ -167,10 +170,13 @@ class OpenReview:
             _reject("open_review_confirmation_required")
         return item
 
-    def open(self,session,token,name,index,confirmed,query_confirmed,authorize,*,ignore_emoji=False):
+    def open(self,session,token,name,index,confirmed,query_confirmed,authorize,*,ignore_emoji=False,direct_only=False):
         with desktop_transaction(timeout=5):
             authorize()
             item=self._take(session,token,name,index,confirmed,query_confirmed,ignore_emoji)
+            if direct_only and (item.ignore_emoji or len(item.evidence.rows)!=1 or
+                    name!=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")):
+                _reject("direct_uia_row_unverified")
             h=self.hybrid
             for attempt in range(3):
                 data=h._observe(authorize,item.query_name)
@@ -194,7 +200,10 @@ class OpenReview:
                     _reject("open_review_title_unverified")
                 print("KAKAO_OPEN_REVIEW exact_native_name_text_verified",flush=True)
                 return {**self.current._finish_open(focus,authorize),"ignore_emoji":True}
-            focus=h.select_open(item.shell,data,rows[index],item.name,authorize=authorize)
+            if direct_only and len(rows)!=1:
+                _reject("direct_uia_row_unverified")
+            focus=h.select_open(item.shell,data,rows[index],item.name,authorize=authorize,
+                                **({"direct_only":True} if direct_only else {}))
             if focus.title!=item.name:
                 _reject("open_review_title_unverified")
             print("KAKAO_OPEN_REVIEW exact_native_title_verified",flush=True)

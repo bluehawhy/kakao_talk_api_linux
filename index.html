@@ -2312,7 +2312,11 @@
           open_review_frame_changed:"검색 결과나 창이 바뀌어서 열지 않았어요. 다시 확인해 주세요.",
           open_review_title_unverified:"열린 창의 제목을 확인하지 못했어요.",
           room_ambiguous:"같은 이름 후보가 있어 열지 않았어요.",
-          open_review_emoji_ambiguous:"이모지를 제외한 검색에서 여러 항목이 나와 열지 않았어요."
+          open_review_emoji_ambiguous:"이모지를 제외한 검색에서 여러 항목이 나와 열지 않았어요.",
+          direct_uia_row_unverified:"UIA에서 검토한 본인 방 행을 다시 확인하지 못했어요.",
+          direct_uia_ownership_unverified:"UIA 요소의 창 소유권 또는 활성 상태가 확인되지 않았어요.",
+          direct_uia_unsupported:"이 행은 UIA Invoke·SelectionItem·열기 동작을 지원하지 않아요.",
+          direct_uia_open_unconfirmed:"UIA 직접 실행으로 채팅방이 열렸는지 확인하지 못했어요. 좌표 클릭은 하지 않았어요."
         })[error.code]||"채팅방 열기를 확인하지 못했어요.";
       }
       window.addEventListener("kakao-open-review-offer",event=>{
@@ -2359,12 +2363,18 @@
             choose.textContent=(candidate.index+1)+"번 채팅방 열기";
             choose.addEventListener("click",()=>confirm(candidate.index));
             wrap.append(image);row.append(wrap,choose);results.append(row);choices.push(choose);
+            if(data.direct_uia_available===true&&!relax&&data.candidates.length===1){
+              const direct=document.createElement("button");
+              direct.type="button";direct.textContent="UIA 직접 열기 검수 (좌표 클릭 없음)";
+              direct.addEventListener("click",()=>confirm(candidate.index,true));
+              row.append(direct);choices.push(direct);
+            }
           }
           panel.hidden=false;state.textContent="검색 결과 "+data.candidates.length+"개 · 아직 열지 않았어요.";
         }catch(error){if(attempt===revision)explain(error);}
         finally{if(attempt===revision){busy=false;sync();}}
       });
-      async function confirm(index){
+      async function confirm(index,directOnly=false){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
         const {name,ticket,relax}=review,attempt=++revision;
         review=null;busy=true;choices=[];
@@ -2372,7 +2382,7 @@
         state.textContent="확인한 채팅방을 여는 중이에요.";sync();
         try{
           const data=await request("confirm",{name,ticket,index,confirmed:true,query_confirmed:true,
-            ...(relax?{ignore_emoji:true}:{})});
+            ...(relax?{ignore_emoji:true}:{}),...(directOnly?{direct_only:true}:{})});
           if(attempt!==revision||!token)return;
           if(!["opened","opened_not_maximized","opened_render_unconfirmed"].includes(data.state))throw {};
           offered="";

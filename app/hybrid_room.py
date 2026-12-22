@@ -1035,7 +1035,7 @@ class HybridRoom:
             _reject("strict_uia_room_unverified")
         return self.select_open(shell,data,exact[0],name,authorize=authorize)
 
-    def select_open(self,shell,data,row,name,*,authorize):
+    def select_open(self,shell,data,row,name,*,authorize,direct_only=False):
         with phase(Phase.SELECT_ROOM):
             if row not in result_rows(data):
                 _reject("hybrid_result_unverified")
@@ -1047,7 +1047,10 @@ class HybridRoom:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            self._click_verified_result(shell,data,row,authorize)
+            if direct_only:
+                self._invoke_reviewed_result(shell,data,row,authorize)
+            else:
+                self._click_verified_result(shell,data,row,authorize)
         with phase(Phase.VERIFY_NEW_WINDOW):
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
@@ -1064,7 +1067,43 @@ class HybridRoom:
                     self._guard_room(focus,authorize)
                     return focus
                 time.sleep(.15)
-            _reject("hybrid_window_unverified")
+            _reject("direct_uia_open_unconfirmed" if direct_only else "hybrid_window_unverified")
+
+    def _invoke_reviewed_result(self,shell,data,row,authorize):
+        # The caller already consumed a one-use visually confirmed review.
+        # Use only the matching freshly enumerated UIA row, never a pointer.
+        if result_rows(data)!=[row]:
+            _reject("direct_uia_row_unverified")
+        authorize()
+        self._guard_shell(shell,data)
+        x,y,w,h=row[1:5]
+        ox,oy,_,_=data["bounds"]
+        if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+            _reject("open_review_frame_changed")
+        self._guard_shell(shell,data)
+        spec=f"{ox+x},{oy+y},{w},{h},{row[5]}"
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","direct_reviewed_open","채팅",spec,timeout=8)
+        except (DesktopError,OSError):
+            print("KAKAO_UIA_DIRECT helper_unconfirmed",flush=True)
+            _reject("direct_uia_open_unconfirmed")
+        lines=raw.decode("ascii",errors="replace").strip().splitlines()
+        import re
+        if len(lines)==1 and lines[0]=="row_unverified":
+            print("KAKAO_UIA_DIRECT row_unverified",flush=True)
+            _reject("direct_uia_row_unverified")
+        if (len(lines)!=2 or not re.fullmatch(r"patterns [0-7] owner [01] ready [01]",lines[0]) or
+                lines[1] not in {"ownership_unverified","unsupported","invoke_dispatched","invoke_failed",
+                    "selection_dispatched","selection_failed","legacy_dispatched","legacy_failed"}):
+            _reject("direct_uia_open_unconfirmed")
+        print("KAKAO_UIA_DIRECT",*lines,flush=True)
+        if lines[1]=="unsupported":
+            _reject("direct_uia_unsupported")
+        if lines[1]=="ownership_unverified":
+            _reject("direct_uia_ownership_unverified")
+        if not lines[1].endswith("_dispatched"):
+            _reject("direct_uia_open_unconfirmed")
+        # Do not retry or fall back to coordinates even when action fails to open.
 
     def select_open_for_emoji_review(self,shell,data,row,name,*,authorize):
         # This entry point is only consumed by an explicit one-use Open

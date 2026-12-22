@@ -30,6 +30,34 @@ def row(i=1,flags=8192|48,label=5):
 
 
 class HybridRoomTests(unittest.TestCase):
+    def test_reviewed_direct_uia_uses_absolute_row_and_no_pointer_on_any_receipt(self):
+        # 목적/방법: 정확한 행 하나의 좌표는 네이티브 요소 검색에만 전달.
+        # 성공·미지원·소유 실패·선택 실패 모두 좌표 클릭으로 재시도하지 않는다.
+        target=row(flags=8192|524288)
+        data=snapshot(target)
+        data["bounds"]=[440,80,400,640]
+        shell=Shell(10,20,"5","카카오톡",400,640)
+        for receipt,error in [
+            (b"patterns 1 owner 1 ready 1\ninvoke_dispatched\n",None),
+            (b"patterns 0 owner 1 ready 1\nunsupported\n","direct_uia_unsupported"),
+            (b"patterns 2 owner 0 ready 0\nownership_unverified\n","direct_uia_ownership_unverified"),
+            (b"patterns 2 owner 1 ready 1\nselection_failed\n","direct_uia_open_unconfirmed"),
+        ]:
+            with self.subTest(receipt=receipt):
+                r=h.HybridRoom(desktop=Mock(),native=Mock())
+                with patch.object(r,"_guard_shell"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
+                     patch.object(h,"_run",return_value=receipt) as run,patch.object(h,"_pointer_path") as pointer:
+                    if error:
+                        with self.assertRaisesRegex(NamedChatError,error):
+                            r._invoke_reviewed_result(shell,data,target,Mock())
+                    else:
+                        r._invoke_reviewed_result(shell,data,target,Mock())
+                    run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+                        "direct_reviewed_open","채팅","510,202,320,60,50007",timeout=8)
+                    pointer.assert_not_called()
+                    r.desktop.click.assert_not_called()
+                    r.desktop.press.assert_not_called()
+
     def test_ocr_exact_name_not_similarity(self):
         # 목적: 제목 OCR은 정확한 이름만 허용하고 유사 이름을 차단한다.
         # 방법: 이름 끝 한 글자가 다른 후보와 올바른 후보를 각각 공급한다.

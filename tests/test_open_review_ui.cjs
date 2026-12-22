@@ -82,3 +82,20 @@ test("emoji opt-in is scoped to open-review requests and changes the displayed l
     confirmed:true,query_confirmed:true,ignore_emoji:true});
   assert.ok(f.requests.every(item=>item.path.includes("/open-review/")));
 });
+
+test("direct UIA button is a distinct one-use, confirmed, open-only request",async()=>{
+  const f=fixture(path=>path.endsWith("start")?{...previewResult,direct_uia_available:true,
+    candidates:[previewResult.candidates[0]]}:{state:"opened"});
+  f.room.value="합성방";
+  await f.window.fire("kakao-open-review-offer",f.room.value);
+  await f.el("start").fire("click");
+  const buttons=f.el("results").querySelectorAll("button");
+  assert.equal(buttons.length,2);
+  assert.match(buttons[1].textContent,/UIA 직접 열기/);
+  await buttons[1].fire("click");
+  assert.equal(f.requests.length,1);
+  f.el("agree").checked=f.el("query-agree").checked=true;
+  await buttons[1].fire("click");
+  assert.equal(f.requests[1].body.direct_only,true);
+  assert.equal(f.requests.length,2);
+});

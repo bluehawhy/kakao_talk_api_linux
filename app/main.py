@@ -1596,6 +1596,7 @@ class OpenReviewConfirmRequest(OpenReviewStartRequest):
     index: StrictInt = Field(ge=0,lt=6)
     confirmed: StrictBool
     query_confirmed: StrictBool
+    direct_only: StrictBool = False
 
 
 @app.post("/v1/desktop/chat-send/open-review/start")
@@ -1616,7 +1617,8 @@ def confirm_open_review(body: OpenReviewConfirmRequest, authorization: str | Non
     auth()
     try:
         return JSONResponse(_open_review.open(authorization,body.ticket,body.name,body.index,
-                                               body.confirmed,body.query_confirmed,auth,ignore_emoji=body.ignore_emoji),headers=NO_STORE)
+                                               body.confirmed,body.query_confirmed,auth,ignore_emoji=body.ignore_emoji,
+                                               **({"direct_only":True} if body.direct_only else {})),headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 

@@ -1195,6 +1195,71 @@ static Ptr<IUIAutomationElement> self_row(const Client &c,const wchar_t *name) {
     return {};
 }
 
+// Direct action experiment for a single, explicitly reviewed list item.
+// The server supplies the current absolute UIA rectangle, not a click point.
+// Enumerate the actual foreground root again and never dispatch via mouse.
+template<class T> static Ptr<T> reviewed_pattern(IUIAutomationElement *e,PATTERNID id,const IID &iid) {
+    auto direct=pattern<T>(e,id,iid);
+    if(direct) return direct;
+    IUnknown *raw=nullptr;
+    if(FAILED(e->GetCurrentPattern(id,&raw)) || !raw) return {};
+    Ptr<IUnknown> unknown(raw);
+    T *typed=nullptr;
+    if(FAILED(unknown->QueryInterface(iid,reinterpret_cast<void **>(&typed))) || !typed) return {};
+    return Ptr<T>(typed);
+}
+static int direct_reviewed_open(const Client &c,const wchar_t *spec) {
+    LONG x=0,y=0,w=0,h=0,role=0; wchar_t extra=0;
+    if(!spec || wcslen(spec)>96 || swscanf(spec,L"%ld,%ld,%ld,%ld,%ld%lc",&x,&y,&w,&h,&role,&extra)!=5 ||
+       (role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) ||
+       w<=0 || h<=0 || w>4096 || h>160 || x<-64 || y<-64 || x>10000 || y>10000) return 30;
+    RECT expected{x,y,x+w,y+h};
+    if(!c.guard() || expected.left<c.bounds.left+chat_rail(c.bounds.right-c.bounds.left) ||
+       expected.top<c.bounds.top+100 || expected.right>c.bounds.right ||
+       expected.bottom>c.bounds.bottom || w<(c.bounds.right-c.bounds.left)/3) return 32;
+    auto items=all_controls(c);
+    int n=count(items.get()), matches=0;
+    Ptr<IUIAutomationElement> row;
+    for(int i=0;i<n;i++) {
+        auto e=at(items.get(),i);
+        RECT actual{}; CONTROLTYPEID kind=0;
+        if(e && SUCCEEDED(e->get_CurrentControlType(&kind)) && kind==role &&
+           SUCCEEDED(e->get_CurrentBoundingRectangle(&actual)) && EqualRect(&expected,&actual)) {
+            ++matches; row=std::move(e);
+        }
+    }
+    if(n<0 || matches!=1 || !row || !c.guard()) { puts("row_unverified"); return 0; }
+    // Probe providers even if ownership subsequently fails; no text is logged.
+    auto invoke_pattern=reviewed_pattern<IUIAutomationInvokePattern>(row.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+    auto selection=reviewed_pattern<IUIAutomationSelectionItemPattern>(row.get(),UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern);
+    auto legacy=reviewed_pattern<IUIAutomationLegacyIAccessiblePattern>(row.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    bool legacy_open=false;
+    if(legacy) {
+        BSTR raw=nullptr;
+        if(SUCCEEDED(legacy->get_CurrentDefaultAction(&raw))) {
+            String label(raw);
+            legacy_open=same(label.get(),L"Open")||same(label.get(),L"열기");
+        }
+    }
+    const int mask=(invoke_pattern?1:0)|(selection?2:0)|(legacy_open?4:0);
+    RECT actual{}; BOOL enabled=FALSE;
+    // The server has rechecked the visually reviewed pixels. Still require
+    // exact root ownership, Win32 title hit and enabled state before acting.
+    // No synthetic pointer movement or X11 click is performed.
+    const bool owned=c.owns(row.get()) && native_owned_point(c,result_title_point(expected));
+    const bool ready=owned && SUCCEEDED(row->get_CurrentIsEnabled(&enabled)) && enabled &&
+        SUCCEEDED(row->get_CurrentBoundingRectangle(&actual)) && EqualRect(&expected,&actual) && c.guard();
+    std::printf("patterns %d owner %d ready %d\n",mask,int(owned),int(ready));
+    if(!ready) { puts("ownership_unverified"); return 0; }
+    if(!mask) { puts("unsupported"); return 0; }
+    if(!c.guard()) return 32;
+    // A single attempt: failure or selection alone never triggers a fallback.
+    if(invoke_pattern) { puts(SUCCEEDED(invoke_pattern->Invoke())?"invoke_dispatched":"invoke_failed"); return 0; }
+    if(legacy_open) { puts(SUCCEEDED(legacy->DoDefaultAction())?"legacy_dispatched":"legacy_failed"); return 0; }
+    puts(SUCCEEDED(selection->Select())?"selection_dispatched":"selection_failed");
+    return 0;
+}
+
 // Login automation uses the same unfiltered traversal as the diagnostic tree:
 // Wine providers may fail filtered Edit queries.
 static int login_password_kind(IUIAutomationElement *e) {
@@ -2115,6 +2180,7 @@ static int inspect_chat_tree(const Client &c,bool flat) {
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
+    if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
@@ -2253,6 +2319,7 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
+    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
@@ -2260,7 +2327,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus)!=(argc==4)) return 30;
+    if((message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus||direct_open_mode)!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
     const bool native_window=!wcscmp(mode,L"window_state") || !wcscmp(mode,L"window_maximize") ||
         !wcscmp(mode,L"window_restore") ||
@@ -2278,7 +2345,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
-    if(!native_window && !composer && !login_mode && !replace_search_mode && !main_search_focus && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!native_window && !composer && !login_mode && !replace_search_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     SetProcessDPIAware();
@@ -2294,7 +2361,7 @@ int wmain(int argc,wchar_t **argv) {
         IUIAutomationElement *root=nullptr;
         if(SUCCEEDED(uia->ElementFromHandle(c.hwnd,&root)) && root) {
             c.root.reset(root);
-            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus)?argv[3]:nullptr);
+            result=act(c,mode,argv[2],(message_mode||edit_focus_mode||send_button_mode||replace_search_mode||main_search_focus||direct_open_mode)?argv[3]:nullptr);
         }
     }
     c.root.reset();
