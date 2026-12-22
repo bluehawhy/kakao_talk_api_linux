@@ -94,3 +94,14 @@ test("owner chat standard control tree is a read-only separate diagnostic",async
   assert.match(f.el("status").textContent,/TextPattern 본문 1개/);
   assert.equal(f.el("chat").disabled,false);
 });
+
+test("Wine flat fallback is labeled as a list, never a complete standard tree",async()=>{
+  // 목적/방법: 평면 응답과 부분 표준 트리를 구별하고 확인된 숫자만 제공한다.
+  const rows=[[-1,50032,0,0,1280,800,1,0,0,0,0]];
+  const f=fixture(()=>({view:"FlatDescendants",bounds:[0,0,1280,800],complete:false,columns:[],rows,
+    standard:{complete:false,bounds:[0,0,1280,800],rows,text:"private"}}));
+  f.session("token");
+  await f.el("chat").fire("click");
+  assert.match(f.el("status").textContent,/하위 요소 목록 1개/);
+  assert.deepEqual(JSON.parse(f.el("json").value).standard,{complete:false,bounds:[0,0,1280,800],rows});
+});

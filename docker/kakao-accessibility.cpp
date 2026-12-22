@@ -2005,15 +2005,39 @@ struct ChatTreeNode {
     Ptr<IUIAutomationElement> element;
     int parent, depth;
 };
-static int inspect_chat_tree(const Client &c) {
-    IUIAutomationTreeWalker *raw=nullptr;
-    if(FAILED(c.uia->get_ControlViewWalker(&raw)) || !raw) return 38;
-    Ptr<IUIAutomationTreeWalker> walk(raw);
+static int inspect_chat_tree(const Client &c,bool flat) {
+    Ptr<IUIAutomationTreeWalker> walk;
+    if(!flat) {
+        IUIAutomationTreeWalker *raw=nullptr;
+        HRESULT status=c.uia->get_ControlViewWalker(&raw);
+        walk.reset(raw);
+        // Wine 11.8 leaves get_ControlViewWalker unimplemented. Creating a
+        // walker from the same standard condition preserves real hierarchy.
+        if(FAILED(status) || !walk) {
+            IUIAutomationCondition *condition_raw=nullptr;
+            status=c.uia->get_ControlViewCondition(&condition_raw);
+            Ptr<IUIAutomationCondition> condition(condition_raw);
+            if(FAILED(status) || !condition) return 38;
+            raw=nullptr;
+            status=c.uia->CreateTreeWalker(condition.get(),&raw);
+            walk.reset(raw);
+            if(FAILED(status) || !walk) return 38;
+        }
+    }
     c.root->AddRef();
     std::vector<ChatTreeNode> nodes;
     nodes.reserve(256);
     nodes.push_back({Ptr<IUIAutomationElement>(c.root.get()),-1,0});
-    bool complete=true;
+    if(flat) {
+        auto controls=all_controls(c);
+        const int total=count(controls.get());
+        if(total<=0) return 38;
+        for(int i=0;i<total && nodes.size()<256;++i) {
+            auto element=at(controls.get(),i);
+            if(element) nodes.push_back({std::move(element),0,1});
+        }
+    }
+    bool complete=!flat;
     int rows[256][11]{};
     const LONG width=c.bounds.right-c.bounds.left, height=c.bounds.bottom-c.bounds.top;
     auto markers=[](BSTR text) {
@@ -2057,6 +2081,7 @@ static int inspect_chat_tree(const Client &c) {
                 }
             }
         }
+        if(flat) continue;
         IUIAutomationElement *child_raw=nullptr;
         if(FAILED(walk->GetFirstChildElement(element,&child_raw))) {complete=false; continue;}
         Ptr<IUIAutomationElement> child(child_raw);
@@ -2090,7 +2115,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
-    if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c);
+    if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
+    if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
     if(!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query"))
         return replace_search_query(c,name,expected_text,!wcscmp(mode,L"staged_search_query"));
     if(!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab"))
@@ -2223,7 +2249,7 @@ int wmain(int argc,wchar_t **argv) {
     bool message_mode=!wcscmp(mode,L"inspect_message");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
-    const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree");
+    const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||

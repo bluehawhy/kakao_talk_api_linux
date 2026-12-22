@@ -32,6 +32,9 @@ from app.named_chat import NamedChatError
 from app.visual_composer import _boundary
 from app.operation_log import Step, Event, Outcome, Phase, conclude, emit, phase, traced
 
+# The packaged virtual display defaults to 1280×800. Use the conversation
+# capture budget for segmentation; OCR still runs on each selected bubble.
+MAX_HISTORY_VIEW_WIDTH = 1280
 MAX_PAGES = 16
 MAX_BUBBLES = 160
 FALLBACK_COUNT = 10
@@ -59,9 +62,10 @@ def view_bubbles(image, *, scrolling=False):
     """Collect crop fingerprints without OCR. Outgoing bubbles are only
     volatile overlap evidence, not persisted or converted to text.
     """
-    if not (chat_ocr.MIN_WIDTH <= image.width <= chat_ocr.MAX_WIDTH
+    if not (chat_ocr.MIN_WIDTH <= image.width <= MAX_HISTORY_VIEW_WIDTH
             and chat_ocr.MIN_HEIGHT <= image.height <= chat_ocr.MAX_HEIGHT
             and image.width * image.height <= chat_ocr.MAX_AREA):
+        print("KAKAO_HISTORY viewport_size_rejected", image.width, image.height, flush=True)
         raise HistoryError("history_region_unverified")
     # The supported Kakao light-theme conversation background is blue-gray.
     # Refuse dialogs, generic white panes and unverified alternate themes.

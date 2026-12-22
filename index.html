@@ -1213,15 +1213,21 @@
           if (run !== generation || session !== token || !dialog.open) return;
           if (chatOnly) {
             const {view,bounds,complete,columns,rows}=data;
-            if (view !== "ControlView" || !Array.isArray(bounds) ||
+            if (!["ControlView","FlatDescendants"].includes(view) || !Array.isArray(bounds) ||
                 typeof complete !== "boolean" || !Array.isArray(columns) || !Array.isArray(rows) ||
                 !rows.every(row => Array.isArray(row) && row.length === 11 && row.every(Number.isInteger)))
               throw new Error("invalid_chat_tree");
-            output.value=JSON.stringify({view,bounds,complete,columns,rows},null,2);
+            const report={view,bounds,complete,columns,rows};
+            if (view==="FlatDescendants" && data.standard && Array.isArray(data.standard.rows) &&
+                typeof data.standard.complete==="boolean" && Array.isArray(data.standard.bounds) &&
+                data.standard.rows.every(row=>Array.isArray(row) && row.length===11 && row.every(Number.isInteger))) {
+              report.standard={complete:data.standard.complete,bounds:data.standard.bounds,rows:data.standard.rows};
+            }
+            output.value=JSON.stringify(report,null,2);
             copy.disabled=false;
             const sampled=rows.filter(row=>row[10]!==0).length;
             const ranges=rows.filter(row=>row[9]===1).length;
-            state.textContent="표준 트리 "+rows.length+"개"+(complete?"":" (일부)")+
+            state.textContent=(view==="ControlView"?"표준 트리 ":"표준 트리 일부 또는 실패 · 하위 요소 목록 ")+rows.length+"개"+(view==="ControlView" && !complete?" (일부)":"")+
               " · TextPattern 본문 "+ranges+"개 · 표본 일치 요소 "+sampled+"개";
             return;
           }

@@ -79,6 +79,17 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(h.HistoryError):
             h.view_bubbles(Image.new("RGB",(380,240),"white"))
 
+    def test_widescreen_conversation_crop_passes_but_area_cap_is_kept(self):
+        # 목적/방법: 운영 최대화 크기에서도 각 말풍선을 분리하되 픽셀 예산은 유지한다.
+        image=Image.new("RGB",(1276,576),"#b4c8d8")
+        draw=ImageDraw.Draw(image)
+        draw.rounded_rectangle((45,42,211,82),radius=6,fill="white")
+        draw.rounded_rectangle((1000,140,1210,180),radius=6,fill="#ffeb37")
+        self.assertEqual([row.side for row in h.view_bubbles(image)],["left","right"])
+        for size in ((1281,576),(1280,800)):
+            with self.subTest(size=size), self.assertRaisesRegex(h.HistoryError,"history_region_unverified"):
+                h.view_bubbles(Image.new("RGB",size,"#b4c8d8"))
+
     def test_region_uses_live_composer_position(self):
         # 목적/방법: 창 위치 및 크기가 바뀌어도 메시지 영역은 상대 좌표로 재계산한다.
         row=[3,0,520,400,90,50004,1,1,0,0,48]

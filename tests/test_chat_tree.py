@@ -63,3 +63,25 @@ class ChatTreeTests(unittest.TestCase):
             result=client.get(path,headers={"Authorization":"Bearer fixture"})
             self.assertEqual(result.status_code,200)
             self.assertEqual(result.headers["cache-control"],"no-store")
+
+    @patch.dict("os.environ", {"KAKAO_WEB_AUTO_SELF_CHAT_NAME":"본인"})
+    def test_standard_walker_failure_uses_same_room_flat_metadata(self):
+        # 목적/방법: 표준 Walker 실패 시 동일 창을 재확인하고 평면 조회를 명시적으로 표시한다.
+        from app.desktop_control import DesktopCommandError
+        hybrid=Mock()
+        hybrid.desktop.window_geometry.return_value={"width":1280,"height":800}
+        with patch.object(chat_tree,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(chat_tree,"current_focus",return_value=Focus(17,17,"본인",51,"start")), \
+             patch.object(chat_tree,"_geometry",return_value=BOUNDS), \
+             patch.object(chat_tree,"_run",side_effect=[
+                 DesktopCommandError("fixture",kind="exit",returncode=38),json.dumps(TREE)]) as run:
+            result=chat_tree.inspect(hybrid,Mock())
+            self.assertEqual(result["view"],"FlatDescendants")
+            self.assertFalse(result["complete"])
+            self.assertEqual([x.args[2] for x in run.call_args_list],["inspect_chat_tree","inspect_chat_controls"])
+            self.assertEqual(hybrid._guard_room.call_count,3)
+            run.reset_mock(side_effect=True)
+            run.side_effect=DesktopCommandError("fixture",kind="exit",returncode=32)
+            with self.assertRaisesRegex(DesktopError,"accessibility_window_changed"):
+                chat_tree.inspect(hybrid,Mock())
+            run.assert_called_once()
