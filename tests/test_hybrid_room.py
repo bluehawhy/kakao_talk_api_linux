@@ -501,6 +501,22 @@ class HybridRoomTests(unittest.TestCase):
             run.assert_not_called()
             control.click.assert_not_called()
 
+    def test_explicit_named_search_raises_main_before_snapshot(self):
+        # 목적/방법: 일반 방 검색 전에 활성 메인 창만 다시 올리고 새 화면을 얻는다.
+        control,native=Mock(),Mock()
+        parent=Mock()
+        parent.attach_mock(control,"desktop")
+        parent.attach_mock(native,"native")
+        room=h.HybridRoom(desktop=control,native=native)
+        shell=Shell(42,9,"10","카카오톡",400,640)
+        with patch.object(room,"_guard_shell"),patch.object(room,"_observe",side_effect=NamedChatError("fixture_stop")):
+            with self.assertRaisesRegex(NamedChatError,"fixture_stop"):
+                room._prepare_search_once(shell,"합성방",authorize=Mock(),recover_query_paint=True)
+        native.activate.assert_called_once_with(shell)
+        control.raise_active_window.assert_called_once()
+        self.assertEqual(control.raise_active_window.call_args.args[0],42)
+        self.assertEqual([c[0] for c in parent.mock_calls[:2]],["native.activate","desktop.raise_active_window"])
+
     def test_search_retries_once_only_for_same_resized_client(self):
         # 목적: 같은 프로세스·창의 실제 크기 변경이면 검색만 재개하되 새 프로세스에는 재시도 금지.
         # 방법: 기존 창 크기 오류, 안정된 새 geometry, 다른 PID 경우를 주입.

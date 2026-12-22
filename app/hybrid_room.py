@@ -707,6 +707,12 @@ class HybridRoom:
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
             self.native.activate(shell)
+            if recover_query_paint and not strict:
+                def same_active_main():
+                    authorize()
+                    self._guard_shell(shell)
+                raised=self.desktop.raise_active_window(shell.id,guard=same_active_main)
+                print("KAKAO_HYBRID main_raise",bool(raised),flush=True)
             data=snapshot()
             self._guard_shell(shell,data)
             data=require_rendered_client(data)

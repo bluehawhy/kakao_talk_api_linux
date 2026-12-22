@@ -555,9 +555,28 @@ class Reader:
                     crop=_crop(png,(rect[0],rect[1],rect[2]-rect[0],rect[3]-rect[1]))
                 guard()
                 return crop
+            # If the first wheel point is covered by another window, raise
+            # only the verified foreground room. Retry geometry and pointer
+            # checks before any scroll; never replay an executed scroll.
+            wheel_recovery_used=False
+            wheel_sent=False
             def scroll(direction,steps):
-                _position_history_wheel(rect,focus.window,guard)
+                nonlocal wheel_recovery_used,wheel_sent
+                try:
+                    _position_history_wheel(rect,focus.window,guard)
+                except HistoryError as exc:
+                    if exc.code!="history_pointer_unverified" or wheel_recovery_used or wheel_sent:
+                        raise
+                    wheel_recovery_used=True
+                    guard()
+                    if not self.desktop.raise_active_window(focus.window,guard=guard):
+                        raise
+                    print("KAKAO_HISTORY window_raise_retry",flush=True)
+                    time.sleep(.15)
+                    guard()
+                    _position_history_wheel(rect,focus.window,guard)
                 self.desktop.scroll(direction,steps=steps)
+                wheel_sent=True
                 time.sleep(.25)
                 return capture()
             def same(a,b):

@@ -326,6 +326,47 @@ class DesktopControl:
         with desktop_transaction():
             _run("xdotool", "windowactivate", "--sync", str(_positive_int(window_id, "window_id")))
 
+    def raise_active_window(self, window_id: int, *, guard: Callable[[], None]) -> bool:
+        """Raise only the positively verified active client or its WM frame.
+
+        No closing/minimizing other windows, clicks, or persistent above state.
+        Openbox reparents clients: raising a child inside its frame is not
+        sufficient to resolve overlapping top-level windows.
+        """
+        window_id = _positive_int(window_id, "window_id")
+
+        def parent_chain(xid):
+            raw = _run("xwininfo", "-id", hex(xid), "-tree", timeout=1).decode("utf-8", errors="replace")
+            pair=[]
+            for label in ("Root window id", "Parent window id"):
+                matches=re.findall(r"^\s*"+label+r": (0x[0-9a-fA-F]+)\b",raw,re.M)
+                if len(matches)!=1:
+                    raise DesktopError("window ancestry unverified")
+                pair.append(int(matches[0],16))
+            if not all(pair):
+                raise DesktopError("window ancestry unverified")
+            return tuple(pair)
+
+        with desktop_transaction():
+            guard()
+            try:
+                root,parent=parent_chain(window_id)
+                frame=window_id if parent==root else parent
+                if parent!=root and parent_chain(frame)!=(root,root):
+                    return False
+                guard()
+                if parent_chain(window_id)!=(root,parent):
+                    return False
+                # Exactly the same client and parent chain must still be present.
+                _run("xdotool","windowraise",str(frame),timeout=1)
+                guard()
+                return parent_chain(window_id)==(root,parent)
+            except (DesktopError,OSError,UnicodeError,ValueError):
+                # Recheck outside the exception path; a changed foreground is
+                # not a harmless inability to raise the frame.
+                guard()
+                return False
+
     def window_geometry(self, window_id: int) -> dict[str, int]:
         """Return the window's X11 geometry without executing shell output."""
         with desktop_transaction():

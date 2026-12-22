@@ -169,6 +169,7 @@ class ReaderTests(unittest.TestCase):
         # 목적/방법: 모든 지점이 다른 창에 속하면 실제 Reader 경로에서
         # 휠과 본문 판독을 차단한다. 로그에는 소유 실패 횟수만 남긴다.
         desktop=Mock()
+        desktop.raise_active_window.return_value=False
         hybrid=Mock(desktop=desktop)
         focus=SimpleNamespace(window=42,pid=8,process_start="9",title="본인 방")
         composer=[3,0,520,400,90,50004,1,1,0,0,48]
@@ -190,6 +191,47 @@ class ReaderTests(unittest.TestCase):
         decode.assert_not_called()
         log.assert_called_once_with("KAKAO_HISTORY wheel pointer_unverified",3,
             "position_rejected",0,"owner_rejected",3,flush=True)
+
+    def test_covered_history_raises_only_same_window_and_rechecks_pointer(self):
+        # 목적/방법: 첫 스크롤 전 포인터 경로가 다른 창이면 정확한 활성 창만 앞으로
+        # 가져오고, 다시 확인되기 전에는 절대로 휠을 전달하지 않는다.
+        for recovered in (True, False):
+            with self.subTest(recovered=recovered):
+                desktop=Mock()
+                hybrid=Mock(desktop=desktop)
+                focus=SimpleNamespace(window=42,pid=8,process_start="9",title="정확한 방")
+                g=(0,0,400,640)
+                composer=[3,0,520,400,90,50004,1,1,0,0,48]
+                hybrid._snapshot_room.return_value=({"bounds":g,"native_geometry":g,"rows":[]},composer,None)
+                pic=Image.new("RGB",(400,640),"#b4c8d8")
+                ImageDraw.Draw(pic).rounded_rectangle((250,160,350,200),radius=7,fill="#ffeb37")
+                out=BytesIO()
+                pic.save(out,format="PNG")
+                desktop.screenshot_png.return_value=out.getvalue()
+                point=[(200,299)]
+                raised=[False]
+                def raise_room(xid,*,guard):
+                    self.assertEqual(xid,42)
+                    guard()
+                    raised[0]=True
+                    return True
+                def move(*args,**kwargs):
+                    point[0]=tuple(map(int,args[2:]))
+                def wheel(*args,**kwargs):
+                    self.assertTrue(raised[0] and recovered)
+                desktop.raise_active_window.side_effect=raise_room
+                desktop.scroll.side_effect=wheel
+                with patch.object(h,"_geometry",return_value=g), \
+                     patch.object(h,"_pointer_path",side_effect=lambda:(point[0],(1,42) if raised[0] and recovered else (1,99))), \
+                     patch.object(h,"_run",side_effect=move),patch.object(h.time,"sleep"):
+                    if recovered:
+                        self.assertEqual(h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus),("initial",[]))
+                    else:
+                        with self.assertRaisesRegex(h.HistoryError,"history_pointer_unverified"):
+                            h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus)
+                        desktop.scroll.assert_not_called()
+                desktop.raise_active_window.assert_called_once()
+                desktop.click.assert_not_called()
 
     def test_real_desktop_lock_serializes_send_and_read(self):
         # 목적/방법: 실제 데스크톱 잠금을 다른 스레드에서 점유한 동안 수신 작업이 인증/창 열기 단계에 진입하지 못하고,
