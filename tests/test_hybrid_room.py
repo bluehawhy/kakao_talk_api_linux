@@ -3,7 +3,7 @@ import base64
 import json
 from io import BytesIO
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY,Mock, patch
 from contextlib import nullcontext
 from app.closed_room_target import Shell
 
@@ -250,9 +250,10 @@ class HybridRoomTests(unittest.TestCase):
         point=(203,156)
         with patch.object(room,"_guard_shell",return_value=tuple(bounds)), \
              patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
-             patch.object(h,"_run") as run,patch.object(h,"_pointer_path",side_effect=[(point,[42]),(point,[99])]):
+             patch.object(h,"settle_pointer",return_value=None) as settle, \
+             patch.object(h,"_pointer_path",side_effect=[(point,[42]),(point,[99])]):
             self.assertEqual(room._main_target(shell,data,target,Mock(),result=True),point)
-            run.assert_called_once_with("xdotool","mousemove","203","156",timeout=1)
+            settle.assert_called_once_with(point,42,move=ANY,observe=ANY)
             with self.assertRaisesRegex(NamedChatError,"hybrid_control_unverified"):
                 room._main_target(shell,data,target,Mock(),result=True)
         room.desktop.click.assert_not_called()
@@ -270,7 +271,7 @@ class HybridRoomTests(unittest.TestCase):
              patch.object(room,"_dual_result_point",return_value=(163,136)),patch.object(room,"_guard_shell"), \
              patch.object(room,"_guard_room"):
             self.assertEqual(room.select_open(shell,data,target,"합성방",authorize=Mock()),focus)
-        control.click.assert_called_once_with(163,136,count=2)
+        control.click_positioned.assert_called_once_with(guard=ANY,count=2)
         verify.assert_called_once_with("합성방")
 
     def test_dual_result_uses_same_x11_and_win32_point_even_if_uia_metadata_missing(self):
@@ -293,7 +294,7 @@ class HybridRoomTests(unittest.TestCase):
              patch.object(h,"settle_pointer",return_value=None),patch.object(h,"_pointer_path",return_value=(anchor,[42])):
             room._click_verified_result(shell,data,target,Mock())
         self.assertEqual(run.call_args_list[1].args[-1],"70,122,320,60,50007,150,142")
-        control.click.assert_called_once_with(*anchor,count=2)
+        control.click_positioned.assert_called_once_with(guard=ANY,count=2)
 
     def test_dual_result_rejects_wrong_win32_root_and_late_x11_ownership(self):
         # 목적/방법: 실제 점이 같더라도 Win32 PID/root 불일치 또는
@@ -344,7 +345,7 @@ class HybridRoomTests(unittest.TestCase):
              patch.object(h,"_pointer_path",return_value=(chosen,[42])):
             room._click_verified_result(shell,data,target,Mock())
         self.assertEqual(run.call_count,3)
-        room.desktop.click.assert_called_once_with(*chosen,count=2)
+        room.desktop.click_positioned.assert_called_once_with(guard=ANY,count=2)
 
     def test_strict_room_requires_exact_accessible_name_without_ocr(self):
         # 목적: 접근성 전용 경로에선 이름 미확인 행을 OCR로 보완하지 않는다.
@@ -557,10 +558,12 @@ class HybridRoomTests(unittest.TestCase):
                       "_native_shell":shell,"_native_geometry":(x,y,w,height),
                       "png":base64.b64encode(pixels.getvalue()).decode()}
                 control.screenshot_png.return_value=screen.getvalue()
+                control.click_positioned.side_effect=lambda *,guard:guard()
                 point=(x+204,y+92)
                 with patch.object(h,"_geometry",return_value=(x,y,w,height)),patch.object(h,"_run"),patch.object(h,"_pointer_path",return_value=(point,[1,42])):
                     room._click_main(shell,data,edit,Mock())
-                control.click.assert_called_once_with(*point)
+                control.click_positioned.assert_called_once_with(guard=ANY)
+                control.click.assert_not_called()
 
     def test_tab_and_search_use_current_relative_boxes_in_a_clipped_frame(self):
         # 목적/방법: 탭과 검색칸 모두 현재 UIA 박스로 계산하며, 클리핑 오프셋을 한 번만 더한다.
@@ -569,6 +572,7 @@ class HybridRoomTests(unittest.TestCase):
             ((0,0,1280,800),(0,0,1280,800),((9,88,58,50),(144,96,1040,26))),
         ):
             control=Mock()
+            control.click_positioned.side_effect=lambda *,guard:guard()
             room=h.HybridRoom(desktop=control,native=Mock())
             shell=Shell(42,9,"10","카카오톡",*geom[2:])
             tab=[4,*rects[0],50019,0,1,1,0,48]
@@ -583,11 +587,25 @@ class HybridRoomTests(unittest.TestCase):
                     point=(bounds[0]+x+w//2,bounds[1]+y+ht//2)
                     pointer.return_value=(point,[42])
                     self.assertEqual(room._click_main(shell,data,row,Mock()),point)
-                    control.click.assert_called_with(*point)
+                    control.click_positioned.assert_called_with(guard=ANY)
                 stale=[*tab];stale[1]+=1
                 with self.assertRaisesRegex(NamedChatError,"hybrid_control_unverified"):
                     room._click_main(shell,data,stale,Mock())
-                self.assertEqual(control.click.call_count,2)
+                self.assertEqual(control.click_positioned.call_count,2)
+
+    def test_main_search_does_not_replay_after_dispatch_on_geometry_error(self):
+        # 목적/방법: 탭/검색 입력이 이미 발행된 뒤 기하 검증이 깨진 경우
+        # 기존 자동 리사이즈 재시도 루프로 같은 입력을 재실행하지 않는다.
+        shell=Shell(42,9,"10","카카오톡",400,640)
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        def changed(*args,on_dispatch,**kwargs):
+            on_dispatch()
+            raise NamedChatError("hybrid_window_geometry_changed")
+        with patch.object(h,"_main_shell",return_value=shell), \
+             patch.object(room,"_prepare_search_once",side_effect=changed) as once:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_window_geometry_changed"):
+                room.prepare_search("합성방",authorize=Mock())
+        once.assert_called_once()
 
     def test_main_snapshot_move_blocks_before_pointer_or_click(self):
         # 목적: 창이 이동하면 동일한 픽셀처럼 보이더라도 낡은 절대 좌표로 동작하지 않는다.
@@ -743,8 +761,9 @@ class HybridRoomTests(unittest.TestCase):
         typed={**chats,"rows":[tab,[*edit[:-1],48|1024|16384]]}
         native.shortcut.side_effect=lambda _:actions.append("shortcut")
         control.press.side_effect=lambda key:actions.append(key)
-        def click(_,data,row,authorize):
+        def click(_,data,row,authorize,*,on_dispatch):
             self.assertIn(row,data["rows"])
+            on_dispatch()
             actions.append(row[0])
         with patch.object(room,"_observe",side_effect=[initial,chats,after,typed]), \
              patch.object(room,"_guard_shell"),patch.object(room,"_click_main",side_effect=click), \

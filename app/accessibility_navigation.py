@@ -15,7 +15,8 @@ from PIL import ImageChops
 
 from app import window_maximize
 from app.accessibility_overlay import _crop, inspect, same_frame
-from app.auto_self_room import AutoSelfRoom, Frame, _geometry
+from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, confirm_pointer, settle_pointer
+from app.ownership_probe import ClipRecovery
 from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.named_chat import NamedChatError
@@ -485,15 +486,28 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
             observe_frame("before_click",shell,geom,before,row)
         # Before any click, recheck both the main-window identity and the exact
         # same captured pixels. Authorization precedes the final read-only check.
-        authorize()
-        if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
-            raise NavigationError("navigation_window_changed")
         reference=_crop(base64.b64decode(before["png"]),[0,0,w,h])
-        current=_crop(control.screenshot_png(),before["bounds"])
-        if not same_frame(reference,current,before):
-            raise NavigationError("navigation_frame_changed")
-        if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
-            raise NavigationError("navigation_window_changed")
+        point=(px,py)
+        def check_frame():
+            authorize()
+            if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
+                raise NavigationError("navigation_window_changed")
+            if not same_frame(reference,_crop(control.screenshot_png(),before["bounds"]),before):
+                raise NavigationError("navigation_frame_changed")
+            if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
+                raise NavigationError("navigation_window_changed")
+
+        def guard_pointer():
+            check_frame()
+            if confirm_pointer(point,xid,observe=_pointer_path) is not None:
+                raise NavigationError("navigation_pointer_unverified")
+
+        def prepare_pointer():
+            check_frame()
+            reason=settle_pointer(point,xid,move=_run,observe=_pointer_path)
+            if reason=="owner":
+                ClipRecovery().attempt(xid,point,check_frame)
+            guard_pointer()
         if action=="query_self":
             name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
             if not NativeSearch.unicode_keys(name):
@@ -508,24 +522,23 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                 empty_verified=True
             if not empty_verified:
                 raise NavigationError("search_empty_unverified")
-            authorize()
-            if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
-                raise NavigationError("navigation_window_changed")
-            if not same_frame(current,_crop(control.screenshot_png(),before["bounds"]),before):
-                raise NavigationError("navigation_frame_changed")
+            prepare_pointer()
             native=NativeSearch()
             native.desktop=control
             print("KAKAO_UIA_NAVIGATION dispatch query_self",flush=True)
             try:
-                native.enter_query(shell,(px,py),name,force_clipboard=True)
+                native.enter_query(shell,point,name,force_clipboard=True,pointer_guard=guard_pointer)
             except DesktopError:
                 return {"state":"navigation_unconfirmed","action":action}
             return {"state":"query_verified","action":action}
-        if dispatch_started is not None:
-            dispatch_started()
-        print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
+        prepare_pointer()
+        def before_dispatch():
+            guard_pointer()
+            if dispatch_started is not None:
+                dispatch_started()
+            print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
         try:
-            control.click(px,py)
+            control.click_positioned(guard=before_dispatch)
         except DesktopError:
             return {"state":"navigation_unconfirmed","action":action}
         # Never repeat a click if the result cannot be verified.

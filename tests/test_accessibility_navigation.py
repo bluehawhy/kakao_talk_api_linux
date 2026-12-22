@@ -3,7 +3,7 @@ import base64
 from contextlib import nullcontext
 from io import BytesIO
 import unittest
-from unittest.mock import Mock,patch
+from unittest.mock import ANY,Mock,patch
 from PIL import Image
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -26,6 +26,9 @@ class NavigationTests(unittest.TestCase):
         self.before={"bounds":[0,0,400,640],"total":58,"rows":[self.tab],"png":base64.b64encode(png()).decode()}
         self.after={**self.before,"rows":[self.tab,self.header]}
         self.control=Mock()
+        self.control.click_positioned.side_effect=lambda *,guard:guard()
+        self.settle=self.enterContext(patch.object(nav,"settle_pointer",return_value=None))
+        self.confirm=self.enterContext(patch.object(nav,"confirm_pointer",return_value=None))
         self.control.screenshot_png.return_value=png()
         self.enterContext(patch.object(nav,"desktop_transaction",return_value=nullcontext()))
         self.enterContext(patch.object(nav,"_run",return_value=b"10"))
@@ -40,7 +43,9 @@ class NavigationTests(unittest.TestCase):
         with patch.object(nav,"inspect",side_effect=[self.before,self.after]):
             result=nav.navigate("chat_tab",Mock(),self.control)
         self.assertEqual(result["state"],"navigation_verified")
-        self.control.click.assert_called_once_with(34,110)
+        self.control.click_positioned.assert_called_once_with(guard=ANY)
+        self.settle.assert_called_once_with((34,110),10,move=ANY,observe=ANY)
+        self.control.click.assert_not_called()
         self.control.press.assert_not_called()
 
     def test_unconfirmed_after_click_never_repeats(self):
@@ -48,8 +53,38 @@ class NavigationTests(unittest.TestCase):
         with patch.object(nav,"inspect",side_effect=[self.before,self.before]):
             result=nav.navigate("chat_tab",Mock(),self.control)
         self.assertEqual(result["state"],"navigation_unconfirmed")
-        self.control.click.assert_called_once()
+        self.control.click_positioned.assert_called_once()
         self.control.press.assert_not_called()
+
+    def test_clip_recovery_rechecks_pointer_and_frame_before_click(self):
+        # 목적/방법: 복구가 성공해도 포인터 재검증에서 가려지면 클릭/완료 콜백이 없다.
+        self.settle.return_value="owner"
+        self.confirm.return_value="owner"
+        mark=Mock()
+        with patch.object(nav,"inspect",return_value=self.before), \
+             patch("app.ownership_probe.release_matching_clip",return_value=True) as recover:
+            with self.assertRaisesRegex(DesktopError,"navigation_pointer_unverified"):
+                nav.navigate("chat_tab",Mock(),self.control,dispatch_started=mark)
+        recover.assert_called_once()
+        self.control.click_positioned.assert_not_called()
+        mark.assert_not_called()
+
+    def test_final_transport_guard_rejects_a_late_pointer_change(self):
+        # 목적/방법: 이동/복구 완료 직후 경로가 맞아도 실제 전송 직전
+        # 다른 창으로 바뀌면 클릭 신호와 dispatch 콜백을 발행하지 않는다.
+        self.confirm.side_effect=[None,"owner"]
+        mark=Mock()
+        dispatched=Mock()
+        def transport(*,guard):
+            guard()
+            dispatched()
+        self.control.click_positioned.side_effect=transport
+        with patch.object(nav,"inspect",return_value=self.before):
+            result=nav.navigate("chat_tab",Mock(),self.control,dispatch_started=mark)
+        self.assertEqual(result["state"],"navigation_unconfirmed")
+        self.control.click_positioned.assert_called_once()
+        dispatched.assert_not_called()
+        mark.assert_not_called()
 
     def test_ambiguous_or_foreign_hit_rejected(self):
         # 목적/방법: 동명이거나 Win32 소유 창 증거가 없으면 입력 금지.
@@ -75,7 +110,7 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(result["state"],"navigation_verified")
         room.return_value.repaint.assert_not_called()
         self.maximize.assert_not_called()
-        self.control.click.assert_called_once()
+        self.control.click_positioned.assert_called_once()
 
     def test_stale_render_after_maximize_stops_without_search_or_repeat(self):
         # 목적/방법: 갱신 후에도 UIA와 화면 불일치하면 후속 입력을 하지 않는다.
@@ -126,7 +161,7 @@ class NavigationTests(unittest.TestCase):
         with patch.dict("os.environ",{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":name}),patch.object(nav,"inspect",return_value=data),patch.object(nav,"visually_empty_search",return_value=True),patch.object(nav.NativeSearch,"enter_query") as enter:
             result=nav.navigate("query_self",Mock(),self.control)
         self.assertEqual(result["state"],"query_verified")
-        enter.assert_called_once_with(self.shell,(185,92),name,force_clipboard=True)
+        enter.assert_called_once_with(self.shell,(185,92),name,force_clipboard=True,pointer_guard=ANY)
         self.control.press.assert_not_called()
 
     def test_empty_value_guard_never_overrides_nonempty_edit(self):

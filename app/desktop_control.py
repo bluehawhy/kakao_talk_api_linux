@@ -406,6 +406,14 @@ class DesktopControl:
             except DesktopError as exc:
                 raise DesktopError(f"mouse input at ({x}, {y}) failed: {exc}") from exc
 
+    def click_positioned(self, *, guard, count: int = 1) -> None:
+        """Dispatch one guarded gesture at the already-settled pointer."""
+        if type(count) is not int or count not in (1, 2):
+            raise ValueError("count must be 1 or 2")
+        with desktop_transaction():
+            guard()
+            _run("xdotool", "click", "--repeat", str(count), "--delay", "100", "1")
+
     def click_named_button(
         self,
         *,

@@ -2217,12 +2217,16 @@
               const result=await api("/v1/desktop/chat-history/"+encodeURIComponent(payload.request_id));
               if(attempt!==version)return;
               if(result.state==="running"){await delay(1000);continue;}
+              const readError={
+                history_blue_render_unverified:"창을 복원한 뒤에도 말풍선이 표시됐는지 확인하지 못했어요. 저장하지 않았어요.",
+                history_pointer_unverified:"말풍선 영역을 확인하지 못했어요. 팝업이 화면을 가리고 있는지 확인해 주세요.",
+                history_region_unverified:"말풍선 영역을 확인하지 못했어요. 팝업이 화면을 가리고 있는지 확인해 주세요.",
+                history_region_changed:"확인 중 말풍선 화면이 바뀌어 읽기를 중단했어요. 이번 요청에서 저장한 메시지는 없어요.",
+                history_scroll_unconfirmed:"스크롤이 끝났는지 확인되지 않아 다시 실행하지 않았어요. 이번 요청에서 저장한 메시지는 없어요."
+              };
               line.textContent=result.state==="complete"?"말풍선 읽기 완료 · 새로 저장 "+(result.saved||0)+"개":
-                (result.reason==="history_blue_render_unverified"?
-                  "창을 복원한 뒤에도 말풍선이 표시됐는지 확인하지 못했어요. 저장하지 않았어요.":
-                (["history_pointer_unverified","history_region_unverified"].includes(result.reason)?
-                  "말풍선 영역을 확인하지 못했어요. 팝업이 화면을 가리고 있는지 확인해 주세요.":
-                  "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+")."));
+                (Object.hasOwn(readError,result.reason)?readError[result.reason]:
+                  "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").");
               window.dispatchEvent(new Event("kakao-chat-window-changed"));
               return;
             }

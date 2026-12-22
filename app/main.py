@@ -1759,7 +1759,7 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (DesktopError, ValueError, OSError) as exc:
-        allowed={"chat_view_unverified","navigation_target_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid"}
+        allowed={"chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid"}
         code=str(exc) if str(exc) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)

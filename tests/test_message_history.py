@@ -180,6 +180,7 @@ class ReaderTests(unittest.TestCase):
     def test_history_all_wheel_targets_unowned_never_scrolls_or_decodes(self):
         # 목적/방법: 모든 지점이 다른 창에 속하면 실제 Reader 경로에서
         # 휠과 본문 판독을 차단한다. 로그에는 소유 실패 횟수만 남긴다.
+        self.enterContext(patch("app.ownership_probe.release_matching_clip",return_value=False))
         desktop=Mock()
         desktop.raise_active_window.return_value=False
         hybrid=Mock(desktop=desktop)
@@ -210,6 +211,7 @@ class ReaderTests(unittest.TestCase):
     def test_covered_history_raises_only_same_window_and_rechecks_pointer(self):
         # 목적/방법: 첫 스크롤 전 포인터 경로가 다른 창이면 정확한 활성 창만 앞으로
         # 가져오고, 다시 확인되기 전에는 절대로 휠을 전달하지 않는다.
+        self.enterContext(patch("app.ownership_probe.release_matching_clip",return_value=False))
         for recovered in (True, False):
             with self.subTest(recovered=recovered):
                 desktop=Mock()
@@ -252,6 +254,7 @@ class ReaderTests(unittest.TestCase):
     def test_wheel_unowned_resize_reacquires_same_room_before_first_scroll(self):
         # 목적/방법: 9점과 창 올리기가 모두 실패하면 같은 창의 크기만 한 번 변경.
         # 새 크기에서 캡처, 포인터 검증이 통과하기 전엔 스크롤하지 않는다.
+        self.enterContext(patch("app.ownership_probe.release_matching_clip",return_value=False))
         desktop=Mock()
         desktop.raise_active_window.return_value=True
         hybrid=Mock(desktop=desktop)
@@ -434,7 +437,9 @@ class ReaderTests(unittest.TestCase):
                     return {"mode":"normal","state":"changed"}
                 hybrid._snapshot_room.side_effect=snapshot
                 hybrid.desktop.screenshot_png.side_effect=screenshot
-                with patch.object(h,"_geometry",side_effect=geometry),patch.object(h,"_position_history_wheel"), \
+                with patch.object(h,"_geometry",side_effect=geometry), \
+                     patch.object(h,"_position_history_wheel",return_value=(100,150)), \
+                     patch.object(h,"_pointer_path",return_value=((100,150),(1,42))), \
                      patch.object(h.time,"sleep"),patch.object(h.window_maximize,"display_mode",side_effect=display) as size, \
                      patch.object(h,"decode_received") as decode:
                     reader=h.Reader(hybrid)
@@ -447,6 +452,74 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual(size.call_count,2)
                 decode.assert_not_called()
                 hybrid.desktop.press.assert_not_called()
+
+    def test_history_partial_wheel_failure_is_not_replayed(self):
+        # 목적/방법: 스크롤 프로세스 실패가 부분 입력을 뜻할 수 있으므로
+        # 두 번째 스크롤, 리사이즈, 저장 준비를 하지 않는다.
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="본인")
+        hybrid=Mock()
+        geo=(0,0,400,640)
+        hybrid._snapshot_room.return_value=({"bounds":geo,"native_geometry":geo,"rows":[]},
+                                               [3,0,532,400,95,50004,1,1,0,0,48],None)
+        out=BytesIO()
+        img=Image.new("RGB",geo[2:],"#b5c8da")
+        ImageDraw.Draw(img).rounded_rectangle((270,190,382,232),radius=6,fill="#ffeb37")
+        img.save(out,format="PNG")
+        hybrid.desktop.screenshot_png.return_value=out.getvalue()
+        hybrid.desktop.scroll.side_effect=h.DesktopError("wheel timeout")
+        with patch.object(h,"_geometry",return_value=geo), \
+             patch.object(h,"_position_history_wheel",return_value=(100,150)), \
+             patch.object(h,"_pointer_path",return_value=((100,150),(1,42))), \
+             patch.object(h.window_maximize,"alternate_verified_mode") as resize:
+            with self.assertRaisesRegex(h.HistoryError,"history_scroll_unconfirmed"):
+                h.Reader(hybrid).scan(focus.title,[],[],lambda:None,None,focus=focus)
+        hybrid.desktop.scroll.assert_called_once_with("down",steps=8)
+        hybrid.desktop.raise_active_window.assert_not_called()
+        resize.assert_not_called()
+
+    def test_history_uses_room_clip_only_before_exact_wheel_point(self):
+        # 목적/방법: 현재 방 이름으로만 복구 요청하고, 같은 좌표와 실제 방 XID
+        # 아래의 포인터 경로를 다시 확인한 뒤 스크롤 지점을 넘긴다.
+        point=(200,299)
+        recovery=h.ClipRecovery(room_title="본인")
+        guarded=Mock()
+        with patch.object(h,"_pointer_path",side_effect=[(point,(1,9)),(point,(1,42)),(point,(1,42))]), \
+             patch("app.ownership_probe.release_matching_clip",return_value=True) as release:
+            self.assertEqual(h._position_history_wheel((2,83,398,515),42,guarded,recovery=recovery),point)
+        release.assert_called_once_with(42,point,guarded,room_title="본인")
+
+
+    def test_history_rejects_new_frame_before_clip_recovery_or_scroll(self):
+        # 목적/방법: 포커스와 좌표가 같더라도 처음 캡처 직후 다른 화면이
+        # 그려지면 클립 해제도 휠도 실행하지 않는다.
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="본인")
+        hybrid=Mock()
+        geo=(0,0,400,640)
+        hybrid._snapshot_room.return_value=({"bounds":geo,"native_geometry":geo,"rows":[]},
+                                               [3,0,532,400,95,50004,1,1,0,0,48],None)
+        def painted(changed):
+            out=BytesIO()
+            img=Image.new("RGB",geo[2:],"#b5c8da")
+            draw=ImageDraw.Draw(img)
+            draw.rectangle((0,532,400,640),fill="white")
+            if changed:
+                draw.rectangle((88,110,242,270),fill="black")
+            img.save(out,format="PNG")
+            return out.getvalue()
+        hybrid.desktop.screenshot_png.side_effect=[painted(False),painted(True)]
+        point=(200,305)
+        def clip(xid,target,guard,*,room_title):
+            guard()
+            self.fail("검증되지 않은 화면에서 해제를 요청함")
+        with patch.object(h,"_geometry",return_value=geo), \
+             patch.object(h,"_pointer_path",return_value=(point,(1,9))), \
+             patch.object(h,"_run"),patch("app.ownership_probe.release_matching_clip",side_effect=clip), \
+             patch.object(h.window_maximize,"alternate_verified_mode") as resize:
+            with self.assertRaisesRegex(h.HistoryError,"history_region_changed"):
+                h.Reader(hybrid).scan(focus.title,[],[],Mock(),None,focus=focus)
+        hybrid.desktop.scroll.assert_not_called()
+        resize.assert_not_called()
+
 
 class ArchiveTests(unittest.TestCase):
     def setUp(self):

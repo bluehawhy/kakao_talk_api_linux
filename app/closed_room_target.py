@@ -166,9 +166,13 @@ class NativeSearch:
             0x3131 <= ord(ch) <= 0x318E or 0xAC00 <= ord(ch) <= 0xD7A3
             for ch in name))
 
-    def enter_query(self, shell: Shell, point, name: str, *, force_clipboard=False):
+    def enter_query(self, shell: Shell, point, name: str, *, force_clipboard=False,
+                    pointer_guard=None):
         self.guard(shell)
-        self.desktop.click(*point)
+        if pointer_guard is None:
+            self.desktop.click(*point)
+        else:
+            self.desktop.click_positioned(guard=pointer_guard)
         self.guard(shell)
         direct = self.unicode_keys(name) and not force_clipboard
         if direct:

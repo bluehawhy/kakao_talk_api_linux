@@ -62,3 +62,21 @@ test("blue render still unavailable explicitly says nothing was saved",async()=>
   assert.match(f.node("status").textContent,/창을 복원한 뒤에도.*저장하지 않았어요/);
   assert.deepEqual(f.events,["kakao-chat-window-changed"]);
 });
+
+test("changed region and ambiguous wheel failures explain why nothing was saved",async()=>{
+  // 목적/방법: 실제 말풍선 읽기 완료 확인에서만 오류를 표시하고 새 읽기를 재호출하지 않는다.
+  const reasons={
+    history_region_changed:/말풍선 화면이 바뀌어.*이번 요청에서 저장한 메시지는 없어요/,
+    history_scroll_unconfirmed:/스크롤이 끝났는지 확인되지 않아 다시 실행하지 않았어요.*이번 요청에서 저장한 메시지는 없어요/
+  };
+  for(const [reason,message] of Object.entries(reasons)){
+    let reads=0;
+    const f=fixture((p,b)=>{
+      if(b?.action==="read"){reads++;return {state:"running"};}
+      return {state:"blocked",reason};
+    });
+    f.session("token");await f.node("read").fire("click");
+    assert.match(f.node("status").textContent,message);
+    assert.equal(reads,1);
+  }
+});

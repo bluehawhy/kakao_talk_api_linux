@@ -25,6 +25,7 @@ from fastapi import HTTPException
 from app import chat_ocr, window_maximize
 from app.accessibility_overlay import _crop
 from app.auto_self_room import _geometry, _pointer_path
+from app.ownership_probe import ClipRecovery
 from app.closed_room_target import Shell
 from app.desktop_control import DesktopCommandError, DesktopError, DesktopLockTimeout, desktop_transaction, _run
 from app.hybrid_room import HybridRoom
@@ -435,7 +436,7 @@ def visual_history_region(geometry,first,second):
     return x+2,y+top,x+w-2,y+edges[0]-5
 
 
-def _position_history_wheel(rect, room_window, guard):
+def _position_history_wheel(rect, room_window, guard, *, recovery=None, clip_guard=None):
     """Settle the pointer at an exact, verified X11 room point before scrolling."""
     left,top,right,bottom=rect
     # Search a 3×3 grid: a popup or another window can cover an entire
@@ -462,6 +463,13 @@ def _position_history_wheel(rect, room_window, guard):
         if actual!=point:
             failures["position"]+=1
             continue
+        if room_window not in path and recovery is not None and not recovery.attempted:
+            recovery.attempt(room_window,point,clip_guard or guard)
+            guard()
+            actual,path=_pointer_path()
+            if actual!=point:
+                failures["position"]+=1
+                continue
         if room_window not in path:
             failures["owner"]+=1
             rejected_paths.add(tuple(path))
@@ -480,7 +488,7 @@ def _position_history_wheel(rect, room_window, guard):
         if i:
             print("KAKAO_HISTORY wheel pointer_verified",i+1,len(points),
                   "position_rejected",failures["position"],"owner_rejected",failures["owner"],flush=True)
-        return
+        return point
     print("KAKAO_HISTORY wheel pointer_unverified",len(points),
           "position_rejected",failures["position"],"owner_rejected",failures["owner"],flush=True)
     if rejected_paths:
@@ -496,7 +504,8 @@ class Reader:
         self.hybrid=hybrid or HybridRoom()
         self.desktop=self.hybrid.desktop
 
-    def scan(self,room,tail,known,authorize,deadline,*,focus=None,_blue_restored=False,_wheel_resized=False):
+    def scan(self,room,tail,known,authorize,deadline,*,focus=None,_blue_restored=False,
+             _wheel_resized=False,_clip_recovery=None):
         # A send commonly needs 10–20 seconds. Wait for its exact desktop
         # transaction to finish; never race it or retry an executed read.
         with desktop_transaction(timeout=DESKTOP_WAIT_SECONDS):
@@ -568,13 +577,28 @@ class Reader:
             # only the verified foreground room. Retry geometry and pointer
             # checks before any scroll; never replay an executed scroll.
             wheel_recovery_used=False
-            wheel_sent=False
+            wheel_started=False
+            clip_recovery=_clip_recovery or ClipRecovery(room_title=focus.title)
+            def clip_frame_guard():
+                guard()
+                frame=_crop(self.desktop.screenshot_png(),(x,y,w,h))
+                from app.window_render import room_surface_state
+                # A changed room frame may be new content, a popup or Wine
+                # repainting. Recovery cannot re-use the stale wheel target.
+                current=frame.crop((rect[0]-x,rect[1]-y,rect[2]-x,rect[3]-y))
+                if room_surface_state(frame)!="rendered" or not same(current,page):
+                    raise HistoryError("history_region_changed")
+                guard()
+
             def scroll(direction,steps):
-                nonlocal wheel_recovery_used,wheel_sent
+                nonlocal wheel_recovery_used,wheel_started
                 try:
-                    _position_history_wheel(rect,focus.window,guard)
+                    use_clip=None if wheel_started or _blue_restored else clip_recovery
+                    point=_position_history_wheel(rect,focus.window,guard,
+                                                  recovery=use_clip,clip_guard=clip_frame_guard)
                 except HistoryError as exc:
-                    if exc.code!="history_pointer_unverified" or wheel_recovery_used or wheel_sent:
+                    if (exc.code!="history_pointer_unverified" or wheel_recovery_used or
+                            wheel_started or _blue_restored):
                         raise
                     wheel_recovery_used=True
                     guard()
@@ -583,9 +607,21 @@ class Reader:
                     print("KAKAO_HISTORY window_raise_retry",flush=True)
                     time.sleep(.15)
                     guard()
-                    _position_history_wheel(rect,focus.window,guard)
-                self.desktop.scroll(direction,steps=steps)
-                wheel_sent=True
+                    point=_position_history_wheel(rect,focus.window,guard)
+                if not wheel_started and clip_recovery.recovered:
+                    clip_frame_guard()
+                else:
+                    guard()
+                actual,path=_pointer_path()
+                if actual!=point or focus.window not in path:
+                    raise HistoryError("history_pointer_unverified")
+                # A repeated wheel command may fail after its first event.
+                # Once dispatched, do not retry, reflow, or save partial data.
+                wheel_started=True
+                try:
+                    self.desktop.scroll(direction,steps=steps)
+                except DesktopError as exc:
+                    raise HistoryError("history_scroll_unconfirmed") from exc
                 time.sleep(.25)
                 return capture()
             def same(a,b):
@@ -599,7 +635,7 @@ class Reader:
                 except HistoryError as exc:
                     # Once a wheel was dispatched, do not replay a scan after
                     # reflow: its scroll endpoint and old anchor are uncertain.
-                    if exc.code!="history_pointer_unverified" or wheel_sent or _wheel_resized:
+                    if exc.code!="history_pointer_unverified" or wheel_started or _wheel_resized or _blue_restored:
                         raise
                     guard()
                     target=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
@@ -609,7 +645,7 @@ class Reader:
                     print("KAKAO_HISTORY wheel_resize_retry",flush=True)
                     time.sleep(.30)
                     return self.scan(room,tail,known,authorize,deadline,focus=focus,
-                                     _blue_restored=_blue_restored,_wheel_resized=True)
+                                     _blue_restored=_blue_restored,_wheel_resized=True,_clip_recovery=clip_recovery)
                 steady=steady+1 if same(page,next_page) else 0
                 page=next_page
                 if steady>=2: break
@@ -628,7 +664,8 @@ class Reader:
                 # Nothing was decoded or stored. Reacquire region and scroll
                 # evidence under the same lock, using the original deadline.
                 time.sleep(.30)
-                return self.scan(room,tail,known,authorize,deadline,focus=focus,_blue_restored=True,_wheel_resized=_wheel_resized)
+                return self.scan(room,tail,known,authorize,deadline,focus=focus,_blue_restored=True,
+                                 _wheel_resized=_wheel_resized,_clip_recovery=clip_recovery)
             if _blue_restored:
                 print("KAKAO_HISTORY blue_restore_bubbles_verified",flush=True)
             all_items=prior

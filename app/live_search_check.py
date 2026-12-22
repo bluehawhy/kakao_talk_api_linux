@@ -15,6 +15,7 @@ from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
 from app.internal_draft import temporary_clipboard
+from app.ownership_probe import ClipRecovery
 from app.named_chat import NamedChatError
 
 
@@ -179,14 +180,15 @@ class LiveSearchCheck:
                 not (gx<=x+rx<x+rx+rw<=gx+gw and gy<=y+ry<y+ry+rh<=gy+gh)):
             raise LiveSearchError("control_rectangle_unverified")
         point=(x+rx+rw//2,y+ry+rh//2)
+        def frame_guard():
+            self._guard(shell,geometry,authorize)
+            if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+                raise LiveSearchError("control_frame_changed")
+            self._guard(shell,geometry,authorize)
         reason=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
-        if reason:
-            error=LiveSearchError("control_pointer_unverified")
-            error.pointer=reason
-            raise error
-        if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
-            raise LiveSearchError("control_frame_changed")
-        self._guard(shell,geometry,authorize)
+        if reason=="owner":
+            ClipRecovery().attempt(shell.id,point,frame_guard)
+        frame_guard()
         reason=confirm_pointer(point,shell.id,observe=_pointer_path)
         if reason:
             error=LiveSearchError("control_pointer_unverified")
@@ -366,7 +368,8 @@ class LiveSearchCheck:
             return {"state":"tab_verified","before":"friends","after":"chats",
                     "tab_ticket":self._tab_receipt(session,fresh,actual),**trace}
         except (ValueError,DesktopError,OSError) as exc:
-            reason=exc.reason if isinstance(exc,LiveSearchError) else "chat_tab_readback_failed"
+            reason=(exc.reason if isinstance(exc,LiveSearchError) else str(exc)
+                    if str(exc)=="navigation_pointer_unverified" else "chat_tab_readback_failed")
             error=LiveSearchError(reason,attempted or getattr(exc,"attempted",False))
             error.tab_trace=trace
             raise error from exc
@@ -397,7 +400,8 @@ class LiveSearchCheck:
                     try:
                         self._click(shell,geo,before,edits[0],authorize)
                     except LiveSearchError as exc:
-                        if exc.reason!="control_pointer_unverified" or exc.attempted:
+                        if (exc.reason!="control_pointer_unverified" or exc.attempted or
+                                getattr(exc,"pointer",None)=="owner"):
                             raise
                         focus_method="native_edit_focus"
                         self._native_control(shell,geo,before,edits[0],authorize)
@@ -419,7 +423,8 @@ class LiveSearchCheck:
                         try:
                             self._click(shell,geo,before,button,authorize)
                         except LiveSearchError as exc:
-                            if exc.reason!="control_pointer_unverified" or exc.attempted:
+                            if (exc.reason!="control_pointer_unverified" or exc.attempted or
+                                    getattr(exc,"pointer",None)=="owner"):
                                 raise
                             steps.append("magnifier_pointer_refused_preclick")
                             button=None

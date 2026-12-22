@@ -2,7 +2,7 @@
 import base64
 from io import BytesIO
 from unittest import TestCase
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -46,6 +46,7 @@ def frame(*,kind="chats",field=None,caret=False,results=(),ink=None):
 class LiveSearchTests(TestCase):
     def setUp(self):
         self.desktop=Mock()
+        self.desktop.click_positioned.side_effect=lambda *,guard:guard()
         self.worker=checks.LiveSearchCheck(self.desktop)
         self.enterContext(patch.object(self.worker.native,"guard"))
         self.native_write=self.enterContext(patch.object(self.worker.hybrid,"_native_replace_search",return_value=None))
@@ -60,6 +61,8 @@ class LiveSearchTests(TestCase):
         self.enterContext(patch.object(checks.nav,"main_render_missing",side_effect=lambda f:f["_test_kind"]=="blank"))
         self.enterContext(patch.object(checks,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks,"confirm_pointer",return_value=None))
+        self.enterContext(patch.object(checks.nav,"confirm_pointer",return_value=None))
+        self.enterContext(patch.object(checks.nav,"settle_pointer",return_value=None))
         self.enterContext(patch.object(checks.time,"sleep"))
         self.enterContext(patch.object(self.worker,"_view",side_effect=lambda f:f["_test_kind"]))
         self.enterContext(patch.object(checks,"temporary_clipboard"))
@@ -97,7 +100,7 @@ class LiveSearchTests(TestCase):
         tab=self.post("tab").json()
         self.assertEqual(tab["state"],"tab_verified")
         self.assertEqual((tab["before"],tab["after"]),("friends","chats"))
-        self.desktop.click.assert_called_once_with(34,110)
+        self.desktop.click_positioned.assert_called_once_with(guard=ANY)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.desktop.press.assert_not_called()
         query=self.query(tab["tab_ticket"]).json()
@@ -122,7 +125,7 @@ class LiveSearchTests(TestCase):
         self.assertEqual(r.json()["transport"],"shared_tab_navigation")
         self.assertEqual(r.json()["navigation_receipt"],"navigation_verified")
         move.assert_not_called()
-        self.desktop.click.assert_called_once_with(34,110)
+        self.desktop.click_positioned.assert_called_once_with(guard=ANY)
         self.desktop.press.assert_not_called()
 
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
@@ -134,7 +137,7 @@ class LiveSearchTests(TestCase):
         self.assertEqual(r.json()["detail"]["code"],"friends_view_not_observed_before_tab")
         self.assertTrue(r.json()["detail"]["action_attempted"])
         self.assertNotIn("tab_ticket",r.json())
-        self.desktop.click.assert_called_once_with(34,110)
+        self.desktop.click_positioned.assert_called_once_with(guard=ANY)
         self.desktop.press.assert_not_called()
 
     def test_stage1_resize_between_native_before_and_after_cannot_claim_same_view(self):
@@ -166,7 +169,7 @@ class LiveSearchTests(TestCase):
         self.assertTrue(detail["action_attempted"])
         self.assertEqual(detail["tab_trace"]["transport"],"shared_tab_navigation")
         self.assertEqual(detail["tab_trace"]["readbacks"],["friends"])
-        self.desktop.click.assert_called_once_with(34,110)
+        self.desktop.click_positioned.assert_called_once_with(guard=ANY)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.desktop.press.assert_not_called()
 
@@ -186,7 +189,7 @@ class LiveSearchTests(TestCase):
             events.append("resize")
             self.current[:]=[bigger,geo]
             return {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[400,660]}}
-        self.desktop.click.side_effect=lambda *_:events.append("click")
+        self.desktop.click_positioned.side_effect=lambda *,guard:(guard(),events.append("click"))
         with patch.object(checks.window_maximize,"display_mode",side_effect=resize) as recovery:
             prepared=self.post("tab").json()
             self.assertEqual(prepared["state"],"repaint_ready")
@@ -270,9 +273,11 @@ class LiveSearchTests(TestCase):
         blank=frame()
         btn=[13,310,32,32,32,50000,0,1,2,0,48]
         blank["rows"].append(btn)
+        self.desktop.screenshot_png.return_value=base64.b64decode(blank["png"])
         self.native_write.return_value=True
         with patch.object(checks.nav,"_visual_search",return_value=True), \
-             patch.object(checks,"settle_pointer",return_value="owner"):
+             patch.object(checks,"settle_pointer",return_value="position"), \
+             patch.object(checks,"confirm_pointer",return_value="position"):
             r=self.query(tab,frames=[blank,self.empty,self.empty,self.exact,self.exact])
         self.assertEqual(r.json().get("state"),"query_verified",r.json())
         self.assertIn("magnifier_pointer_refused_preclick",r.json()["query_steps"])
@@ -398,17 +403,34 @@ class LiveSearchTests(TestCase):
         self.desktop.press.assert_not_called()
 
     def test_native_focus_only_when_x_pointer_rejected_before_click(self):
-        # 목적/방법: X11 소유 확인 실패 후 Wine의 동일 Edit만 겨냥하고, 실제 커서 검증 뒤 붙여넣는다.
+        # 목적/방법: 이동 미확정(다른 창 소유는 아님)에서 동일한 네이티브 Edit만 확인한다.
         tab=self.begin()
         no_caret=frame(field=EDIT)
         self.desktop.screenshot_png.return_value=base64.b64decode(no_caret["png"])
-        with patch.object(checks,"settle_pointer",return_value="owner"):
+        with patch.object(checks,"settle_pointer",return_value="position"), \
+             patch.object(checks,"confirm_pointer",return_value="position"):
             r=self.query(tab,frames=[no_caret,self.empty,self.empty,self.empty,self.empty,self.empty,self.exact,self.exact])
         self.assertEqual(r.json()["focus"],"native_edit_focus")
         self.assertIn(call("wine","/opt/kakao/kakao-accessibility.exe","focus_main_search","가","122,83,286,102",timeout=8),
                       self.commands.call_args_list)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.assertEqual(self.desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+
+    def test_foreign_search_owner_does_not_bypass_with_native_or_keys(self):
+        # 목적/방법: 정체를 증명 못한 오버레이는 클릭/네이티브 입력·붙여넣기 어느 것도 허용하지 않는다.
+        tab=self.begin()
+        no_caret=frame(field=EDIT)
+        self.desktop.screenshot_png.return_value=base64.b64decode(no_caret["png"])
+        with patch.object(checks,"settle_pointer",return_value="owner"), \
+             patch.object(checks,"confirm_pointer",return_value="owner"), \
+             patch("app.ownership_probe.release_matching_clip",return_value=False) as release, \
+             patch.object(self.worker,"_native_control") as native_focus:
+            r=self.query(tab,frames=[no_caret])
+        self.assertEqual(r.json()["detail"]["code"],"control_pointer_unverified")
+        self.assertFalse(r.json()["detail"]["action_attempted"])
+        self.desktop.press.assert_not_called()
+        native_focus.assert_not_called()
+        release.assert_called_once()
 
     def test_successful_tool_call_is_not_value_proof_and_no_request_replay(self):
         # 목적/방법: 붙여넣기 후 UIA 불일치면 티켓을 발급하지 않고 같은 요청 ID는 다시 실행하지 않는다.

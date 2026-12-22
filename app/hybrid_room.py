@@ -454,20 +454,45 @@ class HybridRoom:
         point=(x+a+dx,y+b+dy)
         # An absolute point can become stale between the screenshot and input.
         # Recheck geometry and actual pointer ancestry before any click.
-        _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
-        actual,path=_pointer_path()
-        self._guard_shell(shell,data)
-        if actual!=point or shell.id not in path:
-            print("KAKAO_HYBRID geometry_rejected pointer_owner",
-                  "role",row[5],"expected_point",point,"actual_point",actual,
-                  "owner_present",shell.id in path,flush=True)
-            _reject("hybrid_control_unverified")
+        from app.ownership_probe import ClipRecovery
+        reason=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
+        if reason=="owner":
+            ClipRecovery().attempt(shell.id,point,
+                                   lambda:self._guard_click_frame(shell,data,authorize))
+        self._guard_click_frame(shell,data,authorize,point)
         return point
 
-    def _click_main(self,shell,data,row,authorize):
-        point=self._main_target(shell,data,row,authorize)
-        self.desktop.click(*point)
+    def _guard_click_frame(self,shell,data,authorize,point=None):
+        authorize()
         self._guard_shell(shell,data)
+        if not same_frame(_image(data),_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+            _reject("hybrid_frame_changed")
+        self._guard_shell(shell,data)
+        if point is not None:
+            reason=confirm_pointer(point,shell.id,observe=_pointer_path)
+            if reason is not None:
+                print("KAKAO_HYBRID geometry_rejected pointer_owner",
+                      "expected_point",point,"reason",reason,flush=True)
+                _reject("hybrid_control_unverified")
+
+    def _click_main(self,shell,data,row,authorize,*,on_dispatch=None):
+        point=self._main_target(shell,data,row,authorize)
+        dispatched=False
+        def before_dispatch():
+            nonlocal dispatched
+            self._guard_click_frame(shell,data,authorize,point)
+            dispatched=True
+            if on_dispatch is not None:
+                on_dispatch()
+        try:
+            self.desktop.click_positioned(guard=before_dispatch)
+            self._guard_shell(shell,data)
+        except (NamedChatError,DesktopError):
+            # The outer search retries some geometry errors, but not after
+            # the click may already have been delivered.
+            if dispatched:
+                _reject("hybrid_click_unconfirmed")
+            raise
         return point
 
     def prepare_search(self,name,*,authorize,strict=False,before_search=None,require_exact_query=False,
@@ -485,13 +510,17 @@ class HybridRoom:
                 if not self._same_client(shell,verified):
                     _reject("task_window_changed")
                 shell=verified
+        interaction_started=False
+        def mark_dispatch():
+            nonlocal interaction_started
+            interaction_started=True
         for attempt in range(2):
             try:
                 return self._prepare_search_once(shell,name,authorize=authorize,strict=strict,
                                                  require_exact_query=require_exact_query,
-                                                 recover_query_paint=recover_query_paint)
+                                                 recover_query_paint=recover_query_paint,on_dispatch=mark_dispatch)
             except (NamedChatError,DesktopError) as exc:
-                if attempt:
+                if attempt or interaction_started:
                     raise
                 reason=getattr(exc,"code",str(exc))
                 if reason not in {"hybrid_window_geometry_changed","search_client_changed",
@@ -666,7 +695,7 @@ class HybridRoom:
             _reject("search_text_unverified")
 
     def _prepare_search_once(self,shell,name,*,authorize,strict=False,require_exact_query=False,
-                             recover_query_paint=False):
+                             recover_query_paint=False,on_dispatch=lambda:None):
         tab_trace=[]
 
         def log_tab_failure(reason):
@@ -741,7 +770,7 @@ class HybridRoom:
                 headings_before=bool(nav._heading_candidates(data))
                 nav.record_chat_tab(tab_trace,"tab_target",data)
                 tab_trace[-1]["selected_row"]=r[0]
-                clicked=self._click_main(shell,data,r,authorize)
+                clicked=self._click_main(shell,data,r,authorize,on_dispatch=on_dispatch)
                 if isinstance(clicked,tuple):
                     tab_trace[-1]["screen_point"]=clicked
                     print("KAKAO_NAV_POINT chat_tab",data["bounds"],r[1:5],clicked,flush=True)
@@ -785,6 +814,7 @@ class HybridRoom:
                     # keyboard action only on the freshly verified Chats client.
                     authorize()
                     self._guard_shell(shell,data)
+                    on_dispatch()
                     self.native.shortcut(shell)
                     print("KAKAO_HYBRID search_shortcut verified_chat_window",flush=True)
                 else:
@@ -792,10 +822,11 @@ class HybridRoom:
                         button=nav.target(data,"search_button")
                     except nav.NavigationError:
                         self._guard_shell(shell,data)
+                        on_dispatch()
                         self.native.shortcut(shell)
                         print("KAKAO_HYBRID search_shortcut toolbar_unverified",flush=True)
                     else:
-                        self._click_main(shell,data,button,authorize)
+                        self._click_main(shell,data,button,authorize,on_dispatch=on_dispatch)
                 time.sleep(.45)
                 data=snapshot()
             data=require_rendered_client(data)
@@ -877,6 +908,7 @@ class HybridRoom:
                             staged,current,_=focused_search(require_caret=True)
                             if not strong_caret_edit(staged,current):
                                 _reject("search_text_unverified")
+                            on_dispatch()
                             self.desktop.press("ctrl+a")
                             selected,current,_=focused_search(require_caret=True)
                             if not strong_caret_edit(selected,current):
@@ -895,6 +927,7 @@ class HybridRoom:
                         _reject("search_text_unverified")
                     exact=False  # A successful key call is not value proof.
                 else:
+                    on_dispatch()
                     exact=self._native_replace_search(shell,checked,edit,name,authorize)
                 if exact is None:
                     # A definite pre-key rejection is not an ambiguous
@@ -949,11 +982,14 @@ class HybridRoom:
                     if not exact and not require_exact_query:
                         _reject("search_text_unverified")
                     return shell,result,exact
+        owned_input_started=False
         def enter_owned(data,row):
+            nonlocal owned_input_started
             with phase(Phase.ENTER_QUERY):
                 if owned_fallback:
                     print("KAKAO_HYBRID native_search_fallback pointer_attempt",flush=True)
-                clicked=self._click_main(shell,data,row,authorize)
+                clicked=self._click_main(shell,data,row,authorize,on_dispatch=on_dispatch)
+                owned_input_started=True
                 if owned_fallback:
                     print("KAKAO_HYBRID native_search_fallback pointer_checked",flush=True)
                 if isinstance(clicked,tuple):
@@ -1008,7 +1044,7 @@ class HybridRoom:
                 # The fallback's physical click/paste may have run. Do not
                 # let prepare_search's geometry retry repeat that action.
                 _reject("search_text_unverified")
-            if recover_query_paint:
+            if recover_query_paint or owned_input_started:
                 _reject("search_text_unverified")
             raise
 
@@ -1138,7 +1174,7 @@ class HybridRoom:
         enumerated unique native row, Win32 foreground-root/PID equality,
         and the actual X11 pointer path through the exact active client.
         """
-        from app.ownership_probe import parse_win32, release_matching_clip
+        from app.ownership_probe import ClipRecovery, parse_win32
         authorize()
         geom=self._guard_shell(shell,data)
         ox,oy,vw,vh=data["bounds"]
@@ -1153,7 +1189,7 @@ class HybridRoom:
             ((0,0),(-14,0),(14,0),(0,-6),(0,6),(-14,-6),(14,6))
             if ox+x+15<anchor[0]+dx<ox+x+w-15 and oy+y+4<anchor[1]+dy<oy+y+h//2))
         expected_frame=_image(data)
-        clip_checked=False
+        recovery=ClipRecovery()
         for point in points:
             authorize()
             self._guard_shell(shell,data)
@@ -1161,15 +1197,9 @@ class HybridRoom:
                 _reject("hybrid_frame_changed")
             _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
             why=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
-            if why=="owner" and not clip_checked:
-                clip_checked=True
-                def clip_guard():
-                    authorize()
-                    self._guard_shell(shell,data)
-                    if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
-                        _reject("hybrid_frame_changed")
-                if release_matching_clip(shell.id,point,clip_guard):
-                    why=confirm_pointer(point,shell.id,observe=_pointer_path)
+            if why=="owner" and not recovery.attempted:
+                recovery.attempt(shell.id,point,lambda:self._guard_click_frame(shell,data,authorize))
+                why=confirm_pointer(point,shell.id,observe=_pointer_path)
             if why is not None:
                 print("KAKAO_DUAL_RESULT x11_rejected",point,why,flush=True)
                 continue
@@ -1214,7 +1244,8 @@ class HybridRoom:
         point=self._dual_result_point(shell,data,row,authorize)
         # A single native double-click gesture in the verified title band.
         # Do not replay after a dispatch or click a second newly opened window.
-        self.desktop.click(*point,count=2)
+        self.desktop.click_positioned(
+            guard=lambda:self._guard_click_frame(shell,data,authorize,point),count=2)
 
     def _guard_room(self,focus,authorize):
         authorize()
