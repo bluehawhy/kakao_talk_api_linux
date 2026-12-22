@@ -1166,6 +1166,8 @@ class HybridRoom:
                 def clip_guard():
                     authorize()
                     self._guard_shell(shell,data)
+                    if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+                        _reject("hybrid_frame_changed")
                 if release_matching_clip(shell.id,point,clip_guard):
                     why=confirm_pointer(point,shell.id,observe=_pointer_path)
             if why is not None:

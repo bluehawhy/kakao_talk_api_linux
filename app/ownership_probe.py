@@ -85,7 +85,9 @@ def release_matching_clip(xid, point, guard):
     This is a bounded recovery at the already-authorized Kakao search click.
     A foreign InputOnly window never qualifies by shape alone; the native
     helper independently matches both Wine's exact foreground XID mapping
-    and desktop clip-window property before calling ClipCursor(NULL).
+    and desktop clip-window property before calling ClipCursor(NULL). If Wine
+    leaves that exact auxiliary window mapped, re-prove both identities
+    and unmap only that stale InputOnly window, once.
     """
     guard()
     actual,path=_pointer_path()
@@ -117,6 +119,36 @@ def release_matching_clip(xid, point, guard):
             actual,path=_pointer_path()
             if actual==point and xid in path and overlay not in path:
                 print("KAKAO_CLIP_RECOVERY x11_recovered",flush=True)
+                return True
+            time.sleep(.10)
+        # Win32 success with a still-mapped X11 clip window was reproduced
+        # on Wine 11.8. X11 automatically releases a pointer grab when its
+        # event/confine window becomes non-viewable. Never destroy the Wine
+        # window; Wine retains ownership and can map it again when needed.
+        # Reconfirm the same full-screen overlay and the native no-capture
+        # state, not merely a matching shape or stale XID.
+        guard()
+        if _pointer_path() != (point,(root,overlay)):
+            return False
+        if x11_window(overlay)!=cover or x11_window(root)!=desktop:
+            return False
+        if _run("wine","/opt/kakao/kakao-accessibility.exe","release_verified_clip","채팅",
+                f"{xid},{overlay},{point[0]},{point[1]}",timeout=4).decode(
+                    "ascii",errors="replace").strip().splitlines() != [
+                        f"clip_ids {xid} {overlay}","clip_release_requested"]:
+            print("KAKAO_CLIP_RECOVERY reproof_rejected",flush=True)
+            return False
+        guard()
+        if _pointer_path() != (point,(root,overlay)) or x11_window(overlay)!=cover:
+            return False
+        _run("xdotool","windowunmap",str(overlay),timeout=2)
+        print("KAKAO_CLIP_RECOVERY stale_clip_unmap_requested",overlay,flush=True)
+        for _ in range(5):
+            guard()
+            actual,path=_pointer_path()
+            if (actual==point and xid in path and overlay not in path and
+                    x11_window(overlay).get("map")=="IsUnMapped"):
+                print("KAKAO_CLIP_RECOVERY stale_clip_unmapped",flush=True)
                 return True
             time.sleep(.10)
         print("KAKAO_CLIP_RECOVERY still_blocked",flush=True)

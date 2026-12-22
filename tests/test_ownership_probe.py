@@ -81,6 +81,66 @@ class OwnershipProbeTests(unittest.TestCase):
             self.assertFalse(p.release_matching_clip(2,point,Mock()))
         run.assert_called_once()
 
+    def test_stale_verified_clip_unmaps_only_exact_id_once(self):
+        # 목적/방법: 정상 ClipCursor 해제 성공 후에도 같은 입력 전용 창이
+        # 남아 있으면 Wine과 X11의 소유권을 다시 확인한 뒤 그 XID만 해제한다.
+        point=(598,216)
+        cover={"root":1,"parent":1,"rect":[0,0,1280,800],"class":"InputOnly",
+               "map":"IsViewable","override":"yes"}
+        root={"rect":[0,0,1280,800]}
+        blocked=(point,(1,9))
+        receipt=b"clip_ids 2 9\nclip_release_requested\n"
+        with patch.object(p,"_pointer_path",side_effect=[blocked]*9+[(point,(1,2))]), \
+             patch.object(p,"x11_window",side_effect=[cover,root,cover,root,cover,{**cover,"map":"IsUnMapped"}]), \
+             patch.object(p,"_run",side_effect=[receipt,receipt,b""]) as run, \
+             patch.object(p.time,"sleep"):
+            self.assertTrue(p.release_matching_clip(2,point,Mock()))
+        self.assertEqual(run.call_count,3)
+        run.assert_called_with("xdotool","windowunmap","9",timeout=2)
+
+    def test_stale_clip_stops_when_second_native_proof_differs(self):
+        # 목적/방법: 두 번째 Wine 소유권/상태 확인 불일치 시 X11 unmap 금지.
+        point=(598,216)
+        cover={"root":1,"parent":1,"rect":[0,0,1280,800],"class":"InputOnly",
+               "map":"IsViewable","override":"yes"}
+        root={"rect":[0,0,1280,800]}
+        receipt=b"clip_ids 2 9\nclip_release_requested\n"
+        for bad in (b"clip_ids 2 10\nnot_wine_clip\n",
+                    b"clip_ids 2 9\nclip_state_unverified\n"):
+            with patch.object(p,"_pointer_path",return_value=(point,(1,9))), \
+                 patch.object(p,"x11_window",side_effect=[cover,root,cover,root]), \
+                 patch.object(p,"_run",side_effect=[receipt,bad]) as run, \
+                 patch.object(p.time,"sleep"):
+                self.assertFalse(p.release_matching_clip(2,point,Mock()))
+            self.assertEqual(run.call_count,2)
+
+    def test_stale_clip_stops_when_cover_changes(self):
+        # 목적/방법: 처음 확인한 X11 창 속성이 달라지면 재해제도 금지.
+        point=(598,216)
+        cover={"root":1,"parent":1,"rect":[0,0,1280,800],"class":"InputOnly",
+               "map":"IsViewable","override":"yes"}
+        root={"rect":[0,0,1280,800]}
+        with patch.object(p,"_pointer_path",return_value=(point,(1,9))), \
+             patch.object(p,"x11_window",side_effect=[cover,root,{**cover,"class":"InputOutput"}]), \
+             patch.object(p,"_run",return_value=b"clip_ids 2 9\nclip_release_requested\n") as run, \
+             patch.object(p.time,"sleep"):
+            self.assertFalse(p.release_matching_clip(2,point,Mock()))
+        run.assert_called_once()
+
+    def test_stale_clip_unmap_without_recovered_path_fails_closed(self):
+        # 목적/방법: unmap 요청 성공만으로 클릭 허용하지 않고 경로 복원 확인.
+        point=(598,216)
+        cover={"root":1,"parent":1,"rect":[0,0,1280,800],"class":"InputOnly",
+               "map":"IsViewable","override":"yes"}
+        root={"rect":[0,0,1280,800]}
+        receipt=b"clip_ids 2 9\nclip_release_requested\n"
+        with patch.object(p,"_pointer_path",return_value=(point,(1,9))), \
+             patch.object(p,"x11_window",side_effect=[cover,root,cover,root,cover]), \
+             patch.object(p,"_run",side_effect=[receipt,receipt,b""]) as run, \
+             patch.object(p.time,"sleep"):
+            self.assertFalse(p.release_matching_clip(2,point,Mock()))
+        self.assertEqual(run.call_count,3)
+
     def test_parse_rejects_unexpected_private_field(self):
         # 목적/방법: 네이티브 응답이 계약과 다르면 로그로 원문을 흘리지 않는다.
         with self.assertRaises(ValueError):
