@@ -281,6 +281,78 @@ class ReaderTests(unittest.TestCase):
         desktop.press.assert_not_called()
         desktop.paste_text.assert_not_called()
 
+    def test_flat_blue_history_distinguishes_painted_bubbles(self):
+        # 목적/방법: 균일한 파란 배경과 작은 말풍선이 그려진 화면을 구별한다.
+        page=Image.new("RGB",(1276,576),"#b5c8da")
+        self.assertTrue(h._flat_blue_history(page))
+        ImageDraw.Draw(page).rounded_rectangle((1140,140,1210,174),radius=6,fill="#ffeb37")
+        self.assertFalse(h._flat_blue_history(page))
+        self.assertFalse(h._flat_blue_history(Image.new("RGB",page.size,"white")))
+
+    def test_restore_is_bound_to_maximized_same_room(self):
+        # 목적/방법: 최대화 상태에서만 동일 창으로 복원하고, 정상 창이나 불확실한 대상에는 실행하지 않는다.
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="정확한 방")
+        hybrid=Mock()
+        approve=Mock()
+        target=h.window_maximize.Window(42,8,"9","정확한 방")
+        with patch.object(h.window_maximize,"display_mode",side_effect=[
+                {"mode":"normal"},{"mode":"maximized"},{"mode":"normal","state":"changed"}]) as display:
+            self.assertFalse(h._restore_blank_history(hybrid,focus,approve))
+            self.assertEqual(display.call_count,1)
+            self.assertTrue(h._restore_blank_history(hybrid,focus,approve))
+            display.assert_called_with(approve,"restore",expected=target)
+            self.assertTrue(all(c.kwargs["expected"]==target for c in display.call_args_list))
+        with patch.object(h.window_maximize,"display_mode",side_effect=h.NamedChatError("maximize_target_changed")) as display:
+            with self.assertRaisesRegex(h.NamedChatError,"maximize_target_changed"):
+                h._restore_blank_history(hybrid,focus,approve)
+            display.assert_called_once()
+
+    def test_blue_maximized_history_reacquires_geometry_once(self):
+        # 목적/방법: 실제 픽셀로 말풍선 감지를 실행해 1280×800 배경 실패 후 853×600에서 재검사한다.
+        # 재검사에도 말풍선이 없으면 저장 가능한 0건으로 성공시키지 않고 두 번째 복원도 하지 않는다.
+        focus=SimpleNamespace(window=42,pid=8,process_start="9",title="정확한 방")
+        blue="#b5c8da"
+        for paints in (True,False):
+            with self.subTest(paints=paints):
+                hybrid=Mock()
+                mode={"restored":False}
+                def geometry(*args):
+                    return (0,0,853,600) if mode["restored"] else (0,0,1280,800)
+                def snapshot(*args,**kwargs):
+                    g=geometry()
+                    y=g[3]-108
+                    return {"bounds":g,"native_geometry":g,"rows":[]},[3,0,y,g[2],95,50004,1,1,0,0,48],None
+                def screenshot():
+                    image=Image.new("RGB",geometry()[2:],blue)
+                    if paints and mode["restored"]:
+                        # 발신만 있는 본인 방과 유사: 화면 읽기는 성공하고 수신 저장은 0건.
+                        ImageDraw.Draw(image).rounded_rectangle((700,190,812,232),radius=6,fill="#ffeb37")
+                    out=BytesIO()
+                    image.save(out,format="PNG")
+                    return out.getvalue()
+                def display(approve, action=None, *, expected):
+                    self.assertEqual(expected.xid,42)
+                    if action is None:
+                        return {"mode":"maximized"}
+                    self.assertEqual(action,"restore")
+                    mode["restored"]=True
+                    return {"mode":"normal","state":"changed"}
+                hybrid._snapshot_room.side_effect=snapshot
+                hybrid.desktop.screenshot_png.side_effect=screenshot
+                with patch.object(h,"_geometry",side_effect=geometry),patch.object(h,"_position_history_wheel"), \
+                     patch.object(h.time,"sleep"),patch.object(h.window_maximize,"display_mode",side_effect=display) as size, \
+                     patch.object(h,"decode_received") as decode:
+                    reader=h.Reader(hybrid)
+                    if paints:
+                        self.assertEqual(reader.scan(focus.title,[],[],lambda:None,None,focus=focus),("initial",[]))
+                    else:
+                        with self.assertRaisesRegex(h.HistoryError,"history_blue_render_unverified"):
+                            reader.scan(focus.title,[],[],lambda:None,None,focus=focus)
+                self.assertEqual(hybrid._snapshot_room.call_count,2)
+                self.assertEqual(size.call_count,2)
+                decode.assert_not_called()
+                hybrid.desktop.press.assert_not_called()
+
 class ArchiveTests(unittest.TestCase):
     def setUp(self):
         self.temp=TemporaryDirectory()

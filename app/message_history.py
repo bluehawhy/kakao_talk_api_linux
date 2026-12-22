@@ -6,6 +6,7 @@ private Wine data volume; never screenshots, outgoing text or auth tokens.
 """
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import math
@@ -21,7 +22,7 @@ from contextlib import contextmanager
 from PIL import Image, ImageChops, ImageOps
 from fastapi import HTTPException
 
-from app import chat_ocr
+from app import chat_ocr, window_maximize
 from app.accessibility_overlay import _crop
 from app.auto_self_room import _geometry, _pointer_path
 from app.closed_room_target import Shell
@@ -84,6 +85,36 @@ def view_bubbles(image, *, scrolling=False):
         digest = hashlib.sha256(f"{box.side}:{crop.width}:{crop.height}:".encode() + crop.tobytes()).hexdigest()
         result.append(BubbleFrame(box.side, digest, box.rect[1], crop if box.side=="left" else None))
     return result
+
+
+def _flat_blue_history(image):
+    """Conservative repaint hint, not proof that a room has no messages."""
+    w,h=image.size
+    # Ignore the scrollbar and the border. Keep the left/right bubble lanes.
+    margin=max(2,w//100)
+    pixels=list(image.crop((margin,2,w-margin,h-2)).resize((96,64),Image.Resampling.NEAREST).convert("RGB").getdata())
+    r,g,b=Counter(pixels).most_common(1)[0][0]
+    if not (130<=r<=215 and r+7<=g<=240 and g+5<=b<=255):
+        return False
+    uniform=sum(abs(pr-r)<=2 and abs(pg-g)<=2 and abs(pb-b)<=2 for pr,pg,pb in pixels)
+    return uniform*1000>=len(pixels)*998
+
+
+def _restore_blank_history(hybrid,focus,authorize):
+    """Only restore a confirmed maximized instance of the exact same room."""
+    target=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+    hybrid._guard_room(focus,authorize)
+    mode=window_maximize.display_mode(authorize,expected=target)
+    if mode["mode"]!="maximized":
+        return False
+    hybrid._guard_room(focus,authorize)
+    print("KAKAO_HISTORY blue_restore_attempt",flush=True)
+    result=window_maximize.display_mode(authorize,"restore",expected=target)
+    hybrid._guard_room(focus,authorize)
+    if result["state"]!="changed" or result["mode"]!="normal":
+        raise HistoryError("history_blue_render_unverified")
+    print("KAKAO_HISTORY blue_restore_applied",flush=True)
+    return True
 
 
 def merge_older(older, newer_page, all_newer):
@@ -456,7 +487,7 @@ class Reader:
         self.hybrid=hybrid or HybridRoom()
         self.desktop=self.hybrid.desktop
 
-    def scan(self,room,tail,known,authorize,deadline,*,focus=None):
+    def scan(self,room,tail,known,authorize,deadline,*,focus=None,_blue_restored=False):
         # A send commonly needs 10–20 seconds. Wait for its exact desktop
         # transaction to finish; never race it or retry an executed read.
         with desktop_transaction(timeout=DESKTOP_WAIT_SECONDS):
@@ -541,7 +572,22 @@ class Reader:
                 if steady>=2: break
             else: raise HistoryError("history_bottom_unverified")
             latest=page
-            prior=view_bubbles(page)
+            try:
+                prior=view_bubbles(page)
+            except HistoryError as exc:
+                if exc.code!="history_no_text_bubbles" or not _flat_blue_history(page):
+                    raise
+                guard()
+                if _blue_restored:
+                    raise HistoryError("history_blue_render_unverified") from exc
+                if not _restore_blank_history(self.hybrid,focus,authorize):
+                    raise
+                # Nothing was decoded or stored. Reacquire region and scroll
+                # evidence under the same lock, using the original deadline.
+                time.sleep(.30)
+                return self.scan(room,tail,known,authorize,deadline,focus=focus,_blue_restored=True)
+            if _blue_restored:
+                print("KAKAO_HISTORY blue_restore_bubbles_verified",flush=True)
             all_items=prior
             selection=None
             for index in range(MAX_PAGES):

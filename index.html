@@ -131,7 +131,7 @@
     </section>
     <section class="card tools" aria-labelledby="web-chat-send-title">
       <h2 id="web-chat-send-title">카카오톡 채팅</h2>
-      <p class="ocr-summary">탭 이동·채팅방 열기는 화면이 그려졌는지 확인해요. 필요할 때만 창을 최대화해 다시 검사해요. 읽기·입력·전송은 대상 창을 먼저 최대화해요.</p>
+      <p class="ocr-summary">탭 이동·채팅방 열기는 화면이 그려졌는지 확인해요. 필요할 때만 창을 최대화해 다시 검사해요. 말풍선 읽기는 현재 크기에서 시작하고, 최대화 화면에 파란 배경만 있으면 한 번 복원해요.</p>
       <form id="web-chat-send-form">
         <section class="card tools" aria-labelledby="chat-open-title">
           <h3 id="chat-open-title">채팅창 제어</h3>
@@ -2218,9 +2218,12 @@
               if(attempt!==version)return;
               if(result.state==="running"){await delay(1000);continue;}
               line.textContent=result.state==="complete"?"말풍선 읽기 완료 · 새로 저장 "+(result.saved||0)+"개":
+                (result.reason==="history_blue_render_unverified"?
+                  "창을 복원한 뒤에도 말풍선이 표시됐는지 확인하지 못했어요. 저장하지 않았어요.":
                 (["history_pointer_unverified","history_region_unverified"].includes(result.reason)?
                   "말풍선 영역을 확인하지 못했어요. 팝업이 화면을 가리고 있는지 확인해 주세요.":
-                  "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+").");
+                  "받은 메시지를 저장하지 못했어요 ("+(result.reason||"미확인")+")."));
+              window.dispatchEvent(new Event("kakao-chat-window-changed"));
               return;
             }
             line.textContent="말풍선 읽기가 진행 중이에요. 잠시 후 저장 결과를 확인해 주세요.";

@@ -14,15 +14,17 @@ class Node {
   append(item){this.children.push(item)}
 }
 function fixture(api){
-  const nodes={},get=n=>nodes[n]??=new Node(),calls=[];
+  const nodes={},get=n=>nodes[n]??=new Node(),calls=[],events=[];
   const world={token:"",window:new Node(),document:{getElementById:get,createElement:()=>new Node()},
+    Event:class {constructor(type){this.type=type;}},
     sessionStorage:{getItem:()=>null,setItem(){},removeItem(){}},
     crypto:{randomUUID:()=>"11111111-1111-4111-8111-111111111111"},
     setTimeout:f=>queueMicrotask(f),
     api:async(path,options)=>{const body=options?.body?JSON.parse(options.body):null;calls.push({path,body});return api(path,body)},
     expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
+  world.window.dispatchEvent=event=>{events.push(event.type);return world.window.fire(event.type,event);};
   vm.runInNewContext(script,world);
-  return {calls,node:n=>get("web-chat-send-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {calls,events,node:n=>get("web-chat-send-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 test("archive is independent and connection does not auto-read",async()=>{
   // 목적/방법: 연결 직후 이름이나 티켓 없이 저장 결과 버튼을 실행할 수 있다.
@@ -40,6 +42,7 @@ test("explicit bubble read polls the same request without fetching another activ
     {action:"read",request_id:"11111111-1111-4111-8111-111111111111"},null
   ]);
   assert.match(f.node("status").textContent,/새로 저장 1개/);
+  assert.deepEqual(f.events,["kakao-chat-window-changed"]);
 });
 test("logout clears data and ignores late archive response",async()=>{
   // 목적/방법: 인증 종료 후 늦게 응답한 본문이 표시되지 않는다.
@@ -48,4 +51,14 @@ test("logout clears data and ignores late archive response",async()=>{
   const pending=f.node("archive").fire("click");
   f.session("");respond({state:"archive",items:[{text:"private"}]});
   await pending;assert.equal(f.node("read-results").children.length,0);assert.equal(f.node("read").disabled,true);
+});
+
+
+test("blue render still unavailable explicitly says nothing was saved",async()=>{
+  // 목적/방법: 복원 실패 결과를 성공 0건으로 표시하지 않고 창 상태를 다시 알린다.
+  const f=fixture((p,b)=>b?.action==="read"?{state:"running"}:
+    {state:"blocked",reason:"history_blue_render_unverified"});
+  f.session("token");await f.node("read").fire("click");
+  assert.match(f.node("status").textContent,/창을 복원한 뒤에도.*저장하지 않았어요/);
+  assert.deepEqual(f.events,["kakao-chat-window-changed"]);
 });
