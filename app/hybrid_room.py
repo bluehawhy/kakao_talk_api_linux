@@ -1138,7 +1138,7 @@ class HybridRoom:
         enumerated unique native row, Win32 foreground-root/PID equality,
         and the actual X11 pointer path through the exact active client.
         """
-        from app.ownership_probe import parse_win32
+        from app.ownership_probe import parse_win32, release_matching_clip
         authorize()
         geom=self._guard_shell(shell,data)
         ox,oy,vw,vh=data["bounds"]
@@ -1153,6 +1153,7 @@ class HybridRoom:
             ((0,0),(-14,0),(14,0),(0,-6),(0,6),(-14,-6),(14,6))
             if ox+x+15<anchor[0]+dx<ox+x+w-15 and oy+y+4<anchor[1]+dy<oy+y+h//2))
         expected_frame=_image(data)
+        clip_checked=False
         for point in points:
             authorize()
             self._guard_shell(shell,data)
@@ -1160,6 +1161,13 @@ class HybridRoom:
                 _reject("hybrid_frame_changed")
             _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
             why=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
+            if why=="owner" and not clip_checked:
+                clip_checked=True
+                def clip_guard():
+                    authorize()
+                    self._guard_shell(shell,data)
+                if release_matching_clip(shell.id,point,clip_guard):
+                    why=confirm_pointer(point,shell.id,observe=_pointer_path)
             if why is not None:
                 print("KAKAO_DUAL_RESULT x11_rejected",point,why,flush=True)
                 continue

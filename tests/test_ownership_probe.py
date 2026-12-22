@@ -49,6 +49,38 @@ class OwnershipProbeTests(unittest.TestCase):
         self.assertTrue(proof["win32"]["title_hit_owned"])
         self.assertEqual([x.args[0] for x in commands.call_args_list],["xdotool","wine","xprop"])
 
+    def test_release_only_verified_fullscreen_wine_clip_and_recheck_x11(self):
+        # 목적/방법: Wine desktop clip XID가 정확히 확인되고 X11 실제 경로가
+        # 돌아온 경우만 복구 성공. 버튼 클릭·창 강제 unmap은 없음.
+        point=(598,216)
+        cover={"root":1,"parent":1,"rect":[0,0,1280,800],"class":"InputOnly",
+               "map":"IsViewable","override":"yes"}
+        root={"rect":[0,0,1280,800]}
+        with patch.object(p,"_pointer_path",side_effect=[(point,(1,9)),(point,(1,9)),(point,(1,2))]), \
+             patch.object(p,"x11_window",side_effect=[cover,root]), \
+             patch.object(p,"_run",return_value=b"clip_ids 2 9\nclip_release_requested\n") as run:
+            self.assertTrue(p.release_matching_clip(2,point,Mock()))
+        run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+            "release_verified_clip","채팅","2,9,598,216",timeout=4)
+
+    def test_foreign_or_nonfullscreen_overlay_is_never_released(self):
+        # 목적/방법: 일반 InputOutput 팝업, 다른 Wine property의 XID 등은
+        # ClipCursor 호출 대상이 아니며 성공 상태로 만들지 않는다.
+        point=(598,216)
+        cover={"root":1,"parent":1,"rect":[0,0,1280,800],"class":"InputOnly",
+               "map":"IsViewable","override":"yes"}
+        root={"rect":[0,0,1280,800]}
+        for invalid in ({"class":"InputOutput"},{"rect":[0,0,200,100]},{"override":"no"}):
+            with patch.object(p,"_pointer_path",return_value=(point,(1,9))), \
+                 patch.object(p,"x11_window",side_effect=[{**cover,**invalid},root]),patch.object(p,"_run") as run:
+                self.assertFalse(p.release_matching_clip(2,point,Mock()))
+            run.assert_not_called()
+        with patch.object(p,"_pointer_path",return_value=(point,(1,9))), \
+             patch.object(p,"x11_window",side_effect=[cover,root]), \
+             patch.object(p,"_run",return_value=b"clip_ids 2 10\nnot_wine_clip\n") as run:
+            self.assertFalse(p.release_matching_clip(2,point,Mock()))
+        run.assert_called_once()
+
     def test_parse_rejects_unexpected_private_field(self):
         # 목적/방법: 네이티브 응답이 계약과 다르면 로그로 원문을 흘리지 않는다.
         with self.assertRaises(ValueError):

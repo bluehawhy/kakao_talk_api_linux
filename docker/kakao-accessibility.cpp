@@ -1251,6 +1251,36 @@ static int reviewed_owner_probe(const Client &c,IUIAutomationElement *row,int ma
         row_pid,hit_role,int(equal!=FALSE),int(owned),int(enabled!=FALSE),int(offscreen!=FALSE),int(native_owned_point(c,point)));
     return 0;
 }
+// Wine's documented internal desktop property identifies the precise X11
+// cursor-clipping window. Only release that capture, never unmap/kill a window.
+// Source: Wine 11.8 winex11.drv/window.c (clip_window_prop) and mouse.c.
+static int release_verified_clip(const Client &c,const wchar_t *spec) {
+    unsigned long long expected=0,overlay=0; LONG px=0,py=0; wchar_t extra=0;
+    if(!spec || wcslen(spec)>96 || swscanf(spec,L"%llu,%llu,%ld,%ld%lc",&expected,&overlay,&px,&py,&extra)!=4 ||
+       !expected || !overlay || expected==overlay || expected>0xffffffffULL || overlay>0xffffffffULL) return 30;
+    if(!c.guard() || !native_owned_point(c,POINT{px,py})) return 32;
+    const auto whole=static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(
+        GetPropW(c.hwnd,L"__wine_x11_whole_window")));
+    const auto clip=static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(
+        GetPropW(GetDesktopWindow(),L"__wine_x11_clip_window")));
+    std::printf("clip_ids %llu %llu\n",whole,clip);
+    if(whole!=expected || clip!=overlay) { puts("not_wine_clip"); return 0; }
+    // Avoid interrupting a real drag, popup capture or an intentional
+    // sub-rectangle restriction. Only clear the full virtual-screen clip.
+    GUITHREADINFO gui{};
+    gui.cbSize=sizeof(gui);
+    const DWORD thread=GetWindowThreadProcessId(c.hwnd,nullptr);
+    RECT bounds{};
+    RECT screen{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+    screen.right=screen.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    screen.bottom=screen.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if(!thread || !GetGUIThreadInfo(thread,&gui) || gui.hwndCapture ||
+       !GetClipCursor(&bounds) || !EqualRect(&bounds,&screen) || !c.guard() ||
+       !native_owned_point(c,POINT{px,py})) { puts("clip_state_unverified"); return 0; }
+    puts(ClipCursor(nullptr)?"clip_release_requested":"clip_release_failed");
+    return 0;
+}
+
 static int direct_reviewed_open(const Client &c,const wchar_t *spec,bool probe_only=false,bool alternate_point=false) {
     LONG x=0,y=0,w=0,h=0,role=0,px=0,py=0; wchar_t extra=0;
     if(!spec || wcslen(spec)>96) return 30;
@@ -2238,6 +2268,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
     if(!wcscmp(mode,L"probe_reviewed_owner")) return direct_reviewed_open(c,expected_text,true);
     if(!wcscmp(mode,L"probe_result_hit")) return direct_reviewed_open(c,expected_text,true,true);
+    if(!wcscmp(mode,L"release_verified_clip")) return release_verified_clip(c,expected_text);
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
@@ -2376,7 +2407,7 @@ int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
     bool message_mode=!wcscmp(mode,L"inspect_message");
-    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open") || !wcscmp(mode,L"probe_reviewed_owner") || !wcscmp(mode,L"probe_result_hit");
+    const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open") || !wcscmp(mode,L"probe_reviewed_owner") || !wcscmp(mode,L"probe_result_hit") || !wcscmp(mode,L"release_verified_clip");
     const bool replace_search_mode=!wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");

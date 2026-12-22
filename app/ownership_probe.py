@@ -79,6 +79,54 @@ def parse_win32(raw,point):
     return data
 
 
+def release_matching_clip(xid, point, guard):
+    """Release exactly Wine's full-screen input-only clip if positively proven.
+
+    This is a bounded recovery at the already-authorized Kakao search click.
+    A foreign InputOnly window never qualifies by shape alone; the native
+    helper independently matches both Wine's exact foreground XID mapping
+    and desktop clip-window property before calling ClipCursor(NULL).
+    """
+    guard()
+    actual,path=_pointer_path()
+    if actual!=point or len(path)!=2 or xid in path:
+        return False
+    root,overlay=path
+    try:
+        cover=x11_window(overlay)
+        desktop=x11_window(root)
+        if (cover.get("root")!=root or cover.get("parent")!=root or
+                cover.get("class")!="InputOnly" or cover.get("map")!="IsViewable" or
+                cover.get("override")!="yes" or cover.get("rect")!=desktop.get("rect")):
+            return False
+        if _pointer_path()!=(point,path):
+            return False
+        guard()
+        raw=_run("wine","/opt/kakao/kakao-accessibility.exe","release_verified_clip","채팅",
+                 f"{xid},{overlay},{point[0]},{point[1]}",timeout=4)
+        lines=raw.decode("ascii",errors="replace").strip().splitlines()
+        if (len(lines)!=2 or not re.fullmatch(r"clip_ids [0-9]+ [0-9]+",lines[0]) or
+                lines[1] not in {"not_wine_clip","clip_state_unverified","clip_release_requested","clip_release_failed"}):
+            return False
+        print("KAKAO_CLIP_RECOVERY",*lines,flush=True)
+        if lines[1]!="clip_release_requested" or lines[0]!=f"clip_ids {xid} {overlay}":
+            return False
+        # A successful Win32 return is not proof of X11 ungrab.
+        for _ in range(5):
+            guard()
+            actual,path=_pointer_path()
+            if actual==point and xid in path and overlay not in path:
+                print("KAKAO_CLIP_RECOVERY x11_recovered",flush=True)
+                return True
+            time.sleep(.10)
+        print("KAKAO_CLIP_RECOVERY still_blocked",flush=True)
+        return False
+    except (DesktopError,OSError,ValueError):
+        print("KAKAO_CLIP_RECOVERY unavailable",flush=True)
+        guard()
+        return False
+
+
 def inspect(xid,point,spec,guard):
     guard()
     old,_=_pointer_path()

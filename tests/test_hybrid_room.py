@@ -340,6 +340,7 @@ class HybridRoomTests(unittest.TestCase):
              patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
              patch.object(h,"_run",side_effect=[b"",b"",json.dumps(receipt).encode()]) as run, \
              patch.object(h,"settle_pointer",side_effect=["owner",None]), \
+             patch("app.ownership_probe.release_matching_clip",return_value=False), \
              patch.object(h,"_pointer_path",return_value=(chosen,[42])):
             room._click_verified_result(shell,data,target,Mock())
         self.assertEqual(run.call_count,3)
