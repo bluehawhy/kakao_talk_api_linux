@@ -87,3 +87,24 @@ test("keyboard motion requires its own click and discards old proofs",async()=>{
   await f.get("results").fire("click");
   assert.equal(f.calls.length,3);
 });
+
+test("Wine Tab, X11 Tab and literal X11 ASCII are independent explicit stages",async()=>{
+  // 목적/방법: 각 버튼이 한 건의 독립 요청만 하며, 특정 진단이 실패해도
+  // 다른 전송 경로나 검색어 입력으로 자동 넘어가지 않는지 본다.
+  const f=setup(b=>({tab:{state:"already_on_chats",tab_ticket:"tab"},
+    motion_x11:{state:"keyboard_motion_inconclusive"},
+    ascii_x11:{state:"keyboard_ascii_verified"}})[b.stage]);
+  await f.get("ascii-x11").fire("click");
+  assert.equal(f.calls.length,0);
+  await f.get("tab").fire("click");
+  await f.get("motion-x11").fire("click");
+  await f.get("ascii-x11").fire("click");
+  assert.deepEqual(f.calls.map(c=>c.stage),["tab","motion_x11"]);
+  assert.match(f.get("status").textContent,/확인하지 못했어요/);
+  await f.get("tab").fire("click");
+  f.get("query").value="무관한 내용";
+  await f.get("ascii-x11").fire("click");
+  assert.deepEqual(f.calls[3],{stage:"ascii_x11",tab_ticket:"tab",
+    request_id:"e1bde43a-ef95-4d26-8d80-22d8769bcc0a"});
+  assert.match(f.get("status").textContent,/방을 열거나 전송하지/);
+});

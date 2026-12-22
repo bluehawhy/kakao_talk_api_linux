@@ -205,6 +205,146 @@ class LiveSearchTests(TestCase):
         self.native_write.assert_not_called()
         self.desktop.press.assert_not_called()
 
+    @staticmethod
+    def keyboard_sample(**overrides):
+        return {"root":577,"pid":2027,"focus":578,"caret":[151,84,152,100],
+                "search_focus":1,"modifiers_idle":1,"uia_role":50033,"uia_rect":[0,0,400,640],
+                "uia_owned":0,**overrides}
+
+    def test_x11_tab_compares_private_native_samples_without_text_or_replay(self):
+        # 목적/방법: 같은 창의 실제 Win32 포커스가 Tab 한 번 뒤 이동하는
+        # 상황을 만들고, 안전하게 익명화한 비교 결과만 제공하는지 검증한다.
+        tab=self.begin(self.empty)
+        after=self.keyboard_sample(focus=579,caret=[0,0,0,0],search_focus=0,uia_role=50000,
+                                   uia_rect=[294,82,343,104],uia_owned=1)
+        req=str(uuid4())
+        with (patch.object(checks.keyboard_focus,"native_sample",
+                           side_effect=[self.keyboard_sample(),after]) as native,
+              patch.object(checks.keyboard_focus,"raw_x11_focus",side_effect=[81,82])):
+            r=self.post("motion_x11",tab_ticket=tab,request_id=req)
+        self.assertEqual(r.json()["state"],"keyboard_motion_verified")
+        self.assertEqual(r.json()["evidence"],"win32_focus_moved")
+        self.assertTrue(r.json()["keyboard_focus"]["x11_raw_focus_changed"])
+        self.assertTrue(r.json()["keyboard_focus"]["win32_caret_changed"])
+        self.assertIsNone(r.json()["keyboard_focus"]["after"]["caret_rect"])
+        self.assertEqual(r.json()["keyboard_focus"]["after"]["uia_role"],50000)
+        self.assertTrue(r.json()["keyboard_focus"]["before"]["search_caret"])
+        self.assertNotIn("2027",r.text)
+        self.assertNotIn("579",r.text)
+        self.assertEqual(native.call_count,2)
+        self.assertEqual(self.post("motion_x11",tab_ticket=tab,request_id=req).json()["detail"]["code"],
+                         "search_request_already_used")
+        self.desktop.press.assert_called_once_with("Tab")
+        self.native_write.assert_not_called()
+        self.desktop.click_positioned.assert_not_called()
+
+    def test_x11_tab_with_same_ownership_reports_inconclusive_not_non_delivery(self):
+        # 목적/방법: Tab 뒤 동일한 실제 창/커서일 때 입력 미수신이나
+        # 성공이라고 추정하지 않고, 정해진 키 한 번만 실행하는지 확인한다.
+        tab=self.begin(self.empty)
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("motion_x11",tab_ticket=tab,request_id=str(uuid4()))
+        self.assertEqual(r.json()["state"],"keyboard_motion_inconclusive")
+        self.assertEqual(r.json()["evidence"],"no_positive_focus_change")
+        self.desktop.press.assert_called_once_with("Tab")
+        self.native_write.assert_not_called()
+
+    def test_x11_tab_rejects_unverified_raw_x_keyboard_focus_before_key(self):
+        # 목적/방법: Wine 커서는 정상이나 X11 원본 키보드 포커스의
+        # 부모를 입증할 수 없으면 키를 보낼 수 없어야 한다.
+        tab=self.begin(self.empty)
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",
+                           side_effect=DesktopError("unverified raw focus"))):
+            r=self.post("motion_x11",tab_ticket=tab,request_id=str(uuid4()))
+        self.assertEqual(r.json()["detail"],{"code":"x11_keyboard_focus_unverified","action_attempted":False})
+        self.desktop.press.assert_not_called()
+
+    def test_x11_ascii_authoritative_empty_then_exact_native_value_only_one_key(self):
+        # 목적/방법: 빈 값을 증명한 Edit에 a 한 번을 보내고 실제 값과
+        # 갱신된 목록은 기록하되 결과 티켓은 발급하지 않는다.
+        tab=self.begin(self.empty)
+        after=frame(field=[*EDIT[:-1],48|1024|16384],caret=True,ink=True,results=[ROW])
+        self.snap.side_effect=[self.empty,self.empty,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_x11",tab_ticket=tab,request_id=str(uuid4()))
+        out=r.json()
+        self.assertEqual(out["state"],"keyboard_ascii_verified")
+        self.assertEqual(out["evidence"],"uia_value")
+        self.assertTrue(out["edit_pixels_changed"])
+        self.assertTrue(out["result_view_changed"])
+        self.assertNotIn("query_ticket",out)
+        self.desktop.press.assert_called_once_with("a")
+        self.native_write.assert_not_called()
+        self.desktop.click_positioned.assert_not_called()
+
+    def test_x11_ascii_owned_exact_placeholder_and_new_result_allows_exact_visual_receipt(self):
+        # 목적/방법: Wine이 값 정보를 주지 않을 때, 소유된 입력칸의
+        # 정확한 빈 안내 문구와 실제 a·갱신 결과가 모두 있는지 확인한다.
+        from types import SimpleNamespace
+        tab=self.begin(self.empty)
+        prior=frame(field=[*EDIT[:-1],48],caret=True)
+        after=frame(field=[*EDIT[:-1],48],caret=True,ink=True,results=[ROW])
+        self.snap.side_effect=[prior,prior,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id),
+              patch.object(checks.AutoSelfRoom,"_search_label",return_value=("채팅방참여자검색",None)),
+              patch.object(checks,"_ocr",return_value=[[SimpleNamespace(text="a",confidence=91)]]) as ocr):
+            r=self.post("ascii_x11",tab_ticket=tab,request_id=str(uuid4()))
+        self.assertEqual(r.json()["state"],"keyboard_ascii_verified")
+        self.assertEqual(r.json()["evidence"],"exact_edit_crop_and_new_results")
+        self.assertNotIn("query_ticket",r.json())
+        crop,region=ocr.call_args.args
+        self.assertEqual(crop.size,(EDIT[3],EDIT[4]))
+        self.assertEqual(region,(0,0,EDIT[3],EDIT[4]))
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_x11_ascii_does_not_override_authoritative_nonempty_or_allow_arbitrary_input(self):
+        # 목적/방법: 이미 내용이 있는 검색창과 임의 요청 문자열을
+        # 공급해 a, Enter, 다른 전송 동작이 모두 발생하지 않게 한다.
+        tab=self.begin(self.empty)
+        self.snap.return_value=frame(field=[*EDIT[:-1],48|1024],caret=True)
+        payload={"tab_ticket":tab,"request_id":str(uuid4())}
+        self.assertEqual(self.post("ascii_x11",query="임의 메시지",**payload).status_code,422)
+        with patch.object(checks.AutoSelfRoom,"_search_label",return_value=("채팅방참여자검색",None)):
+            r=self.post("ascii_x11",**payload)
+        self.assertEqual(r.json()["detail"],{"code":"server_keyboard_search_not_empty","action_attempted":False})
+        self.desktop.press.assert_not_called()
+
+    def test_x11_ascii_native_read_guard_failure_keeps_attempted_and_never_retries(self):
+        # 목적/방법: a 뒤 제공자 재확인에서 창이 변경되었다고 가정해
+        # 입력 시도를 숨기거나 한 번 더 전달하지 않는지 확인한다.
+        tab=self.begin(self.empty)
+        after=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
+        self.snap.side_effect=[self.empty,self.empty,after,after]
+        self.native_read.side_effect=checks.NamedChatError("hybrid_window_geometry_changed")
+        request=str(uuid4())
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id)):
+            r=self.post("ascii_x11",tab_ticket=tab,request_id=request)
+        self.assertEqual(r.json()["detail"],{"code":"server_keyboard_observation_failed","action_attempted":True})
+        self.assertEqual(self.post("ascii_x11",tab_ticket=tab,request_id=request).json()["detail"]["code"],
+                         "search_request_already_used")
+        self.desktop.press.assert_called_once_with("a")
+
+    def test_x11_ascii_paint_without_changed_list_cannot_be_visual_exact(self):
+        # 목적/방법: 검색칸 픽셀만 달라지고 목록은 그대로일 때,
+        # 값 미제공 상태에서 입력이 소비됐다고 오인하지 않는다.
+        tab=self.begin(self.empty)
+        after=frame(field=[*EDIT[:-1],48],caret=True,ink=True)
+        self.snap.side_effect=[self.empty,self.empty,after,after]
+        with (patch.object(checks.keyboard_focus,"native_sample",return_value=self.keyboard_sample()),
+              patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=SHELL.id),
+              patch.object(checks,"_ocr") as ocr):
+            r=self.post("ascii_x11",tab_ticket=tab,request_id=str(uuid4()))
+        self.assertEqual(r.json()["state"],"keyboard_ascii_inconclusive")
+        self.assertTrue(r.json()["edit_pixels_changed"])
+        self.assertFalse(r.json()["result_view_changed"])
+        ocr.assert_not_called()
+        self.desktop.press.assert_called_once_with("a")
+
     def test_stage1_checks_legacy_transition_before_and_after_without_guessing(self):
         # 목적/방법: 전환 요청이 기존 안전한 채팅 탭을 눌렀더라도 시작 화면이 친구로 검증되지 않으면 보고용 티켓이 없다.
         before,after=frame(kind="unknown"),frame()

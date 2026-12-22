@@ -10,9 +10,9 @@ import time
 
 from PIL import ImageChops, ImageDraw
 
-from app import accessibility_navigation as nav, window_maximize
+from app import accessibility_navigation as nav, keyboard_focus, window_maximize
 from app.accessibility_overlay import _crop, same_frame
-from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, confirm_pointer, settle_pointer
+from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _ocr, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
 from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
@@ -542,6 +542,133 @@ class LiveSearchCheck:
         return {"state":"keyboard_motion_verified","evidence":evidence[receipt[2]],
                 "action_attempted":True,"focus_restored":False}
 
+    def _key_sample(self,shell,geo,rect,authorize,*,attempted=False):
+        def guard():
+            try:
+                self._guard(shell,geo,authorize)
+            except (DesktopError,OSError,ValueError) as exc:
+                raise LiveSearchError("server_keyboard_window_changed",attempted) from exc
+        guard()
+        try:
+            native=keyboard_focus.native_sample(rect)
+        except (DesktopError,OSError,ValueError) as exc:
+            raise LiveSearchError("server_win32_focus_probe_unconfirmed",attempted) from exc
+        try:
+            raw=keyboard_focus.raw_x11_focus(shell.id)
+        except (DesktopError,OSError,ValueError) as exc:
+            raise LiveSearchError("x11_keyboard_focus_unverified",attempted) from exc
+        guard()
+        return native,raw
+
+    def _key_edit(self,shell,geo,authorize,query=None,expected=None,*,attempted=False):
+        try:
+            data=self._snapshot(shell,geo,authorize,query)
+            if self._view(data)!="chats":
+                raise LiveSearchError("chat_view_unconfirmed")
+            field=self._owned_search_focus(data,expected)
+            return data,field
+        except (DesktopError,OSError,ValueError) as exc:
+            reason=exc.reason if isinstance(exc,LiveSearchError) else "server_keyboard_observation_failed"
+            raise LiveSearchError(reason,attempted) from exc
+
+    def _one_x11_key(self,shell,geo,rect,key,authorize):
+        native,raw=self._key_sample(shell,geo,rect,authorize)
+        if not native["search_focus"]:
+            raise LiveSearchError("server_win32_search_caret_unverified")
+        if not native["modifiers_idle"]:
+            raise LiveSearchError("server_keyboard_modifiers_active")
+        # One XTEST key, no focus/click, no fallback after a possible dispatch.
+        try:
+            self.desktop.press(key)
+        except (DesktopError,OSError):
+            raise LiveSearchError("server_keyboard_dispatch_unconfirmed",True) from None
+        return native,raw
+
+    def _x11_motion(self,book,request,authorize):
+        self._claim_request(book,request)
+        shell,geo=book.shell,book.geometry
+        frame,edit=self._key_edit(shell,geo,authorize)
+        rect=self._edit_rect(frame,edit)
+        before,raw_before=self._one_x11_key(shell,geo,rect,"Tab",authorize)
+        time.sleep(.24)
+        after,raw_after=self._key_sample(shell,geo,rect,authorize,attempted=True)
+        if (before["root"],before["pid"])!=(after["root"],after["pid"]):
+            raise LiveSearchError("server_keyboard_window_changed",True)
+        evidence=keyboard_focus.movement(before,after,edit)
+        return {"state":"keyboard_motion_verified" if evidence else "keyboard_motion_inconclusive",
+                "transport":"x11","evidence":evidence or "no_positive_focus_change",
+                "action_attempted":True,"focus_restored":False,
+                "keyboard_focus":{"before":keyboard_focus.public_sample(before),
+                                  "after":keyboard_focus.public_sample(after),
+                                  "x11_raw_focus_changed":raw_before!=raw_after,
+                                  "win32_focus_changed":before["focus"]!=after["focus"],
+                                  "win32_caret_changed":before["caret"]!=after["caret"]}}
+
+    @staticmethod
+    def _empty_key_field(data,edit):
+        flags=edit[10]
+        if flags&(1024|16384):
+            return False   # Never override native evidence of an existing value.
+        if flags&512:
+            return True
+        pixels=nav._edit_crop(data,edit)
+        w,h=pixels.size
+        label,_=AutoSelfRoom._search_label(Frame(pixels,0,0),(0,0,w,h))
+        return label in {"채팅방참여자검색","참여자검색"}
+
+    @staticmethod
+    def _ascii_a_visible(pixels):
+        w,h=pixels.size
+        rows=_ocr(pixels,(0,0,w,h),psm=10,language="eng")
+        return len(rows)==1 and len(rows[0])==1 and rows[0][0].text=="a" and rows[0][0].confidence>=68
+
+    def _x11_ascii(self,book,request,authorize):
+        self._claim_request(book,request)
+        shell,geo=book.shell,book.geometry
+        query="a"  # constant; this diagnostic never accepts an input string
+        first,edit=self._key_edit(shell,geo,authorize,query)
+        if not self._empty_key_field(first,edit):
+            raise LiveSearchError("server_keyboard_search_not_empty")
+        time.sleep(.15)
+        prior,row=self._key_edit(shell,geo,authorize,query,edit)
+        baseline=nav._edit_crop(prior,row)
+        marker=_caret_crop(prior,row)
+        result_before=_viewport(prior)[1]
+        if (not self._empty_key_field(prior,row) or _viewport(first)[1]!=result_before or
+                not _matching_edit(nav._edit_crop(first,edit),baseline,_caret_crop(first,edit),marker)):
+            raise LiveSearchError("server_keyboard_empty_proof_changed")
+        self._one_x11_key(shell,geo,self._edit_rect(prior,row),"a",authorize)
+        time.sleep(.42)
+        observed,seen=self._key_edit(shell,geo,authorize,query,row,attempted=True)
+        time.sleep(.24)
+        final,confirmed=self._key_edit(shell,geo,authorize,query,row,attempted=True)
+        pixels=nav._edit_crop(final,confirmed)
+        caret=_caret_crop(final,confirmed)
+        pixels_changed=not _matching_edit(baseline,pixels,marker,caret)
+        stable_input=_matching_edit(nav._edit_crop(observed,seen),pixels,_caret_crop(observed,seen),caret)
+        observed_view,final_view=_viewport(observed)[1],_viewport(final)[1]
+        result_changed=observed_view==final_view and final_view!=result_before
+        conflict=bool((seen[10]&1024 and not seen[10]&16384) or
+                      (confirmed[10]&1536 and not confirmed[10]&16384))
+        native="mismatch" if conflict else "uia_value" if confirmed[10]&16384 else "unavailable"
+        if native=="unavailable":
+            try:
+                native=self.hybrid._native_read_search_value(
+                    shell,{**final,"_verified_visual_chat":True},confirmed,query,authorize)
+            except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+                raise LiveSearchError("server_keyboard_observation_failed",True) from exc
+        if native in {"uia_value","msaa_value","win32_value"}:
+            state="keyboard_ascii_verified" if stable_input and pixels_changed else "keyboard_ascii_received_unpainted"
+            evidence=native
+        elif (native=="unavailable" and stable_input and pixels_changed and result_changed and
+              self._ascii_a_visible(pixels)):
+            state,evidence="keyboard_ascii_verified","exact_edit_crop_and_new_results"
+        else:
+            state,evidence="keyboard_ascii_inconclusive",native
+        return {"state":state,"transport":"x11","evidence":evidence,"action_attempted":True,
+                "edit_pixels_changed":pixels_changed,"edit_pixels_stable":stable_input,
+                "result_view_changed":result_changed}
+
     def _query(self,book,query,request,authorize,*,started):
         self._claim_request(book,request)
         shell,geo=book.shell,book.geometry
@@ -921,4 +1048,8 @@ class LiveSearchCheck:
                 return self._query(book,query,request,authorize,started=started)
             if stage=="motion":
                 return self._motion(book,request,authorize)
+            if stage=="motion_x11":
+                return self._x11_motion(book,request,authorize)
+            if stage=="ascii_x11":
+                return self._x11_ascii(book,request,authorize)
             return self._results(book,result,kind,authorize)
