@@ -423,3 +423,65 @@ class NativeCaretTests(TestCase):
         self.assertFalse(any("합성방" in str(line) for line in lines))
         clip.assert_not_called()
         room.desktop.press.assert_not_called()
+
+    def test_stale_search_repaints_once_and_rechecks_without_second_paste(self):
+        # 목적/방법: 첫 프레임은 오래된 모습이다. 같은 창 크기를 바꾼 후 새 정확한 접근성 값만 통과한다.
+        window=Shell(10,20,"start","카카오톡",400,640)
+        maximized=Shell(10,20,"start","카카오톡",1280,800)
+        owned=[16,122,83,164,19,50004,0,1,0,0,48]
+        normal={"bounds":[440,80,400,640],"rows":[owned],"_native_search_caret":self.caret,
+                "_verified_visual_chat":True}
+        fresh={**self.data,"rows":[[*self.edit[:-1],48|16384]],"_verified_visual_chat":True}
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        room.native.verify_query.side_effect=ClosedRoomError("search_text_unverified")
+        receipts=[{"state":"observed","mode":"normal","geometry":{"after":[400,640]}},
+                  {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[1280,800]}}]
+        with patch.object(room,"_observe",side_effect=[normal]*6+[fresh]), \
+             patch.object(room,"_guard_shell",return_value=(440,80,400,640)), \
+             patch.object(h,"shell_identity",return_value=maximized),patch.object(h.time,"sleep"), \
+             patch.object(h,"temporary_clipboard",return_value=nullcontext()) as clip, \
+             patch.object(h.window_maximize,"display_mode",side_effect=receipts) as resize:
+            self.assertEqual(room._prepare_search_once(window,"테스트방",authorize=Mock(),recover_query_paint=True),
+                             (maximized,fresh,True))
+        clip.assert_called_once()
+        self.assertEqual([c.args for c in room.desktop.press.call_args_list],[("ctrl+a",),("ctrl+v",)])
+        self.assertEqual(resize.call_count,2)
+        self.assertEqual(resize.call_args.args[1],"maximize")
+
+    def test_repaint_window_identity_change_never_confirms_or_repeats(self):
+        # 목적/방법: 화면 조정 뒤 다른 프로세스/창이면 같은 쿼리를 관측하거나 다시 입력하지 않는다.
+        window=Shell(10,20,"start","카카오톡",400,640)
+        changed=Shell(11,21,"new","카카오톡",1280,800)
+        receipts=[{"state":"observed","mode":"normal","geometry":{"after":[400,640]}},
+                  {"state":"changed","mode":"maximized","geometry":{"before":[400,640],"after":[1280,800]}}]
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        observer=Mock()
+        with patch.object(room,"_guard_shell",return_value=(440,80,400,640)), \
+             patch.object(h,"shell_identity",return_value=changed),patch.object(h.time,"sleep"), \
+             patch.object(h.window_maximize,"display_mode",side_effect=receipts), \
+             self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+            room._repaint_search_readback(window,{}, "테스트방",Mock(),observer)
+        observer.assert_not_called()
+        room.desktop.press.assert_not_called()
+
+    def test_repaint_uses_only_exact_crop_and_does_not_override_provider_conflict(self):
+        # 목적/방법: UIA가 값을 못 읽을 때만 편집칸 크롭을 비교한다. 공백·이모지 차이를 허용하지 않는다.
+        window=Shell(10,20,"start","카카오톡",1280,800)
+        restored=Shell(10,20,"start","카카오톡",400,640)
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        receipts=[{"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}},
+                  {"state":"changed","mode":"normal","geometry":{"before":[1280,800],"after":[400,640]}}]
+        for flags,reads,exact,uses_ocr in ((48,{"합성방"},False,True),
+                                           (48,{"합성방🩷"},True,True),
+                                           (48|1024,{"합성방🩷"},False,False)):
+            frame={"bounds":[440,80,400,640],"rows":[[16,122,83,164,19,50004,0,1,0,0,flags]],
+                   "_verified_visual_chat":True}
+            with self.subTest(flags=flags,exact=exact),patch.object(room,"_guard_shell",return_value=(0,0,1280,800)), \
+                 patch.object(h,"shell_identity",return_value=restored),patch.object(h.time,"sleep"), \
+                 patch.object(h.window_maximize,"display_mode",side_effect=receipts), \
+                 patch.object(h,"_image"),patch.object(h,"_ocr_names",return_value=reads) as ocr:
+                self.assertEqual(room._repaint_search_readback(window,{}, "합성방🩷",Mock(),lambda:frame),
+                                 (restored,frame,exact))
+                self.assertEqual(ocr.called,uses_ocr)
+        room.desktop.press.assert_not_called()
+        room.native.verify_query.assert_not_called()

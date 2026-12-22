@@ -125,7 +125,7 @@ class OpenReview:
             authorize()
             h=self.hybrid
             shell,data,query_verified=h.prepare_search(
-                query_name,authorize=authorize,require_exact_query=True)
+                query_name,authorize=authorize,require_exact_query=True,recover_query_paint=True)
             h._guard_shell(shell,data)
             evidence,query,images,rows=_snapshot_evidence(data)
             if ignore_emoji and len(rows)!=1:

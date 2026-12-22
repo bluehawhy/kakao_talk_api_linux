@@ -16,7 +16,7 @@ import os
 
 from PIL import Image, ImageChops, ImageOps
 
-from app import accessibility_navigation as nav
+from app import accessibility_navigation as nav, window_maximize
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
 from app.auto_self_room import AutoSelfError, AutoSelfRoom, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, shell_identity, verified_new_foreground
@@ -470,7 +470,8 @@ class HybridRoom:
         self._guard_shell(shell,data)
         return point
 
-    def prepare_search(self,name,*,authorize,strict=False,before_search=None,require_exact_query=False):
+    def prepare_search(self,name,*,authorize,strict=False,before_search=None,require_exact_query=False,
+                       recover_query_paint=False):
         # The search filter is replaceable. Recover once after a verified
         # move/resize of the same main window, never after opening a room or
         # pasting/sending a message.
@@ -487,7 +488,8 @@ class HybridRoom:
         for attempt in range(2):
             try:
                 return self._prepare_search_once(shell,name,authorize=authorize,strict=strict,
-                                                 require_exact_query=require_exact_query)
+                                                 require_exact_query=require_exact_query,
+                                                 recover_query_paint=recover_query_paint)
             except (NamedChatError,DesktopError) as exc:
                 if attempt:
                     raise
@@ -587,7 +589,84 @@ class HybridRoom:
               "role",role if detailed else 0,flush=True)
         return outcome==b"search_input_exact"
 
-    def _prepare_search_once(self,shell,name,*,authorize,strict=False,require_exact_query=False):
+    def _repaint_search_readback(self,shell,data,name,authorize,observe):
+        """Repaint the same client once after a write; never enter text again."""
+        try:
+            authorize()
+            before=self._guard_shell(shell,data)
+            expected=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
+            mode=window_maximize.display_mode(authorize,expected=expected)
+            initial=mode.get("mode")
+            if (mode.get("state")!="observed" or initial not in {"normal","maximized"} or
+                    mode.get("geometry",{}).get("after")!=list(before[2:])):
+                _reject("search_repaint_unconfirmed")
+            action="maximize" if initial=="normal" else "restore"
+            print("KAKAO_HYBRID search_readback_repaint",action,flush=True)
+            resized=window_maximize.display_mode(authorize,action,expected=expected)
+            measured=resized.get("geometry",{})
+            if (resized.get("state")!="changed" or
+                    resized.get("mode")!=("maximized" if initial=="normal" else "normal") or
+                    measured.get("before")!=list(before[2:]) or measured.get("after")==measured.get("before")):
+                _reject("search_repaint_unconfirmed")
+            time.sleep(.28)
+            fresh=shell_identity(shell.id,focused=True)
+            if not self._same_client(shell,fresh) or measured.get("after")!=[fresh.width,fresh.height]:
+                _reject("search_repaint_unconfirmed")
+
+            def read():
+                frame=observe()
+                self._guard_shell(fresh,frame)
+                if nav.main_render_missing(frame) or not nav._header(frame):
+                    _reject("search_repaint_unconfirmed")
+                options=[r for r in nav._search_edits(frame) if r[2]>=58]
+                caret=nav._keyboard_search_edit(frame)
+                if len(options)>1 or (options and caret is not None and options[0][1:6]!=caret[1:6]):
+                    _reject("search_repaint_unconfirmed")
+                edit=options[0] if options else caret
+                if edit is None:
+                    _reject("search_repaint_unconfirmed")
+                return frame,edit,caret is not None
+
+            result,edit,focused=read()
+            if edit[10]&16384:
+                method="uia"
+            elif edit[10]&1536:
+                method="mismatch"
+            else:
+                method="unverified"
+                if focused:
+                    try:
+                        self.native.verify_query(fresh,name)
+                    except DesktopError:
+                        pass
+                    else:
+                        method="exact_copy"
+                    again,current,_=read()
+                    if current[1:6]!=edit[1:6]:
+                        _reject("search_repaint_unconfirmed")
+                    result,edit=again,current
+                if edit[10]&1536 and not edit[10]&16384:
+                    method="mismatch"
+                elif edit[10]&16384:
+                    method="uia"
+                elif method=="unverified":
+                    # Visual evidence is restricted to the proven Edit and
+                    # must preserve every character (including spaces/emoji).
+                    if _norm(name) in _ocr_names(_image(result),_rect(edit)):
+                        method="exact_crop"
+                # Do not hand a stale crop/row to the caller after a reflow.
+                authorize()
+                self._guard_shell(fresh,result)
+            print("KAKAO_HYBRID search_readback_repaint_result",method,flush=True)
+            return fresh,result,method in {"uia","exact_copy","exact_crop"}
+        except (NamedChatError,DesktopError,OSError,ValueError):
+            # The outer search loop may retry pre-input geometry failures.
+            # It must never repeat a write because this repaint/readback failed.
+            print("KAKAO_HYBRID search_readback_repaint_result", "not_confirmed",flush=True)
+            _reject("search_text_unverified")
+
+    def _prepare_search_once(self,shell,name,*,authorize,strict=False,require_exact_query=False,
+                             recover_query_paint=False):
         tab_trace=[]
 
         def log_tab_failure(reason):
@@ -821,7 +900,9 @@ class HybridRoom:
                         # A geometry/focus failure after possible input must not
                         # rerun query replacement against a new desktop state.
                         _reject("hybrid_search_field_unverified")
-                    if nav.main_render_missing(result):
+                    if not exact and recover_query_paint and not strict:
+                        shell,result,exact=self._repaint_search_readback(shell,result,name,authorize,snapshot)
+                    elif nav.main_render_missing(result):
                         # Recover and re-read ownership/value only. No search write is replayed.
                         result=require_rendered_client(result)
                         exact=bool(nav.target(result,"query_self")[10]&16384)
@@ -855,13 +936,23 @@ class HybridRoom:
                         copied=True
                     except DesktopError:
                         pass  # A fixed OCR check follows; never retype.
-                data=require_rendered_client(snapshot())
+                try:
+                    data=snapshot()
+                    if recover_query_paint and not strict and nav.main_render_missing(data):
+                        return self._repaint_search_readback(shell,data,name,authorize,snapshot)
+                    data=require_rendered_client(data)
+                except (NamedChatError,DesktopError) as exc:
+                    if recover_query_paint:
+                        _reject("search_text_unverified")
+                    raise
                 if not nav._header(data) or not nav._search_edit(data):
                     _reject("hybrid_control_unverified")
                 self._guard_shell(shell,data)
                 query_uia=bool(nav.target(data,"query_self")[10]&16384)
                 search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
                 query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
+                if not query_verified and recover_query_paint and not strict:
+                    return self._repaint_search_readback(shell,data,name,authorize,snapshot)
                 print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
             return shell,data,query_verified
 
@@ -879,11 +970,17 @@ class HybridRoom:
                 # The fallback's physical click/paste may have run. Do not
                 # let prepare_search's geometry retry repeat that action.
                 _reject("search_text_unverified")
+            if recover_query_paint:
+                _reject("search_text_unverified")
             raise
 
-    def open(self,name,*,authorize,before_search=None):
+    def open(self,name,*,authorize,before_search=None,recover_query_paint=False):
         options={"before_search":before_search} if before_search is not None else {}
+        if recover_query_paint:
+            options["recover_query_paint"]=True
         shell,data,query_verified=self.prepare_search(name,authorize=authorize,**options)
+        if recover_query_paint and not query_verified:
+            _reject("search_text_unverified")
         # The search string is a filter, not the identity. If OCR cannot
         # read it, independently verified unique result+native title suffices.
         row=_row(data,name)

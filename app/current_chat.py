@@ -119,7 +119,7 @@ class CurrentChat:
             except RoomTargetError as exc:
                 if exc.code != "room_not_found":
                     raise
-                focus = self.hybrid.open(name, authorize=authorize)
+                focus = self.hybrid.open(name, authorize=authorize, recover_query_paint=True)
             return self._finish_open(focus, authorize)
 
     def open_selected(self, authorize):
