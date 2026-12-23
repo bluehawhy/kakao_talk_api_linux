@@ -18,6 +18,7 @@ from app.hybrid_room import _image
 from app.live_search_check import LiveSearchError, TabProof
 from app.named_chat import NamedChatError
 from app.ownership_probe import ClipRecovery
+from app.pointer_neutral import park_from_rail
 
 _TAB={"friends_tab":"friends","chats_tab":"chats"}
 _NATIVE={"search_button":3,"search_edit":4,"list_item":5}
@@ -304,6 +305,30 @@ class Diagnostics:
                         guard()
                         observe_idle()
                         _run(*args,**kwargs)
+                    # Leave the *previous* rail hover before resolving the
+                    # same ticket again. The ticket never changes, and no
+                    # click is dispatched by parking.
+                    stage="neutral_pointer"
+                    parked=park_from_rail(frame,xid,point,guard=guard,observe=observe_idle,
+                                          move=_run,capture=self.desktop.screenshot_png)
+                    if parked is not None:
+                        stage="neutral_reobserve"
+                        try:
+                            frame=self._resolve(proof,idx,authorize,rail=rail)
+                        except DesktopError as exc:
+                            if str(exc) not in {"main_scope_unverified","accessibility_frame_changed"} or time.monotonic()-started>=12:
+                                raise
+                            print("KAKAO_UIA_NUMBER_FRAME","neutral_read_only_reobserve",flush=True)
+                            time.sleep(.15)
+                            guard()
+                            if confirm_pointer(parked,xid,observe=observe_idle) is not None:
+                                raise DesktopError("neutral_pointer_unverified")
+                            frame=self._resolve(proof,idx,authorize,rail=rail)
+                        self._log_target_frame(stage,frame,idx)
+                        if confirm_pointer(parked,xid,observe=observe_idle) is not None:
+                            raise DesktopError("neutral_pointer_unverified")
+                        before_motion=frame
+                    stage="settle_pointer"
                     moved=settle_pointer(point,xid,move=observed_move,observe=observe_idle)
                     print("KAKAO_UIA_NUMBER_POINTER","settled",moved or "verified",flush=True)
                     if moved=="owner":
@@ -368,7 +393,8 @@ class Diagnostics:
             except (DesktopError,ValueError,OSError) as exc:
                 codes={"window_changed","main_scope_unverified","snapshot_row_changed","ambiguous_target","keyboard_focus_changed",
                        "snapshot_frame_changed","pointer_owner_unverified","pointer_button_held","x11_keyboard_focus_unverified","accessibility_frame_changed",
-                       "accessibility_geometry_mismatch","accessibility_window_changed"}
+                       "accessibility_geometry_mismatch","accessibility_window_changed",
+                       "neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable"}
                 reason=str(exc) if str(exc) in codes else "action_result_unavailable"
                 print("KAKAO_UIA_NUMBER_BLOCKED",mode,stage,reason,flush=True)
                 return done("unconfirmed" if attempted else "blocked",reason,attempted)

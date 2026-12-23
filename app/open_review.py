@@ -19,6 +19,8 @@ from app.hybrid_room import _image, _rect, _reject, _norm, result_rows, title_re
 from app.internal_draft import temporary_clipboard
 from app.named_chat import NamedChatError
 from app.room_title import emoji_review_query, emoji_review_title_matches
+from app.pointer_neutral import park_from_rail
+from app.auto_self_room import _pointer_path, confirm_pointer
 from app.wine_list_previews import _ocr
 
 
@@ -477,6 +479,36 @@ class OpenReview:
                         "x11_owned":evidence["x11"]["target_in_path"],
                         "win32_owned":bool(evidence["win32"]["title_hit_owned"]),
                         "uia_owned":bool(evidence["win32"]["uia_owned"])}
+            if not direct_only:
+                # The reviewed target is a title, not the old mouse position.
+                # Park an earlier rail hover if present, then reprove every
+                # immutable crop/row already authorized by the one-use ticket.
+                # Only this explicit Open may move the pointer; existing-only
+                # result discovery remains read-only.
+                selected=rows[index]
+                x,y,_,_=data["bounds"]
+                point=(x+selected[1]+min(selected[3]//4,81),
+                       y+selected[2]+min(selected[4]//3,22))
+                def same_main():
+                    authorize()
+                    h._guard_shell(item.shell,data)
+                def idle_pointer():
+                    return _pointer_path(require_idle=True)
+                parked=park_from_rail(data,item.shell.id,point,guard=same_main,observe=idle_pointer,
+                                      move=_run,capture=h.desktop.screenshot_png)
+                if parked is not None:
+                    if item.existing_only:
+                        data=nav.inspect(authorize,h.desktop,target_name=item.query_name,
+                                         native_context=True,native_timeout=4)
+                        self._existing_edit(data,item.query_name,rendered_required=item.rendered_query_required)
+                    else:
+                        data=h._observe(authorize,item.query_name)
+                    same_main()
+                    after,_,_,rows=_snapshot_evidence(data,authorized_recheck=True)
+                    if (not _same_evidence(item.evidence,after) or
+                            confirm_pointer(parked,item.shell.id,observe=idle_pointer) is not None):
+                        _reject("open_review_frame_changed")
+                    print("KAKAO_OPEN_REVIEW neutral_rechecked",len(rows),flush=True)
             if item.ignore_emoji:
                 if len(rows)!=1:
                     _reject("open_review_emoji_ambiguous")

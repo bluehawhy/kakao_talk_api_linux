@@ -1546,6 +1546,9 @@ _named_chat = NamedChat(
 def _named_chat_error(exc) -> JSONResponse:
     if isinstance(exc, (NamedChatError, RoomTargetError, ClosedRoomError)):
         return JSONResponse({"detail": {"code": exc.code}}, status_code=exc.status, headers=NO_STORE)
+    if isinstance(exc, DesktopError) and str(exc) in {"neutral_pointer_unavailable","neutral_pointer_changed",
+            "neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held"}:
+        return JSONResponse({"detail":{"code":str(exc)}},status_code=409,headers=NO_STORE)
     return JSONResponse({"detail": {"code": "desktop_blocked"}}, status_code=409, headers=NO_STORE)
 
 
@@ -1945,7 +1948,7 @@ def check_accessibility_navigation(body: NavigationCheckRequest,
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (DesktopError, ValueError, OSError) as exc:
-        allowed={"chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid"}
+        allowed={"chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held"}
         code=str(exc) if str(exc) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)

@@ -290,10 +290,11 @@ class HybridRoomTests(unittest.TestCase):
                             "uia_enabled":0,"uia_offscreen":1,"title_hit_owned":1}
         with patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
              patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
-             patch.object(h,"_run",side_effect=[b"",json.dumps(receipt(anchor)).encode()]) as run, \
+             patch.object(h,"_run",return_value=json.dumps(receipt(anchor)).encode()) as run, \
              patch.object(h,"settle_pointer",return_value=None),patch.object(h,"_pointer_path",return_value=(anchor,[42])):
             room._click_verified_result(shell,data,target,Mock())
-        self.assertEqual(run.call_args_list[1].args[-1],"70,122,320,60,50007,150,142")
+        self.assertEqual(run.call_args.args[-1],"70,122,320,60,50007,150,142")
+        run.assert_called_once()
         control.click_positioned.assert_called_once_with(guard=ANY,count=2)
 
     def test_dual_result_rejects_wrong_win32_root_and_late_x11_ownership(self):
@@ -307,11 +308,13 @@ class HybridRoomTests(unittest.TestCase):
         for invalid in ("root","pid","uia","late_x11"):
             with self.subTest(invalid=invalid):
                 control=Mock();room=h.HybridRoom(desktop=control,native=Mock())
-                current=[None]
+                current=[(0,0)]
+                probed=[False]
                 def run(*args,**kwargs):
                     if args[0]=="xdotool":
                         current[0]=tuple(map(int,args[-2:]))
                         return b""
+                    probed[0]=True
                     hit={**fg,**({"root":31} if invalid=="root" else {"pid":100} if invalid=="pid" else {})}
                     uia={**fg,"pid":100} if invalid=="uia" else zero
                     return json.dumps({"point":list(current[0]),"matches":1,"foreground":fg,"hit":hit,"uia_native":uia,
@@ -319,8 +322,8 @@ class HybridRoomTests(unittest.TestCase):
                         "uia_enabled":0,"uia_offscreen":1,"title_hit_owned":1}).encode()
                 with patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
                      patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
-                     patch.object(h,"_run",side_effect=run),patch.object(h,"settle_pointer",return_value=None), \
-                     patch.object(h,"_pointer_path",side_effect=lambda:(current[0],[99] if invalid=="late_x11" else [42])):
+                     patch.object(h,"_run",side_effect=run), \
+                     patch.object(h,"_pointer_path",side_effect=lambda **kw:(current[0],[99] if invalid=="late_x11" and probed[0] else [42])):
                     with self.assertRaisesRegex(NamedChatError,"hybrid_control_unverified"):
                         room._click_verified_result(shell,data,target,Mock())
                 control.click.assert_not_called()
@@ -337,12 +340,17 @@ class HybridRoomTests(unittest.TestCase):
         receipt={"point":list(chosen),"matches":1,"foreground":fg,"hit":fg,"uia_native":fg,
                  "uia_pid":99,"uia_hit_role":50007,"uia_hit_same":1,"uia_owned":1,
                  "uia_enabled":1,"uia_offscreen":0,"title_hit_owned":1}
+        current=[(0,0)]
+        def command(*args,**kwargs):
+            if args[0]=="xdotool":
+                current[0]=tuple(map(int,args[-2:]))
+                return b""
+            return json.dumps(receipt).encode()
         with patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
              patch.object(h,"_image"),patch.object(h,"_crop"),patch.object(h,"same_frame",return_value=True), \
-             patch.object(h,"_run",side_effect=[b"",b"",json.dumps(receipt).encode()]) as run, \
-             patch.object(h,"settle_pointer",side_effect=["owner",None]), \
+             patch.object(h,"_run",side_effect=command) as run, \
              patch("app.ownership_probe.release_matching_clip",return_value=False), \
-             patch.object(h,"_pointer_path",return_value=(chosen,[42])):
+             patch.object(h,"_pointer_path",side_effect=lambda **kw:(current[0],[42] if current[0]==chosen else [99])):
             room._click_verified_result(shell,data,target,Mock())
         self.assertEqual(run.call_count,3)
         room.desktop.click_positioned.assert_called_once_with(guard=ANY,count=2)
@@ -761,7 +769,8 @@ class HybridRoomTests(unittest.TestCase):
         typed={**chats,"rows":[tab,[*edit[:-1],48|1024|16384]]}
         native.shortcut.side_effect=lambda _:actions.append("shortcut")
         control.press.side_effect=lambda key:actions.append(key)
-        def click(_,data,row,authorize,*,on_dispatch):
+        def click(_,data,row,authorize,*,on_dispatch,observe):
+            self.assertTrue(callable(observe))
             self.assertIn(row,data["rows"])
             on_dispatch()
             actions.append(row[0])

@@ -455,7 +455,13 @@ class HybridRoom:
         # An absolute point can become stale between the screenshot and input.
         # Recheck geometry and actual pointer ancestry before any click.
         from app.ownership_probe import ClipRecovery
-        reason=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
+        def idle_pointer():
+            return _pointer_path(require_idle=True)
+        def guarded_move(*args,**kwargs):
+            self._guard_click_frame(shell,data,authorize)
+            idle_pointer()
+            _run(*args,**kwargs)
+        reason=settle_pointer(point,shell.id,move=guarded_move,observe=idle_pointer)
         if reason=="owner":
             ClipRecovery().attempt(shell.id,point,
                                    lambda:self._guard_click_frame(shell,data,authorize))
@@ -469,13 +475,44 @@ class HybridRoom:
             _reject("hybrid_frame_changed")
         self._guard_shell(shell,data)
         if point is not None:
-            reason=confirm_pointer(point,shell.id,observe=_pointer_path)
+            reason=confirm_pointer(point,shell.id,observe=lambda:_pointer_path(require_idle=True))
             if reason is not None:
                 print("KAKAO_HYBRID geometry_rejected pointer_owner",
                       "expected_point",point,"reason",reason,flush=True)
                 _reject("hybrid_control_unverified")
 
-    def _click_main(self,shell,data,row,authorize,*,on_dispatch=None):
+    def _click_main(self,shell,data,row,authorize,*,on_dispatch=None,observe=None):
+        # Only an explicit same-window preparation may park a prior hover.
+        # Re-enumerate the requested public control before any input; callers
+        # without the fresh observation callback keep the old strict path.
+        if observe is not None:
+            from app.pointer_neutral import park_from_rail
+            geom=self._guard_shell(shell,data)
+            x,y,_,_=data["bounds"]
+            point=(x+row[1]+row[3]//2,y+row[2]+row[4]//2)
+            def guard():
+                authorize()
+                if self._guard_shell(shell,data)!=geom:
+                    _reject("hybrid_window_geometry_changed")
+            def idle_pointer():
+                return _pointer_path(require_idle=True)
+            parked=park_from_rail(data,shell.id,point,guard=guard,observe=idle_pointer,
+                                  move=_run,capture=self.desktop.screenshot_png)
+            if parked is not None:
+                fresh=observe()
+                self._guard_shell(shell,fresh)
+                action={50019:"chat_tab",50000:"search_button",50004:"query_self"}.get(row[5])
+                if action is None:
+                    _reject("hybrid_control_unverified")
+                try:
+                    selected=nav.target(fresh,action)
+                except nav.NavigationError:
+                    _reject("hybrid_control_unverified")
+                if (selected[1:6]!=row[1:6] or selected[8]!=row[8] or
+                        tuple(fresh["bounds"])!=tuple(data["bounds"]) or
+                        confirm_pointer(parked,shell.id,observe=idle_pointer) is not None):
+                    _reject("hybrid_control_unverified")
+                data,row=fresh,selected
         point=self._main_target(shell,data,row,authorize)
         dispatched=False
         def before_dispatch():
@@ -943,7 +980,7 @@ class HybridRoom:
                 headings_before=bool(nav._heading_candidates(data))
                 nav.record_chat_tab(tab_trace,"tab_target",data)
                 tab_trace[-1]["selected_row"]=r[0]
-                clicked=self._click_main(shell,data,r,authorize,on_dispatch=on_dispatch)
+                clicked=self._click_main(shell,data,r,authorize,on_dispatch=on_dispatch,observe=snapshot)
                 if isinstance(clicked,tuple):
                     tab_trace[-1]["screen_point"]=clicked
                     print("KAKAO_NAV_POINT chat_tab",data["bounds"],r[1:5],clicked,flush=True)
@@ -1000,7 +1037,7 @@ class HybridRoom:
                         self.native.shortcut(shell)
                         print("KAKAO_HYBRID search_shortcut toolbar_unverified",flush=True)
                     else:
-                        self._click_main(shell,data,button,authorize,on_dispatch=on_dispatch)
+                        self._click_main(shell,data,button,authorize,on_dispatch=on_dispatch,observe=snapshot)
                 search_activated=True
                 time.sleep(.45)
                 data=snapshot()
@@ -1196,7 +1233,7 @@ class HybridRoom:
             with phase(Phase.ENTER_QUERY):
                 if owned_fallback:
                     print("KAKAO_HYBRID native_search_fallback pointer_attempt",flush=True)
-                clicked=self._click_main(shell,data,row,authorize,on_dispatch=on_dispatch)
+                clicked=self._click_main(shell,data,row,authorize,on_dispatch=on_dispatch,observe=snapshot)
                 owned_input_started=True
                 if owned_fallback:
                     print("KAKAO_HYBRID native_search_fallback pointer_checked",flush=True)
@@ -1289,7 +1326,43 @@ class HybridRoom:
         # The search string is a filter, not the identity. If OCR cannot
         # read it, independently verified unique result+native title suffices.
         row=_row(data,name)
+        data,row=self._park_exact_result(shell,data,row,name,authorize)
         return self.select_open(shell,data,row,name,authorize=authorize)
+
+    def _park_exact_result(self,shell,data,row,name,authorize,*,strict=False):
+        from app.pointer_neutral import park_from_rail
+        from app.open_review import _snapshot_evidence, _same_evidence
+        x,y,_,_=data["bounds"]
+        point=(x+row[1]+min(row[3]//4,81),y+row[2]+min(row[4]//3,22))
+        def guard():
+            authorize()
+            self._guard_shell(shell,data)
+        def idle_pointer():
+            return _pointer_path(require_idle=True)
+        parked=park_from_rail(data,shell.id,point,guard=guard,observe=idle_pointer,
+                              move=_run,capture=self.desktop.screenshot_png)
+        if parked is None:
+            return data,row
+        # The query and every candidate's bounded title crop must remain
+        # exactly the same. Retain the strict UIA-only route when requested.
+        before,_,_,_=_snapshot_evidence(data,authorized_recheck=True)
+        fresh=self._observe(authorize,name)
+        self._guard_shell(shell,fresh)
+        after,_,_,rows=_snapshot_evidence(fresh,authorized_recheck=True)
+        if (not _same_evidence(before,after) or
+                confirm_pointer(parked,shell.id,observe=idle_pointer) is not None):
+            _reject("hybrid_frame_changed")
+        if strict:
+            candidates=[r for r in rows if r[10]&65536]
+            if len(rows)!=1 or len(candidates)!=1:
+                _reject("strict_uia_room_unverified")
+            selected=candidates[0]
+        else:
+            selected=_row(fresh,name)
+        if selected[1:6]!=row[1:6]:
+            _reject("hybrid_result_unverified")
+        print("KAKAO_HYBRID neutral_result_rechecked",len(rows),flush=True)
+        return fresh,selected
 
     def open_accessibility(self,name,*,authorize):
         shell,data,query_verified=self.prepare_search(name,authorize=authorize,strict=True)
@@ -1300,7 +1373,8 @@ class HybridRoom:
         # the target, even when Wine does not expose the search input value.
         if len(candidates)!=1 or len(exact)!=1:
             _reject("strict_uia_room_unverified")
-        return self.select_open(shell,data,exact[0],name,authorize=authorize)
+        data,row=self._park_exact_result(shell,data,exact[0],name,authorize,strict=True)
+        return self.select_open(shell,data,row,name,authorize=authorize)
 
     def select_open(self,shell,data,row,name,*,authorize,direct_only=False):
         with phase(Phase.SELECT_ROOM):
@@ -1426,11 +1500,16 @@ class HybridRoom:
             self._guard_shell(shell,data)
             if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
                 _reject("hybrid_frame_changed")
-            _run("xdotool","mousemove",str(point[0]),str(point[1]),timeout=1)
-            why=settle_pointer(point,shell.id,move=_run,observe=_pointer_path)
+            def idle_pointer():
+                return _pointer_path(require_idle=True)
+            def guarded_move(*args,**kwargs):
+                self._guard_click_frame(shell,data,authorize)
+                idle_pointer()
+                _run(*args,**kwargs)
+            why=settle_pointer(point,shell.id,move=guarded_move,observe=idle_pointer)
             if why=="owner" and not recovery.attempted:
                 recovery.attempt(shell.id,point,lambda:self._guard_click_frame(shell,data,authorize))
-                why=confirm_pointer(point,shell.id,observe=_pointer_path)
+                why=confirm_pointer(point,shell.id,observe=idle_pointer)
             if why is not None:
                 print("KAKAO_DUAL_RESULT x11_rejected",point,why,flush=True)
                 continue
@@ -1462,10 +1541,12 @@ class HybridRoom:
             self._guard_shell(shell,data)
             if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
                 _reject("hybrid_frame_changed")
-            actual,path=_pointer_path()
+            actual,path=idle_pointer()
             if actual!=point or shell.id not in path:
                 print("KAKAO_DUAL_RESULT final_x11_rejected",point,actual,flush=True)
-                continue
+                # A previously verified hit changed during the native probe.
+                # Do not chase newly moved targets or try another coordinate.
+                _reject("hybrid_control_unverified")
             print("KAKAO_DUAL_RESULT verified",point,"x11",shell.id,"win32",foreground["hwnd"],
                   "uia_native",uia["hwnd"],flush=True)
             return point

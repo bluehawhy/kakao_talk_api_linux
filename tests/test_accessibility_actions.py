@@ -150,6 +150,21 @@ class ByNumberTests(unittest.TestCase):
         self.move.assert_called_once()
         self.control.click_positioned.assert_called_once()
 
+    def test_neutral_motion_requires_fresh_original_ticket_target_before_click(self):
+        # 목적/방법: neutral 이동 후에도 번호/Name/좌표가 같아야 한다.
+        # 바뀐 target을 새로 승인하지 않으며 키보드로 우회하지 않는다.
+        from copy import deepcopy
+        changed=deepcopy(self.frame)
+        changed["rows"][0][2]+=1
+        for second,reason in ((self.frame,None),(changed,"snapshot_row_changed")):
+            with self.subTest(reason=reason),patch.object(actions,"park_from_rail",return_value=(200,9)):
+                self.control.click_positioned.reset_mock()
+                self.inspect.side_effect=[self.frame,second,self.frame] if reason is None else [self.frame,second]
+                result=self.call(self.svc.issue(self.frame,"A"))
+                self.assertEqual(result["reason"],reason)
+                self.assertEqual(result["action_attempted"],reason is None)
+                self.assertEqual(self.control.click_positioned.call_count,int(reason is None))
+
     def test_retry_requires_exact_row_and_idle_pointer_and_never_accepts_persistent_repaint(self):
         # 목적/방법: 둘째 읽기에서 다른 행/프레임이면 실제 클릭 없이
         # 종료하며, 선택되지 않은 상태를 성공으로 판정하지 않는다.

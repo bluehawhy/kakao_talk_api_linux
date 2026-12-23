@@ -65,6 +65,17 @@ class OpenReviewTests(TestCase):
         self.h.paste.assert_not_called()
         self.h.send.assert_not_called()
 
+    def test_neutral_reobserve_keeps_reviewed_title_crops_and_disallows_changed_result(self):
+        # 목적/방법: 명시적인 열기만 이전 hover에서 벗어나고,
+        # 그 뒤 title crop이 다르면 이전 검수 토큰으로 열 수 없다.
+        ticket=self.start()["ticket"]
+        self.h._observe.side_effect=[self.data,snapshot(variant="title")]
+        with patch("app.open_review.park_from_rail",return_value=(640,9)):
+            with self.assertRaisesRegex(NamedChatError,"open_review_frame_changed"):
+                self.confirm(ticket)
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
     def test_preview_searches_exact_query_without_opening_or_exposing_preview(self):
         # 목적/방법: 검수 단계는 검색만 수행하며 제목 PNG에 다음 줄 메시지를 넣지 않는다.
         result=self.start()

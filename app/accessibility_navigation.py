@@ -17,6 +17,7 @@ from app import window_maximize
 from app.accessibility_overlay import _crop, inspect, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.ownership_probe import ClipRecovery
+from app.pointer_neutral import park_from_rail
 from app.closed_room_target import NativeSearch, shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.named_chat import NamedChatError
@@ -601,6 +602,25 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         x,y,w,h=before["bounds"]
         px=x+row[1]+row[3]//2
         py=y+row[2]+row[4]//2
+        def same_main():
+            authorize()
+            if shell_identity(xid,focused=True)!=shell or _geometry(shell)!=geom:
+                raise NavigationError("navigation_window_changed")
+        def idle_pointer():
+            return _pointer_path(require_idle=True)
+        parked=park_from_rail(before,xid,(px,py),guard=same_main,observe=idle_pointer,
+                              move=_run,capture=control.screenshot_png)
+        if parked is not None:
+            fresh=_observe(authorize,control)
+            same_main()
+            # Same exact UIA control and current bounds; never transfer the
+            # old selection to a different row or silently enter another tab.
+            selected=target(fresh,action)
+            if (tuple(fresh["bounds"])!=tuple(before["bounds"]) or
+                    selected[1:6]!=row[1:6] or selected[8]!=row[8] or
+                    confirm_pointer(parked,xid,observe=idle_pointer) is not None):
+                raise NavigationError("navigation_target_unverified")
+            before,row=fresh,selected
         gx,gy,gw,gh=geom
         if not (gx<=px<gx+gw and gy<=py<gy+gh):
             raise NavigationError("navigation_target_unverified")
@@ -621,12 +641,16 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
 
         def guard_pointer():
             check_frame()
-            if confirm_pointer(point,xid,observe=_pointer_path) is not None:
+            if confirm_pointer(point,xid,observe=idle_pointer) is not None:
                 raise NavigationError("navigation_pointer_unverified")
 
         def prepare_pointer():
             check_frame()
-            reason=settle_pointer(point,xid,move=_run,observe=_pointer_path)
+            def move_idle(*args,**kwargs):
+                check_frame()
+                idle_pointer()
+                _run(*args,**kwargs)
+            reason=settle_pointer(point,xid,move=move_idle,observe=idle_pointer)
             if reason=="owner":
                 ClipRecovery().attempt(xid,point,check_frame)
             guard_pointer()
