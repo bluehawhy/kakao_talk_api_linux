@@ -250,15 +250,17 @@
             <button id="uia-tree-button" type="button" disabled>UIA 트리 원본</button>
             <button id="uia-inspect-button" type="button" disabled>UIA 접근성 요소 비교</button>
           </div>
-          <p class="ocr-summary">원본 Name에는 개인적인 채팅방 이름과 미리보기가 포함될 수 있어요. 동작 가능 번호는 최신 화면 조회에서 서버가 확인한 것만 사용할 수 있습니다.</p>
+          <p class="ocr-summary">원본 Name에는 개인적인 채팅방 이름과 미리보기가 포함될 수 있어요. 최신 트리의 번호를 입력하면 동작 후보인지, 확인만 가능한지 알 수 있어요.</p>
           <div class="controls">
-            <label>동작 (키보드용) · 접근성 번호 <input id="uia-number-keyboard" type="number" min="1" max="256" step="1" inputmode="numeric" disabled></label>
+            <label>동작 (키보드용) · 접근성 번호 <input id="uia-number-keyboard" type="number" min="1" max="256" step="1" inputmode="numeric" aria-describedby="uia-number-keyboard-hint" disabled></label>
             <button id="uia-number-keyboard-click" type="button" disabled>클릭</button>
           </div>
+          <p id="uia-number-keyboard-hint" class="ocr-summary" aria-live="polite"></p>
           <div class="controls">
-            <label>동작 (마우스용) · 접근성 번호 <input id="uia-number-mouse" type="number" min="1" max="256" step="1" inputmode="numeric" disabled></label>
+            <label>동작 (마우스용) · 접근성 번호 <input id="uia-number-mouse" type="number" min="1" max="256" step="1" inputmode="numeric" aria-describedby="uia-number-mouse-hint" disabled></label>
             <button id="uia-number-mouse-click" type="button" disabled>클릭</button>
           </div>
+          <p id="uia-number-mouse-hint" class="ocr-summary" aria-live="polite"></p>
           <div class="controls">
             <label>입력 <input id="uia-number-text" maxlength="512" autocomplete="off" disabled></label>
             <button id="uia-number-input" type="button" disabled>전송</button>
@@ -1313,22 +1315,46 @@
       const el=id=>document.getElementById("uia-number-"+id);
       const ids={keyboard:el("keyboard"),mouse:el("mouse")};
       const buttons={keyboard:el("keyboard-click"),mouse:el("mouse-click")};
+      const hints={keyboard:el("keyboard-hint"),mouse:el("mouse-hint")};
       const input=el("text"),send=el("input"),status=el("status"),eligible=el("eligible");
+      const notes={
+        element_role_not_supported:"이 유형은 번호로 동작시킬 수 없어요.",
+        element_name_empty:"접근성 Name이 비어 있어 동작을 검증할 수 없어요.",
+        element_name_unavailable:"접근성 공급자가 Name을 제공하지 않았어요.",
+        element_owner_unverified:"현재 카카오톡 요소의 위치·소유권을 확인하지 못했어요.",
+        element_scope_unverified:"현재 카카오톡 메인 화면을 확인하지 못했어요.",
+        element_name_unavailable_in_diagnostics:"이 요소의 Name은 진단 화면에 표시하거나 동작에 사용할 수 없어요.",
+        element_action_unverified:"이 번호가 안전하게 동작할 대상인지 확인하지 못했어요."
+      };
+      const kindNames={friends_tab:"친구 탭",chats_tab:"채팅 탭",search_button:"검색 버튼",
+        search_edit:"검색 입력칸",list_item:"목록 항목"};
       let version=0,proof=null,busy=false,requestVersion=0;
       const numberOf=input=>{
         const value=input.value;
         return /^[1-9][0-9]{0,2}$/.test(value)&&Number(value)<=256?Number(value):null;
       };
-      const ready=mode=>proof&&proof.session===token&&proof.ids.has(numberOf(ids[mode]));
+      const ready=mode=>proof&&proof.session===token&&
+        (proof.targets.has(numberOf(ids[mode]))||proof.notes.has(numberOf(ids[mode])));
       const sync=()=>{
         for(const mode of ["keyboard","mouse"]){
+          const id=numberOf(ids[mode]), kind=proof?.targets.get(id), reason=proof?.notes.get(id);
           ids[mode].disabled=!token||busy||!proof;
           buttons[mode].disabled=!token||busy||!ready(mode);
+          buttons[mode].textContent=reason?"검증 요청":"클릭";
+          hints[mode].textContent=!proof?(busy?"서버 확인 중…":"") :
+            !ids[mode].value?"최신 트리의 번호를 입력하세요." :
+            id===null?"1~256 사이의 정수를 입력하세요." :
+            kind?`#${id} · ${kindNames[kind]||"동작 후보"} · 서버가 현재 화면을 다시 확인한 뒤 시도합니다.` :
+            reason?`#${id} · ${notes[reason]} 검증만 하며 실제 클릭하지 않아요.` :
+            proof.rows.has(id)?`#${id} · 동작 조건을 확인하지 못했어요.` :
+            `#${id} · 최신 트리에 없는 번호예요.`;
         }
         input.disabled=!token||busy;
         send.disabled=!token||busy||!input.value.trim();
-        eligible.textContent=proof?"동작 가능 번호: "+[...proof.ids].sort((a,b)=>a-b).join(", "):
-          "UIA 트리를 다시 조회하면 동작 가능 번호를 확인합니다.";
+        eligible.textContent=proof?(proof.targets.size?
+          "동작 후보 번호: "+[...proof.targets.keys()].sort((a,b)=>a-b).join(", "):
+          "현재 실행할 동작 후보가 없어요. 최신 트리의 번호는 차단 이유를 확인할 수 있어요.") :
+          "UIA 트리 JSON·원본·비교 중 하나를 다시 조회해 번호를 확인하세요.";
       };
       const invalidate=()=>{
         version++;proof=null;
@@ -1341,13 +1367,24 @@
            data.name_scope!=="signed_in_main"||typeof data.action_ticket!=="string"||
            !/^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)||
            !Array.isArray(data.actionable)||!Array.isArray(data.rows))return;
-        const actual=new Set(data.rows.map(r=>r[0])), verified=new Set();
+        const actual=new Set(data.rows.filter(r=>Array.isArray(r)&&Number.isInteger(r[0])).map(r=>r[0]));
+        const targets=new Map(), matchedNotes=new Map();
         for(const item of data.actionable){
           if(!item||!Number.isInteger(item.id)||!actual.has(item.id)||item.id<1||item.id>256||
-             typeof item.kind!=="string"||!item.kind||verified.has(item.id))return;
-          verified.add(item.id);
+             !Object.hasOwn(kindNames,item.kind)||targets.has(item.id))return;
+          targets.set(item.id,item.kind);
         }
-        if(verified.size)proof={session,ticket:data.action_ticket,ids:verified};
+        if(Array.isArray(data.action_notes)){
+          for(const entry of data.action_notes){
+            if(!Array.isArray(entry)||entry.length!==2)return;
+            const [id,reason]=entry;
+            if(!actual.has(id)||id<1||id>256||matchedNotes.has(id))return;
+            if(reason==="candidate"){if(!targets.has(id))return;continue;}
+            if(targets.has(id)||!Object.hasOwn(notes,reason))return;
+            matchedNotes.set(id,reason);
+          }
+        }
+        if(targets.size||matchedNotes.size)proof={session,ticket:data.action_ticket,targets,notes:matchedNotes,rows:actual};
         sync();
       };
       const reset=()=>{
@@ -1362,20 +1399,25 @@
       const perform=async mode=>{
         const inserting=mode==="input";
         if(!token||busy||(!inserting&&!ready(mode))||(inserting&&!input.value.trim()))return;
-        const body=inserting?{text:input.value}:{mode,id:numberOf(ids[mode]),ticket:proof.ticket};
+        const id=inserting?null:numberOf(ids[mode]);
+        const diagnostic=!inserting&&proof.notes.has(id);
+        const body=inserting?{text:input.value}:{mode,id,ticket:proof.ticket};
         const session=token,attempt=++requestVersion;
         // A click or an input consumes the previous observation even on an
         // ambiguous network error. Never replay a request or retain its token.
         busy=true;invalidate();if(inserting)input.value="";sync();
-        status.textContent=inserting?"현재 입력칸을 확인하고 한 번만 입력합니다…":"서버가 해당 번호를 다시 확인하고 한 번만 동작합니다…";
+        status.textContent=inserting?"현재 입력칸을 확인하고 한 번만 입력합니다…" :
+          diagnostic?`#${id}의 차단 이유를 서버에서 확인합니다. 클릭은 하지 않아요…` :
+          "서버가 해당 번호를 다시 확인하고 한 번만 동작합니다…";
         try{
           const result=await api(inserting?"/v1/desktop/chat-send/accessibility/input":"/v1/desktop/chat-send/accessibility/by-number",
             {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
           if(attempt!==requestVersion||session!==token)return;
           const code=typeof result.state==="string"?result.state:"result_unconfirmed";
-          const reason=typeof result.reason==="string"?" · "+result.reason:"";
+          const reason=typeof result.reason==="string"?
+            " · "+(Object.hasOwn(notes,result.reason)?notes[result.reason]+" ("+result.reason+")":result.reason):"";
           const dispatched=result.action_attempted===true?" · 동작 요청 1회":result.action_attempted===false?" · 동작 없음":" · 동작 여부 미확인";
-          status.textContent=(inserting?"입력 결과 (카톡 전송 없음): ":"동작 결과: ")+code+reason+dispatched+
+          status.textContent=(inserting?"입력 결과 (카톡 전송 없음): ":diagnostic?`#${id} 검증 결과: `:"동작 결과: ")+code+reason+dispatched+
             " · 자동으로 재시도하지 않아요.";
         }catch(error){
           if(attempt!==requestVersion||session!==token)return;

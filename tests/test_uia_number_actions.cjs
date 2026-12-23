@@ -13,7 +13,7 @@ class Node {
 const snapshot={bounds:[0,0,400,640],total:2,rows:[
   [1,1,1,30,30,50000,1,1,0,0,48],[2,1,1,30,30,50007,1,1,0,0,48]],
   name_scope:"signed_in_main",names:[{id:1,status:"read",source:"uia_current_name",name:"가상 이름"}],
-  action_ticket:"fixture_ticket_123456789",actionable:[{id:2,kind:"row"}]};
+  action_ticket:"fixture_ticket_123456789",actionable:[{id:2,kind:"list_item"}]};
 function fixture(handler){
   const nodes={},el=n=>nodes[n]??=new Node(),requests=[];
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
@@ -39,6 +39,39 @@ test("auth-bound tree ticket survives dialog close, authorizes only listed ID, a
   await click.fire("click");assert.equal(f.requests.length,2);
   assert.equal(click.disabled,true);
 });
+test("mobile-like number input explains missing IDs and submits observed unverified IDs without treating them as clickable",async()=>{
+  const data={...snapshot,total:13,
+    rows:[...snapshot.rows,[13,280,32,32,32,50000,1,1,3,0,48]],
+    action_notes:[[1,"element_action_unverified"],[2,"candidate"],[13,"element_owner_unverified"]]};
+  const f=fixture(path=>path.endsWith("/names")?data:{
+    state:"blocked",reason:"element_owner_unverified",action_attempted:false});
+  f.session("viewer");await f.el("uia-tree-button").fire("click");f.el("uia-tree-dialog").close();
+  const input=f.el("uia-number-keyboard"),click=f.el("uia-number-keyboard-click");
+  input.value="999";input.fire("input");assert.equal(click.disabled,true);
+  assert.match(f.el("uia-number-keyboard-hint").textContent,/정수/);
+  input.value="14";input.fire("input");assert.equal(click.disabled,true);
+  assert.match(f.el("uia-number-keyboard-hint").textContent,/최신 트리에 없는/);
+  input.value="2";input.fire("input");assert.equal(click.textContent,"클릭");
+  assert.match(f.el("uia-number-keyboard-hint").textContent,/목록 항목/);
+  input.value="13";input.fire("input");assert.equal(click.disabled,false);assert.equal(click.textContent,"검증 요청");
+  assert.match(f.el("uia-number-keyboard-hint").textContent,/소유권.*실제 클릭하지/);
+  await click.fire("click");
+  assert.deepEqual(JSON.parse(f.requests[1].options.body),{mode:"keyboard",id:13,ticket:snapshot.action_ticket});
+  assert.match(f.el("uia-number-status").textContent,/#13 검증 결과.*동작 없음/);
+  assert.equal(click.disabled,true);
+  await click.fire("click");assert.equal(f.requests.length,2);
+});
+
+test("a tree with no candidates still enables a read-only diagnostic for a known number",async()=>{
+  const data={...snapshot,actionable:[],action_notes:[[1,"element_name_empty"],[2,"element_owner_unverified"]]};
+  const f=fixture(()=>data);f.session("viewer");await f.el("uia-tree-button").fire("click");
+  f.el("uia-tree-dialog").close();
+  const input=f.el("uia-number-mouse"),click=f.el("uia-number-mouse-click");
+  input.value="1";input.fire("input");assert.equal(click.textContent,"검증 요청");assert.equal(click.disabled,false);
+  assert.match(f.el("uia-number-eligible").textContent,/실행할 동작 후보가 없어요/);
+  assert.match(f.el("uia-number-mouse-hint").textContent,/Name이 비어/);
+});
+
 test("normal JSON omits Name and ticket; refresh and logout invalidate a selected ID",async()=>{
   for(const event of ["refresh","logout"]){
     const f=fixture(()=>snapshot);f.session("viewer");

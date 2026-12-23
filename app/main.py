@@ -26,7 +26,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import accessibility_overlay as uia_overlay
-from app.accessibility_actions import Diagnostics as AccessibilityDiagnostics
+from app.accessibility_actions import Diagnostics as AccessibilityDiagnostics, number_notes
 from app import accessibility_navigation as uia_navigation
 from app.accessibility_self_hybrid import HybridSelf
 from app import chat_ocr, message_history, notice_archive, reinstall, reviewed_history, wine_list_previews
@@ -1037,7 +1037,7 @@ _uia_diagnostics=AccessibilityDiagnostics()
 
 @app.post("/v1/desktop/chat-send/accessibility/names")
 def inspect_accessibility_names(image: bool = False, authorization: str | None = Header(default=None)) -> Response:
-    """Explicit, read-only diagnostic. No action ticket or input value."""
+    """Read-only snapshot and short-lived action/diagnostic reference; no input value."""
     def authorize():
         authorize_viewer_session(authorization)
 
@@ -1048,7 +1048,7 @@ def inspect_accessibility_names(image: bool = False, authorization: str | None =
         result={key:data[key] for key in keys}
         ticket=_uia_diagnostics.issue(data,authorization)
         if ticket:
-            result.update(action_ticket=ticket,actionable=data["actionable"])
+            result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
         if image and data["name_scope"]=="signed_in_main":
             result["png"]=uia_overlay.public_name_preview(data)
         return JSONResponse(result,headers=NO_STORE)

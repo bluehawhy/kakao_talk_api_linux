@@ -19,6 +19,24 @@ from app.ownership_probe import ClipRecovery
 
 _TAB={"friends_tab":"friends","chats_tab":"chats"}
 _NATIVE={"search_button":3,"search_edit":4,"list_item":5}
+_SUPPORTED_ROLES=frozenset({50000,50004,50007,50019,50029})
+_NAME_BLOCKS={
+    "empty":"element_name_empty",
+    "unavailable":"element_name_unavailable",
+    "owner_unverified":"element_owner_unverified",
+    "blocked_scope":"element_scope_unverified",
+    "blocked_policy":"element_name_unavailable_in_diagnostics",
+}
+
+
+def number_notes(data):
+    """Status only: no new target, raw Name, native handle, or value."""
+    ready={a["id"] for a in data.get("actionable",[])}
+    names={item["id"]:item["status"] for item in data["names"]}
+    return [[row[0],("candidate" if row[0] in ready else
+            "element_role_not_supported" if row[5] not in _SUPPORTED_ROLES else
+            _NAME_BLOCKS.get(names.get(row[0]),"element_action_unverified"))] for row in data["rows"]]
+
 
 
 @dataclass(frozen=True)
@@ -29,6 +47,7 @@ class ReadProof:
     geometry: tuple
     bounds: tuple
     rows: dict
+    inspected: dict
 
 
 def _fingerprint(data, idx, kind):
@@ -56,13 +75,17 @@ class Diagnostics:
         self._pace={}
 
     def issue(self,data,authorization):
-        if data["name_scope"]!="signed_in_main" or not data.get("actionable"):
+        if data["name_scope"]!="signed_in_main" or not data["rows"]:
             return None
-        choices={a["id"]:_fingerprint(data,a["id"],a["kind"]) for a in data["actionable"]}
+        choices={a["id"]:_fingerprint(data,a["id"],a["kind"]) for a in data.get("actionable",[])}
+        # Other snapshot rows may only be examined read-only; they are not
+        # capabilities. Store each row's fingerprint, not its raw Name.
+        inspected={idx:(_fingerprint(data,idx,None),reason) for idx,reason in number_notes(data)
+                   if idx not in choices}
         now=self.clock()
         session=_session(authorization)
         snap=ReadProof(session,now+90,data["_native_shell"],tuple(data["_native_geometry"]),
-                       tuple(data["bounds"]),choices)
+                       tuple(data["bounds"]),choices,inspected)
         token=secrets.token_urlsafe(24)
         with self._lock:
             self._tickets={key:proof for key,proof in self._tickets.items()
@@ -97,7 +120,7 @@ class Diagnostics:
         if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=proof.geometry:
             raise DesktopError("window_changed")
 
-    def _resolve(self,proof,idx,authorize,*,rail=False):
+    def _observe(self,proof,idx,authorize,*,rail=False):
         self._guard(proof,authorize)
         options={"include_names":True,"native_context":True,"native_timeout":6}
         if rail:
@@ -106,6 +129,10 @@ class Diagnostics:
         if (frame["name_scope"]!="signed_in_main" or frame["_native_shell"]!=proof.shell or
                 tuple(frame["_native_geometry"])!=proof.geometry or tuple(frame["bounds"])!=proof.bounds):
             raise DesktopError("window_changed")
+        return frame
+
+    def _resolve(self,proof,idx,authorize,*,rail=False):
+        frame=self._observe(proof,idx,authorize,rail=rail)
         candidates=[a["kind"] for a in frame.get("actionable",[]) if a["id"]==idx]
         if len(candidates)!=1 or _fingerprint(frame,idx,candidates[0])!=proof.rows[idx]:
             raise DesktopError("snapshot_row_changed")
@@ -123,7 +150,26 @@ class Diagnostics:
             if proof is None:
                 return _result("blocked","snapshot_expired")
             if idx not in proof.rows:
-                return _result("blocked","row_not_actionable")
+                known=proof.inspected.get(idx)
+                if known is None:
+                    return _result("blocked","row_not_actionable")
+                # No cursor move, focus, click, selection, or typing for this
+                # branch. A row that changed or gained eligibility is stale;
+                # a fresh request must not silently switch to activating it.
+                try:
+                    frame=self._observe(proof,idx,authorize)
+                    if not any(row[0]==idx for row in frame["rows"]):
+                        return _result("blocked","snapshot_row_changed")
+                    reason=dict(number_notes(frame)).get(idx)
+                    if (reason!=known[1] or _fingerprint(frame,idx,None)!=known[0]):
+                        return _result("blocked","snapshot_row_changed")
+                    return _result("blocked",reason)
+                except (DesktopError,ValueError,OSError) as exc:
+                    reason=str(exc)
+                    if reason not in {"window_changed","accessibility_frame_changed",
+                                      "accessibility_geometry_mismatch","accessibility_window_changed"}:
+                        reason="action_result_unavailable"
+                    return _result("blocked",reason)
             kind,(rx,ry,w,h,role),*_=proof.rows[idx]
             x,y,*_=proof.bounds
             rect=(x+rx,y+ry,x+rx+w,y+ry+h)

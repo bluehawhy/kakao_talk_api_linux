@@ -331,14 +331,15 @@ class RawNameTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"invalid scoped UIA Name"):
                 overlay.inspect_login(auth)
 
-    def test_http_is_owner_viewer_authorized_noncached_and_has_no_action_tickets(self):
+    def test_http_is_owner_viewer_authorized_noncached_and_withholds_internal_proof(self):
         # 목적/방법: 운영 웹 진입점의 조회만 허용하고 선택하지 않은 이미지·내부 증거·토큰을 반환하지 않는다.
         client=TestClient(main.app)
         def authorize(value):
             if value!="Bearer fixture":
                 raise HTTPException(401,detail={"code":"viewer_session_required"})
         path="/v1/desktop/chat-send/accessibility/names"
-        data={**self.data,"png":"image","visual_ticket":"discard","win32_proof":"discard"}
+        data={**self.data,"png":"image","visual_ticket":"discard","win32_proof":"discard",
+              "_native_shell":Shell(10,15,"4","카카오톡",400,640),"_native_geometry":(10,20,400,640)}
         with patch.object(main,"authorize_viewer_session",side_effect=authorize), \
                 patch.object(overlay,"inspect",return_value=data) as inspect:
             denied=client.post(path)
@@ -349,11 +350,19 @@ class RawNameTests(unittest.TestCase):
             r=client.post(path,headers=headers)
             self.assertEqual(r.status_code,200)
             self.assertEqual(r.headers["Cache-Control"],"no-store")
-            self.assertEqual(r.json(),{k:v for k,v in self.data.items() if k!="actionable"})
+            receipt=r.json()
+            self.assertTrue(receipt.pop("action_ticket"))
+            self.assertEqual(dict(receipt.pop("action_notes")),{
+                1:"element_action_unverified",2:"element_role_not_supported",
+                3:"element_action_unverified",4:"element_name_empty",5:"element_role_not_supported"})
+            self.assertEqual(receipt,self.data)
             self.assertTrue(inspect.call_args.kwargs["include_names"])
             self.assertEqual(client.post(path+"?image=true",headers=headers).json()["png"],"image")
             data["name_scope"]="main_unverified"
-            self.assertNotIn("png",client.post(path+"?image=true",headers=headers).json())
+            unverified=client.post(path+"?image=true",headers=headers).json()
+            self.assertNotIn("png",unverified)
+            self.assertNotIn("action_ticket",unverified)
+            self.assertNotIn("action_notes",unverified)
 
     def test_masked_preview_covered_and_cannot_be_an_action_target(self):
         # 목적/방법: 비공개 처리한 목록 Name의 픽셀도 가리고 허용 목록에서 빠지는지 확인.

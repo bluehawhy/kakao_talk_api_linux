@@ -69,6 +69,51 @@ class ByNumberTests(unittest.TestCase):
         self.move.assert_not_called()
         self.control.click_positioned.assert_not_called()
 
+    def add_non_action_row(self):
+        self.frame["rows"].append([13,280,32,32,32,50000,1,1,3,0,48])
+        self.frame["names"].append({"id":13,"name":None,"status":"unavailable","source":None})
+
+    def test_known_diagnostic_only_number_can_be_checked_in_both_modes_but_never_activated(self):
+        # 목적/방법: #13이 표시되지만 Name/동작 증거가 없으면 읽기 전용으로만
+        # 확인한다. 네이티브 키·포인터·검색·전송은 어느 쪽도 호출하지 않는다.
+        self.add_non_action_row()
+        self.frame["actionable"].clear()
+        for mode in ("keyboard","mouse"):
+            key=self.svc.issue(self.frame,"A")
+            with self.subTest(mode=mode), patch.object(actions,"_run") as launch:
+                self.assertEqual(self.call(key,mode=mode,idx=13),
+                                 actions._result("blocked","element_name_unavailable"))
+                self.assertEqual(self.call(key,mode=mode,idx=13)["reason"],"snapshot_expired")
+                launch.assert_not_called()
+        self.assertEqual(self.inspect.call_count,2)
+        self.raw_focus.assert_not_called()
+        self.move.assert_not_called()
+        self.press.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+        self.live._snapshot.assert_not_called()
+
+    def test_diagnostic_only_number_never_auto_upgrades_when_same_id_becomes_a_candidate(self):
+        # 목적/방법: 새 화면에서 같은 #13이 검증된 검색 버튼이 되어도,
+        # 이전 '검증 요청' 티켓으로는 actual dispatch하지 않는다.
+        self.add_non_action_row()
+        key=self.svc.issue(self.frame,"A")
+        self.frame["names"][-1].update(name="검색",status="read",source="uia_current_name")
+        self.frame["actionable"].append({"id":13,"kind":"search_button"})
+        self.assertEqual(self.call(key,idx=13)["reason"],"snapshot_row_changed")
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
+    def test_read_only_number_checks_current_row_and_window(self):
+        self.add_non_action_row()
+        key=self.svc.issue(self.frame,"A")
+        self.frame["rows"][-1][1]+=1
+        self.assertEqual(self.call(key,idx=13)["reason"],"snapshot_row_changed")
+        key=self.svc.issue(self.frame,"A")
+        self.frame["_native_geometry"]=(1,0,400,640)
+        self.assertEqual(self.call(key,idx=13)["reason"],"window_changed")
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
     def test_actual_target_changed_and_pointer_changed_fail_closed(self):
         # 목적/방법: 같은 번호의 원문이 바뀌거나 마지막 포인터 소유권이 바뀌면 디스패치 안 함.
         key=self.svc.issue(self.frame,"A")
