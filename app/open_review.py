@@ -15,10 +15,11 @@ from PIL import ImageChops, ImageDraw
 
 from app import accessibility_navigation as nav, keyboard_focus, tab_timeline
 from app.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
-from app.hybrid_room import _image, _rect, _reject, result_rows, title_rect
+from app.hybrid_room import _image, _rect, _reject, _norm, result_rows, title_rect
 from app.internal_draft import temporary_clipboard
 from app.named_chat import NamedChatError
 from app.room_title import emoji_review_query, emoji_review_title_matches
+from app.wine_list_previews import _ocr
 
 
 _TTL = 120
@@ -45,6 +46,7 @@ class Ticket:
     shell: object
     evidence: Evidence
     existing_only: bool = False
+    rendered_query_required: bool = False
 
 
 def _digest(value):
@@ -125,6 +127,19 @@ def _confirm_chats(data):
     return "public_heading_crop" if nav.visually_chat(data,structural=True) else None
 
 
+def _visible_query_exact(data,edit,expected):
+    """Read only the complete owned Edit; never derive a coordinate from OCR."""
+    image=_image(data)
+    rect=_rect(edit)
+    for language in ("kor+eng","kor"):
+        rows=[line for line in _ocr(image,rect,psm=7,language=language,seconds=1.1) if line]
+        if len(rows)==1 and all(word.confidence>=60 for word in rows[0]):
+            text=" ".join(word.text for word in sorted(rows[0],key=lambda word:word.x))
+            if _norm(text)==_norm(expected):
+                return True
+    return False
+
+
 def _equal_edit(before,before_row,before_pixels,after,after_row):
     after_pixels=nav._edit_crop(after,after_row)
     if before_pixels.size!=after_pixels.size:
@@ -147,7 +162,7 @@ class OpenReview:
         self.search_attempts={}
 
     @staticmethod
-    def _existing_edit(data):
+    def _existing_edit(data,name,*,rendered_required=False):
         edits=nav._search_edits(data)
         if len(edits)!=1 or not 12<=edits[0][4]<=48:
             _reject("open_review_query_unverified")
@@ -155,17 +170,26 @@ class OpenReview:
         if edit[10]&512 or (edit[10]&1024 and not edit[10]&16384):
             # A positive native empty/mismatch isn't OCR unavailable.
             _reject("open_review_existing_query_conflict")
-        if not edit[10]&16384:
-            caret=nav._keyboard_search_edit(data)
-            if caret is None or caret[1:6]!=edit[1:6]:
-                _reject("open_review_query_unverified")
-        return edit
+        if edit[10]&16384:
+            return edit,"native_exact"
+        caret=nav._keyboard_search_edit(data)
+        if caret is not None and caret[1:6]!=edit[1:6]:
+            _reject("open_review_query_unverified")
+        if caret is not None and not rendered_required:
+            return edit,"caret_bound"
+        # A click can repaint an earlier paste but momentarily remove the
+        # caret. This is strictly a read path; the unique owned Edit and two
+        # identical result snapshots still bind any resulting review.
+        if _visible_query_exact(data,edit,name):
+            return edit,"cropped_exact"
+        _reject("open_review_query_unverified")
 
     def _existing(self,name,authorize):
         """Observe the open filter; never click, resize, copy or retype it."""
         h=self.hybrid
         shell=None
         last=None
+        rendered_required=False
         for _ in range(3):
             try:
                 data=nav.inspect(authorize,h.desktop,target_name=name,native_context=True,native_timeout=4)
@@ -182,10 +206,11 @@ class OpenReview:
                 if _confirm_chats(data) is None:
                     _reject("open_review_query_unverified")
                 data["_verified_visual_chat"]=True
-            edit=self._existing_edit(data)
+            _,source=self._existing_edit(data,name,rendered_required=rendered_required)
+            rendered_required|=source=="cropped_exact"
             frame=_snapshot_evidence(data)
             if last is not None and _same_evidence(last[0],frame[0]):
-                return shell,data,bool(edit[10]&16384),frame
+                return shell,data,source,rendered_required,frame
             if last is not None and (
                     last[0].bounds!=frame[0].bounds or last[0].edit!=frame[0].edit or
                     last[0].heading_image!=frame[0].heading_image or
@@ -350,10 +375,13 @@ class OpenReview:
         with desktop_transaction(timeout=5):
             authorize()
             h=self.hybrid
+            rendered_required=False
             if existing_only:
-                shell,data,query_verified,frame=self._existing(query_name,authorize)
+                shell,data,source,rendered_required,frame=self._existing(query_name,authorize)
+                query_verified=source in {"native_exact","cropped_exact"}
                 evidence,query,images,rows=frame
             else:
+                source="normal_search"
                 shell,data,query_verified=h.prepare_search(
                     query_name,authorize=authorize,require_exact_query=True,recover_query_paint=True)
                 h._guard_shell(shell,data)
@@ -374,12 +402,13 @@ class OpenReview:
                         del self.pending[key]
                 while len(self.pending)>=6:
                     del self.pending[next(iter(self.pending))]
-                self.pending[token]=Ticket(viewer,name,query_name,ignore_emoji,now+_TTL,shell,evidence,existing_only)
+                self.pending[token]=Ticket(viewer,name,query_name,ignore_emoji,now+_TTL,shell,evidence,
+                                           existing_only,rendered_required)
             print("KAKAO_OPEN_REVIEW prepared candidates",len(rows),"query_exact",query_verified,
-                  "existing_only",existing_only,flush=True)
+                  "existing_only",existing_only,"query_source",source,flush=True)
             return {"state":"review_required","ticket":token,"expires_in":_TTL,
                     "query_png":_png(query),"query_exact":query_verified,"candidates":candidates,
-                    **({"existing_only":True} if existing_only else {}),
+                    **({"existing_only":True,"query_source":source} if existing_only else {}),
                     **({"direct_uia_available":True} if not ignore_emoji and len(rows)==1 and
                        name==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME") else {}),
                     **({"ignore_emoji":True,"query_name":query_name} if ignore_emoji else {})}
@@ -416,7 +445,7 @@ class OpenReview:
                                          native_context=True,native_timeout=4)
                     except DesktopCommandError:
                         _reject("open_review_existing_observation_unavailable")
-                    self._existing_edit(data)
+                    self._existing_edit(data,item.query_name,rendered_required=item.rendered_query_required)
                 else:
                     data=h._observe(authorize,item.query_name)
                 h._guard_shell(item.shell,data)

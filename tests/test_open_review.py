@@ -3,6 +3,7 @@ from contextlib import nullcontext
 from io import BytesIO
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
 
@@ -96,6 +97,39 @@ class OpenReviewTests(TestCase):
                 if changed==512:
                     self.data["rows"][1][10]=48
                     r=self.review.start("viewer A",self.name,self.auth,existing_only=True)
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_existing_stable_exact_cropped_filter_without_caret_is_read_only(self):
+        # 클릭으로 기존 값만 다시 그려져 caret이 없을 때, 해당 Edit만
+        # 정확히 읽고 안정 사진+수동 확인 없이 절대 방을 열지 않는다.
+        self.data["_native_shell"]=self.shell
+        self.data["rows"][1][10]=48
+        word=SimpleNamespace(text=self.name,x=124,confidence=88)
+        with patch("app.open_review.nav.inspect",return_value=self.data),patch(
+             "app.open_review._ocr",return_value=[[word]]) as ocr:
+            result=self.review.start("viewer A",self.name,self.auth,existing_only=True)
+            self.assertEqual(result["query_source"],"cropped_exact")
+            self.assertTrue(result["query_exact"])
+            self.assertEqual(len(result["candidates"]),2)
+            self.assertEqual([c.args[1] for c in ocr.call_args_list],[(122,83,1166,102)]*2)
+            self.h.select_open.assert_not_called()
+            self.assert_no_message_action()
+            ocr.return_value=[[SimpleNamespace(text=self.name+"다름",x=124,confidence=95)]]
+            with self.assertRaisesRegex(NamedChatError,"open_review_query_unverified"):
+                self.confirm(result["ticket"])
+            self.h.select_open.assert_not_called()
+            self.assert_no_message_action()
+
+    def test_existing_crop_cannot_override_native_contradiction_or_missing_ownership(self):
+        self.data["_native_shell"]=self.shell
+        for flag in (48|512,48|1024,32):
+            self.data["rows"][1][10]=flag
+            with self.subTest(flag=flag),patch("app.open_review.nav.inspect",return_value=self.data),patch(
+                 "app.open_review._ocr") as ocr:
+                with self.assertRaises(NamedChatError):
+                    self.review.start("viewer A",self.name,self.auth,existing_only=True)
+                ocr.assert_not_called()
         self.h.select_open.assert_not_called()
         self.assert_no_message_action()
 
