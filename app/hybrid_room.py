@@ -435,7 +435,7 @@ class HybridRoom:
                 print("KAKAO_HYBRID geometry_read_retry",str(exc),flush=True)
                 time.sleep(.25)
 
-    def _main_target(self,shell,data,row,authorize,*,result=False):
+    def _main_target(self,shell,data,row,authorize,*,result=False,recovery=None):
         authorize()
         geom=self._guard_shell(shell,data)
         x,y,view_w,view_h=data["bounds"]
@@ -463,8 +463,8 @@ class HybridRoom:
             _run(*args,**kwargs)
         reason=settle_pointer(point,shell.id,move=guarded_move,observe=idle_pointer)
         if reason=="owner":
-            ClipRecovery().attempt(shell.id,point,
-                                   lambda:self._guard_click_frame(shell,data,authorize))
+            clip=recovery if recovery is not None else ClipRecovery()
+            clip.attempt(shell.id,point,lambda:self._guard_click_frame(shell,data,authorize))
         self._guard_click_frame(shell,data,authorize,point)
         return point
 
@@ -485,6 +485,8 @@ class HybridRoom:
         # Only an explicit same-window preparation may park a prior hover.
         # Re-enumerate the requested public control before any input; callers
         # without the fresh observation callback keep the old strict path.
+        from app.ownership_probe import ClipRecovery
+        clip=ClipRecovery()
         if observe is not None:
             from app.pointer_neutral import park_from_rail
             geom=self._guard_shell(shell,data)
@@ -497,7 +499,8 @@ class HybridRoom:
             def idle_pointer():
                 return _pointer_path(require_idle=True)
             parked=park_from_rail(data,shell.id,point,guard=guard,observe=idle_pointer,
-                                  move=_run,capture=self.desktop.screenshot_png)
+                                  move=_run,capture=self.desktop.screenshot_png,
+                                  exact_rail=row[5]==50019 and row[8]==1,recovery=clip)
             if parked is not None:
                 fresh=observe()
                 self._guard_shell(shell,fresh)
@@ -513,7 +516,7 @@ class HybridRoom:
                         confirm_pointer(parked,shell.id,observe=idle_pointer) is not None):
                     _reject("hybrid_control_unverified")
                 data,row=fresh,selected
-        point=self._main_target(shell,data,row,authorize)
+        point=self._main_target(shell,data,row,authorize,recovery=clip)
         dispatched=False
         def before_dispatch():
             nonlocal dispatched

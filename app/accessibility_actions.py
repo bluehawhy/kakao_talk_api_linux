@@ -309,8 +309,10 @@ class Diagnostics:
                     # same ticket again. The ticket never changes, and no
                     # click is dispatched by parking.
                     stage="neutral_pointer"
+                    clip=ClipRecovery()
                     parked=park_from_rail(frame,xid,point,guard=guard,observe=observe_idle,
-                                          move=_run,capture=self.desktop.screenshot_png)
+                                          move=_run,capture=self.desktop.screenshot_png,
+                                          exact_rail=rail,recovery=clip)
                     if parked is not None:
                         stage="neutral_reobserve"
                         try:
@@ -332,7 +334,7 @@ class Diagnostics:
                     moved=settle_pointer(point,xid,move=observed_move,observe=observe_idle)
                     print("KAKAO_UIA_NUMBER_POINTER","settled",moved or "verified",flush=True)
                     if moved=="owner":
-                        ClipRecovery().attempt(xid,point,guard)
+                        clip.attempt(xid,point,guard)
                     if confirm_pointer(point,xid,observe=observe_idle) is not None:
                         raise DesktopError("pointer_owner_unverified")
                     stage="after_pointer"

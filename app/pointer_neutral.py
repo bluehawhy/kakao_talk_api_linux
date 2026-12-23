@@ -1,9 +1,11 @@
 """Bounded, button-up pointer parking before a verified main-window action.
 
 The Wine rail can leave a stale hover surface at the old pointer position.
-Move *only* out of a proved public rail item, to an otherwise unoccupied,
-visibly blank title-strip patch in the same client. This is preparatory
-motion, never click/drag/wheel and never a replacement for fresh target proof.
+For an exact public rail action, park from any current owned point inside
+the main client; if a proved Wine clip obscures that point, recover it first.
+For other actions keep the previous narrower rail-leave rule. The destination
+is an unoccupied, visibly blank title-strip patch in the same client. This is
+preparatory motion, never click/drag/wheel or a replacement for fresh proof.
 """
 from __future__ import annotations
 
@@ -76,26 +78,61 @@ def _neutral_patch(frame,rail,image):
     return None
 
 
-def park_from_rail(frame,xid,point,*,guard,observe,move,capture):
-    """Return the parked point, or None when no previous rail hover exists.
+def park_from_rail(frame,xid,point,*,guard,observe,move,capture,exact_rail=False,recovery=None):
+    """Return the parked point, or None when the narrowly scoped path is inapplicable.
 
-    Callers still must freshly enumerate their exact action after this
-    return. A failure before movement cannot dispatch a click or a key.
+    The exact-rail caller has independently verified a public tab. Its same
+    action ClipRecovery budget may clear a proved stale full-screen clip at
+    the *existing* cursor point, not after motion to the next target.
+    No click/key is dispatched here and the caller must re-enumerate its
+    selected tab/geometry/ownership before any action.
     """
     rail=_rail(frame)
     if not rail:
+        if exact_rail:
+            print("KAKAO_POINTER_NEUTRAL","skip_rail_pair_unverified",flush=True)
         return None
     ox,oy,w,h=frame["bounds"]
     guard()
     old,path=observe()
     relative=(old[0]-ox,old[1]-oy)
     prior=[r for r in rail if _inside(relative,_rect(r))]
-    if len(prior)!=1 or _inside((point[0]-ox,point[1]-oy),_rect(prior[0])):
+    if exact_rail:
+        # The caller is not allowed to designate an arbitrary coordinate as
+        # a public tab: require the center of one independently owned rail row.
+        centers=[(ox+r[1]+r[3]//2,oy+r[2]+r[4]//2) for r in rail]
+        if centers.count(point)!=1:
+            raise DesktopError("neutral_pointer_unavailable")
+        if not _inside(relative,(0,0,w,h)):
+            # A different location outside the verified client is not a
+            # previous owned cursor. Keep the existing guarded target path.
+            print("KAKAO_POINTER_NEUTRAL","skip_source_outside_client",flush=True)
+            return None
+    elif len(prior)!=1 or _inside((point[0]-ox,point[1]-oy),_rect(prior[0])):
         return None
     if xid not in path:
-        # This is not a proved owned rail hover. The normal target-specific
-        # pointer/clip guard remains responsible for any actual click.
-        return None
+        if not exact_rail:
+            # Other actions retain the previous scoped behavior.
+            return None
+        if len(path)!=2 or recovery is None or recovery.attempted:
+            raise DesktopError("neutral_pointer_unverified")
+        blocked_path=path
+        def same_old_point():
+            guard()
+            current,hit=observe()
+            if current!=old or (hit!=blocked_path and xid not in hit):
+                raise DesktopError("neutral_pointer_changed")
+        # Require idle, exact old location and either the original overlay
+        # or independently recovered owner throughout the existing native/
+        # X11 reproof. Unknown overlays and changed points cannot be cleared.
+        same_old_point()
+        print("KAKAO_POINTER_NEUTRAL","old_clip_requested","point",old,"leaf",path[-1],flush=True)
+        recovery.attempt(xid,old,same_old_point)
+        guard()
+        current,path=observe()
+        if current!=old or xid not in path:
+            raise DesktopError("neutral_pointer_unverified")
+        print("KAKAO_POINTER_NEUTRAL","old_clip_owned","point",old,"xid",xid,flush=True)
     selected=_neutral_patch(frame,rail,_image(base64.b64decode(frame["png"])))
     if selected is None:
         raise DesktopError("neutral_pointer_unavailable")
@@ -114,9 +151,16 @@ def park_from_rail(frame,xid,point,*,guard,observe,move,capture):
         if observe()!=(old,path):
             raise DesktopError("neutral_pointer_changed")
         move(*args,**kwargs)
-    if settle_pointer(neutral,xid,move=guarded_move,observe=observe) is not None:
-        raise DesktopError("neutral_pointer_unverified")
-    print("KAKAO_POINTER_NEUTRAL","moved","from",old,"to",neutral,"xid",xid,flush=True)
+    if old==neutral:
+        # Already parked: no further motion; still verify the rail's
+        # stability and require a fresh target observation at the caller.
+        if confirm_pointer(neutral,xid,observe=observe) is not None:
+            raise DesktopError("neutral_pointer_unverified")
+        print("KAKAO_POINTER_NEUTRAL","already_parked","point",neutral,"xid",xid,flush=True)
+    else:
+        if settle_pointer(neutral,xid,move=guarded_move,observe=observe) is not None:
+            raise DesktopError("neutral_pointer_unverified")
+        print("KAKAO_POINTER_NEUTRAL","moved","from",old,"to",neutral,"xid",xid,flush=True)
     left=min(r[1] for r in rail)
     top=max(0,min(r[2] for r in rail)-22)
     right=max(r[1]+r[3] for r in rail)

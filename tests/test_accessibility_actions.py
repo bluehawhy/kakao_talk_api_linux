@@ -165,6 +165,73 @@ class ByNumberTests(unittest.TestCase):
                 self.assertEqual(result["action_attempted"],reason is None)
                 self.assertEqual(self.control.click_positioned.call_count,int(reason is None))
 
+    def test_real_neutral_helper_and_numbered_button_reprove_before_single_click(self):
+        # 목적/방법: 실제 helper 및 Diagnostics.activate의 연결을 검사한다.
+        # (1) rail 밖에서 시작, (2) 직전 rail의 stale clip부터 복구.
+        # 매번 동일 번호의 fresh UIA→neutral→fresh UIA→target→fresh UIA→click.
+        from app.auto_self_room import settle_pointer, confirm_pointer
+        self.frame["rows"].append([3,6,22,56,56,50019,0,1,3,0,48])
+        self.frame["names"].append({"id":3,"name":"친구","status":"read","source":"uia_current_name"})
+        self.frame["actionable"].append({"id":3,"kind":"friends_tab"})
+        for old,stale in (((200,400),False),((34,50),True)):
+            with self.subTest(stale=stale):
+                events=[]
+                current=[old]
+                path=[(1,18874373) if stale else (1,10,11)]
+                def observe(**kwargs):
+                    self.assertTrue(kwargs.get("require_idle"))
+                    return current[0],path[0]
+                def launch(*cmd,**kwargs):
+                    self.assertEqual(cmd[:2],("xdotool","mousemove"))
+                    current[0]=(int(cmd[2]),int(cmd[3]))
+                    events.append(("move",current[0]))
+                    return b""
+                def clip(xid,point,guard):
+                    self.assertEqual(xid,10)
+                    self.assertEqual(point,old)
+                    self.assertEqual(current[0],old)
+                    guard()
+                    events.append(("clip",point))
+                    path[0]=(1,10,11)
+                    guard()
+                    return True
+                def fresh(*args,**kwargs):
+                    events.append(("snapshot",current[0]))
+                    return self.frame
+                def dispatch(*,guard):
+                    guard()
+                    events.append(("click",current[0]))
+                self.move.side_effect=settle_pointer
+                self.mock_pointer.side_effect=confirm_pointer
+                self.inspect.side_effect=fresh
+                self.control.click_positioned.side_effect=dispatch
+                with patch.object(actions,"_pointer_path",side_effect=observe),patch.object(actions,"_run",side_effect=launch), \
+                     patch("app.ownership_probe.release_matching_clip",side_effect=clip),patch.object(actions.time,"sleep"):
+                    result=self.call(self.svc.issue(self.frame,"A"))
+                expected=[("snapshot",old)]+([("clip",old)] if stale else [])+[
+                    ("move",(200,9)),("snapshot",(200,9)),("move",(34,110)),
+                    ("snapshot",(34,110)),("click",(34,110))]
+                self.assertEqual(events,expected)
+                self.assertEqual(result,actions._result("tab_verified",attempted=True))
+
+    def test_old_clip_and_target_settle_share_one_recovery_budget(self):
+        # 목적/방법: 새 neutral branch가 old pointer 복구를 소비한 후
+        # target에서 새 overlay가 나타나도 둘째 clip 요청/클릭은 안 한다.
+        self.mock_pointer.side_effect=[None,"owner"]
+        self.move.return_value="owner"
+        with patch("app.ownership_probe.release_matching_clip",return_value=True) as release:
+            def parked(frame,xid,point,*,guard,observe,move,capture,exact_rail,recovery):
+                self.assertTrue(exact_rail)
+                self.assertEqual(point,(34,110))
+                self.assertTrue(recovery.attempt(xid,(34,50),guard))
+                return (200,9)
+            with patch.object(actions,"park_from_rail",side_effect=parked):
+                result=self.call(self.svc.issue(self.frame,"A"))
+        release.assert_called_once()
+        self.assertEqual(release.call_args.args[:2],(10,(34,50)))
+        self.assertEqual(result,actions._result("blocked","pointer_owner_unverified"))
+        self.control.click_positioned.assert_not_called()
+
     def test_retry_requires_exact_row_and_idle_pointer_and_never_accepts_persistent_repaint(self):
         # 목적/방법: 둘째 읽기에서 다른 행/프레임이면 실제 클릭 없이
         # 종료하며, 선택되지 않은 상태를 성공으로 판정하지 않는다.

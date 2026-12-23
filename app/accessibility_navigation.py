@@ -608,8 +608,10 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                 raise NavigationError("navigation_window_changed")
         def idle_pointer():
             return _pointer_path(require_idle=True)
+        clip=ClipRecovery()
         parked=park_from_rail(before,xid,(px,py),guard=same_main,observe=idle_pointer,
-                              move=_run,capture=control.screenshot_png)
+                              move=_run,capture=control.screenshot_png,
+                              exact_rail=action=="chat_tab",recovery=clip)
         if parked is not None:
             fresh=_observe(authorize,control)
             same_main()
@@ -652,7 +654,7 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                 _run(*args,**kwargs)
             reason=settle_pointer(point,xid,move=move_idle,observe=idle_pointer)
             if reason=="owner":
-                ClipRecovery().attempt(xid,point,check_frame)
+                clip.attempt(xid,point,check_frame)
             guard_pointer()
         if action=="query_self":
             name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
