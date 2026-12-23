@@ -12,7 +12,6 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
-#include <cstdlib>
 #include <uiautomationclient.h>
 #include <cwchar>
 #include <cwctype>
@@ -2415,6 +2414,31 @@ static int live_main_control(const Client &c,const wchar_t *encoded,bool chat_ta
     return 78;
 }
 
+// Match the existing Python align_snapshot rule, not client bounds alone.
+// A Wine-managed maximized window may agree exactly with the X11 outer
+// frame while the reported Win32 client area still differs by decoration.
+static constexpr long long tab_delta(LONG a,LONG b) {
+    const auto d=static_cast<long long>(a)-b;
+    return d<0?-d:d;
+}
+static constexpr bool keyboard_tab_geometry(RECT x11,RECT window,bool have_client,RECT client) {
+    const auto within=[&](int tolerance) {
+        return tab_delta(x11.left,window.left)<=tolerance &&
+               tab_delta(x11.top,window.top)<=tolerance &&
+               tab_delta(x11.right,window.right)<=tolerance &&
+               tab_delta(x11.bottom,window.bottom)<=tolerance;
+    };
+    const bool client_agrees=have_client &&
+        tab_delta(x11.left,client.left)<=16 && tab_delta(x11.top,client.top)<=16 &&
+        tab_delta(x11.right-x11.left,client.right-client.left)<=16 &&
+        tab_delta(x11.bottom-x11.top,client.bottom-client.top)<=16;
+    return within(48) || (within(96) && client_agrees);
+}
+static_assert(keyboard_tab_geometry({0,0,1280,800},{0,0,1280,800},true,{0,28,1280,800}));
+static_assert(keyboard_tab_geometry({440,80,840,720},{390,30,890,770},true,{440,80,840,720}));
+static_assert(!keyboard_tab_geometry({440,80,840,720},{390,30,890,770},true,{442,100,840,720}));
+static_assert(!keyboard_tab_geometry({440,80,840,720},{350,30,960,770},true,{440,80,840,720}));
+
 // Dedicated keyboard transport for the public navigation rail. No Invoke,
 // default action, mouse movement or click is allowed in this mode.
 static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends) {
@@ -2425,13 +2449,15 @@ static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends
     if(!encoded || wcslen(encoded)>63 ||
        swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&outer.left,&outer.top,&outer.right,&outer.bottom,&trailing)!=4)
         return reply("invalid_bounds");
-    // Python supplies the agreeing X11 client area: strict decoration slack
-    // here prevents a same-titled but unrelated foreground or display.
+    const auto sane=[](RECT r) {
+        return r.left>=-256 && r.top>=-256 && r.right<=14096 && r.bottom<=14096 &&
+               r.right>r.left && r.bottom>r.top && r.right-r.left<=4096 && r.bottom-r.top<=4096;
+    };
     RECT client{}; POINT origin{};
-    if(!GetClientRect(c.hwnd,&client) || !ClientToScreen(c.hwnd,&origin) ||
-       std::abs(origin.x-outer.left)>16 || std::abs(origin.y-outer.top)>16 ||
-       std::abs(origin.x+client.right-outer.right)>16 ||
-       std::abs(origin.y+client.bottom-outer.bottom)>16 || !c.guard())
+    const bool has_client=GetClientRect(c.hwnd,&client) && ClientToScreen(c.hwnd,&origin);
+    if(has_client) OffsetRect(&client,origin.x,origin.y);
+    if(!sane(outer) || !sane(c.bounds) ||
+       !keyboard_tab_geometry(outer,c.bounds,has_client&&sane(client),client) || !c.guard())
         return reply("geometry_unverified");
     const int zone=friends?4:1;
     auto label_matches=[&](BSTR n) { return friends?friends_name(n):chat_name(n); };
