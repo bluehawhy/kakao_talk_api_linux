@@ -4,9 +4,10 @@ from __future__ import annotations
 import hmac
 import time
 
-from app.current_chat import NativeDraft, _is_direct_kind
+from app.current_chat import NativeDraft, _is_direct_kind, _read_room_kind
 from app.desktop_control import DesktopError, desktop_transaction
 from app.named_chat import NamedChatError
+from app.native_history_bottom import probe_history_bottom, viewport_spec
 from app.strict_send_proof import SendProofError, capture_tail, prove_append, require_same_presend
 from app.visual_composer import _digest
 from app.web_steps import ChatSteps, StageSlot
@@ -61,6 +62,34 @@ class StrictDirectSend:
             return prove_append(prior,after,composer_empty=True)=="outgoing_bubble_verified"
         except (NamedChatError,DesktopError,OSError,ValueError):
             return False
+
+    def diagnose_room(self,name,authorize):
+        """Read provider evidence separately, without reading outgoing text."""
+        if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
+            raise NamedChatError("invalid_chat_request",422)
+        current=self.current
+        with desktop_transaction(timeout=4):
+            focus=current.focus(authorize)
+            if focus.title!=name:
+                raise NamedChatError("strict_direct_room_changed")
+            kind,source=_read_room_kind(focus)
+            current.hybrid._guard_room(focus,authorize)
+            try:
+                data,composer,_=current.hybrid._snapshot_room(
+                    focus,authorize,allow_equivalent=True,allow_missing_composer=True)
+                geometry=tuple(data["native_geometry"])
+                viewport=viewport_spec(data,composer,geometry) is not None
+                bottom=(probe_history_bottom(current.hybrid,focus,geometry,data,composer,
+                                              authorize,deadline=time.monotonic()+4) if viewport else None)
+                composer_proven=composer is not None
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                composer_proven=False
+                viewport=False
+                bottom=None
+            current.hybrid._guard_room(focus,authorize)
+            return {"state":"diagnosed","room_kind":kind,"kind_source":source,
+                    "composer_proven":composer_proven,"viewport_proven":viewport,
+                    "history_bottom":"verified" if bottom is True else ("not_at_bottom" if bottom is False else "unavailable")}
 
     def run(self,stage,session,name,text,request_id,authorize,*,ticket=None):
         ChatSteps.valid_text(text)

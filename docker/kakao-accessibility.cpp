@@ -2150,7 +2150,7 @@ static unsigned room_member_count(BSTR value) {
     return 0;
 }
 
-static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,bool &supported) {
+static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,bool &supported,bool &visible_title) {
     const POINT point{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
     if(!c.guard() || !native_owned_point(c,point)) return RoomKind::unknown;
     IAccessible *raw=nullptr;
@@ -2173,6 +2173,7 @@ static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,boo
                       STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE)) &&
        SUCCEEDED(accessible->get_accName(child,&name_raw)) && same(name_raw,c.title) &&
        c.guard() && native_owned_point(c,point)) {
+        visible_title=true;
         if(SUCCEEDED(accessible->get_accDescription(child,&description_raw)) &&
            description_raw && SysStringLen(description_raw)>0) supported=true;
     }
@@ -2196,7 +2197,7 @@ static int inspect_room_kind(const Client &c) {
     bool conflict=false,has_uia_type=false;
     unsigned members=0;
     int header_candidates=0,uia_visible_count=0,uia_visibility_unavailable=0;
-    int uia_help_count=0,msaa_attempted=0,msaa_description_count=0;
+    int uia_help_count=0,msaa_attempted=0,msaa_description_count=0,msaa_visible_title=0,hybrid_visible_title=0;
     const auto type_evidence=[&](RoomKind candidate,bool from_uia) {
         if(candidate==RoomKind::unknown) return;
         if(type!=RoomKind::unknown && type!=candidate) conflict=true;
@@ -2225,14 +2226,26 @@ static int inspect_room_kind(const Client &c) {
         const bool title_match=same(name.get(),c.title);
         // When UIA cannot export HelpText, an actual native title control can
         // independently describe its room kind through an explicit MSAA value.
+        bool exact_native_header=false;
         if(title_match && role!=UIA_ButtonControlTypeId && msaa_attempted<3) {
             ++msaa_attempted;
             bool supported=false;
-            type_evidence(msaa_exact_room_header_kind(c,r,supported),false);
+            type_evidence(msaa_exact_room_header_kind(c,r,supported,exact_native_header),false);
             if(supported) ++msaa_description_count;
+            if(exact_native_header) ++msaa_visible_title;
         }
-        if(!uia_visible) continue;
-        ++uia_visible_count;
+        if(uia_visible) ++uia_visible_count;
+        else {
+            // Wine can lack UIA point/element identity. Read this single
+            // title element's metadata only if the independent native+MSAA
+            // point, exact rectangle, label and visible state all matched.
+            // An explicit offscreen state or foreign concrete HWND is fatal.
+            UIA_HWND handle=nullptr;
+            if(!exact_native_header || explicit_bool(e.get(),UIA_IsOffscreenPropertyId)==1 ||
+               (SUCCEEDED(e->get_CurrentNativeWindowHandle(&handle)) && handle &&
+                !room_owns_hwnd(c,reinterpret_cast<HWND>(handle))) || !c.guard()) continue;
+            ++hybrid_visible_title;
+        }
         VARIANT help_value; VariantInit(&help_value);
         String help;
         if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_HelpTextPropertyId,TRUE,&help_value)) &&
@@ -2263,8 +2276,9 @@ static int inspect_room_kind(const Client &c) {
     else if(type==RoomKind::group) puts(has_uia_type?"group uia_type":"group msaa_type");
     else if(members>=3) puts("group uia_member_count");
     else puts("unknown");  // Two participants or no badge is not proof of 1:1.
-    std::printf("room_kind_meta %d %d %d %d %d %d\n",header_candidates,uia_visible_count,
-                uia_visibility_unavailable,uia_help_count,msaa_attempted,msaa_description_count);
+    std::printf("room_kind_meta %d %d %d %d %d %d %d %d\n",header_candidates,uia_visible_count,
+                uia_visibility_unavailable,uia_help_count,msaa_attempted,msaa_description_count,
+                msaa_visible_title,hybrid_visible_title);
     return 0;
 }
 

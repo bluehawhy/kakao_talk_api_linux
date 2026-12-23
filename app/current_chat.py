@@ -49,7 +49,7 @@ def _read_room_kind(focus):
     except (DesktopError,OSError,ValueError):
         return "unknown",None
     lines=receipt.strip().splitlines()
-    if len(lines)==2 and re.fullmatch(rb"room_kind_meta(?: [0-9]{1,5}){6}",lines[1]):
+    if len(lines)==2 and re.fullmatch(rb"room_kind_meta(?: [0-9]{1,5}){6}(?:(?: [0-9]{1,5}){2})?",lines[1]):
         print("KAKAO_ROOM_KIND_META",lines[1].decode("ascii"),flush=True)
     elif len(lines)!=1:
         return "unknown",None

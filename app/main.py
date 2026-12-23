@@ -1687,6 +1687,24 @@ def strict_direct_send(body: StrictDirectRequest,authorization: str | None=Heade
         return error
 
 
+class StrictDirectDiagnosticRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    name: StrictStr=Field(min_length=1,max_length=120)
+
+
+@app.post("/v1/desktop/chat-send/strict-direct/diagnose")
+def strict_direct_diagnose(body: StrictDirectDiagnosticRequest,authorization: str | None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        data=_strict_direct.diagnose_room(body.name,auth)
+        print("KAKAO_STRICT_DIRECT diagnose",data,flush=True)
+        return JSONResponse(data,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
 @app.get("/v1/desktop/chat-send/current-room")
 def current_chat_room(authorization: str | None = Header(default=None)):
     """Report the active title and last verified type; never open, read or send."""

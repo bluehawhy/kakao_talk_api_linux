@@ -135,3 +135,16 @@ class StrictDirectSendTests(TestCase):
             self.assertEqual(result.json()["state"],"preflight_verified")
             self.current.draft.assert_not_called()
             self.current.send.assert_not_called()
+
+    def test_diagnose_unknown_kind_still_checks_composer_and_native_bottom_without_text(self):
+        self.current.hybrid._snapshot_room.return_value={"native_geometry":self.prior.geometry},[1],None
+        with patch("app.strict_direct_send._read_room_kind",return_value=("unknown",None)),patch(
+                "app.strict_direct_send.viewport_spec",return_value="owned_history"),patch(
+                "app.strict_direct_send.probe_history_bottom",return_value=False) as bottom:
+            diagnostic=self.flow.diagnose_room(self.room,self.auth)
+        self.assertEqual(diagnostic,{"state":"diagnosed","room_kind":"unknown","kind_source":None,
+                                       "composer_proven":True,"viewport_proven":True,"history_bottom":"not_at_bottom"})
+        bottom.assert_called_once()
+        self.tail.assert_not_called()
+        self.current.draft.assert_not_called()
+        self.current.send.assert_not_called()

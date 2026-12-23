@@ -181,6 +181,7 @@
             <summary>1:1 전송 검증 · 중복 확인</summary>
             <p class="ocr-summary">현재 방의 정확한 이름과 위 문구가 필요해요. 1:1 방과 가장 최근에 보낸 말을 확인하지 못하면 입력·전송하지 않아요.</p>
             <div class="controls">
+              <button id="strict-direct-diagnose" type="button" disabled>방 유형 · 맨 아래 · 입력칸 진단 (읽기만)</button>
               <button id="strict-direct-check" type="button" disabled>대상 · 마지막 발신 확인</button>
               <button id="strict-direct-draft" type="button" disabled>확인한 방에 입력</button>
               <button id="strict-direct-send" type="button" disabled>확인한 메시지 1회 전송</button>
@@ -2360,7 +2361,7 @@
     // Strict direct sending is intentionally separate from legacy actions.
     (() => {
       const el=id=>document.getElementById("strict-direct-"+id);
-      const check=el("check"),draft=el("draft"),send=el("send"),statusLine=el("status");
+      const diagnose=el("diagnose"),check=el("check"),draft=el("draft"),send=el("send"),statusLine=el("status");
       const room=document.getElementById("web-chat-send-room"),text=document.getElementById("web-chat-send-text");
       const pendingKey="kakao-strict-direct-pending-v1";
       let ticket=null,busy=false,version=0,pending=null;
@@ -2370,6 +2371,7 @@
         try{if(id)sessionStorage.setItem(pendingKey,id);else sessionStorage.removeItem(pendingKey);}catch{}
       }
       function sync(){
+        diagnose.disabled=!token||busy||!room.value.trim();
         check.disabled=!token||busy||!room.value.trim()||!text.value.trim()||!!pending;
         draft.disabled=!token||busy||!!pending||ticket?.stage!=="check";
         send.disabled=!token||busy||!!pending||ticket?.stage!=="draft";
@@ -2435,6 +2437,24 @@
             (stage==="send"?"전송 여부를 확인하지 못했어요. 다시 누르지 마세요.":"검증을 완료하지 못했어요. 보내지 않았어요.");
         }finally{if(attempt===version){busy=false;sync();}}
       }
+      diagnose.addEventListener("click",async()=>{
+        if(diagnose.disabled||busy)return;
+        const name=room.value.trim(),attempt=++version;
+        busy=true;sync();
+        statusLine.textContent="방 유형·맨 아래·입력칸을 읽기 전용으로 확인 중이에요.";
+        try{
+          const data=await api("/v1/desktop/chat-send/strict-direct/diagnose",{
+            method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name})
+          });
+          if(attempt!==version||!token)return;
+          const kind=({one_to_one:"1:1",group:"그룹",self:"나와의 채팅"})[data.room_kind]||"미확인";
+          const bottom=({verified:"확인",not_at_bottom:"맨 아래가 아님"})[data.history_bottom]||"미확인";
+          statusLine.textContent="방 유형 "+kind+" · 입력칸 "+(data.composer_proven?"확인":"미확인")+
+            " · 대화 영역 "+(data.viewport_proven?"확인":"미확인")+" · 맨 아래 "+bottom+". 전송하지 않았어요.";
+        }catch(error){
+          if(attempt===version)statusLine.textContent=reasons[error.code]||"읽기 전용 진단을 완료하지 못했어요.";
+        }finally{if(attempt===version){busy=false;sync();}}
+      });
       for(const [stage,button] of Object.entries({check,draft,send})){
         button.addEventListener("click",()=>run(stage));
       }

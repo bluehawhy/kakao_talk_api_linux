@@ -50,3 +50,13 @@ test("not independently confirmed direct means no draft or send",async()=>{
   assert.equal(f.node("strict-direct-send").disabled,true);
   assert.match(f.node("strict-direct-status").textContent,/1:1/);
 });
+
+test("diagnostic sends only the room name and reports geometry even when type is unknown",async()=>{
+  const f=setup(()=>({state:"diagnosed",room_kind:"unknown",composer_proven:true,
+                         viewport_proven:false,history_bottom:"unavailable"}));
+  await f.node("strict-direct-diagnose").fire("click");
+  assert.deepEqual(f.requests,[["/v1/desktop/chat-send/strict-direct/diagnose",{name:"합성방"}]]);
+  assert.match(f.node("strict-direct-status").textContent,/방 유형 미확인.*입력칸 확인.*맨 아래 미확인/);
+  assert.equal(f.node("strict-direct-draft").disabled,true);
+  assert.equal(f.node("strict-direct-send").disabled,true);
+});
