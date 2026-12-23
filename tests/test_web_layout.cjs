@@ -11,7 +11,7 @@ function fold(id) {
 }
 function hasId(text, id) { assert.ok(text.includes('id="'+id+'"'), id); }
 
-test("main send and notice remain outside collapsible tools", () => {
+test("main chat stays accessible by default and notice remains separate", () => {
   // 목적/방법: 서버 연결·일반 전송·단계별 전송·알림 조회를 기본 화면에서 이용할 수 있는지 확인한다.
   const head = markup.slice(0, markup.indexOf('id="screen-panel"'));
   for (const id of ["viewer-login-form","web-chat-send-text","web-chat-send-button",
@@ -21,11 +21,36 @@ test("main send and notice remain outside collapsible tools", () => {
   hasId(head,"notice-archive-refresh");
 });
 
+test("one default-open native chat disclosure contains all three functional sections",()=>{
+  // 목적/방법: 기본 열린 네이티브 details의 summary가 유일한 바깥 접기 조작이며
+  // 화면 크기나 접힘 상태와 무관하게 기존 form과 상태/기능 ID를 그대로 유지한다.
+  const start=markup.indexOf('id="chat-panel"'),end=markup.indexOf('id="notice-archive"');
+  assert.ok(start>=0 && end>start);
+  const panel=markup.slice(start,end);
+  assert.match(panel,/^id="chat-panel"[^>]*\bopen>/);
+  assert.match(panel,/^id="chat-panel"[^>]*>\s*<summary><span id="web-chat-send-title">카카오톡 채팅/);
+  assert.match(panel,/채팅창 제어 · 말풍선 읽기 · 채팅 보내기/);
+  for(const id of ["web-chat-send-form","chat-open-title","chat-read-current-title","chat-send-current-title",
+    "web-chat-send-room","visible-bubbles-read","web-chat-send-draft","web-chat-send-button","web-chat-send-status"])
+    hasId(panel,id);
+  assert.doesNotMatch(panel,/<template|\binert\b|id="diagnostics-panel"/);
+  assert.match(html,/@media \(max-width:620px\)\s*\{[\s\S]*?#chat-panel \.chat-section \.controls > button \{[^}]*min-width:0/);
+  // 브라우저 기본 summary 동작을 이용하고, 접기/펼치기 이벤트로 API를 호출하지 않는다.
+  const code=html.slice(html.indexOf("<script>"));
+  assert.doesNotMatch(code,/chat-panel/);
+});
+
 test("viewer, settings and developer tools start collapsed, with all existing controls",() => {
   // 목적/방법: 화면과 설정·개발자 도구는 기본 접힘이며 기존 실제 버튼들이 해당 영역에 남는지 확인한다.
   const viewer=fold("screen-panel"), settings=fold("settings-panel"), dev=fold("diagnostics-panel");
   for (const id of ["screen","screen-capture-button","screen-refresh-button","fullscreen"]) hasId(viewer,id);
   for (const id of ["install-button","kakao-login-form"]) hasId(settings,id);
+  // 카카오톡 설정은 개발자 도구 아래 맨 마지막 카드이며 모달이나 footer와 분리한다.
+  assert.ok(markup.indexOf('id="diagnostics-panel"') < markup.indexOf('id="settings-panel"'));
+  assert.ok(markup.indexOf('id="settings-panel"') < markup.indexOf("<footer"));
+  const afterSettings=markup.slice(markup.indexOf('id="settings-panel"'),markup.indexOf('<dialog id="reinstall-dialog"'));
+  assert.doesNotMatch(afterSettings,/<details\b[^>]*\bid="(?:screen|diagnostics|chat)-panel"/);
+
   for (const id of ["uia-tree-button","uia-tree-search","uia-inspect-button","uia-nav-chat",
     "uia-nav-search","uia-nav-query","uia-hybrid-draft","uia-hybrid-send","ocr-button","chat-read-panel",
     "api-self-status-refresh"]) hasId(dev,id);

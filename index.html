@@ -70,7 +70,12 @@
     #self-room-shot[hidden] { display: none; }
     .screen-message span { color: #9aa6bd; font-size: 14px; }
     .tools { padding: 16px; }
-    #web-chat-send-form > .tools { box-shadow:none; margin:0 0 10px; border-radius:12px; background:#131925; }
+    #chat-panel .chat-section { min-width:0; padding:14px 0 4px; }
+    #chat-panel .chat-section + .chat-section { border-top:1px solid #30394d; margin-top:10px; }
+    #chat-panel .chat-section .controls > .send-field { flex:1 1 240px; min-width:0; }
+    #chat-panel .chat-section .controls > button { max-width:100%; overflow-wrap:anywhere; }
+    #chat-panel .chat-section > .send-field { margin-bottom:10px; }
+    #chat-panel #web-chat-send-status { margin-bottom:0; }
     #web-chat-send-form h3 { margin:0 0 10px; font-size:16px; }
     .tools-header { display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap; }
     .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
@@ -110,6 +115,10 @@
       .control-row .row-status { white-space:normal; overflow:visible; }
       .fold-content .controls > label { max-width:100%; }
       .fold-content .controls input, .fold-content .controls select { max-width:100%; }
+      #chat-panel .chat-section { padding-top:12px; }
+      #chat-panel .chat-section .controls > .send-field { flex-basis:100%; }
+      #chat-panel .chat-section .controls > button { flex:1 1 135px; min-width:0; }
+      #chat-panel .chat-section .send-field input { width:100%; }
     }
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
     @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
@@ -129,11 +138,12 @@
         <button type="submit" id="viewer-login-button">연결</button>
       </form>
     </section>
-    <section class="card tools" aria-labelledby="web-chat-send-title">
-      <h2 id="web-chat-send-title">카카오톡 채팅</h2>
+    <details class="card fold" id="chat-panel" aria-labelledby="web-chat-send-title" open>
+      <summary><span id="web-chat-send-title">카카오톡 채팅</span><small>채팅창 제어 · 말풍선 읽기 · 채팅 보내기</small></summary>
+      <div class="fold-content">
       <p class="ocr-summary">탭 이동·채팅방 열기는 화면이 그려졌는지 확인해요. 필요할 때만 창을 최대화해 다시 검사해요. 말풍선 읽기는 현재 크기에서 시작하고, 최대화 화면에 파란 배경만 있으면 한 번 복원해요.</p>
       <form id="web-chat-send-form">
-        <section class="card tools" aria-labelledby="chat-open-title">
+        <section class="chat-section" aria-labelledby="chat-open-title">
           <h3 id="chat-open-title">채팅창 제어</h3>
           <div class="controls">
             <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" aria-describedby="web-active-chat-room" disabled></label>
@@ -159,7 +169,7 @@
           <p id="web-open-review-status" class="row-status" role="status" aria-live="polite"></p>
           <p class="ocr-summary">열린 방은 이름이 자동으로 표시돼요. 다른 방을 열려면 이름을 바꿔 검색하세요.</p>
         </section>
-        <section class="card tools" aria-labelledby="chat-read-current-title">
+        <section class="chat-section" aria-labelledby="chat-read-current-title">
           <h3 id="chat-read-current-title">말풍선 읽기</h3>
           <div class="controls">
             <button id="visible-bubbles-read" type="button" disabled>현재 화면 말풍선 읽기</button>
@@ -178,7 +188,7 @@
             <ol id="web-chat-send-read-results" aria-label="열린 채팅방에서 읽어 저장한 받은 메시지"></ol>
           </details>
         </section>
-        <section class="card tools" aria-labelledby="chat-send-current-title">
+        <section class="chat-section" aria-labelledby="chat-send-current-title">
           <h3 id="chat-send-current-title">채팅 보내기</h3>
           <label class="send-field">열린 채팅방에 보낼 메시지 <input id="web-chat-send-text" maxlength="512" autocomplete="off" disabled></label>
           <div class="controls">
@@ -201,7 +211,8 @@
         </section>
       </form>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
-    </section>
+      </div>
+    </details>
     <section id="notice-archive" class="card tools" aria-labelledby="notice-archive-title" hidden>
       <div class="tools-header">
         <h2 id="notice-archive-title">안 읽은 알림 미리보기</h2>
@@ -227,33 +238,6 @@
             <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
             <div id="ocr-highlight" aria-hidden="true"></div>
           </div>
-        </section>
-      </div>
-    </details>
-    <details class="card fold" id="settings-panel">
-      <summary><span>카카오톡 설정</span><small>설치 · 재설치 · 계정 로그인</small></summary>
-      <div class="fold-content">
-        <section class="card" aria-label="카카오톡 설치">
-          <div class="control-row">
-            <strong class="row-title">설치</strong>
-            <button id="install-button" type="button" aria-describedby="installation-status" disabled>설치</button>
-            <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
-          </div>
-        </section>
-        <section class="card" aria-label="카카오톡 계정 로그인">
-          <form class="control-row account-login" id="kakao-login-form">
-            <strong class="row-title">카카오톡 로그인</strong>
-            <label class="sr-only" for="kakao-account">아이디</label>
-            <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
-            <label class="sr-only" for="kakao-password">비밀번호</label>
-            <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
-            <div class="controls" aria-label="로그인 단계별 조작">
-              <button id="kakao-login-account-step" type="button" disabled>1. 아이디 입력</button>
-              <button id="kakao-login-password-step" type="button" disabled>2. 비밀번호 입력</button>
-              <button id="kakao-login-button" type="button" disabled>3. 로그인 버튼 누르기</button>
-            </div>
-            <span id="kakao-login-notice" class="row-status" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
-          </form>
         </section>
       </div>
     </details>
@@ -382,6 +366,33 @@
         </section>
           </div>
         </details>
+      </div>
+    </details>
+    <details class="card fold" id="settings-panel">
+      <summary><span>카카오톡 설정</span><small>설치 · 재설치 · 계정 로그인</small></summary>
+      <div class="fold-content">
+        <section class="card" aria-label="카카오톡 설치">
+          <div class="control-row">
+            <strong class="row-title">설치</strong>
+            <button id="install-button" type="button" aria-describedby="installation-status" disabled>설치</button>
+            <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
+          </div>
+        </section>
+        <section class="card" aria-label="카카오톡 계정 로그인">
+          <form class="control-row account-login" id="kakao-login-form">
+            <strong class="row-title">카카오톡 로그인</strong>
+            <label class="sr-only" for="kakao-account">아이디</label>
+            <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
+            <label class="sr-only" for="kakao-password">비밀번호</label>
+            <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
+            <div class="controls" aria-label="로그인 단계별 조작">
+              <button id="kakao-login-account-step" type="button" disabled>1. 아이디 입력</button>
+              <button id="kakao-login-password-step" type="button" disabled>2. 비밀번호 입력</button>
+              <button id="kakao-login-button" type="button" disabled>3. 로그인 버튼 누르기</button>
+            </div>
+            <span id="kakao-login-notice" class="row-status" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
+          </form>
+        </section>
       </div>
     </details>
     <dialog id="reinstall-dialog" class="reinstall-dialog" aria-labelledby="reinstall-title" aria-describedby="reinstall-description">
