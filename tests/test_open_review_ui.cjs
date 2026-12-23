@@ -19,7 +19,7 @@ function fixture(handle){
   window.dispatchEvent=event=>window.fire(event.type,event.detail);
   const context={token:"synthetic", document:{getElementById:node,createElement:tag=>new Node(tag)},window,
     api:async(path,request)=>{const body=JSON.parse(request.body);requests.push({path,body});return handle(path,body);},
-    Event:class{constructor(type){this.type=type;}},expireSession:()=>{}};
+    Event:class{constructor(type){this.type=type;}},expireSession:()=>{},crypto:{randomUUID:()=>"test-id"}};
   vm.runInNewContext(source,context);
   return {window,context,requests,room:node("web-chat-send-room"),el:id=>node("web-open-review-"+id)};
 }
@@ -129,4 +129,22 @@ test("existing results button asks for only a read-only preview, not new input o
   await pick.fire("click");
   assert.deepEqual(f.requests[1].body,{name:"합성방",ticket:"fixture ticket",index:0,confirmed:true,query_confirmed:true});
   assert.ok(f.requests.every(x=>x.path.includes("/open-review/")));
+});
+
+
+test("explicit refocus types one search filter and never opens or repeats it",async()=>{
+  const f=fixture(()=>({state:"search_input_unconfirmed"}));
+  f.room.value="합성방";
+  await f.room.fire("input");
+  const retry=f.el("retry-input");
+  assert.equal(retry.disabled,false);
+  await retry.fire("click");
+  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/retry-input",
+    body:{name:"합성방",request_id:"test-id"}}]);
+  assert.match(f.el("status").textContent,/자동으로 다시 입력하지 않아요/);
+  assert.equal(retry.disabled,true);
+  assert.equal(f.el("panel").hidden,true);
+  await retry.fire("click");
+  assert.equal(f.requests.length,1);
+  assert.equal(f.el("existing").disabled,false);
 });

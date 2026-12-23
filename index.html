@@ -140,6 +140,7 @@
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
             <button id="web-open-review-start" type="button" hidden disabled>검색 결과 보고 열기</button>
             <button id="web-open-review-existing" type="button" hidden disabled>현재 검색 결과 확인 · 다시 입력하지 않음</button>
+            <button id="web-open-review-retry-input" type="button" hidden disabled>열린 검색칸 클릭 후 이름 입력 · 방은 열지 않음</button>
             <label id="web-open-review-mode" hidden><input id="web-open-review-ignore-emoji" type="checkbox" disabled> 이모지가 달라도 포함 (열기만)</label>
             <button id="web-chat-send-maximize" type="button" disabled>카카오톡 창 최대화</button>
             <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
@@ -2349,12 +2350,13 @@
     // Open review is deliberately independent of the send/compose workflow.
     (() => {
       const el=id=>document.getElementById("web-open-review-"+id);
-      const start=el("start"), existing=el("existing"), panel=el("panel"), target=el("target"), agree=el("agree"),
+      const start=el("start"), existing=el("existing"), retry=el("retry-input"), panel=el("panel"), target=el("target"), agree=el("agree"),
         mode=el("mode"),ignoreEmoji=el("ignore-emoji"),instruction=el("instruction"),
         query=el("query"),queryAgree=el("query-agree"),results=el("results"),
         cancel=el("cancel"),state=el("status"),
         room=document.getElementById("web-chat-send-room");
       let offered="", review=null, revision=0,busy=false, choices=[];
+      let retryName="";
       const request=(phase,payload)=>api("/v1/desktop/chat-send/open-review/"+phase,{
         method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
       });
@@ -2363,6 +2365,8 @@
         start.disabled=!token||busy||room.value.trim()!==offered;
         existing.hidden=!room.value.trim();
         existing.disabled=!token||busy||existing.hidden;
+        retry.hidden=existing.hidden;
+        retry.disabled=existing.disabled||room.value.trim()===retryName;
         ignoreEmoji.disabled=start.disabled||!!review;
         for(const button of choices)button.disabled=!agree.checked||!queryAgree.checked||busy;
       }
@@ -2374,6 +2378,12 @@
       function explain(error){
         if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
         state.textContent=({
+          focused_search_field_unverified:"열려 있는 채팅 탭 검색칸의 소유권이나 포커스를 확인하지 못했어요. 이름을 입력하지 않았어요.",
+          focused_search_target_changed:"검색칸이나 키보드 포커스가 바뀌어 중단했어요. 방은 열지 않았어요.",
+          focused_search_observation_unavailable:"서버에서 검색칸 상태를 확인하지 못했어요. 방은 열지 않았어요.",
+          focused_search_time_budget:"검색칸 확인 시간이 초과됐어요. 자동으로 다시 입력하지 않아요.",
+          focused_search_outcome_unconfirmed:"이름이 반영됐는지 확인하지 못했어요. 현재 검색 결과만 확인하세요.",
+          focused_search_duplicate_request:"이미 처리한 검색 입력 요청이에요. 다시 실행하지 않았어요.",
           open_review_query_unverified:"검색 칸의 이름을 정확히 확인하지 못했어요. 열지 않았어요.",
           open_review_existing_query_conflict:"현재 검색 칸이 비어 있거나 입력한 방 이름과 달라요. 다시 입력하거나 방을 열지 않았어요.",
           open_review_existing_observation_unavailable:"현재 검색 화면의 접근성 확인이 끝나지 않아 방을 열지 않았어요.",
@@ -2398,7 +2408,7 @@
         if(typeof event.detail==="string"&&event.detail===room.value.trim())offered=event.detail;
         sync();
       });
-      window.addEventListener("kakao-chat-session",clear);
+      window.addEventListener("kakao-chat-session",()=>{retryName="";clear();});
       window.addEventListener("kakao-chat-window-closed",clear);
       room.addEventListener("input",clear);
       agree.addEventListener("change",sync);
@@ -2455,6 +2465,25 @@
       }
       start.addEventListener("click",()=>beginReview(false));
       existing.addEventListener("click",()=>beginReview(true));
+      retry.addEventListener("click",async()=>{
+        const name=room.value.trim();
+        if(!token||busy||!name||retryName===name)return;
+        const attempt=++revision;
+        retryName=name;
+        busy=true;review=null;panel.hidden=true;query.replaceChildren();results.replaceChildren();
+        choices=[];agree.checked=queryAgree.checked=false;
+        state.textContent="열린 검색칸을 확인하고 이름만 입력 중이에요. 방은 열지 않아요.";sync();
+        try {
+          const data=await request("retry-input",{name,request_id:crypto.randomUUID()});
+          if(attempt!==revision||!token)return;
+          state.textContent=({
+            search_input_verified:"검색칸 이름을 확인했어요. 현재 검색 결과를 별도로 확인하세요.",
+            search_input_pixels_changed:"검색칸은 바뀌었지만 이름 일치는 미확인이에요. 현재 검색 결과를 별도로 확인하세요.",
+            search_input_unconfirmed:"검색칸에 이름이 반영됐는지 확인하지 못했어요. 자동으로 다시 입력하지 않아요."
+          })[data.state]||"검색 입력 결과를 확인하지 못했어요. 방은 열지 않았어요.";
+        }catch(error){if(attempt===revision)explain(error);}
+        finally{if(attempt===revision){busy=false;sync();}}
+      });
       async function confirm(index,directOnly=false,diagnoseOnly=false){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
         const {name,ticket,relax}=review,attempt=++revision;

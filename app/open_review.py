@@ -11,9 +11,13 @@ import secrets
 from threading import Lock
 import time
 
-from app import accessibility_navigation as nav, tab_timeline
-from app.desktop_control import DesktopCommandError, desktop_transaction
+from PIL import ImageChops, ImageDraw
+
+from app import accessibility_navigation as nav, keyboard_focus, tab_timeline
+from app.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
 from app.hybrid_room import _image, _rect, _reject, result_rows, title_rect
+from app.internal_draft import temporary_clipboard
+from app.named_chat import NamedChatError
 from app.room_title import emoji_review_query, emoji_review_title_matches
 
 
@@ -107,12 +111,26 @@ def _same_evidence(before,after):
             before.image_digests==after.image_digests)
 
 
+def _equal_edit(before,before_row,before_pixels,after,after_row):
+    after_pixels=nav._edit_crop(after,after_row)
+    if before_pixels.size!=after_pixels.size:
+        return False
+    diff=ImageChops.difference(before_pixels,after_pixels)
+    for data,row in ((before,before_row),(after,after_row)):
+        caret=data.get("_native_search_caret")
+        if caret is not None and caret[0]==row[0]:
+            _,x,y,w,h=caret
+            ImageDraw.Draw(diff).rectangle((x-row[1],y-row[2],x-row[1]+w-1,y-row[2]+h-1),fill=(0,0,0))
+    return diff.getbbox() is None
+
+
 class OpenReview:
     def __init__(self,current):
         self.current=current
         self.hybrid=current.hybrid
         self.lock=Lock()
         self.pending={}
+        self.search_attempts={}
 
     @staticmethod
     def _existing_edit(data):
@@ -162,6 +180,138 @@ class OpenReview:
             last=frame
             time.sleep(.18)
         _reject("open_review_frame_changed")
+
+    def retry_input(self,session,name,request,authorize):
+        """Explicitly refocus only the active Chats search Edit; no open/send."""
+        if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
+            _reject("invalid_chat_request")
+        h=self.hybrid
+        steps=[]
+        started=time.monotonic()
+        deadline=started+21
+
+        def record(step):
+            steps.append(step)
+
+        def time_guard():
+            authorize()
+            if time.monotonic()>=deadline:
+                _reject("focused_search_time_budget")
+
+        def field(expected=None, before=None):
+            time_guard()
+            data=nav.inspect(authorize,h.desktop,target_name=name,native_context=True,native_timeout=3)
+            shell=data.get("_native_shell")
+            if shell is None or expected is not None and shell!=expected:
+                _reject("focused_search_target_changed")
+            h._guard_shell(shell,data)
+            if tab_timeline.rendered_baseline(_image(data))!="chats":
+                _reject("focused_search_field_unverified")
+            data["_verified_visual_chat"]=True
+            available=nav._search_edits(data)
+            caret=nav._keyboard_search_edit(data)
+            if (len(available)!=1 or caret is None or caret[1:6]!=available[0][1:6] or
+                    not 58<=caret[2]<=125 or not 12<=caret[4]<=48):
+                _reject("focused_search_field_unverified")
+            if before is not None and (before[0]!=tuple(data["bounds"]) or before[1]!=tuple(caret[1:6])):
+                _reject("focused_search_target_changed")
+            return shell,data,caret
+
+        def anchor(shell,data,edit,prior=None):
+            time_guard()
+            h._guard_shell(shell,data)
+            ox,oy,_,_=data["bounds"]
+            l,t,r,b=_rect(edit)
+            coords=",".join(map(str,(ox+l,oy+t,ox+r,oy+b)))
+            native=keyboard_focus.native_sample(coords,require_verified_edit=True)
+            raw=keyboard_focus.raw_x11_focus(shell.id)
+            current=(native["root"],native["pid"],native["focus"],raw)
+            h._guard_shell(shell,data)
+            if (not native["search_focus"] or not native["modifiers_idle"] or
+                    prior is not None and current!=prior):
+                _reject("focused_search_target_changed")
+            return current
+
+        def press_once(shell,key,wanted,data,step):
+            time_guard()
+            h._guard_shell(shell,data)
+            if keyboard_focus.raw_x11_focus(shell.id)!=wanted[3]:
+                _reject("focused_search_target_changed")
+            h._guard_shell(shell,data)
+            record(step)
+            _run("xdotool","key","--clearmodifiers",key,timeout=1.5)
+
+        with desktop_transaction(timeout=4):
+            time_guard()
+            viewer=_digest(session.encode())
+            with self.lock:
+                for key,expiry in list(self.search_attempts.items()):
+                    if expiry<=started:
+                        del self.search_attempts[key]
+                key=(viewer,request)
+                if key in self.search_attempts or len(self.search_attempts)>=64:
+                    _reject("focused_search_duplicate_request")
+                self.search_attempts[key]=started+300
+                # No earlier result ticket can survive a new input attempt.
+                for token,item in list(self.pending.items()):
+                    if hmac.compare_digest(item.viewer,viewer):
+                        del self.pending[token]
+            try:
+                shell,first,row=field()
+                record("owned_edit")
+                if row[10]&16384:
+                    record("already_exact")
+                    return {"state":"search_input_verified","paste_attempted":False,"paint_changed":False}
+                target=(tuple(first["bounds"]),tuple(row[1:6]))
+                before=anchor(shell,first,row)
+                record("before_click_owner_verified")
+                def before_focus_click():
+                    time_guard()
+                    record("focus_click_attempted")
+                h._click_main(shell,first,row,authorize,on_dispatch=before_focus_click)
+                time.sleep(.23)
+                _,prepared,current=field(shell,target)
+                focused=anchor(shell,prepared,current)
+                if focused[:2]!=before[:2]:
+                    _reject("focused_search_target_changed")
+                record("after_click_owner_verified")
+                before_pixels=nav._edit_crop(prepared,current)
+                with temporary_clipboard(name.encode("utf-8")) as verify_payload:
+                    # No unrelated click or more than one selection/paste. The
+                    # raw X11 focus and explicit native Edit are fresh at each step.
+                    anchor(shell,prepared,current,focused)
+                    verify_payload()
+                    press_once(shell,"ctrl+a",focused,prepared,"select_attempted")
+                    time.sleep(.08)
+                    anchor(shell,prepared,current,focused)
+                    verify_payload()
+                    press_once(shell,"ctrl+v",focused,prepared,"paste_attempted")
+                    time.sleep(.80)
+                _,after,read_row=field(shell,target)
+                record("after_paste_field_verified")
+                verified=h._native_read_search_value(shell,after,read_row,name,authorize)
+                if verified not in {"uia_value","msaa_value","win32_value","mismatch","blocked","unavailable"}:
+                    _reject("focused_search_observation_unavailable")
+                record("value_"+verified)
+                paint_changed=not _equal_edit(prepared,current,before_pixels,after,read_row)
+                exact=bool(read_row[10]&16384) or verified in {"uia_value","msaa_value","win32_value"}
+                contradiction=verified in {"mismatch","blocked"} or (read_row[10]&1536 and not read_row[10]&16384)
+                state=("search_input_verified" if exact and not contradiction else
+                       "search_input_pixels_changed" if paint_changed and not contradiction else
+                       "search_input_unconfirmed")
+                record(state)
+                return {"state":state,"paste_attempted":True,"paint_changed":paint_changed}
+            except DesktopCommandError as exc:
+                record("command_"+exc.kind)
+                _reject("focused_search_outcome_unconfirmed" if "paste_attempted" in steps
+                        else "focused_search_observation_unavailable")
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                if "paste_attempted" in steps:
+                    _reject("focused_search_outcome_unconfirmed")
+                raise
+            finally:
+                print("KAKAO_FOCUSED_SEARCH","steps="+",".join(steps),
+                      "elapsed_ms",round((time.monotonic()-started)*1000),flush=True)
 
     def start(self,session,name,authorize,*,ignore_emoji=False,existing_only=False):
         if existing_only and ignore_emoji:

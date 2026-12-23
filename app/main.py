@@ -1595,6 +1595,12 @@ class OpenReviewStartRequest(OpenReviewName):
     existing_only: StrictBool = False
 
 
+class OpenReviewRetryInputRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    name: StrictStr = Field(min_length=1,max_length=120)
+    request_id: UUID4
+
+
 class OpenReviewConfirmRequest(OpenReviewName):
     ticket: StrictStr = Field(min_length=32,max_length=64)
     index: StrictInt = Field(ge=0,lt=6)
@@ -1612,6 +1618,18 @@ def start_open_review(body: OpenReviewStartRequest, authorization: str | None = 
     try:
         return JSONResponse(_open_review.start(authorization,body.name,auth,ignore_emoji=body.ignore_emoji,
                                                **({"existing_only":True} if body.existing_only else {})),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/v1/desktop/chat-send/open-review/retry-input")
+def retry_open_review_input(body: OpenReviewRetryInputRequest,authorization: str | None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        result=_open_review.retry_input(authorization,body.name,str(body.request_id),auth)
+        return JSONResponse(result,headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 

@@ -116,6 +116,84 @@ class OpenReviewTests(TestCase):
         self.h.select_open.assert_not_called()
         self.assert_no_message_action()
 
+    def _focused_fixture(self,after=None):
+        self.data["_native_shell"]=self.shell
+        self.data["_native_search_caret"]=[16,155,85,1,15]
+        self.data["rows"][1][10]=48
+        for data in (() if after is None else (after,)):
+            data.update(_native_shell=self.shell,_native_search_caret=[16,155,85,1,15])
+            data["rows"][1][10]=48
+        frames=[self.data,self.data,self.data if after is None else after]
+        self.enterContext(patch("app.open_review.nav.inspect",side_effect=frames))
+        self.enterContext(patch("app.open_review.tab_timeline.rendered_baseline",return_value="chats"))
+        self.native=self.enterContext(patch("app.open_review.keyboard_focus.native_sample",
+            return_value=dict(root=2,pid=3,focus=4,search_focus=1,modifiers_idle=1)))
+        self.raw=self.enterContext(patch("app.open_review.keyboard_focus.raw_x11_focus",return_value=5))
+        self.keys=self.enterContext(patch("app.open_review._run"))
+        self.clip_verify=Mock()
+        self.lease=self.enterContext(patch("app.open_review.temporary_clipboard",
+                                         return_value=nullcontext(self.clip_verify)))
+        self.h._native_read_search_value.return_value="unavailable"
+        self.h._click_main.side_effect=lambda *args, on_dispatch: on_dispatch()
+
+    def _retry(self):
+        return self.review.retry_input("viewer A", self.name, "synthetic-request", self.auth)
+
+    def test_focused_retry_clicks_only_verified_search_then_one_select_and_paste(self):
+        # After the original shortcut produced only a caret, choose one physical
+        # focus click in the same proven Edit, not a second blind paste.
+        self._focused_fixture(after=snapshot(variant="query"))
+        result=self._retry()
+        self.assertEqual(result,dict(state="search_input_pixels_changed",paste_attempted=True,paint_changed=True))
+        self.h._click_main.assert_called_once()
+        self.assertEqual([call.args[-1] for call in self.keys.call_args_list],["ctrl+a","ctrl+v"])
+        self.assertTrue(all(call.kwargs=={"require_verified_edit":True} for call in self.native.call_args_list))
+        self.lease.assert_called_once_with(self.name.encode("utf-8"))
+        self.assertEqual(self.clip_verify.call_count,2)
+        with self.assertRaisesRegex(NamedChatError,"focused_search_duplicate_request"):
+            self._retry()
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_focused_retry_never_pastes_after_select_moved_to_other_native_focus(self):
+        self._focused_fixture()
+        good=self.native.return_value
+        self.native.side_effect=[good,good,good,{**good,"focus":9}]
+        with self.assertRaisesRegex(NamedChatError,"focused_search_target_changed"):
+            self._retry()
+        self.assertEqual([call.args[-1] for call in self.keys.call_args_list],["ctrl+a"])
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_focused_retry_never_pastes_after_payload_proof_fails(self):
+        from app.desktop_control import DesktopError
+        self._focused_fixture()
+        self.clip_verify.side_effect=[None,DesktopError("utf8_clipboard_payload_unverified")]
+        with self.assertRaises(DesktopError):
+            self._retry()
+        self.assertEqual([call.args[-1] for call in self.keys.call_args_list],["ctrl+a"])
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_focused_retry_does_not_treat_unchanged_pixels_and_missing_value_as_success(self):
+        self._focused_fixture()
+        result=self._retry()
+        self.assertEqual(result,dict(state="search_input_unconfirmed",paste_attempted=True,paint_changed=False))
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_focused_retry_after_possible_paste_never_replays(self):
+        from app.desktop_control import DesktopCommandError
+        self._focused_fixture()
+        self.keys.side_effect=[None,DesktopCommandError("command timed out",kind="timeout")]
+        with self.assertRaisesRegex(NamedChatError,"focused_search_outcome_unconfirmed"):
+            self._retry()
+        with self.assertRaisesRegex(NamedChatError,"focused_search_duplicate_request"):
+            self._retry()
+        self.assertEqual([call.args[-1] for call in self.keys.call_args_list],["ctrl+a","ctrl+v"])
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
     def test_confirm_window_and_title_before_one_open_only(self):
         # 목적/방법: 동일한 스냅샷에서 선택한 실제 행만 한 번 열고 티켓을 재사용하지 않는다.
         ticket=self.start()["ticket"]
@@ -250,6 +328,15 @@ class OpenReviewTests(TestCase):
         headers={"Authorization":"Bearer fixture"}
         with patch.object(main,"authorize_viewer_session",side_effect=viewer),              patch.object(main,"_open_review",self.review):
             self.assertEqual(client.post(path+"/start",json={"name":self.name}).status_code,401)
+            payload={"name":self.name,"request_id":"0d1907fb-f022-41f1-bbed-32e5cb15cc71"}
+            self.assertEqual(client.post(path+"/retry-input",json=payload).status_code,401)
+            for invalid in ({**payload,"text":"금지"},{**payload,"request_id":"not-a-uuid"}):
+                self.assertEqual(client.post(path+"/retry-input",json=invalid,headers=headers).status_code,422)
+            with patch.object(self.review,"retry_input",return_value={"state":"search_input_unconfirmed"}) as retry:
+                retry_response=client.post(path+"/retry-input",json=payload,headers=headers)
+                self.assertEqual(retry_response.json(),{"state":"search_input_unconfirmed"})
+                self.assertEqual(retry_response.headers["cache-control"],"no-store")
+                self.assertEqual(retry.call_args.args[:3],("Bearer fixture",self.name,payload["request_id"]))
             self.assertEqual(client.post(path+"/start",json={"name":self.name,"text":"금지"},headers=headers).status_code,422)
             offered=client.post(path+"/start",json={"name":self.name},headers=headers)
             self.assertEqual(offered.status_code,200)
