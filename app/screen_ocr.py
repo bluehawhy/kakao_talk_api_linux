@@ -29,7 +29,7 @@ class Word:
         }
 
 
-def _read(image, *, language, psm, origin, scale, border, deadline):
+def _read(image, *, language, psm, origin, scale, border, deadline, join_hangul=True):
     remaining = deadline - time.monotonic()
     if remaining <= 0.1:
         return None
@@ -70,7 +70,7 @@ def _read(image, *, language, psm, origin, scale, border, deadline):
         word = Word(fields[11].strip(), confidence, origin[0] + x0, origin[1] + y0,
                     max(1, round(right / scale[0]) - x0), max(1, round(bottom / scale[1]) - y0))
         rows.setdefault(tuple(fields[1:5]), []).append(word)
-    return [_join_hangul_fragments(row) for row in rows.values()]
+    return [_join_hangul_fragments(row) if join_hangul else row for row in rows.values()]
 
 
 def _join_hangul_fragments(row):

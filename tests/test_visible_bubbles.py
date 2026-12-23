@@ -145,6 +145,70 @@ class SnapshotTests(TestCase):
             self.assertEqual(service._ocr_text(image,deadline=deadline),(None,"ocr_no_text",None,None))
             self.assertEqual(ocr.call_count,2)
 
+    def test_ocr_joins_only_pixel_supported_hangul_fragment_boundaries(self):
+        # 목적: 두 음절 뭉치 사이를 단어 경계로 오인할 수 있지만 실제 큰 공백은 유지.
+        gray=Image.new("L",(60,24),255)
+        ink=ImageDraw.Draw(gray)
+        for box in ((3,5,13,17),(15,5,25,17),(32,5,44,17)):
+            ink.rectangle(box,fill=0)
+        words=[Word("바다",95,3,5,11,13),Word("산책",94,15,5,11,13),Word("기록",93,32,5,13,13)]
+        kw=dict(language="kor+eng",psm=7,scale=1,deadline=service.time.monotonic()+3,min_word=58,min_mean=72,layout=gray)
+        with patch.object(service.chat_ocr,"_read",return_value=[words]) as tsv:
+            read=service._profile(gray,**kw)
+        self.assertEqual((read.text,read.layout_refined,read.score),("바다산책 기록",True,94.0))
+        self.assertFalse(tsv.call_args.kwargs["join_hangul"])
+        # At small font sizes an intentional word space can be just two
+        # pixels: preserve it even if the OCR boxes touch the two ink edges.
+        ink.rectangle((15,5,15,17),fill=255)
+        shifted=[words[0],Word("산책",94,16,5,10,13),words[-1]]
+        self.assertEqual(service._render_rows([shifted],gray),"바다 산책 기록")
+        # Tight box coordinates alone cannot remove a space: actual ink recedes.
+        ink.rectangle((15,5,17,17),fill=255)
+        with patch.object(service.chat_ocr,"_read",return_value=[words]):
+            self.assertEqual(service._profile(gray,**kw).text,"바다 산책 기록")
+
+    def test_mixed_text_linebreaks_and_uncertain_geometry_are_not_edited(self):
+        gray=Image.new("L",(60,50),0)
+        words=[[Word("한글",95,3,3,10,12),Word("ABC",95,13,3,10,12),Word("7",95,23,3,10,12)],
+               [Word("다음",94,3,26,10,12),Word("줄",94,13,42,10,7)]]
+        self.assertEqual(service._render_rows(words,gray),"한글 ABC 7\n다음 줄")
+        self.assertFalse(service._tight_hangul_seam(Word("샘플",95,2,4,24,13),Word("문장",95,8,4,22,13),gray))
+
+    def test_new_spacing_and_retry_cannot_hide_an_original_low_word(self):
+        # Legacy syllable grouping was confidence-weighted; that behavior is
+        # retained for unchanged output, never for a newly accepted retry.
+        gray=Image.new("L",(64,28),0)
+        words=[Word("구간",96,3,5,25,13),Word("의",46,29,5,7,13),Word("시작",92,37,5,20,13)]
+        kw=dict(language="kor+eng",psm=7,scale=1,deadline=service.time.monotonic()+3,min_word=58,min_mean=72,layout=gray)
+        with patch.object(service.chat_ocr,"_read",return_value=[words]):
+            base=service._profile(gray,**kw)
+            recovered=service._profile(gray,strict=True,**kw)
+        self.assertEqual((base.text,base.layout_refined),("구간의 시작",False))
+        self.assertEqual((recovered.text,recovered.status),(None,"ocr_low_confidence"))
+
+    def test_bilingual_recovery_requires_exact_agreement_at_same_thresholds(self):
+        gray=Image.new("RGB",(140,31),"#ffeb37")
+        def accepted(word="출력",score=92):
+            return [[Word("합성문장",95,4,5,44,12),Word(word,score,58,5,41,12)]]
+        broken=accepted(score=35)
+        deadline=service.time.monotonic()+5
+        with patch.object(service.chat_ocr,"_read",side_effect=[broken,accepted(),accepted(score=88)]) as tsv:
+            result=service._ocr_text(gray,deadline=deadline)
+        self.assertEqual(result,("합성문장 출력","read",91.5,"bilingual_recovered"))
+        self.assertEqual([(c.kwargs["language"],c.kwargs["psm"],c.kwargs["scale"]) for c in tsv.call_args_list],
+                         [("kor+eng",7,(3,3)),("kor+eng",6,(4,4)),("kor+eng",7,(2,2))])
+        with patch.object(service.chat_ocr,"_read",side_effect=[broken,accepted(),accepted("오류")]) as tsv:
+            self.assertEqual(service._ocr_text(gray,deadline=deadline),(None,"ocr_bilingual_disagreement",None,None))
+            self.assertEqual(tsv.call_count,3)
+        with patch.object(service.chat_ocr,"_read",side_effect=[broken,accepted(),accepted(score=57),None,None]):
+            self.assertEqual(service._ocr_text(gray,deadline=deadline),(None,"ocr_low_confidence",None,None))
+        with patch.object(service.chat_ocr,"_read",side_effect=[broken,accepted(),None,accepted(score=90)]):
+            self.assertEqual(service._ocr_text(gray,deadline=deadline),
+                             ("합성문장 출력","read",92.5,"bilingual_recovered"))
+        with patch.object(service.chat_ocr,"_read") as tsv:
+            self.assertEqual(service._ocr_text(gray,deadline=service.time.monotonic()+.05),(None,"time_budget",None,None))
+            tsv.assert_not_called()
+
     def test_real_english_fallback_with_synthetic_raster(self):
         if not shutil.which("tesseract"):
             self.skipTest("Tesseract unavailable")
@@ -164,6 +228,27 @@ class SnapshotTests(TestCase):
             text,status,score,profile=service._ocr_text(pic,deadline=service.time.monotonic()+4)
         self.assertEqual((text,status,profile),("HELLO","read","english_confirmed"))
         self.assertGreaterEqual(score,80)
+
+    def test_real_korean_raster_preserves_spaces_and_repairs_tight_fragment(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("Tesseract unavailable")
+        langs=subprocess.check_output(["tesseract","--list-langs"],stderr=subprocess.DEVNULL,timeout=5)
+        if not {b"kor",b"eng"}.issubset(langs.splitlines()):
+            self.skipTest("Korean and English fixture languages unavailable")
+        # Two invented lines, rendered from scratch. Neither a real chat nor
+        # a screenshot is needed to prove an ordinary two-pixel word space.
+        font="/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+        for text,size in (("고래를 보러갔어요 다음에 또 가요",12),("샘플 문장에 띄어쓰기가 있어요",14)):
+            try:
+                face=ImageFont.truetype(font,size,index=1)
+            except OSError:
+                self.skipTest("Korean synthetic fixture font unavailable")
+            pic=Image.new("RGB",(round(face.getlength(text))+20,30),"#ffeb37")
+            ImageDraw.Draw(pic).text((10,6),text,font=face,fill="#29230d")
+            with self.subTest(size=size):
+                actual,status,score,_=service._ocr_text(pic,deadline=service.time.monotonic()+5)
+                self.assertEqual((actual,status),(text,"read"))
+                self.assertGreaterEqual(score,72)
 
     def test_center_badge_and_unanchored_shapes_are_not_sent_or_received(self):
         # 색·크기가 말풍선과 유사한 날짜/시스템 영역도 양끝 정렬이 없으면 제외.
