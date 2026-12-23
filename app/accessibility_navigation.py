@@ -609,9 +609,12 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         def idle_pointer():
             return _pointer_path(require_idle=True)
         clip=ClipRecovery()
-        parked=park_from_rail(before,xid,(px,py),guard=same_main,observe=idle_pointer,
+        park_frame={**before,"_native_shell":shell,"_native_geometry":geom}
+        parked=park_from_rail(park_frame,xid,(px,py),guard=same_main,observe=idle_pointer,
                               move=_run,capture=control.screenshot_png,
-                              exact_rail=action=="chat_tab",recovery=clip)
+                              exact_rail=action=="chat_tab",recovery=clip,
+                              observe_rail=lambda:_observe(authorize,control,include_names=True,
+                                                      native_context=True,native_timeout=6))
         if parked is not None:
             fresh=_observe(authorize,control)
             same_main()

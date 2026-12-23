@@ -28,15 +28,76 @@ def _rect(row):
     return x,y,x+w,y+h
 
 
-def _rail(frame):
+def _rail_candidates(frame):
     _,_,w,h=frame["bounds"]
-    rows=[r for r in frame["rows"] if r[5]==50019 and r[7] and
-          r[8] in {1,3} and 0<=r[1]<min(w//7,68) and 0<=r[2]<150 and
-          10<=r[3]<=68 and 10<=r[4]<=72 and r[10]&48==48 and
-          (not r[10]&1 or r[10]&6==6)]
+    return [r for r in frame["rows"] if r[5]==50019 and r[7] and
+            r[8] in {1,3} and 0<=r[1]<min(w//7,68) and 0<=r[2]<150 and
+            10<=r[3]<=68 and 10<=r[4]<=72 and r[10]&48==48 and
+            (not r[10]&1 or r[10]&6==6)]
+
+
+def _rail(frame):
+    rows=_rail_candidates(frame)
+    if "names" in frame:
+        # Actual 400/1280px Kakao rails have a third More tab. Its generic
+        # label code=3 is the same as Friends, not another Friends identity.
+        # Only the exact, scoped public Name from the provider can exclude
+        # it. Missing/duplicate/ambiguous identity still grants no parking.
+        if frame.get("name_scope")!="signed_in_main":
+            return []
+        names={n["id"]:n for n in frame["names"]}
+        selected={}
+        for row in rows:
+            name=names.get(row[0],{})
+            if name.get("status")!="read" or name.get("source") not in {"uia_current_name","legacy_iaccessible"}:
+                return []
+            value=name.get("name")
+            if value=="더보기":
+                if value in selected or row[8]!=3:
+                    return []
+            elif value=="친구":
+                if value in selected or row[8]!=3:
+                    return []
+            elif value=="채팅":
+                if value in selected or row[8]!=1:
+                    return []
+            else:
+                return []
+            selected[value]=row
+        if not {"친구","채팅"}<=selected.keys():
+            return []
+        # A More rectangle overlapping a public tab is a contradictory UIA
+        # layout even if its name is correct. Do not suppress that evidence.
+        if any(_overlaps(_rect(a),_rect(b)) for i,a in enumerate(rows) for b in rows[i+1:]):
+            return []
+        return [selected["친구"],selected["채팅"]]
+    # Numeric-only callers retain the former strict two-row behavior. An
+    # optional separate same-window Name observation can resolve the actual
+    # 3-row rail, but never guesses which generic code=3 means Friends.
     if len(rows)!=2 or sorted(r[8] for r in rows)!=[1,3] or _overlaps(*map(_rect,rows)):
         return []
     return rows
+
+
+def _named_rail(frame,observe_rail,guard):
+    if "names" in frame or observe_rail is None or sorted(r[8] for r in _rail_candidates(frame))!=[1,3,3]:
+        return []
+    guard()
+    try:
+        named=observe_rail()
+    except (DesktopError, OSError, ValueError):
+        return []
+    guard()
+    if (tuple(named.get("bounds",()))!=tuple(frame["bounds"]) or
+            named.get("_native_shell")!=frame.get("_native_shell") or
+            tuple(named.get("_native_geometry",()))!=tuple(frame.get("_native_geometry",()))):
+        raise DesktopError("neutral_pointer_changed")
+    # Keep the original target geometry. The extra property query may only
+    # identify the same observed rows, not select a new coordinate/target.
+    signature=lambda data:sorted(tuple(r[1:6])+(r[8],) for r in _rail_candidates(data))
+    if signature(named)!=signature(frame):
+        raise DesktopError("neutral_pointer_changed")
+    return _rail(named)
 
 
 def _inside(point,rect):
@@ -78,7 +139,7 @@ def _neutral_patch(frame,rail,image):
     return None
 
 
-def park_from_rail(frame,xid,point,*,guard,observe,move,capture,exact_rail=False,recovery=None):
+def park_from_rail(frame,xid,point,*,guard,observe,move,capture,exact_rail=False,recovery=None,observe_rail=None):
     """Return the parked point, or None when the narrowly scoped path is inapplicable.
 
     The exact-rail caller has independently verified a public tab. Its same
@@ -88,9 +149,16 @@ def park_from_rail(frame,xid,point,*,guard,observe,move,capture,exact_rail=False
     selected tab/geometry/ownership before any action.
     """
     rail=_rail(frame)
+    if not rail and exact_rail:
+        rail=_named_rail(frame,observe_rail,guard)
     if not rail:
         if exact_rail:
             print("KAKAO_POINTER_NEUTRAL","skip_rail_pair_unverified",flush=True)
+            # The concrete 3-candidate case is no longer a reason to bypass
+            # parking and click through a potentially stale hover. If their
+            # exact identities cannot be established, fail closed before move.
+            if len(_rail_candidates(frame))>=3:
+                raise DesktopError("neutral_pointer_unverified")
         return None
     ox,oy,w,h=frame["bounds"]
     guard()

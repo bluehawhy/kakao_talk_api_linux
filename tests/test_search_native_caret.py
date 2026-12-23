@@ -602,7 +602,7 @@ class NativeCaretTests(TestCase):
             with self.subTest(flags=flags,exact=exact),patch.object(room,"_guard_shell",return_value=(0,0,1280,800)), \
                  patch.object(h,"shell_identity",return_value=window),patch.object(h.time,"sleep"), \
                  patch.object(h.window_maximize,"display_mode",return_value=receipt) as display, \
-                 patch.object(h,"_image"),patch.object(h,"_ocr_names",return_value=reads) as ocr:
+                 patch.object(h,"_image"),patch.object(room,"_late_query_readback",return_value=(frame,"late_crop_exact" if exact else "unavailable")) as ocr:
                 if flags&1024:
                     with self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
                         room._repaint_search_readback(window,{},"합성방🩷",Mock(),lambda:frame)

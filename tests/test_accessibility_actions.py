@@ -165,6 +165,18 @@ class ByNumberTests(unittest.TestCase):
                 self.assertEqual(result["action_attempted"],reason is None)
                 self.assertEqual(self.control.click_positioned.call_count,int(reason is None))
 
+    def test_ambiguous_third_rail_never_moves_or_clicks(self):
+        self.frame["rows"].extend([[3,6,22,56,56,50019,0,1,3,0,48],
+                                  [6,6,142,56,44,50019,0,1,3,0,48]])
+        self.frame["names"].extend([{"id":3,"name":"친구","status":"read","source":"uia_current_name"},
+                                    {"id":6,"name":"친구","status":"read","source":"uia_current_name"}])
+        self.frame["actionable"].append({"id":3,"kind":"friends_tab"})
+        result=self.call(self.svc.issue(self.frame,"A"))
+        self.assertEqual(result["reason"],"neutral_pointer_unverified")
+        self.assertFalse(result["action_attempted"])
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
     def test_real_neutral_helper_and_numbered_button_reprove_before_single_click(self):
         # 목적/방법: 실제 helper 및 Diagnostics.activate의 연결을 검사한다.
         # (1) rail 밖에서 시작, (2) 직전 rail의 stale clip부터 복구.
@@ -173,6 +185,10 @@ class ByNumberTests(unittest.TestCase):
         self.frame["rows"].append([3,6,22,56,56,50019,0,1,3,0,48])
         self.frame["names"].append({"id":3,"name":"친구","status":"read","source":"uia_current_name"})
         self.frame["actionable"].append({"id":3,"kind":"friends_tab"})
+        # Actual signed-in desktop has a third TabItem (More) with the same
+        # generic label code as Friends. It must not defeat the exact pair.
+        self.frame["rows"].append([6,6,142,56,44,50019,0,1,3,0,48])
+        self.frame["names"].append({"id":6,"name":"더보기","status":"read","source":"uia_current_name"})
         for old,stale in (((200,400),False),((34,50),True)):
             with self.subTest(stale=stale):
                 events=[]

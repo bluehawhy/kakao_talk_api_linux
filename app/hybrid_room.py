@@ -500,7 +500,9 @@ class HybridRoom:
                 return _pointer_path(require_idle=True)
             parked=park_from_rail(data,shell.id,point,guard=guard,observe=idle_pointer,
                                   move=_run,capture=self.desktop.screenshot_png,
-                                  exact_rail=row[5]==50019 and row[8]==1,recovery=clip)
+                                  exact_rail=row[5]==50019 and row[8]==1,recovery=clip,
+                                  observe_rail=lambda:inspect(authorize,self.desktop,include_names=True,
+                                                            native_context=True,native_timeout=6))
             if parked is not None:
                 fresh=observe()
                 self._guard_shell(shell,fresh)
@@ -723,7 +725,113 @@ class HybridRoom:
             copy_used[0]=True
         return copy_guarded_search(self.desktop,same_owned_edit,name)
 
-    def _repaint_search_readback(self,shell,data,name,authorize,observe,*,copy_used=None):
+    def _late_query_readback(self,shell,data,edit,name,authorize,*,deadline):
+        """Read an already-dispatched filter, without a second input or resize.
+
+        Only a provider-unavailable caller may enter this path. A later
+        authoritative empty/mismatching value is a hard veto, never OCR.
+        Two stable owned Edit and result frames must agree before returning.
+        """
+        from app.open_review import _snapshot_evidence, _equal_edit
+        expected_geometry=tuple(self._guard_shell(shell,data))
+        expected_bounds=tuple(data["bounds"])
+        expected_edit=tuple(edit[1:6])
+        previous=None
+        last=data
+        # Read-only samples are bounded by both a wall-clock deadline and
+        # four observations; two early identical placeholder frames must not
+        # prematurely end the delayed-render check.
+        for attempt in range(4):
+            remaining=deadline-time.monotonic()
+            if remaining<1.4:
+                break
+            authorize()
+            try:
+                frame=inspect(authorize,self.desktop,target_name=name,native_context=True,
+                              native_timeout=min(2.0,remaining-.9))
+            except DesktopError as exc:
+                # A transient repaint can be observed again; don't tolerate
+                # owner, geometry or concrete value contradictions.
+                if str(exc)=="accessibility_frame_changed" and attempt<3:
+                    print("KAKAO_HYBRID late_query_readback frame_changing",attempt+1,flush=True)
+                    continue
+                raise
+            if (tuple(self._guard_shell(shell,frame))!=expected_geometry or
+                    tuple(frame["bounds"])!=expected_bounds):
+                _reject("search_repaint_unconfirmed")
+            if not nav._header(frame):
+                # Use only public heading evidence; no coordinate or Name
+                # guessing from the search result text.
+                if not nav.visually_chat(frame,structural=True):
+                    _reject("search_repaint_unconfirmed")
+                frame["_verified_visual_chat"]=True
+            options=[r for r in nav._search_edits(frame) if r[2]>=58 and 12<=r[4]<=48]
+            caret=nav._keyboard_search_edit(frame)
+            if (len(options)!=1 or tuple(options[0][1:6])!=expected_edit or
+                    not nav._hit(options[0]) or (caret is not None and
+                    tuple(caret[1:6])!=expected_edit)):
+                _reject("search_repaint_unconfirmed")
+            row=options[0]
+            if row[10]&1536 and not row[10]&16384:
+                print("KAKAO_HYBRID late_query_readback native_contradiction",attempt+1,flush=True)
+                _reject("search_value_mismatch")
+            # Native focus is not required for this read-only crop; when
+            # available it may not contradict the exact owned Edit.
+            last=frame
+            try:
+                evidence,query,_,_=_snapshot_evidence(frame)
+            except NamedChatError as exc:
+                if exc.code=="hybrid_result_unverified":
+                    previous=None
+                    print("KAKAO_HYBRID late_query_readback results_not_ready",attempt+1,flush=True)
+                    continue
+                raise
+            if previous is not None:
+                old,old_row,old_evidence,old_query=previous
+                def identities(e):
+                    return tuple((tuple(r[1:6]),bool(r[10]&65536)) for r in e.rows)
+                if (old_evidence.heading_image==evidence.heading_image and
+                        identities(old_evidence)==identities(evidence) and
+                        old_evidence.image_digests==evidence.image_digests and
+                        _equal_edit(old,old_row,old_query,frame,row)):
+                    if row[10]&16384:
+                        authorize()
+                        self._guard_shell(shell,frame)
+                        print("KAKAO_HYBRID late_query_readback uia",attempt+1,flush=True)
+                        return frame,"uia"
+                    # Both distinct OCR profiles must read exactly the same
+                    # complete filter, *including* punctuation and whitespace.
+                    # No title OCR, neighboring text or input replay here.
+                    reads=[]
+                    for language in ("kor+eng","kor"):
+                        remaining=deadline-time.monotonic()
+                        if remaining<.25:
+                            print("KAKAO_HYBRID late_query_readback deadline",attempt+1,flush=True)
+                            return frame,"unavailable"
+                        lines=[r for r in _ocr(_image(frame),_rect(row),psm=7,language=language,
+                                              seconds=min(1.0,remaining-.1)) if r]
+                        if len(lines)!=1 or any(w.confidence<60 for w in lines[0]):
+                            break
+                        reads.append(_norm(" ".join(w.text for w in sorted(lines[0],key=lambda w:w.x))))
+                    if reads==[_norm(name),_norm(name)]:
+                        authorize()
+                        self._guard_shell(shell,frame)
+                        # Guard the last image as well; OCR ran outside the
+                        # capture transaction and the user may have moved.
+                        if not same_frame(_image(frame),_crop(self.desktop.screenshot_png(),frame["bounds"]),frame):
+                            _reject("search_repaint_unconfirmed")
+                        print("KAKAO_HYBRID late_query_readback exact_crop",flush=True)
+                        return frame,"late_crop_exact"
+                    # Provider did not expose a contradictory value: early
+                    # pixels may be the placeholder. Wait for a new stable
+                    # pair inside the same bound; never paste again.
+                    print("KAKAO_HYBRID late_query_readback crop_not_exact",attempt+1,flush=True)
+            previous=(frame,row,evidence,query)
+            time.sleep(.15)
+        print("KAKAO_HYBRID late_query_readback unavailable",flush=True)
+        return last,"unavailable"
+
+    def _repaint_search_readback(self,shell,data,name,authorize,observe,*,copy_used=None,request_deadline=None):
         """Repaint the same client once after a write; never enter text again."""
         try:
             authorize()
@@ -786,17 +894,17 @@ class HybridRoom:
                 elif edit[10]&16384 and method not in {"mismatch","blocked"}:
                     method="uia"
                 elif method=="unavailable":
-                    # Visual evidence is restricted to the proven Edit and
-                    # must preserve every character (including spaces/emoji).
-                    if _norm(name) in _ocr_names(_image(result),_rect(edit)):
-                        method="exact_crop"
+                    # Bounded, fresh read-only observations allow delayed
+                    # rendering to settle; no re-input or blind click.
+                    deadline=min(time.monotonic()+6.0, request_deadline or float("inf"))
+                    result,method=self._late_query_readback(fresh,result,edit,name,authorize,deadline=deadline)
                 # Do not hand a stale crop/row to the caller after a reflow.
                 authorize()
                 self._guard_shell(fresh,result)
             print("KAKAO_HYBRID search_readback_repaint_result",method,flush=True)
             if method in {"mismatch","blocked"}:
                 _reject("search_text_unverified")
-            return fresh,result,method in {"uia","uia_value","msaa_value","win32_value","clipboard","exact_crop"}
+            return fresh,result,method in {"uia","uia_value","msaa_value","win32_value","clipboard","late_crop_exact"}
         except (NamedChatError,DesktopError,OSError,ValueError):
             # The outer search loop may retry pre-input geometry failures.
             # It must never repeat a write because this repaint/readback failed.
@@ -807,6 +915,7 @@ class HybridRoom:
                              recover_query_paint=False,on_dispatch=lambda:None):
         tab_trace=[]
         copy_used=[False]
+        request_deadline=time.monotonic()+24.0
 
         def log_tab_failure(reason):
             print("KAKAO_CHAT_TAB_DIAG "+json.dumps(
@@ -1220,7 +1329,7 @@ class HybridRoom:
                         _reject("hybrid_search_field_unverified")
                     if not exact and recover_query_paint and not strict:
                         shell,result,exact=self._repaint_search_readback(shell,result,name,authorize,snapshot,
-                                                                        copy_used=copy_used)
+                                                                        copy_used=copy_used,request_deadline=request_deadline)
                     elif nav.main_render_missing(result):
                         # Recover and re-read ownership/value only. No search write is replayed.
                         result=require_rendered_client(result)
@@ -1281,7 +1390,8 @@ class HybridRoom:
                 try:
                     data=snapshot()
                     if recover_query_paint and not strict and nav.main_render_missing(data):
-                        return self._repaint_search_readback(shell,data,name,authorize,snapshot,copy_used=copy_used)
+                        return self._repaint_search_readback(shell,data,name,authorize,snapshot,copy_used=copy_used,
+                                                             request_deadline=request_deadline)
                     data=require_rendered_client(data)
                 except (NamedChatError,DesktopError) as exc:
                     if recover_query_paint:
@@ -1297,7 +1407,8 @@ class HybridRoom:
                 search_reads=set() if strict or require_exact_query or query_uia or copied else _ocr_names(_image(data),_rect(nav.target(data,"query_self")))
                 query_verified=query_uia or copied or any(_name_match(t,name) for t in search_reads)
                 if not query_verified and recover_query_paint and not strict:
-                    return self._repaint_search_readback(shell,data,name,authorize,snapshot,copy_used=copy_used)
+                    return self._repaint_search_readback(shell,data,name,authorize,snapshot,copy_used=copy_used,
+                                                             request_deadline=request_deadline)
                 print("KAKAO_HYBRID query_verified",query_verified,"uia",query_uia,flush=True)
             return shell,data,query_verified
 
