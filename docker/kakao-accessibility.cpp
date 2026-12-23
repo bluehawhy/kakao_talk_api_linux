@@ -2173,13 +2173,20 @@ static int inspect_room_kind(const Client &c) {
            r.top<c.bounds.top+8 || r.bottom>c.bounds.top+band ||
            r.left<c.bounds.left || r.right>c.bounds.right ||
            r.right-r.left<5 || r.right-r.left>width*3/4 ||
-           r.bottom-r.top<5 || r.bottom-r.top>42 || !c.visible(e.get(),r)) continue;
-        const POINT middle{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
-        if(r.bottom>c.bounds.top+band || !native_owned_point(c,middle)) continue;
-        BSTR raw_name=nullptr,raw_help=nullptr;
+           r.bottom-r.top<5 || r.bottom-r.top>42) continue;
+        // Wine 11.8's convenience visibility/HelpText getters may be
+        // unavailable. Only an explicit visible property is positive proof.
+        bool visibility_unknown=false;
+        if(!owned_public_header_visible(c,e.get(),r,visibility_unknown)) continue;
+        BSTR raw_name=nullptr;
         e->get_CurrentName(&raw_name);
-        e->get_CurrentHelpText(&raw_help);
-        String name(raw_name),help(raw_help);
+        String name(raw_name);
+        VARIANT help_value; VariantInit(&help_value);
+        String help;
+        if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_HelpTextPropertyId,TRUE,&help_value)) &&
+           V_VT(&help_value)==VT_BSTR && V_BSTR(&help_value))
+            help.reset(SysAllocStringLen(V_BSTR(&help_value),SysStringLen(V_BSTR(&help_value))));
+        VariantClear(&help_value);
         // The user can give a room any string, including our type labels.
         // Accept an independent HelpText hint, or a semantic Name on a
         // true header. An action button caption "1:1 Chat" can be an option

@@ -139,6 +139,7 @@
             <label class="send-field">열 채팅방 이름 <input id="web-chat-send-room" maxlength="120" autocomplete="off" aria-describedby="web-active-chat-room" disabled></label>
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
             <button id="web-open-review-start" type="button" hidden disabled>검색 결과 보고 열기</button>
+            <button id="web-open-review-existing" type="button" hidden disabled>현재 검색 결과 확인 · 다시 입력하지 않음</button>
             <label id="web-open-review-mode" hidden><input id="web-open-review-ignore-emoji" type="checkbox" disabled> 이모지가 달라도 포함 (열기만)</label>
             <button id="web-chat-send-maximize" type="button" disabled>카카오톡 창 최대화</button>
             <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
@@ -2348,7 +2349,7 @@
     // Open review is deliberately independent of the send/compose workflow.
     (() => {
       const el=id=>document.getElementById("web-open-review-"+id);
-      const start=el("start"), panel=el("panel"), target=el("target"), agree=el("agree"),
+      const start=el("start"), existing=el("existing"), panel=el("panel"), target=el("target"), agree=el("agree"),
         mode=el("mode"),ignoreEmoji=el("ignore-emoji"),instruction=el("instruction"),
         query=el("query"),queryAgree=el("query-agree"),results=el("results"),
         cancel=el("cancel"),state=el("status"),
@@ -2360,6 +2361,8 @@
       function sync(){
         start.hidden=mode.hidden=!offered;
         start.disabled=!token||busy||room.value.trim()!==offered;
+        existing.hidden=!room.value.trim();
+        existing.disabled=!token||busy||existing.hidden;
         ignoreEmoji.disabled=start.disabled||!!review;
         for(const button of choices)button.disabled=!agree.checked||!queryAgree.checked||busy;
       }
@@ -2372,6 +2375,9 @@
         if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
         state.textContent=({
           open_review_query_unverified:"검색 칸의 이름을 정확히 확인하지 못했어요. 열지 않았어요.",
+          open_review_existing_query_conflict:"현재 검색 칸이 비어 있거나 입력한 방 이름과 달라요. 다시 입력하거나 방을 열지 않았어요.",
+          open_review_existing_observation_unavailable:"현재 검색 화면의 접근성 확인이 끝나지 않아 방을 열지 않았어요.",
+          hybrid_result_unverified:"지금 화면에서 소유권을 확인한 검색 결과가 없어요. 다시 입력하거나 방을 열지 않았어요.",
           main_render_unconfirmed:"카카오톡 화면이 표시되지 않아 중단했어요. 채팅방은 열지 않았어요.",
           main_reactivation_render_unverified:"카카오톡 메인 창에 돌아왔지만 채팅 탭을 확인하지 못했어요. 채팅방은 열지 않았어요.",
           search_text_unverified:"입력한 이름이 검색칸의 실제 값과 일치하는지 확인하지 못했어요. 채팅방은 열지 않았어요.",
@@ -2398,17 +2404,19 @@
       agree.addEventListener("change",sync);
       queryAgree.addEventListener("change",sync);
       cancel.addEventListener("click",clear);
-      start.addEventListener("click",async()=>{
-        if(!token||busy||!offered||offered!==room.value.trim())return;
-        const name=offered,relax=ignoreEmoji.checked===true,attempt=++revision;
+      async function beginReview(existingOnly){
+        const typed=room.value.trim();
+        if(!token||busy||!typed||(!existingOnly&&offered!==typed))return;
+        const name=existingOnly?typed:offered,relax=!existingOnly&&ignoreEmoji.checked===true,attempt=++revision;
         review=null;busy=true;panel.hidden=true;choices=[];agree.checked=queryAgree.checked=false;
         query.replaceChildren();results.replaceChildren();
-        state.textContent="검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
+        state.textContent=existingOnly?
+          "보이는 검색 결과만 확인 중이에요. 검색어를 다시 입력하지 않아요.":"검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
         try{
-          const data=await request("start",relax?{name,ignore_emoji:true}:{name});
+          const data=await request("start",existingOnly?{name,existing_only:true}:relax?{name,ignore_emoji:true}:{name});
           if(attempt!==revision||!token)return;
           const isPng=value=>typeof value==="string"&&/^[A-Za-z0-9+/]+=*$/.test(value);
-          if(data.state!=="review_required"||typeof data.ticket!=="string"||!isPng(data.query_png)||
+          if(data.state!=="review_required"||existingOnly&&data.existing_only!==true||typeof data.ticket!=="string"||!isPng(data.query_png)||
             !Array.isArray(data.candidates)||!data.candidates.length||data.candidates.length>6||
             (relax&&(data.ignore_emoji!==true||typeof data.query_name!=="string"||data.candidates.length!==1))||
             data.candidates.some((candidate,i)=>candidate.index!==i||
@@ -2444,7 +2452,9 @@
           panel.hidden=false;state.textContent="검색 결과 "+data.candidates.length+"개 · 아직 열지 않았어요.";
         }catch(error){if(attempt===revision)explain(error);}
         finally{if(attempt===revision){busy=false;sync();}}
-      });
+      }
+      start.addEventListener("click",()=>beginReview(false));
+      existing.addEventListener("click",()=>beginReview(true));
       async function confirm(index,directOnly=false,diagnoseOnly=false){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
         const {name,ticket,relax}=review,attempt=++revision;

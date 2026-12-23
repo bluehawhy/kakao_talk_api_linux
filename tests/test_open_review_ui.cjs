@@ -114,3 +114,19 @@ test("ownership probe uses distinct read-only request and does not signal an ope
   assert.equal(f.requests[1].body.direct_only,undefined);
   assert.match(f.el("status").textContent,/X11 불일치 · Win32 일치/);
 });
+
+test("existing results button asks for only a read-only preview, not new input or send",async()=>{
+  const f=fixture(path=>path.endsWith("start")?{...previewResult,existing_only:true}:{state:"opened",room_kind:"one_to_one"});
+  f.room.value="합성방";
+  await f.room.fire("input");
+  await f.el("existing").fire("click");
+  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/start",body:{name:"합성방",existing_only:true}}]);
+  const pick=f.el("results").querySelectorAll("button")[0];
+  assert.equal(pick.disabled,true);
+  await pick.fire("click");
+  assert.equal(f.requests.length,1);
+  f.el("agree").checked=f.el("query-agree").checked=true;
+  await pick.fire("click");
+  assert.deepEqual(f.requests[1].body,{name:"합성방",ticket:"fixture ticket",index:0,confirmed:true,query_confirmed:true});
+  assert.ok(f.requests.every(x=>x.path.includes("/open-review/")));
+});

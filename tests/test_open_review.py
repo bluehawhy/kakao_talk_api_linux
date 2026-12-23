@@ -75,6 +75,47 @@ class OpenReviewTests(TestCase):
         self.h.select_open.assert_not_called()
         self.assert_no_message_action()
 
+    def test_existing_filter_review_never_retypes_or_opens_before_confirmation(self):
+        # 게이트웨이 실패 뒤 현재 검색 화면만 두 번 읽는다. 새 검색이나 클릭은 없다.
+        self.data["_native_shell"]=self.shell
+        self.data["rows"][1][10]=48
+        self.data["_native_search_caret"]=[16,155,85,1,15]
+        with patch("app.open_review.nav.inspect",return_value=self.data) as inspect:
+            r=self.review.start("viewer A",self.name,self.auth,existing_only=True)
+            self.assertTrue(r["existing_only"])
+            self.assertFalse(r["query_exact"])
+            self.assertEqual(len(r["candidates"]),2)
+            self.assertEqual(inspect.call_count,2)
+            self.assertEqual(inspect.call_args.kwargs["native_timeout"],4)
+            self.h.prepare_search.assert_not_called()
+            self.h.select_open.assert_not_called()
+            for changed in (512,1024):
+                self.data["rows"][1][10]=48|changed
+                with self.assertRaisesRegex(NamedChatError,"open_review_existing_query_conflict"):
+                    self.confirm(r["ticket"])
+                if changed==512:
+                    self.data["rows"][1][10]=48
+                    r=self.review.start("viewer A",self.name,self.auth,existing_only=True)
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_existing_filter_review_fails_if_caret_or_result_changes(self):
+        self.data["_native_shell"]=self.shell
+        self.data["rows"][1][10]=48
+        with patch("app.open_review.nav.inspect",return_value=self.data):
+            with self.assertRaisesRegex(NamedChatError,"open_review_query_unverified"):
+                self.review.start("viewer A",self.name,self.auth,existing_only=True)
+        self.h.prepare_search.assert_not_called()
+        self.data["_native_search_caret"]=[16,155,85,1,15]
+        changed=snapshot(variant="title")
+        changed.update(_native_shell=self.shell,_native_search_caret=self.data["_native_search_caret"])
+        changed["rows"][1][10]=48
+        with patch("app.open_review.nav.inspect",side_effect=[self.data,changed]):
+            with self.assertRaisesRegex(NamedChatError,"open_review_frame_changed"):
+                self.review.start("viewer A",self.name,self.auth,existing_only=True)
+        self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
     def test_confirm_window_and_title_before_one_open_only(self):
         # 목적/방법: 동일한 스냅샷에서 선택한 실제 행만 한 번 열고 티켓을 재사용하지 않는다.
         ticket=self.start()["ticket"]

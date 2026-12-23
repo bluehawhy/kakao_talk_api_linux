@@ -11,8 +11,8 @@ import secrets
 from threading import Lock
 import time
 
-from app import accessibility_navigation as nav
-from app.desktop_control import desktop_transaction
+from app import accessibility_navigation as nav, tab_timeline
+from app.desktop_control import DesktopCommandError, desktop_transaction
 from app.hybrid_room import _image, _rect, _reject, result_rows, title_rect
 from app.room_title import emoji_review_query, emoji_review_title_matches
 
@@ -40,6 +40,7 @@ class Ticket:
     expires: float
     shell: object
     evidence: Evidence
+    existing_only: bool = False
 
 
 def _digest(value):
@@ -113,7 +114,58 @@ class OpenReview:
         self.lock=Lock()
         self.pending={}
 
-    def start(self,session,name,authorize,*,ignore_emoji=False):
+    @staticmethod
+    def _existing_edit(data):
+        edits=nav._search_edits(data)
+        if len(edits)!=1 or not 12<=edits[0][4]<=48:
+            _reject("open_review_query_unverified")
+        edit=edits[0]
+        if edit[10]&512 or (edit[10]&1024 and not edit[10]&16384):
+            # A positive native empty/mismatch isn't OCR unavailable.
+            _reject("open_review_existing_query_conflict")
+        if not edit[10]&16384:
+            caret=nav._keyboard_search_edit(data)
+            if caret is None or caret[1:6]!=edit[1:6]:
+                _reject("open_review_query_unverified")
+        return edit
+
+    def _existing(self,name,authorize):
+        """Observe the open filter; never click, resize, copy or retype it."""
+        h=self.hybrid
+        shell=None
+        last=None
+        for _ in range(3):
+            try:
+                data=nav.inspect(authorize,h.desktop,target_name=name,native_context=True,native_timeout=4)
+            except DesktopCommandError:
+                _reject("open_review_existing_observation_unavailable")
+            current=data.get("_native_shell")
+            if current is None or (shell is not None and shell!=current):
+                _reject("open_review_frame_changed")
+            shell=current
+            h._guard_shell(shell,data)
+            if not nav._header(data):
+                # Only the fixed, public Chats heading corroborates which
+                # view this is. OCR never supplies result coordinates.
+                if tab_timeline.rendered_baseline(_image(data))!="chats":
+                    _reject("open_review_query_unverified")
+                data["_verified_visual_chat"]=True
+            edit=self._existing_edit(data)
+            frame=_snapshot_evidence(data)
+            if last is not None and _same_evidence(last[0],frame[0]):
+                return shell,data,bool(edit[10]&16384),frame
+            if last is not None and (
+                    last[0].bounds!=frame[0].bounds or last[0].edit!=frame[0].edit or
+                    last[0].heading_image!=frame[0].heading_image or
+                    last[0].image_digests!=frame[0].image_digests):
+                _reject("open_review_frame_changed")
+            last=frame
+            time.sleep(.18)
+        _reject("open_review_frame_changed")
+
+    def start(self,session,name,authorize,*,ignore_emoji=False,existing_only=False):
+        if existing_only and ignore_emoji:
+            _reject("invalid_chat_request")
         if ignore_emoji:
             query_name=emoji_review_query(name)
             if query_name is None:
@@ -125,10 +177,14 @@ class OpenReview:
         with desktop_transaction(timeout=5):
             authorize()
             h=self.hybrid
-            shell,data,query_verified=h.prepare_search(
-                query_name,authorize=authorize,require_exact_query=True,recover_query_paint=True)
-            h._guard_shell(shell,data)
-            evidence,query,images,rows=_snapshot_evidence(data)
+            if existing_only:
+                shell,data,query_verified,frame=self._existing(query_name,authorize)
+                evidence,query,images,rows=frame
+            else:
+                shell,data,query_verified=h.prepare_search(
+                    query_name,authorize=authorize,require_exact_query=True,recover_query_paint=True)
+                h._guard_shell(shell,data)
+                evidence,query,images,rows=_snapshot_evidence(data)
             if ignore_emoji and len(rows)!=1:
                 _reject("open_review_emoji_ambiguous")
             authorize()
@@ -145,10 +201,12 @@ class OpenReview:
                         del self.pending[key]
                 while len(self.pending)>=6:
                     del self.pending[next(iter(self.pending))]
-                self.pending[token]=Ticket(viewer,name,query_name,ignore_emoji,now+_TTL,shell,evidence)
-            print("KAKAO_OPEN_REVIEW prepared candidates",len(rows),"query_exact",query_verified,flush=True)
+                self.pending[token]=Ticket(viewer,name,query_name,ignore_emoji,now+_TTL,shell,evidence,existing_only)
+            print("KAKAO_OPEN_REVIEW prepared candidates",len(rows),"query_exact",query_verified,
+                  "existing_only",existing_only,flush=True)
             return {"state":"review_required","ticket":token,"expires_in":_TTL,
                     "query_png":_png(query),"query_exact":query_verified,"candidates":candidates,
+                    **({"existing_only":True} if existing_only else {}),
                     **({"direct_uia_available":True} if not ignore_emoji and len(rows)==1 and
                        name==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME") else {}),
                     **({"ignore_emoji":True,"query_name":query_name} if ignore_emoji else {})}
@@ -179,7 +237,15 @@ class OpenReview:
                 _reject("direct_uia_row_unverified")
             h=self.hybrid
             for attempt in range(3):
-                data=h._observe(authorize,item.query_name)
+                if item.existing_only:
+                    try:
+                        data=nav.inspect(authorize,h.desktop,target_name=item.query_name,
+                                         native_context=True,native_timeout=4)
+                    except DesktopCommandError:
+                        _reject("open_review_existing_observation_unavailable")
+                    self._existing_edit(data)
+                else:
+                    data=h._observe(authorize,item.query_name)
                 h._guard_shell(item.shell,data)
                 after,_,_,rows=_snapshot_evidence(data,authorized_recheck=True)
                 if _same_evidence(item.evidence,after):
