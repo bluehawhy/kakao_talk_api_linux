@@ -50,6 +50,38 @@
     .reinstall-dialog form { display:flex; justify-content:flex-end; gap:8px; }
     #confirm-reinstall { background:#7b292f; border-color:#bd6068; }
     .capture-dialog form { display:flex; justify-content:space-between; align-items:center; gap:12px; margin-bottom:10px; }
+    #uia-inspect-dialog { overflow-x:hidden; overscroll-behavior:contain; }
+    #uia-inspect-dialog .compare-top { position:sticky; top:0; z-index:2; padding:4px 0; background:#171c28; }
+    #uia-inspect-dialog .compare-top button { flex:none; }
+    #uia-inspect-dialog p { margin:8px 0; overflow-wrap:anywhere; }
+    #uia-inspect-dialog .controls button { max-width:100%; overflow-wrap:anywhere; }
+    #uia-inspect-summary, #uia-inspect-preview-note, #uia-inspect-selection { margin:8px 0; color:#cbd5e1; font-size:13px; }
+    #uia-inspect-frame { position:relative; width:min(100%,640px); margin:8px auto; background:#101725; border-radius:8px; overflow:hidden; }
+    #uia-inspect-frame[data-preview="geometry"] {
+      background-color:#101725;
+      background-image:linear-gradient(#ccd6ef16 1px,transparent 1px),linear-gradient(90deg,#ccd6ef16 1px,transparent 1px);
+      background-size:20px 20px;
+    }
+    #uia-inspect-image, #uia-inspect-svg { position:absolute; inset:0; width:100%; height:100%; }
+    #uia-inspect-svg { pointer-events:none; }
+    #uia-inspect-frame[hidden], #uia-inspect-image[hidden], #uia-inspect-preview-button[hidden] { display:none; }
+    #uia-inspect-table-pane { max-height:32vh; max-width:100%; overflow:auto; margin-top:8px; }
+    #uia-inspect-table-pane table { width:100%; min-width:36rem; text-align:left; border-spacing:0; }
+    #uia-inspect-table-pane td, #uia-inspect-table-pane th { padding:6px; vertical-align:top; overflow-wrap:anywhere; }
+    #uia-inspect-table-pane th { position:sticky; top:0; z-index:1; background:#252d3d; }
+    #uia-inspect-table-pane tbody td:first-child { position:sticky; left:0; background:#171c28; }
+    #uia-inspect-table-pane thead th:first-child { left:0; z-index:2; }
+    #uia-inspect-rows button[aria-pressed="true"] { outline:2px solid #7ce5ff; outline-offset:-2px; }
+    .compare-table-tip { display:none; }
+    @media (max-width:620px) {
+      #uia-inspect-dialog { width:calc(100% - 16px); max-width:calc(100% - 16px); max-height:calc(100vh - 20px); max-height:calc(100dvh - 20px); padding:10px; font-size:14px; overflow-y:auto; }
+      #uia-inspect-frame { width:min(100%,calc(46vh * var(--uia-ratio, 1.6))); width:min(100%,calc(46dvh * var(--uia-ratio, 1.6))); }
+      #uia-inspect-table-pane { max-height:35vh; max-height:35dvh; }
+      #uia-inspect-table-pane td, #uia-inspect-table-pane th { padding:5px; }
+      #uia-inspect-table-pane table { min-width:33rem; }
+      #uia-inspect-rows button { min-height:36px; padding:5px 8px; }
+      .compare-table-tip { display:block; font-size:13px; color:#a8b1c7; }
+    }
     #screen-capture-image { display:block; max-width:100%; max-height:82vh; width:auto; height:auto; margin:auto; object-fit:contain; background:#090b10; }
     #chat-read-panel[hidden], #chat-read-results[hidden], #chat-read-review[hidden] { display: none; }
     #chat-read-review-fields { display:grid; gap:8px; margin:12px 0; }
@@ -419,18 +451,22 @@
       <img id="bubble-preview-image" hidden alt="현재 채팅창의 말풍선 영역" style="width:min(100%,1000px);height:auto;margin:auto">
     </dialog>
     <dialog id="uia-inspect-dialog" class="capture-dialog" aria-labelledby="uia-inspect-title">
-      <form method="dialog"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
+      <form method="dialog" class="compare-top"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
       <p>번호는 이 화면에서만 유효합니다. Name에는 접근성 공급자가 제공한 채팅방 이름이나 미리보기가 포함될 수 있습니다. 입력값은 읽지 않습니다.</p>
       <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button><button id="uia-inspect-confirm-empty" type="button" hidden>이 검색창이 빈 것을 확인하고 본인 방 입력</button>
       <button id="uia-inspect-open" type="button" hidden>본인 방(나 표식·이름) 확인하고 열기</button>
       <button id="uia-inspect-mode" type="button">기존 판정·동작 보기</button></div>
       <div id="uia-inspect-summary" role="status"></div>
-      <div id="uia-inspect-frame" style="position:relative;width:min(100%,640px);margin:auto">
-        <img id="uia-inspect-image" alt="접근성 요소 대조 화면" style="display:block;width:100%;height:auto">
-        <svg id="uia-inspect-svg" aria-hidden="true" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"></svg>
+      <p id="uia-inspect-preview-note" role="status"></p>
+      <button id="uia-inspect-preview-button" type="button" hidden>현재 화면 캡처만 보기</button>
+      <div id="uia-inspect-frame" aria-describedby="uia-inspect-preview-note" hidden>
+        <img id="uia-inspect-image" alt="접근성 요소 대조 화면" hidden>
+        <svg id="uia-inspect-svg" aria-hidden="true"></svg>
       </div>
-      <div style="max-height:32vh;overflow:auto"><table style="width:100%;text-align:left">
-        <thead><tr><th>번호</th><th>역할</th><th>위치·크기</th><th>이름 분류·동작</th><th>Name 원문 · 출처</th><th>소유권·ID</th></tr></thead>
+      <p id="uia-inspect-selection" role="status"></p>
+      <p class="compare-table-tip">표는 좌우로 밀어 볼 수 있어요. 번호를 누르면 위에서 위치가 강조됩니다.</p>
+      <div id="uia-inspect-table-pane" role="region" aria-label="접근성 요소 표" tabindex="0"><table>
+        <thead><tr><th scope="col">번호</th><th scope="col">역할</th><th scope="col">위치·크기</th><th scope="col">이름 분류·동작</th><th scope="col">Name 원문 · 출처</th><th scope="col">소유권·ID</th></tr></thead>
         <tbody id="uia-inspect-rows"></tbody>
       </table></div>
     </dialog>
@@ -1567,7 +1603,12 @@
       const button=el("button"), dialog=el("dialog"), image=el("image"), svg=el("svg"), body=el("rows"), summary=el("summary");
       let snapshot=null, url=null, seq=0, selected=null, navOnly=true, busy=false, visualTicket=null;
       const confirmEmpty=el("confirm-empty"), openSelf=el("open"), mode=el("mode"), frame=el("frame");
-      let openTicket=null;
+      const previewButton=el("preview-button"), previewNote=el("preview-note"), selection=el("selection");
+      let openTicket=null, shownView="names";
+      const releaseImage=()=>{
+        if(url) URL.revokeObjectURL(url);
+        url=null;image.removeAttribute("src");image.hidden=true;
+      };
       const types={50000:"버튼",50001:"달력",50002:"체크박스",50003:"콤보",50004:"입력",50005:"링크",50006:"이미지",50007:"목록 항목",50008:"목록",50009:"메뉴",50011:"메뉴 항목",50018:"탭",50019:"탭 항목",50020:"텍스트",50021:"도구 모음",50025:"사용자 정의",50026:"그룹",50029:"데이터 항목",50030:"문서",50032:"창",50033:"패널",50034:"헤더",50035:"헤더 항목"};
       const labels=["없음","채팅","검색","기타","본인 방 이름 일치","이름 시각 대조 필요"];
       const nameSources={uia_current_name:"UIA CurrentName",legacy_iaccessible:"LegacyIAccessible (MSAA)"};
@@ -1582,19 +1623,24 @@
       };
       const clean = () => {
         seq++; busy=false; snapshot=null; selected=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
-        if(url) URL.revokeObjectURL(url);
-        url=null; image.removeAttribute("src"); frame.hidden=true; svg.replaceChildren(); body.replaceChildren(); summary.textContent="";
+        releaseImage();frame.hidden=true;previewButton.hidden=true;previewNote.textContent=selection.textContent="";
+        svg.replaceChildren();body.replaceChildren();summary.textContent="";
         button.disabled=!token;
       };
+      image.addEventListener("error",()=>{
+        if(!url||!snapshot)return;
+        releaseImage();frame.setAttribute("data-preview","geometry");
+        previewNote.textContent="스크린샷을 표시하지 못했어요. 아래 표와 위치도는 같은 조회 결과예요.";
+        previewButton.hidden=shownView!=="names";
+      });
       const clearAll = () => { if(dialog.open) dialog.close(); clean(); };
       window.addEventListener("kakao-chat-session",clearAll);
       window.addEventListener("pagehide",clearAll);
       screenRefreshButton.addEventListener("click",clearAll);
       dialog.addEventListener("close",()=>{if(!dialog.open) clean();});
-      const draw = () => {
-        svg.replaceChildren(); body.replaceChildren();
+      const drawBoxes = rows => {
+        svg.replaceChildren();
         if(!snapshot) return;
-        const rows=snapshot.rows.filter(r=>!navOnly||r[7]);
         const ns="http://www.w3.org/2000/svg";
         const node=(name,attrs,text)=> {
           const n=document.createElementNS(ns,name);
@@ -1607,16 +1653,32 @@
         for(const r of [...rows].sort((a,b)=>b[3]*b[4]-a[3]*a[4])) {
           const [id,x,y,w,h,role,visible,nav,label,action,flags]=r;
           if(selected!==null && selected!==id) continue;
-          const color=flags&128?"#16c784":nav?"#ff9c35":"#7bc8ff";
-          svg.append(node("rect",{x,y,width:w,height:h,fill:"none",stroke:color,"stroke-width":selected===id?3:1.5,"stroke-dasharray":visible?"none":"4 3"}));
+          const color=selected===id?"#7ce5ff":flags&128?"#16c784":nav?"#ff9c35":"#7bc8ff";
+          svg.append(node("rect",{x,y,width:w,height:h,fill:"none",stroke:color,"vector-effect":"non-scaling-stroke","stroke-width":selected===id?2.5:1,"stroke-dasharray":visible?"none":"4 3"}));
           svg.append(node("rect",{x,y,width:Math.min(w,24),height:Math.min(h,14),fill:color,opacity:.92}));
           svg.append(node("text",{x:x+1,y:y+Math.min(h-1,11),fill:"#101820","font-size":10,"font-weight":"bold"},String(id)));
         }
+        selection.textContent=selected===null?"":"선택한 위치: #"+selected;
+      };
+      const draw=()=>{
+        body.replaceChildren();
+        if(!snapshot)return;
+        const rows=snapshot.rows.filter(r=>!navOnly||r[7]),picks=new Map();
+        drawBoxes(rows);
         for(const r of rows) {
           const [id,x,y,w,h,role,visible,nav,label,action,flags]=r;
           const tr=document.createElement("tr"), td=document.createElement("td"), pick=document.createElement("button");
           pick.type="button"; pick.textContent="#"+id; pick.setAttribute("aria-pressed",String(selected===id));
-          pick.addEventListener("click",()=>{selected=selected===id?null:id;draw();});
+          picks.set(id,pick);
+          pick.addEventListener("click",()=>{
+            const previous=selected;
+            selected=selected===id?null:id;
+            picks.get(previous)?.setAttribute("aria-pressed","false");
+            pick.setAttribute("aria-pressed",String(selected===id));
+            drawBoxes(rows);
+            if(selected!==null&&window.matchMedia?.("(max-width:620px)")?.matches)
+              frame.scrollIntoView({block:"nearest",inline:"nearest"});
+          });
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
           const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
@@ -1666,33 +1728,55 @@
       });
       el("all").addEventListener("click",()=>{navOnly=false;selected=null;draw();});
       el("nav").addEventListener("click",()=>{navOnly=true;selected=null;draw();});
-      let shownNames=true;
-      const loadOverlay=async(withNames)=>{
+      const loadOverlay=async(view)=>{
         if(!token||busy) return;
-        clean(); const id=seq, session=token;
+        const withNames=view==="names", legacy=view==="legacy";
+        const keepMap=view==="capture"&&Boolean(snapshot)&&!url;
+        const mapSummary=keepMap?summary.textContent:"";
+        if(keepMap)seq++;
+        else clean();
+        const id=seq, session=token;
         const proofVersion=typeof uiaNumberActions!=="undefined"?uiaNumberActions.begin():null;
-        busy=true; button.disabled=mode.disabled=true;
+        busy=true; button.disabled=mode.disabled=previewButton.disabled=true;
         ocrNotice.textContent="접근성 정보를 실제 화면과 비교하고 있습니다…";
         summary.textContent=ocrNotice.textContent;
         try {
           const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true",{method:"POST"}):
             await api("/v1/desktop/screenshot?accessibility_overlay=true");
           if(id!==seq||session!==token) return;
-          if(!data||!Array.isArray(data.rows)||!Array.isArray(data.bounds)||
+          if(!data||!Array.isArray(data.rows)||!Array.isArray(data.bounds)||data.bounds.length!==4||
+             !data.bounds.every(Number.isInteger)||data.bounds[2]<1||data.bounds[3]<1||
              (!withNames&&typeof data.png!=="string")) throw new Error("invalid_overlay");
-          if(typeof data.png==="string") {
+          const width=data.bounds[2],height=data.bounds[3];
+          selected=null;previewButton.hidden=true;
+          frame.style.aspectRatio=width+" / "+height;
+          frame.style.setProperty("--uia-ratio",String(width/height));
+          frame.hidden=false;
+          frame.setAttribute("data-preview","geometry");
+          shownView=view;
+          mode.textContent=withNames?"기존 판정·동작 보기":"Name 원문 보기";
+          if(typeof data.png==="string"&&(!withNames||data.name_scope==="signed_in_main")) {
             const bytes=Uint8Array.from(atob(data.png),c=>c.charCodeAt(0));
             url=URL.createObjectURL(new Blob([bytes],{type:"image/png"}));
-            image.src=url;frame.hidden=false;
+            frame.setAttribute("data-preview","screenshot");
+            image.hidden=false;image.src=url;
+            previewNote.textContent=view==="capture"?
+              "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
+              "같은 화면의 스크린샷과 좌표예요. 표에서 번호를 누르면 해당 위치가 강조됩니다.";
+          } else {
+            previewNote.textContent=data.name_scope==="main_unverified"?
+              "카카오톡 메인 화면을 확인하지 못해 스크린샷과 Name 원문은 표시하지 않았어요. 아래는 위치도입니다. 따로 캡처하면 현재 화면에 보이는 정보가 포함될 수 있어요.":
+              "스크린샷이 제공되지 않아 위치도만 표시합니다. 현재 화면을 따로 캡처할 수 있어요.";
+            previewButton.hidden=false;
           }
-          shownNames=withNames;
-          mode.textContent=withNames?"기존 판정·동작 보기":"Name 원문 보기";
           const names=new Map(withNames && Array.isArray(data.names)?data.names.map(n=>[n.id,n]):[]);
           snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null};
-          navOnly=!withNames;
-          visualTicket=!withNames&&typeof data.visual_ticket==="string"?data.visual_ticket:null;
+          navOnly=legacy;
+          // Read-only capture does not combine mismatched frames or enable
+          // any legacy verification action, even if that response has tickets.
+          visualTicket=legacy&&typeof data.visual_ticket==="string"?data.visual_ticket:null;
           confirmEmpty.hidden=!visualTicket;confirmEmpty.disabled=!visualTicket;
-          openTicket=!withNames&&typeof data.self_open_ticket==="string"?data.self_open_ticket:null;
+          openTicket=legacy&&typeof data.self_open_ticket==="string"?data.self_open_ticket:null;
           openSelf.hidden=!openTicket;openSelf.disabled=!openTicket;
           if(withNames && typeof uiaNumberActions!=="undefined")uiaNumberActions.accept(proofVersion,session,data);
           draw(); if(!dialog.open) dialog.showModal();
@@ -1701,12 +1785,16 @@
           if(id!==seq||session!==token) return;
           const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다."};
           ocrNotice.textContent=(reasons[error.code]||"접근성 화면을 확인하지 못했어요.")+" 카카오톡 메인 창을 열고 화면이 안정된 뒤 다시 시도하세요.";
-          summary.textContent=ocrNotice.textContent;
+          if(keepMap) {
+            summary.textContent=mapSummary;
+            previewNote.textContent="현재 화면을 캡처하지 못해 이전 조회의 위치도를 그대로 표시합니다. "+(reasons[error.code]||"화면이 안정되면 다시 시도하세요.");
+          } else summary.textContent=ocrNotice.textContent;
           if(/expired|session/i.test(error.code||error.message)) expireSession();
-        } finally {if(id===seq){busy=false;button.disabled=mode.disabled=!token;}}
+        } finally {if(id===seq){busy=false;button.disabled=mode.disabled=previewButton.disabled=!token;}}
       };
-      button.addEventListener("click",()=>loadOverlay(true));
-      mode.addEventListener("click",()=>loadOverlay(!shownNames));
+      button.addEventListener("click",()=>loadOverlay("names"));
+      previewButton.addEventListener("click",()=>loadOverlay("capture"));
+      mode.addEventListener("click",()=>loadOverlay(shownView==="names"?"legacy":"names"));
       button.disabled=!token;
     })();
   </script>
