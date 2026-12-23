@@ -957,7 +957,7 @@ class LiveSearchCheck:
         self._guard(shell,geo,authorize)
         return {"state":"visible_result_title_scan","action_attempted":False,**proof}
 
-    def _query(self,book,query,request,authorize,*,started):
+    def _query(self,book,query,request,authorize,*,started,focused_only=False):
         self._claim_request(book,request)
         shell,geo=book.shell,book.geometry
         phase_ms={}
@@ -975,6 +975,8 @@ class LiveSearchCheck:
             try:
                 edit=self._focus(before)
             except LiveSearchError:
+                if focused_only:
+                    raise LiveSearchError("search_focus_unverified") from None
                 edits=_search_edits(before)
                 if len(edits)>1 or nav._keyboard_search_edit(before) is not None:
                     raise LiveSearchError("search_edit_ambiguous")
@@ -1195,7 +1197,7 @@ class LiveSearchCheck:
                                 raise LiveSearchError("search_rendered_value_unconfirmed",True)
                         else:
                             steps.append("native_read_budget_exhausted")
-                        if (transport!="native_clipboard" or focus_method!="native_caret" or
+                        if (focused_only or transport!="native_clipboard" or focus_method!="native_caret" or
                                 time.monotonic()-started>=_POST_WRITE_REPAINT_START_CUTOFF):
                             if transport=="native_clipboard" and focus_method=="native_caret":
                                 steps.append("post_write_repaint_budget_exhausted")

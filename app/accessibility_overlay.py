@@ -1,6 +1,7 @@
 """Read-only, viewer-authenticated UIA geometry compared to a stable X11 frame.
 
-No user text or native handles are returned. The numbered rows are diagnostic
+Explicit Name diagnostics may return scoped labels, never native handles.
+The numbered rows are diagnostic
 and must never become click targets. Existing send ownership guards are unchanged.
 """
 from __future__ import annotations
@@ -11,7 +12,7 @@ import json
 import os
 import re
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
 
 from app.auto_self_room import _geometry
 from app.closed_room_target import NativeSearch, shell_identity
@@ -28,17 +29,81 @@ TITLE_CHAT_UNPROVEN=frozenset({"msaa_ambiguous","msaa_tab_not_selected","no_nati
                               "uia_visibility_unavailable","uia_visibility_and_msaa_unavailable"})
 
 
-def parse(raw, *, room=False, result_titles=False):
+PUBLIC_MAIN_NAMES=frozenset({
+    "채팅","채팅 탭","채팅 목록","채팅목록","Chats","Chat","친구","친구 탭","친구 목록","친구목록",
+    "Friends","검색","검색하기","검색 버튼","채팅 검색","채팅방 검색","채팅방검색","채팅방 검색하기",
+    "채팅 검색하기","채팅방 찾기","대화 검색","채팅방 참여자 검색","Search","Search chats","Find chat",
+    "더보기","설정","새 채팅","오픈채팅","새로운 채팅","채팅방, 참여자 검색","채팅방 및 참여자 검색",
+    "More","Settings","New chat","Open Chat",
+})
+PUBLIC_LOGIN_NAMES=frozenset({
+    "카카오계정","카카오 계정","카카오계정 (이메일 또는 전화번호)","카카오계정(이메일 또는 전화번호)",
+    "이메일 또는 전화번호","아이디","비밀번호","Kakao Account","Email or phone number","Password",
+})
+NAME_SOURCES=frozenset({"uia_current_name","legacy_iaccessible"})
+NAME_STATES=frozenset({"read","empty","unavailable","blocked_policy","blocked_scope","owner_unverified"})
+PUBLIC_NAME_ROLES=frozenset({50000,50004,50019,50020,50034,50035})
+SENSITIVE_LIST_NAMES=re.compile(
+    r"비밀\s*번호|인증\s*(?:번호|코드)|일회용\s*(?:번호|코드)|보안\s*(?:번호|코드)|"
+    r"(?:access|refresh|session|bearer|api)[ _-]*(?:token|key)|"
+    r"password|passcode|verification[ _-]*code|(?<![a-z])otp(?![a-z])|(?<![0-9])[0-9]{6,8}(?![0-9])|"
+    r"gh[pousr]_[A-Za-z0-9_]{12,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}", re.I,
+)
+
+
+def _valid_list_name(name):
+    return (len(name.encode("utf-16-le",errors="surrogatepass"))<=256 and
+            all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in name))
+
+
+def _parse_names(entries, ids, eligible, *, login=False, list_rows=frozenset()):
+    """Reject unexpected text as well as claims outside the reported scope."""
+    if not isinstance(entries,list) or len(entries)!=len(ids):
+        raise ValueError("invalid UIA Name metadata")
+    seen=set()
+    allowed=PUBLIC_LOGIN_NAMES if login else PUBLIC_MAIN_NAMES
+    for e in entries:
+        if (not isinstance(e,dict) or set(e)!={"id","status","source","name"} or
+                type(e["id"]) is not int or e["id"] not in ids or e["id"] in seen or
+                type(e["status"]) is not str or e["status"] not in NAME_STATES or
+                (e["source"] is not None and (type(e["source"]) is not str or e["source"] not in NAME_SOURCES))):
+            raise ValueError("invalid UIA Name evidence")
+        idx,status,source,name=(e[k] for k in ("id","status","source","name"))
+        if idx not in eligible and (status not in {"blocked_scope","blocked_policy","owner_unverified"} or source):
+            raise ValueError("UIA Name outside authorized scope")
+        if status=="read":
+            if (type(name) is not str or not 1<=len(name)<=128 or not source or
+                    not (name in allowed or (not login and
+                         re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name)) or
+                         (idx in list_rows and _valid_list_name(name)))):
+                raise ValueError("invalid scoped UIA Name")
+            if idx in list_rows and SENSITIVE_LIST_NAMES.search(name):
+                # A provider can combine a title and preview. A secret label
+                # is enough to withhold that entire Name, not just its digits.
+                e.update(status="blocked_policy",name=None)
+        elif status=="empty":
+            if name!="" or not source:
+                raise ValueError("unproved empty UIA Name")
+        elif name is not None or (status!="blocked_policy" and source):
+            raise ValueError("invalid UIA Name state")
+        seen.add(idx)
+    return entries
+
+
+def parse(raw, *, room=False, result_titles=False, include_names=False):
     if len(raw) > 65536:
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
+    if include_names and not room and not result_titles:
+        optional.update(("names","name_scope","actionable"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
     if (not isinstance(data,dict) or not {"bounds","total","rows"}<=data.keys()<=
             {"bounds","total","rows"}|optional or
-            result_titles!=("result_title_evidence" in data)):
+            result_titles!=("result_title_evidence" in data) or
+            include_names!=("names" in data and "name_scope" in data)):
         raise ValueError("invalid schema")
     bounds, total, rows = data["bounds"], data["total"], data["rows"]
     if (not isinstance(bounds, list) or len(bounds) != 4 or
@@ -76,6 +141,59 @@ def parse(raw, *, room=False, result_titles=False):
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
+    if include_names:
+        scope=data["name_scope"]
+        if scope not in ("signed_in_main","main_unverified"):
+            raise ValueError("invalid UIA Name scope")
+        eligible=set()
+        list_rows=set()
+        width=bounds[2]
+        rail=min(width//7,68)
+        lists=[(x,y,x+w,y+h) for _,x,y,w,h,role,*_ in rows
+               if role in {50008,50028} and x>=rail and y>=75]
+        for idx,x,y,w,h,role,*_ in rows:
+            rail_slot=role in {50000,50019} and x<rail and y<150 and 10<=w<=68 and 10<=h<=72
+            header_slot=role in PUBLIC_NAME_ROLES and x>=rail and y<=100 and 4<=h<=48 and w<=width*2/3
+            row_slot=(role in {50007,50029} and x>=rail and y>=110 and w>=width//3 and 14<=h<=110
+                      and any(lx<=x and ly<=y and x+w<=rx and y+h<=by for lx,ly,rx,by in lists))
+            if scope=="signed_in_main":
+                if row_slot:
+                    list_rows.add(idx)
+                if rail_slot or header_slot or row_slot:
+                    eligible.add(idx)
+        _parse_names(data["names"],ids,eligible,list_rows=list_rows)
+        if scope=="main_unverified" and any(e["status"]!="blocked_scope" for e in data["names"]):
+            raise ValueError("UIA Name scope unverified")
+        action_rows=data.get("actionable",[])
+        by_id={r[0]:r for r in rows}
+        evidence={n["id"]:n for n in data["names"]}
+        if not isinstance(action_rows,list) or len(action_rows)>len(ids) or (scope!="signed_in_main" and action_rows):
+            raise ValueError("invalid UIA action metadata")
+        checked=[]
+        seen=set()
+        for item in action_rows:
+            if (not isinstance(item,dict) or set(item)!={"id","kind"} or type(item["id"]) is not int or
+                item["id"] not in ids or item["id"] in seen or item["kind"] not in
+                ("friends_tab","chats_tab","search_button","search_edit","list_item")):
+                raise ValueError("invalid UIA action entry")
+            idx,kind=item["id"],item["kind"]
+            seen.add(idx)
+            _,x,y,w,h,role,*_=by_id[idx]
+            name=evidence[idx]
+            if kind=="list_item" and idx in list_rows and name["status"]=="blocked_policy":
+                continue  # A masked row is never made an action target.
+            if kind=="search_edit":
+                valid=role==50004 and x>=rail and 58<=y<=125 and 12<=h<=48 and w>=min(width//8,120)
+            elif kind=="list_item":
+                valid=idx in list_rows
+            elif kind=="search_button":
+                valid=role==50000 and x>=rail and y<=76 and 12<=w<=72 and 12<=h<=64
+            else:
+                valid=role in {50000,50019} and x<rail and y<150 and 10<=w<=68 and 10<=h<=72
+            if not valid or (kind!="search_edit" and name["status"]!="read"):
+                raise ValueError("invalid UIA action provenance")
+            checked.append(item)
+        data["actionable"]=checked
     if "search_caret" in data:
         caret=data["search_caret"]
         if room or not isinstance(caret,list) or len(caret)!=5 or any(type(v) is not int for v in caret):
@@ -176,6 +294,10 @@ def align_snapshot(data, geometry):
         if ax>=left and ay>=top and ax+caret[3]<=right and ay+caret[4]<=bottom:
             result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
     retained={row[0] for row in rows}
+    if "names" in result:
+        result["names"]=[name for name in result["names"] if name["id"] in retained]
+    if "actionable" in result:
+        result["actionable"]=[item for item in result["actionable"] if item["id"] in retained]
     if "name_evidence" in result:
         result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
     if "result_title_evidence" in result:
@@ -231,7 +353,7 @@ def same_frame(first, second, data):
 
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
-            native_timeout=16):
+            native_timeout=16, include_names=False):
     control = control or DesktopControl()
     # Never activate any window; the owner chooses the visible Kakao main screen.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
@@ -244,12 +366,16 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
         args=(("inspect_target",target_name) if target_name is not None else
               ("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가"))
+        if include_names:
+            if target_name is not None or result_title_key is not None:
+                raise ValueError("invalid UIA Name query")
+            args=("inspect_names","가")
         if result_title_key is not None:
             if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
                 raise ValueError("invalid result title probe")
             args=("inspect_result_titles",target_name,result_title_key)
         data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),
-                   result_titles=result_title_key is not None)
+                   result_titles=result_title_key is not None,include_names=include_names)
         g2 = _geometry(shell)
         if shell_identity(xid, focused=True) != shell or g1 != g2:
             raise DesktopError("accessibility_window_changed")
@@ -289,8 +415,23 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         return data
 
 
+def public_name_preview(data):
+    """Do not undo hidden Name evidence by showing the same row in the image."""
+    masked={n["id"] for n in data["names"] if n["status"] in {"blocked_policy","owner_unverified"}}
+    boxes=[r[1:5] for r in data["rows"] if r[0] in masked and r[5] in {50007,50029}]
+    if not boxes:
+        return data["png"]
+    image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
+    draw=ImageDraw.Draw(image)
+    for x,y,w,h in boxes:
+        draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
+    stream=BytesIO()
+    image.save(stream,format="PNG")
+    return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
 def inspect_login(authorize):
-    """Metadata only; never capture or return a screenshot or issue action tickets."""
+    """Metadata/public Name only; never read values, capture or issue tickets."""
     with desktop_transaction(timeout=2):
         authorize()
         xid = int(_run("xdotool", "getactivewindow", timeout=1))
@@ -300,7 +441,7 @@ def inspect_login(authorize):
         if len(raw) > 16384:
             raise ValueError("oversized login metadata")
         data = json.loads(raw)
-        if not isinstance(data, dict) or set(data) != {"bounds", "edits"}:
+        if not isinstance(data,dict) or set(data) not in ({"bounds","edits"},{"bounds","edits","edit_names"}):
             raise ValueError("invalid login metadata")
         bounds, edits = data["bounds"], data["edits"]
         if (not isinstance(bounds, list) or len(bounds) != 4 or
@@ -330,8 +471,18 @@ def inspect_login(authorize):
             first, second = sorted(eligible, key=lambda r: r[1])
             # Duplicate or overlapping provider rectangles are not distinct fields.
             verified = first[1] + first[3] <= second[1]
-        return {"bounds": bounds, "fields_verified": verified, "edits": [
+        result={"bounds": bounds, "fields_verified": verified, "edits": [
             {"bounds": r[:4], "is_password": None if r[4] < 0 else bool(r[4]),
              "enabled": bool(r[5]), "focusable": bool(r[6]), "focused": bool(r[7])}
             for r in edits
         ]}
+        if "edit_names" in data:
+            ids=set(range(1,len(edits)+1))
+            eligible_ids={i for i,r in enumerate(edits,1) if verified and r[5] and r[6]}
+            entries=_parse_names(data["edit_names"],ids,eligible_ids,login=True)
+            for item in entries:
+                row=result["edits"][item["id"]-1]
+                row["name_evidence"]={k:item[k] for k in ("status","source","name")}
+                row["value_mask"]="*" if row["is_password"] is True else None
+                row["input_state"]="not_read"
+        return result

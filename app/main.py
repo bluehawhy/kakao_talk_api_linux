@@ -26,6 +26,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app import accessibility_overlay as uia_overlay
+from app.accessibility_actions import Diagnostics as AccessibilityDiagnostics
 from app import accessibility_navigation as uia_navigation
 from app.accessibility_self_hybrid import HybridSelf
 from app import chat_ocr, message_history, notice_archive, reinstall, reviewed_history, wine_list_previews
@@ -939,6 +940,8 @@ async def _validate_chat_observation(request: Request, exc: RequestValidationErr
         # FastAPI's default error payload can echo invalid credential inputs.
         return JSONResponse({"detail": {"code": "invalid_login_fields"}},
                             status_code=422, headers=NO_STORE)
+    if path.startswith("/v1/desktop/accessibility/"):
+        return JSONResponse({"detail":{"code":"invalid_accessibility_request"}},status_code=422,headers=NO_STORE)
     if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/", "/v1/desktop/chat-send", "/v1/desktop/chat-history")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
         return JSONResponse({"detail": {"code": "invalid_chat_request"}},
@@ -1027,6 +1030,74 @@ def inspect_login_accessibility(authorization: str | None = Header(default=None)
         expected = {"accessibility_window_changed", "accessibility_geometry_mismatch"}
         code = str(exc) if str(exc) in expected else "login_accessibility_unavailable"
         return JSONResponse({"detail": {"code": code}}, status_code=409, headers=NO_STORE)
+
+
+_uia_diagnostics=AccessibilityDiagnostics()
+
+
+@app.post("/v1/desktop/accessibility/names")
+def inspect_accessibility_names(image: bool = False, authorization: str | None = Header(default=None)) -> Response:
+    """Explicit, read-only diagnostic. No action ticket or input value."""
+    def authorize():
+        authorize_viewer_session(authorization)
+
+    try:
+        authorize()
+        data=uia_overlay.inspect(authorize,include_names=True,native_context=True)
+        keys=("bounds","total","rows","name_scope","names")
+        result={key:data[key] for key in keys}
+        ticket=_uia_diagnostics.issue(data,authorization)
+        if ticket:
+            result.update(action_ticket=ticket,actionable=data["actionable"])
+        if image and data["name_scope"]=="signed_in_main":
+            result["png"]=uia_overlay.public_name_preview(data)
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError) as exc:
+        fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed"}
+        code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
+        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
+
+
+class UiaNumberActionRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    mode:Literal["keyboard","mouse"]
+    id:StrictInt=Field(ge=1,le=256)
+    ticket:StrictStr=Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
+
+
+class UiaDiagnosticInputRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    text:StrictStr=Field(min_length=1,max_length=512)
+
+
+@app.post("/v1/desktop/accessibility/by-number")
+def run_uia_number_action(body:UiaNumberActionRequest,authorization:str|None=Header(default=None)):
+    def authorize():
+        authorize_viewer_session(authorization)
+    try:
+        authorize()
+        result=_uia_diagnostics.activate(body.mode,body.id,body.ticket,authorization,authorize,_live_search)
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError):
+        return JSONResponse({"detail":{"code":"accessibility_action_unavailable"}},status_code=409,headers=NO_STORE)
+
+
+@app.post("/v1/desktop/accessibility/input")
+def run_uia_diagnostic_input(body:UiaDiagnosticInputRequest,authorization:str|None=Header(default=None)):
+    def authorize():
+        authorize_viewer_session(authorization)
+    try:
+        authorize()
+        result=_uia_diagnostics.input(body.text,authorization,authorize,_current_chat,_live_search)
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,ValueError,OSError):
+        return JSONResponse({"detail":{"code":"accessibility_input_unavailable"}},status_code=409,headers=NO_STORE)
 
 
 @app.get("/v1/desktop/screenshot")

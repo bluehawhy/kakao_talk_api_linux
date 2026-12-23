@@ -34,7 +34,7 @@ def _line(pipe,deadline,clock):
     return "invalid_receipt"
 
 
-def press(target,geometry,approve,deadline,*,clock=time.monotonic_ns):
+def press(target,geometry,approve,deadline,*,expected_rect=None,clock=time.monotonic_ns):
     """Native helper must acknowledge no action until our single ACK.
 
     An uncertain ACK is an attempted key. The caller never tries another
@@ -42,8 +42,10 @@ def press(target,geometry,approve,deadline,*,clock=time.monotonic_ns):
     """
     label={"friends":"친구","chats":"채팅"}[target]
     x,y,w,h=geometry
-    command=["wine","/opt/kakao/kakao-accessibility.exe","keyboard_main_tab",label,
-             ",".join(map(str,(x,y,x+w,y+h)))]
+    geometry_arg=",".join(map(str,(x,y,x+w,y+h)))
+    if expected_rect is not None:
+        geometry_arg+=";"+",".join(map(str,expected_rect))
+    command=["wine","/opt/kakao/kakao-accessibility.exe","keyboard_main_tab",label,geometry_arg]
     proc=None
     ack_ns=None
     try:

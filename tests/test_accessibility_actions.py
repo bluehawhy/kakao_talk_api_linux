@@ -1,0 +1,142 @@
+"""Synthetic action safety checks. No real click, keys, clipboard, or sending."""
+from contextlib import nullcontext
+from io import BytesIO
+import base64
+import unittest
+from unittest.mock import Mock, patch
+
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from app import accessibility_actions as actions, main
+from app.closed_room_target import Shell
+from app.desktop_control import DesktopError
+from app.named_chat import NamedChatError
+
+
+def png():
+    out=BytesIO()
+    Image.new("RGB",(400,640),"white").save(out,format="PNG")
+    return out.getvalue()
+
+
+class ByNumberTests(unittest.TestCase):
+    def setUp(self):
+        self.control=Mock()
+        self.now=20
+        self.svc=actions.Diagnostics(self.control,clock=lambda:self.now)
+        self.shell=Shell(10,15,"4","카카오톡",400,640)
+        self.frame={"name_scope":"signed_in_main","bounds":[0,0,400,640],
+                    "_native_geometry":(0,0,400,640),"_native_shell":self.shell,
+                    "rows":[[4,6,82,56,56,50019,0,1,1,0,48]],
+                    "names":[{"id":4,"name":"채팅","status":"read","source":"uia_current_name"}],
+                    "actionable":[{"id":4,"kind":"chats_tab"}],"png":base64.b64encode(png()).decode()}
+        self.auth=Mock()
+        self.live=Mock()
+        self.live._view.return_value="chats"
+        self.control.screenshot_png.return_value=png()
+        self.control.click_positioned.side_effect=lambda guard:guard()
+        self.enterContext(patch.object(actions,"desktop_transaction",return_value=nullcontext()))
+        self.enterContext(patch.object(actions,"shell_identity",return_value=self.shell))
+        self.enterContext(patch.object(actions,"_geometry",return_value=(0,0,400,640)))
+        self.inspect=self.enterContext(patch.object(actions.overlay,"inspect",return_value=self.frame))
+        self.mock_pointer=self.enterContext(patch.object(actions,"confirm_pointer",return_value=None))
+        self.move=self.enterContext(patch.object(actions,"settle_pointer",return_value=None))
+        self.press=self.enterContext(patch.object(actions.tab_keyboard,"press",return_value=("space_sent",5,6)))
+        self.raw_focus=self.enterContext(patch.object(actions.keyboard_focus,"raw_x11_focus",return_value=10))
+
+    def call(self,key,mode="mouse",viewer="A",idx=4):
+        return self.svc.activate(mode,idx,key,viewer,self.auth,self.live)
+
+    def test_one_verified_mouse_click_and_no_replay(self):
+        # 목적/방법: 키보드 없이 서버가 계산한 현재 좌표에 한 번 클릭하고 토큰을 재사용하지 못한다.
+        key=self.svc.issue(self.frame,"A")
+        self.assertEqual(self.call(key)["state"],"tab_verified")
+        self.assertEqual(self.move.call_args.args[:2],((34,110),10))
+        self.assertEqual(self.call(key)["reason"],"snapshot_expired")
+        self.control.click_positioned.assert_called_once()
+        self.press.assert_not_called()
+
+    def test_scope_expiry_session_and_number_not_eligible(self):
+        # 목적/방법: 세션이 다르거나 번호가 모호하거나 만료된 요청은 좌표 이동도 금지한다.
+        key=self.svc.issue(self.frame,"A")
+        self.assertEqual(self.call(key,viewer="B")["reason"],"snapshot_expired")
+        self.assertEqual(self.call(key,idx=21)["reason"],"row_not_actionable")
+        key=self.svc.issue(self.frame,"A")
+        self.now+=91
+        self.assertEqual(self.call(key)["reason"],"snapshot_expired")
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
+    def test_actual_target_changed_and_pointer_changed_fail_closed(self):
+        # 목적/방법: 같은 번호의 원문이 바뀌거나 마지막 포인터 소유권이 바뀌면 디스패치 안 함.
+        key=self.svc.issue(self.frame,"A")
+        self.frame["names"][0]["name"]="채팅 (2)"
+        self.assertEqual(self.call(key)["reason"],"snapshot_row_changed")
+        self.control.click_positioned.assert_not_called()
+        key=self.svc.issue(self.frame,"A")
+        self.mock_pointer.return_value="owner"
+        result=self.call(key)
+        self.assertEqual(result["reason"],"pointer_owner_unverified")
+        self.assertFalse(result["action_attempted"])
+
+    def test_keyboard_uses_frozen_exact_rect_and_never_falls_back_to_mouse(self):
+        # 목적/방법: 키보드 기능은 같은 행의 정확 좌표를 바인딩하며 미확정 키를 반복하지 않는다.
+        key=self.svc.issue(self.frame,"A")
+        self.press.return_value=("space_delivery_unconfirmed",5,6)
+        self.assertEqual(self.call(key,mode="keyboard")["state"],"unconfirmed")
+        self.assertEqual(self.press.call_args.kwargs["expected_rect"],(6,82,62,138))
+        self.press.assert_called_once()
+        self.control.click_positioned.assert_not_called()
+        self.move.assert_not_called()
+
+    def test_input_only_never_sends_and_newline_blocked_before_focus(self):
+        # 목적/방법: 입력 요청은 열린 방의 정확한 draft만 호출하고 개행·엔터·Send는 수행하지 않는다.
+        current=Mock()
+        focus=object()
+        current.focus.return_value=focus
+        self.assertEqual(self.svc.input("예시\n텍스트","A",self.auth,current,self.live)["reason"],"invalid_input")
+        current.focus.assert_not_called()
+        self.assertEqual(self.svc.input("예시 텍스트","A",self.auth,current,self.live)["state"],"input_verified")
+        current.draft.assert_called_once_with("예시 텍스트",self.auth,viewer="A",expected_focus=focus)
+        current.send.assert_not_called()
+        self.assertEqual(self.svc.input("예시","A",self.auth,current,self.live)["reason"],"rate_limited")
+
+    def test_input_only_exact_preexisting_search_never_activates_search_or_sends(self):
+        # 목적/방법: 방이 아닌 경우 실제 열린 검색칸에만 기존 검증 루틴을 사용하고 새 창을 열지 않는다.
+        current=Mock()
+        current.focus.side_effect=NamedChatError("not_a_chat_window")
+        self.enterContext(patch.object(actions,"_run",return_value=b"10"))
+        self.live._view.return_value="unknown"
+        self.assertEqual(self.svc.input("검색용","A",self.auth,current,self.live)["reason"],"search_focus_unverified")
+        self.live._view.return_value="chats"
+        self.live._existing_search.return_value={"tab_ticket":"receipt"}
+        self.live.tabs={"receipt":"checked"}
+        self.live._query.return_value={"state":"query_verified"}
+        self.assertEqual(self.svc.input("검색용","B",self.auth,current,self.live)["state"],"input_verified")
+        self.assertTrue(self.live._query.call_args.kwargs["focused_only"])
+        self.live._tab.assert_not_called()
+        current.draft.assert_not_called()
+        current.send.assert_not_called()
+
+    def test_http_does_not_echo_credentials_coordinates_or_invalid_ticket(self):
+        # 목적/방법: 브라우저와 동일한 서버 경로 strict schema 및 세션 검사에 민감 원문을 반사하지 않는다.
+        client=TestClient(main.app)
+        body={"mode":"mouse","id":4,"ticket":"a"*24}
+        def auth(value):
+            if value!="Bearer fixture":
+                raise HTTPException(401,detail={"code":"viewer_session_required"})
+        with patch.object(main,"authorize_viewer_session",side_effect=auth), \
+                patch.object(main,"_uia_diagnostics") as service:
+            path="/v1/desktop/accessibility/by-number"
+            self.assertEqual(client.post(path,json=body).status_code,401)
+            service.activate.assert_not_called()
+            headers={"Authorization":"Bearer fixture"}
+            bad=client.post(path,json={**body,"x":300,"password":"not-echoed"},headers=headers)
+            self.assertEqual(bad.status_code,422)
+            self.assertEqual(bad.headers["Cache-Control"],"no-store")
+            self.assertNotIn("not-echoed",bad.text)
+            service.activate.return_value=actions._result("tab_verified",attempted=True)
+            self.assertEqual(client.post(path,json=body,headers=headers).json()["state"],"tab_verified")
+            service.activate.assert_called_once()

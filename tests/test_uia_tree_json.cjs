@@ -19,16 +19,24 @@ function fixture(response,clipboard=async value=>{}) {
   return {requests,copied,el:n=>get("uia-tree-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
-test("authenticated viewer exposes all original UIA rows without image or tickets",async()=>{
-  // 목적/방법: 기존 API를 조회하고 원형 숫자 배열을 모두 표시·복사하되 이미지와 전송 승인 토큰은 제외한다.
-  const f=fixture(()=>({...tree,png:"private-png",visual_ticket:"ticket",self_open_ticket:"ticket"}));
+test("authenticated viewer copies exact UIA Name snapshots and numeric rows but no tickets or images",async()=>{
+  // 목적/방법: 새 읽기 전용 API의 원본 숫자 배열과 접근성 Name·출처만 표시하고 복사한다.
+  const report={...tree,name_scope:"signed_in_main",names:[
+    {id:1,status:"empty",source:"uia_current_name",name:""},
+    {id:3,status:"read",source:"legacy_iaccessible",name:"가상 방  <보기>"},
+  ]};
+  const f=fixture(options=>{
+    assert.equal(options.method,"POST");
+    return {...report,names:report.names.map(n=>({...n,value:"discard"})),
+      png:"private-png",visual_ticket:"ticket",self_open_ticket:"ticket"};
+  });
   assert.equal(f.el("button").disabled,true);
   await f.el("button").fire("click");assert.equal(f.requests.length,0);
   f.session("token");await f.el("button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/screenshot?accessibility_overlay=true"]);
-  assert.deepEqual(JSON.parse(f.el("json").value),tree);
+  assert.deepEqual(f.requests,["/v1/desktop/accessibility/names"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),report);
   assert.equal(f.el("dialog").open,true);
-  await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),tree);
+  await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),report);
   f.el("dialog").close();assert.equal(f.el("json").value,"");assert.equal(f.el("copy").disabled,true);
 });
 test("logout or dialog closure invalidates outstanding snapshots",async()=>{
@@ -104,4 +112,21 @@ test("Wine flat fallback is labeled as a list, never a complete standard tree",a
   await f.el("chat").fire("click");
   assert.match(f.el("status").textContent,/하위 요소 목록 1개/);
   assert.deepEqual(JSON.parse(f.el("json").value).standard,{complete:false,bounds:[0,0,1280,800],rows});
+});
+
+test("login diagnostics prints one fixed mask and never prints a provider value",async()=>{
+  // 목적/방법: 로그인 화면 필드 Name은 제공하되 임의 입력이나 길이 정보가 응답에 들어와도 무시한다.
+  const f=fixture(()=>({bounds:[0,0,400,640],fields_verified:true,edits:[
+    {bounds:[80,240,260,30],is_password:true,enabled:true,focusable:true,focused:false,
+     name_evidence:{status:"read",source:"uia_current_name",name:"비밀번호"},
+     value:"secret sample",value_mask:"********",length:8},
+  ]}));
+  f.session("token");
+  await f.el("login").fire("click");
+  const data=JSON.parse(f.el("json").value).edits[0];
+  assert.equal(data.name_evidence.name,"비밀번호");
+  assert.equal(data.value_mask,"*");
+  assert.equal(data.input_state,"not_read");
+  assert.equal(Object.hasOwn(data,"value"),false);
+  assert.equal(Object.hasOwn(data,"length"),false);
 });

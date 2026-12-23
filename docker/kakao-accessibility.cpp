@@ -1,6 +1,7 @@
 // UIA-scoped Kakao navigation and diagnostics. No screen capture or OCR.
 // Every action is scoped to the foreground signed-in Kakao desktop executable.
-// Exit codes are diagnostic categories only: never output accessible text.
+// Only explicit read-only diagnostics can return scoped accessible text.
+// Exit codes are fixed diagnostic categories.
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
@@ -535,6 +536,82 @@ static bool search_name(BSTR n) {
            same(n,L"채팅방 찾기")||same(n,L"대화 검색")||same(n,L"채팅방 참여자 검색")||
            same(n,L"Search")||same(n,L"Search chats")||same(n,L"Find chat");
 }
+// Do not confuse a UIA default empty string with a provider's real empty Name.
+// This route reads Name (never Value), and only exports public interface labels.
+struct DiagnosticName {
+    const char *state="blocked_policy";
+    const char *source=nullptr;
+    String text;
+};
+using NameFilter=bool(*)(BSTR);
+
+static bool public_main_name(BSTR value) {
+    return chat_name(value)||friends_name(value)||search_name(value)||
+        same(value,L"더보기")||same(value,L"설정")||same(value,L"새 채팅")||
+        same(value,L"오픈채팅")||same(value,L"새로운 채팅")||
+        same(value,L"채팅방, 참여자 검색")||same(value,L"채팅방 및 참여자 검색")||
+        same(value,L"More")||same(value,L"Settings")||same(value,L"New chat")||
+        same(value,L"Open Chat");
+}
+
+static bool diagnostic_list_name(BSTR value) {
+    const UINT n=SysStringLen(value);
+    if(!value || !n || n>128 || n!=wcslen(value)) return false;
+    for(UINT i=0;i<n;i++) {
+        const unsigned ch=value[i];
+        if((ch<32 && ch!=9 && ch!=10 && ch!=13) || (ch>=127 && ch<=159)) return false;
+        if(ch>=0xd800 && ch<=0xdbff) {
+            if(++i>=n || value[i]<0xdc00 || value[i]>0xdfff) return false;
+        } else if(ch>=0xdc00 && ch<=0xdfff) return false;
+    }
+    return true;
+}
+
+static bool public_login_field_name(BSTR value) {
+    return same(value,L"카카오계정")||same(value,L"카카오 계정")||
+        same(value,L"카카오계정 (이메일 또는 전화번호)")||same(value,L"카카오계정(이메일 또는 전화번호)")||
+        same(value,L"이메일 또는 전화번호")||same(value,L"아이디")||same(value,L"비밀번호")||
+        same(value,L"Kakao Account")||same(value,L"Email or phone number")||same(value,L"Password");
+}
+
+static DiagnosticName diagnostic_name(IUIAutomationElement *e,NameFilter allowed) {
+    BSTR raw=nullptr;
+    const HRESULT name_status=e->get_CurrentName(&raw);
+    String name(raw);
+    const auto disclose=[&](String str,const char *source) -> DiagnosticName {
+        if(SysStringLen(str.get())>128 || !allowed(str.get())) return {"blocked_policy",source,{}};
+        return {"read",source,std::move(str)};
+    };
+    if(name_status==S_OK && name && SysStringLen(name.get())) return disclose(std::move(name),"uia_current_name");
+    VARIANT explicit_name; VariantInit(&explicit_name);
+    const bool uia_empty=name_status==S_OK &&
+        e->GetCurrentPropertyValueEx(UIA_NamePropertyId,TRUE,&explicit_name)==S_OK &&
+        V_VT(&explicit_name)==VT_BSTR && V_BSTR(&explicit_name) && !SysStringLen(V_BSTR(&explicit_name));
+    VariantClear(&explicit_name);
+    raw=nullptr;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    const HRESULT legacy_status=legacy?legacy->get_CurrentName(&raw):E_NOTIMPL;
+    String legacy_name(raw);
+    if(legacy_status==S_OK && legacy_name && SysStringLen(legacy_name.get()))
+        return disclose(std::move(legacy_name),"legacy_iaccessible");
+    if(uia_empty) return {"empty","uia_current_name",{}};
+    if(legacy_status==S_OK && legacy_name) return {"empty","legacy_iaccessible",{}};
+    return {"unavailable",nullptr,{}};
+}
+
+static void write_diagnostic_name(int id,const DiagnosticName &n) {
+    std::printf("{\"id\":%d,\"status\":\"%s\",\"source\":",id,n.state);
+    if(n.source) std::printf("\"%s\"",n.source); else std::printf("null");
+    std::printf(",\"name\":");
+    if(n.text || !strcmp(n.state,"empty")) {
+        std::putchar('"');
+        for(UINT j=0;n.text && j<SysStringLen(n.text.get());++j)
+            std::printf("\\u%04x",unsigned(n.text.get()[j]));
+        std::putchar('"');
+    } else std::printf("null");
+    std::putchar('}');
+}
+
 static int actions(IUIAutomationElement *e) {
     return (pattern<IUIAutomationInvokePattern>(e,UIA_InvokePatternId,IID_IUIAutomationInvokePattern)?1:0) |
            (pattern<IUIAutomationSelectionItemPattern>(e,UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern)?2:0) |
@@ -564,6 +641,118 @@ static bool owned_public_header_visible(const Client &c,IUIAutomationElement *e,
     const int off=explicit_bool(e,UIA_IsOffscreenPropertyId);
     if(off<0) visibility_unknown=true;
     return off==0;
+}
+
+// Diagnostics may identify a public rail label even when Wine cannot prove
+// an actionable UIA element. The row must descend from the foreground root,
+// hit the current native window, and never contradict any concrete UIA HWND.
+static bool diagnostic_public_hit(const Client &c,IUIAutomationElement *e,const RECT &r) {
+    if(!c.guard() || r.left<c.bounds.left || r.top<c.bounds.top || r.right>c.bounds.right ||
+       r.bottom>c.bounds.bottom || IsRectEmpty(&r) || explicit_bool(e,UIA_IsOffscreenPropertyId)==1) return false;
+    UIA_HWND native=nullptr;
+    if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native &&
+       !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) return false;
+    const POINT p{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    return room_owns_hwnd(c,WindowFromPoint(p)) && c.guard();
+}
+
+static bool diagnostic_rail(LONG x,LONG y,LONG w,LONG h,LONG width,CONTROLTYPEID type) {
+    return (type==UIA_TabItemControlTypeId||type==UIA_ButtonControlTypeId) &&
+            x>=0 && x<chat_rail(width) && y>=0 && y<150 && w>=10 && w<=68 && h>=10 && h<=72;
+}
+
+static bool diagnostic_public_slot(LONG x,LONG y,LONG w,LONG h,LONG width,CONTROLTYPEID type) {
+    if(diagnostic_rail(x,y,w,h,width,type)) return true;
+    const bool public_role=type==UIA_ButtonControlTypeId||type==UIA_TextControlTypeId||
+       type==UIA_HeaderControlTypeId||type==UIA_HeaderItemControlTypeId||type==UIA_TabItemControlTypeId||
+       type==UIA_EditControlTypeId;
+    return public_role && x>=chat_rail(width) && y>=0 && y<=100 && h>=4 && h<=48 && w<=width*2/3;
+}
+
+static bool named_signed_in_rail(const Client &c,IUIAutomationElementArray *all) {
+    const LONG width=c.bounds.right-c.bounds.left;
+    int friends=0,chats=0;
+    for(int i=0;i<count(all);++i) {
+        auto e=at(all,i); RECT r{}; CONTROLTYPEID type=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) || FAILED(e->get_CurrentControlType(&type)) ||
+           !diagnostic_rail(r.left-c.bounds.left,r.top-c.bounds.top,r.right-r.left,r.bottom-r.top,width,type) ||
+           !diagnostic_public_hit(c,e.get(),r)) continue;
+        const auto n=accessible_name(e.get());
+        if(friends_name(n.get())) ++friends;
+        if(chat_name(n.get())) ++chats;
+    }
+    // Both distinct tabs within the same foreground main window, not a page
+    // title alone (login may share the title).
+    return friends==1 && chats==1 && c.guard();
+}
+
+static bool exact_diagnostic_hit(const Client &c,IUIAutomationElement *e,const RECT &r) {
+    if(!diagnostic_public_hit(c,e,r)) return false;
+    if(explicit_bool(e,UIA_IsOffscreenPropertyId)==0 && c.owns(e)) return true;
+    const POINT p{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    IUIAutomationElement *raw=nullptr;
+    if(FAILED(c.uia->ElementFromPoint(p,&raw)) || !raw) return false;
+    Ptr<IUIAutomationElement> under(raw);
+    BOOL identical=FALSE;
+    return c.guard() && SUCCEEDED(c.uia->CompareElements(e,under.get(),&identical)) && identical;
+}
+
+enum DiagnosticTarget { NoTarget, FriendsTab, ChatsTab, SearchButton, SearchEdit, ListRow };
+static const char *target_name(DiagnosticTarget kind) {
+    switch(kind) {
+        case FriendsTab:return "friends_tab";
+        case ChatsTab:return "chats_tab";
+        case SearchButton:return "search_button";
+        case SearchEdit:return "search_edit";
+        case ListRow:return "list_item";
+        default:return "none";
+    }
+}
+static DiagnosticTarget diagnostic_target(const Client &c,IUIAutomationElement *e,const RECT &r,
+                                          CONTROLTYPEID type,bool list_row,BSTR label) {
+    const LONG x=r.left-c.bounds.left, y=r.top-c.bounds.top, w=r.right-r.left, h=r.bottom-r.top;
+    const LONG width=c.bounds.right-c.bounds.left;
+    if(!diagnostic_public_hit(c,e,r) || explicit_bool(e,UIA_IsEnabledPropertyId)==0 ||
+       explicit_bool(e,UIA_IsPasswordPropertyId)==1) return NoTarget;
+    if(diagnostic_rail(x,y,w,h,width,type)) {
+        if(friends_name(label)) return FriendsTab;
+        if(chat_name(label)) return ChatsTab;
+    }
+    if(type==UIA_ButtonControlTypeId && x>=chat_rail(width) && y>=0 && y<=76 &&
+       w>=12 && w<=72 && h>=12 && h<=64 && search_name(label)) return SearchButton;
+    if(type==UIA_EditControlTypeId && x>=chat_rail(width) && 58<=y && y<=125 &&
+       h>=12 && h<=48 && w>=(width/8<120?width/8:120) &&
+       explicit_bool(e,UIA_IsPasswordPropertyId)==0 &&
+       explicit_bool(e,UIA_ValueIsReadOnlyPropertyId)!=1 && exact_diagnostic_hit(c,e,r)) return SearchEdit;
+    if(list_row && label && diagnostic_list_name(label) && exact_diagnostic_hit(c,e,r)) return ListRow;
+    return NoTarget;
+}
+
+static std::vector<RECT> diagnostic_lists(const Client &c,IUIAutomationElementArray *all) {
+    std::vector<RECT> lists;
+    const LONG width=c.bounds.right-c.bounds.left;
+    for(int i=0;i<count(all);++i) {
+        auto item=at(all,i);
+        CONTROLTYPEID type=0; RECT rect{};
+        if(item && SUCCEEDED(item->get_CurrentBoundingRectangle(&rect)) &&
+           rect.left>=c.bounds.left+chat_rail(width) && rect.top>=c.bounds.top+75 &&
+           SUCCEEDED(item->get_CurrentControlType(&type)) &&
+           (type==UIA_ListControlTypeId || type==UIA_DataGridControlTypeId) &&
+           diagnostic_public_hit(c,item.get(),rect))
+            lists.push_back(rect);
+    }
+    return lists;
+}
+static bool diagnostic_list_row(const Client &c,const RECT &r,CONTROLTYPEID type,const std::vector<RECT> &lists) {
+    if(type!=UIA_ListItemControlTypeId && type!=UIA_DataItemControlTypeId) return false;
+    const LONG width=c.bounds.right-c.bounds.left;
+    if(r.left<c.bounds.left+chat_rail(width) || r.top<c.bounds.top+110 ||
+       r.right-r.left<width/3 || r.bottom-r.top<14 || r.bottom-r.top>110) return false;
+    int containing=0;
+    for(const RECT &list:lists) {
+        if(r.left>=list.left && r.top>=list.top && r.right<=list.right && r.bottom<=list.bottom) ++containing;
+    }
+    return containing==1;
 }
 
 static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int zone,
@@ -1355,7 +1544,8 @@ static ResultTitleScope result_title_search_scope(const Client &c,IUIAutomationE
 }
 
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
-                   const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr) {
+                   const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
+                   bool include_names=false) {
     auto controls=all_controls(c);
     const auto title_proof=title_key?result_title_search_scope(c,controls.get()):ResultTitleScope{};
     const bool title_scope=title_proof.verified;
@@ -1367,6 +1557,12 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
     int rows[256][11]={}, emitted=0;
     int evidence[256][7]={}, evidence_count=0;
+    const char *chat_proof=nullptr;
+    const bool signed_in=include_names &&
+        (named_signed_in_rail(c,controls.get()) || chat_view(c,&chat_proof));
+    std::vector<DiagnosticName> names;
+    std::vector<DiagnosticTarget> choices;
+    const auto lists=signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
     for(int i=0;i<n;i++) {
         auto e=at(controls.get(),i); RECT r{};
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
@@ -1481,7 +1677,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 auto name=accessible_name(e.get());
                 label=!name||!SysStringLen(name.get())?0:chat_name(name.get())?1:search_name(name.get())?2:3;
                 supported=actions(e.get());
-            } else if(!title_key || title_scope) {
+            } else if(!include_names && (!title_key || title_scope)) {
                 // Property access can work without an actionable ValuePattern.
                 // Only report empty/nonempty, never the value itself. Ignore
                 // provider defaults so unsupported is never mistaken for empty.
@@ -1528,6 +1724,27 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                       int(title_child_exact),int(direct_badge),int(legacy_badge)};
             for(int j=0;j<7;j++) evidence[evidence_count][j]=ev[j];
             ++evidence_count;
+        }
+        if(include_names) {
+            DiagnosticName name;
+            DiagnosticTarget action=NoTarget;
+            if(!signed_in) name.state="blocked_scope";
+            else {
+                // Require positive element/visibility proof for list contents,
+                // not just the ownership of a point inside the main window.
+                const bool list_row=diagnostic_list_row(c,r,type,lists);
+                if(list_row || diagnostic_public_slot(x,y,w,h,width,type) ||
+                   (type==UIA_EditControlTypeId && y>=58 && y<=125)) {
+                    if(explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=1 &&
+                       (list_row?exact_diagnostic_hit(c,e.get(),r):diagnostic_public_hit(c,e.get(),r))) {
+                        if(list_row || diagnostic_public_slot(x,y,w,h,width,type))
+                            name=diagnostic_name(e.get(),list_row?diagnostic_list_name:public_main_name);
+                        action=diagnostic_target(c,e.get(),r,type,list_row,name.text.get());
+                    } else name.state="owner_unverified";
+                }
+            }
+            choices.push_back(action);
+            names.push_back(std::move(name));
         }
         for(int j=0;j<11;j++) rows[emitted][j]=row[j];
         ++emitted;
@@ -1583,6 +1800,20 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         std::printf("]");
     }
     std::printf("]");
+    if(include_names) {
+        std::printf(",\"name_scope\":\"%s\",\"names\":[",signed_in?"signed_in_main":"main_unverified");
+        for(int i=0;i<emitted;i++) {
+            if(i) std::putchar(',');
+            write_diagnostic_name(rows[i][0],names[i]);
+        }
+        std::printf("],\"actionable\":[");
+        bool comma=false;
+        for(int i=0;i<emitted;++i) if(choices[i]!=NoTarget) {
+            std::printf("%s{\"id\":%d,\"kind\":\"%s\"}",comma?",":"",rows[i][0],target_name(choices[i]));
+            comma=true;
+        }
+        std::putchar(']');
+    }
     if(title_key) {
         std::printf(",\"result_title_scope\":%s,\"result_title_scope_reason\":\"%s\","
                     "\"result_title_chat_view_proof\":\"%s\",\"result_title_evidence\":[",
@@ -1849,6 +2080,7 @@ static int inspect_login_fields(const Client &c) {
     int n=count(edits.get());
     if(n<0) return 31;
     int rows[256][8]={}, size=0;
+    std::vector<Ptr<IUIAutomationElement>> fields;
     for(int i=0;i<n;i++) {
         auto e=at(edits.get(),i); RECT r{}; CONTROLTYPEID kind=0;
         if(!e || FAILED(e->get_CurrentControlType(&kind)) || kind!=UIA_EditControlTypeId ||
@@ -1861,6 +2093,7 @@ static int inspect_login_fields(const Client &c) {
                     int(r.right-r.left),int(r.bottom-r.top),login_password_kind(e.get()),
                     int(enabled!=FALSE),int(focusable!=FALSE),int(focus!=FALSE)};
         for(int j=0;j<8;j++) rows[size][j]=row[j];
+        fields.push_back(std::move(e));
         ++size;
     }
     if(!c.guard()) return 32;
@@ -1871,6 +2104,23 @@ static int inspect_login_fields(const Client &c) {
         for(int j=0;j<8;j++) std::printf("%s%d",j?",":"",rows[i][j]);
         std::printf("]");
     }
+    std::printf("],\"edit_names\":[");
+    int account=-1,secret=-1,eligible=0;
+    for(int i=0;i<size;i++) if(rows[i][5] && rows[i][6]) {
+        ++eligible;
+        if(rows[i][4]==0) account=i;
+        if(rows[i][4]==1) secret=i;
+    }
+    const bool verified=eligible==2 && account>=0 && secret>=0 &&
+        rows[account][1]+rows[account][3]<=rows[secret][1];
+    for(int i=0;i<size;i++) {
+        if(i) std::putchar(',');
+        const auto name=(verified && (i==account || i==secret) && c.guard())
+            ?diagnostic_name(fields[i].get(),public_login_field_name)
+            :DiagnosticName{"blocked_scope",nullptr,{}};
+        write_diagnostic_name(i+1,name);
+    }
+    if(!c.guard()) return 32;
     std::printf("]}\n");
     return 0;
 }
@@ -2515,9 +2765,13 @@ static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends
     auto reply=[](const char *step) {
         std::printf("%s\n",step); std::fflush(stdout); return 0;
     };
-    RECT outer{}; wchar_t trailing=0;
-    if(!encoded || wcslen(encoded)>63 ||
-       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&outer.left,&outer.top,&outer.right,&outer.bottom,&trailing)!=4)
+    RECT outer{},expected{}; wchar_t trailing=0;
+    const wchar_t *separator=encoded?wcschr(encoded,L';'):nullptr;
+    if(!encoded || wcslen(encoded)>115 ||
+       (separator ? swscanf(encoded,L"%ld,%ld,%ld,%ld;%ld,%ld,%ld,%ld%lc",
+           &outer.left,&outer.top,&outer.right,&outer.bottom,
+           &expected.left,&expected.top,&expected.right,&expected.bottom,&trailing)!=8
+        : swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&outer.left,&outer.top,&outer.right,&outer.bottom,&trailing)!=4))
         return reply("invalid_bounds");
     const auto sane=[](RECT r) {
         return r.left>=-256 && r.top>=-256 && r.right<=14096 && r.bottom<=14096 &&
@@ -2561,6 +2815,7 @@ static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends
     }
     if(n<1) return reply("tab_tree_unavailable");
     if(!target) return reply(unhandled_role?"tab_role_not_keyboard_actionable":"tab_label_unavailable");
+    if(separator && (!sane(expected) || !EqualRect(&rect,&expected))) return reply("geometry_unverified");
     auto safe_target=[&](IUIAutomationElement *e) {
         RECT fresh{}; CONTROLTYPEID role=0; UIA_HWND native=nullptr;
         return c.guard() && e &&
@@ -2614,6 +2869,55 @@ static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends
     const UINT delivered=SendInput(ARRAYSIZE(press),press,sizeof(INPUT));
     if(delivered==1) SendInput(1,&press[1],sizeof(INPUT));  // only release the held key
     return reply(delivered==ARRAYSIZE(press)?"space_sent":"space_delivery_unconfirmed");
+}
+
+// The same candidate classification used for the snapshot is rerun on the
+// current window. This access-key path uses UIA only; no pointer, arbitrary
+// key, editor submit, or room activation is issued on unsupported controls.
+static int diagnostic_uia_action(const Client &c,const wchar_t *encoded) {
+    const auto reply=[](const char *receipt) { std::puts(receipt); return 0; };
+    RECT expect{}; int raw_kind=0; wchar_t trailing=0;
+    if(!encoded || wcslen(encoded)>72 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld,%d%lc",&expect.left,&expect.top,&expect.right,
+               &expect.bottom,&raw_kind,&trailing)!=5 ||
+       raw_kind<SearchButton || raw_kind>ListRow || IsRectEmpty(&expect)) return reply("invalid_target");
+    auto tree=all_controls(c);
+    const char *proof=nullptr;
+    if(!tree || !(named_signed_in_rail(c,tree.get()) || chat_view(c,&proof)))
+        return reply("main_scope_unverified");
+    const auto lists=diagnostic_lists(c,tree.get());
+    Ptr<IUIAutomationElement> chosen;
+    const auto matches=[&](IUIAutomationElement *e) {
+        RECT r{}; CONTROLTYPEID type=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) || !EqualRect(&r,&expect) ||
+           FAILED(e->get_CurrentControlType(&type))) return false;
+        const auto label=raw_kind==SearchEdit?String{}:accessible_name(e);
+        return diagnostic_target(c,e,r,type,diagnostic_list_row(c,r,type,lists),label.get())==raw_kind;
+    };
+    for(int i=0;i<count(tree.get());++i) {
+        auto e=at(tree.get(),i);
+        if(!matches(e.get())) continue;
+        if(chosen) return reply("ambiguous_target");
+        chosen=std::move(e);
+    }
+    if(!chosen || !matches(chosen.get()) || !c.guard()) return reply("target_unverified");
+    if(raw_kind==SearchButton) {
+        auto invoke_pattern=pattern<IUIAutomationInvokePattern>(chosen.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+        if(!invoke_pattern) return reply("invoke_unavailable");
+        if(!matches(chosen.get())) return reply("target_unverified");
+        return reply(SUCCEEDED(invoke_pattern->Invoke())?"accessibility_activated":"act_unconfirmed");
+    }
+    if(raw_kind==ListRow) {
+        auto selector=pattern<IUIAutomationSelectionItemPattern>(chosen.get(),UIA_SelectionItemPatternId,IID_IUIAutomationSelectionItemPattern);
+        if(!selector) return reply("selection_unavailable");
+        if(!matches(chosen.get())) return reply("target_unverified");
+        if(FAILED(selector->Select())) return reply("act_unconfirmed");
+        return reply(explicit_bool(chosen.get(),UIA_SelectionItemIsSelectedPropertyId)==1
+                     ?"selection_verified":"act_unconfirmed");
+    }
+    if(!matches(chosen.get())) return reply("target_unverified");
+    if(FAILED(chosen->SetFocus())) return reply("focus_unavailable");
+    return reply(focus_is(chosen.get()) && matches(chosen.get())?"focus_verified":"act_unconfirmed");
 }
 
 static int search_value_no_write(const char *reason) {
@@ -3640,6 +3944,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
+    if(!wcscmp(mode,L"inspect_names")) return inspect(c,nullptr,false,nullptr,nullptr,true);
+    if(!wcscmp(mode,L"diagnostic_uia_action")) return diagnostic_uia_action(c,expected_text);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
@@ -3797,6 +4103,7 @@ int wmain(int argc,wchar_t **argv) {
                                    !wcscmp(mode,L"staged_search_focus_probe") ||
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
+    const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
     if(keyboard_tab && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
@@ -3807,7 +4114,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    const bool accepts_extra=visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=diagnostic_action||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -3830,9 +4137,9 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
        (clip_room && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
-    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};

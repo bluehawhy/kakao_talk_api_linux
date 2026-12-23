@@ -248,3 +248,119 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(r.headers["Cache-Control"],"no-store")
             self.assertEqual(r.json(),data)
             image_overlay.assert_not_called()
+
+
+class RawNameTests(unittest.TestCase):
+    def setUp(self):
+        self.data={"bounds":[10,20,400,640],"total":5,"rows":[
+            [1,6,82,56,56,50019,0,1,1,0,48],
+            [2,68,114,332,425,50008,0,0,0,0,0],
+            [3,82,114,304,70,50007,0,0,0,0,0],
+            [4,82,190,304,60,50029,0,0,0,0,0],
+            [5,82,280,304,70,50030,0,0,0,0,0],
+        ],"name_scope":"signed_in_main","actionable":[],"names":[
+            {"id":1,"status":"read","source":"uia_current_name","name":"채팅 (1)"},
+            {"id":2,"status":"blocked_policy","source":None,"name":None},
+            {"id":3,"status":"read","source":"legacy_iaccessible","name":"샘플 방  🧪\n미리보기"},
+            {"id":4,"status":"empty","source":"uia_current_name","name":""},
+            {"id":5,"status":"blocked_policy","source":None,"name":None},
+        ]}
+
+    def parse(self):
+        return overlay.parse(json.dumps(self.data).encode(),include_names=True)
+
+    def test_exact_name_and_providers_preserve_all_rows(self):
+        # 목적/방법: 후보 숫자 배열, 공백·줄바꿈·이모지, Name 출처와 실제 빈 값을 그대로 확인.
+        snapshot=self.parse()
+        self.assertEqual(snapshot,self.data)
+        self.assertEqual(snapshot["names"][2]["name"],"샘플 방  🧪\n미리보기")
+        self.assertEqual(snapshot["names"][2]["source"],"legacy_iaccessible")
+        self.assertEqual(snapshot["names"][3]["name"],"")
+        with self.assertRaisesRegex(ValueError,"invalid schema"):
+            overlay.parse(json.dumps(self.data).encode())
+
+    def test_prune_names_with_geometry_and_block_wrong_view_or_content_role(self):
+        # 목적/방법: 같은 좌표 검증 후 제거된 행의 원문도 제거하고 방 본문과 로그인 뷰는 비공개.
+        snapshot=overlay.align_snapshot(self.parse(),(10,20,368,640))
+        self.assertEqual([n["id"] for n in snapshot["names"]],[1])
+        self.data["names"][4].update(status="read",source="uia_current_name",name="가상 받은 메시지")
+        with self.assertRaisesRegex(ValueError,"outside authorized scope"):
+            self.parse()
+        self.data["names"][4].update(status="blocked_policy",source=None,name=None)
+        self.data["name_scope"]="main_unverified"
+        with self.assertRaisesRegex(ValueError,"outside authorized scope"):
+            self.parse()
+
+    def test_list_credentials_hidden_while_other_rows_survive(self):
+        # 목적/방법: Name이 합성되더라도 인증번호를 포함한 행만 숨기고 비밀 길이·값을 제공하지 않는다.
+        self.data["names"][2]["name"]="샘플 방\n인증 번호 432109"
+        out=self.parse()
+        self.assertEqual(out["names"][2],{"id":3,"status":"blocked_policy","source":"legacy_iaccessible","name":None})
+        self.assertEqual(out["names"][0]["name"],"채팅 (1)")
+        self.data["names"][3].update(status="unavailable",source=None,name=None)
+        self.assertIsNone(self.parse()["names"][3]["name"])
+
+    def test_list_item_outside_list_is_not_allowed(self):
+        # 목적/방법: 같은 역할의 요소가 창 안에 있어도 검증된 목록 영역 바깥이면 Name 내보내기 금지.
+        self.data["rows"][2][2]=560
+        with self.assertRaisesRegex(ValueError,"outside authorized scope"):
+            self.parse()
+
+    def test_login_labels_allow_only_fixed_fields_and_fixed_mask(self):
+        # 목적/방법: native 응답은 Name뿐이고 고정 별표에 실제 비밀번호 값·길이는 들어가지 않는다.
+        rows=[[70,210,260,32,0,1,1,1],[70,246,260,32,1,1,1,0]]
+        entries=[
+            {"id":1,"status":"read","source":"legacy_iaccessible","name":"카카오계정"},
+            {"id":2,"status":"read","source":"uia_current_name","name":"비밀번호"},
+        ]
+        data={"bounds":[10,20,400,640],"edits":rows,"edit_names":entries}
+        shell=Shell(10,15,"4","카카오톡",400,640)
+        with patch.object(overlay,"desktop_transaction",return_value=nullcontext()), \
+                patch.object(overlay,"shell_identity",return_value=shell), \
+                patch.object(overlay,"_geometry",return_value=(10,20,400,640)), \
+                patch.object(overlay,"_run",side_effect=lambda *a,**k:json.dumps(data).encode() if a[0]=="wine" else b"10"):
+            auth=Mock()
+            out=overlay.inspect_login(auth)
+            self.assertEqual(auth.call_count,2)
+            self.assertTrue(out["fields_verified"])
+            self.assertEqual(out["edits"][1]["value_mask"],"*")
+            self.assertEqual(out["edits"][1]["input_state"],"not_read")
+            self.assertIsNone(out["edits"][0]["value_mask"])
+            entries[1]["name"]="not a UI label"
+            with self.assertRaisesRegex(ValueError,"invalid scoped UIA Name"):
+                overlay.inspect_login(auth)
+
+    def test_http_is_owner_viewer_authorized_noncached_and_has_no_action_tickets(self):
+        # 목적/방법: 운영 웹 진입점의 조회만 허용하고 선택하지 않은 이미지·내부 증거·토큰을 반환하지 않는다.
+        client=TestClient(main.app)
+        def authorize(value):
+            if value!="Bearer fixture":
+                raise HTTPException(401,detail={"code":"viewer_session_required"})
+        path="/v1/desktop/accessibility/names"
+        data={**self.data,"png":"image","visual_ticket":"discard","win32_proof":"discard"}
+        with patch.object(main,"authorize_viewer_session",side_effect=authorize), \
+                patch.object(overlay,"inspect",return_value=data) as inspect:
+            denied=client.post(path)
+            self.assertEqual(denied.status_code,401)
+            self.assertEqual(denied.headers["Cache-Control"],"no-store")
+            inspect.assert_not_called()
+            headers={"Authorization":"Bearer fixture"}
+            r=client.post(path,headers=headers)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.headers["Cache-Control"],"no-store")
+            self.assertEqual(r.json(),{k:v for k,v in self.data.items() if k!="actionable"})
+            self.assertTrue(inspect.call_args.kwargs["include_names"])
+            self.assertEqual(client.post(path+"?image=true",headers=headers).json()["png"],"image")
+            data["name_scope"]="main_unverified"
+            self.assertNotIn("png",client.post(path+"?image=true",headers=headers).json())
+
+    def test_masked_preview_covered_and_cannot_be_an_action_target(self):
+        # 목적/방법: 비공개 처리한 목록 Name의 픽셀도 가리고 허용 목록에서 빠지는지 확인.
+        self.data["names"][2]["name"]="가상 샘플 방\n인증코드 545555"
+        self.data["actionable"]=[{"id":1,"kind":"chats_tab"},{"id":3,"kind":"list_item"}]
+        out=self.parse()
+        self.assertEqual(out["actionable"],[{"id":1,"kind":"chats_tab"}])
+        out["png"]=base64.b64encode(picture("red")).decode()
+        with Image.open(BytesIO(base64.b64decode(overlay.public_name_preview(out)))) as image:
+            self.assertEqual(image.getpixel((83,115)),(219,228,236))
+            self.assertEqual(image.getpixel((8,85)),(255,0,0))
