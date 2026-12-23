@@ -35,7 +35,7 @@ test("maps actual image coordinates, toggles rows and highlights without clickin
     return {...example,visual_ticket:"ignored",self_open_ticket:"ignored"};
   }); f.session("short");
   await f.el("button").fire("click");
-  assert.equal(f.requests[0],"/v1/desktop/accessibility/names?image=true");
+  assert.equal(f.requests[0],"/v1/desktop/chat-send/accessibility/names?image=true");
   assert.equal(f.el("svg").attrs.viewBox,"0 0 400 640");
   assert.equal(f.el("rows").children.length,2);
   assert.equal(f.el("rows").children[0].children[4].textContent,"“채팅” · UIA CurrentName");
@@ -63,7 +63,7 @@ test("old verification controls still require the separate legacy comparison req
   await f.el("button").fire("click");
   assert.equal(f.el("open").hidden,true);
   await f.el("mode").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/accessibility/names?image=true","/v1/desktop/screenshot?accessibility_overlay=true"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true","/v1/desktop/screenshot?accessibility_overlay=true"]);
   assert.equal(f.el("open").hidden,false);
   assert.equal(f.el("rows").children[0].children[4].textContent,"원문 미조회");
 });

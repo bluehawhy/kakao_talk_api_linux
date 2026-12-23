@@ -337,7 +337,7 @@ class RawNameTests(unittest.TestCase):
         def authorize(value):
             if value!="Bearer fixture":
                 raise HTTPException(401,detail={"code":"viewer_session_required"})
-        path="/v1/desktop/accessibility/names"
+        path="/v1/desktop/chat-send/accessibility/names"
         data={**self.data,"png":"image","visual_ticket":"discard","win32_proof":"discard"}
         with patch.object(main,"authorize_viewer_session",side_effect=authorize), \
                 patch.object(overlay,"inspect",return_value=data) as inspect:
@@ -376,7 +376,7 @@ class RawNameTests(unittest.TestCase):
         client=TestClient(main.app)
         with patch.object(main,"authorize_viewer_session"), \
                 patch.object(overlay,"inspect",side_effect=ValueError("private not returned")):
-            r=client.post("/v1/desktop/accessibility/names",headers={"Authorization":"Bearer fixture"})
+            r=client.post("/v1/desktop/chat-send/accessibility/names",headers={"Authorization":"Bearer fixture"})
             self.assertEqual(r.status_code,409)
             self.assertEqual(r.json()["detail"]["reason"],"decode_or_geometry")
             self.assertNotIn("private not returned",r.text)

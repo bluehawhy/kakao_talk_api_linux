@@ -34,7 +34,7 @@ test("auth-bound tree ticket survives dialog close, authorizes only listed ID, a
   input.value="2";input.fire("input");assert.equal(click.disabled,false);
   await click.fire("click");
   assert.deepEqual(JSON.parse(f.requests[1].options.body),{mode:"keyboard",id:2,ticket:snapshot.action_ticket});
-  assert.equal(f.requests[1].path,"/v1/desktop/accessibility/by-number");
+  assert.equal(f.requests[1].path,"/v1/desktop/chat-send/accessibility/by-number");
   assert.match(f.el("uia-number-status").textContent,/verified.*동작 요청 1회/);
   await click.fire("click");assert.equal(f.requests.length,2);
   assert.equal(click.disabled,true);
@@ -61,7 +61,7 @@ test("input uses only exact text and separate no-send endpoint; uncertain result
   f.session("viewer");field.value=" synthetic input. ";field.fire("input");
   await button.fire("click");
   assert.deepEqual(JSON.parse(f.requests[0].options.body),{text:" synthetic input. "});
-  assert.equal(f.requests[0].path,"/v1/desktop/accessibility/input");
+  assert.equal(f.requests[0].path,"/v1/desktop/chat-send/accessibility/input");
   assert.equal(field.value,"");assert.match(f.el("uia-number-status").textContent,/input_unconfirmed/);
   await button.fire("click");assert.equal(f.requests.length,1);
 });

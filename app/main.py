@@ -940,7 +940,7 @@ async def _validate_chat_observation(request: Request, exc: RequestValidationErr
         # FastAPI's default error payload can echo invalid credential inputs.
         return JSONResponse({"detail": {"code": "invalid_login_fields"}},
                             status_code=422, headers=NO_STORE)
-    if path.startswith("/v1/desktop/accessibility/"):
+    if path.startswith("/v1/desktop/chat-send/accessibility/"):
         return JSONResponse({"detail":{"code":"invalid_accessibility_request"}},status_code=422,headers=NO_STORE)
     if path.startswith(("/internal/v1/self-chat/", "/internal/v1/chat/", "/v1/desktop/self-room/", "/v1/desktop/chat-send", "/v1/desktop/chat-history")) or path in {"/v1/desktop/chat-ocr", "/v1/desktop/self-test/prepare", "/v1/desktop/self-test/send"}:
         # Do not echo bearer-adjacent tokens or unexpected strings from the body.
@@ -1035,7 +1035,7 @@ def inspect_login_accessibility(authorization: str | None = Header(default=None)
 _uia_diagnostics=AccessibilityDiagnostics()
 
 
-@app.post("/v1/desktop/accessibility/names")
+@app.post("/v1/desktop/chat-send/accessibility/names")
 def inspect_accessibility_names(image: bool = False, authorization: str | None = Header(default=None)) -> Response:
     """Explicit, read-only diagnostic. No action ticket or input value."""
     def authorize():
@@ -1092,7 +1092,7 @@ class UiaDiagnosticInputRequest(BaseModel):
     text:StrictStr=Field(min_length=1,max_length=512)
 
 
-@app.post("/v1/desktop/accessibility/by-number")
+@app.post("/v1/desktop/chat-send/accessibility/by-number")
 def run_uia_number_action(body:UiaNumberActionRequest,authorization:str|None=Header(default=None)):
     def authorize():
         authorize_viewer_session(authorization)
@@ -1106,7 +1106,7 @@ def run_uia_number_action(body:UiaNumberActionRequest,authorization:str|None=Hea
         return JSONResponse({"detail":{"code":"accessibility_action_unavailable"}},status_code=409,headers=NO_STORE)
 
 
-@app.post("/v1/desktop/accessibility/input")
+@app.post("/v1/desktop/chat-send/accessibility/input")
 def run_uia_diagnostic_input(body:UiaDiagnosticInputRequest,authorization:str|None=Header(default=None)):
     def authorize():
         authorize_viewer_session(authorization)

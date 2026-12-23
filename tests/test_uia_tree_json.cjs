@@ -33,7 +33,7 @@ test("authenticated viewer copies exact UIA Name snapshots and numeric rows but 
   assert.equal(f.el("button").disabled,true);
   await f.el("button").fire("click");assert.equal(f.requests.length,0);
   f.session("token");await f.el("button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/accessibility/names"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names"]);
   assert.deepEqual(JSON.parse(f.el("json").value),report);
   assert.equal(f.el("dialog").open,true);
   await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),report);

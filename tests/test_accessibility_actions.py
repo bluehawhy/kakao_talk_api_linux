@@ -129,7 +129,7 @@ class ByNumberTests(unittest.TestCase):
                 raise HTTPException(401,detail={"code":"viewer_session_required"})
         with patch.object(main,"authorize_viewer_session",side_effect=auth), \
                 patch.object(main,"_uia_diagnostics") as service:
-            path="/v1/desktop/accessibility/by-number"
+            path="/v1/desktop/chat-send/accessibility/by-number"
             self.assertEqual(client.post(path,json=body).status_code,401)
             service.activate.assert_not_called()
             headers={"Authorization":"Bearer fixture"}
@@ -140,3 +140,15 @@ class ByNumberTests(unittest.TestCase):
             service.activate.return_value=actions._result("tab_verified",attempted=True)
             self.assertEqual(client.post(path,json=body,headers=headers).json()["state"],"tab_verified")
             service.activate.assert_called_once()
+
+
+class PublicGatewayTests(unittest.TestCase):
+    def test_all_new_accessibility_paths_route_to_desktop_not_viewer(self):
+        # 목적/방법: 공개 게이트웨이와 본체 진입점을 함께 검증한다. Viewer의 catch-all로 떨어지면 실패.
+        from app import gateway
+        for endpoint in ("names","input","by-number"):
+            path=f"/v1/desktop/chat-send/accessibility/{endpoint}"
+            with self.subTest(path=path):
+                self.assertEqual(gateway.upstream_for(path.lstrip("/")),gateway.DESKTOP_URL)
+                self.assertTrue(any(getattr(r,"path",None)==path and "POST" in getattr(r,"methods",())
+                                    for r in main.app.routes))

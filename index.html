@@ -1358,7 +1358,7 @@
         busy=true;invalidate();if(inserting)input.value="";sync();
         status.textContent=inserting?"현재 입력칸을 확인하고 한 번만 입력합니다…":"서버가 해당 번호를 다시 확인하고 한 번만 동작합니다…";
         try{
-          const result=await api(inserting?"/v1/desktop/accessibility/input":"/v1/desktop/accessibility/by-number",
+          const result=await api(inserting?"/v1/desktop/chat-send/accessibility/input":"/v1/desktop/chat-send/accessibility/by-number",
             {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
           if(attempt!==requestVersion||session!==token)return;
           const code=typeof result.state==="string"?result.state:"result_unconfirmed";
@@ -1411,7 +1411,7 @@
           const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
             chatOnly ? await api("/v1/desktop/chat-send/uia-tree") :
             loginOnly ? await api("/v1/desktop/screenshot?login_fields=true") :
-            await api("/v1/desktop/accessibility/names",{method:"POST"});
+            await api("/v1/desktop/chat-send/accessibility/names",{method:"POST"});
           const data = searchQuery ? result.tree : result;
           if (run !== generation || session !== token || !dialog.open) return;
           if (chatOnly) {
@@ -1622,7 +1622,7 @@
         ocrNotice.textContent="접근성 정보를 실제 화면과 비교하고 있습니다…";
         summary.textContent=ocrNotice.textContent;
         try {
-          const data=withNames?await api("/v1/desktop/accessibility/names?image=true",{method:"POST"}):
+          const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true",{method:"POST"}):
             await api("/v1/desktop/screenshot?accessibility_overlay=true");
           if(id!==seq||session!==token) return;
           if(!data||!Array.isArray(data.rows)||!Array.isArray(data.bounds)||
