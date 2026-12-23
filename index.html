@@ -165,7 +165,7 @@
             <button id="visible-bubbles-read" type="button" disabled>현재 화면 말풍선 읽기</button>
             <button id="visible-bubbles-clear" type="button" hidden>읽은 결과 지우기</button>
           </div>
-          <p class="ocr-summary">이미 열린 채팅방에서 보이는 텍스트 말풍선만 위에서 아래로 읽어요. 스크롤하거나 저장하지 않아요. 화면 인식 결과는 실제 문구와 다를 수 있어요.</p>
+          <p class="ocr-summary">이미 열린 채팅방에서 보이는 텍스트 말풍선만 위에서 아래로 읽어요. 스크롤하거나 저장하지 않아요. 왼쪽 받은 말과 오른쪽 보낸 말을 구분해요. 화면 인식 결과는 실제 문구와 다를 수 있어요.</p>
           <p id="visible-bubbles-status" class="row-status" role="status" aria-live="polite"></p>
           <ol id="visible-bubbles-items" hidden aria-label="현재 화면에서 읽은 말풍선"></ol>
           <details>
@@ -2203,20 +2203,30 @@
           for(const row of data.items){
             const li=document.createElement("li"),label=document.createElement("strong"),text=document.createElement("div");
             const direction=({incoming:"받은 말",outgoing:"보낸 말"})[row.direction]||"방향 미확인";
-            const source=({uia:"접근성",msaa:"접근성",ocr:"화면 인식 · 오차 가능"})[row.source];
+            const source=({uia:"접근성",msaa:"접근성",ocr:row.ocr_profile==="english_confirmed"?"화면 인식 · 영문 보조":"화면 인식 · 오차 가능"})[row.source];
             const seen=row.status==="read"&&typeof row.text==="string"&&row.text.length>0;
-            label.textContent=direction+" · "+(seen&&source?source:"읽지 못함");
+            const score=row.source==="ocr"&&typeof row.ocr_score==="number"&&Number.isFinite(row.ocr_score)
+              &&row.ocr_score>=0&&row.ocr_score<=100?" · 인식 점수 "+row.ocr_score:"";
+            label.textContent=direction+" · "+(seen&&source?source+score:"읽지 못함");
             text.style.whiteSpace="pre-wrap";text.style.overflowWrap="anywhere";
-            text.textContent=seen?row.text:row.status==="provider_conflict"?"접근성 정보가 서로 달라 읽지 않았어요.":"내용을 확인하지 못했어요.";
+            text.textContent=seen?row.text:({
+              provider_conflict:"접근성 정보가 서로 달라 읽지 않았어요.",
+              ocr_english_disagreement:"영문 인식 결과가 서로 달라 확정하지 않았어요.",
+              time_budget:"시간 내에 확인하지 못했어요."
+            })[row.status]||"내용을 확인하지 못했어요.";
             if(seen){readCount++;if(row.source==="ocr")ocrCount++;}
             li.append(label,text);fragment.append(li);
           }
           items.replaceChildren(fragment);
           items.hidden=clear.hidden=data.items.length===0;
-          message.textContent=data.items.length===0?"현재 화면에서 텍스트 말풍선을 찾지 못했어요. 대화가 없다는 뜻은 아니에요.":
+          message.textContent=data.items.length===0?
+            (data.surface==="flat_blue"?
+              "대화 영역에 파란 배경만 보여요. 창을 복원한 뒤 다시 확인해 주세요.":
+              "현재 화면에서 텍스트 말풍선을 찾지 못했어요. 대화가 없다는 뜻은 아니에요."):
             "보이는 말풍선 "+data.items.length+"개 중 "+readCount+"개 읽었어요."
               +(ocrCount?" 화면 인식 "+ocrCount+"개는 실제 문구와 다를 수 있어요.":"")
-              +(data.clipped_or_limited?" 잘렸거나 범위를 벗어난 말풍선은 제외했어요.":"");
+              +(data.clipped?" 화면 가장자리에서 잘린 말풍선은 제외했어요.":"")
+              +(data.limited?" 보이는 말풍선 중 아래쪽 최대 24개만 표시해요.":"");
         }catch(error){
           if(!current())return;
           if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
@@ -2226,7 +2236,8 @@
             visible_bubbles_window_changed:"카카오톡 창 위치가 바뀌거나 가려져서 읽지 않았어요.",
             visible_bubbles_frame_changed:"읽는 동안 대화 화면이 바뀌어서 결과를 표시하지 않았어요. 화면이 멈춘 뒤 다시 눌러 주세요.",
             visible_bubbles_boundary_unverified:"말풍선 영역과 입력칸을 구분하지 못했어요. 화면이 비어 있다면 창을 복원한 뒤 다시 눌러 주세요.",
-            visible_bubbles_region_too_large:"보이는 영역이 너무 커요. 채팅창 크기를 줄인 뒤 다시 눌러 주세요."
+            visible_bubbles_region_too_large:"보이는 영역이 너무 커요. 채팅창 크기를 줄인 뒤 다시 눌러 주세요.",
+            visible_bubbles_time_budget:"시간 내에 화면이 같은지 확인하지 못했어요. 다시 눌러 주세요."
           })[error.code]||"말풍선을 읽지 못했어요.";
         }finally{if(current()){pending=null;sync();}}
       });

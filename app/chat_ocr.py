@@ -30,7 +30,7 @@ class Bubble:
     rect: tuple[int, int, int, int]
 
 
-def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False):
+def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False, details=None):
     """Find connected white/yellow shapes by joining adjacent pixel runs.
 
     Kakao's default blue-gray conversation background is intentionally not
@@ -82,7 +82,7 @@ def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False):
             a, b, c, d, count, _ = components[label]
             x1, y1, x2, y2, area = min(a, x1), min(b, y1), max(c, x2), max(d, y2), count + area
         components[label] = (x1, y1, x2, y2, area, color)
-    result, incomplete = [], False
+    result, incomplete, excluded = [], False, 0
     for left, top, right, bottom, area, color in components.values():
         w, h = right - left, bottom - top
         if history:
@@ -102,6 +102,16 @@ def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False):
                 continue
         if (color == 1 and left > width * .44) or (color == 2 and right < width * .56):
             continue
+        if visible_only:
+            # A text-colored center badge or a full-width notice is not a
+            # message direction. Admit only shapes anchored in their own lane.
+            left_lane=min(112,width*.25)
+            right_lane=width-min(112,width*.25)
+            inbound=(color==1 and left<=left_lane and right<width-8)
+            outbound=(color==2 and right>=right_lane and left>8)
+            if not (inbound or outbound):
+                excluded+=1
+                continue
         # A partial bubble at the top is normal when scrolled to the bottom.
         # A partial bubble at the bottom/side could hide a newer message.
         if left <= 1 or right >= width - 1 or bottom >= height - 1:
@@ -116,6 +126,8 @@ def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False):
             incomplete = True  # Explicitly report any clipped candidate in a viewport read.
     result.sort(key=lambda bubble: (bubble.rect[1], bubble.rect[0]))
     limit=32 if history else MAX_BUBBLES
+    if details is not None:
+        details.update(found=len(result),clipped=incomplete,unanchored=excluded)
     return result[-limit:], incomplete or len(result) > limit
 
 

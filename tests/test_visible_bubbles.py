@@ -3,12 +3,14 @@ from contextlib import nullcontext
 import hashlib
 from io import BytesIO, StringIO
 import json
+import shutil
+import subprocess
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from app import main, visible_bubbles as service
 from app.desktop_control import DesktopCommandError
@@ -49,7 +51,7 @@ class SnapshotTests(TestCase):
              patch.object(service,"current_focus",return_value=Focus(17,17,TITLE,51,"start")), \
              patch.object(service,"_geometry",return_value=(10,20,w,h)), \
              patch.object(service,"_native_text",return_value=native or ({},set(),"unavailable")) as run, \
-             patch.object(service,"_ocr_text",return_value=ocr or ("beta","read")) as read, \
+             patch.object(service,"_ocr_text",return_value=ocr or ("beta","read",92.0,"bilingual")) as read, \
              patch("sys.stdout",new_callable=StringIO) as log:
             try:
                 result=service.capture(hybrid,room,auth or Mock())
@@ -78,9 +80,9 @@ class SnapshotTests(TestCase):
 
     def test_conflict_and_unreadables_are_not_dropped_or_replaced(self):
         # 충돌한 첫 말풍선은 OCR하지 않으며, 두 번째 모호한 본문도 원문을 지어내지 않음.
-        result,_,read = self.capture(native=({}, {0}, "conflict"),ocr=(None,"ocr_uncertain"))
+        result,_,read = self.capture(native=({}, {0}, "conflict"),ocr=(None,"ocr_low_confidence",None,None))
         self.assertEqual(result["state"],"partial")
-        self.assertEqual([r["status"] for r in result["items"]],["provider_conflict","ocr_uncertain"])
+        self.assertEqual([r["status"] for r in result["items"]],["provider_conflict","ocr_low_confidence"])
         self.assertEqual([r["text"] for r in result["items"]],[None,None])
         self.assertEqual(read.call_count,1)
 
@@ -122,10 +124,94 @@ class SnapshotTests(TestCase):
         image=Image.new("RGB",(65,30),"yellow")
         deadline=service.time.monotonic()+5
         with patch.object(service.chat_ocr,"_read",return_value=[[Word("명확함",90,1,1,25,12)]]) as ocr:
-            self.assertEqual(service._ocr_text(image,deadline=deadline),("명확함","read"))
+            self.assertEqual(service._ocr_text(image,deadline=deadline),("명확함","read",90.0,"bilingual"))
             self.assertEqual(ocr.call_args.kwargs["psm"],7)
         with patch.object(service.chat_ocr,"_read",return_value=[[Word("의심",21,1,1,20,12)]]):
-            self.assertEqual(service._ocr_text(image,deadline=deadline),(None,"ocr_uncertain"))
+            self.assertEqual(service._ocr_text(image,deadline=deadline),(None,"ocr_low_confidence",None,None))
+
+
+    def test_short_english_fallback_requires_two_matching_profiles(self):
+        # 첫 영문 줄의 한국어 우선 모델 오판을 합성; 두 영문 판정이 일치할 때만 표시.
+        image=Image.new("RGB",(85,29),"yellow")
+        deadline=service.time.monotonic()+5
+        word=lambda content,score: [[Word(content,score,1,1,25,12)]]
+        with patch.object(service.chat_ocr,"_read",side_effect=[word("오판",31),word("HELLO!",94),word("HELLO!",91)]) as ocr:
+            self.assertEqual(service._ocr_text(image,deadline=deadline),("HELLO!","read",91.0,"english_confirmed"))
+            self.assertEqual([r.kwargs["language"] for r in ocr.call_args_list],["kor+eng","eng","eng"])
+            self.assertEqual([r.kwargs["psm"] for r in ocr.call_args_list],[7,7,6])
+        with patch.object(service.chat_ocr,"_read",side_effect=[None,word("HELLO!",94),word("H3LLO!",91)]):
+            self.assertEqual(service._ocr_text(image,deadline=deadline),(None,"ocr_english_disagreement",None,None))
+        with patch.object(service.chat_ocr,"_read",side_effect=[None,word("1651",90)]) as ocr:
+            self.assertEqual(service._ocr_text(image,deadline=deadline),(None,"ocr_no_text",None,None))
+            self.assertEqual(ocr.call_count,2)
+
+    def test_real_english_fallback_with_synthetic_raster(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("Tesseract unavailable")
+        langs=subprocess.check_output(["tesseract","--list-langs"],stderr=subprocess.DEVNULL,timeout=5)
+        if b"eng" not in langs.splitlines():
+            self.skipTest("English fixture language unavailable")
+        try:
+            font=ImageFont.truetype("DejaVuSans.ttf",20)
+        except OSError:
+            self.skipTest("Font unavailable")
+        pic=Image.new("RGB",(90,34),"#ffeb37")
+        ImageDraw.Draw(pic).text((11,2),"HELLO",font=font,fill="black")
+        real_read=service.chat_ocr._read
+        def legacy_missing(img,**kw):
+            return None if kw["language"]=="kor+eng" else real_read(img,**kw)
+        with patch.object(service.chat_ocr,"_read",side_effect=legacy_missing):
+            text,status,score,profile=service._ocr_text(pic,deadline=service.time.monotonic()+4)
+        self.assertEqual((text,status,profile),("HELLO","read","english_confirmed"))
+        self.assertGreaterEqual(score,80)
+
+    def test_center_badge_and_unanchored_shapes_are_not_sent_or_received(self):
+        # 색·크기가 말풍선과 유사한 날짜/시스템 영역도 양끝 정렬이 없으면 제외.
+        pic=Image.new("RGB",(400,200),"#b4c8d8")
+        d=ImageDraw.Draw(pic)
+        d.rectangle((45,22,110,48),fill="white")
+        d.rectangle((139,60,259,85),fill="white")
+        d.rectangle((144,92,291,115),fill="#ffeb37")
+        d.rectangle((310,132,375,160),fill="#ffeb37")
+        details={}
+        boxes,_=service.chat_ocr._bubble_boxes(pic,history=True,visible_only=True,details=details)
+        self.assertEqual([b.side for b in boxes],["left","right"])
+        self.assertEqual(details["unanchored"],2)
+
+    def test_keeps_bottom_twenty_four_after_detector_limit_without_claiming_latest(self):
+        # 25 및 34개 실픽셀 합성. 마지막 말풍선의 화면 좌표가 항상 남고 top clipping과 개수 제한을 구분.
+        for n in (25,34):
+            w,h=400,1000
+            pic=Image.new("RGB",(w+20,h+30),"black")
+            d=ImageDraw.Draw(pic)
+            d.rectangle((10,20,409,828),fill="#b4c8d8")
+            d.rectangle((10,829,409,1019),fill="white")
+            for i in range(n):
+                y=143+i*20
+                d.rectangle((345,y,391,y+15),fill="#ffeb37")
+            out=BytesIO();pic.save(out,format="PNG")
+            frame=out.getvalue(),(10,20,410,1020),(17,hashlib.sha256((TITLE+"\n").encode()).hexdigest(),10,20,w,h)
+            with self.subTest(n=n):
+                result,native,_=self.capture(w=w,h=h,images=[frame]*3)
+                boxes=native.call_args.args[3]
+                origin=native.call_args.args[2][1]
+                self.assertEqual(len(boxes),24)
+                self.assertEqual(origin+boxes[-1].rect[1],143+(n-1)*20)
+                self.assertEqual(origin+boxes[0].rect[1],143+(n-24)*20)
+                self.assertEqual((result["limited"],result["clipped"]),(True,False))
+                self.assertNotIn("latest",result)
+
+    def test_flat_blue_diagnoses_missing_shapes_and_does_not_probe_native(self):
+        pic=Image.new("RGB",(400,670),"black")
+        d=ImageDraw.Draw(pic)
+        d.rectangle((10,20,389,538),fill="#b4c8d8")
+        d.rectangle((10,539,389,659),fill="white")
+        out=BytesIO();pic.save(out,format="PNG")
+        frame=out.getvalue(),(10,20,390,660),(17,hashlib.sha256((TITLE+"\n").encode()).hexdigest(),10,20,380,640)
+        result,native,ocr=self.capture(images=[frame]*3)
+        self.assertEqual((result["state"],result["surface"]),("no_detected_text","flat_blue"))
+        native.assert_not_called()
+        ocr.assert_not_called()
 
 
 class ViewerEndpointTests(TestCase):
