@@ -653,14 +653,16 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
             except DesktopError:
                 return {"state":"navigation_unconfirmed","action":action}
             return {"state":"query_verified","action":action}
+        if action=="chat_tab" and diagnose_tab is not None:
+            # Do not leave a read-only Wine call between the already-settled
+            # pointer and the final unchanged-frame check.
+            diagnose_tab("baseline",shell,geom,before,None)
         prepare_pointer()
         def before_dispatch():
             guard_pointer()
             print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
             if dispatch_started is not None:
                 dispatch_started()
-        if action=="chat_tab" and diagnose_tab is not None:
-            diagnose_tab("baseline",shell,geom,before,None)
         try:
             control.click_positioned(guard=before_dispatch)
         except DesktopError:

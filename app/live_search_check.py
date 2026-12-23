@@ -394,7 +394,7 @@ class LiveSearchCheck:
         captured={}
         trace={"transport":"shared_tab_navigation"}
         dispatch_ns=None
-        before_native={"state":"unavailable"}
+        before_native=({"state":"unavailable"},None)
         before_image=None
         before_heading="unavailable"
         request_ns=int(started*tab_timeline.NSEC)
@@ -429,7 +429,7 @@ class LiveSearchCheck:
             if stage=="baseline":
                 before_image=_image(frame)
                 before_heading=tab_timeline.rendered_baseline(before_image)
-                before_native=tab_timeline.baseline(guard)
+                before_native=tab_timeline.baseline(guard,geometry)
                 return
             if dispatch_ns is not None and stage=="unconfirmed":
                 trace["input_timeline"]={"dispatch_monotonic_ns":dispatch_ns,
@@ -437,7 +437,7 @@ class LiveSearchCheck:
                     "x11_command_return_ms":tab_timeline._ms(returned_ns-dispatch_ns)}
             elif dispatch_ns is not None:
                 trace["input_timeline"]=tab_timeline.observe(
-                    self.desktop,guard,frame["bounds"],before_image,before_heading,
+                    self.desktop,guard,geometry,frame["bounds"],before_image,before_heading,
                     before_native,dispatch_ns,returned_ns,request_ns)
                 trace["input_timeline"]["x11_command_result"]="returned"
             if "input_timeline" in trace:

@@ -764,9 +764,17 @@ static int observe_chat_tab_state(const Client &c) {
     auto header=named_zone(c,L"채팅",0,&visibility_unknown);
     int msaa_heading_examined=0;
     auto msaa_header=header?MsMatch{}:msaa_nav(c,0,msaa_heading_examined);
-    if(!c.guard()) return 32;
-    std::printf("{\"uia_selected\":%d,\"msaa_selected\":%d,\"heading\":\"%s\"}\n",
-        uia_selection,msaa_selection,header?"uia_chats":msaa_header.matches==1?"msaa_chats":"unavailable");
+    RECT client{}; POINT origin{};
+    if(!GetClientRect(c.hwnd,&client) || !ClientToScreen(c.hwnd,&origin) || !c.guard()) return 32;
+    // Internal binding to the Python-verified X11 geometry. The API strips
+    // the native identity and both rectangles from the observable verdict.
+    std::printf("{\"uia_selected\":%d,\"msaa_selected\":%d,\"heading\":\"%s\","
+                "\"identity\":[%llu,%lu],\"bounds\":[%ld,%ld,%ld,%ld],"
+                "\"client_bounds\":[%ld,%ld,%ld,%ld]}\n",
+        uia_selection,msaa_selection,header?"uia_chats":msaa_header.matches==1?"msaa_chats":"unavailable",
+        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.hwnd)),c.pid,
+        c.bounds.left,c.bounds.top,c.bounds.right-c.bounds.left,c.bounds.bottom-c.bounds.top,
+        origin.x,origin.y,client.right-client.left,client.bottom-client.top);
     return 0;
 }
 

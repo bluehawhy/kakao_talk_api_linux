@@ -1,60 +1,199 @@
-"""Bounded, read-only server observations after one authenticated Chats-tab click."""
+"""Independent read-only observations after one authenticated Chats-tab click."""
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import time
 
 from PIL import ImageChops
 
-from app.accessibility_overlay import _crop
+from app.accessibility_overlay import _crop, align_snapshot
 from app.desktop_control import DesktopCommandError, DesktopError, _run
 from app.wine_list_previews import _ocr, _text
 
 NSEC=1_000_000_000
 SAMPLE_NS=NSEC//2
 WINDOW_NS=5*NSEC
+NATIVE_BUDGET_NS=2_700_000_000
+NATIVE_COMMAND=("wine","/opt/kakao/kakao-accessibility.exe","observe_chat_tab_state","가")
 
 
 def _ms(ns):
     return max(0,round(ns/1_000_000))
 
 
-def _command_observation(timeout):
+def _decode_native(raw,geometry):
     try:
-        raw=_run("wine","/opt/kakao/kakao-accessibility.exe","observe_chat_tab_state","가",timeout=timeout)
-        if len(raw)>180:
-            return {"state":"invalid_receipt"}
+        if len(raw)>256:
+            return {"state":"invalid_receipt"},None
         data=json.loads(raw)
-        if (not isinstance(data,dict) or set(data)!={"uia_selected","msaa_selected","heading"} or
+        if (not isinstance(data,dict) or set(data)!={"uia_selected","msaa_selected","heading","identity",
+                                                     "bounds","client_bounds"} or
                 any(type(data[key]) is not int or data[key] not in {-2,-1,0,1}
                     for key in ("uia_selected","msaa_selected")) or
                 data["heading"] not in ("uia_chats","msaa_chats","unavailable")):
-            return {"state":"invalid_receipt"}
+            return {"state":"invalid_receipt"},None
+        identity=data["identity"]
+        if (not isinstance(identity,list) or len(identity)!=2 or
+                any(type(value) is not int or not 0<value<2**64 for value in identity)):
+            return {"state":"invalid_receipt"},None
+        for key in ("bounds","client_bounds"):
+            rect=data[key]
+            if (not isinstance(rect,list) or len(rect)!=4 or
+                    any(type(v) is not int for v in rect) or
+                    not all(-256<=v<=10000 for v in rect[:2]) or
+                    not all(1<=v<=4096 for v in rect[2:])):
+                return {"state":"invalid_receipt"},None
+        # Reuse the ordinary Win32/X11 decoration-aware geometry check.
+        align_snapshot({"bounds":data["bounds"],"client_bounds":data["client_bounds"],"rows":[]},geometry)
         def state(value):
             return {-2:"ambiguous",-1:"unavailable",0:"not_selected",1:"selected"}[value]
         uia,msaa=(state(data[key]) for key in ("uia_selected","msaa_selected"))
         proved={v for v in (uia,msaa) if v in {"selected","not_selected"}}
         selected=("ambiguous" if "ambiguous" in (uia,msaa) or len(proved)>1 else
                   next(iter(proved)) if proved else "unavailable")
-        return {"state":"observed","uia_selection":uia,"msaa_selection":msaa,
-                "selection":selected,"native_heading":data["heading"]}
+        return ({"state":"observed","uia_selection":uia,"msaa_selection":msaa,
+                 "selection":selected,"native_heading":data["heading"]},tuple(identity))
+    except DesktopError:
+        return {"state":"geometry_unverified"},None
+    except (OSError,ValueError,TypeError):
+        return {"state":"invalid_receipt"},None
+
+
+def _command_failure(exc):
+    if exc.kind in {"timeout","unavailable"}:
+        return exc.kind
+    return "context_unverified" if exc.returncode==32 else "command_failed"
+
+
+def baseline(guard,geometry):
+    guard()
+    try:
+        receipt=_decode_native(_run(*NATIVE_COMMAND,timeout=1.7),geometry)
     except DesktopCommandError as exc:
-        return {"state":exc.kind if exc.kind in {"timeout","unavailable"} else "command_failed"}
-    except (DesktopError,OSError,ValueError,TypeError):
-        return {"state":"unavailable"}
+        receipt={"state":_command_failure(exc)},None
+    guard()
+    return receipt
 
 
-def baseline(guard):
-    guard()
-    outcome=_command_observation(.8)
-    guard()
-    return outcome
+class _NativeLane:
+    """One Wine subprocess at a time; polling never holds the screenshot lane.
+
+    The main thread keeps the existing desktop transaction and authorization
+    checks. The child has no input action; we never wait on a desktop lock
+    from a second Python thread or signal a shared wineserver.
+    """
+    def __init__(self,geometry,identity,origin,deadline,guard,clock):
+        self.geometry=geometry
+        self.identity=identity
+        self.origin=origin
+        self.deadline=deadline
+        self.guard=guard
+        self.clock=clock
+        self.process=None
+        self.started=None
+        self.cutoff=None
+        self.attempts=0
+        self.observations=[]
+
+    def _record(self,outcome):
+        self.observations.append({"window_ms":[_ms(self.started-self.origin),_ms(self.clock()-self.origin)],
+                                  **outcome})
+
+    def poll(self):
+        """Check process progress without waiting for Wine or reading a live pipe."""
+        now=self.clock()
+        if self.process is not None:
+            # Completion has no trustworthy timestamp until observed. A
+            # result first seen beyond its deadline cannot certify a state.
+            if now>=self.cutoff:
+                self._stop_running("timeout")
+                return
+            status=self.process.poll()
+            if status is None:
+                return
+            outcome={"state":"command_failed"}
+            try:
+                self.guard()
+                if status==0:
+                    try:
+                        raw=os.read(self.process.stdout.fileno(),257)
+                    except OSError:
+                        outcome={"state":"invalid_receipt"}
+                    else:
+                        outcome,identity=_decode_native(raw,self.geometry)
+                        if identity is not None:
+                            if self.identity is not None and self.identity!=identity:
+                                outcome={"state":"context_unverified"}
+                            else:
+                                self.identity=identity
+                elif status==32:
+                    outcome={"state":"context_unverified"}
+            except (DesktopError,OSError,ValueError):
+                outcome={"state":"context_unverified"}
+            finally:
+                self.process.stdout.close()
+                self.process=None
+            self._record(outcome)
+            return
+        if self.attempts>=2 or self.deadline-now<220_000_000:
+            return
+        if self.observations and self.observations[-1]["state"] in {"context_unverified","geometry_unverified","unavailable"}:
+            return
+        if any(_chats(x) for x in self.observations):
+            return
+        self.guard()
+        self.started=self.clock()
+        if self.deadline-self.started<220_000_000:
+            return
+        self.cutoff=min(self.deadline,self.started+NATIVE_BUDGET_NS)
+        self.attempts+=1
+        proc=None
+        try:
+            proc=subprocess.Popen(NATIVE_COMMAND,stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+            self.process=proc
+            # Even if an unrelated descendant held a copy of stdout open,
+            # reading the finished helper's bounded receipt cannot block.
+            os.set_blocking(proc.stdout.fileno(),False)
+        except OSError:
+            if proc is not None:
+                self._stop_running("unavailable")
+            else:
+                self._record({"state":"unavailable"})
+
+    def _stop_running(self,reason):
+        proc=self.process
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+            # Reap only this read-only helper. Never leave a child doing
+            # work after yielding the desktop transaction to another action.
+            proc.wait()
+        finally:
+            proc.stdout.close()
+            self.process=None
+        self._record({"state":reason})
+
+    def close(self,reason):
+        self._stop_running(reason)
+
+
+def _chats(receipt):
+    return (receipt.get("selection")=="selected" or
+            receipt.get("native_heading") in {"uia_chats","msaa_chats"})
 
 
 def _area_images(image):
     w,h=image.size
     rail=int(min(w/7,68))
-    # Use only the fixed public header band, above any contact or chat row.
+    # The transcript or chat-list text is never sent to OCR.
     heading=image.crop((rail+8,22,min(w,rail+165),min(h,77))).convert("RGB")
     rail_rgb=image.crop((0,0,rail,h)).resize((24,48)).convert("RGB")
     body=image.crop((rail,min(h-1,103),w,h)).resize((48,48)).convert("RGB")
@@ -65,8 +204,8 @@ def _same(a,b):
     return a.size==b.size and ImageChops.difference(a,b).getbbox() is None
 
 
-def _heading(image,timeout):
-    rows=_ocr(image,(0,0,*image.size),psm=7,language="kor",seconds=timeout)
+def _heading(image,timeout,*,psm=7):
+    rows=_ocr(image,(0,0,*image.size),psm=psm,language="kor",seconds=timeout)
     for row in rows:
         label=_text(row).strip(" ▼▾▸▿▴-–").replace(" ","")
         if row and label in {"친구","채팅"} and min(w.confidence for w in row)>=60:
@@ -78,39 +217,55 @@ def rendered_baseline(reference):
     return _heading(_area_images(reference)[0],.38)
 
 
-def observe(control,guard,bounds,reference,initial_view,native_baseline,
+def observe(control,guard,geometry,bounds,reference,initial_view,native_baseline,
             dispatch_ns,returned_ns,request_ns,*,clock=time.monotonic_ns,sleep=time.sleep):
-    # Reserve the rest of the web timeout for normal verified readback.
     deadline=min(returned_ns+WINDOW_NS,request_ns+21*NSEC)
+    native_before,identity=native_baseline
+    native=_NativeLane(geometry,identity,dispatch_ns,deadline,guard,clock)
     trace={"dispatch_monotonic_ns":dispatch_ns,"x11_command_return_ms":_ms(returned_ns-dispatch_ns),
-           "native_baseline":native_baseline,"rendered_heading_baseline":initial_view,"samples":[]}
-    original=None
+           "native_baseline":native_before,"rendered_heading_baseline":initial_view,"samples":[]}
     try:
         original=_area_images(reference)
     except (ValueError,OSError):
-        pass
+        original=None
     previous=original
     prior_view=initial_view if initial_view in {"friends","chats"} else "unavailable"
-    first_native=first_heading=first_pixels=None
+    attempted_heading=0
+    generation_ms=None
+    first_heading=first_pixels=None
     next_sample=returned_ns
     stop="observation_budget"
-    for _ in range(11):
-        now=clock()
-        if next_sample>now:
-            sleep(min(next_sample-now,max(0,deadline-now))/NSEC)
-        now=clock()
-        if now>=deadline:
-            break
-        sample={"scheduled_ms":_ms(now-dispatch_ns)}
-        try:
+    try:
+        while clock()<deadline:
+            native.poll()
+            now=clock()
+            if now>=deadline:
+                break
+            if first_heading is not None and any(_chats(n) for n in native.observations):
+                stop="rendered_and_native_chats_observed"
+                break
+            if now<next_sample:
+                # Poll the other process independently while waiting for the
+                # next absolute half-second capture tick.
+                sleep(min(next_sample-now,deadline-now,50_000_000)/NSEC)
+                continue
+            tick=next_sample
+            next_sample=returned_ns+((now-returned_ns)//SAMPLE_NS+1)*SAMPLE_NS
             guard()
             capture_ns=clock()
             if capture_ns>=deadline:
                 break
-            png=control.screenshot_png(timeout=min(.45,(deadline-capture_ns)/NSEC))
-            captured=clock()
-            guard()
-            images=_area_images(_crop(png,bounds))
+            sample={"scheduled_ms":_ms(tick-dispatch_ns)}
+            try:
+                png=control.screenshot_png(timeout=min(.36,(deadline-capture_ns)/NSEC))
+                captured=clock()
+                guard()
+                images=_area_images(_crop(png,bounds))
+            except DesktopCommandError as exc:
+                guard()
+                sample["capture"]="timeout" if exc.kind=="timeout" else "unavailable"
+                trace["samples"].append(sample)
+                continue
             sample["capture_ms"]=[_ms(capture_ns-dispatch_ns),_ms(captured-dispatch_ns)]
             sample["capture"]="observed"
             if original is not None:
@@ -118,53 +273,43 @@ def observe(control,guard,bounds,reference,initial_view,native_baseline,
                     sample[key]=not _same(a,b)
                 if sample["heading_pixels_changed"] and first_pixels is None:
                     first_pixels=sample["capture_ms"]
-            if previous is not None and _same(images[0],previous[0]):
-                heading=prior_view
-                sample["heading_read"]="unchanged_public_heading_pixels"
-            elif clock()+90_000_000<deadline:
+            if previous is None or not _same(images[0],previous[0]):
+                generation_ms=sample["capture_ms"]
+                prior_view="unavailable"
+                attempted_heading=0
+            if prior_view=="unavailable" and attempted_heading<2:
                 ocr_start=clock()
-                heading=_heading(images[0],min(.38,(deadline-ocr_start)/NSEC))
-                sample["heading_read"]="scoped_ocr"
-                sample["heading_read_ms"]=[_ms(ocr_start-dispatch_ns),_ms(clock()-dispatch_ns)]
+                slice_ns=min(next_sample,deadline)-ocr_start-50_000_000
+                if slice_ns>=80_000_000:
+                    psm=(7,11)[attempted_heading]
+                    attempted_heading+=1
+                    prior_view=_heading(images[0],min(.23,slice_ns/NSEC),psm=psm)
+                    sample["heading_read"]="scoped_ocr"
+                    sample["heading_ocr_mode"]=psm
+                    sample["heading_read_ms"]=[_ms(ocr_start-dispatch_ns),_ms(clock()-dispatch_ns)]
+                else:
+                    sample["heading_read"]="capture_slot_budget"
             else:
-                heading="unavailable"
-                sample["heading_read"]="budget"
-            previous,prior_view=images,heading
-            sample["rendered_heading"]=heading
-            if heading=="chats" and initial_view!="chats" and first_heading is None:
-                first_heading=sample["capture_ms"]
-        except (DesktopError,ValueError,OSError):
-            # A window/geometry/authorization failure stops this diagnostic
-            # rather than using a screenshot from a different active window.
-            sample["capture"]="unverified"
+                sample["heading_read"]="unchanged_public_heading_pixels"
+            previous=images
+            sample["rendered_heading"]=prior_view
+            if prior_view=="chats" and initial_view!="chats" and first_heading is None:
+                # A later successful OCR may establish the heading in an
+                # earlier crop only when the full public crop is unchanged.
+                first_heading=generation_ms or sample["capture_ms"]
             trace["samples"].append(sample)
-            stop="capture_or_context_unverified"
-            break
-
-        native_start=clock()
-        if native_start+90_000_000<deadline:
-            sample["native"]=_command_observation(min(.95,(deadline-native_start)/NSEC))
-            sample["native_ms"]=[_ms(native_start-dispatch_ns),_ms(clock()-dispatch_ns)]
-            try:
-                guard()
-            except (DesktopError,ValueError,OSError):
-                sample["native"]={"state":"context_unverified"}
-                trace["samples"].append(sample)
-                stop="native_context_unverified"
-                break
-            if first_native is None and (sample["native"].get("selection")=="selected" or
-                    sample["native"].get("native_heading") in {"uia_chats","msaa_chats"}):
-                first_native=sample["native_ms"]
-        else:
-            sample["native"]={"state":"budget"}
-        trace["samples"].append(sample)
-        if first_heading is not None:
-            stop="rendered_chats_observed"
-            break
-        next_sample=max(next_sample+SAMPLE_NS,clock())
-    baseline_chats=(native_baseline.get("selection")=="selected" or
-                    native_baseline.get("native_heading") in {"uia_chats","msaa_chats"})
-    if initial_view=="chats" or baseline_chats:
+        if clock()<deadline:
+            native.poll()
+        guard()
+    except (DesktopError,ValueError,OSError):
+        stop="capture_or_context_unverified"
+    finally:
+        native.close("timeout" if clock()>=deadline else "cancelled")
+    trace["native_observations"]=native.observations
+    first_native=next((n["window_ms"] for n in native.observations if _chats(n)),None)
+    if stop=="capture_or_context_unverified":
+        result="context_unverified"
+    elif initial_view=="chats" or _chats(native_before):
         result="chats_evidence_preexisted"
     elif first_native is not None and first_heading is not None:
         result=("native_confirmation_precedes_capture" if first_native[1]<first_heading[0] else

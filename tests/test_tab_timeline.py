@@ -1,3 +1,5 @@
+import json
+import os
 from io import BytesIO
 from unittest import TestCase
 from unittest.mock import patch
@@ -27,6 +29,32 @@ class Desktop:
         return buf.getvalue()
 
 
+class Process:
+    def __init__(self,clock,finish_ns,raw):
+        self.clock,self.finish_ns=clock,finish_ns
+        self.killed=False
+        self.waited=False
+        read,write=os.pipe()
+        self.stdout=os.fdopen(read,"rb")
+        os.write(write,raw)
+        os.close(write)
+    def poll(self):
+        if self.killed:
+            return -9
+        return 0 if self.clock()>=self.finish_ns else None
+    def kill(self):
+        self.killed=True
+    def wait(self):
+        self.waited=True
+        return self.poll()
+
+
+def wire(*,uia=-1,msaa=-1,heading="unavailable",identity=(9,10),xy=(0,0)):
+    return json.dumps({"uia_selected":uia,"msaa_selected":msaa,"heading":heading,
+                       "bounds":[*xy,400,640],"client_bounds":[*xy,400,640],
+                       "identity":identity}).encode()
+
+
 class TabTimelineTests(TestCase):
     @staticmethod
     def images():
@@ -37,63 +65,124 @@ class TabTimelineTests(TestCase):
         ImageDraw.Draw(chat).rectangle((80,28,126,64),fill="black")
         return base,rail,chat
 
-    def observe(self,reference,frames,native,*,guard=lambda:None,heading=lambda *args:"chats",request=0):
+    def observe(self,reference,frames,schedules,*,guard=lambda:None,heading=None,request=0):
         clock=Clock()
         desktop=Desktop(clock,frames)
-        def provider(timeout):
-            clock.advance(min(timeout,.04))
-            return native(desktop.count)
-        with patch.object(t,"_command_observation",side_effect=provider),patch.object(t,"_heading",side_effect=heading):
-            result=t.observe(desktop,guard,(0,0,400,640),reference,"friends",
-                             {"selection":"not_selected"},0,clock(),request,clock=clock,sleep=clock.advance)
-        return desktop,result
+        proc=[]
+        planned=iter(schedules)
+        def create(*args,**kwargs):
+            interval,receipt=next(planned)
+            self.assertEqual(args[0],t.NATIVE_COMMAND)
+            p=Process(clock,clock()+interval,receipt)
+            proc.append(p)
+            return p
+        with (patch.object(t.subprocess,"Popen",side_effect=create),
+              patch.object(t,"_heading",side_effect=heading or (lambda *args,**kw:"chats"))):
+            result=t.observe(desktop,guard,(0,0,400,640),(0,0,400,640),reference,"friends",
+                             ({"selection":"not_selected"},(9,10)),0,clock(),request,
+                             clock=clock,sleep=clock.advance)
+        return desktop,result,proc
 
-    def test_separate_native_and_capture_intervals_show_render_lag(self):
-        # 목적/방법: 선택은 첫 샘플, 새 채팅 헤딩은 둘째 캡처에 보이게
-        # 만들어 네이티브/렌더 시간의 서로 다른 관측 구간을 검증한다.
+    def test_render_and_native_intervals_are_independent(self):
+        # 목적/방법: Wine 처리 완료 전에 반초 간격으로 두 장 이상
+        # 캡처하고, 이후 확인된 native 선택과 캡처 시각을 분리한다.
         base,rail,chat=self.images()
-        desk,r=self.observe(base,[rail,chat],lambda _i:{"selection":"selected"})
-        self.assertEqual(desk.count,2)
+        desk,r,p=self.observe(base,[rail,chat],[(1_850_000_000,wire(uia=1,heading="uia_chats"))])
+        self.assertGreaterEqual(desk.count,3)
         self.assertEqual(r["x11_command_return_ms"],100)
-        self.assertEqual(r["first_native_chats_ms"],[125,165])
         self.assertEqual(r["first_rendered_chats_capture_ms"],[600,625])
-        self.assertEqual(r["result"],"native_confirmation_precedes_capture")
+        self.assertEqual(r["first_native_chats_ms"][0],100)
+        self.assertGreaterEqual(r["first_native_chats_ms"][1],1950)
+        self.assertEqual(r["result"],"both_confirmed_observation_intervals_overlap")
         self.assertTrue(r["samples"][0]["rail_pixels_changed"])
-        self.assertEqual(r["samples"][0]["rendered_heading"],"friends")
-        self.assertEqual(r["stop"],"rendered_chats_observed")
+        self.assertEqual([f["capture_ms"][0] for f in r["samples"][:3]],[100,600,1100])
+        self.assertEqual(r["stop"],"rendered_and_native_chats_observed")
+        self.assertTrue(p[0].stdout.closed)
+        self.assertFalse(p[0].killed)
+        self.assertNotIn("identity",str(r))
 
-    def test_rail_change_and_unsupported_selection_do_not_verify_transition(self):
-        # 목적/방법: 좌측 레일만 달라지는 실패를 재현하고, 지원되지
-        # 않는 접근성 값과 5초 만료를 전환 성공으로 착각하지 않는다.
+    def test_native_timeout_does_not_shift_captures_and_children_are_reaped(self):
+        # 목적/방법: 접근성이 계속 응답하지 않아도 서버 캡처는
+        # 반초 간격이고 각 읽기 자식은 예산 만료 후 종료·회수된다.
         base,rail,_=self.images()
-        d,r=self.observe(base,[rail],lambda _i:{"state":"observed","selection":"unavailable"})
+        d,r,p=self.observe(base,[rail],[(9*t.NSEC,wire()),(9*t.NSEC,wire())])
         self.assertEqual(d.count,10)
         self.assertEqual(r["end_ms"],5100)
-        self.assertTrue(r["samples"][0]["rail_pixels_changed"])
+        self.assertEqual([f["capture_ms"][0] for f in r["samples"]],list(range(100,5100,500)))
+        self.assertEqual([x["state"] for x in r["native_observations"]],["timeout","timeout"])
+        self.assertTrue(all(x.killed and x.waited and x.stdout.closed for x in p))
         self.assertIsNone(r["first_native_chats_ms"])
         self.assertIsNone(r["first_rendered_chats_capture_ms"])
         self.assertEqual(r["result"],"transition_unconfirmed")
 
-    def test_native_receipt_distinguishes_unavailable_and_contradiction(self):
-        # 목적/방법: 침묵(-1)은 '선택 안 됨'이 아니며 서로 모순되는
-        # 제공자 값도 긍정 증거로 나오지 않도록 파싱한다.
-        for wire,expected in (
-                (b'{"uia_selected":-1,"msaa_selected":-1,"heading":"unavailable"}',"unavailable"),
-                (b'{"uia_selected":1,"msaa_selected":0,"heading":"unavailable"}',"ambiguous"),
-                (b'{"uia_selected":0,"msaa_selected":-1,"heading":"unavailable"}',"not_selected")):
-            with patch.object(t,"_run",return_value=wire) as run:
-                self.assertEqual(t._command_observation(.4)["selection"],expected)
-                self.assertEqual(run.call_args.args[2],"observe_chat_tab_state")
+    def test_changed_public_crop_gets_one_bounded_second_ocr_mode(self):
+        # 목적/방법: 한 글자도 못 읽은 첫 OCR 결과가 같은 화면에
+        # 영구 캐시되지 않도록, 동일 공개 영역에 두 번째 읽기를 검증한다.
+        base,_,chat=self.images()
+        modes=[]
+        def read(*_,psm):
+            modes.append(psm)
+            return "unavailable" if psm==7 else "chats"
+        _,r,_=self.observe(base,[chat],[(200_000_000,wire(uia=1))],heading=read)
+        self.assertEqual(modes,[7,11])
+        self.assertEqual(r["first_rendered_chats_capture_ms"],[100,125])
+        self.assertEqual(r["samples"][1]["heading_ocr_mode"],11)
+        self.assertEqual(r["samples"][1]["capture_ms"],[600,625])
 
-    def test_guard_loss_prevents_capture_and_late_request_skips_diagnostic(self):
-        # 목적/방법: 소유권이 사라진 뒤 화면을 찍거나 읽지 않고
-        # 요청 전체 예산이 이미 소진됐을 때 추가 프로브를 보내지 않는다.
+    def test_native_receipt_distinguishes_unavailable_contradiction_and_wrong_geometry(self):
+        # 목적/방법: 지원되지 않음과 제공자 모순을 선택으로 승격하지
+        # 않고, X11과 맞지 않는 Win32 영역은 결과에서 제거한다.
+        for raw,expected in ((wire(),"unavailable"),(wire(uia=1,msaa=0),"ambiguous"),
+                             (wire(uia=0),"not_selected")):
+            result,identity=t._decode_native(raw,(0,0,400,640))
+            self.assertEqual(result["selection"],expected)
+            self.assertEqual(identity,(9,10))
+        result,identity=t._decode_native(wire(uia=1,xy=(200,0)),(0,0,400,640))
+        self.assertEqual(result,{"state":"geometry_unverified"})
+        self.assertIsNone(identity)
+
+    def test_other_win32_identity_cannot_be_a_positive_sample(self):
+        # 목적/방법: 같은 크기·위치라도 확인된 네이티브 창이
+        # 달라지면 그 읽기를 채팅 전환 증거로 쓰지 않는다.
         base,_,_=self.images()
+        _,r,_=self.observe(base,[base],[(200_000_000,wire(uia=1,identity=(15,16)))])
+        self.assertEqual(r["native_observations"][0]["state"],"context_unverified")
+        self.assertIsNone(r["first_native_chats_ms"])
+
+    def test_guard_loss_immediately_cancels_live_native_and_skips_capture(self):
+        # 목적/방법: 최초 소유권 검사 후 실제 창이 바뀌면 대기
+        # 중인 읽기 자식을 먼저 정리하고 무관한 화면을 찍지 않는다.
+        base,_,_=self.images()
+        calls=[]
         def lost():
-            raise DesktopError("other window")
-        d,r=self.observe(base,[base],lambda _i:{"selection":"selected"},guard=lost)
+            calls.append(True)
+            if len(calls)>1:
+                raise DesktopError("other window")
+        d,r,p=self.observe(base,[base],[(9*t.NSEC,wire(uia=1))],guard=lost)
         self.assertEqual(d.count,0)
-        self.assertEqual(r["stop"],"capture_or_context_unverified")
-        d,r=self.observe(base,[base],lambda _i:{"selection":"selected"},request=-22*t.NSEC)
+        self.assertEqual(r["result"],"context_unverified")
+        self.assertTrue(p[0].killed and p[0].waited and p[0].stdout.closed)
+        self.assertEqual(r["native_observations"][0]["state"],"cancelled")
+
+    def test_completed_child_first_observed_after_its_deadline_is_not_proof(self):
+        # 목적/방법: 캡처가 처리 중인 사이 지나간 Wine 기한을
+        # 늦게 발견하더라도, 그 결과를 제시간에 확인한 것으로 기록하지 않는다.
+        clock=Clock()
+        with patch.object(t.subprocess,"Popen",side_effect=lambda *_a,**_k:
+                          Process(clock,clock()+2_800_000_000,wire(uia=1))):
+            lane=t._NativeLane((0,0,400,640),(9,10),0,5*t.NSEC,lambda:None,clock)
+            lane.poll()
+            proc=lane.process
+            clock.advance(2.9)
+            lane.poll()
+        self.assertTrue(proc.waited and proc.stdout.closed)
+        self.assertEqual(lane.observations,[{"window_ms":[100,3000],"state":"timeout"}])
+
+    def test_expired_overall_budget_starts_no_children_and_never_captures(self):
+        # 목적/방법: 웹 요청 전체 예산이 소진됐으면 추가 프로브나
+        # 스크린샷을 보내지 않고 기존 검증 결과 경로로 제어를 돌려준다.
+        base,_,_=self.images()
+        d,r,p=self.observe(base,[base],[],request=-22*t.NSEC)
         self.assertEqual(d.count,0)
         self.assertEqual(r["samples"],[])
+        self.assertEqual(p,[])

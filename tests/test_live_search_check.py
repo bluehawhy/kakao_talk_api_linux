@@ -82,7 +82,7 @@ class LiveSearchTests(TestCase):
         self.native_read=self.enterContext(patch.object(self.worker.hybrid,"_native_read_search_value",return_value="unavailable"))
         self.snap=self.enterContext(patch.object(checks.nav,"_observe"))
         self.enterContext(patch.object(checks.tab_timeline,"rendered_baseline",return_value="friends"))
-        self.enterContext(patch.object(checks.tab_timeline,"baseline",return_value={"state":"unavailable"}))
+        self.enterContext(patch.object(checks.tab_timeline,"baseline",return_value=({"state":"unavailable"},None)))
         self.timeline=self.enterContext(patch.object(checks.tab_timeline,"observe",return_value={"samples":[]}))
         self.current=[SHELL,GEO]
         for module in (checks,checks.nav):
@@ -166,7 +166,7 @@ class LiveSearchTests(TestCase):
         self.desktop.click_positioned.side_effect=lambda *,guard:(guard(),clicks.append("one"))
         def read(*args,**kwargs):
             self.assertEqual(clicks,["one"])
-            self.assertLessEqual(args[6],args[7])
+            self.assertLessEqual(args[7],args[8])
             return {"samples":[],"first_rendered_chats_capture_ms":[20,25]}
         self.timeline.side_effect=read
         r=self.post("tab")
