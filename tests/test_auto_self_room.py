@@ -393,3 +393,27 @@ class AutoSelfRoomTests(unittest.TestCase):
             with self.assertRaisesRegex(a.AutoSelfError,"self_chat_empty_search_unverified"):
                 server.wine_search_query(self.shell,self.frame,(205,160),self.NAME,Mock())
         run.assert_not_called()
+
+class HeldPointerTests(unittest.TestCase):
+    def test_native_xquerypointer_state_rejects_held_button_only_when_requested(self):
+        """목적/방법: X11 state mask를 직접 판독하는 번호 동작용 idle 옵션."""
+        from contextlib import nullcontext
+        from unittest.mock import Mock,patch
+        from app import auto_self_room as room
+        lib=Mock()
+        lib.XOpenDisplay.return_value=1
+        lib.XDefaultRootWindow.return_value=11
+        def query(connection,window,root,child,x,y,wx,wy,mask):
+            root._obj.value=11;child._obj.value=0
+            x._obj.value=34;y._obj.value=110
+            mask._obj.value=0x100
+            return 1
+        lib.XQueryPointer.side_effect=query
+        with patch.dict(room.os.environ,{"DISPLAY":":99"}), \
+             patch.object(room.ctypes,"CDLL",return_value=lib), \
+             patch.object(room,"desktop_transaction",return_value=nullcontext()):
+            self.assertEqual(room._pointer_path(),((34,110),(11,)))
+            with self.assertRaisesRegex(room.AutoSelfError,"pointer_button_held"):
+                room._pointer_path(require_idle=True)
+        self.assertEqual(lib.XUngrabServer.call_count,2)
+        self.assertEqual(lib.XCloseDisplay.call_count,2)

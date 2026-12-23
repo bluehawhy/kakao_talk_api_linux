@@ -113,3 +113,13 @@ test("legacy search controls remain inert and absence of live DOM does not bind 
   const legacy=scripts.find(s=>s.includes('getElementById("live-search-"+id)'));
   assert.doesNotThrow(()=>vm.runInNewContext(legacy,{document:{getElementById:()=>null}}));
 });
+test("input can be requested without any tree and preserves a definitely blocked draft",async()=>{
+  const f=fixture(()=>({state:"blocked",reason:"tab_set_focus_unsupported",action_attempted:false}));
+  f.session("viewer");
+  const field=f.el("uia-number-text"),button=f.el("uia-number-input");
+  field.value="synthetic";field.fire("input");
+  assert.equal(button.disabled,false);
+  await button.fire("click");
+  assert.equal(field.value,"synthetic");assert.match(f.el("uia-number-status").textContent,/E_NOTIMPL/);
+  assert.equal(f.requests.length,1);
+});

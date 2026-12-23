@@ -78,8 +78,13 @@ def _geometry(shell):
     return tuple(values)
 
 
-def _pointer_path():
-    """Follow the actual root->child pointer path, including WM decorations."""
+def _pointer_path(*, require_idle=False):
+    """Follow the actual root->child pointer path, including WM decorations.
+
+    An operator can still be holding a mouse button via another viewer. The
+    numbered mouse test must not move that pointer (which could drag a list).
+    """
+
     display=os.environ.get("DISPLAY","")
     if not _LOCAL_DISPLAY.fullmatch(display):
         raise AutoSelfError("self_chat_window_unverified")
@@ -121,6 +126,8 @@ def _pointer_path():
                 if not lib.XQueryPointer(connection,window,ctypes.byref(root),ctypes.byref(child),
                                          ctypes.byref(x),ctypes.byref(y),ctypes.byref(wx),ctypes.byref(wy),ctypes.byref(state)):
                     break
+                if require_idle and state.value&0x1f00:
+                    raise AutoSelfError("pointer_button_held")
                 if point not in (None,(x.value,y.value)):
                     break
                 point=(x.value,y.value)

@@ -36,6 +36,30 @@ class CurrentChatTests(TestCase):
             context.start()
             self.addCleanup(context.stop)
 
+    def test_developer_draft_only_uses_focused_native_composer_and_one_paste(self):
+        # No recovery, refocus or new send. Only a positively empty owned Edit.
+        empty=list(self.row);empty[10]=512
+        exact=list(self.row);exact[10]=1024|16384
+        self.h._snapshot_room.side_effect=[(self.data,empty,self.image),(self.data,exact,self.image)]
+        with patch("app.current_chat.paste_draft",side_effect=lambda *args,**kw:kw["before_dispatch"]()) as paste:
+            self.current.draft_focused("synthetic",self.auth,viewer="viewer",expected_focus=self.focus)
+        paste.assert_called_once()
+        self.assertEqual(self.h._native_composer_focus.call_count,3)
+        self.assertTrue(all(not c.kwargs.get("set_focus") for c in self.h._native_composer_focus.call_args_list))
+        self.assertTrue(all(c.kwargs["allow_render_recovery"] is False for c in self.h._snapshot_room.call_args_list))
+        self.h._click_composer.assert_not_called()
+        self.h.send.assert_not_called()
+
+    def test_developer_draft_focus_refusal_never_pastes_and_preserves_prior(self):
+        self.row[10]=512
+        prior=object();self.current._drafts[self.focus]=prior
+        self.h._native_composer_focus.side_effect=NamedChatError("hybrid_composer_unverified")
+        with patch("app.current_chat.paste_draft") as paste:
+            with self.assertRaisesRegex(NamedChatError,"input_composer_focus_unverified"):
+                self.current.draft_focused("synthetic",self.auth,viewer="viewer",expected_focus=self.focus)
+        paste.assert_not_called()
+        self.assertIs(self.current._drafts[self.focus],prior)
+
     def test_send_without_prior_web_draft_does_not_paste_or_replay(self):
         # 목적/방법: 네이티브 초안을 단독 전송하고 같은 요청 ID면 키를 다시 누르지 않는다.
         self.assertEqual(self.current.send("id", self.auth)["state"], "dispatched_unconfirmed")

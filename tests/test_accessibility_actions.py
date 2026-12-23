@@ -136,6 +136,77 @@ class ByNumberTests(unittest.TestCase):
         self.control.click_positioned.assert_not_called()
         self.move.assert_not_called()
 
+    def test_numbered_mouse_reobserves_one_transient_frame_without_replaying_move_or_click(self):
+        # 목적/방법: 실제 after_pointer 프레임 변화가 있어도 새로 안정된
+        # 정확한 행을 한번 더 조회할 뿐, 마우스 명령을 반복하지 않는다.
+        key=self.svc.issue(self.frame,"A")
+        self.inspect.side_effect=[self.frame,DesktopError("accessibility_frame_changed"),self.frame]
+        with patch.object(actions.time,"sleep") as delay:
+            result=self.call(key)
+        self.assertEqual(result["state"],"tab_verified")
+        self.assertTrue(result["action_attempted"])
+        self.assertEqual(self.inspect.call_count,3)
+        delay.assert_called_once_with(.15)
+        self.move.assert_called_once()
+        self.control.click_positioned.assert_called_once()
+
+    def test_retry_requires_exact_row_and_idle_pointer_and_never_accepts_persistent_repaint(self):
+        # 목적/방법: 둘째 읽기에서 다른 행/프레임이면 실제 클릭 없이
+        # 종료하며, 선택되지 않은 상태를 성공으로 판정하지 않는다.
+        from copy import deepcopy
+        changed=deepcopy(self.frame)
+        changed["rows"][0][2]+=1
+        for after,reason in ((changed,"snapshot_row_changed"),
+                             (DesktopError("accessibility_frame_changed"),"accessibility_frame_changed")):
+            with self.subTest(reason=reason),patch.object(actions.time,"sleep"):
+                self.inspect.side_effect=[self.frame,DesktopError("accessibility_frame_changed"),after]
+                result=self.call(self.svc.issue(self.frame,"A"))
+                self.assertEqual(result["reason"],reason)
+                self.assertFalse(result["action_attempted"])
+        self.assertEqual(self.move.call_count,2)
+        self.control.click_positioned.assert_not_called()
+
+    def test_held_mouse_button_blocks_motion_and_click(self):
+        # 목적/방법: 기존 다른 뷰어의 버튼 누름을 발견하면 drag/wheel
+        # 없이 즉시 중단한다. 포인터 위치를 맞춘다고 이동하지 않는다.
+        from app.auto_self_room import AutoSelfError
+        self.move.side_effect=lambda *args,observe,**kw:observe()
+        with patch.object(actions,"_pointer_path",side_effect=AutoSelfError("pointer_button_held")) as p, \
+             patch.object(actions,"_run") as dispatch:
+            result=self.call(self.svc.issue(self.frame,"A"))
+            p.assert_called_once_with(require_idle=True)
+            dispatch.assert_not_called()
+        self.assertEqual(result,actions._result("blocked","pointer_button_held"))
+        self.control.click_positioned.assert_not_called()
+
+    def test_keyboard_prekey_failure_is_logged_and_never_redirected_to_mouse(self):
+        self.press.return_value=("tab_set_focus_unsupported",None,10)
+        with patch("builtins.print") as log:
+            result=self.call(self.svc.issue(self.frame,"A"),mode="keyboard")
+        self.assertEqual(result,actions._result("blocked","tab_set_focus_unsupported"))
+        self.assertTrue(any("KAKAO_UIA_NUMBER_RESULT" in x.args and
+                            "tab_set_focus_unsupported" in x.args for x in log.call_args_list))
+        self.press.assert_called_once()
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
+    def test_keyboard_native_selected_flag_needs_actual_main_view(self):
+        self.press.return_value=("target_already_selected",None,10)
+        self.live._view.return_value="friends"
+        result=self.call(self.svc.issue(self.frame,"A"),mode="keyboard")
+        self.assertEqual(result,actions._result("blocked","tab_selection_unconfirmed"))
+        self.live._view.return_value="chats"
+        self.assertEqual(self.call(self.svc.issue(self.frame,"A"),mode="keyboard")["state"],"tab_already_selected")
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
+    def test_same_window_without_native_main_scope_is_not_reported_as_geometry_change(self):
+        key=self.svc.issue(self.frame,"A")
+        self.frame["name_scope"]="main_unverified"
+        self.assertEqual(self.call(key),actions._result("blocked","main_scope_unverified"))
+        self.move.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
     def test_input_only_never_sends_and_newline_blocked_before_focus(self):
         # 목적/방법: 입력 요청은 열린 방의 정확한 draft만 호출하고 개행·엔터·Send는 수행하지 않는다.
         current=Mock()
@@ -144,7 +215,7 @@ class ByNumberTests(unittest.TestCase):
         self.assertEqual(self.svc.input("예시\n텍스트","A",self.auth,current,self.live)["reason"],"invalid_input")
         current.focus.assert_not_called()
         self.assertEqual(self.svc.input("예시 텍스트","A",self.auth,current,self.live)["state"],"input_verified")
-        current.draft.assert_called_once_with("예시 텍스트",self.auth,viewer="A",expected_focus=focus)
+        current.draft_focused.assert_called_once_with("예시 텍스트",self.auth,viewer="A",expected_focus=focus)
         current.send.assert_not_called()
         self.assertEqual(self.svc.input("예시","A",self.auth,current,self.live)["reason"],"rate_limited")
 
@@ -156,11 +227,15 @@ class ByNumberTests(unittest.TestCase):
         self.live._view.return_value="unknown"
         self.assertEqual(self.svc.input("검색용","A",self.auth,current,self.live)["reason"],"search_focus_unverified")
         self.live._view.return_value="chats"
-        self.live._existing_search.return_value={"tab_ticket":"receipt"}
-        self.live.tabs={"receipt":"checked"}
+        self.live._snapshot.return_value=self.frame
+        self.live.clock.return_value=0
+        self.live.tabs={}
         self.live._query.return_value={"state":"query_verified"}
         self.assertEqual(self.svc.input("검색용","B",self.auth,current,self.live)["state"],"input_verified")
         self.assertTrue(self.live._query.call_args.kwargs["focused_only"])
+        self.assertIsInstance(self.live._query.call_args.args[0],actions.TabProof)
+        self.assertEqual(self.live.tabs,{})
+        self.live._existing_search.assert_not_called()
         self.live._tab.assert_not_called()
         current.draft.assert_not_called()
         current.send.assert_not_called()

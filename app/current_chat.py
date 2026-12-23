@@ -9,8 +9,8 @@ import time
 from app import window_maximize
 from app.closed_room_target import shell_identity
 from app.desktop_control import DesktopError, _run, desktop_transaction
-from app.hybrid_room import _crop, _rect, _same_pixels
-from app.internal_draft import DraftRejected, current_focus
+from app.hybrid_room import _crop, _rect, _same_pixels, _exact_ocr
+from app.internal_draft import DraftRejected, current_focus, paste_draft
 from app.internal_self_test import read_focused_draft
 from app.internal_room_target import RoomTargetError, open_registered_room
 from app.named_chat import NamedChatError
@@ -198,6 +198,69 @@ class CurrentChat:
                 self.hybrid.verify(focus, text, authorize=authorize, fallback=before, allow_native_focus=True)
                 self._drafts[focus] = NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
             return {"state": "draft_verified"}
+
+    def draft_focused(self,text,authorize,*,viewer,expected_focus):
+        """Developer input only: never move focus, resize, select or send."""
+        ChatSteps.valid_text(text)
+        with desktop_transaction(timeout=5):
+            focus=self.focus(authorize)
+            if focus!=expected_focus:
+                raise NamedChatError("strict_direct_room_changed")
+            h=self.hybrid
+            data,row,image=h._snapshot_room(focus,authorize,allow_render_recovery=False,native_timeout=4)
+            if row[10]&1024:
+                raise NamedChatError("hybrid_composer_not_empty")
+            if not row[10]&512 and not h._verify_empty_composer_anchor(focus,data,row,image,authorize):
+                raise NamedChatError("hybrid_composer_unverified")
+            def checked():
+                try:
+                    h._native_composer_focus(focus,data,row,authorize,native_timeout=3)
+                    now=_crop(h.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
+                    if not _same_pixels(image,now):
+                        raise NamedChatError("input_composer_focus_unverified")
+                    h._guard_composer_geometry(focus,data,authorize)
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    raise NamedChatError("input_composer_focus_unverified") from None
+            checked()
+            def reserve():
+                # Reprove same exact native composer immediately before the
+                # single paste. A rejected guard leaves prior draft intact.
+                checked()
+                self._drafts[focus]=None
+            untracked=object()
+            prior=self._drafts.get(focus,untracked)
+            try:
+                paste_draft(text,window_id=focus.window,expected_title=focus.title,before_dispatch=reserve)
+            except DraftRejected:
+                # A lease/focus rejection before key dispatch preserves the
+                # existing draft ledger; ambiguous key errors use another type.
+                if prior is untracked:
+                    self._drafts.pop(focus,None)
+                else:
+                    self._drafts[focus]=prior
+                raise NamedChatError("input_clipboard_unverified") from None
+            try:
+                after,edit,pixels=h._snapshot_room(focus,authorize,text,allow_render_recovery=False,native_timeout=4)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                raise NamedChatError("hybrid_draft_unverified") from None
+            if (tuple(after["bounds"])!=tuple(data["bounds"]) or
+                    tuple(after["native_geometry"])!=tuple(data["native_geometry"]) or
+                    tuple(edit[1:6])!=tuple(row[1:6])):
+                raise NamedChatError("hybrid_draft_unverified")
+            try:
+                h._native_composer_focus(focus,after,edit,authorize,native_timeout=3)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                raise NamedChatError("hybrid_draft_unverified") from None
+            if not edit[10]&16384:
+                # Do not override an authoritative empty/nonmatching value.
+                if edit[10]&1536 or not _exact_ocr(pixels,(0,0,*pixels.size),text):
+                    raise NamedChatError("hybrid_draft_unverified")
+            try:
+                h._guard_composer_geometry(focus,after,authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                raise NamedChatError("hybrid_draft_unverified") from None
+            self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
+            return {"state":"draft_verified"}
 
     def send(self, request_id, authorize, *, viewer=None, ticket_binding=None):
         """Dispatch once if the active native composer is proven nonempty.

@@ -121,7 +121,7 @@ def temporary_clipboard(payload: bytes):
                 process.wait()
 
 
-def paste_draft(text: str, *, window_id: int, expected_title: str) -> None:
+def paste_draft(text: str, *, window_id: int, expected_title: str, before_dispatch=None) -> None:
     """Paste once into the already focused composer; no Return, retry or send."""
     payload = text.encode("utf-8")
     if (not text.strip() or len(payload) > _MAX_BYTES or
@@ -133,9 +133,15 @@ def paste_draft(text: str, *, window_id: int, expected_title: str) -> None:
         before = current_focus()
         if before.window != window_id or before.title != expected_title:
             raise DraftRejected("wrong_window")
-        with temporary_clipboard(payload):
+        with temporary_clipboard(payload) as verify_payload:
             if current_focus() != before:
                 raise DraftRejected("focus_changed")
+            if before_dispatch is not None:
+                verify_payload()
+                before_dispatch()
+                verify_payload()
+                if current_focus() != before:
+                    raise DraftRejected("focus_changed")
             try:
                 _run("xdotool", "key", "--clearmodifiers", "ctrl+v", timeout=2)
                 # Wine can request the X selection after the key dispatch returns.

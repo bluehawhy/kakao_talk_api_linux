@@ -973,7 +973,7 @@ class LiveSearchCheck:
         initial_size=list(geo[2:])
         try:
             try:
-                edit=self._focus(before)
+                edit=self._owned_search_focus(before) if focused_only else self._focus(before)
             except LiveSearchError:
                 if focused_only:
                     raise LiveSearchError("search_focus_unverified") from None
@@ -1066,7 +1066,9 @@ class LiveSearchCheck:
 
             def focused():
                 frame=self._snapshot(shell,geo,authorize,query)
-                current=self._focus(frame,edit)
+                current=self._owned_search_focus(frame,edit) if focused_only else self._focus(frame,edit)
+                if focused_only and self._view(frame)!="chats":
+                    raise LiveSearchError("search_focus_unverified")
                 # Public title pixels from the confirmed Chats frame must
                 # remain unchanged. Capture only above the guarded Edit.
                 rail=int(nav._layout(before)[2])

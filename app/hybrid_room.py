@@ -1484,26 +1484,28 @@ class HybridRoom:
             _reject("hybrid_window_unverified")
         assert_unique_room(focus.title,focus)
 
-    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False,allow_rebind=False,allow_missing_composer=False):
+    def _snapshot_room(self,focus,authorize,expected_text=None,*,fallback=None,allow_equivalent=False,allow_rebind=False,allow_missing_composer=False,allow_render_recovery=True,native_timeout=16):
         self._guard_room(focus,authorize)
         geo=self.desktop.window_geometry(focus.window)
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
         g1=_geometry(shell)
         before=self.desktop.screenshot_png()
         args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
-        data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16),room=True),g1)
+        data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),room=True),g1)
         rect=data["bounds"]
         if _geometry(shell)!=g1:
             print("KAKAO_HYBRID composer_rejected window_geometry",flush=True)
             _reject("hybrid_window_unverified")
         data["native_geometry"]=g1
         if room_surface_state(_crop(before,rect))=="white_blank":
+            if not allow_render_recovery:
+                _reject("room_render_unconfirmed")
             evidence,_=recover_room(self,focus,authorize,evidence="white_blank")
             if evidence!="rendered" or _geometry(shell)!=g1:
                 _reject("room_render_unconfirmed")
             # The previous accessibility tree predates a geometry change.
             before=self.desktop.screenshot_png()
-            data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16),room=True),g1)
+            data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),room=True),g1)
             if _geometry(shell)!=g1 or data["bounds"]!=rect or room_surface_state(_crop(before,rect))!="rendered":
                 _reject("room_render_unconfirmed")
             data["native_geometry"]=g1
@@ -1527,7 +1529,7 @@ class HybridRoom:
         rows=edits(data,"message" if expected_text is not None else "room")
         probes=[data]
         if len(rows)!=1 and expected_text is not None:
-            ordinary=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16),room=True),g1)
+            ordinary=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=native_timeout),room=True),g1)
             if ordinary["bounds"]==rect:
                 probes.append(ordinary)
                 rows=edits(ordinary,"room_retry")
@@ -1639,7 +1641,7 @@ class HybridRoom:
             print("KAKAO_HYBRID composer_pointer_changed",reason,flush=True)
             _reject("hybrid_composer_unverified")
 
-    def _native_composer_focus(self,focus,data,row,authorize,*,set_focus=False):
+    def _native_composer_focus(self,focus,data,row,authorize,*,set_focus=False,native_timeout=8):
         # Only a fresh, owned UIA Edit can be handed to the native bridge.
         # Never focus a replayed geometry, a visual guess, or another HWND.
         if (data.get("prior_geometry") or row not in data.get("rows",()) or
@@ -1652,7 +1654,7 @@ class HybridRoom:
         mode="focus_room_composer" if set_focus else "check_room_composer_focus"
         self._guard_composer_geometry(focus,data,authorize)
         try:
-            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,focus.title,bounds,timeout=8)
+            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,focus.title,bounds,timeout=native_timeout)
         except DesktopCommandError as exc:
             outcome=("timeout" if exc.kind=="timeout" else
                      {32:"window",63:"bounds",64:"edit_missing",65:"set_failed",

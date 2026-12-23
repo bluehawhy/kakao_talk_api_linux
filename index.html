@@ -283,6 +283,7 @@
             <button id="uia-inspect-button" type="button" disabled>UIA 접근성 요소 비교</button>
           </div>
           <p class="ocr-summary">원본 Name에는 개인적인 채팅방 이름과 미리보기가 포함될 수 있어요. 최신 트리의 번호를 입력하면 동작 후보인지, 확인만 가능한지 알 수 있어요.</p>
+          <p id="uia-number-eligible" class="ocr-summary">UIA 트리를 먼저 조회하세요.</p>
           <div class="controls">
             <label>동작 (키보드용) · 접근성 번호 <input id="uia-number-keyboard" type="number" min="1" max="256" step="1" inputmode="numeric" aria-describedby="uia-number-keyboard-hint" disabled></label>
             <button id="uia-number-keyboard-click" type="button" disabled>클릭</button>
@@ -297,8 +298,7 @@
             <label>입력 <input id="uia-number-text" maxlength="512" autocomplete="off" disabled></label>
             <button id="uia-number-input" type="button" disabled>전송</button>
           </div>
-          <p class="ocr-summary">입력칸으로만 전달 · 카톡 메시지는 보내지 않아요.</p>
-          <p id="uia-number-eligible" class="ocr-summary">UIA 트리를 먼저 조회하세요.</p>
+          <p class="ocr-summary">UIA 트리 조회와 별개로 사용할 수 있어요. 현재 카카오톡 검색칸 또는 말풍선 입력칸에 포커스를 먼저 두세요. 카톡 메시지를 전송하거나 로그인하지 않아요.</p>
           <p id="uia-number-status" class="notice" role="status" aria-live="polite"></p>
         </section>
         <details class="card fold" id="diagnostics-details">
@@ -1360,7 +1360,19 @@
         element_owner_unverified:"현재 카카오톡 요소의 위치·소유권을 확인하지 못했어요.",
         element_scope_unverified:"현재 카카오톡 메인 화면을 확인하지 못했어요.",
         element_name_unavailable_in_diagnostics:"이 요소의 Name은 진단 화면에 표시하거나 동작에 사용할 수 없어요.",
-        element_action_unverified:"이 번호가 안전하게 동작할 대상인지 확인하지 못했어요."
+        element_action_unverified:"이 번호가 안전하게 동작할 대상인지 확인하지 못했어요.",
+        tab_set_focus_unsupported:"Windows 접근성에서 키보드 포커스 이동을 지원하지 않아요 (E_NOTIMPL).",
+        tab_keyboard_focusability_unverified:"이 탭이 키보드 포커스를 받을 수 있는지 확인하지 못했어요.",
+        tab_selection_unconfirmed:"탭 선택 상태가 바뀌었는지 확인하지 못했어요.",
+        pointer_button_held:"다른 조작에서 마우스 버튼이 눌려 이동·클릭을 막았어요.",
+        accessibility_frame_changed:"확인 중 화면이 달라져 동작을 중단했어요.",
+        window_changed:"확인 중 현재 창이 바뀌어 동작을 중단했어요.",
+        main_scope_unverified:"현재 화면이 카카오톡 메인 창인지 접근성에서 확인하지 못했어요.",
+        search_focus_unverified:"현재 채팅 검색 입력칸에 포커스가 있는지 확인하지 못했어요.",
+        clipboard_search_owner_unverified:"검색 입력칸의 소유권과 포커스를 함께 확인하지 못했어요.",
+        input_composer_focus_unverified:"현재 채팅의 메시지 입력칸에 포커스가 있는지 확인하지 못했어요.",
+        input_clipboard_unverified:"입력 직전에 포커스 또는 클립보드 확인에 실패했어요.",
+        pointer_owner_unverified:"마우스 위치가 현재 카카오톡 창에 속하는지 확인하지 못했어요."
       };
       const kindNames={friends_tab:"친구 탭",chats_tab:"채팅 탭",search_button:"검색 버튼",
         search_edit:"검색 입력칸",list_item:"목록 항목"};
@@ -1431,7 +1443,10 @@
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])
         window.addEventListener(event,invalidate);
       screenRefreshButton.addEventListener("click",reset);
-      for(const field of [...Object.values(ids),input])field.addEventListener("input",sync);
+      for(const field of [...Object.values(ids),input]){
+        field.addEventListener("input",sync);
+        field.addEventListener("change",sync);
+      }
       const perform=async mode=>{
         const inserting=mode==="input";
         if(!token||busy||(!inserting&&!ready(mode))||(inserting&&!input.value.trim()))return;
@@ -1450,6 +1465,7 @@
             {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
           if(attempt!==requestVersion||session!==token)return;
           const code=typeof result.state==="string"?result.state:"result_unconfirmed";
+          if(inserting && result.state==="blocked" && result.action_attempted===false)input.value=body.text;
           const reason=typeof result.reason==="string"?
             " · "+(Object.hasOwn(notes,result.reason)?notes[result.reason]+" ("+result.reason+")":result.reason):"";
           const dispatched=result.action_attempted===true?" · 동작 요청 1회":result.action_attempted===false?" · 동작 없음":" · 동작 여부 미확인";
@@ -1458,7 +1474,7 @@
         }catch(error){
           if(attempt!==requestVersion||session!==token)return;
           if(/expired|session/i.test(error.code||error.message)){expireSession();return;}
-          status.textContent="결과 확인 실패: "+(error.code||"result_unconfirmed")+" · 자동으로 재시도하지 않아요.";
+          status.textContent="결과 확인 실패: "+(Object.hasOwn(notes,error.code)?notes[error.code]+" ("+error.code+")":error.code||"result_unconfirmed")+" · 자동으로 재시도하지 않아요.";
         }finally{
           if(attempt===requestVersion){busy=false;sync();}
         }

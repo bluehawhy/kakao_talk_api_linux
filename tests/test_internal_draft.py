@@ -23,6 +23,21 @@ class InternalDraftTests(unittest.TestCase):
         selection.assert_called_once_with("달빛 한글 확인".encode())
         run.assert_called_once_with("xdotool", "key", "--clearmodifiers", "ctrl+v", timeout=2)
 
+    def test_focused_guard_rechecks_exact_clipboard_before_and_after(self):
+        events=[]
+        def check():
+            events.append("lease")
+            if len(events)==3:
+                raise draft.DraftRejected("utf8_clipboard_payload_unverified")
+        def guard(): events.append("focus")
+        with patch.object(draft,"current_focus",return_value=self.focus), \
+             patch.object(draft,"temporary_clipboard",return_value=nullcontext(check)), \
+             patch.object(draft,"_run") as run:
+            with self.assertRaises(draft.DraftRejected):
+                draft.paste_draft("synthetic",window_id=27,expected_title=self.focus.title,before_dispatch=guard)
+        self.assertEqual(events,["lease","focus","lease"])
+        run.assert_not_called()
+
     def test_changed_focus_or_pid_reuse_never_dispatches(self):
         # 목적: 같은 제목이어도 포커스 변경과 PID 재사용을 거부.
         # 방법: 두 번째 조회에서 창 또는 동일 PID의 시작 시각을 바꿈.

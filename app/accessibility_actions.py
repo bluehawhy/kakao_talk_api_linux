@@ -8,12 +8,14 @@ import time
 from dataclasses import dataclass
 from threading import Lock
 
+from PIL import ImageChops
+
 from app import accessibility_overlay as overlay, keyboard_focus, tab_keyboard
 from app.auto_self_room import _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
 from app.hybrid_room import _image
-from app.live_search_check import LiveSearchError
+from app.live_search_check import LiveSearchError, TabProof
 from app.named_chat import NamedChatError
 from app.ownership_probe import ClipRecovery
 
@@ -117,7 +119,24 @@ class Diagnostics:
     def _guard(proof,authorize):
         authorize()
         shell=proof.shell
-        if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=proof.geometry:
+        try:
+            measured=shell_identity(shell.id,focused=True)
+            geometry=_geometry(measured)
+        except DesktopError:
+            # Window/focus guards can fail because the operator changed
+            # windows, not due to wrong coordinates. Log IDs only, no title.
+            owner=[]
+            for key in ("getactivewindow","getwindowfocus"):
+                try:
+                    owner.append(int(_run("xdotool",key,timeout=.5)))
+                except (DesktopError,ValueError,OSError):
+                    owner.append(None)
+            print("KAKAO_UIA_NUMBER_WINDOW","owner_unverified","expected",shell.id,
+                  "observed_active_focus",owner,flush=True)
+            raise DesktopError("window_changed") from None
+        if measured!=shell or geometry!=proof.geometry:
+            print("KAKAO_UIA_NUMBER_WINDOW","geometry_or_identity_changed","expected",proof.geometry,
+                  "observed",geometry,"same_identity",measured==shell,flush=True)
             raise DesktopError("window_changed")
 
     def _observe(self,proof,idx,authorize,*,rail=False):
@@ -126,9 +145,15 @@ class Diagnostics:
         if rail:
             options["tab_target"]=idx
         frame=overlay.inspect(authorize,self.desktop,**options)
-        if (frame["name_scope"]!="signed_in_main" or frame["_native_shell"]!=proof.shell or
-                tuple(frame["_native_geometry"])!=proof.geometry or tuple(frame["bounds"])!=proof.bounds):
+        if (frame["_native_shell"]!=proof.shell or tuple(frame["_native_geometry"])!=proof.geometry or
+                tuple(frame["bounds"])!=proof.bounds):
+            print("KAKAO_UIA_NUMBER_WINDOW","snapshot_identity_or_bounds_changed",
+                  "expected",proof.geometry,proof.bounds,"observed",frame["_native_geometry"],frame["bounds"],
+                  "same_identity",frame["_native_shell"]==proof.shell,flush=True)
             raise DesktopError("window_changed")
+        if frame["name_scope"]!="signed_in_main":
+            print("KAKAO_UIA_NUMBER_WINDOW","main_scope_unverified",flush=True)
+            raise DesktopError("main_scope_unverified")
         return frame
 
     def _resolve(self,proof,idx,authorize,*,rail=False):
@@ -142,59 +167,107 @@ class Diagnostics:
             raise DesktopError("ambiguous_target")
         return frame
 
+    @staticmethod
+    def _log_target_frame(stage,frame,idx):
+        row=next(r for r in frame["rows"] if r[0]==idx)
+        print("KAKAO_UIA_NUMBER_OBSERVED",stage,"xid",frame["_native_shell"].id,
+              "bounds",frame["bounds"],"relative_rect",row[1:5],"role",row[5],
+              "visible",bool(row[6]),"ownership_flags",row[10],flush=True)
+
+    @staticmethod
+    def _log_pointer_reflow(before,after):
+        # Pixel-delta rectangle and aggregate list geometry only. A changed
+        # body can indicate a repaint/reflow, but is not proof of a wheel event.
+        first,second=_image(before),_image(after)
+        delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
+        def list_geometry(frame):
+            return sorted(tuple(r[1:6]) for r in frame["rows"] if r[5] in {50007,50029})
+        initial,current=list_geometry(before),list_geometry(after)
+        print("KAKAO_UIA_NUMBER_POINTER","pre_post_motion","delta",delta,
+              "list_rows_before_after",len(initial),len(current),
+              "same_list_geometry",initial==current,flush=True)
+
     def activate(self,mode,idx,token,authorization,authorize,live):
         attempted=False
+        stage="request"
+        started=time.monotonic()
+        def done(state,reason=None,attempted=False):
+            # Fixed outcomes, transport stage and numeric geometry only.
+            # This covers pre-key refusals formerly absent from the logs.
+            print("KAKAO_UIA_NUMBER_RESULT",mode,idx,stage,state,reason or "none",
+                  "attempted",attempted,"elapsed_ms",int((time.monotonic()-started)*1000),flush=True)
+            return _result(state,reason,attempted)
         with desktop_transaction(timeout=2):
             authorize()
             proof=self._consume(token,authorization)
             if proof is None:
-                return _result("blocked","snapshot_expired")
+                return done("blocked","snapshot_expired")
             if idx not in proof.rows:
                 known=proof.inspected.get(idx)
                 if known is None:
-                    return _result("blocked","row_not_actionable")
+                    return done("blocked","row_not_actionable")
                 # No cursor move, focus, click, selection, or typing for this
                 # branch. A row that changed or gained eligibility is stale;
                 # a fresh request must not silently switch to activating it.
                 try:
                     frame=self._observe(proof,idx,authorize)
                     if not any(row[0]==idx for row in frame["rows"]):
-                        return _result("blocked","snapshot_row_changed")
+                        return done("blocked","snapshot_row_changed")
                     reason=dict(number_notes(frame)).get(idx)
                     if (reason!=known[1] or _fingerprint(frame,idx,None)!=known[0]):
-                        return _result("blocked","snapshot_row_changed")
-                    return _result("blocked",reason)
+                        return done("blocked","snapshot_row_changed")
+                    return done("blocked",reason)
                 except (DesktopError,ValueError,OSError) as exc:
                     reason=str(exc)
-                    if reason not in {"window_changed","accessibility_frame_changed",
+                    if reason not in {"window_changed","main_scope_unverified","accessibility_frame_changed",
                                       "accessibility_geometry_mismatch","accessibility_window_changed"}:
                         reason="action_result_unavailable"
-                    return _result("blocked",reason)
+                    return done("blocked",reason)
             kind,(rx,ry,w,h,role),*_=proof.rows[idx]
             x,y,*_=proof.bounds
             rect=(x+rx,y+ry,x+rx+w,y+ry+h)
             point=(rect[0]+w//2,rect[1]+h//2)
             guard=lambda:self._guard(proof,authorize)
             rail=mode=="mouse" and kind in _TAB
+            print("KAKAO_UIA_NUMBER_TARGET",mode,idx,kind,"xid",proof.shell.id,
+                  "client",proof.geometry,"uia_bounds",proof.bounds,"rect",rect,"point",point,flush=True)
             stage="before_pointer" if mode=="mouse" else "before_keyboard"
             try:
                 frame=self._resolve(proof,idx,authorize,rail=rail)
+                self._log_target_frame(stage,frame,idx)
                 if mode=="keyboard":
                     focus=keyboard_focus.raw_x11_focus(proof.shell.id)
+                    print("KAKAO_UIA_NUMBER_KEYBOARD","x11_focus_verified","xid",focus,flush=True)
                     def ready():
                         guard()
-                        if keyboard_focus.raw_x11_focus(proof.shell.id)!=focus:
+                        current_focus=keyboard_focus.raw_x11_focus(proof.shell.id)
+                        if current_focus!=focus:
+                            print("KAKAO_UIA_NUMBER_KEYBOARD","x11_focus_changed","observed",current_focus,flush=True)
                             raise DesktopError("keyboard_focus_changed")
+                        print("KAKAO_UIA_NUMBER_KEYBOARD","x11_focus_rechecked",flush=True)
                     ready()
                     if kind in _TAB:
+                        stage="keyboard_native"
                         outcome,ack,_=tab_keyboard.press(_TAB[kind],proof.geometry,ready,
                                                          time.monotonic_ns()+6_000_000_000,
                                                          expected_rect=rect)
+                        hresult={"tab_set_focus_unsupported":"0x80004001","tab_set_focus_access_denied":"0x80070005"}.get(outcome)
+                        print("KAKAO_UIA_NUMBER_KEYBOARD",outcome,"ack",ack is not None,
+                              "focus_hresult",hresult or "not_reported",flush=True)
                         attempted=ack is not None and outcome!="prekey_focus_changed"
                         if outcome=="target_already_selected":
-                            return _result("tab_already_selected")
+                            stage="verify_already_selected"
+                            try:
+                                after=live._snapshot(proof.shell,proof.geometry,authorize,native_timeout=3)
+                                observed=live._view(after)
+                                print("KAKAO_UIA_NUMBER_KEYBOARD","post_view",observed,flush=True)
+                                if observed==_TAB[kind]:
+                                    return done("tab_already_selected")
+                            except (DesktopError,ValueError,OSError):
+                                pass
+                            return done("blocked","tab_selection_unconfirmed")
                         if outcome!="space_sent":
-                            return _result("unconfirmed" if attempted else "blocked",outcome,attempted)
+                            return done("unconfirmed" if attempted else "blocked",outcome,attempted)
                     else:
                         ready()
                         attempted=True
@@ -204,20 +277,59 @@ class Diagnostics:
                                  b"invoke_unavailable",b"selection_unavailable",b"focus_unavailable"}
                         raw=raw.strip()
                         if raw in allowed:
-                            return _result("blocked",raw.decode("ascii"))
+                            return done("blocked",raw.decode("ascii"))
                         if raw==b"selection_verified":
-                            return _result("selection_verified",attempted=True)
+                            return done("selection_verified",attempted=True)
                         if raw==b"focus_verified":
-                            return _result("focus_verified",attempted=True)
+                            return done("focus_verified",attempted=True)
                         if raw!=b"accessibility_activated":
-                            return _result("unconfirmed","keyboard_result_unconfirmed",True)
+                            return done("unconfirmed","keyboard_result_unconfirmed",True)
                 else:
                     xid=proof.shell.id
-                    moved=settle_pointer(point,xid,move=_run,observe=_pointer_path)
+                    before_motion=frame
+                    stage="settle_pointer"
+                    last_observation=None
+                    def observe_idle():
+                        nonlocal last_observation
+                        observed,path=_pointer_path(require_idle=True)
+                        current=(observed,path)
+                        if current!=last_observation:
+                            print("KAKAO_UIA_NUMBER_POINTER","observed",observed,
+                                  "x11_hit",path[-1] if path else None,"target_in_path",xid in path,
+                                  "buttons_idle",True,flush=True)
+                            last_observation=current
+                        return current
+                    def observed_move(*args,**kwargs):
+                        # Only idle pointer motion, never a wheel, drag, or click.
+                        guard()
+                        observe_idle()
+                        _run(*args,**kwargs)
+                    moved=settle_pointer(point,xid,move=observed_move,observe=observe_idle)
+                    print("KAKAO_UIA_NUMBER_POINTER","settled",moved or "verified",flush=True)
                     if moved=="owner":
                         ClipRecovery().attempt(xid,point,guard)
+                    if confirm_pointer(point,xid,observe=observe_idle) is not None:
+                        raise DesktopError("pointer_owner_unverified")
                     stage="after_pointer"
-                    frame=self._resolve(proof,idx,authorize,rail=rail)
+                    try:
+                        frame=self._resolve(proof,idx,authorize,rail=rail)
+                    except DesktopError as exc:
+                        # A real max-size Friends list repaint interrupted
+                        # an observation after pointer movement. Permit one
+                        # fresh read-only observation after it settles, not
+                        # another move or a click into a changing frame.
+                        if not rail or str(exc)!="accessibility_frame_changed" or time.monotonic()-started>=12:
+                            raise
+                        stage="after_pointer_reobserve"
+                        print("KAKAO_UIA_NUMBER_FRAME","bounded_read_only_reobserve",flush=True)
+                        time.sleep(.15)
+                        guard()
+                        if confirm_pointer(point,xid,observe=observe_idle) is not None:
+                            raise DesktopError("pointer_owner_unverified")
+                        frame=self._resolve(proof,idx,authorize,rail=rail)
+                        print("KAKAO_UIA_NUMBER_FRAME","fresh_target_verified",flush=True)
+                    self._log_target_frame(stage,frame,idx)
+                    self._log_pointer_reflow(before_motion,frame)
                     image=_image(frame)
                     def final():
                         nonlocal attempted,stage
@@ -229,31 +341,37 @@ class Diagnostics:
                         if not same:
                             raise DesktopError("snapshot_frame_changed")
                         guard()
-                        if confirm_pointer(point,xid,observe=_pointer_path) is not None:
+                        if confirm_pointer(point,xid,observe=observe_idle) is not None:
                             raise DesktopError("pointer_owner_unverified")
                         attempted=True
+                        print("KAKAO_UIA_NUMBER_POINTER","click_authorized","point",point,flush=True)
                     # One intentional single click (no heuristic double click,
                     # no alternative keyboard action after an uncertain dispatch).
                     self.desktop.click_positioned(guard=final)
+                    print("KAKAO_UIA_NUMBER_POINTER","single_click_returned",flush=True)
 
+                stage="readback"
                 if kind in _TAB or kind in {"search_button","search_edit"}:
                     # Read back the public heading/caret once; never click again.
                     try:
                         after=live._snapshot(proof.shell,proof.geometry,authorize,native_timeout=3)
-                        if kind in _TAB and live._view(after)==_TAB[kind]:
-                            return _result("tab_verified",attempted=True)
+                        if kind in _TAB:
+                            observed=live._view(after)
+                            print("KAKAO_UIA_NUMBER_READBACK","view",observed,"expected",_TAB[kind],flush=True)
+                            if observed==_TAB[kind]:
+                                return done("tab_verified",attempted=True)
                         if kind in {"search_button","search_edit"} and live._owned_search_focus(after):
-                            return _result("focus_verified",attempted=True)
+                            return done("focus_verified",attempted=True)
                     except (DesktopError,ValueError,OSError):
                         pass
-                return _result("dispatched","result_unconfirmed",True)
+                return done("dispatched","result_unconfirmed",True)
             except (DesktopError,ValueError,OSError) as exc:
-                codes={"window_changed","snapshot_row_changed","ambiguous_target","keyboard_focus_changed",
-                       "snapshot_frame_changed","pointer_owner_unverified","accessibility_frame_changed",
+                codes={"window_changed","main_scope_unverified","snapshot_row_changed","ambiguous_target","keyboard_focus_changed",
+                       "snapshot_frame_changed","pointer_owner_unverified","pointer_button_held","x11_keyboard_focus_unverified","accessibility_frame_changed",
                        "accessibility_geometry_mismatch","accessibility_window_changed"}
                 reason=str(exc) if str(exc) in codes else "action_result_unavailable"
                 print("KAKAO_UIA_NUMBER_BLOCKED",mode,stage,reason,flush=True)
-                return _result("unconfirmed" if attempted else "blocked",reason,attempted)
+                return done("unconfirmed" if attempted else "blocked",reason,attempted)
 
     def input(self,text,authorization,authorize,current,live):
         # Even a client-supplied newline can't become Return/Send.
@@ -271,12 +389,12 @@ class Diagnostics:
             else:
                 try:
                     # Existing exact room/composer proof, never opens a room or sends.
-                    current.draft(text,authorize,viewer=authorization,expected_focus=focus)
+                    current.draft_focused(text,authorize,viewer=authorization,expected_focus=focus)
                     return _result("input_verified",attempted=True)
                 except (NamedChatError,DesktopError,ValueError,OSError) as exc:
                     code=getattr(exc,"code","")
                     if code in {"hybrid_composer_not_empty","hybrid_composer_unverified","strict_direct_room_changed",
-                                "not_a_chat_window","room_render_unconfirmed"}:
+                                "not_a_chat_window","room_render_unconfirmed","input_composer_focus_unverified","input_clipboard_unverified"}:
                         return _result("blocked",code)
                     return _result("unconfirmed","input_result_unconfirmed",True)
 
@@ -289,11 +407,11 @@ class Diagnostics:
                 frame=live._snapshot(shell,geometry,authorize,native_timeout=4)
                 if live._view(frame)!="chats" or not live._owned_search_focus(frame):
                     return _result("blocked","search_focus_unverified")
-                existing=live._existing_search(_session(authorization),shell,geometry,frame,authorize)
-                if not existing:
+                # Private per-request proof, never put into the public tab
+                # ticket cache. _query re-observes the owned caret before each key.
+                if frame.get("_native_shell")!=shell or tuple(frame.get("_native_geometry",()))!=geometry:
                     return _result("blocked","search_focus_unverified")
-                key=existing["tab_ticket"]
-                book=live.tabs.pop(key)
+                book=TabProof(_session(authorization),shell,geometry,live.clock()+30)
                 outcome=live._query(book,text,secrets.token_urlsafe(16),authorize,started=started,focused_only=True)
                 if outcome["state"] in {"query_already_exact","query_verified"}:
                     return _result("input_verified",attempted=outcome["state"]=="query_verified")
