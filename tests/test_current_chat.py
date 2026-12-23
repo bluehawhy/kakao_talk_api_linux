@@ -136,6 +136,8 @@ class CurrentChatTests(TestCase):
         from app import current_chat as m
         for receipt,expected in (
             (b"one_to_one uia_type\n",("one_to_one","uia_type")),
+            (b"one_to_one msaa_type\r\nroom_kind_meta 8 2 3 0 1 1\r\n",("one_to_one","msaa_type")),
+            (b"one_to_one msaa_type\nroom_kind_meta extra data\n",("unknown",None)),
             (b"group uia_type\n",("group","uia_type")),
             (b"group uia_member_count\n",("group","uia_member_count")),
             (b"self uia_type\n",("self","uia_type")),
@@ -146,6 +148,27 @@ class CurrentChatTests(TestCase):
                 self.assertEqual(_read_room_kind(self.focus),expected)
                 run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
                     "inspect_room_kind",self.focus.title,timeout=3)
+
+    def test_strict_current_send_cannot_fall_back_to_untracked_native_input(self):
+        # Exact room is still insufficient if the viewer's exact staged draft
+        # is missing. No presumed Return is allowed by the strict route.
+        self.read_kind.return_value=("one_to_one","uia_type")
+        with self.assertRaisesRegex(NamedChatError,"strict_direct_draft_unverified"):
+            self.current.send("id",self.auth,viewer="fixture",
+                              ticket_binding=(self.focus,b"digest","fingerprint"))
+        self.h.desktop.press.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_strict_current_send_checks_expected_window_before_render_or_dispatch(self):
+        from dataclasses import replace
+        other=replace(self.focus,window=99,keyboard_window=99)
+        with self.assertRaisesRegex(NamedChatError,"strict_direct_room_changed"):
+            self.current.send("id",self.auth,viewer="fixture",
+                              ticket_binding=(other,b"digest","fingerprint"))
+        self.room_render.assert_not_called()
+        self.h.desktop.press.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
 
     def test_painted_window_is_not_resized_before_send(self):
         # 목적/방법: 이미 그려진 채팅창에서는 크기를 바꾸지 않고 기존 전송 검증을 사용한다.

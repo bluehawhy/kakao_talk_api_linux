@@ -2150,6 +2150,39 @@ static unsigned room_member_count(BSTR value) {
     return 0;
 }
 
+static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,bool &supported) {
+    const POINT point{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
+    if(!c.guard() || !native_owned_point(c,point)) return RoomKind::unknown;
+    IAccessible *raw=nullptr;
+    VARIANT child,role,state;
+    VariantInit(&child); VariantInit(&role); VariantInit(&state);
+    const HRESULT result=AccessibleObjectFromPoint(point,&raw,&child);
+    Ptr<IAccessible> accessible(raw);
+    LONG x=0,y=0,w=0,h=0;
+    HWND hwnd=nullptr;
+    BSTR name_raw=nullptr,description_raw=nullptr;
+    if(SUCCEEDED(result) && accessible &&
+       (!SUCCEEDED(WindowFromAccessibleObject(accessible.get(),&hwnd)) || room_owns_hwnd(c,hwnd)) &&
+       SUCCEEDED(accessible->accLocation(&x,&y,&w,&h,child)) && w>=5 && h>=5 &&
+       x>=rect.left-3 && y>=rect.top-3 && x+w<=rect.right+3 && y+h<=rect.bottom+3 &&
+       x<=point.x && point.x<x+w && y<=point.y && point.y<y+h &&
+       SUCCEEDED(accessible->get_accRole(child,&role)) && V_VT(&role)==VT_I4 &&
+       (V_I4(&role)==ROLE_SYSTEM_STATICTEXT || V_I4(&role)==ROLE_SYSTEM_TEXT) &&
+       SUCCEEDED(accessible->get_accState(child,&state)) && V_VT(&state)==VT_I4 &&
+       !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|
+                      STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE)) &&
+       SUCCEEDED(accessible->get_accName(child,&name_raw)) && same(name_raw,c.title) &&
+       c.guard() && native_owned_point(c,point)) {
+        if(SUCCEEDED(accessible->get_accDescription(child,&description_raw)) &&
+           description_raw && SysStringLen(description_raw)>0) supported=true;
+    }
+    String name(name_raw),description(description_raw);
+    VariantClear(&state); VariantClear(&role); VariantClear(&child);
+    if(!supported || same(description.get(),c.title) || !c.guard() || !native_owned_point(c,point))
+        return RoomKind::unknown;
+    return semantic_room_type(description.get());
+}
+
 static int inspect_room_kind(const Client &c) {
     // Only read metadata controls that are visible in the already-proven
     // foreground room header. Never inspect chat-history items or click.
@@ -2160,48 +2193,62 @@ static int inspect_room_kind(const Client &c) {
     if(total<0) { puts("unknown"); return 0; }
     const LONG band=height/6<105?height/6:105;
     RoomKind type=RoomKind::unknown;
-    bool conflict=false;
+    bool conflict=false,has_uia_type=false;
     unsigned members=0;
+    int header_candidates=0,uia_visible_count=0,uia_visibility_unavailable=0;
+    int uia_help_count=0,msaa_attempted=0,msaa_description_count=0;
+    const auto type_evidence=[&](RoomKind candidate,bool from_uia) {
+        if(candidate==RoomKind::unknown) return;
+        if(type!=RoomKind::unknown && type!=candidate) conflict=true;
+        type=candidate;
+        if(from_uia) has_uia_type=true;
+    };
     for(int i=0;i<total;i++) {
         auto e=at(controls.get(),i);
         RECT r{};
         CONTROLTYPEID role=0;
-        if(!e || FAILED(e->get_CurrentControlType(&role)) ||
-           (role!=UIA_ButtonControlTypeId && role!=UIA_TextControlTypeId &&
-            role!=UIA_HeaderControlTypeId && role!=UIA_HeaderItemControlTypeId) ||
-           FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) ||
            r.top<c.bounds.top+8 || r.bottom>c.bounds.top+band ||
            r.left<c.bounds.left || r.right>c.bounds.right ||
            r.right-r.left<5 || r.right-r.left>width*3/4 ||
-           r.bottom-r.top<5 || r.bottom-r.top>42) continue;
-        // Wine 11.8's convenience visibility/HelpText getters may be
-        // unavailable. Only an explicit visible property is positive proof.
+           r.bottom-r.top<5 || r.bottom-r.top>42 ||
+           FAILED(e->get_CurrentControlType(&role)) ||
+           (role!=UIA_ButtonControlTypeId && role!=UIA_TextControlTypeId &&
+            role!=UIA_HeaderControlTypeId && role!=UIA_HeaderItemControlTypeId)) continue;
+        ++header_candidates;
         bool visibility_unknown=false;
-        if(!owned_public_header_visible(c,e.get(),r,visibility_unknown)) continue;
+        const bool uia_visible=owned_public_header_visible(c,e.get(),r,visibility_unknown);
+        if(visibility_unknown) ++uia_visibility_unavailable;
         BSTR raw_name=nullptr;
         e->get_CurrentName(&raw_name);
         String name(raw_name);
+        const bool title_match=same(name.get(),c.title);
+        // When UIA cannot export HelpText, an actual native title control can
+        // independently describe its room kind through an explicit MSAA value.
+        if(title_match && role!=UIA_ButtonControlTypeId && msaa_attempted<3) {
+            ++msaa_attempted;
+            bool supported=false;
+            type_evidence(msaa_exact_room_header_kind(c,r,supported),false);
+            if(supported) ++msaa_description_count;
+        }
+        if(!uia_visible) continue;
+        ++uia_visible_count;
         VARIANT help_value; VariantInit(&help_value);
         String help;
         if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_HelpTextPropertyId,TRUE,&help_value)) &&
            V_VT(&help_value)==VT_BSTR && V_BSTR(&help_value))
             help.reset(SysAllocStringLen(V_BSTR(&help_value),SysStringLen(V_BSTR(&help_value))));
         VariantClear(&help_value);
-        // The user can give a room any string, including our type labels.
-        // Accept an independent HelpText hint, or a semantic Name on a
-        // true header. An action button caption "1:1 Chat" can be an option
-        // inside a group; it is not itself evidence that this is a 1:1 room.
-        if(same(name.get(),c.title)) continue;
-        const RoomKind from_help=semantic_room_type(help.get());
-        const RoomKind from_name=(role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId)?
-            semantic_room_type(name.get()):RoomKind::unknown;
-        for(RoomKind candidate:{from_help,from_name}) {
-            if(candidate==RoomKind::unknown) continue;
-            if(type!=RoomKind::unknown && type!=candidate) conflict=true;
-            type=candidate;
-        }
+        if(help && SysStringLen(help.get())) ++uia_help_count;
+        // A user-supplied room title can mimic a type label; the title
+        // itself never proves a type. Independent metadata on its native
+        // header can, unless it merely repeats the user-supplied name.
+        if(!same(help.get(),c.title) && (!title_match || role!=UIA_ButtonControlTypeId))
+            type_evidence(semantic_room_type(help.get()),true);
+        if(!title_match && (role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId))
+            type_evidence(semantic_room_type(name.get()),true);
         const unsigned count_help=room_member_count(help.get());
-        const unsigned count_name=role==UIA_ButtonControlTypeId?room_member_count(name.get()):0;
+        const unsigned count_name=role==UIA_ButtonControlTypeId && !title_match?room_member_count(name.get()):0;
         for(unsigned n:{count_help,count_name}) {
             if(!n) continue;
             if(members && members!=n) conflict=true;
@@ -2211,11 +2258,13 @@ static int inspect_room_kind(const Client &c) {
     if(!c.guard()) return 32;
     if(conflict || (members>=3 && (type==RoomKind::direct || type==RoomKind::self)))
         puts("unknown");
-    else if(type==RoomKind::direct) puts("one_to_one uia_type");
-    else if(type==RoomKind::self) puts("self uia_type");
-    else if(type==RoomKind::group) puts("group uia_type");
+    else if(type==RoomKind::direct) puts(has_uia_type?"one_to_one uia_type":"one_to_one msaa_type");
+    else if(type==RoomKind::self) puts(has_uia_type?"self uia_type":"self msaa_type");
+    else if(type==RoomKind::group) puts(has_uia_type?"group uia_type":"group msaa_type");
     else if(members>=3) puts("group uia_member_count");
     else puts("unknown");  // Two participants or no badge is not proof of 1:1.
+    std::printf("room_kind_meta %d %d %d %d %d %d\n",header_candidates,uia_visible_count,
+                uia_visibility_unavailable,uia_help_count,msaa_attempted,msaa_description_count);
     return 0;
 }
 
@@ -3332,6 +3381,85 @@ static int inspect_chat_tree(const Client &c,bool flat) {
     return 0;
 }
 
+// Read-only bottom proof. Unsupported/defaulted UIA properties are never
+// evidence that the history is at its newest position.
+static bool explicit_double(IUIAutomationElement *e,PROPERTYID id,double &result) {
+    VARIANT v; VariantInit(&v);
+    const bool ok=SUCCEEDED(e->GetCurrentPropertyValueEx(id,TRUE,&v)) && V_VT(&v)==VT_R8;
+    if(ok) result=V_R8(&v);
+    VariantClear(&v);
+    return ok;
+}
+
+static int probe_history_bottom(const Client &c,const wchar_t *encoded) {
+    const auto report=[](const char *status) { std::printf("history_bottom %s\n",status); return 0; };
+    RECT room{}, viewport{};
+    long role=0, composer_top=0;
+    wchar_t extra=0;
+    if(!encoded || wcslen(encoded)>224 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld,%ld%lc",
+          &room.left,&room.top,&room.right,&room.bottom,
+          &viewport.left,&viewport.top,&viewport.right,&viewport.bottom,&role,&composer_top,&extra)!=10 ||
+       !EqualRect(&c.bounds,&room) || !c.guard()) return report("scope_unverified");
+    if(!wcscmp(c.title,L"카카오톡") || !_wcsicmp(c.title,L"KakaoTalk"))
+        return report("scope_unverified");
+    const LONG w=room.right-room.left,h=room.bottom-room.top;
+    if((role!=UIA_ListControlTypeId && role!=UIA_DocumentControlTypeId) ||
+       viewport.left<room.left || viewport.right>room.right ||
+       viewport.top<room.top+40 || viewport.top>room.top+142 ||
+       viewport.right-viewport.left<w*7/10 || viewport.bottom-viewport.top<h*35/100 ||
+       viewport.bottom>composer_top || composer_top>=room.bottom || composer_top<room.top+h/2)
+        return report("scope_unverified");
+    auto controls=all_controls(c);
+    const int n=count(controls.get());
+    if(n<=0) return report("provider_unavailable");
+    Ptr<IUIAutomationElement> selected;
+    for(int i=0;i<n;++i) {
+        auto e=at(controls.get(),i);
+        CONTROLTYPEID kind=0; RECT r{};
+        if(!e || FAILED(e->get_CurrentControlType(&kind))) return report("provider_unavailable");
+        if(kind!=UIA_ListControlTypeId && kind!=UIA_DocumentControlTypeId) continue;
+        if(FAILED(e->get_CurrentBoundingRectangle(&r))) return report("provider_unavailable");
+        if(r.left<room.left || r.right>room.right || r.top<room.top+40 ||
+           r.top>room.top+142 || r.right-r.left<w*7/10 ||
+           r.bottom-r.top<h*35/100 || r.bottom>composer_top) continue;
+        if(selected || kind!=role || !EqualRect(&r,&viewport))
+            return report("viewport_ambiguous");
+        selected=std::move(e);
+    }
+    if(!selected) return report("viewport_unavailable");
+    const auto owns_viewport=[&]() {
+        RECT r{};
+        if(!c.guard() || !c.owns(selected.get()) ||
+           explicit_bool(selected.get(),UIA_IsOffscreenPropertyId)!=0 ||
+           FAILED(selected->get_CurrentBoundingRectangle(&r)) || !EqualRect(&r,&viewport)) return false;
+        const LONG dx=viewport.right-viewport.left,dy=viewport.bottom-viewport.top;
+        for(const LONG x : {viewport.left+dx/4,viewport.left+3*dx/4})
+            for(const LONG y : {viewport.top+dy/4,viewport.top+3*dy/4})
+                if(!room_owns_hwnd(c,WindowFromPoint(POINT{x,y}))) return false;
+        return c.guard();
+    };
+    int prior=-2;
+    for(int i=0;i<2;++i) {
+        if(!owns_viewport()) return report("ownership_unverified");
+        if(explicit_bool(selected.get(),UIA_IsScrollPatternAvailablePropertyId)!=1)
+            return report("scroll_provider_unavailable");
+        const int scrollable=explicit_bool(selected.get(),UIA_ScrollVerticallyScrollablePropertyId);
+        double percent=0,view=0;
+        if(scrollable<0 || !explicit_double(selected.get(),UIA_ScrollVerticalScrollPercentPropertyId,percent) ||
+           !explicit_double(selected.get(),UIA_ScrollVerticalViewSizePropertyId,view))
+            return report("scroll_provider_unavailable");
+        int state=-1;
+        if(scrollable==0 && percent==-1.0 && view==100.0) state=0;
+        else if(scrollable==1 && percent>=0.0 && percent<=100.0 && view>0.0 && view<100.0)
+            state=percent==100.0?1:2;
+        if(state<0 || (i && state!=prior)) return report("scroll_state_unverified");
+        prior=state;
+    }
+    if(!owns_viewport()) return report("ownership_unverified");
+    return report(prior==0?"not_scrollable":prior==1?"at_bottom":"not_at_bottom");
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
@@ -3348,6 +3476,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
+    if(!wcscmp(mode,L"probe_history_bottom")) return probe_history_bottom(c,expected_text);
     if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
     if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
     if(!wcscmp(mode,L"read_search_value")) return read_search_value(c,name,expected_text);
@@ -3503,11 +3632,12 @@ int wmain(int argc,wchar_t **argv) {
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
     if(keyboard_tab && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
+    const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    const bool accepts_extra=keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -3516,14 +3646,14 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=chat_tree_mode || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=history_bottom_mode || chat_tree_mode || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||

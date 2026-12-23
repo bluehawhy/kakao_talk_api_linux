@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import re
 import time
 
 from app import window_maximize
@@ -35,6 +36,9 @@ _KIND_RECEIPTS = {
     b"group uia_type": ("group","uia_type"),
     b"group uia_member_count": ("group","uia_member_count"),
     b"self uia_type": ("self","uia_type"),
+    b"one_to_one msaa_type": ("one_to_one","msaa_type"),
+    b"group msaa_type": ("group","msaa_type"),
+    b"self msaa_type": ("self","msaa_type"),
 }
 
 
@@ -44,7 +48,17 @@ def _read_room_kind(focus):
                      focus.title,timeout=3)
     except (DesktopError,OSError,ValueError):
         return "unknown",None
-    return _KIND_RECEIPTS.get(receipt.strip(),("unknown",None))
+    lines=receipt.strip().splitlines()
+    if len(lines)==2 and re.fullmatch(rb"room_kind_meta(?: [0-9]{1,5}){6}",lines[1]):
+        print("KAKAO_ROOM_KIND_META",lines[1].decode("ascii"),flush=True)
+    elif len(lines)!=1:
+        return "unknown",None
+    return _KIND_RECEIPTS.get(lines[0],("unknown",None))
+
+
+def _is_direct_kind(focus):
+    kind,source=_read_room_kind(focus)
+    return kind=="one_to_one" and source in {"uia_type","msaa_type"}
 
 
 class CurrentChat:
@@ -68,8 +82,10 @@ class CurrentChat:
         self.hybrid._guard_room(focus, authorize)
         return focus
 
-    def focus_for_work(self, authorize):
+    def focus_for_work(self, authorize, *, expected_focus=None):
         focus = self.focus(authorize)
+        if expected_focus is not None and focus!=expected_focus:
+            raise NamedChatError("strict_direct_room_changed")
         evidence,_=recover_room(self.hybrid,focus,authorize,inspect=room_render_evidence)
         if evidence in {"white_blank","window_unverified"}:
             raise NamedChatError("room_render_unconfirmed")
@@ -156,10 +172,11 @@ class CurrentChat:
                 time.sleep(.12)
             raise NamedChatError("selected_chat_open_unconfirmed")
 
-    def draft(self, text, authorize, *, viewer=None):
+    def draft(self, text, authorize, *, viewer=None, expected_focus=None):
         ChatSteps.valid_text(text)
         with desktop_transaction(timeout=5):
-            focus = self.focus_for_work(authorize)
+            focus = (self.focus_for_work(authorize) if expected_focus is None else
+                     self.focus_for_work(authorize,expected_focus=expected_focus))
             untracked=object()
             prior=self._drafts.get(focus,untracked)
             self._drafts[focus] = None
@@ -174,7 +191,7 @@ class CurrentChat:
                         del self._drafts[focus]
                     else:
                         self._drafts[focus]=prior
-                if not viewer or exc.code != "hybrid_composer_unverified":
+                if expected_focus is not None or not viewer or exc.code != "hybrid_composer_unverified":
                     raise
                 self._drafts[focus] = self.visual.draft(focus,text,viewer,authorize)
             else:
@@ -182,7 +199,7 @@ class CurrentChat:
                 self._drafts[focus] = NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
             return {"state": "draft_verified"}
 
-    def send(self, request_id, authorize, *, viewer=None):
+    def send(self, request_id, authorize, *, viewer=None, ticket_binding=None):
         """Dispatch once if the active native composer is proven nonempty.
 
         The web does not transmit draft text here. Compare the native composer
@@ -195,16 +212,25 @@ class CurrentChat:
             previous = ledger.read(request_id)
             if previous is not None:
                 return {"state": self.service._visible(previous[1]), "delivery_verified": False}
-            focus = self.focus_for_work(authorize)
+            required_focus,required_digest,bound_fingerprint=(None,None,None) if ticket_binding is None else ticket_binding
+            focus = (self.focus_for_work(authorize) if required_focus is None else
+                     self.focus_for_work(authorize,expected_focus=required_focus))
             proof = self._drafts.get(focus)
+            if ticket_binding is not None and (
+                    required_focus is None or not isinstance(proof,(NativeDraft,VisualDraft)) or
+                    not hmac.compare_digest(proof.digest,required_digest) or
+                    not _is_direct_kind(focus)):
+                raise NamedChatError("strict_direct_draft_unverified")
             if focus in self._drafts and proof is None:
                 print("KAKAO_CURRENT_SEND draft_attempt_unverified",flush=True)
                 raise NamedChatError("current_draft_unverified")
             if isinstance(proof,VisualDraft):
+                if ticket_binding is not None:
+                    raise NamedChatError("strict_direct_draft_unverified")
                 if not viewer:
                     raise NamedChatError("current_draft_unverified")
                 reviewed=self.visual.verify(proof,focus,viewer,authorize)
-                fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
+                fingerprint = bound_fingerprint or self.service._fingerprint(focus.title, "current-composer:" + request_id)
                 ledger.begin(request_id,fingerprint)
                 ledger.change(request_id,"prepared","dispatching")
                 self._drafts[focus] = None
@@ -249,7 +275,7 @@ class CurrentChat:
                 if not _same_pixels(image,latest):
                     raise NamedChatError("hybrid_frame_changed")
                 plan=self.send_button.plan(focus,data,row,authorize)
-            fingerprint = self.service._fingerprint(focus.title, "current-composer:" + request_id)
+            fingerprint = bound_fingerprint or self.service._fingerprint(focus.title, "current-composer:" + request_id)
             ledger.begin(request_id, fingerprint)
             ledger.change(request_id, "prepared", "dispatching")
             if isinstance(proof,NativeDraft):

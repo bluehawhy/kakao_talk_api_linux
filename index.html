@@ -177,6 +177,16 @@
             <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
           </div>
           <p class="ocr-summary">입력과 전송은 별개예요. 전송은 현재 카카오톡 입력칸에 적힌 메시지를 보내며, 웹 입력란에 있는 문구를 자동으로 넣지 않아요.</p>
+          <details id="strict-direct-panel">
+            <summary>1:1 전송 검증 · 중복 확인</summary>
+            <p class="ocr-summary">현재 방의 정확한 이름과 위 문구가 필요해요. 1:1 방과 가장 최근에 보낸 말을 확인하지 못하면 입력·전송하지 않아요.</p>
+            <div class="controls">
+              <button id="strict-direct-check" type="button" disabled>대상 · 마지막 발신 확인</button>
+              <button id="strict-direct-draft" type="button" disabled>확인한 방에 입력</button>
+              <button id="strict-direct-send" type="button" disabled>확인한 메시지 1회 전송</button>
+            </div>
+            <p id="strict-direct-status" class="row-status" role="status" aria-live="polite"></p>
+          </details>
         </section>
       </form>
       <p id="web-chat-send-status" class="notice" role="status" aria-live="polite"></p>
@@ -2345,6 +2355,90 @@
           line.textContent="전송 결과를 읽지 못했어요. 카카오톡에서 먼저 확인해 주세요.";
         }finally{if(attempt===version){busy=false;sync();}}
       });
+      sync();
+    })();
+    // Strict direct sending is intentionally separate from legacy actions.
+    (() => {
+      const el=id=>document.getElementById("strict-direct-"+id);
+      const check=el("check"),draft=el("draft"),send=el("send"),statusLine=el("status");
+      const room=document.getElementById("web-chat-send-room"),text=document.getElementById("web-chat-send-text");
+      const pendingKey="kakao-strict-direct-pending-v1";
+      let ticket=null,busy=false,version=0,pending=null;
+      try{pending=sessionStorage.getItem(pendingKey);}catch{}
+      function storePending(id){
+        pending=id;
+        try{if(id)sessionStorage.setItem(pendingKey,id);else sessionStorage.removeItem(pendingKey);}catch{}
+      }
+      function sync(){
+        check.disabled=!token||busy||!room.value.trim()||!text.value.trim()||!!pending;
+        draft.disabled=!token||busy||!!pending||ticket?.stage!=="check";
+        send.disabled=!token||busy||!!pending||ticket?.stage!=="draft";
+      }
+      function clear(){
+        version++;busy=false;ticket=null;sync();
+      }
+      for(const field of [room,text])field.addEventListener("input",clear);
+      for(const event of ["kakao-chat-session","kakao-chat-window-changed","kakao-chat-window-closed"]){
+        window.addEventListener(event,clear);
+      }
+      const reasons={
+        strict_direct_room_changed:"지정한 방이 현재 활성 창과 같지 않아요. 보내지 않았어요.",
+        send_proof_direct_unverified:"열린 방이 1:1인지 서버에서 확인하지 못했어요. 입력하거나 보내지 않았어요.",
+        send_history_bottom_unverified:"채팅 맨 아래를 확인하지 못했어요. 중복 여부가 불확실해 보내지 않았어요.",
+        send_history_outgoing_unavailable:"가장 최근 보낸 말풍선을 확인하지 못했어요. 보내지 않았어요.",
+        send_history_text_unverified:"최근 보낸 메시지의 정확한 내용을 확인하지 못했어요. 보내지 않았어요.",
+        strict_direct_draft_unverified:"현재 창과 요청 문구에 맞는 초안을 확인하지 못했어요. 보내지 않았어요.",
+        strict_direct_previous_send_unknown:"이전 전송 결과가 불확실해서 반복 전송을 막았어요.",
+        hybrid_composer_unverified:"현재 방의 메시지 입력칸을 확인하지 못했어요. 보내지 않았어요.",
+        send_history_changed:"대화 기록이 바뀌어 이 작업을 중단했어요.",
+        stage_expired_or_changed:"확인 시간이 지났거나 요청이 바뀌었어요. 보내지 않았어요."
+      };
+      async function run(stage){
+        const button={check,draft,send}[stage];
+        if(button.disabled||busy)return;
+        const name=room.value.trim(),literal=text.value,old=ticket;
+        if(stage!=="check"&&(!old||name!==old.name||literal!==old.text))return clear();
+        const request_id=old&&stage!=="check"?old.request_id:crypto.randomUUID();
+        const payload={stage,name,text:literal,request_id,...(stage==="check"?{}:{ticket:old.key})};
+        const attempt=++version;
+        ticket=null;busy=true;
+        if(stage==="send")storePending(request_id);
+        sync();
+        statusLine.textContent={
+          check:"확인한 방과 맨 아래 마지막 발신을 확인 중이에요. 입력하지 않아요.",
+          draft:"확인한 방에만 문구를 입력 중이에요. 보내지 않아요.",
+          send:"같은 방·마지막 발신·초안을 다시 대조한 후 한 번만 전송해요."
+        }[stage];
+        try{
+          const data=await api("/v1/desktop/chat-send/strict-direct",{
+            method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)
+          });
+          if(attempt!==version||!token)return;
+          if((stage==="check"&&data.state==="preflight_verified"||stage==="draft"&&data.state==="draft_verified")
+             &&typeof data.ticket==="string"){
+            ticket={stage,key:data.ticket,name,text:literal,request_id};
+          }
+          if(["outgoing_bubble_verified","already_present"].includes(data.state))storePending(null);
+          statusLine.textContent=({
+            preflight_verified:"1:1 방과 맨 아래의 마지막 발신을 확인했어요. 아직 입력하지 않았어요.",
+            draft_verified:"지정한 방에 정확한 문구를 입력했어요. 아직 보내지 않았어요.",
+            outgoing_bubble_verified:"카카오톡에서 새로 보낸 말풍선을 확인했어요.",
+            already_present:"가장 최근 보낸 메시지가 같은 내용이라 다시 보내지 않았어요.",
+            dispatched_unconfirmed:"전송 동작은 한 번 실행됐지만 새 말풍선을 확인하지 못했어요. 반복 전송하지 마세요.",
+            dispatch_unknown:"전송 여부가 불확실해요. 반복 전송하지 마세요."
+          })[data.state]||"처리 결과를 확인하지 못했어요.";
+        }catch(error){
+          if(attempt!==version)return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          if(stage==="send"&&Object.hasOwn(reasons,error.code))storePending(null);
+          statusLine.textContent=reasons[error.code]||
+            (stage==="send"?"전송 여부를 확인하지 못했어요. 다시 누르지 마세요.":"검증을 완료하지 못했어요. 보내지 않았어요.");
+        }finally{if(attempt===version){busy=false;sync();}}
+      }
+      for(const [stage,button] of Object.entries({check,draft,send})){
+        button.addEventListener("click",()=>run(stage));
+      }
+      if(pending)statusLine.textContent="이전 전송 상태가 확인되지 않아 재전송이 잠겼어요.";
       sync();
     })();
     // Open review is deliberately independent of the send/compose workflow.

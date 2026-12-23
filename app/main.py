@@ -42,6 +42,7 @@ from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
 from app.current_chat import CurrentChat
+from app.strict_direct_send import StrictDirectSend
 from app import bubble_preview, chat_tree, window_maximize
 from app.hybrid_review import HybridReview
 from app.open_review import OpenReview
@@ -1485,6 +1486,7 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
 _chat_steps = ChatSteps(_web_chat_send)
 _current_chat = CurrentChat(_web_chat_send)
 _open_review = OpenReview(_current_chat)
+_strict_direct = StrictDirectSend(_current_chat)
 
 
 class ChatStepRequest(BaseModel):
@@ -1654,6 +1656,35 @@ class CurrentChatRequest(BaseModel):
     name: StrictStr | None = Field(default=None, min_length=1, max_length=120)
     text: StrictStr | None = Field(default=None, min_length=1, max_length=512)
     request_id: UUID4 | None = None
+
+
+class StrictDirectRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    stage: Literal["check","draft","send"]
+    name: StrictStr=Field(min_length=1,max_length=120)
+    text: StrictStr=Field(min_length=1,max_length=512)
+    request_id: UUID4
+    ticket: StrictStr | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{32,64}$")
+
+
+@app.post("/v1/desktop/chat-send/strict-direct")
+def strict_direct_send(body: StrictDirectRequest,authorization: str | None=Header(default=None)):
+    """Separate explicit stages; never fall back to the generic current-room send."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    if (body.ticket is None)!=(body.stage=="check"):
+        return _named_chat_error(NamedChatError("invalid_chat_request",422))
+    try:
+        result=_strict_direct.run(body.stage,authorization,body.name,body.text,
+                                  str(body.request_id),auth,ticket=body.ticket)
+        print("KAKAO_STRICT_DIRECT",body.stage,result["state"],flush=True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        error=_named_chat_error(exc)
+        reason=exc.code if isinstance(exc,NamedChatError) else "desktop_blocked"
+        print("KAKAO_STRICT_DIRECT",body.stage,"blocked",reason,flush=True)
+        return error
 
 
 @app.get("/v1/desktop/chat-send/current-room")

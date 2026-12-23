@@ -22,7 +22,7 @@ from app.internal_draft import DraftRejected, Focus, current_focus, paste_draft
 from app.internal_self_chat_api import LocalArm
 from app.internal_self_test import SendUnconfirmed, send_confirmed_draft, verify_test_draft
 
-_STATES = {"prepared", "blocked", "dispatching", "dispatch_unknown", "dispatched_unconfirmed"}
+_STATES = {"prepared", "blocked", "dispatching", "dispatch_unknown", "dispatched_unconfirmed", "outgoing_bubble_verified"}
 _TTL = 90
 NAMED_ARM_PATH = Path("/tmp/kakao-named-chat-arm-v1.json")
 
@@ -69,6 +69,17 @@ class Ledger:
                 return c.execute("SELECT fingerprint, state FROM requests WHERE id = ?", (request_id,)).fetchone()
         except sqlite3.Error:
             raise NamedChatError("request_store_unavailable", 503) from None
+
+    def unresolved_fingerprint(self, fingerprint: str):
+        """Keep a strict repeat blocked across process restarts, without plaintext."""
+        try:
+            with closing(self._connect()) as c:
+                return c.execute(
+                    "SELECT 1 FROM requests WHERE fingerprint = ? AND state IN "
+                    "('dispatching','dispatch_unknown','dispatched_unconfirmed') LIMIT 1",
+                    (fingerprint,)).fetchone() is not None
+        except sqlite3.Error:
+            raise NamedChatError("request_store_unavailable",503) from None
 
     def begin(self, request_id: str, fingerprint: str):
         try:
