@@ -361,9 +361,55 @@ def same_frame(first, second, data):
             abs(top-cy)<=2 and abs(bottom-(cy+ch))<=2)
 
 
+_TAB_OPPOSITE={"friends_tab":"chats_tab","chats_tab":"friends_tab"}
+
+
+def same_tab_action_frame(first,second,data,target_id):
+    """Allow strictly the other proved rail tab's repaint, not the target.
+
+    Only numbered mouse tab operations use this. All other operations keep the
+    full-frame rule. Authentication, Win32/X11 ownership, geometry and the
+    exact target identity are checked separately and remain mandatory.
+    """
+    if first.size!=second.size:
+        return False
+    if same_frame(first,second,data):
+        return True
+    if data.get("name_scope")!="signed_in_main":
+        return False
+    roles={a["id"]:a["kind"] for a in data.get("actionable",())}
+    other=_TAB_OPPOSITE.get(roles.get(target_id))
+    if not other:
+        return False
+
+    def rectangle(row):
+        _,x,y,w,h,role,_,_,_,_,flags=row
+        if (role not in {50000,50019} or not (0<=x<min(data["bounds"][2]//7,68) and 0<=y<150)
+                or not 10<=w<=68 or not 10<=h<=72 or flags&48!=48 or (flags&1 and flags&6!=6)):
+            return None
+        return x,y,x+w,y+h
+
+    selected=[rectangle(r) for r in data["rows"] if r[0]==target_id]
+    siblings=[rectangle(r) for r in data["rows"] if roles.get(r[0])==other]
+    if len(selected)!=1 or len(siblings)!=1 or not selected[0] or not siblings[0]:
+        return False
+    ax,ay,ar,ab=selected[0]
+    lx,ly,rx,by=siblings[0]
+    if max(ax,lx)<min(ar,rx) and max(ay,ly)<min(ab,by):
+        return False
+    diff=ImageChops.difference(first,second).getbbox()
+    if diff is None:
+        return True
+    x,y,r,b=diff
+    return lx<=x<r<=rx and ly<=y<b<=by
+
+
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
-            native_timeout=16, include_names=False):
+            native_timeout=16, include_names=False, tab_target=None):
     control = control or DesktopControl()
+    if tab_target is not None and (not include_names or not native_context or
+                                   type(tab_target) is not int or not 1<=tab_target<=256):
+        raise ValueError("invalid tab frame request")
     # Never activate any window; the owner chooses the visible Kakao main screen.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
     with desktop_transaction(timeout=2):
@@ -392,12 +438,16 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         rect = data["bounds"]
         first = _crop(before, rect)
         second = _crop(control.screenshot_png(), rect)
+        whole_frame=same_frame(first,second,data)
+        neighbour=not whole_frame and tab_target is not None and same_tab_action_frame(first,second,data,tab_target)
         if (shell_identity(xid, focused=True) != shell or _geometry(shell) != g1 or
-                not same_frame(first,second,data)):
+                not (whole_frame or neighbour)):
             delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
             print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"]),
                    "native_search_caret": "search_caret" in data}, flush=True)
             raise DesktopError("accessibility_frame_changed")
+        if neighbour:
+            print("KAKAO_UIA_NUMBER_FRAME sibling_rail_redraw_verified",flush=True)
         authorize()
         stream = BytesIO()
         second.save(stream, format="PNG")

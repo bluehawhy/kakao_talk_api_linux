@@ -152,3 +152,28 @@ class PublicGatewayTests(unittest.TestCase):
                 self.assertEqual(gateway.upstream_for(path.lstrip("/")),gateway.DESKTOP_URL)
                 self.assertTrue(any(getattr(r,"path",None)==path and "POST" in getattr(r,"methods",())
                                     for r in main.app.routes))
+
+
+class VerifiedTabFrameTests(unittest.TestCase):
+    def test_other_tab_only_can_repaint_without_reauthorizing_target(self):
+        # 목적/방법: 운영 diff가 났던 친구 탭만 바뀌면 채팅 탭 번호를 유지,
+        # 선택 탭·그 외 영역·소유권 의심/누락/중복은 기존대로 차단.
+        from PIL import ImageDraw
+        data={"name_scope":"signed_in_main","bounds":[0,0,400,640],"rows":[
+            [3,6,22,56,56,50019,0,1,3,0,48],
+            [4,6,82,56,56,50019,0,1,1,0,48],
+        ],"actionable":[{"id":3,"kind":"friends_tab"},{"id":4,"kind":"chats_tab"}]}
+        pre=Image.new("RGB",(400,640),"white")
+        neighbour=pre.copy()
+        ImageDraw.Draw(neighbour).rectangle((12,47,55,77),fill="blue")
+        self.assertTrue(actions.overlay.same_tab_action_frame(pre,neighbour,data,4))
+        self.assertFalse(actions.overlay.same_tab_action_frame(pre,neighbour,data,3))
+        changed=neighbour.copy()
+        ImageDraw.Draw(changed).point((25,111),fill="black")
+        self.assertFalse(actions.overlay.same_tab_action_frame(pre,changed,data,4))
+        elsewhere=neighbour.copy()
+        ImageDraw.Draw(elsewhere).point((315,200),fill="black")
+        self.assertFalse(actions.overlay.same_tab_action_frame(pre,elsewhere,data,4))
+        self.assertFalse(actions.overlay.same_tab_action_frame(pre,neighbour,{**data,"actionable":data["actionable"][1:]},4))
+        data["rows"][0][10]=16
+        self.assertFalse(actions.overlay.same_tab_action_frame(pre,neighbour,data,4))

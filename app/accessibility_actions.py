@@ -97,9 +97,12 @@ class Diagnostics:
         if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=proof.geometry:
             raise DesktopError("window_changed")
 
-    def _resolve(self,proof,idx,authorize):
+    def _resolve(self,proof,idx,authorize,*,rail=False):
         self._guard(proof,authorize)
-        frame=overlay.inspect(authorize,self.desktop,include_names=True,native_context=True,native_timeout=6)
+        options={"include_names":True,"native_context":True,"native_timeout":6}
+        if rail:
+            options["tab_target"]=idx
+        frame=overlay.inspect(authorize,self.desktop,**options)
         if (frame["name_scope"]!="signed_in_main" or frame["_native_shell"]!=proof.shell or
                 tuple(frame["_native_geometry"])!=proof.geometry or tuple(frame["bounds"])!=proof.bounds):
             raise DesktopError("window_changed")
@@ -126,8 +129,10 @@ class Diagnostics:
             rect=(x+rx,y+ry,x+rx+w,y+ry+h)
             point=(rect[0]+w//2,rect[1]+h//2)
             guard=lambda:self._guard(proof,authorize)
+            rail=mode=="mouse" and kind in _TAB
+            stage="before_pointer" if mode=="mouse" else "before_keyboard"
             try:
-                frame=self._resolve(proof,idx,authorize)
+                frame=self._resolve(proof,idx,authorize,rail=rail)
                 if mode=="keyboard":
                     focus=keyboard_focus.raw_x11_focus(proof.shell.id)
                     def ready():
@@ -165,12 +170,17 @@ class Diagnostics:
                     moved=settle_pointer(point,xid,move=_run,observe=_pointer_path)
                     if moved=="owner":
                         ClipRecovery().attempt(xid,point,guard)
-                    frame=self._resolve(proof,idx,authorize)
+                    stage="after_pointer"
+                    frame=self._resolve(proof,idx,authorize,rail=rail)
                     image=_image(frame)
                     def final():
-                        nonlocal attempted
+                        nonlocal attempted,stage
+                        stage="before_click"
                         guard()
-                        if not overlay.same_frame(image,overlay._crop(self.desktop.screenshot_png(),frame["bounds"]),frame):
+                        latest=overlay._crop(self.desktop.screenshot_png(),frame["bounds"])
+                        same=(overlay.same_tab_action_frame(image,latest,frame,idx) if rail
+                              else overlay.same_frame(image,latest,frame))
+                        if not same:
                             raise DesktopError("snapshot_frame_changed")
                         guard()
                         if confirm_pointer(point,xid,observe=_pointer_path) is not None:
@@ -196,6 +206,7 @@ class Diagnostics:
                        "snapshot_frame_changed","pointer_owner_unverified","accessibility_frame_changed",
                        "accessibility_geometry_mismatch","accessibility_window_changed"}
                 reason=str(exc) if str(exc) in codes else "action_result_unavailable"
+                print("KAKAO_UIA_NUMBER_BLOCKED",mode,stage,reason,flush=True)
                 return _result("unconfirmed" if attempted else "blocked",reason,attempted)
 
     def input(self,text,authorization,authorize,current,live):

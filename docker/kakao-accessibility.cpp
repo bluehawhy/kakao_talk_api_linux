@@ -2848,7 +2848,11 @@ static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends
     if(!focus) {
         if(explicit_bool(target.get(),UIA_IsKeyboardFocusablePropertyId)!=1)
             return reply("tab_keyboard_focusability_unverified");
-        if(!c.guard() || FAILED(target->SetFocus())) return reply("tab_set_focus_failed");
+        if(!c.guard()) return reply("tab_owner_changed_before_focus");
+        const HRESULT focus_status=target->SetFocus();
+        if(focus_status==E_NOTIMPL) return reply("tab_set_focus_unsupported");
+        if(focus_status==E_ACCESSDENIED) return reply("tab_set_focus_access_denied");
+        if(FAILED(focus_status)) return reply("tab_set_focus_failed");
         focus=keyboard_target();
     }
     if(!focus) return reply("tab_focused_element_unverified");

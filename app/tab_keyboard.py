@@ -11,6 +11,7 @@ _PREKEY=frozenset({
     "invalid_bounds","geometry_unverified","tab_ambiguous","tab_role_not_keyboard_actionable",
     "tab_label_unavailable","tab_tree_unavailable","tab_owner_or_visibility_unverified",
     "target_already_selected","tab_keyboard_focusability_unverified","tab_set_focus_failed",
+    "tab_owner_changed_before_focus","tab_set_focus_unsupported","tab_set_focus_access_denied",
     "tab_focused_element_unverified","modifiers_or_selection_changed",
 })
 _AFTER_ACK=frozenset({"prekey_focus_changed","space_sent","space_delivery_unconfirmed"})
