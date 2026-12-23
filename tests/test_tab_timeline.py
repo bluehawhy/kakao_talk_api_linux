@@ -186,3 +186,23 @@ class TabTimelineTests(TestCase):
         self.assertEqual(d.count,0)
         self.assertEqual(r["samples"],[])
         self.assertEqual(p,[])
+
+    def test_reverse_keyboard_direction_observes_friends_not_chats(self):
+        # 친구 후보 전용 native selector 및 독립 OCR 반대 방향. 원래 클릭
+        # 계측의 X11 명령 시간 대신 ACK→Wine 응답 시간을 명시한다.
+        base,_,friends=self.images()
+        clock=Clock()
+        desktop=Desktop(clock,[friends])
+        def launch(command,**_):
+            self.assertEqual(command[2],"observe_friends_tab_state")
+            return Process(clock,clock()+100_000_000,wire(msaa=1,heading="msaa_friends"))
+        with (patch.object(t.subprocess,"Popen",side_effect=launch),
+              patch.object(t,"_heading",return_value="friends")):
+            result=t.observe(desktop,lambda:None,(0,0,400,640),(0,0,400,640),base,"chats",
+                             ({"selection":"not_selected"},(9,10)),0,clock(),0,
+                             clock=clock,sleep=clock.advance,target="friends",transport="native_tab_space")
+        self.assertEqual(result["stop"],"rendered_and_native_friends_observed")
+        self.assertEqual(result["dispatch_clock"],"server_prekey_ack")
+        self.assertEqual(result["first_rendered_target_capture_ms"],[100,125])
+        self.assertIsNotNone(result["first_native_target_ms"])
+        self.assertNotIn("x11_command_return_ms",result)

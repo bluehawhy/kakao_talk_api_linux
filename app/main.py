@@ -1771,7 +1771,7 @@ _live_search=LiveSearchCheck()
 class LiveSearchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     stage: Literal["tab","query","results","motion","motion_x11","ascii_x11","ascii_focus_x11",
-                   "ascii_append_x11","ascii_focus_append_x11","title_scan"]
+                   "ascii_append_x11","ascii_focus_append_x11","title_scan","keyboard_friends","keyboard_chats"]
     tab_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query_ticket: StrictStr | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{20,80}$")
     query: StrictStr | None = Field(default=None,min_length=1,max_length=32)
@@ -1787,7 +1787,8 @@ def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(d
     auth()
     present=body.model_fields_set-{"stage"}
     required={"tab":set(),"query":{"tab_ticket","query","request_id"},
-              "results":{"tab_ticket","query_ticket"},"title_scan":{"tab_ticket","query"}}.get(
+              "results":{"tab_ticket","query_ticket"},"title_scan":{"tab_ticket","query"},
+              "keyboard_friends":{"request_id"},"keyboard_chats":{"request_id"}}.get(
                   body.stage,{"tab_ticket","request_id"})
     allowed=required|({"expected_kind"} if body.stage=="results" else set())
     if (not required<=present<=allowed or any(getattr(body,k) is None for k in present) or

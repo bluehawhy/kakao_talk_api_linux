@@ -185,3 +185,18 @@ test("title scan reads only current rows and never triggers search or room actio
   assert.match(f.get("status").textContent,/검색어를 입력하거나 방을 열지 않았어요/);
   assert.equal(f.get("results").disabled,true);
 });
+
+test("keyboard tab directions call only their fixed authenticated stage, not legacy click",async()=>{
+  const f=setup(b=>b.stage==="keyboard_chats"?
+    {state:"keyboard_tab_verified",after:"chats",chat_list_ready:false,
+     input_timeline:{first_rendered_target_capture_ms:[155,180]}}:
+    {state:"keyboard_tab_already_selected",after:"friends"});
+  f.get("query").value="웹 검색값";
+  await f.get("keyboard-chats").fire("click");
+  assert.match(f.get("status").textContent,/키보드로 채팅 탭 전환.*155~180ms.*목록 준비: 미확인/);
+  assert.equal(f.get("write").disabled,true);
+  await f.get("keyboard-friends").fire("click");
+  assert.match(f.get("status").textContent,/이미 친구 탭.*키를 보내거나 전환 시간을 측정하지 않았어요/);
+  assert.deepEqual(f.calls.map(x=>[x.stage,Object.keys(x).sort()]),
+    [["keyboard_chats",["request_id","stage"]],["keyboard_friends",["request_id","stage"]]]);
+});

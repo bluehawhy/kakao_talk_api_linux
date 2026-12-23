@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <uiautomationclient.h>
 #include <cwchar>
 #include <cwctype>
@@ -524,6 +525,10 @@ static bool chat_name(BSTR n) {
     }
     return digit||decoration;
 }
+static bool friends_name(BSTR n) {
+    return same(n,L"친구")||same(n,L"친구 탭")||same(n,L"친구 목록")||
+           same(n,L"친구목록")||same(n,L"Friends");
+}
 static bool search_name(BSTR n) {
     return same(n,L"검색")||same(n,L"검색하기")||same(n,L"검색 버튼")||
            same(n,L"채팅 검색")||same(n,L"채팅방 검색")||same(n,L"채팅방검색")||
@@ -610,6 +615,7 @@ static VARIANT child_id(LONG id) {
 }
 static bool nav_label(BSTR n,int zone) {
     if(zone==2) return same(n,L"검색")||same(n,L"채팅 검색")||same(n,L"Search");
+    if(zone==3 || zone==4) return friends_name(n);
     return same(n,L"채팅")||same(n,L"Chats")||same(n,L"채팅 목록");
 }
 static bool nav_rect(const Client &c,LONG x,LONG y,LONG w,LONG h,int zone) {
@@ -617,8 +623,9 @@ static bool nav_rect(const Client &c,LONG x,LONG y,LONG w,LONG h,int zone) {
         x+w>c.bounds.right || y+h>c.bounds.bottom) return false;
     x-=c.bounds.left; y-=c.bounds.top;
     LONG cw=c.bounds.right-c.bounds.left;
-    if(zone==0) return x>=chat_rail(cw) && x<cw*3/5 && y<76;
+    if(zone==0 || zone==3) return x>=chat_rail(cw) && x<cw*3/5 && y<76;
     if(zone==1) return x<chat_rail(cw) && y>=45 && y<145;
+    if(zone==4) return x<chat_rail(cw) && y<82;
     return x>=cw*65/100 && y<76;
 }
 
@@ -633,8 +640,9 @@ static void scan_msaa(const Client &c,IAccessible *acc,LONG id,int zone,
        SUCCEEDED(acc->get_accRole(child,&role)) && role.vt==VT_I4 &&
        SUCCEEDED(acc->get_accState(child,&state)) && state.vt==VT_I4 &&
        !(state.lVal&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE))) {
-        bool header=zone==0&&(role.lVal==ROLE_SYSTEM_STATICTEXT||role.lVal==ROLE_SYSTEM_TEXT);
-        bool action=zone!=0&&(role.lVal==ROLE_SYSTEM_PUSHBUTTON||role.lVal==ROLE_SYSTEM_PAGETAB||
+        const bool header_zone=zone==0||zone==3;
+        bool header=header_zone&&(role.lVal==ROLE_SYSTEM_STATICTEXT||role.lVal==ROLE_SYSTEM_TEXT);
+        bool action=!header_zone&&(role.lVal==ROLE_SYSTEM_PUSHBUTTON||role.lVal==ROLE_SYSTEM_PAGETAB||
                              role.lVal==ROLE_SYSTEM_BUTTONDROPDOWN);
         if(header||action) {
             BSTR name=nullptr;
@@ -734,7 +742,7 @@ static bool chat_view(const Client &c,const char **receipt=nullptr) {
 }
 // Read only the public selection state and header inside the proved Kakao
 // main window. A missing provider/property is never an unselected tab.
-static int observe_chat_tab_state(const Client &c) {
+static int observe_chat_tab_state(const Client &c,bool friends=false) {
     auto controls=all_controls(c);
     const LONG width=c.bounds.right-c.bounds.left;
     int matched=0, uia_selection=-1;
@@ -744,26 +752,43 @@ static int observe_chat_tab_state(const Client &c) {
         CONTROLTYPEID type=0;
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&rect)) ||
            rect.left<c.bounds.left || rect.left>=c.bounds.left+chat_rail(width) ||
-           rect.top<c.bounds.top+45 || rect.top>=c.bounds.top+145 ||
+           rect.top<c.bounds.top+(friends?0:45) || rect.top>=c.bounds.top+(friends?82:145) ||
            FAILED(e->get_CurrentControlType(&type)) ||
            !(type==UIA_TabItemControlTypeId||type==UIA_ListItemControlTypeId||
              type==UIA_ButtonControlTypeId||type==UIA_CustomControlTypeId||type==UIA_PaneControlTypeId))
             continue;
         bool unknown=false;
-        if(!owned_public_header_visible(c,e.get(),rect,unknown) ||
-           !chat_name(accessible_name(e.get()).get())) continue;
+        if(!owned_public_header_visible(c,e.get(),rect,unknown)) continue;
+        auto label=accessible_name(e.get());
+        if(!(friends?friends_name(label.get()):chat_name(label.get()))) continue;
         ++matched;
         uia_selection=explicit_bool(e.get(),UIA_SelectionItemIsSelectedPropertyId);
     }
     if(matched>1) uia_selection=-2;
     int examined=0;
-    auto msaa_tab=msaa_nav(c,1,examined);
+    auto msaa_tab=msaa_nav(c,friends?4:1,examined);
     const int msaa_selection=msaa_tab.matches==1 && msaa_tab.selection_known?int(msaa_tab.selected):
                              msaa_tab.matches>1?-2:-1;
     bool visibility_unknown=false;
-    auto header=named_zone(c,L"채팅",0,&visibility_unknown);
+    auto header=friends?Ptr<IUIAutomationElement>{}:named_zone(c,L"채팅",0,&visibility_unknown);
+    if(friends) {
+        for(int i=0;i<count(controls.get());++i) {
+            auto e=at(controls.get(),i);
+            RECT r{}; CONTROLTYPEID role=0;
+            if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+               !nav_rect(c,r.left,r.top,r.right-r.left,r.bottom-r.top,3) ||
+               r.right-r.left>width*2/3 || r.bottom-r.top>48 ||
+               FAILED(e->get_CurrentControlType(&role)) ||
+               !(role==UIA_TextControlTypeId||role==UIA_HeaderControlTypeId||
+                 role==UIA_HeaderItemControlTypeId||role==UIA_PaneControlTypeId||role==UIA_CustomControlTypeId) ||
+               !owned_public_header_visible(c,e.get(),r,visibility_unknown) ||
+               !friends_name(accessible_name(e.get()).get())) continue;
+            if(header) { header.reset(); break; }
+            header=std::move(e);
+        }
+    }
     int msaa_heading_examined=0;
-    auto msaa_header=header?MsMatch{}:msaa_nav(c,0,msaa_heading_examined);
+    auto msaa_header=header?MsMatch{}:msaa_nav(c,friends?3:0,msaa_heading_examined);
     RECT client{}; POINT origin{};
     if(!GetClientRect(c.hwnd,&client) || !ClientToScreen(c.hwnd,&origin) || !c.guard()) return 32;
     // Internal binding to the Python-verified X11 geometry. The API strips
@@ -771,7 +796,8 @@ static int observe_chat_tab_state(const Client &c) {
     std::printf("{\"uia_selected\":%d,\"msaa_selected\":%d,\"heading\":\"%s\","
                 "\"identity\":[%llu,%lu],\"bounds\":[%ld,%ld,%ld,%ld],"
                 "\"client_bounds\":[%ld,%ld,%ld,%ld]}\n",
-        uia_selection,msaa_selection,header?"uia_chats":msaa_header.matches==1?"msaa_chats":"unavailable",
+        uia_selection,msaa_selection,header?(friends?"uia_friends":"uia_chats"):
+                                       msaa_header.matches==1?(friends?"msaa_friends":"msaa_chats"):"unavailable",
         static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.hwnd)),c.pid,
         c.bounds.left,c.bounds.top,c.bounds.right-c.bounds.left,c.bounds.bottom-c.bounds.top,
         origin.x,origin.y,client.right-client.left,client.bottom-client.top);
@@ -2389,6 +2415,111 @@ static int live_main_control(const Client &c,const wchar_t *encoded,bool chat_ta
     return 78;
 }
 
+// Dedicated keyboard transport for the public navigation rail. No Invoke,
+// default action, mouse movement or click is allowed in this mode.
+static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends) {
+    auto reply=[](const char *step) {
+        std::printf("%s\n",step); std::fflush(stdout); return 0;
+    };
+    RECT outer{}; wchar_t trailing=0;
+    if(!encoded || wcslen(encoded)>63 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&outer.left,&outer.top,&outer.right,&outer.bottom,&trailing)!=4)
+        return reply("invalid_bounds");
+    // Python supplies the agreeing X11 client area: strict decoration slack
+    // here prevents a same-titled but unrelated foreground or display.
+    RECT client{}; POINT origin{};
+    if(!GetClientRect(c.hwnd,&client) || !ClientToScreen(c.hwnd,&origin) ||
+       std::abs(origin.x-outer.left)>16 || std::abs(origin.y-outer.top)>16 ||
+       std::abs(origin.x+client.right-outer.right)>16 ||
+       std::abs(origin.y+client.bottom-outer.bottom)>16 || !c.guard())
+        return reply("geometry_unverified");
+    const int zone=friends?4:1;
+    auto label_matches=[&](BSTR n) { return friends?friends_name(n):chat_name(n); };
+    auto layout=[&](const RECT &r) {
+        const LONG w=r.right-r.left,h=r.bottom-r.top;
+        return w>=20 && w<=96 && h>=20 && h<=80 && nav_rect(c,r.left,r.top,w,h,zone) &&
+               r.right<=c.bounds.left+chat_rail(c.bounds.right-c.bounds.left)+12;
+    };
+    auto point_owner=[&](const RECT &r) {
+        const POINT center{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+        return room_owns_hwnd(c,WindowFromPoint(center)) && c.guard();
+    };
+    auto acceptable_role=[](CONTROLTYPEID role) {
+        return role==UIA_ButtonControlTypeId||role==UIA_TabItemControlTypeId;
+    };
+    auto tree=all_controls(c);
+    const int n=count(tree.get());
+    Ptr<IUIAutomationElement> target;
+    RECT rect{};
+    int matches=0; bool unhandled_role=false;
+    for(int i=0;i<n;++i) {
+        auto e=at(tree.get(),i);
+        RECT r{}; CONTROLTYPEID role=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) || !layout(r) ||
+           !label_matches(accessible_name(e.get()).get()) ||
+           FAILED(e->get_CurrentControlType(&role))) continue;
+        if(!acceptable_role(role)) { unhandled_role=true; continue; }
+        ++matches;
+        if(matches>1) return reply("tab_ambiguous");
+        target=std::move(e); rect=r;
+    }
+    if(n<1) return reply("tab_tree_unavailable");
+    if(!target) return reply(unhandled_role?"tab_role_not_keyboard_actionable":"tab_label_unavailable");
+    auto safe_target=[&](IUIAutomationElement *e) {
+        RECT fresh{}; CONTROLTYPEID role=0; UIA_HWND native=nullptr;
+        return c.guard() && e &&
+            SUCCEEDED(e->get_CurrentBoundingRectangle(&fresh)) && EqualRect(&fresh,&rect) &&
+            SUCCEEDED(e->get_CurrentControlType(&role)) && acceptable_role(role) &&
+            label_matches(accessible_name(e).get()) &&
+            explicit_bool(e,UIA_IsEnabledPropertyId)==1 &&
+            explicit_bool(e,UIA_IsOffscreenPropertyId)==0 &&
+            explicit_bool(e,UIA_IsPasswordPropertyId)!=1 &&
+            (FAILED(e->get_CurrentNativeWindowHandle(&native)) || !native ||
+             room_owns_hwnd(c,reinterpret_cast<HWND>(native))) && point_owner(fresh);
+    };
+    auto keyboard_target=[&]() -> HWND {
+        if(!safe_target(target.get())) return nullptr;
+        GUITHREADINFO info{};
+        HWND focus=composer_gui_focus(c,&info);
+        // A caret/input or modal surface is not a rail button.
+        if(!focus || info.hwndCaret) return nullptr;
+        IUIAutomationElement *raw=nullptr;
+        if(FAILED(c.uia->GetFocusedElement(&raw)) || !raw) return nullptr;
+        Ptr<IUIAutomationElement> focused(raw);
+        if(!safe_target(focused.get()) ||
+           explicit_bool(focused.get(),UIA_HasKeyboardFocusPropertyId)!=1) return nullptr;
+        return composer_gui_focus(c,&info)==focus && !info.hwndCaret ? focus : nullptr;
+    };
+    if(!safe_target(target.get())) return reply("tab_owner_or_visibility_unverified");
+    if(explicit_bool(target.get(),UIA_SelectionItemIsSelectedPropertyId)==1)
+        return reply("target_already_selected");
+    HWND focus=keyboard_target();
+    if(!focus) {
+        if(explicit_bool(target.get(),UIA_IsKeyboardFocusablePropertyId)!=1)
+            return reply("tab_keyboard_focusability_unverified");
+        if(!c.guard() || FAILED(target->SetFocus())) return reply("tab_set_focus_failed");
+        focus=keyboard_target();
+    }
+    if(!focus) return reply("tab_focused_element_unverified");
+    if(!physical_modifiers_idle() || explicit_bool(target.get(),UIA_SelectionItemIsSelectedPropertyId)==1)
+        return reply("modifiers_or_selection_changed");
+    // Two-phase dispatch: after all expensive setup, Python rechecks its X11
+    // owner and the same public source view. No ACK means no key, even if a
+    // read timed out or the authorization expired. Only one byte is accepted.
+    reply("ready");
+    if(std::getchar()!='1') return reply("not_authorized");
+    if(keyboard_target()!=focus || explicit_bool(target.get(),UIA_SelectionItemIsSelectedPropertyId)==1 ||
+       !physical_modifiers_idle() || composer_gui_focus(c)!=focus || !point_owner(rect))
+        return reply("prekey_focus_changed");
+    INPUT press[2]{};
+    press[0].type=press[1].type=INPUT_KEYBOARD;
+    press[0].ki.wVk=press[1].ki.wVk=VK_SPACE;
+    press[1].ki.dwFlags=KEYEVENTF_KEYUP;
+    const UINT delivered=SendInput(ARRAYSIZE(press),press,sizeof(INPUT));
+    if(delivered==1) SendInput(1,&press[1],sizeof(INPUT));  // only release the held key
+    return reply(delivered==ARRAYSIZE(press)?"space_sent":"space_delivery_unconfirmed");
+}
+
 static int search_value_no_write(const char *reason) {
     std::printf("search_value_prekey %s\n",reason);
     return 0;
@@ -3172,6 +3303,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"observe_chat_tab_state")) return observe_chat_tab_state(c);
+    if(!wcscmp(mode,L"observe_friends_tab_state")) return observe_chat_tab_state(c,true);
+    if(!wcscmp(mode,L"keyboard_main_tab")) return keyboard_main_tab(c,expected_text,!wcscmp(name,L"친구"));
     if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
     if(!wcscmp(mode,L"probe_reviewed_owner")) return direct_reviewed_open(c,expected_text,true);
     if(!wcscmp(mode,L"probe_result_hit")) return direct_reviewed_open(c,expected_text,true,true);
@@ -3334,12 +3467,14 @@ int wmain(int argc,wchar_t **argv) {
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
+    const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
+    if(keyboard_tab && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    const bool accepts_extra=message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -3364,7 +3499,7 @@ int wmain(int argc,wchar_t **argv) {
        (clip_room && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};

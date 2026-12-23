@@ -131,6 +131,75 @@ class LiveSearchTests(TestCase):
                                [self.empty,self.empty,self.empty,self.exact,self.exact])
         return self.post("query",tab_ticket=tab,query="합성검색",request_id=str(request or uuid4()))
 
+    def test_keyboard_directions_never_fall_back_to_click_or_grant_search_ticket(self):
+        # 두 실제 API 경로 모두 포커스 재증명 1회 및 1회 키 디스패치만.
+        self.timeline.return_value={"stop":"observation_budget","first_rendered_target_capture_ms":[155,180]}
+        tab=self.begin()
+        for source,target in (("friends","chats"),("chats","friends")):
+            with self.subTest(target=target):
+                before,after=frame(kind=source),frame(kind=target)
+                self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
+                self.snap.side_effect=[before,after]
+                def send(goal,geometry,approve,_deadline):
+                    self.assertEqual((goal,geometry),(target,GEO))
+                    approve()
+                    return "space_sent",100,150
+                with (patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=8),
+                      patch.object(checks.tab_keyboard,"press",side_effect=send) as press):
+                    data=self.post("keyboard_"+target,request_id=str(uuid4())).json()
+                self.assertEqual(data["state"],"keyboard_tab_verified")
+                self.assertEqual((data["before"],data["after"]),(source,target))
+                self.assertNotIn("tab_ticket",data)
+                self.assertFalse(data["chat_list_ready"])
+                press.assert_called_once()
+        self.assertNotIn(tab,self.worker.tabs)
+        self.desktop.click_positioned.assert_not_called()
+        self.desktop.press.assert_not_called()
+        self.native_write.assert_not_called()
+        self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
+
+    def test_keyboard_prekey_failure_and_same_request_replay_do_not_send(self):
+        self.snap.return_value=frame(kind="friends")
+        request=str(uuid4())
+        with (patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=8),
+              patch.object(checks.tab_keyboard,"press",
+                           return_value=("tab_role_not_keyboard_actionable",None,100)) as press):
+            rejected=self.post("keyboard_chats",request_id=request)
+            self.assertEqual(rejected.status_code,409)
+            detail=rejected.json()["detail"]
+            self.assertFalse(detail["action_attempted"])
+            self.assertEqual(detail["tab_trace"]["key_receipt"],"tab_role_not_keyboard_actionable")
+            again=self.post("keyboard_chats",request_id=request)
+            self.assertEqual(again.json()["detail"]["code"],"keyboard_tab_request_already_used")
+            press.assert_called_once()
+        self.timeline.assert_not_called()
+        self.desktop.click_positioned.assert_not_called()
+
+    def test_rail_pixel_change_or_key_receipt_alone_cannot_pass(self):
+        before=frame(kind="friends")
+        self.snap.return_value=before
+        self.timeline.return_value={"stop":"observation_budget","first_rendered_target_capture_ms":None,
+                                    "samples":[{"rail_pixels_changed":True}]}
+        with (patch.object(checks.keyboard_focus,"raw_x11_focus",return_value=8),
+              patch.object(checks.tab_keyboard,"press",return_value=("space_sent",100,150)) as press):
+            detail=self.post("keyboard_chats",request_id=str(uuid4())).json()["detail"]
+        self.assertTrue(detail["action_attempted"])
+        self.assertEqual(detail["code"],"keyboard_tab_transition_unconfirmed")
+        self.assertFalse(detail["tab_trace"]["chat_list_ready"])
+        press.assert_called_once()
+        self.desktop.click_positioned.assert_not_called()
+
+    def test_keyboard_tab_rejects_anonymous_custom_keys_and_noop(self):
+        self.snap.return_value=frame(kind="chats")
+        with patch.object(checks.tab_keyboard,"press") as press:
+            self.assertEqual(self.post("keyboard_chats",auth=None,request_id=str(uuid4())).status_code,401)
+            self.assertEqual(self.post("keyboard_chats",request_id=str(uuid4()),key="Return").status_code,422)
+            self.assertEqual(self.post("keyboard_chats",request_id=str(uuid4()),query="합성").status_code,422)
+            data=self.post("keyboard_chats",request_id=str(uuid4())).json()
+            self.assertEqual(data["state"],"keyboard_tab_already_selected")
+            self.assertFalse(data["action_attempted"])
+            press.assert_not_called()
+
     def test_real_route_three_independent_stages(self):
         # 목적/방법: 친구→채팅 전환은 클릭 한 번뿐이고, 검색 입력/결과가 뒤의 별도 요청에만 실행되는지 확인.
         before,after=frame(kind="friends"),frame()

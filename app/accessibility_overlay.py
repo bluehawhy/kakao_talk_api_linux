@@ -230,7 +230,8 @@ def same_frame(first, second, data):
             abs(top-cy)<=2 and abs(bottom-(cy+ch))<=2)
 
 
-def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None):
+def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
+            native_timeout=16):
     control = control or DesktopControl()
     # Never activate any window; the owner chooses the visible Kakao main screen.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
@@ -247,7 +248,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
                 raise ValueError("invalid result title probe")
             args=("inspect_result_titles",target_name,result_title_key)
-        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=16),
+        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),
                    result_titles=result_title_key is not None)
         g2 = _geometry(shell)
         if shell_identity(xid, focused=True) != shell or g1 != g2:

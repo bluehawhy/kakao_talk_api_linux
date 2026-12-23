@@ -1,4 +1,4 @@
-"""Independent read-only observations after one authenticated Chats-tab click."""
+"""Independent read-only observations after one authenticated public tab action."""
 from __future__ import annotations
 
 import json
@@ -23,7 +23,7 @@ def _ms(ns):
     return max(0,round(ns/1_000_000))
 
 
-def _decode_native(raw,geometry):
+def _decode_native(raw,geometry,target="chats"):
     try:
         if len(raw)>256:
             return {"state":"invalid_receipt"},None
@@ -32,7 +32,7 @@ def _decode_native(raw,geometry):
                                                      "bounds","client_bounds"} or
                 any(type(data[key]) is not int or data[key] not in {-2,-1,0,1}
                     for key in ("uia_selected","msaa_selected")) or
-                data["heading"] not in ("uia_chats","msaa_chats","unavailable")):
+                data["heading"] not in ("uia_"+target,"msaa_"+target,"unavailable")):
             return {"state":"invalid_receipt"},None
         identity=data["identity"]
         if (not isinstance(identity,list) or len(identity)!=2 or
@@ -67,10 +67,16 @@ def _command_failure(exc):
     return "context_unverified" if exc.returncode==32 else "command_failed"
 
 
-def baseline(guard,geometry):
+def _native_command(target):
+    if target=="friends":
+        return (*NATIVE_COMMAND[:2],"observe_friends_tab_state","가")
+    return NATIVE_COMMAND
+
+
+def baseline(guard,geometry,*,target="chats"):
     guard()
     try:
-        receipt=_decode_native(_run(*NATIVE_COMMAND,timeout=1.7),geometry)
+        receipt=_decode_native(_run(*_native_command(target),timeout=1.7),geometry,target)
     except DesktopCommandError as exc:
         receipt={"state":_command_failure(exc)},None
     guard()
@@ -84,8 +90,9 @@ class _NativeLane:
     checks. The child has no input action; we never wait on a desktop lock
     from a second Python thread or signal a shared wineserver.
     """
-    def __init__(self,geometry,identity,origin,deadline,guard,clock):
+    def __init__(self,geometry,identity,origin,deadline,guard,clock,target="chats"):
         self.geometry=geometry
+        self.target=target
         self.identity=identity
         self.origin=origin
         self.deadline=deadline
@@ -122,7 +129,7 @@ class _NativeLane:
                     except OSError:
                         outcome={"state":"invalid_receipt"}
                     else:
-                        outcome,identity=_decode_native(raw,self.geometry)
+                        outcome,identity=_decode_native(raw,self.geometry,self.target)
                         if identity is not None:
                             if self.identity is not None and self.identity!=identity:
                                 outcome={"state":"context_unverified"}
@@ -141,7 +148,7 @@ class _NativeLane:
             return
         if self.observations and self.observations[-1]["state"] in {"context_unverified","geometry_unverified","unavailable"}:
             return
-        if any(_chats(x) for x in self.observations):
+        if any(_selected(x,self.target) for x in self.observations):
             return
         self.guard()
         self.started=self.clock()
@@ -151,7 +158,7 @@ class _NativeLane:
         self.attempts+=1
         proc=None
         try:
-            proc=subprocess.Popen(NATIVE_COMMAND,stdin=subprocess.DEVNULL,
+            proc=subprocess.Popen(_native_command(self.target),stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
             self.process=proc
             # Even if an unrelated descendant held a copy of stdout open,
@@ -185,9 +192,14 @@ class _NativeLane:
         self._stop_running(reason)
 
 
-def _chats(receipt):
+def _selected(receipt,target):
     return (receipt.get("selection")=="selected" or
-            receipt.get("native_heading") in {"uia_chats","msaa_chats"})
+            receipt.get("native_heading") in {"uia_"+target,"msaa_"+target})
+
+
+def same_public_heading(first,second):
+    """Focus acquisition may repaint the rail, but must leave source heading intact."""
+    return _same(_area_images(first)[0],_area_images(second)[0])
 
 
 def _area_images(image):
@@ -218,12 +230,16 @@ def rendered_baseline(reference):
 
 
 def observe(control,guard,geometry,bounds,reference,initial_view,native_baseline,
-            dispatch_ns,returned_ns,request_ns,*,clock=time.monotonic_ns,sleep=time.sleep):
+            dispatch_ns,returned_ns,request_ns,*,clock=time.monotonic_ns,sleep=time.sleep,
+            target="chats",transport="x11_click"):
     deadline=min(returned_ns+WINDOW_NS,request_ns+21*NSEC)
     native_before,identity=native_baseline
-    native=_NativeLane(geometry,identity,dispatch_ns,deadline,guard,clock)
-    trace={"dispatch_monotonic_ns":dispatch_ns,"x11_command_return_ms":_ms(returned_ns-dispatch_ns),
+    native=_NativeLane(geometry,identity,dispatch_ns,deadline,guard,clock,target)
+    timing=("x11_command_return_ms" if transport=="x11_click" else "native_key_ack_to_receipt_ms")
+    trace={"dispatch_monotonic_ns":dispatch_ns,timing:_ms(returned_ns-dispatch_ns),
            "native_baseline":native_before,"rendered_heading_baseline":initial_view,"samples":[]}
+    if transport!="x11_click":
+        trace.update(target=target,dispatch_clock="server_prekey_ack")
     try:
         original=_area_images(reference)
     except (ValueError,OSError):
@@ -241,8 +257,8 @@ def observe(control,guard,geometry,bounds,reference,initial_view,native_baseline
             now=clock()
             if now>=deadline:
                 break
-            if first_heading is not None and any(_chats(n) for n in native.observations):
-                stop="rendered_and_native_chats_observed"
+            if first_heading is not None and any(_selected(n,target) for n in native.observations):
+                stop="rendered_and_native_"+target+"_observed"
                 break
             if now<next_sample:
                 # Poll the other process independently while waiting for the
@@ -293,7 +309,7 @@ def observe(control,guard,geometry,bounds,reference,initial_view,native_baseline
                 sample["heading_read"]="unchanged_public_heading_pixels"
             previous=images
             sample["rendered_heading"]=prior_view
-            if prior_view=="chats" and initial_view!="chats" and first_heading is None:
+            if prior_view==target and initial_view!=target and first_heading is None:
                 # A later successful OCR may establish the heading in an
                 # earlier crop only when the full public crop is unchanged.
                 first_heading=generation_ms or sample["capture_ms"]
@@ -306,22 +322,24 @@ def observe(control,guard,geometry,bounds,reference,initial_view,native_baseline
     finally:
         native.close("timeout" if clock()>=deadline else "cancelled")
     trace["native_observations"]=native.observations
-    first_native=next((n["window_ms"] for n in native.observations if _chats(n)),None)
+    first_native=next((n["window_ms"] for n in native.observations if _selected(n,target)),None)
     if stop=="capture_or_context_unverified":
         result="context_unverified"
-    elif initial_view=="chats" or _chats(native_before):
-        result="chats_evidence_preexisted"
+    elif initial_view==target or _selected(native_before,target):
+        result=target+"_evidence_preexisted"
     elif first_native is not None and first_heading is not None:
         result=("native_confirmation_precedes_capture" if first_native[1]<first_heading[0] else
                 "capture_precedes_native_confirmation" if first_heading[1]<first_native[0] else
                 "both_confirmed_observation_intervals_overlap")
     elif first_native is not None:
-        result="native_chats_observed_render_unconfirmed"
+        result="native_"+target+"_observed_render_unconfirmed"
     elif first_heading is not None:
-        result="rendered_chats_observed_native_unconfirmed"
+        result="rendered_"+target+"_observed_native_unconfirmed"
     else:
         result="transition_unconfirmed"
     trace.update(end_ms=_ms(clock()-dispatch_ns),stop=stop,result=result,
-                 first_native_chats_ms=first_native,first_rendered_chats_capture_ms=first_heading,
                  first_header_pixel_change_ms=first_pixels)
+    suffix=target if transport=="x11_click" else "target"
+    trace.update({f"first_native_{suffix}_ms":first_native,
+                  f"first_rendered_{suffix}_capture_ms":first_heading})
     return trace

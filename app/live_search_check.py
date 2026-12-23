@@ -10,7 +10,7 @@ import time
 
 from PIL import ImageChops, ImageDraw
 
-from app import tab_timeline
+from app import tab_keyboard, tab_timeline
 from app import accessibility_navigation as nav, keyboard_focus, search_result_evidence, window_maximize
 from app.accessibility_overlay import _crop, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _ocr, _pointer_path, confirm_pointer, settle_pointer
@@ -186,14 +186,17 @@ class LiveSearchCheck:
         # Serialization uses the same desktop lock as other Kakao actions.
         # A worker restart intentionally invalidates all transient proofs.
         self.tabs={}
+        self.keyboard_tab_requests={}
 
     def _guard(self,shell,geometry,authorize):
         authorize()
         if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=geometry:
             raise LiveSearchError("kakao_main_changed")
 
-    def _snapshot(self,shell,geometry,authorize,query=None,*,title_key=None):
+    def _snapshot(self,shell,geometry,authorize,query=None,*,title_key=None,native_timeout=None):
         options={"result_title_key":title_key} if title_key is not None else {}
+        if native_timeout is not None:
+            options["native_timeout"]=native_timeout
         frame=nav._observe(authorize,self.desktop,target_name=query,native_context=True,**options)
         self._guard(shell,geometry,authorize)
         if frame.get("_native_shell")!=shell or tuple(frame.get("_native_geometry",()))!=geometry:
@@ -496,6 +499,101 @@ class LiveSearchCheck:
             reason=(exc.reason if isinstance(exc,LiveSearchError) else str(exc)
                     if str(exc)=="navigation_pointer_unverified" else "chat_tab_readback_failed")
             error=LiveSearchError(reason,attempted or getattr(exc,"attempted",False))
+            error.tab_trace=trace
+            raise error from exc
+
+    def _keyboard_tab(self,session,target,request,authorize,*,started):
+        # This diagnostic cannot issue any search ticket, even on a visible
+        # transition. Invalidate this browser's old ticket's authority too.
+        now=self.clock()
+        self.keyboard_tab_requests={k:v for k,v in self.keyboard_tab_requests.items() if v>=now}
+        key=(session,request)
+        if not request or key in self.keyboard_tab_requests or len(self.keyboard_tab_requests)>=64:
+            raise LiveSearchError("keyboard_tab_request_already_used")
+        self.keyboard_tab_requests[key]=now+300
+        for token in list(self.tabs):
+            if secrets.compare_digest(self.tabs[token].session,session):
+                del self.tabs[token]
+
+        trace={"transport":"native_tab_space","target":target,"key_attempted":False}
+        request_ns=int(started*tab_timeline.NSEC)
+        try:
+            shell=shell_identity(int(_run("xdotool","getactivewindow",timeout=1)),focused=True)
+            geo=_geometry(shell)
+            def guard():
+                self._guard(shell,geo,authorize)
+            frame=self._snapshot(shell,geo,authorize,native_timeout=4)
+            source=self._view(frame)
+            trace.update(initial_view=source,client_size=list(geo[2:]))
+            if source==target:
+                return {"state":"keyboard_tab_already_selected","before":source,"after":source,
+                        "action_attempted":False,**trace}
+            if source not in {"friends","chats"}:
+                raise LiveSearchError("keyboard_tab_source_unverified")
+            reference=_image(frame)
+            initial_focus=keyboard_focus.raw_x11_focus(shell.id)
+            before_native=tab_timeline.baseline(guard,geo,target=target)
+            trace["native_baseline"]=before_native[0]
+            if tab_timeline._selected(before_native[0],target):
+                raise LiveSearchError("keyboard_tab_baseline_conflict")
+
+            def approve():
+                guard()
+                if keyboard_focus.raw_x11_focus(shell.id)!=initial_focus:
+                    raise LiveSearchError("keyboard_tab_x11_focus_changed")
+                image=_crop(self.desktop.screenshot_png(timeout=.36),frame["bounds"])
+                if not tab_timeline.same_public_heading(reference,image):
+                    raise LiveSearchError("keyboard_tab_source_changed_before_key")
+                guard()
+                if keyboard_focus.raw_x11_focus(shell.id)!=initial_focus:
+                    raise LiveSearchError("keyboard_tab_x11_focus_changed")
+            outcome,ack,returned=tab_keyboard.press(
+                target,geo,approve,min(time.monotonic_ns()+6*tab_timeline.NSEC,
+                                       request_ns+16*tab_timeline.NSEC))
+            trace.update(key_receipt=outcome,key_attempted=ack is not None and outcome!="prekey_focus_changed")
+            if not trace["key_attempted"]:
+                raise LiveSearchError("keyboard_tab_prekey_refused")
+            timeline=tab_timeline.observe(
+                self.desktop,guard,geo,frame["bounds"],reference,source,before_native,
+                ack,returned,request_ns,target=target,transport="native_tab_space")
+            trace["input_timeline"]=timeline
+            print("KAKAO_KEYBOARD_TAB_TIMELINE",target,timeline,flush=True)
+            if timeline["stop"]=="capture_or_context_unverified":
+                raise LiveSearchError("keyboard_tab_context_changed",True)
+            observed=timeline["first_rendered_target_capture_ms"]
+            positive=observed is not None
+            settled=source
+            list_ready=False
+            # Ordinary readback is distinct from the timing observation. It
+            # may see a late heading; its timing is not part of the 5s lane.
+            try:
+                if time.monotonic_ns()<request_ns+22*tab_timeline.NSEC:
+                    after=self._snapshot(shell,geo,authorize,native_timeout=2.2)
+                    settled=self._view(after)
+                    trace["normal_readback_ms"]=tab_timeline._ms(time.monotonic_ns()-ack)
+                    layout=nav._layout(after)
+                    list_ready=settled=="chats" and nav._header(after) and any(
+                        r[5]==50008 and r[1]>=layout[2] and r[3]>=geo[2]//3 and
+                        r[4]>=geo[3]//4 and r[2]>=65 and nav._hit(r) for r in after["rows"])
+                else:
+                    settled="unavailable"
+            except (DesktopError,ValueError,OSError) as exc:
+                if isinstance(exc,LiveSearchError) and exc.reason=="kakao_main_changed":
+                    raise
+                settled="unavailable"
+            guard()
+            trace.update(normal_view=settled,chat_list_ready=list_ready)
+            if positive and settled in {"friends","chats"} and settled!=target:
+                raise LiveSearchError("keyboard_tab_readback_conflict",True)
+            if outcome!="space_sent":
+                raise LiveSearchError("keyboard_tab_dispatch_unconfirmed",True)
+            if not positive and settled!=target:
+                raise LiveSearchError("keyboard_tab_transition_unconfirmed",True)
+            return {"state":"keyboard_tab_verified","before":source,"after":target,
+                    "action_attempted":True,**trace}
+        except (DesktopError,ValueError,OSError) as exc:
+            reason=exc.reason if isinstance(exc,LiveSearchError) else "keyboard_tab_observation_failed"
+            error=LiveSearchError(reason,trace["key_attempted"] or getattr(exc,"attempted",False))
             error.tab_trace=trace
             raise error from exc
 
@@ -1231,6 +1329,8 @@ class LiveSearchCheck:
                     item.result=None
             if stage=="tab":
                 return self._tab(session,authorize,started=started)
+            if stage in {"keyboard_friends","keyboard_chats"}:
+                return self._keyboard_tab(session,stage.removeprefix("keyboard_"),request,authorize,started=started)
             book=self.tabs.get(tab)
             if not book or not secrets.compare_digest(book.session,session):
                 raise LiveSearchError("search_ticket_invalid")

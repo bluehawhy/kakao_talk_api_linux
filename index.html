@@ -250,6 +250,8 @@
           <fieldset class="controls" aria-label="채팅 검색 단계별 검수">
             <legend>채팅 검색 검수 · 방은 열지 않습니다</legend>
             <button id="live-search-tab" type="button" disabled>1. 친구 → 채팅 탭</button>
+            <button id="live-search-keyboard-chats" type="button" disabled>키보드: 친구 → 채팅</button>
+            <button id="live-search-keyboard-friends" type="button" disabled>키보드: 채팅 → 친구</button>
             <label>검색어 <input id="live-search-query" maxlength="32" autocomplete="off" disabled></label>
             <button id="live-search-write" type="button" disabled>2. 검색창에 입력</button>
             <label>방 유형 <select id="live-search-kind" disabled><option value="">이름만 확인</option><option value="direct">1:1</option><option value="group">그룹</option></select></label>
@@ -1122,11 +1124,13 @@
             asciiX11=el("ascii-x11"), asciiFocusX11=el("ascii-focus-x11"),
             asciiAppendX11=el("ascii-append-x11"), asciiFocusAppendX11=el("ascii-focus-append-x11"),
             status=el("status");
+      const tabKeys={keyboard_chats:el("keyboard-chats"),keyboard_friends:el("keyboard-friends")};
       const diagnostics={motion,motion_x11:motionX11,ascii_x11:asciiX11,ascii_focus_x11:asciiFocusX11,
         ascii_append_x11:asciiAppendX11,ascii_focus_append_x11:asciiFocusAppendX11};
       let tabProof=null, queryProof=null, busy=false, generation=0;
       const sync=()=>{
         tab.disabled=!token||busy;
+        for(const button of Object.values(tabKeys)) button.disabled=tab.disabled;
         query.disabled=!token||busy||!tabProof;
         for(const button of Object.values(diagnostics)) button.disabled=query.disabled;
         write.disabled=titleScan.disabled=query.disabled||!query.value.trim();
@@ -1141,11 +1145,14 @@
       window.addEventListener("pagehide",reset);
       screenRefreshButton.addEventListener("click",reset);
       const run=async stage=>{
-        if(!token||busy||(stage!=="tab"&&!tabProof)||(stage==="results"&&!queryProof)) return;
+        const keyboardTab=Object.hasOwn(tabKeys,stage);
+        if(!token||busy||(!keyboardTab&&stage!=="tab"&&!tabProof)||(stage==="results"&&!queryProof)) return;
         const session=token, id=++generation, body={stage};
         const searchArea=stage==="ascii_append_x11"||stage==="ascii_focus_append_x11"?"검색창":"빈 검색창";
-        if(stage==="tab"){tabProof=queryProof=null;}
-        else{
+        if(stage==="tab"||keyboardTab){
+          tabProof=queryProof=null;
+          if(keyboardTab) body.request_id=crypto.randomUUID();
+        }else{
           body.tab_ticket=tabProof;
           if(stage==="query"){
             if(!query.value.trim()) return;
@@ -1171,7 +1178,16 @@
             " (현재 표시 "+r.visible_rows+"건 · 전체 이름 일치 순번 "+(r.exact_rows.join(", ")||"없음")+")":"";
           const titleCheck=stage==="title_scan" && r.state==="visible_result_title_scan" &&
             Number.isInteger(r.visible_rows)&&Number.isInteger(r.verified_titles)&&Array.isArray(r.exact_rows);
+          const tabName=r.after==="chats"?"채팅":r.after==="friends"?"친구":"대상";
+          const captureMs=r.input_timeline?.first_rendered_target_capture_ms;
+          const normalMs=r.normal_readback_ms;
+          const observedTime=Array.isArray(captureMs)&&captureMs.length===2&&captureMs.every(Number.isInteger)?
+            " 키 요청 후 첫 확인 캡처: "+captureMs[0]+"~"+captureMs[1]+"ms.":
+            Number.isInteger(normalMs)?" 키 요청 후 화면 확인: "+normalMs+"ms.":"";
           const messages={
+            keyboard_tab_verified:"키보드로 "+tabName+" 탭 전환을 확인했어요."+observedTime+
+              (r.after==="chats"?" 채팅 목록 준비: "+(r.chat_list_ready?"확인.":"미확인."):""),
+            keyboard_tab_already_selected:"이미 "+tabName+" 탭이에요. 키를 보내거나 전환 시간을 측정하지 않았어요.",
             visible_result_title_scan:titleCheck ?
               "보이는 "+r.visible_rows+"건 중 제목 "+r.verified_titles+"건 확인. 전체 이름 일치 "+r.exact_rows.length+
                 "건"+(r.visible_titles_complete?"":" (미확인 제목 있음)")+". 검색어를 입력하거나 방을 열지 않았어요." :
@@ -1202,6 +1218,14 @@
           status.textContent=error.code==="search_value_pattern_unavailable" ?
             "현재 검색창에서 접근성 값 설정을 확인하지 못했어요. 검색어는 입력하지 않았어요." :
             "검수 중단 ("+(error.code||"live_search_unavailable")+"). 자동 재시도하지 않아요.";
+          if(keyboardTab&&error.detail?.tab_trace){
+            const trace=error.detail.tab_trace;
+            const why=trace.key_receipt?" ("+trace.key_receipt+")":"";
+            status.textContent=(trace.key_attempted?
+              "키보드를 한 번 시도했지만 탭 전환은 확인하지 못했어요.":
+              "현재 탭이나 대상 키보드 포커스를 확인하지 못해 키를 보내지 않았어요.")+why+
+              " 마우스로 대신 누르거나 재시도하지 않아요.";
+          }
           if(error.detail?.keyboard_preflight?.focus_click_attempted&&!error.detail.keyboard_preflight.key_attempted){
             status.textContent+=" 검색창 클릭은 시도했지만 a는 누르지 않았어요.";
           }
@@ -1210,6 +1234,7 @@
         }
       };
       tab.addEventListener("click",()=>run("tab"));
+      for(const [stage,button] of Object.entries(tabKeys)) button.addEventListener("click",()=>run(stage));
       write.addEventListener("click",()=>run("query"));
       results.addEventListener("click",()=>run("results"));
       titleScan.addEventListener("click",()=>run("title_scan"));
