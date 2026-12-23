@@ -3474,6 +3474,160 @@ static int probe_history_bottom(const Client &c,const wchar_t *encoded) {
     return report(prior==0?"not_scrollable":prior==1?"at_bottom":"not_at_bottom");
 }
 
+// Private, scoped visible bubble reads. The caller supplies the visually
+// segmented boxes; native text is never fetched until role, geometry and
+// current room ownership have been checked. No document-range, ValuePattern,
+// broad MSAA subtree or UI input is used here.
+static bool bubble_contains(const RECT &outer,const RECT &inner) {
+    return inner.left>=outer.left && inner.top>=outer.top &&
+           inner.right<=outer.right && inner.bottom<=outer.bottom &&
+           inner.right>inner.left && inner.bottom>inner.top;
+}
+static bool bubble_overlap(const RECT &a,const RECT &b) {
+    return a.left<b.right && b.left<a.right && a.top<b.bottom && b.top<a.bottom;
+}
+static bool bubble_parse_rect(const wchar_t *&p,RECT &r) {
+    LONG *fields[]={&r.left,&r.top,&r.right,&r.bottom};
+    for(int i=0;i<4;++i) {
+        bool neg=*p==L'-';
+        if(neg) ++p;
+        if(*p<L'0' || *p>L'9') return false;
+        LONG v=0;
+        int digits=0;
+        do {
+            if(++digits>6) return false;
+            v=v*10+(*p++-L'0');
+            if(v>100000) return false;
+        } while(*p>=L'0' && *p<=L'9');
+        *fields[i]=neg?-v:v;
+        if(i<3 && *p++!=L',') return false;
+    }
+    return r.right>r.left && r.bottom>r.top;
+}
+static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
+    if(!encoded || !c.guard() || !_wcsicmp(c.title,L"KakaoTalk") ||
+       !wcscmp(c.title,L"카카오톡") || wcslen(encoded)>1024) return 30;
+    const wchar_t *p=encoded;
+    RECT supplied{};
+    if(!bubble_parse_rect(p,supplied) || !EqualRect(&supplied,&c.bounds)) return 32;
+    std::vector<RECT> boxes;
+    const LONG w=supplied.right-supplied.left,h=supplied.bottom-supplied.top;
+    if(w<120 || h<180) return 30;
+    while(*p) {
+        RECT box{};
+        if(*p++!=L';' || boxes.size()>=24 || !bubble_parse_rect(p,box) ||
+           !bubble_contains(supplied,box) || box.top<supplied.top+64 ||
+           box.bottom>supplied.bottom-24 || box.right-box.left<8 ||
+           box.bottom-box.top<8) return 30;
+        for(const RECT &previous:boxes)
+            if(bubble_overlap(previous,box)) return 30;
+        boxes.push_back(box);
+    }
+    if(boxes.empty()) return 30;
+    for(const RECT &box:boxes) {
+        const LONG bx=box.right-box.left,by=box.bottom-box.top;
+        for(const LONG px : {box.left+bx/4,box.left+bx/2,box.left+3*bx/4})
+            if(!native_owned_point(c,POINT{px,box.top+by/2})) return 32;
+    }
+    auto controls=all_controls(c);
+    const int n=count(controls.get());
+    if(n<=0 || n>256) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
+    // Confirm a singular composer boundary before reading a Text node. The
+    // caller's visual geometry alone cannot make an editor or toolbar a bubble.
+    LONG composer_top=0;
+    for(int i=0;i<n;++i) {
+        auto e=at(controls.get(),i);
+        CONTROLTYPEID role=0; RECT r{};
+        if(!e || FAILED(e->get_CurrentControlType(&role))) continue;
+        if(role!=UIA_EditControlTypeId || FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+           !bubble_contains(supplied,r) || r.top<supplied.top+h/2 ||
+           r.right-r.left<w/3 || r.bottom-r.top<16) continue;
+        if(!c.owns(e.get()) || explicit_bool(e.get(),UIA_IsOffscreenPropertyId)==1) continue;
+        if(composer_top) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
+        composer_top=r.top;
+    }
+    if(!composer_top) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
+    for(const RECT &box:boxes) if(box.bottom>composer_top) return 30;
+    struct BubbleValue { String text; bool ambiguous=false; bool msaa=false; };
+    std::vector<BubbleValue> values(boxes.size());
+    const auto owns_text=[&](IUIAutomationElement *e,const RECT &expected) {
+        RECT r{};
+        CONTROLTYPEID role=0;
+        if(!c.guard() || FAILED(e->get_CurrentControlType(&role)) || role!=UIA_TextControlTypeId ||
+           FAILED(e->get_CurrentBoundingRectangle(&r)) || !EqualRect(&r,&expected) ||
+           explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 || !c.owns(e)) return false;
+        POINT center{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+        return room_owns_hwnd(c,WindowFromPoint(center)) && c.guard();
+    };
+    size_t total=0;
+    for(int i=0;i<n;++i) {
+        auto e=at(controls.get(),i);
+        CONTROLTYPEID role=0; RECT r{};
+        if(!e || FAILED(e->get_CurrentControlType(&role)) || role!=UIA_TextControlTypeId ||
+           FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
+        size_t box=boxes.size();
+        for(size_t k=0;k<boxes.size();++k) {
+            if(bubble_contains(boxes[k],r)) { box=k; break; }
+        }
+        if(box==boxes.size() || values[box].ambiguous) continue;
+        auto &value=values[box];
+        // Explicit contradictory visibility/ownership must not become a
+        // positive result. Unknown visibility simply leaves provider absent.
+        int off=explicit_bool(e.get(),UIA_IsOffscreenPropertyId);
+        UIA_HWND native=nullptr;
+        if(off==1 || (SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native &&
+                     !room_owns_hwnd(c,reinterpret_cast<HWND>(native)))) {
+            value.ambiguous=true; value.text.reset(); continue;
+        }
+        if(!owns_text(e.get(),r)) continue;
+        String uia_text,msaa_text;
+        BSTR raw=nullptr;
+        if(SUCCEEDED(e->get_CurrentName(&raw))) uia_text.reset(raw);
+        else SysFreeString(raw);
+        auto legacy=reviewed_pattern<IUIAutomationLegacyIAccessiblePattern>(
+              e.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+        DWORD legacy_role=0;
+        if(legacy && SUCCEEDED(legacy->get_CurrentRole(&legacy_role)) && legacy_role==ROLE_SYSTEM_STATICTEXT) {
+            raw=nullptr;
+            if(!owns_text(e.get(),r)) return 32;
+            if(SUCCEEDED(legacy->get_CurrentName(&raw))) msaa_text.reset(raw);
+            else SysFreeString(raw);
+        }
+        if(!owns_text(e.get(),r)) return 32;
+        const UINT u=uia_text?SysStringLen(uia_text.get()):0,m=msaa_text?SysStringLen(msaa_text.get()):0;
+        if(!u && !m) continue;
+        if(u>2048 || m>2048 || (u && m && (u!=m || wmemcmp(uia_text.get(),msaa_text.get(),u))) ||
+           value.text) { value.ambiguous=true; value.text.reset(); continue; }
+        value.msaa=!u;
+        value.text=u?std::move(uia_text):std::move(msaa_text);
+        total+=SysStringLen(value.text.get());
+        if(total>8192) return 30;
+    }
+    if(!c.guard()) return 32;
+    // ASCII JSON escapes preserve all UTF-16 code units (including CR/LF,
+    // quotation marks and surrogate pairs) without locale or normalization.
+    // Stdout is a private API capture, never the operational log.
+    std::printf("{\"rows\":[");
+    bool comma=false;
+    for(size_t i=0;i<values.size();++i) {
+        const auto &v=values[i];
+        if(v.ambiguous || !v.text) continue;
+        std::printf("%s[%zu,\"%s\",\"",comma?",":"",i,v.msaa?"msaa":"uia");
+        for(UINT j=0;j<SysStringLen(v.text.get());++j)
+            std::printf("\\u%04x",unsigned(v.text.get()[j]));
+        std::printf("\"]");
+        comma=true;
+    }
+    std::printf("],\"ambiguous\":[");
+    comma=false;
+    for(size_t i=0;i<values.size();++i) if(values[i].ambiguous) {
+        std::printf("%s%zu",comma?",":"",i);
+        comma=true;
+    }
+    puts("]}");
+    return c.guard()?0:32;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
@@ -3490,6 +3644,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
+    if(!wcscmp(mode,L"read_visible_bubbles")) return read_visible_bubbles(c,expected_text);
     if(!wcscmp(mode,L"probe_history_bottom")) return probe_history_bottom(c,expected_text);
     if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
     if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
@@ -3646,12 +3801,13 @@ int wmain(int argc,wchar_t **argv) {
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
     if(keyboard_tab && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
+    const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    const bool accepts_extra=history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -3660,14 +3816,14 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=history_bottom_mode || chat_tree_mode || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=visible_bubbles_mode || history_bottom_mode || chat_tree_mode || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||

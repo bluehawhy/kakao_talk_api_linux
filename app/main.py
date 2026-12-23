@@ -43,7 +43,7 @@ from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
 from app.current_chat import CurrentChat
 from app.strict_direct_send import StrictDirectSend
-from app import bubble_preview, chat_tree, window_maximize
+from app import bubble_preview, chat_tree, visible_bubbles, window_maximize
 from app.hybrid_review import HybridReview
 from app.open_review import OpenReview
 from app.live_search_check import LiveSearchCheck, LiveSearchError
@@ -1533,6 +1533,29 @@ def preview_visible_chat_bubbles(authorization: str | None = Header(default=None
         if code not in allowed:
             code="bubble_preview_unavailable"
         print("KAKAO_BUBBLE_PREVIEW blocked",code,flush=True)
+        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
+
+
+class VisibleBubbleReadRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    room_name: StrictStr = Field(min_length=1,max_length=120)
+
+
+@app.post("/v1/desktop/chat-send/visible-bubbles")
+def read_visible_chat_bubbles(body: VisibleBubbleReadRequest, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        return JSONResponse(visible_bubbles.capture(_web_chat_send.hybrid,body.room_name,auth),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        code=getattr(exc,"code",str(exc))
+        allowed={"not_a_chat_window","visible_bubbles_room_changed","visible_bubbles_boundary_unverified",
+                 "visible_bubbles_region_too_large","visible_bubbles_window_changed","visible_bubbles_frame_changed",
+                 "visible_bubbles_native_invalid","visible_bubbles_time_budget"}
+        if code not in allowed:
+            code="visible_bubbles_unavailable"
+        print("KAKAO_VISIBLE_BUBBLES blocked",code,flush=True)
         return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
 
 

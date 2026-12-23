@@ -162,11 +162,21 @@
         <section class="card tools" aria-labelledby="chat-read-current-title">
           <h3 id="chat-read-current-title">말풍선 읽기</h3>
           <div class="controls">
-            <button id="web-chat-send-read" type="button" disabled>열린 채팅방 말풍선 읽기</button>
-            <button id="web-chat-send-archive" type="button" disabled>이 채팅방 저장 결과 보기</button>
+            <button id="visible-bubbles-read" type="button" disabled>현재 화면 말풍선 읽기</button>
+            <button id="visible-bubbles-clear" type="button" hidden>읽은 결과 지우기</button>
           </div>
-          <p class="ocr-summary">확인한 채팅창에서 받은 메시지만 OCR로 읽어 저장해요. 다른 채팅방은 열지 않아요.</p>
-          <ol id="web-chat-send-read-results" aria-label="열린 채팅방에서 읽어 저장한 받은 메시지"></ol>
+          <p class="ocr-summary">이미 열린 채팅방에서 보이는 텍스트 말풍선만 위에서 아래로 읽어요. 스크롤하거나 저장하지 않아요. 화면 인식 결과는 실제 문구와 다를 수 있어요.</p>
+          <p id="visible-bubbles-status" class="row-status" role="status" aria-live="polite"></p>
+          <ol id="visible-bubbles-items" hidden aria-label="현재 화면에서 읽은 말풍선"></ol>
+          <details>
+            <summary>받은 메시지 저장·조회</summary>
+            <div class="controls">
+              <button id="web-chat-send-read" type="button" disabled>열린 채팅방 받은 메시지 읽고 저장</button>
+              <button id="web-chat-send-archive" type="button" disabled>이 채팅방 저장 결과 보기</button>
+            </div>
+            <p class="ocr-summary">별도로 요청할 때만 대화창을 스크롤해 받은 메시지를 읽어 저장해요.</p>
+            <ol id="web-chat-send-read-results" aria-label="열린 채팅방에서 읽어 저장한 받은 메시지"></ol>
+          </details>
         </section>
         <section class="card tools" aria-labelledby="chat-send-current-title">
           <h3 id="chat-send-current-title">채팅 보내기</h3>
@@ -2156,10 +2166,77 @@
       reset();
     })();
     (() => {
+      const el=id=>document.getElementById("visible-bubbles-"+id);
+      const read=el("read"),clear=el("clear"),message=el("status"),items=el("items");
+      let revision=0,pending=null;
+      const sync=()=>{read.disabled=!token||!!pending;};
+      const reset=()=>{
+        revision++;
+        if(pending)pending.abort();
+        pending=null;items.replaceChildren();items.hidden=clear.hidden=true;message.textContent="";sync();
+      };
+      for(const event of ["kakao-chat-session","kakao-chat-window-changed","kakao-chat-window-closed","kakao-current-room-observed","pagehide"]){
+        window.addEventListener(event,reset);
+      }
+      clear.addEventListener("click",reset);
+      read.addEventListener("click",async ()=>{
+        if(!token||pending)return;
+        reset();
+        const generation=revision,session=token;
+        const current=()=>revision===generation&&token===session;
+        const controller=new AbortController();pending=controller;sync();
+        message.textContent="현재 화면에서 보이는 말풍선을 읽는 중이에요. 스크롤이나 저장은 하지 않아요.";
+        try{
+          const room=await api("/v1/desktop/chat-send/current-room",{signal:controller.signal});
+          if(!current())return;
+          if(room.state!=="open"||typeof room.room_name!=="string"||!room.room_name){
+            message.textContent="먼저 카카오톡 채팅방을 열어 주세요.";return;
+          }
+          const data=await api("/v1/desktop/chat-send/visible-bubbles",{
+            method:"POST",headers:{"Content-Type":"application/json"},signal:controller.signal,
+            body:JSON.stringify({room_name:room.room_name})
+          });
+          if(!current())return;
+          if(data.room_name!==room.room_name||!Array.isArray(data.items)||data.items.length>24)throw new Error("invalid_result");
+          let readCount=0,ocrCount=0;
+          const fragment=document.createDocumentFragment();
+          for(const row of data.items){
+            const li=document.createElement("li"),label=document.createElement("strong"),text=document.createElement("div");
+            const direction=({incoming:"받은 말",outgoing:"보낸 말"})[row.direction]||"방향 미확인";
+            const source=({uia:"접근성",msaa:"접근성",ocr:"화면 인식 · 오차 가능"})[row.source];
+            const seen=row.status==="read"&&typeof row.text==="string"&&row.text.length>0;
+            label.textContent=direction+" · "+(seen&&source?source:"읽지 못함");
+            text.style.whiteSpace="pre-wrap";text.style.overflowWrap="anywhere";
+            text.textContent=seen?row.text:row.status==="provider_conflict"?"접근성 정보가 서로 달라 읽지 않았어요.":"내용을 확인하지 못했어요.";
+            if(seen){readCount++;if(row.source==="ocr")ocrCount++;}
+            li.append(label,text);fragment.append(li);
+          }
+          items.replaceChildren(fragment);
+          items.hidden=clear.hidden=data.items.length===0;
+          message.textContent=data.items.length===0?"현재 화면에서 텍스트 말풍선을 찾지 못했어요. 대화가 없다는 뜻은 아니에요.":
+            "보이는 말풍선 "+data.items.length+"개 중 "+readCount+"개 읽었어요."
+              +(ocrCount?" 화면 인식 "+ocrCount+"개는 실제 문구와 다를 수 있어요.":"")
+              +(data.clipped_or_limited?" 잘렸거나 범위를 벗어난 말풍선은 제외했어요.":"");
+        }catch(error){
+          if(!current())return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          message.textContent=({
+            not_a_chat_window:"먼저 카카오톡 채팅방을 열어 주세요.",
+            visible_bubbles_room_changed:"열린 채팅방이 바뀌어서 읽지 않았어요.",
+            visible_bubbles_window_changed:"카카오톡 창 위치가 바뀌거나 가려져서 읽지 않았어요.",
+            visible_bubbles_frame_changed:"읽는 동안 대화 화면이 바뀌어서 결과를 표시하지 않았어요. 화면이 멈춘 뒤 다시 눌러 주세요.",
+            visible_bubbles_boundary_unverified:"말풍선 영역과 입력칸을 구분하지 못했어요. 화면이 비어 있다면 창을 복원한 뒤 다시 눌러 주세요.",
+            visible_bubbles_region_too_large:"보이는 영역이 너무 커요. 채팅창 크기를 줄인 뒤 다시 눌러 주세요."
+          })[error.code]||"말풍선을 읽지 못했어요.";
+        }finally{if(current()){pending=null;sync();}}
+      });
+      sync();
+    })();
+    (() => {
       const name=document.getElementById("web-active-chat-room");
       const field=document.getElementById("web-chat-send-room");
       let revision=0,busy=false,manual=false,session=null;
-      let state="unknown",activeRoom="";
+      let state="unknown",activeRoom="",lastObservedRoom=null;
       function show(text,visible=false){
         if(name.textContent!==text)name.textContent=text;
         name.classList.toggle("sr-only",!visible);
@@ -2177,9 +2254,15 @@
         }
       }
       function display(next,value=""){
+        const observed=next==="open"?value:next==="none"?"":null;
+        const changed=observed!==null&&lastObservedRoom!==null&&observed!==lastObservedRoom;
+        // A short-lived desktop read lock returns unknown; it does not
+        // prove the user switched rooms or cancel the in-progress read.
+        if(observed!==null)lastObservedRoom=observed;
         state=next;activeRoom=value;
         if(!manual&&field.value!==value)field.value=value;
         render();
+        if(changed)window.dispatchEvent?.(new Event("kakao-current-room-observed"));
       }
       async function refresh(){
         if(busy||!token||document.hidden)return;
@@ -2206,7 +2289,7 @@
       field.addEventListener("input",()=>{manual=true;render();});
       window.addEventListener("kakao-chat-session",()=>{
         if(session===token)return;
-        session=token;revision++;busy=false;manual=false;
+        session=token;revision++;busy=false;manual=false;lastObservedRoom=null;
         display("unknown");
         if(token)refresh();
       });

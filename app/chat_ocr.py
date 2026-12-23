@@ -30,7 +30,7 @@ class Bubble:
     rect: tuple[int, int, int, int]
 
 
-def _bubble_boxes(image, *, scrolling=False, history=False):
+def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False):
     """Find connected white/yellow shapes by joining adjacent pixel runs.
 
     Kakao's default blue-gray conversation background is intentionally not
@@ -112,6 +112,8 @@ def _bubble_boxes(image, *, scrolling=False, history=False):
             continue
         if top > 1:
             result.append(Bubble("left" if color == 1 else "right", (left, top, right, bottom)))
+        elif visible_only:
+            incomplete = True  # Explicitly report any clipped candidate in a viewport read.
     result.sort(key=lambda bubble: (bubble.rect[1], bubble.rect[0]))
     limit=32 if history else MAX_BUBBLES
     return result[-limit:], incomplete or len(result) > limit
