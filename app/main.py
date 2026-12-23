@@ -1055,9 +1055,29 @@ def inspect_accessibility_names(image: bool = False, authorization: str | None =
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
     except (DesktopError,ValueError,OSError) as exc:
-        fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed"}
+        fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed",
+               "search_client_changed"}
         code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
-        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
+        # These are fixed receipts. Never log the exception payload, native
+        # stdout, Name strings, credentials, screenshot or bearer token.
+        reason="unknown"
+        if isinstance(exc,DesktopCommandError):
+            stage="native" if str(exc).startswith("wine ") else "x11"
+            kind=exc.kind if exc.kind in {"timeout","unavailable","exit"} else "unknown"
+            native_rc={30:"arguments",31:"provider",32:"owner"}.get(exc.returncode,"other")
+            reason=f"{stage}_{kind}_{native_rc}" if kind=="exit" else f"{stage}_{kind}"
+        elif isinstance(exc,ValueError):
+            reason={
+              "oversized":"snapshot_oversized","invalid schema":"snapshot_schema","invalid bounds":"snapshot_bounds",
+              "invalid row":"snapshot_row","invalid row values":"snapshot_row_values",
+              "invalid UIA Name scope":"name_scope","invalid UIA Name metadata":"name_count",
+              "invalid UIA Name evidence":"name_schema","UIA Name outside authorized scope":"name_out_of_scope",
+              "invalid UIA Name state":"name_state","UIA Name scope unverified":"scope_not_verified",
+              "invalid UIA action metadata":"action_metadata","invalid UIA action entry":"action_entry",
+             }.get(str(exc),"decode_or_geometry")
+        elif code!="accessibility_snapshot_unavailable": reason=code
+        print("KAKAO_UIA_NAME blocked",reason,flush=True)
+        return JSONResponse({"detail":{"code":code,"reason":reason}},status_code=409,headers=NO_STORE)
 
 
 class UiaNumberActionRequest(BaseModel):

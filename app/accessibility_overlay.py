@@ -56,7 +56,7 @@ def _valid_list_name(name):
             all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in name))
 
 
-def _parse_names(entries, ids, eligible, *, login=False, list_rows=frozenset()):
+def _parse_names(entries, ids, eligible, *, login=False, list_rows=frozenset(), redact_unknown=False):
     """Reject unexpected text as well as claims outside the reported scope."""
     if not isinstance(entries,list) or len(entries)!=len(ids):
         raise ValueError("invalid UIA Name metadata")
@@ -70,14 +70,20 @@ def _parse_names(entries, ids, eligible, *, login=False, list_rows=frozenset()):
             raise ValueError("invalid UIA Name evidence")
         idx,status,source,name=(e[k] for k in ("id","status","source","name"))
         if idx not in eligible and (status not in {"blocked_scope","blocked_policy","owner_unverified"} or source):
-            raise ValueError("UIA Name outside authorized scope")
+            if not redact_unknown:
+                raise ValueError("UIA Name outside authorized scope")
+            e.update(status="blocked_policy",source=None,name=None)
+            seen.add(idx)
+            continue
         if status=="read":
             if (type(name) is not str or not 1<=len(name)<=128 or not source or
                     not (name in allowed or (not login and
                          re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name)) or
                          (idx in list_rows and _valid_list_name(name)))):
-                raise ValueError("invalid scoped UIA Name")
-            if idx in list_rows and SENSITIVE_LIST_NAMES.search(name):
+                if not redact_unknown:
+                    raise ValueError("invalid scoped UIA Name")
+                e.update(status="blocked_policy",source=source,name=None)
+            if idx in list_rows and type(name) is str and SENSITIVE_LIST_NAMES.search(name):
                 # A provider can combine a title and preview. A secret label
                 # is enough to withhold that entire Name, not just its digits.
                 e.update(status="blocked_policy",name=None)
@@ -161,7 +167,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                     list_rows.add(idx)
                 if rail_slot or header_slot or row_slot:
                     eligible.add(idx)
-        _parse_names(data["names"],ids,eligible,list_rows=list_rows)
+        _parse_names(data["names"],ids,eligible,list_rows=list_rows,redact_unknown=scope=="signed_in_main")
         if scope=="main_unverified" and any(e["status"]!="blocked_scope" for e in data["names"]):
             raise ValueError("UIA Name scope unverified")
         action_rows=data.get("actionable",[])
@@ -180,8 +186,10 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
             seen.add(idx)
             _,x,y,w,h,role,*_=by_id[idx]
             name=evidence[idx]
-            if kind=="list_item" and idx in list_rows and name["status"]=="blocked_policy":
-                continue  # A masked row is never made an action target.
+            if name["status"]=="blocked_policy" and (kind!="search_edit" or name["source"] is not None):
+                continue  # A masked Name never grants a labelled action.
+            if kind=="list_item" and name["status"]!="read":
+                continue
             if kind=="search_edit":
                 valid=role==50004 and x>=rail and 58<=y<=125 and 12<=h<=48 and w>=min(width//8,120)
             elif kind=="list_item":
@@ -190,9 +198,10 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                 valid=role==50000 and x>=rail and y<=76 and 12<=w<=72 and 12<=h<=64
             else:
                 valid=role in {50000,50019} and x<rail and y<150 and 10<=w<=68 and 10<=h<=72
-            if not valid or (kind!="search_edit" and name["status"]!="read"):
-                raise ValueError("invalid UIA action provenance")
-            checked.append(item)
+            if valid and (kind=="search_edit" or name["status"]=="read"):
+                checked.append(item)
+            # An invalid optional capability is discarded. No action can be
+            # authorised by this row, but other read-only Names remain useful.
         data["actionable"]=checked
     if "search_caret" in data:
         caret=data["search_caret"]

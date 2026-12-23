@@ -284,8 +284,8 @@ class RawNameTests(unittest.TestCase):
         snapshot=overlay.align_snapshot(self.parse(),(10,20,368,640))
         self.assertEqual([n["id"] for n in snapshot["names"]],[1])
         self.data["names"][4].update(status="read",source="uia_current_name",name="가상 받은 메시지")
-        with self.assertRaisesRegex(ValueError,"outside authorized scope"):
-            self.parse()
+        denied=self.parse()["names"][4]
+        self.assertEqual(denied,{"id":5,"status":"blocked_policy","source":None,"name":None})
         self.data["names"][4].update(status="blocked_policy",source=None,name=None)
         self.data["name_scope"]="main_unverified"
         with self.assertRaisesRegex(ValueError,"outside authorized scope"):
@@ -303,8 +303,9 @@ class RawNameTests(unittest.TestCase):
     def test_list_item_outside_list_is_not_allowed(self):
         # 목적/방법: 같은 역할의 요소가 창 안에 있어도 검증된 목록 영역 바깥이면 Name 내보내기 금지.
         self.data["rows"][2][2]=560
-        with self.assertRaisesRegex(ValueError,"outside authorized scope"):
-            self.parse()
+        snapshot=self.parse()
+        self.assertEqual(snapshot["names"][2],{"id":3,"status":"blocked_policy","source":None,"name":None})
+        self.assertEqual(snapshot["names"][0]["name"],"채팅 (1)")
 
     def test_login_labels_allow_only_fixed_fields_and_fixed_mask(self):
         # 목적/방법: native 응답은 Name뿐이고 고정 별표에 실제 비밀번호 값·길이는 들어가지 않는다.
@@ -364,3 +365,18 @@ class RawNameTests(unittest.TestCase):
         with Image.open(BytesIO(base64.b64decode(overlay.public_name_preview(out)))) as image:
             self.assertEqual(image.getpixel((83,115)),(219,228,236))
             self.assertEqual(image.getpixel((8,85)),(255,0,0))
+
+    def test_unknown_provider_value_masks_only_row_and_fixed_log_never_echoes_secret(self):
+        # 목적/방법: 보이지 않는 외부 Name/지원 오류 원문을 빼고 나머지 행을 살린다.
+        self.data["names"][2]["name"]="샘플\u200b이름"
+        self.data["actionable"]=[{"id":1,"kind":"chats_tab"},{"id":3,"kind":"list_item"}]
+        snapshot=self.parse()
+        self.assertIsNone(snapshot["names"][2]["name"])
+        self.assertEqual(snapshot["actionable"],[{"id":1,"kind":"chats_tab"}])
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"), \
+                patch.object(overlay,"inspect",side_effect=ValueError("private not returned")):
+            r=client.post("/v1/desktop/accessibility/names",headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(r.status_code,409)
+            self.assertEqual(r.json()["detail"]["reason"],"decode_or_geometry")
+            self.assertNotIn("private not returned",r.text)
