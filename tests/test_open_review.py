@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from app.closed_room_target import Shell
 from app.internal_draft import Focus
 from app.named_chat import NamedChatError
-from app.open_review import OpenReview, _snapshot_evidence
+from app.open_review import OpenReview, _confirm_chats, _snapshot_evidence
 
 
 def snapshot(*, variant=None, exact=(False,False), dense=False):
@@ -125,7 +125,7 @@ class OpenReviewTests(TestCase):
             data["rows"][1][10]=48
         frames=[self.data,self.data,self.data if after is None else after]
         self.enterContext(patch("app.open_review.nav.inspect",side_effect=frames))
-        self.enterContext(patch("app.open_review.tab_timeline.rendered_baseline",return_value="chats"))
+        self.heading=self.enterContext(patch("app.open_review.tab_timeline.rendered_baseline",return_value="chats"))
         self.native=self.enterContext(patch("app.open_review.keyboard_focus.native_sample",
             return_value=dict(root=2,pid=3,focus=4,search_focus=1,modifiers_idle=1)))
         self.raw=self.enterContext(patch("app.open_review.keyboard_focus.raw_x11_focus",return_value=5))
@@ -153,6 +153,28 @@ class OpenReviewTests(TestCase):
         with self.assertRaisesRegex(NamedChatError,"focused_search_duplicate_request"):
             self._retry()
         self.h.select_open.assert_not_called()
+        self.assert_no_message_action()
+
+    def test_focused_retry_normal_public_heading_crop_recovers_timeline_unavailable(self):
+        self._focused_fixture()
+        self.heading.return_value="unavailable"
+        with patch("app.open_review.nav.visually_chat",return_value=True) as public:
+            self.assertEqual(self._retry()["state"],"search_input_unconfirmed")
+        self.assertEqual(public.call_count,3)
+        self.h._click_main.assert_called_once()
+        self.assertEqual([call.args[-1] for call in self.keys.call_args_list],["ctrl+a","ctrl+v"])
+        self.assert_no_message_action()
+
+    def test_contradictory_friends_heading_never_clicks_or_attempts_a_fallback(self):
+        self._focused_fixture()
+        self.heading.return_value="friends"
+        with patch("app.open_review.nav.visually_chat") as public:
+            self.assertIsNone(_confirm_chats(self.data))
+            with self.assertRaisesRegex(NamedChatError,"focused_search_field_unverified"):
+                self._retry()
+            public.assert_not_called()
+        self.h._click_main.assert_not_called()
+        self.keys.assert_not_called()
         self.assert_no_message_action()
 
     def test_focused_retry_never_pastes_after_select_moved_to_other_native_focus(self):

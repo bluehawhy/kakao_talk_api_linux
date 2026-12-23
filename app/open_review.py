@@ -111,6 +111,20 @@ def _same_evidence(before,after):
             before.image_digests==after.image_digests)
 
 
+def _confirm_chats(data):
+    """Use the normal search's public crop when the quicker timeline misses.
+
+    No crop controls a click or authorizes a value. A positively observed
+    Friends heading is a contradiction, not a reason to try another reader.
+    """
+    baseline=tab_timeline.rendered_baseline(_image(data))
+    if baseline=="chats":
+        return "timeline_heading"
+    if baseline=="friends":
+        return None
+    return "public_heading_crop" if nav.visually_chat(data,structural=True) else None
+
+
 def _equal_edit(before,before_row,before_pixels,after,after_row):
     after_pixels=nav._edit_crop(after,after_row)
     if before_pixels.size!=after_pixels.size:
@@ -165,7 +179,7 @@ class OpenReview:
             if not nav._header(data):
                 # Only the fixed, public Chats heading corroborates which
                 # view this is. OCR never supplies result coordinates.
-                if tab_timeline.rendered_baseline(_image(data))!="chats":
+                if _confirm_chats(data) is None:
                     _reject("open_review_query_unverified")
                 data["_verified_visual_chat"]=True
             edit=self._existing_edit(data)
@@ -205,14 +219,23 @@ class OpenReview:
             if shell is None or expected is not None and shell!=expected:
                 _reject("focused_search_target_changed")
             h._guard_shell(shell,data)
-            if tab_timeline.rendered_baseline(_image(data))!="chats":
+            record("observed_same_shell")
+            heading=_confirm_chats(data)
+            if heading is None:
+                record("public_heading_unverified")
                 _reject("focused_search_field_unverified")
+            record(heading)
             data["_verified_visual_chat"]=True
             available=nav._search_edits(data)
             caret=nav._keyboard_search_edit(data)
-            if (len(available)!=1 or caret is None or caret[1:6]!=available[0][1:6] or
-                    not 58<=caret[2]<=125 or not 12<=caret[4]<=48):
+            if len(available)!=1:
+                record("search_edit_missing" if not available else "search_edit_ambiguous")
                 _reject("focused_search_field_unverified")
+            if (caret is None or caret[1:6]!=available[0][1:6] or
+                    not 58<=caret[2]<=125 or not 12<=caret[4]<=48):
+                record("search_caret_unverified")
+                _reject("focused_search_field_unverified")
+            record("search_edit_and_caret_verified")
             if before is not None and (before[0]!=tuple(data["bounds"]) or before[1]!=tuple(caret[1:6])):
                 _reject("focused_search_target_changed")
             return shell,data,caret
