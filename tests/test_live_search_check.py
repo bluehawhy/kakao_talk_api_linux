@@ -81,6 +81,9 @@ class LiveSearchTests(TestCase):
         self.native_write.side_effect=self.native_write_result
         self.native_read=self.enterContext(patch.object(self.worker.hybrid,"_native_read_search_value",return_value="unavailable"))
         self.snap=self.enterContext(patch.object(checks.nav,"_observe"))
+        self.enterContext(patch.object(checks.tab_timeline,"rendered_baseline",return_value="friends"))
+        self.enterContext(patch.object(checks.tab_timeline,"baseline",return_value={"state":"unavailable"}))
+        self.timeline=self.enterContext(patch.object(checks.tab_timeline,"observe",return_value={"samples":[]}))
         self.current=[SHELL,GEO]
         for module in (checks,checks.nav):
             self.enterContext(patch.object(module,"shell_identity",side_effect=lambda *_a,**_k:self.current[0]))
@@ -152,6 +155,28 @@ class LiveSearchTests(TestCase):
         self.native_paste.assert_called_once()
         self.desktop.press.assert_not_called()
         self.assertNotIn("합성검색",result.text)
+
+    def test_stage1_timeline_runs_after_one_click_and_is_not_a_tab_ticket(self):
+        # 목적/방법: 접근성/캡처 타임라인이 채팅을 관측했다고 해도
+        # 기존 최종 전환 검증에 실패하면 티켓이나 중복 클릭은 없어야 한다.
+        before=frame(kind="friends")
+        self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
+        self.snap.side_effect=[before,before]
+        clicks=[]
+        self.desktop.click_positioned.side_effect=lambda *,guard:(guard(),clicks.append("one"))
+        def read(*args,**kwargs):
+            self.assertEqual(clicks,["one"])
+            self.assertLessEqual(args[6],args[7])
+            return {"samples":[],"first_rendered_chats_capture_ms":[20,25]}
+        self.timeline.side_effect=read
+        r=self.post("tab")
+        self.assertEqual(r.status_code,409)
+        result=r.json()["detail"]
+        self.assertEqual(result["code"],"chat_view_unconfirmed_after_click")
+        self.assertTrue(result["action_attempted"])
+        self.assertNotIn("tab_ticket",result)
+        self.assertEqual(clicks,["one"])
+        self.timeline.assert_called_once()
 
     def test_stage1_calls_the_shared_transport_without_prewarming_pointer(self):
         # 목적/방법: 실기기에서 통과한 기존 탭 전환 API 동작을 그대로 사용하고 사전 포인터 이동이나 두 번째 입력을 추가하지 않는다.
@@ -1049,7 +1074,7 @@ class LiveSearchTests(TestCase):
         before,after=frame(kind="friends"),frame()
         bigger=Shell(8,15,"fixture-process","카카오톡",400,660)
         geo=(0,0,400,660)
-        def transport(action,authorize,desktop,*,blank_setup,observe_frame,dispatch_started,existing_search):
+        def transport(action,authorize,desktop,*,blank_setup,observe_frame,dispatch_started,existing_search,diagnose_tab):
             observe_frame("initial",SHELL,GEO,before,None)
             observe_frame("before_click",SHELL,GEO,before,TAB)
             dispatch_started()

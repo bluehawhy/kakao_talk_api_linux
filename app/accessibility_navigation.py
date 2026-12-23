@@ -557,7 +557,8 @@ def _observe(authorize,control,**options):
 
 
 def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None,
-             blank_setup=None, observe_frame=None, dispatch_started=None, existing_search=None):
+             blank_setup=None, observe_frame=None, dispatch_started=None, existing_search=None,
+             diagnose_tab=None):
     """The shared menu transport; optional observation callbacks are server-only."""
     control=control or DesktopControl()
     with desktop_transaction(timeout=2):
@@ -655,15 +656,24 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
         prepare_pointer()
         def before_dispatch():
             guard_pointer()
+            print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
             if dispatch_started is not None:
                 dispatch_started()
-            print("KAKAO_UIA_NAVIGATION dispatch", action, flush=True)
+        if action=="chat_tab" and diagnose_tab is not None:
+            diagnose_tab("baseline",shell,geom,before,None)
         try:
             control.click_positioned(guard=before_dispatch)
         except DesktopError:
+            if action=="chat_tab" and diagnose_tab is not None:
+                diagnose_tab("unconfirmed",shell,geom,before,time.monotonic_ns())
             return {"state":"navigation_unconfirmed","action":action}
+        # The diagnostic window is read-only and precedes any legacy redraw.
+        # It never makes an unverified click eligible for a navigation ticket.
+        if action=="chat_tab" and diagnose_tab is not None:
+            diagnose_tab("observing",shell,geom,before,time.monotonic_ns())
+        else:
+            time.sleep(.5)
         # Never repeat a click if the result cannot be verified.
-        time.sleep(.5)
         try:
             after=_observe(authorize,control)
             if main_render_missing(after):

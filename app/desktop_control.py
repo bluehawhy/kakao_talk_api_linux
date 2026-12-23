@@ -145,10 +145,10 @@ class DesktopControl:
             except ValueError as exc:
                 raise DesktopError("could not determine screen geometry") from exc
 
-    def screenshot_png(self) -> bytes:
+    def screenshot_png(self, *, timeout: float = 10.0) -> bytes:
         """Return PNG bytes in memory; no screenshot file or log is created."""
         with desktop_transaction():
-            data = _run("scrot", "-", timeout=10.0)
+            data = _run("scrot", "-", timeout=timeout)
             if not data.startswith(b"\x89PNG\r\n\x1a\n"):
                 raise DesktopError("screen capture did not return PNG data")
             return data

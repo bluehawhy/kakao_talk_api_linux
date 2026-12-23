@@ -601,6 +601,7 @@ struct MsMatch {
     Ptr<IAccessible> object;
     LONG child=CHILDID_SELF;
     bool selected=false;
+    bool selection_known=false;
     int matches=0;
 };
 
@@ -644,6 +645,8 @@ static void scan_msaa(const Client &c,IAccessible *acc,LONG id,int zone,
                     if(out.matches==1) {
                         acc->AddRef(); out.object.reset(acc); out.child=id;
                         out.selected=(state.lVal&STATE_SYSTEM_SELECTED)!=0;
+                        out.selection_known=out.selected || (state.lVal&STATE_SYSTEM_SELECTABLE) ||
+                                            role.lVal==ROLE_SYSTEM_PAGETAB;
                     }
                 }
             }
@@ -729,6 +732,44 @@ static bool chat_view(const Client &c,const char **receipt=nullptr) {
         return finish(false,examined>0?"uia_visibility_unavailable":"uia_visibility_and_msaa_unavailable");
     return finish(false,examined>0?"no_native_chats_proof":"msaa_unavailable");
 }
+// Read only the public selection state and header inside the proved Kakao
+// main window. A missing provider/property is never an unselected tab.
+static int observe_chat_tab_state(const Client &c) {
+    auto controls=all_controls(c);
+    const LONG width=c.bounds.right-c.bounds.left;
+    int matched=0, uia_selection=-1;
+    for(int i=0;i<count(controls.get());++i) {
+        auto e=at(controls.get(),i);
+        RECT rect{};
+        CONTROLTYPEID type=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&rect)) ||
+           rect.left<c.bounds.left || rect.left>=c.bounds.left+chat_rail(width) ||
+           rect.top<c.bounds.top+45 || rect.top>=c.bounds.top+145 ||
+           FAILED(e->get_CurrentControlType(&type)) ||
+           !(type==UIA_TabItemControlTypeId||type==UIA_ListItemControlTypeId||
+             type==UIA_ButtonControlTypeId||type==UIA_CustomControlTypeId||type==UIA_PaneControlTypeId))
+            continue;
+        bool unknown=false;
+        if(!owned_public_header_visible(c,e.get(),rect,unknown) ||
+           !chat_name(accessible_name(e.get()).get())) continue;
+        ++matched;
+        uia_selection=explicit_bool(e.get(),UIA_SelectionItemIsSelectedPropertyId);
+    }
+    if(matched>1) uia_selection=-2;
+    int examined=0;
+    auto msaa_tab=msaa_nav(c,1,examined);
+    const int msaa_selection=msaa_tab.matches==1 && msaa_tab.selection_known?int(msaa_tab.selected):
+                             msaa_tab.matches>1?-2:-1;
+    bool visibility_unknown=false;
+    auto header=named_zone(c,L"채팅",0,&visibility_unknown);
+    int msaa_heading_examined=0;
+    auto msaa_header=header?MsMatch{}:msaa_nav(c,0,msaa_heading_examined);
+    if(!c.guard()) return 32;
+    std::printf("{\"uia_selected\":%d,\"msaa_selected\":%d,\"heading\":\"%s\"}\n",
+        uia_selection,msaa_selection,header?"uia_chats":msaa_header.matches==1?"msaa_chats":"unavailable");
+    return 0;
+}
+
 static int probe(const Client &c) {
     // One bounded pass: avoid repeated UIA traversal/COM round trips and never
     // access values or names outside the public navigation area. MSAA counts
@@ -3122,6 +3163,7 @@ static int inspect_chat_tree(const Client &c,bool flat) {
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"probe")) return probe(c);
+    if(!wcscmp(mode,L"observe_chat_tab_state")) return observe_chat_tab_state(c);
     if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
     if(!wcscmp(mode,L"probe_reviewed_owner")) return direct_reviewed_open(c,expected_text,true);
     if(!wcscmp(mode,L"probe_result_hit")) return direct_reviewed_open(c,expected_text,true,true);
@@ -3314,7 +3356,7 @@ int wmain(int argc,wchar_t **argv) {
        (clip_room && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};

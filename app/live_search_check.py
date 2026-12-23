@@ -10,6 +10,7 @@ import time
 
 from PIL import ImageChops, ImageDraw
 
+from app import tab_timeline
 from app import accessibility_navigation as nav, keyboard_focus, search_result_evidence, window_maximize
 from app.accessibility_overlay import _crop, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _ocr, _pointer_path, confirm_pointer, settle_pointer
@@ -388,15 +389,19 @@ class LiveSearchCheck:
         field=self._owned_search_focus(frame,edit)
         return fresh,actual,frame,field
 
-    def _tab(self,session,authorize):
+    def _tab(self,session,authorize,*,started):
         attempted=False
         captured={}
         trace={"transport":"shared_tab_navigation"}
+        dispatch_ns=None
+        before_native={"state":"unavailable"}
+        before_image=None
+        before_heading="unavailable"
+        request_ns=int(started*tab_timeline.NSEC)
 
         def capture(when,shell,geometry,frame,row):
-            # Do not run UIA, OCR or move the pointer in either callback.
-            # Evidence is evaluated after the genuine legacy action, never
-            # by introducing a second preflight or new post-click sampling.
+            # Preserve the regular verified navigation readback separately
+            # from the new post-click timing observations.
             captured[when]=(shell,geometry,frame,row)
 
         def prepare_blank(shell,geometry):
@@ -412,12 +417,35 @@ class LiveSearchCheck:
             return {"state":"repaint_ready","after":state,**trace}
 
         def mark_dispatch():
-            nonlocal attempted
+            nonlocal attempted,dispatch_ns
             attempted=True
+            dispatch_ns=time.monotonic_ns()
+            trace["dispatch_monotonic_ns"]=dispatch_ns
+
+        def measure(stage,shell,geometry,frame,returned_ns):
+            nonlocal before_native,before_image,before_heading
+            def guard():
+                self._guard(shell,geometry,authorize)
+            if stage=="baseline":
+                before_image=_image(frame)
+                before_heading=tab_timeline.rendered_baseline(before_image)
+                before_native=tab_timeline.baseline(guard)
+                return
+            if dispatch_ns is not None and stage=="unconfirmed":
+                trace["input_timeline"]={"dispatch_monotonic_ns":dispatch_ns,
+                    "x11_command_result":"unconfirmed",
+                    "x11_command_return_ms":tab_timeline._ms(returned_ns-dispatch_ns)}
+            elif dispatch_ns is not None:
+                trace["input_timeline"]=tab_timeline.observe(
+                    self.desktop,guard,frame["bounds"],before_image,before_heading,
+                    before_native,dispatch_ns,returned_ns,request_ns)
+                trace["input_timeline"]["x11_command_result"]="returned"
+            if "input_timeline" in trace:
+                print("KAKAO_CHAT_TAB_TIMELINE",trace["input_timeline"],flush=True)
 
         try:
             landed=nav.navigate("chat_tab",authorize,self.desktop,blank_setup=prepare_blank,
-                                observe_frame=capture,dispatch_started=mark_dispatch,
+                                observe_frame=capture,dispatch_started=mark_dispatch,diagnose_tab=measure,
                                 existing_search=lambda shell,geo,frame:self._existing_search(
                                     session,shell,geo,frame,authorize))
             if landed["state"] in {"repaint_ready","already_on_chats"}:
@@ -443,6 +471,9 @@ class LiveSearchCheck:
                 raise LiveSearchError("kakao_main_changed")
             state=self._view(after)
             trace.update(client_size=size,readbacks=[state])
+            if attempted and dispatch_ns is not None:
+                trace["normal_readback_ms"]=tab_timeline._ms(time.monotonic_ns()-dispatch_ns)
+                trace["normal_readback_geometry_changed"]=geometry!=actual
             if not attempted:
                 if landed["state"]!="already_verified" or state!="chats":
                     raise LiveSearchError("chat_view_unconfirmed")
@@ -1199,7 +1230,7 @@ class LiveSearchCheck:
                 elif item.result is not None and item.result.expiry<self.clock():
                     item.result=None
             if stage=="tab":
-                return self._tab(session,authorize)
+                return self._tab(session,authorize,started=started)
             book=self.tabs.get(tab)
             if not book or not secrets.compare_digest(book.session,session):
                 raise LiveSearchError("search_ticket_invalid")
