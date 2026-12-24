@@ -10,6 +10,7 @@ class SearchRowNameTests(unittest.TestCase):
                          "합성(친구), 합성 내용, 오후 12:05",
                          "합성(친구), 합성 내용, 23:59",
                          "합성(친구), 합성 내용, 12. 21.",
+                         "합성(친구), 합성 내용, 26. 12. 21.",
                          "합성(친구), 합성 내용, 2026. 12. 21.",
                          "합성(친구), 합성 내용, 2. 29."):
             with self.subTest(observed=observed):
@@ -39,6 +40,23 @@ class SearchRowNameTests(unittest.TestCase):
                 self.assertEqual(classify_name(observed,"합성(친구)"),"unknown")
         self.assertEqual(classify_name("합성, 친구, 내용, 오전 6:56","합성, 친구"),"unknown")
 
+    def test_observed_group_participant_badge_and_short_year(self):
+        name="합성 단체"
+        for text in (f"{name}, 3명, 미리보기, 오전 6:56",
+                     f"{name}, 123명, 미리보기, 26. 12. 21.",
+                     f"{name}, 2명, 줄1\n줄2, 24. 02. 29."):
+            self.assertEqual(classify_name(text,name),"exact")
+            self.assertEqual(classify_name(text,"다른 방"),"different")
+        for text in (f"{name}, 0명, 미리보기, 오전 6:56",
+                     f"{name}, 02명, 미리보기, 오전 6:56",
+                     f"{name}, 2 명, 미리보기, 오전 6:56",
+                     f"{name}, 2명, 미리보기, 25. 02. 29.",
+                     f"{name}, 다른 친구, 미리보기, 오전 6:56",
+                     f"{name}, 3명, 미리보기, 추가 내용, 오전 6:56",
+                     f"{name}, 3명, , 오전 6:56"):
+            self.assertEqual(classify_name(text,name),"unknown")
+        self.assertEqual(classify_name("합성, 다른 친구, 3명, 미리보기, 오전 6:56","합성"),"unknown")
+
     def test_self_badge_is_not_inferred_or_emoji_removed(self):
         self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성",self_badge=True),"exact")
         self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성"),"different")
@@ -56,6 +74,8 @@ class SearchRowNameTests(unittest.TestCase):
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 쉼표, 오전 8:03","ㅁㅅㅋㅋ"),"exact")
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 쉼표, 12. 21.","ㅁㅅㅋㅋ"),"exact")
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 2026. 12. 21.","다른이름"),"different")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 26. 12. 21.","ㅁㅅㅋㅋ"),"exact")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 25. 02. 29.","ㅁㅅㅋㅋ"),"unknown")
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 2025. 2. 29.","ㅁㅅㅋㅋ"),"unknown")
             self.assertEqual(classify_name("나와의 채팅, 다른이름, 내용, 쉼표, 12. 21.","다른이름",self_badge=True),"unknown")
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, , 12. 21.","ㅁㅅㅋㅋ"),"unknown")
@@ -125,3 +145,19 @@ class SearchRowNameTests(unittest.TestCase):
         self.assertEqual(result_name_states([row],[row],raw,"합성",title_labels=[[20,1]])[tuple(row[1:6])],"unknown")
         raw[0]["name"]="합성"
         self.assertEqual(result_name_states([row],[row],raw,"합성",title_labels=[[20,3]])[tuple(row[1:6])],"unknown")
+
+
+    def test_unresolved_composite_flags_are_readable_and_non_conflicting(self):
+        row=[20,82,114,304,70,50007,0,1,0,0,0]
+        key=tuple(row[1:6])
+        for text,status,label,source,expected in [
+            ("합성, 다른 참가자, 미리보기, 26. 12. 21.","read",0,"uia_current_name",{key}),
+            ("합성, 다른 참가자, 미리보기, 오전 9:10","read",3,"uia_current_name",set()),
+            ("합성, 다른 참가자, 미리보기, 오전 9:10","read",0,"unrecognized",set()),
+            ("","empty",0,"uia_current_name",set()),
+            ("합성, 다른 참가자, 미리보기, 미확인","read",0,"uia_current_name",set())]:
+            unknown=set()
+            states=result_name_states([row],[row],[{"id":20,"status":status,"source":source,"name":text}],
+                        "합성",title_labels=[[20,label]],unresolved_composites=unknown)
+            self.assertEqual(states[key],"unknown")
+            self.assertEqual(unknown,expected)

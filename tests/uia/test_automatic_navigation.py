@@ -366,6 +366,41 @@ class AutomaticNavigationTests(unittest.TestCase):
                 self.active.query(room,name,allow_existing_result=True)
         room._native_direct_search.assert_not_called()
 
+    def test_explicit_open_can_choose_one_exact_among_readable_unresolved_composites_only(self):
+        from app.handler.hybrid_room import _uia_result_choice
+        name="합성 친구"
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        target=[20,82,114,304,70,50007,0,1,0,0,0]
+        other=[21,82,184,304,70,50007,0,1,0,0,0]
+        frame={"bounds":list(self.geo),"rows":[edit,target,other]}
+        named={**frame,"_native_view":"chats","names":[
+            {"id":20,"status":"read","source":"uia_current_name","name":f"{name}, 미리보기, 오전 8:03"},
+            {"id":21,"status":"read","source":"uia_current_name","name":f"{name}, 다른 참가자, 미리보기, 26. 12. 21."}]}
+        unresolved=set()
+        entries=_filtered_list_observation(named,name,unresolved_composites=unresolved)
+        self.assertEqual(("exact","unknown"),tuple(s for _,s in entries))
+        self.assertEqual({tuple(other[1:6])},unresolved)
+        frame["_readable_unresolved_composites"]=tuple(sorted(unresolved))
+        self.active.identity=(12,34)
+        room=Mock()
+        with patch.object(self.active,"_named_search",return_value=(frame,edit,entries)):
+            self.assertIsNone(self.active.existing_result(name))
+            selected=self.active.existing_result(name,open_only=True)
+            proof=selected["_query_list_proof"]
+            self.assertTrue(proof.existing)
+            self.assertEqual(tuple(sorted(unresolved)),proof.unresolved_composites)
+            self.assertEqual(target,_uia_result_choice(selected))
+            self.assertEqual(target,_uia_result_choice(self.active.verify_query(
+                room,name,recover=False,list_proof=proof)))
+            self.assertFalse(self.active.query_input_attempted)
+            room._native_direct_search.assert_not_called()
+        # A fresh provider conflict/empty Name is still a hard block.
+        changed={**frame,"_readable_unresolved_composites":()}
+        with patch.object(self.active,"_named_search",return_value=(changed,edit,entries)):
+            self.assertIsNone(self.active.existing_result(name,open_only=True))
+            with self.assertRaisesRegex(DesktopError,"search_query_changed"):
+                self.active.verify_query(room,name,recover=False,list_proof=proof)
+
     def test_fresh_filter_is_not_an_ack_and_cannot_be_manufactured_by_resize(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
         target=[20,82,114,304,70,50007,0,1,0,0,0]
@@ -523,7 +558,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         room=Mock();room._native_read_search_value.return_value="unavailable"
         with patch.object(self.active,"search_edit",return_value=(frame,edit)), \
              patch.object(self.active,"view",return_value="chats"), \
-             patch.object(self.active,"_search_observation",side_effect=[(frame,edit),(frame,None)]), \
+             patch.object(self.active,"_search_observation",side_effect=[(frame,edit),(frame,None),(frame,None),(frame,None)]), \
              patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
              patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
              patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
@@ -536,6 +571,48 @@ class AutomaticNavigationTests(unittest.TestCase):
         coordinate.assert_not_called();resize.assert_not_called()
         room._native_direct_search.assert_not_called()
         self.assertFalse(self.active.query_input_attempted)
+
+    def test_automatic_focus_resize_and_one_reassertion_only_if_caret_missing(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        frame={"bounds":list(self.geo),"rows":[edit]}
+        room=Mock(); room._native_read_search_value.return_value="unavailable"
+        events=[]
+        with patch.object(self.active,"search_edit",return_value=(frame,edit)), \
+             patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"_search_observation",return_value=(frame,edit)) as observed, \
+             patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
+             patch("app.uia.accessibility_navigation._keyboard_search_edit",side_effect=[None,None,edit,edit]), \
+             patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
+             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"repaint",side_effect=lambda:events.append("resize")) as resize, \
+             patch.object(self.active,"verify_query",return_value=frame), \
+             patch("app.uia.automatic_navigation.time.sleep"):
+            native.return_value.shortcut.side_effect=lambda shell:events.append("shortcut")
+            room._native_direct_search.side_effect=lambda *a: events.append("keys") or "sent"
+            self.assertIs(frame,self.active.query(room,"검수"))
+        self.assertEqual(["shortcut","resize","shortcut","keys"],events)
+        self.assertEqual(4,observed.call_count)
+        resize.assert_called_once()
+        room._native_direct_search.assert_called_once()
+
+    def test_automatic_focus_never_reasserts_when_resize_restores_caret(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        frame={"bounds":list(self.geo),"rows":[edit]}
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        with patch.object(self.active,"search_edit",return_value=(frame,edit)), \
+             patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"_search_observation",return_value=(frame,edit)), \
+             patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
+             patch("app.uia.accessibility_navigation._keyboard_search_edit",side_effect=[None,edit,edit]), \
+             patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
+             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"repaint") as resize, \
+             patch.object(self.active,"verify_query",return_value=frame), \
+             patch("app.uia.automatic_navigation.time.sleep"):
+            self.assertIs(frame,self.active.query(room,"검수"))
+        native.return_value.shortcut.assert_called_once_with(self.shell)
+        resize.assert_called_once()
+        room._native_direct_search.assert_called_once()
 
     def test_missing_search_focus_only_three_reads_no_second_shortcut_or_resize(self):
         read=Mock(return_value=None)

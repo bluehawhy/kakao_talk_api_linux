@@ -117,7 +117,7 @@ def _result_hit(row):
 
 
 def _uia_result_choice(data):
-    """All visible titles must be distinguishable; only selected row is acted on."""
+    """One exact title; only a standalone Open receipt may tolerate readable composites."""
     rows=candidate_result_rows(data)
     if len(rows)>12:
         _reject("room_ambiguous")
@@ -128,20 +128,27 @@ def _uia_result_choice(data):
         _reject("room_ambiguous")
     names=data.get("_open_result_names",{})
     choices=[]
-    unknown=False
+    unknown=[]
+    proof=data.get("_query_list_proof")
+    # Only the explicit non-ticketed Open route can issue such a receipt.
+    open_only_keys=getattr(proof,"unresolved_composites",())
     for row,key in zip(rows,geometries):
         state=names.get(key,"unknown")
         if row[10]&65536:
             if state=="different":
                 _reject("hybrid_result_unverified")
+            # A separate exact flag on an unresolved row may indicate a
+            # duplicate target. Never waive this conflict for Open.
+            if open_only_keys and key in open_only_keys:
+                _reject("room_ambiguous")
             state="exact"
         if state=="exact":
             choices.append(row)
         elif state=="unknown":
-            unknown=True
+            unknown.append(key)
     if len(choices)>1:
         _reject("room_ambiguous")
-    if unknown:
+    if unknown and tuple(sorted(unknown))!=open_only_keys:
         return None
     if len(choices)!=1:
         _reject("hybrid_result_unverified")  # Explicit different values, not a retry.
@@ -725,7 +732,7 @@ class HybridRoom:
         return point
 
     def prepare_search_uia(self,name,*,authorize,before_search=None,expected_shell=None,
-                           allow_existing_result=False):
+                           allow_existing_result=False,open_only=False):
         """Automated search, using only active-window accessibility/Win32 proof."""
         from app.uia.automatic_navigation import ActiveMain
         authorize()
@@ -739,7 +746,8 @@ class HybridRoom:
             shell=fresh
         active=ActiveMain(shell,authorize,self.desktop)
         active.ensure_tab("chats")
-        data=active.query(self,name,allow_existing_result=allow_existing_result)
+        data=active.query(self,name,allow_existing_result=allow_existing_result,
+                          **({"open_only":True} if open_only else {}))
         return active.shell,data,True
 
     def verify_search_uia(self,shell,name,*,authorize,recover=False,list_proof=None):
@@ -1755,9 +1763,11 @@ class HybridRoom:
                 _reject("search_text_unverified")
             raise
 
-    def open_uia(self,name,*,authorize,before_search=None):
+    def open_uia(self,name,*,authorize,before_search=None,open_only=False):
         """UIA-only automatic room open; never re-enter a dispatched query."""
         options={"before_search":before_search} if before_search is not None else {}
+        if open_only:
+            options["open_only"]=True
         shell,data,verified=self.prepare_search_uia(name,authorize=authorize,
                                                     allow_existing_result=True,**options)
         if not verified:
@@ -1776,7 +1786,8 @@ class HybridRoom:
         for attempt in range(3):
             self._guard_shell(active.shell)
             observed=active._named_search(name)
-            selected=active.existing_result(name,observed) if observed is not None else None
+            selected=active.existing_result(name,observed,
+                         **({"open_only":True} if open_only else {})) if observed is not None else None
             if selected is not None:
                 row=_uia_result_choice(selected)
                 if row is None:

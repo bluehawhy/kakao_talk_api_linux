@@ -13,7 +13,8 @@ import re
 # Use the observed KakaoTalk time format, not an arbitrary delimiter prefix.
 # Unknown provider formats stay unresolved; UIA-only opening never guesses.
 _TIME = re.compile(r"(?:(?:오전|오후) (?:0?[1-9]|1[0-2])|(?:[01]?[0-9]|2[0-3])):[0-5][0-9]")
-_DATE = re.compile(r"(?:(?P<year>[0-9]{4})\. )?(?P<month>[0-9]{1,2})\. (?P<day>[0-9]{1,2})\.")
+_PARTICIPANTS = re.compile(r"[1-9][0-9]{0,5}명")
+_DATE = re.compile(r"(?:(?P<year>[0-9]{2}|[0-9]{4})\. )?(?P<month>[0-9]{1,2})\. (?P<day>[0-9]{1,2})\.")
 
 
 def _timestamp_kind(value):
@@ -23,7 +24,10 @@ def _timestamp_kind(value):
     if match:
         try:
             # No displayed year: February 29 is possible in a leap year.
-            date(int(match["year"] or 2000), int(match["month"]), int(match["day"]))
+            year=match["year"]
+            # Kakao also renders complete dates as YY. MM. DD.
+            date(2000+int(year) if year and len(year)==2 else int(year or 2000),
+                 int(match["month"]), int(match["day"]))
         except ValueError:
             return None
         return "date"
@@ -87,6 +91,15 @@ def classify_name(text, expected, *, self_badge=False):
         if len(fields)==4 and self_badge and title==expected:
             return "exact"
         return "unknown"
+    # Actual group search row: complete room title, explicit participant
+    # badge (N명), preview, timestamp. Do not treat other extra fields as
+    # badges, or guess where a comma-rich title/preview ends.
+    if len(fields)==4 and _PARTICIPANTS.fullmatch(fields[1]) and _timestamp_kind(fields[3]):
+        title,_,preview,_=fields
+        if (not _title_text(title) or not preview or title.strip()!=title or
+                preview.strip()!=preview or "," in title or "," in expected):
+            return "unknown"
+        return compare(title)
     if len(fields) == 3 and _timestamp_kind(fields[2]):
         title, preview, _ = fields
         if (not _title_text(title) or not preview or title.strip() != title or
@@ -120,7 +133,20 @@ def _unresolved_shape(text, expected):
     tail=_timestamp_kind(fields[-1]) or "other_tail"
     return f"{prefix}_fields{count}_{tail}"
 
-def result_name_states(rows, named_rows, names, expected, *, title_labels=None):
+def _readable_unresolved_composite(text):
+    """Complete readable composite but no proved boundary for its title."""
+    if not isinstance(text,str) or not text or len(text)>128 or text.strip()!=text:
+        return False
+    if not all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in text):
+        return False
+    fields=text.split(", ")
+    return (len(fields)>=4 and fields[0]!="나와의 채팅" and
+            _title_text(fields[0]) and _timestamp_kind(fields[-1]) is not None and
+            all(field and field.strip()==field for field in fields))
+
+
+def result_name_states(rows, named_rows, names, expected, *, title_labels=None,
+                       unresolved_composites=None):
     """Match fresh root-descendant rows by unique geometry, not old IDs.
 
     This function consumes only the Name entries already validated by the
@@ -149,6 +175,7 @@ def result_name_states(rows, named_rows, names, expected, *, title_labels=None):
     unresolved = {"provider_unread":0,"unsupported_source":0,"ambiguous_format":0}
     shapes = {}
     for geometry, row in original.items():
+        readable_unresolved=False
         idx=by_geometry[geometry][0]
         evidence = by_id.get(idx, {})
         if evidence.get("status") != "read":
@@ -161,6 +188,7 @@ def result_name_states(rows, named_rows, names, expected, *, title_labels=None):
             state=classify_name(evidence.get("name"),expected,self_badge=bool(row[10]&4096))
             if state=="unknown":
                 unresolved["ambiguous_format"]+=1
+                readable_unresolved=_readable_unresolved_composite(evidence.get("name"))
                 shape=_unresolved_shape(evidence.get("name"),expected)
                 shapes[shape]=shapes.get(shape,0)+1
         label=labels.get(idx,0)
@@ -179,6 +207,9 @@ def result_name_states(rows, named_rows, names, expected, *, title_labels=None):
             label_counts["conflict"]+=1
         else:
             label_counts["unavailable"]+=1
+        if (state=="unknown" and label==0 and readable_unresolved and
+                unresolved_composites is not None):
+            unresolved_composites.add(geometry)
         states[geometry]=state
     if any(unresolved.values()):
         print("KAKAO_RESULT_NAMES_UNRESOLVED",unresolved,shapes,flush=True)

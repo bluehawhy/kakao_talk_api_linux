@@ -138,7 +138,7 @@ class CurrentChat:
             except RoomTargetError as exc:
                 if exc.code != "room_not_found":
                     raise
-                focus = self.hybrid.open_uia(name, authorize=authorize)
+                focus = self.hybrid.open_uia(name, authorize=authorize, open_only=True)
             return self._finish_open(focus, authorize)
 
     def open_selected(self, authorize):

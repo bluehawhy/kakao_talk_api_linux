@@ -125,6 +125,7 @@ class CurrentChatTests(TestCase):
         self.h.open_uia.assert_called_once()
         self.assertEqual(self.h.open_uia.call_args.args, ("이름🩷",))
         self.assertNotIn("before_search",self.h.open_uia.call_args.kwargs)
+        self.assertTrue(self.h.open_uia.call_args.kwargs["open_only"])
         self.resize.assert_not_called()
         self.assertEqual(self.h._guard_room.call_args.args,(self.focus,self.auth))
         self.h.desktop.press.assert_not_called()

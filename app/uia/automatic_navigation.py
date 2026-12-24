@@ -57,6 +57,9 @@ class FilteredListProof:
     edit: tuple
     entries: tuple
     existing: bool=False
+    # Explicit Open only. These remaining composite Names were readable
+    # but not parseable as full titles. Never use this as search/send proof.
+    unresolved_composites: tuple=()
 
 
 def search_text_for_room(name):
@@ -83,14 +86,15 @@ def _without_literal_result_flags(data,name,search_text):
     return {**data,"rows":rows}
 
 
-def _filtered_list_observation(named,name):
+def _filtered_list_observation(named,name,*,unresolved_composites=None):
     """Classify raw Names from one exact-root list capture, not two trees."""
     from app.handler.hybrid_room import candidate_result_rows
     from app.uia.search_row_names import result_name_states
     if named["_native_view"]!="chats":
         raise DesktopError("search_client_changed")
     rows=sorted(candidate_result_rows(named),key=lambda r:(r[2],r[1]))
-    states=result_name_states(rows,rows,named["names"],name,title_labels=named.get("title_labels"))
+    states=result_name_states(rows,rows,named["names"],name,title_labels=named.get("title_labels"),
+                              unresolved_composites=unresolved_composites)
     if states is None:
         print("KAKAO_SEARCH_NAMES ambiguous_structure",len(rows),flush=True)
         return None
@@ -129,6 +133,7 @@ class ActiveMain:
         self.action_attempted = False
         self.query_input_attempted = False
         self.search_shortcut_used = False
+        self.search_focus_recovery_used = False
 
     def guard(self):
         self.authorize()
@@ -379,7 +384,7 @@ class ActiveMain:
         data,row=observation
         if row is None:
             # The confirmed Chats tab has no visible search Edit. One
-            # application shortcut reveals it; never replay that shortcut.
+            # application shortcut reveals it; never replay it on this frame.
             self._request_search_focus()
             def read_edit():
                 observed=self._search_observation(name)
@@ -387,17 +392,24 @@ class ActiveMain:
             return self.read(read_edit)
         return data,row
 
-    def _request_search_focus(self):
+    def _request_search_focus(self,*,recovery=False):
         """Use the public Search shortcut, not stale native cursor geometry.
 
         Qt/Wine may retain the prior caret's rectangle after a tab transition.
         A new Ctrl+F request in the verified Chats panel is safer than a
-        mouse click into that stale rectangle. One request per operation.
+        mouse click into that stale rectangle. One initial request; one
+        additional request is allowed after a verified size change only when
+        the new Chats tree contains the unique Edit but no confirmed caret.
         The caller must still positively observe the exact owned Edit/caret.
         """
         self.guard()
-        if self.search_shortcut_used or self.view()!="chats":
+        if (self.query_input_attempted or
+                (self.search_shortcut_used and not recovery) or
+                (recovery and (not self.search_shortcut_used or self.search_focus_recovery_used)) or
+                self.view()!="chats"):
             raise DesktopError("search_focus_unverified")
+        if recovery:
+            self.search_focus_recovery_used=True
         self.search_shortcut_used=True
         self.action_attempted=True
         print("KAKAO_SEARCH_FOCUS shortcut_requested",flush=True)
@@ -405,8 +417,12 @@ class ActiveMain:
         self.guard()
         time.sleep(.4)
 
-    def _read_focused_search(self,observe):
-        """Bound fresh focus reads; do not resize or replay a key to seek it."""
+    def _read_focused_search(self,observe,*,recover=None):
+        """At most three fresh focus reads, no text or unverified pointer action.
+
+        A recovery callback is available only before the read-only baseline.
+        The final prekey read is read-only: it never invalidates that baseline.
+        """
         for attempt in range(3):
             self.guard()
             result=observe()
@@ -415,6 +431,8 @@ class ActiveMain:
                 print("KAKAO_SEARCH_FOCUS edit_caret_verified",attempt+1,flush=True)
                 return result
             if attempt<2:
+                if recover is not None:
+                    recover(attempt)
                 time.sleep(.25)
         print("KAKAO_SEARCH_FOCUS edit_caret_unconfirmed",flush=True)
         raise DesktopError("search_focus_unverified")
@@ -442,12 +460,15 @@ class ActiveMain:
             print("KAKAO_SEARCH_NAMES edit_structure_missing",flush=True)
             return None
         data=_without_literal_result_flags(data,name,search_text_for_room(name))
-        entries=_filtered_list_observation(data,name)
+        unresolved=set()
+        entries=_filtered_list_observation(data,name,unresolved_composites=unresolved)
         # Never forward private Names, previews or developer action receipts.
         data={k:v for k,v in data.items() if k not in {"names","actionable","action_notes","list_names_read_only","title_labels"}}
+        if unresolved:
+            data["_readable_unresolved_composites"]=tuple(sorted(unresolved))
         return data,row,entries
 
-    def existing_result(self,name,observed=None):
+    def existing_result(self,name,observed=None,*,open_only=False):
         """One current exact result, independent of actual filter Value."""
         if observed is None:
             observed=self._named_search(name)
@@ -457,12 +478,22 @@ class ActiveMain:
         states=tuple(state for _,state in entries or ())
         if states.count("exact")>1:
             raise DesktopError("room_ambiguous")
-        if (self.identity is None or not 0<len(states)<=12 or
-                states.count("exact")!=1 or "unknown" in states):
+        if self.identity is None or not 0<len(states)<=12 or states.count("exact")!=1:
             return None
+        unknown=tuple(sorted(key for key,state in entries if state=="unknown"))
+        if unknown:
+            # Explicit window opening has a narrow fallback: a single
+            # positive exact full-title row, surrounded only by readable
+            # unparsed composites. This is not proof that ambiguities have
+            # been eliminated, nor a verified new query or send receipt.
+            # Never choose an ambiguous row itself or an unread/conflicted list.
+            if not open_only or unknown!=data.get("_readable_unresolved_composites"):
+                return None
+            print("KAKAO_SEARCH_VERIFY open_only_exact_candidate",len(entries),
+                  "unresolved_composites",len(unknown),flush=True)
         data["_query_list_proof"]=FilteredListProof(
             self.shell,self.identity,self.geometry,name,search_text_for_room(name),
-            tuple(row[1:6]),entries,existing=True)
+            tuple(row[1:6]),entries,existing=True,unresolved_composites=unknown)
         data["_open_result_names"]=dict(entries)
         print("KAKAO_SEARCH_VERIFY existing_result_selected",len(entries),flush=True)
         return data
@@ -483,7 +514,7 @@ class ActiveMain:
               "unknown",sum(state=="unknown" for _,state in entries or ()),flush=True)
         return self.geometry,entries
 
-    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None,allow_existing_result=False):
+    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None,allow_existing_result=False,open_only=False):
         """Verify one query, without repeating input or joining different list trees."""
         search_text=search_text_for_room(name)
         if list_proof is not None:
@@ -522,7 +553,7 @@ class ActiveMain:
                 # No caller gets this exception to the write-verification rule
                 # except explicit open_uia, and no new input success is claimed.
                 if allow_existing_result and result=="mismatch":
-                    selected=self.existing_result(name,(data,row,entries))
+                    selected=self.existing_result(name,(data,row,entries),**({"open_only":True} if open_only else {}))
                     if selected is not None:
                         return selected
                 if result=="mismatch" and defer_stale:
@@ -535,7 +566,9 @@ class ActiveMain:
                     return None
                 raise DesktopError("search_value_mismatch" if result=="mismatch" else "search_text_unverified")
             if list_proof is not None:
-                if tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries:
+                if (tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries or
+                        (list_proof.unresolved_composites and
+                         data.get("_readable_unresolved_composites")!=list_proof.unresolved_composites)):
                     raise DesktopError("search_query_changed")
                 proof=list_proof
             elif before is not None and entries is not None:
@@ -553,7 +586,7 @@ class ActiveMain:
                 fresh=_fresh_filtered_list(before[1],entries,same_size=nonshrinking)
                 if not fresh:
                     if allow_existing_result:
-                        selected=self.existing_result(name,(data,row,entries))
+                        selected=self.existing_result(name,(data,row,entries),**({"open_only":True} if open_only else {}))
                         if selected is not None:
                             return selected
                     if result in _GOOD and not allow_existing_result and not defer_stale:
@@ -656,17 +689,17 @@ class ActiveMain:
                 raise DesktopError("search_text_unverified")
         return self.query_input_attempted
 
-    def query(self,room,name,*,empty_only=False,allow_existing_result=False):
+    def query(self,room,name,*,empty_only=False,allow_existing_result=False,open_only=False):
         from app.uia import accessibility_navigation as nav
         search_text=search_text_for_room(name)
         data,row=self.search_edit(search_text)
         data=_without_literal_result_flags(data,name,search_text)
         if allow_existing_result:
             # Actual Open may select a currently observed exact raw title
-            # without manufacturing a new search operation. All visible
-            # titles must be distinguishable; the final click rechecks
-            # exactly this active window's rows. Never count it as new input.
-            selected=self.existing_result(name)
+            # without manufacturing a new search operation. The final click
+            # rechecks the same active window's rows. Only standalone Open
+            # may tolerate readable unresolved composites; this is not input proof.
+            selected=self.existing_result(name,**({"open_only":True} if open_only else {}))
             if selected is not None:
                 return selected
         # Current exact value is enough. Do not focus, type, redraw or copy.
@@ -679,7 +712,10 @@ class ActiveMain:
             raise DesktopError("search_empty_unverified")
         original_geometry=self.geometry
         signature=tuple(row[1:6])
+        focus_candidate=[False]
+        resized=[False]
         def focused():
+            focus_candidate[0]=False
             observed=self._search_observation(search_text)
             if observed is None or observed[1] is None:
                 return None
@@ -692,14 +728,28 @@ class ActiveMain:
             if (len(choices)==1 and caret is not None and
                     tuple(caret[1:6])==tuple(current[1:6])==tuple(choices[0][1:6])):
                 return data,caret
+            # Re-request is permitted only for a freshly observed unique
+            # search Edit in the verified Chats panel, not a conflicting caret.
+            focus_candidate[0]=caret is None
             return None
+        def recover_focus(attempt):
+            if self.query_input_attempted:
+                return
+            if attempt==0 and self.resizes<2:
+                print("KAKAO_SEARCH_FOCUS resize_before_keys",flush=True)
+                self.resizes+=1
+                self.repaint()
+                resized[0]=True
+            elif attempt==1 and resized[0] and focus_candidate[0]:
+                print("KAKAO_SEARCH_FOCUS refocus_after_resize",flush=True)
+                self._request_search_focus(recovery=True)
         # Reassert search focus even if the provider reports an old caret.
         # The public Ctrl+F opens or focuses search; never click coordinates
         # from a stale pre-refresh capture. If search_edit used it to reveal
         # the field, that was the one request already.
         if not self.search_shortcut_used:
             self._request_search_focus()
-        data,caret=self._read_focused_search(focused)
+        data,caret=self._read_focused_search(focused,recover=recover_focus)
         value=self._value(room,data,caret,search_text)
         if value in _GOOD:
             return data
@@ -710,9 +760,14 @@ class ActiveMain:
         before=self._baseline(data,caret,name)
         # Refresh the exact caret and owned Edit after the Name snapshot;
         # an independently lost focus is terminal, not a second shortcut.
-        proof=focused()
-        if proof is None or tuple(proof[1][1:6])!=tuple(caret[1:6]):
-            print("KAKAO_SEARCH_FOCUS prekey_lost",flush=True)
+        try:
+            proof=self._read_focused_search(focused)
+        except DesktopError as exc:
+            if str(exc)=="search_focus_unverified":
+                print("KAKAO_SEARCH_FOCUS prekey_lost",flush=True)
+            raise
+        if tuple(proof[1][1:6])!=tuple(caret[1:6]):
+            print("KAKAO_SEARCH_FOCUS prekey_changed",flush=True)
             raise DesktopError("search_focus_unverified")
         data,caret=proof
         self.action_attempted=True
@@ -723,4 +778,5 @@ class ActiveMain:
             raise DesktopError("search_text_unverified")
         time.sleep(.5)
         return self.verify_query(room,name,before=before,
-                                 **({"allow_existing_result":True} if allow_existing_result else {}))
+                                 **({"allow_existing_result":True} if allow_existing_result else {}),
+                                 **({"open_only":True} if open_only else {}))
