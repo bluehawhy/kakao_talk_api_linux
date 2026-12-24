@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hmac
 import httpx
+import json
 import os
 from pathlib import Path
 import signal
@@ -1823,8 +1824,9 @@ def _named_chat_error(exc) -> JSONResponse:
             "navigation_target_ambiguous","navigation_pointer_unverified","tab_native_context_unverified",
             "tab_native_state_conflict","tab_native_state_changed","tab_native_transition_unconfirmed",
             "chat_view_unverified","search_field_ambiguous","search_field_changed",
-            "search_value_mismatch","search_text_unverified","render_resize_unconfirmed",
-            "render_restore_unconfirmed"}:
+            "search_value_mismatch","search_text_unverified","search_query_changed","search_client_changed",
+            "search_result_conflict","room_ambiguous","navigation_native_probe_failed",
+            "navigation_native_frame_invalid","render_resize_unconfirmed","render_restore_unconfirmed"}:
         return JSONResponse({"detail":{"code":str(exc)}},status_code=409,headers=NO_STORE)
     return JSONResponse({"detail": {"code": "desktop_blocked"}}, status_code=409, headers=NO_STORE)
 
@@ -2179,14 +2181,19 @@ def _current_chat_action(body,background,authorization,guard=lambda:None):
         print("KAKAO_CURRENT_CHAT_ACTION", action, result["state"], flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError, message_history.sqlite3.Error) as exc:
-        print("KAKAO_CURRENT_CHAT_ACTION", body.action, "blocked", flush=True)
         if isinstance(exc, message_history.HistoryError):
-            return _history_error(exc)
-        if isinstance(exc,DesktopError) and str(exc) in {
+            response=_history_error(exc)
+        elif isinstance(exc,DesktopError) and str(exc) in {
                 "accessibility_geometry_mismatch","accessibility_window_changed","accessibility_frame_changed",
                 "self_chat_window_unverified","search_client_changed"}:
-            return _named_chat_error(NamedChatError(str(exc)))
-        return _named_chat_error(exc)
+            response=_named_chat_error(NamedChatError(str(exc)))
+        else:
+            response=_named_chat_error(exc)
+        # Only fixed, already-sanitized public error codes; no raw exception
+        # text, room name, search string or provider contents.
+        error_code=json.loads(response.body)["detail"]["code"]
+        print("KAKAO_CURRENT_CHAT_ACTION",body.action,"blocked",error_code,flush=True)
+        return response
 
 
 @app.post("/v1/desktop/chat-send/step")
@@ -2258,7 +2265,7 @@ def _check_accessibility_navigation(body,authorization,guard=lambda:None):
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (DesktopError, NamedChatError, ValueError, OSError) as exc:
-        allowed={"navigation_native_probe_failed","navigation_native_frame_invalid","tab_target_unverified","pointer_button_held","tab_retry_attempt_limit","chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held","tab_native_state_conflict","tab_native_context_unverified","tab_native_state_changed","tab_native_transition_unconfirmed","search_value_mismatch","search_text_unverified","search_field_ambiguous","search_field_changed","navigation_uia_unavailable","navigation_target_ambiguous","render_resize_unconfirmed","render_restore_unconfirmed"}
+        allowed={"navigation_native_probe_failed","navigation_native_frame_invalid","tab_target_unverified","pointer_button_held","tab_retry_attempt_limit","chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held","tab_native_state_conflict","tab_native_context_unverified","tab_native_state_changed","tab_native_transition_unconfirmed","search_value_mismatch","search_text_unverified","search_query_changed","search_client_changed","search_result_conflict","room_ambiguous","search_field_ambiguous","search_field_changed","navigation_uia_unavailable","navigation_target_ambiguous","render_resize_unconfirmed","render_restore_unconfirmed"}
         code=getattr(exc,"code",str(exc)) if getattr(exc,"code",str(exc)) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)
@@ -2348,7 +2355,10 @@ def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | Non
         with desktop_transaction(timeout=5):
             hybrid=_web_chat_send.hybrid
             shell,data,query_verified=hybrid.prepare_search_uia(body.query,authorize=auth)
-            data=hybrid._read_open_result_names(shell,data,body.query,auth,native_only=True)
+            if "_open_result_names" not in data:
+                data=hybrid._read_open_result_names(shell,data,body.query,auth,native_only=True)
+            query_evidence=("fresh_uia_filtered_results" if data.get("_query_list_proof") is not None else
+                            "active_window_uia_or_native_value" if query_verified else "unconfirmed")
             auth()
             # Count only the accessible list/data items; a virtualized list may
             # expose fewer than the complete result set. Do not select rows.
@@ -2362,7 +2372,8 @@ def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | Non
             print("KAKAO_UIA_SEARCH_COUNT", {"rows":count,"candidate_rows":len(candidates),
                   "query_uia_verified":query_verified,"full_match_count":len(full_match_ids),"candidate_only_count":len(prefix_only_ids)},flush=True)
             return JSONResponse({"count":count,"candidate_rows":len(candidates),
-                                 "query_uia_verified":query_verified,"full_match_ids":full_match_ids,"candidate_only_ids":prefix_only_ids,"tree":snapshot},headers=NO_STORE)
+                                 "query_uia_verified":query_verified,"query_evidence":query_evidence,
+                                 "full_match_ids":full_match_ids,"candidate_only_ids":prefix_only_ids,"tree":snapshot},headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -2721,17 +2732,27 @@ if PUBLIC_API_PREFIX:
     )
 
 
-def _native_login(mode: str, *, expected_xid: int, account: str | None = None) -> int:
-    """Read native status codes only; never send a password to the helper."""
+def _native_login(mode: str, *, expected_xid: int, account: str | None = None,
+                  value: str | None = None) -> int:
+    """Native UIA status/verification and direct login keys, never argv secrets."""
+    direct=mode in {"direct_login_account","direct_login_password"}
+    if direct:
+        if (account is not None or not isinstance(value,str) or not value or len(value)>256 or
+                any(ord(ch)<32 or ord(ch)==127 for ch in value)):
+            raise DesktopError("kakao_login_input_failed")
+        payload=value.encode("utf-8")
+    else:
+        if value is not None or (account is not None and mode!="login_verify_account"):
+            raise DesktopError("kakao_login_input_failed")
+        payload=None if account is None else (account+"\n").encode("utf-8")
     try:
         _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, "가",
-             timeout=8, expected_xid=expected_xid,
-             input_bytes=None if account is None else (account + "\n").encode("utf-8"))
+             timeout=12 if direct else 8, expected_xid=expected_xid,input_bytes=payload)
     except DesktopCommandError as exc:
         # These modes are static literals; command output and input are never logged.
         print("KAKAO_LOGIN_UIA", {"stage": mode, "kind": exc.kind,
                                  "returncode": exc.returncode}, flush=True)
-        if exc.returncode in {50, 51, 52, 53, 54, 55}:
+        if exc.returncode in {50, 51, 52, 53, 54, 55} or (direct and exc.returncode in range(90,100)):
             return exc.returncode
         raise
     return 0
@@ -2813,34 +2834,23 @@ def login(
                     emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
                     raise HTTPException(status_code=409, detail={"code":"kakao_login_fields_not_detected"})
 
-            def paste(value: str, mode: str, step: Event):
-                if guarded("login_" + mode):
-                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
-                control.set_clipboard(value)
-                if guarded("login_check_" + mode):
-                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
-                emit(Step.LOGIN, step)
-                if not probe.active():
-                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
-                control.press("ctrl+a")
-                if not probe.active():
-                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
-                control.press("ctrl+v")
+            def enter(value: str, mode: str, step: Event):
+                result=probe.enter(mode,value,before_dispatch=lambda:emit(Step.LOGIN,step))
+                if result:
+                    code=("kakao_login_account_unverified" if mode=="account" and result==52 else
+                          "kakao_login_focus_unverified" if result in {50,51,54,55} else
+                          "kakao_login_input_failed")
+                    raise HTTPException(status_code=409,detail={"code":code})
 
-            try:
-                with phase(Phase.ENTER_ACCOUNT):
-                    paste(username, "account", Event.ACCOUNT_PASTE_REQUESTED)
-                    if guarded("login_verify_account", account=username):
-                        raise HTTPException(status_code=409, detail={"code":"kakao_login_account_unverified"})
-                with phase(Phase.ENTER_PASSWORD):
-                    paste(password, "password", Event.PASSWORD_PASTE_REQUESTED)
-                with phase(Phase.LOGIN_BUTTON):
-                    if guarded("login_check_password") or guarded("login_submit"):
-                        raise HTTPException(status_code=409, detail={"code":"kakao_login_submit_unverified"})
-                    emit(Step.LOGIN, Event.BUTTON_DISPATCHED)
-                    conclude(Outcome.LOGIN_SUBMITTED)
-            finally:
-                control.set_clipboard("")
+            with phase(Phase.ENTER_ACCOUNT):
+                enter(username,"account",Event.ACCOUNT_INPUT_REQUESTED)
+            with phase(Phase.ENTER_PASSWORD):
+                enter(password,"password",Event.PASSWORD_INPUT_REQUESTED)
+            with phase(Phase.LOGIN_BUTTON):
+                if guarded("login_check_password") or guarded("login_submit"):
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_submit_unverified"})
+                emit(Step.LOGIN, Event.BUTTON_DISPATCHED)
+                conclude(Outcome.LOGIN_SUBMITTED)
 
             # Do not assume authentication succeeded just because Invoke returned.
             # Observe only the owned foreground app and never return its raw text.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 
 from app.desktop import window_maximize
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run
@@ -10,7 +11,6 @@ from app.handler.closed_room_target import NativeSearch, shell_identity
 from app.uia import tab_retry
 from app.uia.accessibility_overlay import align_snapshot, parse
 from app.uia.ownership_probe import ClipRecovery
-from app.uia.search_clipboard import SearchClipboardError, paste_search_once
 
 _GOOD = {"uia_value", "msaa_value", "win32_value"}
 
@@ -44,6 +44,79 @@ def content_view(data, nodes):
            for left,top,lw,_ in lists):
         return "friends" if kind==1 else "chats"
     return None
+
+
+@dataclass(frozen=True)
+class FilteredListProof:
+    """Transient exact filtered-list receipt. No raw Names or previews retained."""
+    shell: object
+    identity: tuple
+    geometry: tuple
+    name: str
+    search_text: str
+    edit: tuple
+    entries: tuple
+    existing: bool=False
+
+
+def search_text_for_room(name):
+    """Strip recognized pictograph clusters from the typed query only.
+
+    Keep the original full title for every UIA result and HWND comparison.
+    No fuzzy replacement or emoji omission is permitted when selecting.
+    """
+    from app.handler.room_title import emoji_review_query
+    literal=emoji_review_query(name)
+    return literal if literal and literal!=name else name
+
+
+def _without_literal_result_flags(data,name,search_text):
+    """Native exact flags for typed literal never certify a full emoji title."""
+    if search_text==name:
+        return data
+    rows=[]
+    for row in data["rows"]:
+        if row[5] in {50007,50029} and row[10]&65536:
+            row=list(row)
+            row[10]&=~65536
+        rows.append(row)
+    return {**data,"rows":rows}
+
+
+def _filtered_list_observation(frame,named,name,edit):
+    """Join fresh same-root structural rows to read-only Names by geometry."""
+    from app.handler.hybrid_room import candidate_result_rows
+    from app.uia.search_row_names import result_name_states
+    if frame["bounds"]!=named["bounds"] or named["_native_view"]!="chats":
+        raise DesktopError("search_client_changed")
+    if not any(r[1:6]==edit[1:6] for r in named["rows"] if r[5]==50004):
+        raise DesktopError("search_field_changed")
+    rows=sorted(candidate_result_rows(frame),key=lambda r:(r[2],r[1]))
+    named_rows=candidate_result_rows(named)
+    states=result_name_states(rows,named_rows,named["names"],name)
+    if states is None:
+        return None
+    entries=tuple((tuple(r[1:6]),states[tuple(r[1:6])]) for r in rows)
+    if search_text_for_room(name)==name and any(
+            r[10]&65536 and states[tuple(r[1:6])]=="different" for r in rows):
+        raise DesktopError("search_result_conflict")
+    return entries
+
+
+def _fresh_filtered_list(before,after):
+    """No geometry-only or missing-name transition can prove a write."""
+    if before is None or after is None:
+        return False
+    old=tuple(state for _,state in before)
+    new=tuple(state for _,state in after)
+    if new.count("exact")>1:
+        raise DesktopError("room_ambiguous")
+    # Visible list reduction or a newly matched target, not row IDs, motion,
+    # changed previews, or provider names becoming readable.
+    if new.count("exact")!=1 or "unknown" in new:
+        return False
+    return (len(new)<len(old) or
+            (bool(old) and "unknown" not in old and "exact" not in old)) and old!=new
 
 
 class ActiveMain:
@@ -284,30 +357,96 @@ class ActiveMain:
             return "uia_value" if row[10]&16384 else "mismatch"
         return room._native_read_search_value(self.shell,data,row,name,self.authorize)
 
-    def verify_query(self,room,name,*,recover=True):
-        # A verifier never opens Search, types, or dispatches anything except
-        # at most two verified, reversible resizes for unavailable evidence.
+    def _list_entries(self,data,row,name):
+        try:
+            named=self.snapshot_names()
+        except DesktopError as exc:
+            if str(exc)=="navigation_uia_unavailable":
+                return None
+            raise
+        return _filtered_list_observation(data,named,name,row)
+
+    def _baseline(self,data,row,name):
+        from app.handler.hybrid_room import candidate_result_rows
+        entries=self._list_entries(data,row,name)
+        if entries is None:
+            # Before dispatch only, an exact active root can provide list
+            # structure even without Names. It can support a subsequent
+            # count contraction, never an unchanged-count Name transition.
+            keys=[tuple(r[1:6]) for r in candidate_result_rows(data)]
+            if len(set(keys))==len(keys):
+                entries=tuple((key,"unknown") for key in keys)
+        return self.geometry,entries
+
+    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None):
+        # New post-write receipt requires real list change at the same size;
+        # a later operation rechecks that exact receipt, never just a key ACK.
+        # Missing Value alone allows at most three observations; never retype.
+        search_text=search_text_for_room(name)
         if self.identity is None:
-            # An exact final-action recheck may not resize or retry.
             if (self.read(self.view) if recover else self.view())!="chats":
                 raise DesktopError("chat_view_unverified")
+        if list_proof is not None and (list_proof.shell!=self.shell or
+                list_proof.identity!=self.identity or list_proof.geometry!=self.geometry or
+                list_proof.name!=name or list_proof.search_text!=search_text):
+            raise DesktopError("search_client_changed")
+        missing=[True]
         def verify():
-            observed=self._search_observation(name)
+            missing[0]=True
+            observed=self._search_observation(search_text)
             if observed is None or observed[1] is None:
                 return None
             data,row=observed
-            result=self._value(room,data,row,name)
-            # Compare only; never put a query or provider text in the logs.
-            print("KAKAO_SEARCH_VERIFY",result if result in _GOOD|{"mismatch","blocked","unavailable"} else "unknown",
-                  "field_value","present" if row[10]&1024 else "empty" if row[10]&512 else "unavailable",
-                  flush=True)
+            data=_without_literal_result_flags(data,name,search_text)
+            existing=list_proof is not None and list_proof.existing
+            result="unavailable" if existing else self._value(room,data,row,search_text)
+            print("KAKAO_SEARCH_VERIFY",("existing_result" if existing else result) if result in _GOOD|{"mismatch","blocked","unavailable"} else "unknown",
+                  "field_value","present" if row[10]&1024 else "empty" if row[10]&512 else "unavailable",flush=True)
             if result in _GOOD:
                 return data
             if result != "unavailable":
                 raise DesktopError("search_value_mismatch" if result=="mismatch" else "search_text_unverified")
+            if before is not None or list_proof is not None:
+                entries=self._list_entries(data,row,name)
+                if entries is not None:
+                    states=tuple(state for _,state in entries)
+                    missing[0]="unknown" in states
+                    if states.count("exact")>1:
+                        raise DesktopError("room_ambiguous")
+                if list_proof is not None:
+                    if (tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries):
+                        raise DesktopError("search_query_changed")
+                    proof=list_proof
+                elif self.geometry==before[0] and _fresh_filtered_list(before[1],entries):
+                    proof=FilteredListProof(self.shell,self.identity,self.geometry,name,search_text,
+                                            tuple(row[1:6]),entries)
+                else:
+                    return None
+                print("KAKAO_SEARCH_VERIFY existing_result_revalidated" if proof.existing else
+                      "KAKAO_SEARCH_VERIFY fresh_filtered_list",len(entries),flush=True)
+                data["_query_list_proof"]=proof
+                data["_open_result_names"]=dict(entries)
+                return data
             return None
-        if recover:
-            return self.read(verify)
+        if recover and list_proof is None:
+            for attempt in range(3):
+                self.guard()
+                result=verify()
+                self.guard()
+                if result is not None:
+                    return result
+                if attempt==2:
+                    break
+                # A complete, currently unchanged list can be settling; wait
+                # on the same geometry so a resize never manufactures freshness.
+                if missing[0] and (before is None or attempt!=0):
+                    if self.resizes>=2:
+                        break
+                    self.resizes+=1
+                    self.repaint()
+                else:
+                    time.sleep(.35)
+            raise DesktopError("navigation_uia_unavailable")
         result=verify()
         if result is None:
             raise DesktopError("navigation_uia_unavailable")
@@ -329,43 +468,8 @@ class ActiveMain:
         return data,caret
 
     def write_search_once(self,room,data,row,name):
-        """Choose a writer before any text is sent; never repeat a dubious write."""
-        reasons=[]
-        receipt=room._native_replace_search(self.shell,data,row,name,self.authorize,
-                                            staged=True,prekey_refusal=reasons.append)
-        if receipt is not None:
-            # False is an attempted but unconfirmed write, never fallback.
-            return receipt
-        if reasons==["value_pattern_already_exact"]:
-            self.query_input_attempted=False
-            return True
-        if reasons!=["value_pattern_native_edit_class_unverified"]:
-            return None
-        # This is the sole pre-key receipt explicitly allowing the existing
-        # Wine-native Ctrl+V transport. A different HWND or field stops here.
-        fresh,edit=self.focused_search(name)
-        if fresh["bounds"]!=data["bounds"] or edit[1:6]!=row[1:6]:
-            raise DesktopError("search_field_changed")
-        if edit[10]&16384 and edit[10]&1024:
-            self.query_input_attempted=False
-            return True
-        x,y,_,_=fresh["bounds"]
-        l,t,w,h=edit[1:5]
-        rect=",".join(map(str,(x+l,y+t,x+l+w,y+t+h)))
-        self.guard()
-        try:
-            phase,reason=paste_search_once(self.shell.id,rect,name,timeout=9)
-        except SearchClipboardError as exc:
-            print("KAKAO_SEARCH_TRANSPORT","clipboard","uncertain",
-                  getattr(exc,"clipboard_progress","unavailable"),flush=True)
-            raise DesktopError("search_text_unverified") from exc
-        print("KAKAO_SEARCH_TRANSPORT","clipboard",phase,reason,flush=True)
-        self.guard()
-        if phase=="prekey":
-            return None
-        if (phase,reason)!=("attempted","paste_sent"):
-            raise DesktopError("search_text_unverified")
-        return False  # Native key delivery isn't the field's content.
+        """One exact guarded Unicode key sequence; no clipboard or fallback."""
+        return room._native_direct_search(self.shell,data,row,name,self.authorize)
 
     def focused_query(self,room,name):
         """One explicitly focused edit write; never activate/refocus/resize."""
@@ -376,6 +480,7 @@ class ActiveMain:
         if initial=="blocked":
             raise DesktopError("search_text_unverified")
         expected=tuple(row[1:6])
+        before=self._baseline(data,row,name)
         self.action_attempted=True
         self.query_input_attempted=True
         receipt=self.write_search_once(room,data,row,name)
@@ -385,15 +490,39 @@ class ActiveMain:
             raise DesktopError("search_text_unverified")
         time.sleep(.5)
         data,confirmed=self.focused_search(name)
-        if tuple(confirmed[1:6])!=expected or self._value(room,data,confirmed,name) not in _GOOD:
-            raise DesktopError("search_text_unverified")
+        if tuple(confirmed[1:6])!=expected:
+            raise DesktopError("search_field_changed")
+        final=self._value(room,data,confirmed,name)
+        if final not in _GOOD:
+            entries=self._list_entries(data,confirmed,name) if final=="unavailable" and before else None
+            if not before or not _fresh_filtered_list(before[1],entries):
+                raise DesktopError("search_text_unverified")
         return self.query_input_attempted
 
-    def query(self,room,name,*,empty_only=False):
+    def query(self,room,name,*,empty_only=False,allow_existing_result=False):
         from app.uia import accessibility_navigation as nav
-        data,row=self.search_edit(name)
+        search_text=search_text_for_room(name)
+        data,row=self.search_edit(search_text)
+        data=_without_literal_result_flags(data,name,search_text)
+        if allow_existing_result:
+            # Actual Open may select a currently observed exact raw title
+            # without manufacturing a new search operation. All visible
+            # titles must be distinguishable; the final click rechecks
+            # exactly this active window's rows. Never count it as new input.
+            entries=self._list_entries(data,row,name)
+            states=tuple(state for _,state in entries or ())
+            if states.count("exact")>1:
+                raise DesktopError("room_ambiguous")
+            if (self.identity is not None and 0<len(states)<=12 and
+                    states.count("exact")==1 and "unknown" not in states):
+                data["_query_list_proof"]=FilteredListProof(
+                    self.shell,self.identity,self.geometry,name,search_text,
+                    tuple(row[1:6]),entries,existing=True)
+                data["_open_result_names"]=dict(entries)
+                print("KAKAO_SEARCH_VERIFY existing_result_selected",len(entries),flush=True)
+                return data
         # Current exact value is enough. Do not focus, type, redraw or copy.
-        initial=self._value(room,data,row,name)
+        initial=self._value(room,data,row,search_text)
         if initial in _GOOD:
             return data
         if initial=="blocked":
@@ -403,10 +532,11 @@ class ActiveMain:
         original_geometry=self.geometry
         signature=tuple(row[1:6])
         def focused():
-            observed=self._search_observation(name)
+            observed=self._search_observation(search_text)
             if observed is None or observed[1] is None:
                 return None
             data,current=observed
+            data=_without_literal_result_flags(data,name,search_text)
             choices=nav._search_edits(data)
             caret=nav._keyboard_search_edit(data)
             if self.geometry==original_geometry and tuple(current[1:6])!=signature:
@@ -427,18 +557,19 @@ class ActiveMain:
             self.guard()
             proof=self.read(focused)
         data,caret=proof
-        value=self._value(room,data,caret,name)
+        value=self._value(room,data,caret,search_text)
         if value in _GOOD:
             return data
         if value=="blocked":
             raise DesktopError("search_text_unverified")
         # Native helper independently binds exact editable focus, selects and
         # writes once. Never issue another input on an uncertain result.
+        before=self._baseline(data,caret,name)
         self.action_attempted=True
         self.query_input_attempted=True
-        receipt=self.write_search_once(room,data,caret,name)
+        receipt=self.write_search_once(room,data,caret,search_text)
         if receipt is None:
             self.query_input_attempted=False
             raise DesktopError("search_text_unverified")
         time.sleep(.5)
-        return self.verify_query(room,name)
+        return self.verify_query(room,name,before=before)

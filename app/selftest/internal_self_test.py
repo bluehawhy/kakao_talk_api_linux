@@ -6,7 +6,7 @@ import argparse
 import sys
 
 from app.desktop.desktop_control import DesktopControl, DesktopError, desktop_transaction
-from app.handler.internal_draft import DraftRejected, current_focus, paste_draft
+from app.handler.internal_draft import DraftRejected, current_focus, paste_draft, read_native_draft
 
 TEST_MESSAGE = "테스트 성공!"
 
@@ -15,24 +15,9 @@ class SendUnconfirmed(DesktopError):
     """The single send action may have occurred. Do not automatically retry."""
 
 
-def read_focused_draft(before) -> str:
-    """Read a previously proven composer; release its selection without Enter."""
-    control = DesktopControl()
-    if current_focus() != before:
-        raise DraftRejected("focus_changed_before_selection")
-    control.press("ctrl+a")
-    if current_focus() != before:
-        raise DraftRejected("focus_changed_before_copy")
-    try:
-        draft = control.copy_selection(timeout=1.5)
-    except DesktopError:
-        raise DraftRejected("draft_not_confirmed") from None
-    if current_focus() != before:
-        raise DraftRejected("focus_changed_after_copy")
-    control.press("Right")
-    if current_focus() != before:
-        raise DraftRejected("focus_changed_after_comparison")
-    return draft
+def read_focused_draft(before, *, rect=None) -> str:
+    """Read a proven native composer without touching the clipboard or keys."""
+    return read_native_draft(before,rect=rect)
 
 
 def verify_test_draft(before, expected_text: str = TEST_MESSAGE) -> None:

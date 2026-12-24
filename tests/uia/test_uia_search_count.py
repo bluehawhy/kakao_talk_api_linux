@@ -18,12 +18,26 @@ class UiaSearchCountTests(unittest.TestCase):
             hybrid._read_open_result_names.return_value=data
             res=TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이"})
             self.assertEqual(res.status_code,200)
-            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"full_match_ids":[1],"candidate_only_ids":[2],"tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
+            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"query_evidence":"active_window_uia_or_native_value","full_match_ids":[1],"candidate_only_ids":[2],"tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
             hybrid.prepare_search_uia.assert_called_once()
             hybrid.prepare_search.assert_not_called()
             self.assertTrue(hybrid._read_open_result_names.call_args.kwargs["native_only"])
             hybrid.select_open.assert_not_called()
             hybrid.send.assert_not_called()
+
+    def test_fresh_list_evidence_not_returned_as_raw_proof_or_requeried(self):
+        row=[20,70,122,320,60,50007,0,1,4,0,48]
+        data={"bounds":[0,0,400,640],"total":1,"rows":[row],
+              "_query_list_proof":("private-fixture",),"_open_result_names":{tuple(row[1:6]):"exact"}}
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            hybrid.prepare_search_uia.return_value=(None,data,True)
+            res=TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"내사랑🩷"})
+            self.assertEqual(res.status_code,200)
+            self.assertEqual(res.json()["query_evidence"],"fresh_uia_filtered_results")
+            self.assertEqual(res.json()["full_match_ids"],[20])
+            self.assertNotIn("private-fixture",res.text)
+            hybrid._read_open_result_names.assert_not_called()
+            hybrid.select_open.assert_not_called()
 
     def test_requires_auth_and_rejects_control_characters(self):
         # 목적/방법: 인증되지 않은 검색과 제어문자 포함 검색을 막는다.

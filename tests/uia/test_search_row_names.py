@@ -1,5 +1,6 @@
 """Private Name comparison; synthetic labels only, no actual account data."""
 import unittest
+from unittest.mock import patch
 from app.uia.search_row_names import classify_name, result_name_states
 
 
@@ -34,6 +35,13 @@ class SearchRowNameTests(unittest.TestCase):
         self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성",self_badge=True),"exact")
         self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성"),"different")
         self.assertEqual(classify_name("합성🩷, 내용, 오전 6:56","합성"),"different")
+
+    def test_self_provider_name_requires_configured_self_or_badge(self):
+        with patch.dict("os.environ",{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":"ㅁㅅㅋㅋ"}):
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ","ㅁㅅㅋㅋ"),"exact")
+            self.assertEqual(classify_name("나와의 채팅, 다른이름","다른이름"),"unknown")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ","다른이름"),"different")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 오전 8:03","ㅁㅅㅋㅋ"),"different")
 
     def test_geometry_mapping_does_not_require_read_only_row_ownership(self):
         row=[20,82,114,304,70,50007,0,1,5,0,8192]

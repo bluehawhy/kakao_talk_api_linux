@@ -57,11 +57,16 @@ class KakaoLoginTests(unittest.TestCase):
         self.assertEqual(response.json()["detail"]["code"],"kakao_credentials_rejected")
         self.assertEqual(self.native.call_args_list,[
             call("login_form",account=None,expected_xid=18),call("login_account",account=None,expected_xid=18),
-            call("login_check_account",account=None,expected_xid=18),call("login_verify_account",account=self.payload["username"],expected_xid=18),
+            call("login_check_account",account=None,expected_xid=18),
+            call("direct_login_account",value=self.payload["username"],expected_xid=18),
+            call("login_verify_account",account=self.payload["username"],expected_xid=18),
             call("login_password",account=None,expected_xid=18),call("login_check_password",account=None,expected_xid=18),
+            call("direct_login_password",value=self.payload["password"],expected_xid=18),
+            call("login_check_password",account=None,expected_xid=18),
             call("login_check_password",account=None,expected_xid=18),call("login_submit",account=None,expected_xid=18),call("login_status",account=None,expected_xid=18)
         ])
-        self.desktop.set_clipboard.assert_has_calls([call(self.payload["username"]),call(self.payload["password"]),call("")])
+        self.desktop.set_clipboard.assert_not_called()
+        self.desktop.press.assert_not_called()
         self.desktop.recognize_screen.assert_not_called()
         self.desktop.click.assert_not_called()
         self.desktop.click_named_button.assert_not_called()
@@ -69,10 +74,11 @@ class KakaoLoginTests(unittest.TestCase):
             self.assertNotIn(value,trace.getvalue()+response.text)
 
     def test_unread_account_never_gets_password_or_submit(self):
-        # 목적/방법: 아이디 값 검증이 실패하면 비밀번호 입력과 제출을 차단하고 클립보드를 비운다.
+        # 목적/방법: 아이디 값 검증이 실패하면 비밀번호 입력과 제출을 차단한다. 클립보드는 사용하지 않는다.
         self.native.side_effect=lambda mode, **kw: 52 if mode=="login_verify_account" else 0
         self.assertEqual(self.submit().json()["detail"]["code"],"kakao_login_account_unverified")
-        self.desktop.set_clipboard.assert_has_calls([call(self.payload["username"]),call("")])
+        self.desktop.set_clipboard.assert_not_called()
+        self.assertNotIn("direct_login_password",[c.args[0] for c in self.native.call_args_list])
         self.assertNotIn("login_submit",[c.args[0] for c in self.native.call_args_list])
 
     def test_window_swap_prevents_paste(self):
@@ -97,13 +103,31 @@ class KakaoLoginTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs["input_bytes"],b"fixture@example.invalid\n")
         self.assertEqual(run.call_args.kwargs["expected_xid"],18)
 
+    def test_direct_credentials_are_stdin_only_and_not_retried(self):
+        password=self.payload["password"]
+        with patch.object(main,"_run",side_effect=DesktopCommandError("fixture",kind="exit",returncode=97)) as run:
+            self.assertEqual(native_login_runner("direct_login_password",value=password,expected_xid=18),97)
+            run.assert_called_once()
+        self.assertNotIn(password,run.call_args.args)
+        self.assertEqual(run.call_args.kwargs["input_bytes"],password.encode("utf-8"))
+        self.native.side_effect=lambda mode, **kw: 97 if mode=="direct_login_account" else 0
+        with redirect_stdout(StringIO()) as trace:
+            response=self.submit()
+        self.assertEqual(response.status_code,409)
+        stages=[c.args[0] for c in self.native.call_args_list]
+        self.assertEqual(stages.count("direct_login_account"),1)
+        self.assertNotIn("direct_login_password",stages)
+        self.assertNotIn("login_submit",stages)
+        self.desktop.set_clipboard.assert_not_called()
+        self.assertNotIn(password,trace.getvalue()+response.text)
+
     def test_form_missing_is_recovered_but_explicit_mismatch_is_not(self):
-        self.native.side_effect=[50,50,0,0,0,52]
+        self.native.side_effect=[50,50,0,0,0,0,52]
         with patch("app.handler.web_steps.resize_unavailable_login_form",return_value=True) as resize:
             self.assertEqual(self.submit().json()["detail"]["code"],"kakao_login_account_unverified")
             self.assertEqual(resize.call_count,2)
         self.assertNotIn("login_submit",[c.args[0] for c in self.native.call_args_list])
-        self.assertEqual(self.desktop.set_clipboard.call_args,call(""))
+        self.desktop.set_clipboard.assert_not_called()
         self.desktop.capture_foreground_png.assert_not_called()
 
     def test_resize_helper_never_captures_and_rejects_changed_window(self):

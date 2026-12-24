@@ -13,65 +13,78 @@ class InternalDraftTests(unittest.TestCase):
     def run_draft(self, text="달빛 한글 확인"):
         return draft.paste_draft(text, window_id=27, expected_title="내 테스트방")
 
-    def test_korean_utf8_and_only_one_paste_never_send(self):
-        # 목적: 원본 한글이 컨테이너 클립보드에 전달되며 전송 키는 누르지 않음.
-        # 방법: 전면 창을 고정하고 전달된 바이트 및 전체 키 명령을 확인.
-        with patch.object(draft, "current_focus", return_value=self.focus), \
-             patch.object(draft, "temporary_clipboard", return_value=nullcontext()) as selection, \
-             patch.object(draft, "_run") as run, patch.object(draft.time, "sleep"):
-            self.run_draft()
-        selection.assert_called_once_with("달빛 한글 확인".encode())
-        run.assert_called_once_with("xdotool", "key", "--clearmodifiers", "ctrl+v", timeout=2)
-
-    def test_focused_guard_rechecks_exact_clipboard_before_and_after(self):
-        events=[]
-        def check():
-            events.append("lease")
-            if len(events)==3:
-                raise draft.DraftRejected("utf8_clipboard_payload_unverified")
-        def guard(): events.append("focus")
+    def test_korean_utf8_and_only_one_direct_native_write_never_send(self):
+        # Original text on stdin only; neither clipboard nor Return is used.
         with patch.object(draft,"current_focus",return_value=self.focus), \
-             patch.object(draft,"temporary_clipboard",return_value=nullcontext(check)), \
-             patch.object(draft,"_run") as run:
+             patch.object(draft,"_native_composer",return_value=(1,20,200,80)) as composer, \
+             patch.object(draft,"temporary_clipboard") as selection, patch.object(draft,"_run") as run:
+            self.run_draft()
+        selection.assert_not_called()
+        composer.assert_called_once_with(self.focus,require="empty")
+        run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","direct_room_keys",
+            self.focus.title,"1,20,200,80",expected_xid=27,input_bytes="달빛 한글 확인".encode(),timeout=25)
+
+    def test_pinned_rect_and_guard_rejection_never_dispatch(self):
+        with patch.object(draft,"current_focus",return_value=self.focus), \
+             patch.object(draft,"_native_composer") as native, patch.object(draft,"_run") as run:
+            def refuse():
+                raise draft.DraftRejected("focus_changed")
             with self.assertRaises(draft.DraftRejected):
-                draft.paste_draft("synthetic",window_id=27,expected_title=self.focus.title,before_dispatch=guard)
-        self.assertEqual(events,["lease","focus","lease"])
+                draft.paste_draft("synthetic",window_id=27,expected_title=self.focus.title,
+                                  rect=(1,20,200,80),before_dispatch=refuse)
+        native.assert_not_called()
         run.assert_not_called()
 
     def test_changed_focus_or_pid_reuse_never_dispatches(self):
-        # 목적: 같은 제목이어도 포커스 변경과 PID 재사용을 거부.
-        # 방법: 두 번째 조회에서 창 또는 동일 PID의 시작 시각을 바꿈.
-        for changed in (draft.Focus(28, 28, "내 테스트방", 1040, "19"),
-                        draft.Focus(27, 27, "내 테스트방", 1040, "20")):
-            with self.subTest(changed=changed), patch.object(
-                draft, "current_focus", side_effect=[self.focus, changed]
-            ), patch.object(draft, "temporary_clipboard", return_value=nullcontext()), \
-                 patch.object(draft, "_run") as run:
+        for changed in (draft.Focus(28,28,"내 테스트방",1040,"19"),
+                        draft.Focus(27,27,"내 테스트방",1040,"20")):
+            with self.subTest(changed=changed), patch.object(draft,"current_focus",side_effect=[self.focus,changed]), \
+                 patch.object(draft,"_native_composer",return_value=(1,20,200,80)), patch.object(draft,"_run") as run:
                 with self.assertRaises(draft.DraftRejected):
                     self.run_draft()
                 run.assert_not_called()
 
     def test_mismatch_and_control_lines_do_not_touch_clipboard(self):
-        # 목적: 잘못된 방, 줄바꿈이나 제어 글자가 있는 내용은 입력하지 않음.
-        # 방법: 불일치 창과 제어 문자를 공급하고 클립보드 호출 수를 확인.
-        with patch.object(draft, "current_focus", return_value=self.focus), \
-             patch.object(draft, "temporary_clipboard") as clip:
+        with patch.object(draft,"current_focus",return_value=self.focus), \
+             patch.object(draft,"temporary_clipboard") as clip,patch.object(draft,"_run") as run:
             with self.assertRaises(draft.DraftRejected):
-                draft.paste_draft("안녕", window_id=28, expected_title=self.focus.title)
-            for value in ("\n안녕", "안\t녕", "테스트\x00", " ", "한" * 1024):
+                draft.paste_draft("안녕",window_id=28,expected_title=self.focus.title)
+            for value in ("\n안녕","안\t녕","테스트\x00"," ","한"*1024):
                 with self.assertRaises(draft.DraftRejected):
                     self.run_draft(value)
             clip.assert_not_called()
+            run.assert_not_called()
 
     def test_dispatch_uncertainty_is_never_retried(self):
-        # 목적: 전달 후 포커스 변경 또는 키 명령 오류 시 자동 재입력 금지.
-        # 방법: 키 실행 오류를 만들고 정확히 한 번 시도했는지 확인.
-        with patch.object(draft, "current_focus", return_value=self.focus), \
-             patch.object(draft, "temporary_clipboard", return_value=nullcontext()), \
-             patch.object(draft, "_run", side_effect=draft.DesktopError("timeout")) as run:
+        for error,kind in [(draft.DesktopError("timeout"),draft.DraftUnconfirmed),
+            (draft.DesktopCommandError("fixture",kind="exit",returncode=90),draft.DraftRejected),
+            (draft.DesktopCommandError("fixture",kind="exit",returncode=97),draft.DraftUnconfirmed)]:
+            with self.subTest(error=error),patch.object(draft,"current_focus",return_value=self.focus), \
+                 patch.object(draft,"_native_composer",return_value=(1,20,200,80)), \
+                 patch.object(draft,"_run",side_effect=error) as run:
+                with self.assertRaises(kind):
+                    self.run_draft()
+                run.assert_called_once()
+
+    def test_post_write_focus_loss_is_uncertain_and_no_retry(self):
+        with patch.object(draft,"current_focus",side_effect=[self.focus]*3+[draft.DraftRejected("focus lost")]), \
+             patch.object(draft,"_run") as run:
             with self.assertRaises(draft.DraftUnconfirmed):
-                self.run_draft()
-            self.assertEqual(run.call_count, 1)
+                draft.paste_draft("합성",window_id=27,expected_title=self.focus.title,rect=(1,20,200,80))
+            run.assert_called_once()
+
+    def test_direct_read_native_value_no_keys_clipboard_or_untrusted_data(self):
+        with patch.object(draft,"current_focus",return_value=self.focus), \
+             patch.object(draft,"_run",return_value='"합성 초안"'.encode()) as run, \
+             patch.object(draft,"temporary_clipboard") as clip:
+            self.assertEqual(draft.read_native_draft(self.focus,rect=(1,20,200,80)),"합성 초안")
+        run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","read_room_draft",
+                                    self.focus.title,"1,20,200,80",expected_xid=27,timeout=4)
+        clip.assert_not_called()
+        for bad in (b"not-json",b'{"value":"wrong"}',b'"bad\\nline"',b'"'+b"x"*600+b'"'):
+            with patch.object(draft,"current_focus",return_value=self.focus),patch.object(draft,"_run",return_value=bad):
+                with self.assertRaises(draft.DraftRejected):
+                    draft.read_native_draft(self.focus,rect=(1,20,200,80))
 
     def test_clipboard_uses_utf8_and_releases_after_failure(self):
         # 목적: 실패가 생겨도 임시 클립보드 소유자가 종료되고 원문이 인자로 노출되지 않음.

@@ -88,6 +88,38 @@ class LiveSearchUiaTests(TestCase):
         self.assertEqual(2,self.active.verify_query.call_count)
         self.legacy.assert_not_called()
 
+    def test_fresh_filtered_list_receipt_is_private_and_revalidated(self):
+        token=self.begin()
+        list_proof=("private-fixture",)
+        self.active.query.return_value={**self.frame,"_query_list_proof":list_proof}
+        self.active.verify_query.return_value={**self.frame,
+            "_open_result_names":{tuple(ROW[1:6]):"exact",tuple(ALT[1:6]):"different"}}
+        query=self.query(token)
+        self.assertEqual(query.status_code,200,query.text)
+        data=query.json()
+        self.assertEqual("fresh_uia_filtered_results",data["evidence"])
+        self.assertEqual("native_unicode_keys",data["input_transport"])
+        self.assertNotIn("private-fixture",query.text)
+        self.assertEqual(self.worker.tabs[token].result.list_proof,list_proof)
+        result=self.post("results",tab_ticket=token,query_ticket=data["query_ticket"])
+        self.assertEqual(result.json()["state"],"results_exact")
+        self.assertEqual(self.active.verify_query.call_count,2)
+        for call in self.active.verify_query.call_args_list:
+            self.assertEqual(call.kwargs["list_proof"],list_proof)
+            self.assertFalse(call.kwargs["recover"])
+        self.active.query.assert_called_once()
+        self.active.snapshot_names.assert_not_called()  # already rechecked in verify_query
+
+    def test_stale_filtered_receipt_stops_results_without_retyping(self):
+        token=self.begin()
+        self.active.query.return_value={**self.frame,"_query_list_proof":("fixture",)}
+        data=self.query(token).json()
+        self.active.verify_query.side_effect=DesktopError("search_text_unverified")
+        denied=self.post("results",tab_ticket=token,query_ticket=data["query_ticket"])
+        self.assertEqual(denied.status_code,409)
+        self.active.query.assert_called_once()
+        self.active.snapshot_names.assert_not_called()
+
     def test_verified_resize_updates_tab_and_query_receipts(self):
         bigger=Shell(SHELL.id,SHELL.pid,SHELL.process_start,SHELL.title,1280,800)
         def resize_during_query(*_args):

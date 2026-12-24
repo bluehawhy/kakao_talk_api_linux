@@ -26,13 +26,15 @@ class FlowTests(unittest.TestCase):
         flow=web_steps.LoginSteps(lambda:desktop,native)
         user=flow.run("account",self.viewer,self.auth,account="a@example.invalid")
         self.assertEqual(user["state"],"account_entered")
-        self.assertEqual(desktop.press.call_args_list,[call("ctrl+a"),call("ctrl+v")])
+        desktop.press.assert_not_called()
+        native.assert_any_call("direct_login_account",value="a@example.invalid",expected_xid=12)
         native.assert_any_call("login_verify_account",account="a@example.invalid",expected_xid=12)
         pw=flow.run("password",self.viewer,self.auth,ticket=user["ticket"],password="b")
         self.assertEqual(pw["state"],"password_entered")
         self.assertNotIn("login_submit",[c.args[0] for c in native.call_args_list])
         self.assertNotIn("a@example.invalid",repr(flow.slot.current))
-        self.assertEqual(desktop.set_clipboard.call_args,call(""))
+        desktop.set_clipboard.assert_not_called()
+        native.assert_any_call("direct_login_password",value="b",expected_xid=12)
         native.side_effect=lambda mode,**kw:53 if mode=="login_status" else 0
         self.assertEqual(flow.run("submit",self.viewer,self.auth,ticket=pw["ticket"],account="a@example.invalid")["state"],"credentials_rejected")
         self.assertEqual([c.args[0] for c in native.call_args_list].count("login_submit"),1)
@@ -73,6 +75,19 @@ class FlowTests(unittest.TestCase):
                 flow.run("account",self.viewer,self.auth,account="a@example.invalid")
             resize.assert_not_called()
         self.assertEqual([c.args[0] for c in native.call_args_list],["login_fields","login_account"])
+        desktop.press.assert_not_called()
+
+    def test_direct_login_uncertain_write_does_not_retry_or_issue_ticket(self):
+        desktop=Mock()
+        desktop.active_window.return_value={"id":12,"title":"카카오톡"}
+        native=Mock(side_effect=lambda mode,**kw:97 if mode=="direct_login_account" else 0)
+        flow=web_steps.LoginSteps(lambda:desktop,native)
+        with self.assertRaisesRegex(NamedChatError,"kakao_login_input_failed"):
+            flow.run("account",self.viewer,self.auth,account="a@example.invalid")
+        self.assertEqual([c.args[0] for c in native.call_args_list].count("direct_login_account"),1)
+        self.assertNotIn("login_submit",[c.args[0] for c in native.call_args_list])
+        self.assertIsNone(flow.slot.current)
+        desktop.set_clipboard.assert_not_called()
         desktop.press.assert_not_called()
 
     def test_expired_ticket_is_not_usable(self):

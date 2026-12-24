@@ -535,6 +535,53 @@ class HybridRoomTests(unittest.TestCase):
         room.desktop.screenshot_png.assert_not_called()
         room.desktop.press.assert_not_called()
 
+    def test_absent_provider_value_can_be_proven_by_exact_focused_native_read(self):
+        focus=Focus(42,42,"synthetic",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        room.desktop.window_geometry.return_value={"width":400,"height":640}
+        auth=Mock()
+        for observed,expected,require,flags,error in [
+                ("",None,"empty",512,None),
+                ("합성","합성","exact",1024|16384,None),
+                ("other","합성","exact",0,"strict_uia_draft_unverified"),
+                ("other",None,"empty",0,"hybrid_composer_not_empty"),
+                (h.DraftRejected("native read missing"),None,"empty",0,"strict_uia_empty_unverified")]:
+            data,row,_=self._prior_composer();row[10]=48;data["rows"]=[row]
+            with self.subTest(observed=observed,require=require),patch.object(room,"_guard_room"), \
+                 patch.object(room,"_guard_composer_geometry") as guard,patch.object(h,"_geometry",return_value=(0,0,400,640)), \
+                 patch.object(h,"_run",return_value=b"fixture"),patch.object(h,"parse",return_value=data), \
+                 patch.object(h,"align_snapshot",side_effect=lambda d,g:d), \
+                 patch.object(h,"read_native_draft",side_effect=observed if isinstance(observed,Exception) else None,
+                              return_value=observed) as read:
+                if error:
+                    with self.assertRaisesRegex(NamedChatError,error):
+                        room._snapshot_native_composer(focus,auth,expected,require=require,max_attempts=1)
+                else:
+                    found,edit,_=room._snapshot_native_composer(focus,auth,expected,require=require,max_attempts=1)
+                    self.assertEqual(found["composer_read_source"],"native_focused_value")
+                    self.assertEqual(edit[10],48|flags)
+                    self.assertEqual(guard.call_count,2)
+                read.assert_called_once_with(focus,rect=(10,500,360,600))
+        room.desktop.screenshot_png.assert_not_called()
+        room.desktop.press.assert_not_called()
+
+    def test_accessibility_input_dispatches_once_to_pinned_empty_edit_and_never_sends(self):
+        focus=Focus(42,42,"synthetic",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data,row,_=self._prior_composer();data["rows"]=[row]
+        auth=Mock()
+        with patch.object(room,"_snapshot_native_composer",return_value=(data,row,None)) as capture, \
+             patch.object(room,"_focus_native_composer") as focus_native,patch.object(room,"_native_composer_focus") as check, \
+             patch.object(h,"paste_draft",side_effect=lambda *args,**kw:kw["before_dispatch"]()) as write:
+            room.paste_accessibility(focus,"합성 문구",authorize=auth)
+        self.assertEqual(capture.call_count,2)
+        focus_native.assert_called_once()
+        check.assert_called_once()
+        write.assert_called_once()
+        self.assertEqual(write.call_args.kwargs["rect"],(10,500,360,600))
+        room.desktop.press.assert_not_called()
+        room.desktop.screenshot_png.assert_not_called()
+
     def test_native_composer_retries_only_missing_max_three(self):
         focus=Focus(42,42,"synthetic",9,"10"); room=h.HybridRoom(desktop=Mock(),native=Mock())
         normal=(0,0,400,640); large=(0,0,1280,800)
@@ -1375,7 +1422,7 @@ class HybridRoomTests(unittest.TestCase):
         data,row,_=self._prior_composer()
         data["rows"]=[row]
         auth=Mock()
-        for evidence in ("uia","msaa"):
+        for evidence in ("uia","msaa","win32"):
             with self.subTest(evidence=evidence),patch.object(room,"_guard_composer_geometry"), \
                  patch.object(h,"_run",return_value=f"focused_exact_{evidence}\n".encode()), \
                  patch("builtins.print") as log:
@@ -1402,15 +1449,16 @@ class HybridRoomTests(unittest.TestCase):
         data,row,_=self._prior_composer()
         data["rows"]=[row]
         auth=Mock()
-        with patch.object(room,"_guard_composer_geometry"), \
-             patch.object(h,"_run",side_effect=[b"focused_exact_caret_targeted\n",
-                b"focused_exact_caret\n",b"focused_exact_caret_targeted\n"]) as bridge:
-            room._native_composer_focus(focus,data,row,auth,set_focus=True)
-            room._native_composer_focus(focus,data,row,auth)
-            with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+        for evidence in ("caret","win32"):
+            with self.subTest(evidence=evidence),patch.object(room,"_guard_composer_geometry"), \
+                 patch.object(h,"_run",side_effect=[f"focused_exact_{evidence}_targeted\n".encode(),
+                    f"focused_exact_{evidence}\n".encode(),f"focused_exact_{evidence}_targeted\n".encode()]) as bridge:
+                room._native_composer_focus(focus,data,row,auth,set_focus=True)
                 room._native_composer_focus(focus,data,row,auth)
-        self.assertEqual([c.args[2] for c in bridge.call_args_list],[
-            "focus_room_composer","check_room_composer_focus","check_room_composer_focus"])
+                with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                    room._native_composer_focus(focus,data,row,auth)
+            self.assertEqual([c.args[2] for c in bridge.call_args_list],[
+                "focus_room_composer","check_room_composer_focus","check_room_composer_focus"])
         room.desktop.click.assert_not_called()
         room.desktop.press.assert_not_called()
 

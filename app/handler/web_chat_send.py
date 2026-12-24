@@ -96,8 +96,8 @@ class WebChatSend:
                     assert_unique_room(name,focus)
                     emit(Step.SEND, Event.TARGET_VERIFIED)
                 failure = Reason.SEND_DRAFT
-                with phase(Phase.PASTE_DRAFT):
-                    emit(Step.SEND, Event.DRAFT_PASTE_REQUESTED)
+                with phase(Phase.ENTER_DRAFT):
+                    emit(Step.SEND, Event.DRAFT_INPUT_REQUESTED)
                     self.hybrid.paste_accessibility(focus,text,authorize=authorize)
                 with phase(Phase.VERIFY_DRAFT):
                     self.hybrid.verify_accessibility(focus,text,authorize=authorize)

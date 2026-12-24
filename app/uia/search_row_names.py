@@ -6,6 +6,7 @@ and unambiguous. It is selection evidence, never permission to click.
 """
 from __future__ import annotations
 
+import os
 import re
 
 # Use the observed KakaoTalk time format, not an arbitrary delimiter prefix.
@@ -24,6 +25,17 @@ def classify_name(text, expected, *, self_badge=False):
             not text.isprintable() or text.strip() != text):
         return "unknown"
     allowed = {expected, "나 " + expected} if self_badge else {expected}
+    # Observed Wine self-search Name is two complete fields, with a
+    # reserved self label. Never interpret this as a generic comma prefix;
+    # only the configured self-chat or an independently observed self badge
+    # identifies it. The final opened HWND must still have the exact title.
+    self_name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")
+    if ((self_badge or expected==self_name) and text=="나와의 채팅, "+expected):
+        return "exact"
+    if text.startswith("나와의 채팅, ") and text.count(", ")==1:
+        # A known self-row is also a negative title witness for switching
+        # away from self. Unknown two-field names are not guessed as previews.
+        return "different" if self_badge or (self_name and text=="나와의 채팅, "+self_name) else "unknown"
     if text in allowed:
         return "exact"
     def compare(title):

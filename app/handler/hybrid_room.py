@@ -24,7 +24,7 @@ from app.uia.search_row_names import result_name_states
 from app.handler.auto_self_room import AutoSelfError, AutoSelfRoom, Frame, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
 from app.handler.closed_room_target import ClosedRoomError, NativeSearch, Shell, copy_guarded_search, shell_identity, verified_new_foreground
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, DesktopControl, _run
-from app.handler.internal_draft import current_focus, paste_draft, temporary_clipboard
+from app.handler.internal_draft import DraftRejected, composer_rect, current_focus, paste_draft, read_native_draft, temporary_clipboard
 from app.handler.internal_room_target import RoomTargetError, _unique_candidate, assert_unique_room
 from app.selftest.internal_self_test import SendUnconfirmed, verify_test_draft
 from app.handler.named_chat import NamedChatError
@@ -712,7 +712,8 @@ class HybridRoom:
             raise
         return point
 
-    def prepare_search_uia(self,name,*,authorize,before_search=None,expected_shell=None):
+    def prepare_search_uia(self,name,*,authorize,before_search=None,expected_shell=None,
+                           allow_existing_result=False):
         """Automated search, using only active-window accessibility/Win32 proof."""
         from app.uia.automatic_navigation import ActiveMain
         authorize()
@@ -726,13 +727,13 @@ class HybridRoom:
             shell=fresh
         active=ActiveMain(shell,authorize,self.desktop)
         active.ensure_tab("chats")
-        data=active.query(self,name)
+        data=active.query(self,name,allow_existing_result=allow_existing_result)
         return active.shell,data,True
 
-    def verify_search_uia(self,shell,name,*,authorize,recover=False):
+    def verify_search_uia(self,shell,name,*,authorize,recover=False,list_proof=None):
         """Fresh read-only exact search evidence; no typing or OCR."""
         from app.uia.automatic_navigation import ActiveMain
-        return ActiveMain(shell,authorize,self.desktop).verify_query(self,name,recover=recover)
+        return ActiveMain(shell,authorize,self.desktop).verify_query(self,name,recover=recover,list_proof=list_proof)
 
     def prepare_search(self,name,*,authorize,strict=False,before_search=None,require_exact_query=False,
                        recover_query_paint=False):
@@ -782,6 +783,38 @@ class HybridRoom:
                     _reject("hybrid_window_geometry_changed")
                 shell=stable
                 print("KAKAO_HYBRID geometry_retry_search",first,flush=True)
+
+    def _native_direct_search(self,shell,data,row,name,authorize):
+        """Dispatch one validated native Unicode key sequence to Search.
+
+        The fixed receipt only says whether every key was requested. It is
+        not a search-value match; use independent proof after dispatch.
+        """
+        focused=nav._keyboard_search_edit(data)
+        if (focused is None or focused[1:6]!=row[1:6] or
+                data.get("_verified_native_chat") is not True):
+            _reject("hybrid_search_field_unverified")
+        x,y,_,_=data["bounds"]
+        left,top,right,bottom=_rect(focused)
+        rect=",".join(map(str,(x+left,y+top,x+right,y+bottom)))
+        self._guard_shell(shell,data)
+        authorize()
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","direct_search_keys",name,rect,
+                     timeout=15,expected_xid=shell.id)
+        except (DesktopCommandError,OSError):
+            print("KAKAO_SEARCH_TRANSPORT direct_keys uncertain",flush=True)
+            _reject("search_text_unverified")
+        self._guard_shell(shell,data)
+        authorize()
+        if raw.strip()==b"search_keys prekey rejected":
+            print("KAKAO_SEARCH_TRANSPORT direct_keys prekey_rejected",flush=True)
+            return None
+        if raw.strip()!=b"search_keys attempted sent":
+            print("KAKAO_SEARCH_TRANSPORT direct_keys uncertain",flush=True)
+            _reject("search_text_unverified")
+        print("KAKAO_SEARCH_TRANSPORT direct_keys sent",flush=True)
+        return False
 
     def _native_replace_search(self,shell,data,row,name,authorize,*,prekey_refusal=None,staged=False,
                                value_source=None):
@@ -1700,9 +1733,16 @@ class HybridRoom:
     def open_uia(self,name,*,authorize,before_search=None):
         """UIA-only automatic room open; never re-enter a dispatched query."""
         options={"before_search":before_search} if before_search is not None else {}
-        shell,data,verified=self.prepare_search_uia(name,authorize=authorize,**options)
+        shell,data,verified=self.prepare_search_uia(name,authorize=authorize,
+                                                    allow_existing_result=True,**options)
         if not verified:
             _reject("search_text_unverified")
+        if data.get("_query_list_proof") is not None:
+            row=_uia_result_choice(data)
+            if row is None:
+                _reject("hybrid_result_unverified")
+            data={**data,"_uia_exact_result":tuple(row[1:6])}
+            return self.select_open(shell,data,row,name,authorize=authorize)
         # Unavailable provider evidence alone allows at most two verified
         # alternate-size reads. A different explicit value, duplicate title,
         # foreign window, or failed resize is an immediate stop.
@@ -1734,9 +1774,12 @@ class HybridRoom:
                 # Fresh actual query and actual Name of the uniquely selected
                 # result, in the same active window at the same rectangle.
                 # No second click/resize/retype if this last proof is missing.
-                fresh=self.verify_search_uia(shell,name,authorize=authorize,recover=False)
-                fresh=self._read_open_result_names(shell,fresh,name,authorize,
-                                                  required=True,native_only=True)
+                proof=data.get("_query_list_proof")
+                options={"list_proof":proof} if proof is not None else {}
+                fresh=self.verify_search_uia(shell,name,authorize=authorize,recover=False,**options)
+                if "_open_result_names" not in fresh:
+                    fresh=self._read_open_result_names(shell,fresh,name,authorize,
+                                                      required=True,native_only=True)
                 chosen=_uia_result_choice(fresh)
                 if chosen is None or chosen[1:6]!=row[1:6]:
                     _reject("hybrid_result_unverified")
@@ -2323,11 +2366,12 @@ class HybridRoom:
             print("KAKAO_HYBRID composer_native_focus",stage,"helper",flush=True)
             _reject("hybrid_composer_unverified")
         evidence={b"focused_exact_uia":"uia",b"focused_exact_msaa":"msaa",
-                  b"focused_exact_caret":"caret"}.get(receipt.strip())
+                  b"focused_exact_caret":"caret",b"focused_exact_win32":"win32"}.get(receipt.strip())
         if evidence is None and set_focus:
             evidence={b"focused_exact_uia_targeted":"uia_targeted",
                       b"focused_exact_msaa_targeted":"msaa_targeted",
-                      b"focused_exact_caret_targeted":"caret_targeted"}.get(receipt.strip())
+                      b"focused_exact_caret_targeted":"caret_targeted",
+                      b"focused_exact_win32_targeted":"win32_targeted"}.get(receipt.strip())
         if evidence is None:
             print("KAKAO_HYBRID composer_native_focus",stage,"receipt",flush=True)
             _reject("hybrid_draft_unverified" if set_focus else "hybrid_composer_unverified")
@@ -2420,6 +2464,26 @@ class HybridRoom:
                 if candidates:
                     row=candidates[0]
                     empty,nonempty,exact=map(bool,(row[10]&512,row[10]&1024,row[10]&16384))
+                    # Some Wine providers expose the Edit/caret but omit Value
+                    # from enumeration. Read only that exact focused native
+                    # Edit, with independently guarded Win32/UIA ownership.
+                    # No Name/placeholder/clipboard inference of an empty
+                    # composer; unprovided or conflicting content stays blocked.
+                    if not (empty or nonempty or exact) and deadline-time.monotonic()>=4:
+                        try:
+                            self._guard_composer_geometry(focus,data,authorize)
+                            actual=read_native_draft(focus,rect=composer_rect(data,row))
+                            self._guard_composer_geometry(focus,data,authorize)
+                        except DraftRejected:
+                            print("KAKAO_NATIVE_COMPOSER","focused_value","unavailable",flush=True)
+                        else:
+                            empty=actual==""
+                            nonempty=not empty
+                            exact=expected_text is not None and nonempty and actual==expected_text
+                            row[10]|=(512 if empty else 1024)|(16384 if exact else 0)
+                            data["composer_read_source"]="native_focused_value"
+                            # The actual draft remains only a transient comparison.
+                            del actual
                     if (empty and (nonempty or exact)) or (require=="empty" and nonempty):
                         _reject("hybrid_composer_not_empty" if require=="empty" else "hybrid_composer_unverified")
                     if require=="exact" and (empty or (nonempty and not exact)):
@@ -2463,13 +2527,15 @@ class HybridRoom:
         # automated input now always requires the exact native Edit and focus.
         data,row,_=self._snapshot_native_composer(focus,authorize,require="empty")
         self._focus_native_composer(focus,data,row,authorize)
-        def guard_paste():
+        def guard_keys():
             fresh,edit,_=self._snapshot_native_composer(focus,authorize,require="empty",max_attempts=1)
             if not self._same_native_composer(data,row,fresh,edit):
                 _reject("hybrid_composer_unverified")
             self._native_composer_focus(focus,fresh,edit,authorize,native_timeout=3)
-        paste_draft(text,window_id=focus.window,expected_title=focus.title,before_dispatch=guard_paste)
-        # The caller verifies the exact native value after the single paste.
+        paste_draft(text,window_id=focus.window,expected_title=focus.title,
+                    rect=composer_rect(data,row),before_dispatch=guard_keys)
+        # A completed key sequence isn't proof; the caller verifies the exact
+        # native composer value independently, without clipboard or OCR.
 
     def verify_accessibility(self,focus,text,*,authorize,max_attempts=3):
         return self._snapshot_native_composer(focus,authorize,text,require="exact",max_attempts=max_attempts)

@@ -37,8 +37,7 @@ class CurrentChatTests(TestCase):
         self.redraw=self.enterContext(patch("app.history.visible_bubbles.redraw_after_open",return_value=self.redraw_receipt))
         self.read_kind=self.enterContext(patch("app.handler.current_chat._read_room_kind",return_value=("unknown",None)))
         for name, args in [("desktop_transaction", {"return_value": nullcontext()}),
-                           ("current_focus", {"return_value": self.focus}),
-                           ("_crop", {"return_value": self.image})]:
+                           ("current_focus", {"return_value": self.focus})]:
             context = patch("app.handler.current_chat." + name, **args)
             context.start()
             self.addCleanup(context.stop)
@@ -47,13 +46,17 @@ class CurrentChatTests(TestCase):
         # No recovery, refocus or new send. Only a positively empty owned Edit.
         empty=list(self.row);empty[10]=512
         exact=list(self.row);exact[10]=1024|16384
-        self.h._snapshot_room.side_effect=[(self.data,empty,self.image),(self.data,exact,self.image)]
+        self.h._snapshot_native_composer.side_effect=[(self.data,empty,None),(self.data,empty,None)]
+        self.h.verify_accessibility.return_value=(self.data,exact,None)
         with patch("app.handler.current_chat.paste_draft",side_effect=lambda *args,**kw:kw["before_dispatch"]()) as paste:
             self.current.draft_focused("synthetic",self.auth,viewer="viewer",expected_focus=self.focus)
         paste.assert_called_once()
         self.assertEqual(self.h._native_composer_focus.call_count,3)
         self.assertTrue(all(not c.kwargs.get("set_focus") for c in self.h._native_composer_focus.call_args_list))
-        self.assertTrue(all(c.kwargs["allow_render_recovery"] is False for c in self.h._snapshot_room.call_args_list))
+        self.assertTrue(all(c.kwargs["max_attempts"]==1 for c in self.h._snapshot_native_composer.call_args_list))
+        self.h.verify_accessibility.assert_called_once_with(self.focus,"synthetic",authorize=self.auth,max_attempts=1)
+        self.h._snapshot_room.assert_not_called()
+        self.h.desktop.screenshot_png.assert_not_called()
         self.h._click_composer.assert_not_called()
         self.h.send.assert_not_called()
 
@@ -76,6 +79,15 @@ class CurrentChatTests(TestCase):
         self.h.desktop.press.assert_not_called()
         self.current.send_button.dispatch.assert_called_once()
         self.h.paste_accessibility.assert_not_called()
+
+    def test_send_blocks_when_direct_native_value_unavailable(self):
+        from app.handler.internal_draft import DraftRejected
+        with patch("app.handler.current_chat.read_focused_draft",side_effect=DraftRejected("native value missing")):
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+                self.current.send("id",self.auth)
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+        self.h.desktop.press.assert_not_called()
 
     def test_focus_is_required_after_click(self):
         # 목적/방법: 값이 있어도 컴포저 포커스가 입증되지 않으면 실제 전송은 실행하지 않는다.

@@ -205,7 +205,7 @@
             <button id="web-open-review-cancel" type="button">닫기</button>
           </div>
           <p id="web-open-review-status" class="row-status" role="status" aria-live="polite"></p>
-          <p class="ocr-summary">열린 방은 이름이 자동으로 표시돼요. 다른 방을 열려면 이름을 바꿔 검색하세요.</p>
+          <p class="ocr-summary">열린 방은 이름이 자동으로 표시돼요. 이모지는 검색어에서만 제외하고, 결과와 열린 창의 전체 이름은 이모지까지 일치해야 해요.</p>
         </section>
         <section class="chat-section" aria-labelledby="chat-read-current-title">
           <h3 id="chat-read-current-title">말풍선 읽기</h3>
@@ -1375,7 +1375,7 @@
               ()=>{ocrNotice.textContent="서버 탭 전환 검증 중 · 10초 간격 최대 3회…";}):
             await api("/v1/desktop/chat-send/navigation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
           if(id!==sequence||token!==session) return;
-          ocrNotice.textContent=result.state==="query_verified"?"기존 서버 한글 입력과 정확한 검색어 읽기 확인에 성공했습니다.":result.state==="navigation_verified"?"접근성으로 식별한 메뉴로 이동했습니다.":result.state==="already_verified"?"이미 원하는 화면입니다.":result.state==="render_unconfirmed"?"카카오톡 화면이 실제로 그려졌는지 확인하지 못했습니다. 추가 입력은 하지 않았습니다.":"클릭 후 화면 검증을 완료하지 못했습니다. 브라우저는 다시 요청하지 않습니다.";
+          ocrNotice.textContent=result.state==="query_verified"?"직접 키 입력 후 검색값 또는 실제 검색 결과의 정확한 이름을 확인했어요.":result.state==="navigation_verified"?"접근성으로 식별한 메뉴로 이동했습니다.":result.state==="already_verified"?"이미 원하는 화면입니다.":result.state==="render_unconfirmed"?"카카오톡 화면이 실제로 그려졌는지 확인하지 못했습니다. 추가 입력은 하지 않았습니다.":"클릭 후 화면 검증을 완료하지 못했습니다. 브라우저는 다시 요청하지 않습니다.";
           if(action==="chat_tab")ocrNotice.textContent+=tabAttemptReceipt(result);
         } catch(error) {
           if(id!==sequence||token!==session) return;
@@ -1514,7 +1514,7 @@
             repaint_ready:"카카오톡 화면만 복구했어요. 1번을 다시 눌러 탭 전환을 따로 확인하세요.",
             already_on_chats:"이미 채팅 탭이에요. 전환 검수는 미실행이며 검색창 검수는 따로 진행할 수 있어요.",
             query_already_exact:"이미 같은 검색어가 들어 있어 새 입력이나 결과 갱신을 검증하지 않았어요.",
-            query_verified:"실제 카카오톡 검색창에 전체 검색어가 들어갔어요. 결과 검수는 아직 하지 않았어요.",
+            query_verified:"직접 키 입력 후 검색값 또는 새 목록의 일치를 확인했어요. 별도 결과 검수는 아직 하지 않았어요.",
             keyboard_motion_verified:"Tab 키 한 번으로 카카오톡 창 안에서 포커스가 이동했어요. 입력이나 전송은 하지 않았어요. 다시 검수하려면 1번을 누르세요.",
             keyboard_motion_inconclusive:"Tab을 한 번 눌렀지만 포커스가 이동했는지는 확인하지 못했어요. 다시 누르거나 다른 키를 보내지 않았어요.",
             keyboard_ascii_verified:searchArea+"에서 a가 입력된 것을 확인했어요. 방을 열거나 전송하지 않았어요.",
@@ -2054,7 +2054,7 @@
           copy.disabled = false;
           state.textContent = searchQuery ?
             "접근성 검증된 검색 결과 행 " + result.count + "개 (전체 후보 " + result.candidate_rows + "개) · " +
-            (result.query_uia_verified ? "검색어 UIA 일치" : "검색어 UIA 값 미확인") +
+            (result.query_evidence==="fresh_uia_filtered_results"?"새 UIA 목록 이름 일치":result.query_uia_verified?"검색어 UIA 일치":"검색어 UIA 값 미확인") +
             (Array.isArray(result.full_match_ids) ? " · 이름 100% 일치 " + result.full_match_ids.length + "개" +
               (result.full_match_ids.length ? " (ID " + result.full_match_ids.join(", ") + ")" : "") +
               " · 후보 일치만 " + (result.candidate_only_ids || []).length + "개" : "") :
@@ -2278,7 +2278,7 @@
         try {
           const result=await api("/v1/desktop/chat-send/navigation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action:"query_self",visual_ticket:proof})});
           if(id!==seq||session!==token) return;
-          summary.textContent=result.state==="query_verified"?"입력 및 검색어 원문 확인 성공. 메시지는 보내지 않았습니다.":"입력 결과는 확인되지 않았습니다. 자동으로 재시도하지 않습니다.";
+          summary.textContent=result.state==="query_verified"?"직접 키 입력 후 검색값 또는 새 목록의 정확한 이름을 확인했어요. 메시지는 보내지 않았습니다.":"입력 결과는 확인되지 않았습니다. 자동으로 재시도하지 않습니다.";
           ocrNotice.textContent=summary.textContent;
         } catch(error) {
           if(id!==seq||session!==token) return;
@@ -3376,7 +3376,10 @@
             search_value_mismatch:"접근성에서 읽은 검색값이 입력한 이름과 달라요. 채팅방은 열지 않았어요.",
             search_field_ambiguous:"검색 입력칸을 하나로 확인할 수 없어요. 채팅방은 열지 않았어요.",
             hybrid_search_field_unverified:"채팅 탭에서 검색 입력칸을 확인하지 못했어요.",
-            search_text_unverified:"검색 칸에 이름이 정확히 들어갔는지 확인하지 못했어요. 채팅방은 열지 않았어요.",
+            search_text_unverified:"직접 키 입력 후 검색값 또는 새 목록의 정확한 이름을 확인하지 못했어요. 채팅방은 열지 않았어요.",
+            search_query_changed:"검색 결과가 이전 확인과 달라 채팅방을 열지 않았어요.",
+            search_client_changed:"검색 창이나 목록이 변경되어 채팅방을 열지 않았어요.",
+            search_result_conflict:"검색 결과의 이름 정보가 서로 달라 채팅방을 열지 않았어요.",
             hybrid_frame_changed:"작업 직전에 화면이 바뀌었어요. 팝업이나 알림이 사라진 뒤 다시 눌러 주세요.",
             hybrid_window_geometry_changed:"작업 중 창 크기가 바뀌었어요. 창이 고정된 뒤 다시 눌러 주세요.",
             hybrid_composer_not_empty:"현재 입력칸에 이미 메시지가 있어요. 덮어쓰지 않았어요.",

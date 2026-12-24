@@ -13,54 +13,42 @@ class SelfChatSmokeTests(TestCase):
         test.send_confirmed_draft(window_id=55, expected_title="자기방")
 
     def test_only_exact_korean_draft_emits_one_send_key(self):
-        # 목적: 정확한 초안만 검사 후 1회 전송 키를 누름.
-        # 방법: 오류 없는 상태와 원문 되읽기를 재현하여 키 순서를 검증.
-        control = Mock()
-        control.copy_selection.return_value = "테스트 성공!"
-        with patch.object(test, "current_focus", return_value=self.focus), \
-             patch.object(test, "DesktopControl", return_value=control):
+        control=Mock()
+        with patch.object(test,"current_focus",return_value=self.focus), \
+             patch.object(test,"read_native_draft",return_value=test.TEST_MESSAGE) as read, \
+             patch.object(test,"DesktopControl",return_value=control):
             self.send()
-        self.assertEqual(control.mock_calls, [call.press("ctrl+a"), call.copy_selection(timeout=1.5),
-                                             call.press("Right"), call.press("Return")])
+        read.assert_called_once_with(self.focus,rect=None)
+        self.assertEqual(control.mock_calls,[call.press("Return")])
 
-    def test_wrong_draft_or_failed_copy_never_sends(self):
-        # 목적: 다른 내용, 개행 추가, 원문 확인 실패는 전송을 막음.
-        # 방법: 초안과 클립보드 결과를 바꾸고 전송 키 호출이 없는지 확인.
-        for value in ("테스트 성공", "테스트 성공!\n", "테스트 성공! ", "", DesktopError("copy failed")):
+    def test_wrong_draft_or_unreadable_value_never_sends(self):
+        for value in ("테스트 성공","테스트 성공!\n","테스트 성공! ","",DraftRejected("native read failed")):
             with self.subTest(value=value):
-                control = Mock()
-                if isinstance(value, Exception):
-                    control.copy_selection.side_effect = value
-                else:
-                    control.copy_selection.return_value = value
-                with patch.object(test, "current_focus", return_value=self.focus), \
-                     patch.object(test, "DesktopControl", return_value=control):
+                control=Mock()
+                native=Mock(side_effect=value if isinstance(value,Exception) else None,return_value=value)
+                with patch.object(test,"current_focus",return_value=self.focus), \
+                     patch.object(test,"read_native_draft",native),patch.object(test,"DesktopControl",return_value=control):
                     with self.assertRaises(DraftRejected):
                         self.send()
-                self.assertNotIn(call.press("Return"), control.mock_calls)
+                control.press.assert_not_called()
 
     def test_changed_focus_at_each_boundary_never_sends(self):
-        # 목적: 복사 전후나 전송 직전에 포커스가 바뀌면 중단.
-        # 방법: 각 포커스 조회에 다른 X11 창·PID를 끼워 넣고 Enter가 없는지 확인.
-        wrong = Focus(56, 56, "다른 방", 90, "88")
-        for step in range(4):
+        wrong=Focus(56,56,"다른 방",90,"88")
+        for step in range(2):
             with self.subTest(step=step):
-                control = Mock()
-                control.copy_selection.return_value = test.TEST_MESSAGE
-                with patch.object(test, "current_focus", side_effect=[self.focus] * step + [wrong]), \
-                     patch.object(test, "DesktopControl", return_value=control):
+                control=Mock()
+                with patch.object(test,"current_focus",side_effect=[self.focus]*step+[wrong]), \
+                     patch.object(test,"read_native_draft",return_value=test.TEST_MESSAGE), \
+                     patch.object(test,"DesktopControl",return_value=control):
                     with self.assertRaises(DraftRejected):
                         self.send()
-                self.assertNotIn(call.press("Return"), control.mock_calls)
+                control.press.assert_not_called()
 
     def test_ambiguous_delivery_is_never_retried(self):
-        # 목적: 전송 키 전달 실패가 애매하면 중복 전송을 하지 않음.
-        # 방법: Enter에서 타임아웃을 발생시키고 1회만 시도하는지 확인.
-        control = Mock()
-        control.copy_selection.return_value = test.TEST_MESSAGE
-        control.press.side_effect = lambda key: (_ for _ in ()).throw(DesktopError("timeout")) if key == "Return" else None
-        with patch.object(test, "current_focus", return_value=self.focus), \
-             patch.object(test, "DesktopControl", return_value=control):
+        control=Mock();control.press.side_effect=DesktopError("timeout")
+        with patch.object(test,"current_focus",return_value=self.focus), \
+             patch.object(test,"read_native_draft",return_value=test.TEST_MESSAGE), \
+             patch.object(test,"DesktopControl",return_value=control):
             with self.assertRaises(test.SendUnconfirmed):
                 self.send()
-        self.assertEqual(control.mock_calls.count(call.press("Return")), 1)
+        control.press.assert_called_once_with("Return")

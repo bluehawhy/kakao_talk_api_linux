@@ -67,6 +67,7 @@ class NativeQueryProof:
     query: str
     edit: tuple
     expiry: float
+    list_proof: object | None = None
 
 
 
@@ -1348,11 +1349,14 @@ class LiveSearchCheck:
                 return {"state":"query_already_exact","client_size":list(active.geometry[2:]),
                         "query_steps":["uia_value_exact"]}
             key=secrets.token_urlsafe(24)
-            book.result=NativeQueryProof(key,query,tuple(rows[0][1:6]),self.clock()+120)
-            return {"state":"query_verified","evidence":"active_window_uia_or_native_value",
-                    "focus":"native_caret","input_transport":"guarded_native_search",
+            list_proof=frame.get("_query_list_proof")
+            book.result=NativeQueryProof(key,query,tuple(rows[0][1:6]),self.clock()+120,list_proof)
+            evidence="fresh_uia_filtered_results" if list_proof is not None else "active_window_uia_or_native_value"
+            return {"state":"query_verified","evidence":evidence,
+                    "focus":"native_caret","input_transport":"native_unicode_keys",
                     "client_size":list(active.geometry[2:]),"initial_client_size":list(initial_geometry[2:]),
-                    "query_steps":["active_main","chats_uia_verified","exact_value_verified"],
+                    "query_steps":["active_main","chats_uia_verified",
+                                   "fresh_filtered_list_verified" if list_proof is not None else "exact_value_verified"],
                     "query_ticket":key}
         except (DesktopError,NamedChatError,OSError,ValueError) as exc:
             raise LiveSearchError(getattr(exc,"code",str(exc)) if isinstance(exc,(DesktopError,NamedChatError)) else
@@ -1360,9 +1364,24 @@ class LiveSearchCheck:
 
     def _named_results(self,active,query,*,proof=None):
         if proof is not None:
-            frame=active.verify_query(self.hybrid,query,recover=False)
+            # Value may be entirely absent in Kakao's virtual UIA Edit.
+            # A previously verified fresh filtered-list receipt is rechecked
+            # against the same active window and exact list, never by replaying
+            # any key. Legacy value proofs remain value-based only.
+            frame=active.verify_query(self.hybrid,query,recover=False,
+                                      **({"list_proof":proof.list_proof} if proof.list_proof is not None else {}))
             if not any(r[5]==50004 and tuple(r[1:6])==proof.edit for r in frame["rows"]):
                 raise LiveSearchError("search_query_changed")
+        # The fallback recheck already read fresh Names and proved a
+        # structure/Name match against its private receipt. Do not ask the
+        # same provider again merely to recover those exact classifications.
+        if proof is not None and "_open_result_names" in frame:
+            rows=sorted(candidate_result_rows(frame),key=lambda r:(r[2],r[1]))
+            keys=tuple(tuple(row[1:6]) for row in rows)
+            states=frame["_open_result_names"]
+            if set(keys)!=set(states) or len(set(keys))!=len(keys):
+                raise LiveSearchError("results_unconfirmed")
+            return keys,tuple(states[geometry] for geometry in keys)
         data=active.snapshot_names()
         if data["_native_view"]!="chats":
             raise LiveSearchError("chat_view_unconfirmed")

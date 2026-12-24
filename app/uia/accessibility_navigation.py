@@ -872,5 +872,7 @@ def navigate_uia(action, authorize, control=None, **legacy_options):
         name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
         if not NativeSearch.unicode_keys(name):
             raise NavigationError("self_search_not_configured")
-        active.query(HybridRoom(desktop=control),name,empty_only=True)
+        # Explicit Search is disposable; Wine may not expose even its empty
+        # Value. The guarded Edit and fresh filtered list prove this operation.
+        active.query(HybridRoom(desktop=control),name)
         return {"state":"query_verified","action":action}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from app.desktop.desktop_control import DesktopError, _run, desktop_transaction
+from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
 
 _KAKAO_IMAGES = {"kakaotalkui.exe", "kakaotalk.exe"}
 _LOCAL_DISPLAY = re.compile(r":[0-9]+(?:\.[0-9]+)?\Z")
@@ -24,7 +25,7 @@ class DraftRejected(DesktopError):
 
 
 class DraftUnconfirmed(DesktopError):
-    """The paste key may have reached the application; never retry automatically."""
+    """Direct text keys may have reached the application; never retry automatically."""
 
 
 @dataclass(frozen=True)
@@ -121,39 +122,117 @@ def temporary_clipboard(payload: bytes):
                 process.wait()
 
 
-def paste_draft(text: str, *, window_id: int, expected_title: str, before_dispatch=None) -> None:
-    """Paste once into the already focused composer; no Return, retry or send."""
-    payload = text.encode("utf-8")
-    if (not text.strip() or len(payload) > _MAX_BYTES or
-            not all(ch.isprintable() or ch == "\u200d" for ch in text)):
+def composer_rect(data, row) -> tuple[int, int, int, int]:
+    """Convert one proved native composer rectangle into absolute coordinates."""
+    x, y, _, _ = data["bounds"]
+    left, top, w, h = row[1:5]
+    return x + left, y + top, x + left + w, y + top + h
+
+
+def _rect_spec(rect) -> str:
+    if (not isinstance(rect,(tuple,list)) or len(rect)!=4 or
+            any(type(v) is not int for v in rect) or
+            rect[2]<=rect[0] or rect[3]<=rect[1] or
+            any(abs(v)>16384 for v in rect)):
+        raise DraftRejected("composer_rectangle_unverified")
+    return ",".join(map(str, rect))
+
+
+def _native_composer(focus, *, require="known"):
+    """Strict single native read for local legacy callers without pinned geometry."""
+    # Import lazily: HybridRoom itself uses the draft primitive.
+    from app.handler.hybrid_room import HybridRoom
+    from app.handler.named_chat import NamedChatError
+    room=HybridRoom()
+    def guard():
+        if current_focus()!=focus:
+            raise DraftRejected("focus_changed")
+    try:
+        data,row,_=room._snapshot_native_composer(focus,guard,require=require,max_attempts=1)
+        room._native_composer_focus(focus,data,row,guard,native_timeout=3)
+        guard()
+    except (NamedChatError, DesktopError, OSError, ValueError):
+        raise DraftRejected("composer_native_unverified") from None
+    return composer_rect(data,row)
+
+
+def paste_draft(text: str, *, window_id: int, expected_title: str,
+                before_dispatch=None, rect=None) -> None:
+    """Compatibility entrypoint: one native Unicode key sequence, no paste/send.
+
+    All callers, including the older CLI and self-test paths, require an exact
+    empty native Edit scoped to the active room; the native bridge rechecks it
+    before dispatch and guards each key. Exit zero is only a key receipt.
+    """
+    try:
+        payload = text.encode("utf-8")
+    except (AttributeError,UnicodeError):
+        raise DraftRejected("one_printable_line_required") from None
+    if (not text.strip() or len(payload)>_MAX_BYTES or len(text)>512 or
+            not all(ch.isprintable() or ch=="\u200d" for ch in text)):
         raise DraftRejected("one_printable_line_required")
-    if window_id <= 0 or not expected_title or not expected_title.strip():
+    if type(window_id) is not int or window_id<=0 or not expected_title or not expected_title.strip():
         raise DraftRejected("exact_focus_required")
     with desktop_transaction(timeout=4):
-        before = current_focus()
-        if before.window != window_id or before.title != expected_title:
+        before=current_focus()
+        if before.window!=window_id or before.title!=expected_title:
             raise DraftRejected("wrong_window")
-        with temporary_clipboard(payload) as verify_payload:
-            if current_focus() != before:
-                raise DraftRejected("focus_changed")
-            if before_dispatch is not None:
-                verify_payload()
-                before_dispatch()
-                verify_payload()
-                if current_focus() != before:
-                    raise DraftRejected("focus_changed")
-            try:
-                _run("xdotool", "key", "--clearmodifiers", "ctrl+v", timeout=2)
-                # Wine can request the X selection after the key dispatch returns.
-                time.sleep(.6)
-                if current_focus() != before:
-                    raise DraftUnconfirmed("focus_changed_after_dispatch")
-            except DesktopError:
-                raise DraftUnconfirmed("paste_dispatched_or_unconfirmed") from None
+        spec=_rect_spec(_native_composer(before,require="empty") if rect is None else rect)
+        if current_focus()!=before:
+            raise DraftRejected("focus_changed")
+        if before_dispatch is not None:
+            before_dispatch()
+        if current_focus()!=before:
+            raise DraftRejected("focus_changed")
+        try:
+            _run("wine","/opt/kakao/kakao-accessibility.exe","direct_room_keys",expected_title,spec,
+                 expected_xid=window_id,input_bytes=payload,timeout=25)
+        except DesktopCommandError as exc:
+            # Only the native prekey exit range explicitly guarantees that no
+            # keystrokes occurred. Timeout/unknown exit can be a partial write.
+            if exc.kind=="exit" and exc.returncode in range(90,97):
+                raise DraftRejected("composer_native_input_rejected") from None
+            raise DraftUnconfirmed("direct_keys_dispatched_or_unconfirmed") from None
+        except (DesktopError,OSError,ValueError):
+            raise DraftUnconfirmed("direct_keys_dispatched_or_unconfirmed") from None
+        try:
+            if current_focus()!=before:
+                raise DraftUnconfirmed("focus_changed_after_dispatch")
+        except (DesktopError,OSError,ValueError):
+            raise DraftUnconfirmed("focus_changed_after_dispatch") from None
+
+
+def read_native_draft(focus, *, rect=None) -> str:
+    """Read actual native composer value, with no clipboard or keystrokes.
+
+    The helper returns JSON only for a unique, focused, non-password native
+    Edit. Never log or expose the response body; it remains in process memory
+    for exact draft verification.
+    """
+    with desktop_transaction(timeout=4):
+        if current_focus()!=focus:
+            raise DraftRejected("focus_changed")
+        spec=_rect_spec(_native_composer(focus) if rect is None else rect)
+        if current_focus()!=focus:
+            raise DraftRejected("focus_changed")
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","read_room_draft",focus.title,spec,
+                     expected_xid=focus.window,timeout=4)
+            if len(raw)>16384:
+                raise ValueError("oversize")
+            actual=json.loads(raw)
+            if (not isinstance(actual,str) or len(actual)>512 or len(actual.encode("utf-8"))>_MAX_BYTES or
+                    not all(ch.isprintable() or ch=="\u200d" for ch in actual)):
+                raise ValueError("invalid")
+        except (DesktopError,OSError,ValueError,UnicodeError,TypeError):
+            raise DraftRejected("draft_native_read_unavailable") from None
+        if current_focus()!=focus:
+            raise DraftRejected("focus_changed")
+        return actual
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Paste one draft to the already focused KakaoTalk chat. Never send.")
+    parser = argparse.ArgumentParser(description="Type one draft into the already focused KakaoTalk chat. Never send.")
     parser.add_argument("--window-id", type=lambda val: int(val, 0), required=True)
     parser.add_argument("--expected-title", required=True)
     parser.add_argument("--focused-composer", action="store_true", required=True,
@@ -169,12 +248,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Draft input blocked: {exc}.", file=sys.stderr)
         return 1
     except DraftUnconfirmed:
-        print("Paste may have reached the app. Check the composer; do not retry blindly.", file=sys.stderr)
+        print("Text keys may have reached the app. Check the composer; do not retry blindly.", file=sys.stderr)
         return 2
     except (DesktopError, UnicodeError, OSError):
         print("Draft input unavailable. Check the local display and UTF-8 input.", file=sys.stderr)
         return 1
-    print("Paste key dispatched once. Confirm the draft in the app; nothing was sent.")
+    print("Text keys dispatched once. Confirm the draft in the app; nothing was sent.")
     return 0
 
 

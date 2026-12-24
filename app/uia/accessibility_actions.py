@@ -555,6 +555,7 @@ class Diagnostics:
                 except (NamedChatError,DesktopError,ValueError,OSError) as exc:
                     code=getattr(exc,"code","")
                     if code in {"hybrid_composer_not_empty","hybrid_composer_unverified","strict_direct_room_changed",
+                                "strict_uia_empty_unverified","hybrid_window_unverified","hybrid_window_geometry_changed",
                                 "not_a_chat_window","room_render_unconfirmed","input_composer_focus_unverified","input_clipboard_unverified"}:
                         return _result("blocked",code)
                     return _result("unconfirmed","input_result_unconfirmed",True)

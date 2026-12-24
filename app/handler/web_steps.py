@@ -76,6 +76,31 @@ class LoginProbe:
             if not resize_unavailable_login_form(self.desktop, self.window, self.authorize):
                 return result
 
+    def enter(self, mode, value, *, before_dispatch=None):
+        """One directly keyed credential, on the exact active login form.
+
+        Only the account is read back as an equality verdict. The protected
+        password is never requested as text; its focused field is checked
+        again. Nonzero receipts stop immediately and are never retried.
+        """
+        if mode not in {"account","password"}:
+            return 51
+        if self.run("login_"+mode) or self.run("login_check_"+mode) or not self.active():
+            return 51
+        if before_dispatch is not None:
+            before_dispatch()
+        if not self.active():
+            return 51
+        result=self.native("direct_login_"+mode,value=value,expected_xid=self.xid)
+        if result:
+            return result
+        if not self.active():
+            return 51
+        if mode=="account":
+            return 52 if self.run("login_verify_account",account=value) else 0
+        return 51 if self.run("login_check_password") else 0
+
+
 class LoginSteps:
     def __init__(self, desktop, native, slot=None):
         self.desktop = desktop
@@ -123,22 +148,11 @@ class LoginSteps:
 
             if action in {"account","password"}:
                 check("login_fields","kakao_login_fields_not_detected")
-                try:
-                    check("login_"+action,"kakao_login_focus_unverified")
-                    desktop.set_clipboard(account if action == "account" else password)
-                    check("login_check_"+action,"kakao_login_focus_unverified")
-                    if not probe.active():
-                        raise NamedChatError("kakao_login_focus_unverified")
-                    desktop.press("ctrl+a")
-                    if not probe.active():
-                        raise NamedChatError("kakao_login_focus_unverified")
-                    desktop.press("ctrl+v")
-                    if action == "account":
-                        check("login_verify_account","kakao_login_account_unverified",account=account)
-                    else:
-                        check("login_check_password","kakao_login_focus_unverified")
-                finally:
-                    desktop.set_clipboard("")
+                result=probe.enter(action,account if action=="account" else password)
+                if result:
+                    raise NamedChatError("kakao_login_account_unverified" if result==52 and action=="account" else
+                                         "kakao_login_focus_unverified" if result==51 else
+                                         "kakao_login_input_failed")
                 stage = "account_entered" if action == "account" else "password_entered"
                 authorize()
                 key = self.slot.issue(session,stage,current,self.slot.digest(account) if action == "account" else digest)

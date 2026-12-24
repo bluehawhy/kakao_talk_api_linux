@@ -36,6 +36,24 @@ class ScopedOpenNamesTests(unittest.TestCase):
     def evidence(self):
         return self.room._read_open_result_names(self.shell,self.data,"합성(친구)",self.auth)
 
+    def test_direct_search_receipt_ack_is_not_value_proof_and_no_clipboard(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        frame={**self.data,"_verified_native_chat":True}
+        with patch.object(h.nav,"_keyboard_search_edit",return_value=edit), \
+             patch.object(h,"_run",return_value=b"search_keys attempted sent") as native, \
+             patch.object(h,"temporary_clipboard") as clipboard:
+            self.assertIs(False,self.room._native_direct_search(self.shell,frame,edit,"합성",self.auth))
+            native.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+                "direct_search_keys","합성","122,83,286,102",timeout=15,expected_xid=42)
+            clipboard.assert_not_called()
+            native.return_value=b"search_keys prekey rejected"
+            self.assertIsNone(self.room._native_direct_search(self.shell,frame,edit,"합성",self.auth))
+            native.return_value=b"search_keys attempted uncertain"
+            with self.assertRaisesRegex(h.NamedChatError,"search_text_unverified"):
+                self.room._native_direct_search(self.shell,frame,edit,"합성",self.auth)
+            self.assertEqual(3,native.call_count)
+            clipboard.assert_not_called()
+
     def test_ui_name_result_selects_exact_title_without_ocr_or_raw_export(self):
         observed=self.evidence()
         self.read.assert_called_once_with(self.auth,self.room.desktop,include_names=True,
