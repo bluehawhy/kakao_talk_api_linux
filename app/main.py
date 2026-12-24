@@ -29,7 +29,7 @@ from app import accessibility_overlay as uia_overlay
 from app.accessibility_actions import Diagnostics as AccessibilityDiagnostics, number_notes
 from app import accessibility_navigation as uia_navigation
 from app.accessibility_self_hybrid import HybridSelf
-from app import chat_ocr, message_history, notice_archive, reinstall, reviewed_history, wine_list_previews
+from app import chat_ocr, message_history, notice_archive, reinstall, reviewed_history, wine_list_previews, client_lifecycle
 from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 from app.api_self_chat_check import ApiSelfChatCheck
 from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
@@ -140,6 +140,8 @@ restart_pending = False
 started_at = time.monotonic()
 installer_automation_task: asyncio.Task | None = None
 reinstall_task: asyncio.Task | None = None
+lifecycle_task: asyncio.Task | None = None
+lifecycle_result: dict | None = None
 
 
 class DesktopRequest(BaseModel):
@@ -156,6 +158,13 @@ class ReinstallRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirm: Literal["REINSTALL_KAKAO"]
     request_id: UUID4
+
+
+class LifecycleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["start", "stop", "restart"]
+    request_id: UUID4
+    confirm: Literal["KAKAO_CLIENT_ONLY"]
 
 
 class ScreenButtonClickRequest(BaseModel):
@@ -470,6 +479,8 @@ async def desktop_update(body: DesktopRequest, authorization: str | None = Heade
     authorize(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if lifecycle_busy():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if reinstall_in_progress():
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if restart_pending:
@@ -493,6 +504,8 @@ async def delete_wine_data(
     authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if lifecycle_busy():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if reinstall_in_progress():
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if restart_pending:
@@ -534,6 +547,8 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
         authorize_viewer_session(authorization)
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
+    if lifecycle_busy():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if reinstall_in_progress():
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if restart_pending:
@@ -570,6 +585,8 @@ def start_kakao_install(authorization: str | None = Header(default=None)) -> dic
     """Continue with KakaoTalk only after Wine is ready."""
     with phase(Phase.AUTHORIZE):
         authorize_viewer_session(authorization)
+    if lifecycle_busy():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if reinstall_in_progress():
         raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
     if read_install_mode() != "wine_ready":
@@ -661,12 +678,12 @@ async def reconcile_installed_desktop(
 ) -> None:
     # Installation on disk is not evidence that an installer window is closed.
     # Never own the desktop while a package job is still active.
-    if read_install_mode() != "installed" or reinstall_active():
+    if read_install_mode() != "installed" or reinstall_active() or lifecycle_busy():
         return
     previous_state = runtime_state()
     observed = await wait_for_kakao_window(samples=2, delay=0.75)
     # Another user action or the launch worker can change state during a sample.
-    if install_progress()["stage"] != stage or read_install_mode() != "installed" or reinstall_active():
+    if install_progress()["stage"] != stage or read_install_mode() != "installed" or reinstall_active() or lifecycle_busy():
         return
     if observed == "client":
         if stage != "complete" or previous_state != "process_running":
@@ -800,6 +817,8 @@ async def start_kakao_reinstall(
     global reinstall_task
     with phase(Phase.AUTHORIZE):
         authorize_viewer_session(authorization)
+    if lifecycle_busy():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "reinstall_not_managed"})
     if restart_pending:
@@ -826,7 +845,7 @@ async def start_kakao_reinstall(
             return {"accepted": True, "operation": "kakao_reinstall", "status": current["status"]}
         if await wait_for_kakao_window(samples=2, delay=0.75) != "none":
             raise HTTPException(status_code=409, detail={"code": "reinstall_window_unconfirmed"})
-        if restart_pending or reinstall_active() or install_progress()["stage"] != stage:
+        if restart_pending or reinstall_active() or lifecycle_busy() or install_progress()["stage"] != stage:
             raise HTTPException(status_code=409, detail={"code": "reinstall_busy"})
 
     try:
@@ -874,7 +893,7 @@ def install_progress() -> dict[str, object]:
         "client_ready": client_ready,
         "success": client_ready,
         "reinstall_available": (
-            install_mode == "installed" and not busy and not restart_pending and stage not in REINSTALL_WINDOW_STAGES | {"launching"}
+            install_mode == "installed" and not busy and not restart_pending and not lifecycle_busy() and stage not in REINSTALL_WINDOW_STAGES | {"launching"}
         ),
         "reinstall_status": job_status,
         "reinstall_reason": job.get("reason") if job else None,
@@ -900,6 +919,74 @@ def health() -> dict[str, object]:
     if installation["install_mode"] == "installed":
         installation["reinstall_package_supported"] = reinstall.package_supported(reinstall.instance().prefix)
     return {"status": "ok", "runtime": runtime_state(), "installation": installation}
+
+
+def lifecycle_busy() -> bool:
+    return lifecycle_task is not None and not lifecycle_task.done()
+
+
+def lifecycle_allowed() -> bool:
+    return (os.environ.get("KAKAO_CONTAINER_MANAGED") == "1"
+            and read_install_mode() == "installed"
+            and not restart_pending and not reinstall_active()
+            and install_progress()["stage"] in {
+                "complete", "installed_client_stopped", "installed_launch_timed_out",
+                "reinstall_launch_unconfirmed",
+            })
+
+
+def lifecycle_guard(authorization):
+    authorize_viewer_session(authorization)
+    # After a successful stop during restart, the stage is stopped.
+    if not lifecycle_allowed():
+        raise reinstall.ReinstallError("client_lifecycle_unavailable")
+
+
+@app.get("/v1/kakao/lifecycle")
+def get_client_lifecycle(authorization: str | None = Header(default=None)):
+    authorize_viewer_session(authorization)
+    busy = lifecycle_busy()
+    allowed = lifecycle_allowed() and not busy
+    observed = (client_lifecycle.status(reinstall.instance().prefix) if allowed
+                else {"state": "unknown", "window_ready": False})
+    return JSONResponse({**observed, "available": allowed,
+                         "busy": busy, "operation": lifecycle_result},
+                        headers={"Cache-Control": "no-store"})
+
+
+async def run_client_lifecycle(body, authorization):
+    global lifecycle_result
+    try:
+        result = await asyncio.to_thread(
+            client_lifecycle.operate, reinstall.instance().prefix, body.action,
+            mark_reinstall_window, lambda: lifecycle_guard(authorization),
+            _uia_diagnostics.invalidate_all,
+        )
+        lifecycle_result = {**lifecycle_result, "status": "complete", **result}
+    except (reinstall.ReinstallError, DesktopError, OSError, HTTPException) as exc:
+        reason = str(exc) if isinstance(exc, reinstall.ReinstallError) else "client_lifecycle_unconfirmed"
+        lifecycle_result = {**lifecycle_result, "status": "failed", "reason": reason}
+    except Exception:
+        lifecycle_result = {**lifecycle_result, "status": "failed", "reason": "client_lifecycle_unconfirmed"}
+    print("KAKAO_CLIENT_LIFECYCLE", body.action, lifecycle_result["status"],
+          lifecycle_result.get("reason", "none"), flush=True)
+
+
+@app.post("/v1/kakao/lifecycle", status_code=202)
+async def client_lifecycle_action(body: LifecycleRequest, authorization: str | None = Header(default=None)):
+    global lifecycle_task, lifecycle_result
+    authorize_viewer_session(authorization)
+    if lifecycle_result and lifecycle_result["request_id"] == str(body.request_id):
+        if lifecycle_result["action"] != body.action:
+            raise HTTPException(status_code=409, detail={"code": "client_lifecycle_conflict"})
+        return lifecycle_result
+    if lifecycle_busy():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
+    if not lifecycle_allowed():
+        raise HTTPException(status_code=409, detail={"code": "client_lifecycle_unavailable"})
+    lifecycle_result = {"request_id": str(body.request_id), "action": body.action, "status": "queued"}
+    lifecycle_task = asyncio.create_task(run_client_lifecycle(body, authorization))
+    return lifecycle_result
 
 
 @app.get("/v1/install")
