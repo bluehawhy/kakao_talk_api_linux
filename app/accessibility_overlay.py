@@ -404,6 +404,39 @@ def same_tab_action_frame(first,second,data,target_id):
     return lx<=x<r<=rx and ly<=y<b<=by
 
 
+def same_tab_target_frame(first,second,data,target_id):
+    """Scope a redraw check to a currently proved PUBLIC tab and view heading.
+
+    This is never sufficient to authorize a click: only the numbered mouse
+    route can combine it with a new native exact target/point receipt. Do not
+    use it on result rows, Edit, credentials or chat send controls. The sibling
+    rail can repaint independently; selected target/heading cannot.
+    """
+    from app.pointer_neutral import _rail
+    if first.size!=second.size or first.size!=tuple(data["bounds"][2:]) or data.get("name_scope")!="signed_in_main":
+        return False
+    rail=_rail(data)
+    chosen=[r for r in rail if r[0]==target_id]
+    if len(chosen)!=1:
+        return False
+    row=chosen[0]
+    expected="chats_tab" if row[8]==1 else "friends_tab"
+    if [a["kind"] for a in data.get("actionable",()) if a["id"]==target_id]!=[expected]:
+        return False
+    x,y,w,h=row[1:5]
+    width,height=first.size
+    target=(max(0,x-2),max(0,y-2),min(width,x+w+2),min(height,y+h+2))
+    left=min(width//7,68)
+    heading=(left,20,min(width,left+110),min(height,74))
+    for area in (target,heading):
+        a,b=first.crop(area),second.crop(area)
+        lo,hi=a.convert("L").getextrema()
+        # A flat unpainted surface isn't evidence of a present native tab.
+        if hi-lo<12 or ImageChops.difference(a,b).getbbox() is not None:
+            return False
+    return True
+
+
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
             native_timeout=16, include_names=False, tab_target=None):
     control = control or DesktopControl()

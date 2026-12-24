@@ -188,6 +188,25 @@ class Diagnostics:
               "list_rows_before_after",len(initial),len(current),
               "same_list_geometry",initial==current,flush=True)
 
+    @staticmethod
+    def _native_tab_hit(kind,rect,role,guard):
+        """Read only the exact public target; broad private Name scope unchanged."""
+        public={"friends_tab":"친구","chats_tab":"채팅"}.get(kind)
+        if public is None:
+            raise DesktopError("tab_target_unverified")
+        guard()
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","probe_public_tab_hit",public,
+                     ",".join(map(str,(*rect,role))),timeout=4).strip()
+        except (DesktopError,OSError):
+            raw=b"probe_unavailable"
+        allowed={b"tab_target_verified",b"target_unverified",b"ambiguous_target",b"invalid_target",b"probe_unavailable"}
+        verdict=raw if raw in allowed else b"probe_unavailable"
+        print("KAKAO_UIA_NUMBER_FRAME","native_tab_hit",verdict.decode("ascii"),flush=True)
+        guard()
+        if verdict!=b"tab_target_verified":
+            raise DesktopError("tab_target_unverified")
+
     def activate(self,mode,idx,token,authorization,authorize,live):
         attempted=False
         stage="request"
@@ -338,23 +357,39 @@ class Diagnostics:
                     if confirm_pointer(point,xid,observe=observe_idle) is not None:
                         raise DesktopError("pointer_owner_unverified")
                     stage="after_pointer"
+                    native_reproof=False
                     try:
-                        frame=self._resolve(proof,idx,authorize,rail=rail)
+                        try:
+                            frame=self._resolve(proof,idx,authorize,rail=rail)
+                        except DesktopError as exc:
+                            if (not rail or str(exc)!="accessibility_frame_changed" or
+                                    time.monotonic()-started>=12):
+                                raise
+                            stage="after_pointer_reobserve"
+                            print("KAKAO_UIA_NUMBER_FRAME","bounded_read_only_reobserve",flush=True)
+                            time.sleep(.15)
+                            guard()
+                            if confirm_pointer(point,xid,observe=observe_idle) is not None:
+                                raise DesktopError("pointer_owner_unverified")
+                            frame=self._resolve(proof,idx,authorize,rail=rail)
+                            print("KAKAO_UIA_NUMBER_FRAME","fresh_target_verified",flush=True)
                     except DesktopError as exc:
-                        # A real max-size Friends list repaint interrupted
-                        # an observation after pointer movement. Permit one
-                        # fresh read-only observation after it settles, not
-                        # another move or a click into a changing frame.
-                        if not rail or str(exc)!="accessibility_frame_changed" or time.monotonic()-started>=12:
+                        # The old rail pair was verified immediately before
+                        # pointer motion. The sibling's Win32 hit can disappear
+                        # under its hover surface although THIS tab is intact.
+                        # Do not authorize broader Name scope, a changed row,
+                        # or an unknown window. Reprove the same exact public
+                        # target separately, in the final guard, with no replay.
+                        if not rail or str(exc) not in {"main_scope_unverified","accessibility_frame_changed"}:
                             raise
-                        stage="after_pointer_reobserve"
-                        print("KAKAO_UIA_NUMBER_FRAME","bounded_read_only_reobserve",flush=True)
-                        time.sleep(.15)
                         guard()
-                        if confirm_pointer(point,xid,observe=observe_idle) is not None:
-                            raise DesktopError("pointer_owner_unverified")
-                        frame=self._resolve(proof,idx,authorize,rail=rail)
-                        print("KAKAO_UIA_NUMBER_FRAME","fresh_target_verified",flush=True)
+                        observed=overlay._crop(self.desktop.screenshot_png(),before_motion["bounds"])
+                        if (not overlay.same_tab_target_frame(_image(before_motion),observed,before_motion,idx) or
+                                confirm_pointer(point,xid,observe=observe_idle) is not None):
+                            raise
+                        native_reproof=True
+                        frame=before_motion
+                        print("KAKAO_UIA_NUMBER_FRAME","same_protected_tab_pending_native_reproof",flush=True)
                     self._log_target_frame(stage,frame,idx)
                     self._log_pointer_reflow(before_motion,frame)
                     image=_image(frame)
@@ -365,8 +400,21 @@ class Diagnostics:
                         latest=overlay._crop(self.desktop.screenshot_png(),frame["bounds"])
                         same=(overlay.same_tab_action_frame(image,latest,frame,idx) if rail
                               else overlay.same_frame(image,latest,frame))
-                        if not same:
-                            raise DesktopError("snapshot_frame_changed")
+                        if native_reproof or not same:
+                            delta=ImageChops.difference(image,latest).getbbox() if image.size==latest.size else None
+                            protected=rail and overlay.same_tab_target_frame(image,latest,frame,idx)
+                            print("KAKAO_UIA_NUMBER_FRAME","final_capture_delta",delta,"protected_tab_same",protected,flush=True)
+                            if not protected:
+                                raise DesktopError("snapshot_frame_changed")
+                            if confirm_pointer(point,xid,observe=observe_idle) is not None:
+                                raise DesktopError("pointer_owner_unverified")
+                            self._native_tab_hit(kind,rect,role,guard)
+                            # A read is not dispatch. Recheck the actual tab
+                            # and heading pixels AND X11 receipt after native
+                            # proof before sending just one click.
+                            current=overlay._crop(self.desktop.screenshot_png(),frame["bounds"])
+                            if not overlay.same_tab_target_frame(image,current,frame,idx):
+                                raise DesktopError("snapshot_frame_changed")
                         guard()
                         if confirm_pointer(point,xid,observe=observe_idle) is not None:
                             raise DesktopError("pointer_owner_unverified")
@@ -394,7 +442,7 @@ class Diagnostics:
                 return done("dispatched","result_unconfirmed",True)
             except (DesktopError,ValueError,OSError) as exc:
                 codes={"window_changed","main_scope_unverified","snapshot_row_changed","ambiguous_target","keyboard_focus_changed",
-                       "snapshot_frame_changed","pointer_owner_unverified","pointer_button_held","x11_keyboard_focus_unverified","accessibility_frame_changed",
+                       "snapshot_frame_changed","tab_target_unverified","pointer_owner_unverified","pointer_button_held","x11_keyboard_focus_unverified","accessibility_frame_changed",
                        "accessibility_geometry_mismatch","accessibility_window_changed",
                        "neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable"}
                 reason=str(exc) if str(exc) in codes else "action_result_unavailable"

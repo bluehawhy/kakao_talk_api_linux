@@ -26,6 +26,7 @@ from app.internal_room_target import RoomTargetError, _unique_candidate, assert_
 from app.internal_self_test import SendUnconfirmed, verify_test_draft
 from app.named_chat import NamedChatError
 from app.operation_log import Phase, phase
+from app.screen_ocr import _read as _read_title_words
 from app.wine_list_previews import _ocr
 from app.window_render import recover_room, room_surface_state
 
@@ -221,7 +222,16 @@ def _isolated_title_line(image,row):
     upper=max(0,first-3)
     lower=min(gray.height,last+4)
     strip=gray.crop((0,upper,gray.width,lower))
-    ink=strip.point(lambda v:255 if v<185 else 0).getbbox()
+    # Preserve pale suffixes/emoji as well as dark title glyphs. A pale
+    # participant counter is not distinguishable from literal title text
+    # from colour alone, so never silently truncate it at the old 185 cut.
+    # A bright panel is required for this wider ink boundary.
+    hist=strip.histogram()
+    background=max(range(205,256),key=lambda i:hist[i])
+    if sum(hist[max(205,background-5):])<strip.width*strip.height*.50:
+        return None,"title_background"
+    ink_limit=min(225,background-12)
+    ink=strip.point(lambda v:255 if v<ink_limit else 0).getbbox()
     if ink is None:
         return None,"empty_title"
     ink_left,ink_top,ink_right,ink_bottom=ink
@@ -236,8 +246,39 @@ def _isolated_title_line(image,row):
     return strip.crop((max(0,ink_left-4),0,min(strip.width,ink_right+4),strip.height)),None
 
 
-def _plain_title_line(gray,language,*,threshold=None):
+def _plain_title_line(gray,language,*,threshold=None,profile=None):
     cleaned=ImageOps.autocontrast(gray)
+    if profile is not None:
+        # Two confidence-bearing, independently preprocessed full-line
+        # views. Unlike a hard threshold, a monotonic tonal curve retains
+        # low-contrast participant digits, punctuation and emoji ink.
+        if profile=="soft":
+            cleaned=cleaned.point(lambda v:round(255*(v/255)**1.35))
+        elif profile!="natural":
+            raise ValueError("unknown title profile")
+        scale=5 if profile=="natural" else 4
+        enlarged=cleaned.resize((cleaned.width*scale,cleaned.height*scale),
+                                 Image.Resampling.LANCZOS if profile=="natural" else Image.Resampling.BICUBIC)
+        try:
+            rows=_read_title_words(enlarged,language=language,psm=7,origin=(0,0),
+                                   scale=(scale,scale),border=20,deadline=time.monotonic()+2,
+                                   join_hangul=False)
+        except (DesktopError,OSError,ValueError):
+            return None
+        rows=[r for r in rows or [] if r]
+        if len(rows)!=1 or any(not 65<=w.confidence<=100 for w in rows[0]):
+            return None
+        # Reuse only the narrow, source-pixel-backed Hangul seam logic;
+        # no dictionary, suffix deletion or expected-name-driven spacing.
+        from app.visible_bubbles import _tight_hangul_seam
+        words=sorted(rows[0],key=lambda w:w.x)
+        parts=[words[0].text]
+        for left,right in zip(words,words[1:]):
+            parts.append(("" if _tight_hangul_seam(left,right,gray) else " ")+right.text)
+        text="".join(parts)
+        if not text or len(text)>120 or not text.isprintable() or "…" in text or "..." in text:
+            return None
+        return _norm(text)
     enlarged=cleaned.resize((cleaned.width*5,cleaned.height*5),Image.Resampling.LANCZOS)
     if threshold is not None:
         enlarged=enlarged.point(lambda v:0 if v<threshold else 255)
@@ -260,8 +301,11 @@ def _result_ocr_line(image,row):
     crop,reason=_isolated_title_line(image,row)
     if crop is None:
         return None,reason
-    standard=_plain_title_line(crop,"kor+eng")
-    contrast=_plain_title_line(crop,"kor",threshold=165)
+    # Korean-only and hard-threshold OCR can lose mixed names or pale
+    # glyphs. Both profiles retain the complete line and use bilingual
+    # recognition with the existing title diagnostic confidence floor.
+    standard=_plain_title_line(crop,"kor+eng",profile="natural")
+    contrast=_plain_title_line(crop,"kor+eng",profile="soft")
     if standard is None or contrast is None:
         return None,"unread"
     if standard!=contrast:
@@ -1505,7 +1549,7 @@ class HybridRoom:
             if direct_only:
                 self._invoke_reviewed_result(shell,data,row,authorize)
             else:
-                self._click_verified_result(shell,data,row,authorize)
+                self._click_verified_result(shell,data,row,authorize,name=name)
         with phase(Phase.VERIFY_NEW_WINDOW):
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
@@ -1585,7 +1629,97 @@ class HybridRoom:
                 time.sleep(.15)
             _reject("open_review_title_unverified")
 
-    def _dual_result_point(self,shell,data,row,authorize):
+    def _result_action_guard(self,shell,data,row,authorize,name):
+        """An optional result-only frame guard. Never grants a click by itself.
+
+        Preserve the exact previously checked filter, public heading and ALL
+        visible candidate title crops. On unrelated redraw only, require a
+        fresh owned UIA result enumeration before dispatch; no candidate may
+        have appeared, moved, changed title or changed exact-name flags.
+        """
+        from app.open_review import _snapshot_evidence,_same_evidence
+        original=None
+        scoped=False
+        evidence=None
+        panel=None
+
+        def list_gaps(frame,image):
+            # Protect the gaps and remaining list area too: a new row cannot
+            # appear in a previously blank slot merely because its location
+            # lies outside the old candidate title crops. Geometry from a
+            # unique enclosing UIA List/DataGrid is used for protection ONLY.
+            from PIL import ImageDraw
+            import hashlib
+            rows=result_rows(frame)
+            boxes=[_rect(r) for r in rows]
+            containers=[_rect(r) for r in frame["rows"] if r[5] in {50008,50028} and
+                        all(r[1]<=l and r[2]<=t and r[1]+r[3]>=rr and r[2]+r[4]>=bb
+                            for l,t,rr,bb in boxes)]
+            if len(containers)!=1:
+                _reject("hybrid_frame_changed")
+            bounds=containers[0]
+            l,t,r,b=bounds
+            if not (0<=l<r<=image.width and 0<=t<b<=image.height):
+                _reject("hybrid_frame_changed")
+            gaps=image.crop(bounds)
+            draw=ImageDraw.Draw(gaps)
+            for x,y,right,bottom in boxes:
+                draw.rectangle((x-l,y-t,right-l-1,bottom-t-1),fill=(0,0,0))
+            return bounds,hashlib.sha256(gaps.tobytes()).digest()
+
+        def check(point=None,*,final=False):
+            nonlocal scoped,evidence,original,panel
+            if original is None:
+                original=_image(data)
+            authorize()
+            self._guard_shell(shell,data)
+            current=_crop(self.desktop.screenshot_png(),data["bounds"])
+            if not same_frame(original,current,data):
+                delta=ImageChops.difference(original,current).getbbox() if original.size==current.size else None
+                try:
+                    if evidence is None:
+                        evidence,_,_,_=_snapshot_evidence(data,authorized_recheck=True)
+                        panel=list_gaps(data,original)
+                    # No OCR-derived coordinates, no hidden crop: same
+                    # geometry and all candidate titles from exact prior tree.
+                    out=BytesIO();current.save(out,format="PNG")
+                    pixels={**data,"png":base64.b64encode(out.getvalue()).decode("ascii")}
+                    actual,_,_,_=_snapshot_evidence(pixels,authorized_recheck=True)
+                    protected=_same_evidence(evidence,actual) and panel==list_gaps(data,current)
+                except (DesktopError,NamedChatError,ValueError,OSError):
+                    protected=False
+                print("KAKAO_RESULT_FRAME capture_delta",delta,"protected_same",protected,flush=True)
+                if not protected:
+                    _reject("hybrid_frame_changed")
+                scoped=True
+            if final and scoped:
+                # Fresh all-candidate re-observation is mandatory if any
+                # outside-region pixels changed; don't simply trust old rows.
+                fresh=inspect(authorize,self.desktop,target_name=name,native_context=True,native_timeout=4)
+                self._guard_shell(shell,fresh)
+                after,_,_,rows=_snapshot_evidence(fresh,authorized_recheck=True)
+                edit=nav._search_edits(fresh)
+                exact_edit=edit[0] if len(edit)==1 else nav._keyboard_search_edit(fresh)
+                if (not _same_evidence(evidence,after) or panel!=list_gaps(fresh,_image(fresh)) or exact_edit is None or
+                        exact_edit[10]&1536 and not exact_edit[10]&16384 or
+                        sum(r[1:6]==row[1:6] for r in rows)!=1):
+                    _reject("hybrid_frame_changed")
+                # Recheck the bounded crops after the potentially expensive
+                # provider call, then prove target Win32 hit one last time.
+                latest=_crop(self.desktop.screenshot_png(),fresh["bounds"])
+                out=BytesIO();latest.save(out,format="PNG")
+                pixels={**fresh,"png":base64.b64encode(out.getvalue()).decode("ascii")}
+                final_evidence,_,_,_=_snapshot_evidence(pixels,authorized_recheck=True)
+                if not _same_evidence(after,final_evidence) or panel!=list_gaps(fresh,latest):
+                    _reject("hybrid_frame_changed")
+                print("KAKAO_RESULT_FRAME fresh_all_candidates_verified",len(rows),flush=True)
+            self._guard_shell(shell,data)
+            if point is not None and confirm_pointer(point,shell.id,observe=lambda:_pointer_path(require_idle=True)) is not None:
+                _reject("hybrid_control_unverified")
+            return scoped
+        return check
+
+    def _dual_result_point(self,shell,data,row,authorize,*,frame_guard=None):
         """Prove the current reviewed row's hit in both window systems.
 
         UIA's anonymous list item can report HWND/PID zero. Its rectangle
@@ -1608,21 +1742,28 @@ class HybridRoom:
             ((0,0),(-14,0),(14,0),(0,-6),(0,6),(-14,-6),(14,6))
             if ox+x+15<anchor[0]+dx<ox+x+w-15 and oy+y+4<anchor[1]+dy<oy+y+h//2))
         expected_frame=_image(data)
+        def verify_frame(point=None):
+            if frame_guard is not None:
+                return frame_guard(point)
+            return self._guard_click_frame(shell,data,authorize,point)
         recovery=ClipRecovery()
         for point in points:
             authorize()
             self._guard_shell(shell,data)
-            if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
-                _reject("hybrid_frame_changed")
+            if frame_guard is None:
+                if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+                    _reject("hybrid_frame_changed")
+            else:
+                verify_frame()
             def idle_pointer():
                 return _pointer_path(require_idle=True)
             def guarded_move(*args,**kwargs):
-                self._guard_click_frame(shell,data,authorize)
+                verify_frame()
                 idle_pointer()
                 _run(*args,**kwargs)
             why=settle_pointer(point,shell.id,move=guarded_move,observe=idle_pointer)
             if why=="owner" and not recovery.attempted:
-                recovery.attempt(shell.id,point,lambda:self._guard_click_frame(shell,data,authorize))
+                recovery.attempt(shell.id,point,lambda:verify_frame())
                 why=confirm_pointer(point,shell.id,observe=idle_pointer)
             if why is not None:
                 print("KAKAO_DUAL_RESULT x11_rejected",point,why,flush=True)
@@ -1653,8 +1794,11 @@ class HybridRoom:
                 continue
             authorize()
             self._guard_shell(shell,data)
-            if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
-                _reject("hybrid_frame_changed")
+            if frame_guard is None:
+                if not same_frame(expected_frame,_crop(self.desktop.screenshot_png(),data["bounds"]),data):
+                    _reject("hybrid_frame_changed")
+            else:
+                verify_frame()
             actual,path=idle_pointer()
             if actual!=point or shell.id not in path:
                 print("KAKAO_DUAL_RESULT final_x11_rejected",point,actual,flush=True)
@@ -1666,12 +1810,34 @@ class HybridRoom:
             return point
         _reject("hybrid_control_unverified")
 
-    def _click_verified_result(self,shell,data,row,authorize):
-        point=self._dual_result_point(shell,data,row,authorize)
-        # A single native double-click gesture in the verified title band.
-        # Do not replay after a dispatch or click a second newly opened window.
-        self.desktop.click_positioned(
-            guard=lambda:self._guard_click_frame(shell,data,authorize,point),count=2)
+    def _click_verified_result(self,shell,data,row,authorize,*,name=None):
+        frame_guard=self._result_action_guard(shell,data,row,authorize,name) if name is not None else None
+        point=self._dual_result_point(shell,data,row,authorize,**({"frame_guard":frame_guard} if frame_guard else {}))
+        # One native double-click gesture. All title/window and pointer proof
+        # remains; the result-only scoped path never changes output/draft/send.
+        def final():
+            if frame_guard is None:
+                return self._guard_click_frame(shell,data,authorize,point)
+            scoped=frame_guard(point,final=True)
+            if scoped:
+                # The additional result enumeration may have consumed time:
+                # reprove native exact same selected geometry and hit once.
+                from app.ownership_probe import parse_win32
+                ox,oy,_,_=data["bounds"];x,y,w,h=row[1:5]
+                spec=f"{ox+x},{oy+y},{w},{h},{row[5]},{point[0]},{point[1]}"
+                try:
+                    receipt=parse_win32(_run("wine","/opt/kakao/kakao-accessibility.exe","probe_result_hit","채팅",spec,timeout=4),point)
+                except (DesktopError,ValueError,OSError):
+                    _reject("hybrid_control_unverified")
+                fg,hit,uia=receipt["foreground"],receipt["hit"],receipt["uia_native"]
+                if not (receipt["matches"]==1 and receipt["title_hit_owned"]==1 and fg["hwnd"] and
+                        fg["root"]==fg["hwnd"] and fg["pid"] and hit["hwnd"] and hit["root"]==fg["hwnd"] and
+                        hit["pid"]==fg["pid"] and fg["visible"]==1 and hit["visible"]==1 and
+                        (not uia["hwnd"] or uia["root"]==fg["hwnd"] and uia["pid"]==fg["pid"])):
+                    _reject("hybrid_control_unverified")
+                frame_guard(point)
+                print("KAKAO_RESULT_FRAME final_native_hit_verified",flush=True)
+        self.desktop.click_positioned(guard=final,count=2)
 
     def _guard_room(self,focus,authorize):
         authorize()

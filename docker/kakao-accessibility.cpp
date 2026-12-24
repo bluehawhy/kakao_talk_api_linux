@@ -728,6 +728,73 @@ static DiagnosticTarget diagnostic_target(const Client &c,IUIAutomationElement *
     return NoTarget;
 }
 
+// Read only the exact previously authorized public rail target. Wine may
+// lose broad signed-in Name scope when a sibling's hover surface temporarily
+// covers that sibling. That must not grant access to any other Name or value.
+// A current exact target and both unique rail identities are still mandatory;
+// only the TARGET's native hit, actual mouse point, and idle state authorize
+// this fixed receipt. No click/key/focus/selection occurs in this helper.
+static int probe_public_tab_hit(const Client &c,const wchar_t *name,const wchar_t *spec) {
+    const auto reply=[](const char *value) { puts(value); return 0; };
+    const bool friends=!wcscmp(name,L"친구");
+    if(!friends && wcscmp(name,L"채팅")) return reply("invalid_target");
+    RECT expected{}; int role=0; wchar_t extra=0;
+    if(!spec || wcslen(spec)>72 || swscanf(spec,L"%ld,%ld,%ld,%ld,%d%lc",&expected.left,&expected.top,
+       &expected.right,&expected.bottom,&role,&extra)!=5 ||
+       (role!=UIA_TabItemControlTypeId && role!=UIA_ButtonControlTypeId) || IsRectEmpty(&expected))
+        return reply("invalid_target");
+    const LONG width=c.bounds.right-c.bounds.left;
+    if(!c.guard() || !diagnostic_rail(expected.left-c.bounds.left,expected.top-c.bounds.top,
+          expected.right-expected.left,expected.bottom-expected.top,width,role) ||
+       expected.right>c.bounds.right || expected.bottom>c.bounds.bottom) return reply("target_unverified");
+    auto all=all_controls(c);
+    if(count(all.get())<0) return reply("target_unverified");
+    int friend_count=0,chat_count=0;
+    RECT fr{},cr{};
+    Ptr<IUIAutomationElement> target;
+    for(int i=0;i<count(all.get());++i) {
+        auto e=at(all.get(),i); RECT r{}; CONTROLTYPEID type=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) || FAILED(e->get_CurrentControlType(&type)) ||
+           !diagnostic_rail(r.left-c.bounds.left,r.top-c.bounds.top,r.right-r.left,r.bottom-r.top,width,type) ||
+           r.right>c.bounds.right || r.bottom>c.bounds.bottom) continue;
+        auto label=accessible_name(e.get());
+        const bool is_friends=same(label.get(),L"친구"), is_chats=same(label.get(),L"채팅");
+        // Never silently select a known alternate/suffixed or duplicate tab.
+        if((!is_friends && friends_name(label.get())) || (!is_chats && chat_name(label.get())))
+            return reply("ambiguous_target");
+        if(!is_friends && !is_chats) continue;
+        UIA_HWND native=nullptr;
+        if((SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native &&
+            !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) ||
+           explicit_bool(e.get(),UIA_IsOffscreenPropertyId)==1 ||
+           explicit_bool(e.get(),UIA_IsPasswordPropertyId)==1) return reply("target_unverified");
+        if(is_friends) { ++friend_count; fr=r; }
+        if(is_chats) { ++chat_count; cr=r; }
+        if((friends?is_friends:is_chats) && type==role && EqualRect(&r,&expected)) target=std::move(e);
+    }
+    RECT overlap{};
+    if(friend_count!=1 || chat_count!=1 || IntersectRect(&overlap,&fr,&cr) || !target)
+        return reply("ambiguous_target");
+    const POINT point{expected.left+(expected.right-expected.left)/2,
+                      expected.top+(expected.bottom-expected.top)/2};
+    auto fresh=[&]() {
+        POINT p{}; RECT r{}; CONTROLTYPEID type=0;
+        GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
+        const DWORD thread=GetWindowThreadProcessId(c.hwnd,nullptr);
+        const auto label=accessible_name(target.get());
+        return c.guard() && GetCursorPos(&p) && p.x==point.x && p.y==point.y &&
+            thread && GetGUIThreadInfo(thread,&gui) && !gui.hwndCapture && !gui.hwndMenuOwner &&
+            !(gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)) &&
+            !(GetAsyncKeyState(VK_LBUTTON)&0x8000) && !(GetAsyncKeyState(VK_RBUTTON)&0x8000) &&
+            !(GetAsyncKeyState(VK_MBUTTON)&0x8000) && !(GetAsyncKeyState(VK_XBUTTON1)&0x8000) &&
+            !(GetAsyncKeyState(VK_XBUTTON2)&0x8000) &&
+            SUCCEEDED(target->get_CurrentBoundingRectangle(&r)) && EqualRect(&r,&expected) &&
+            SUCCEEDED(target->get_CurrentControlType(&type)) && type==role && same(label.get(),name) &&
+            diagnostic_target(c,target.get(),r,type,false,label.get())==(friends?FriendsTab:ChatsTab) && c.guard();
+    };
+    return reply(fresh()?"tab_target_verified":"target_unverified");
+}
+
 static std::vector<RECT> diagnostic_lists(const Client &c,IUIAutomationElementArray *all) {
     std::vector<RECT> lists;
     const LONG width=c.bounds.right-c.bounds.left;
@@ -3950,6 +4017,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_names")) return inspect(c,nullptr,false,nullptr,nullptr,true);
     if(!wcscmp(mode,L"diagnostic_uia_action")) return diagnostic_uia_action(c,expected_text);
+    if(!wcscmp(mode,L"probe_public_tab_hit")) return probe_public_tab_hit(c,name,expected_text);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
@@ -4108,9 +4176,10 @@ int wmain(int argc,wchar_t **argv) {
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
+    const bool public_tab_probe=!wcscmp(mode,L"probe_public_tab_hit");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
-    if(keyboard_tab && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
+    if((keyboard_tab || public_tab_probe) && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
@@ -4118,7 +4187,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    const bool accepts_extra=diagnostic_action||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -4141,7 +4210,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
        (clip_room && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
-    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");

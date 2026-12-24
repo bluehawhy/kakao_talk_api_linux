@@ -230,6 +230,70 @@ class ByNumberTests(unittest.TestCase):
                 self.assertEqual(events,expected)
                 self.assertEqual(result,actions._result("tab_verified",attempted=True))
 
+    def _rendered_public_pair(self):
+        from PIL import ImageDraw
+        self.frame["rows"].extend([[3,6,22,56,56,50019,0,1,3,0,48],
+                                  [6,6,142,56,44,50019,0,1,3,0,48]])
+        self.frame["names"].extend([{"id":3,"name":"친구","status":"read","source":"uia_current_name"},
+                                    {"id":6,"name":"더보기","status":"read","source":"uia_current_name"}])
+        self.frame["actionable"].append({"id":3,"kind":"friends_tab"})
+        pre=Image.new("RGB",(400,640),"white")
+        d=ImageDraw.Draw(pre)
+        d.rectangle((26,100,40,120),fill="black")  # selected tab icon
+        d.rectangle((81,36,101,50),fill="black")   # public view heading
+        def encoded(im):
+            out=BytesIO();im.save(out,format="PNG");return out.getvalue()
+        self.frame["png"]=base64.b64encode(encoded(pre)).decode()
+        return pre,encoded
+
+    def test_scope_repaint_requires_native_exact_target_receipt_once_before_click(self):
+        # Real case: exact public #4, old sibling hover black rect appears
+        # after neutral + target motion, broad Name scope temporarily false.
+        from PIL import ImageDraw
+        from copy import deepcopy
+        pre,encoded=self._rendered_public_pair()
+        repaint=pre.copy();ImageDraw.Draw(repaint).rectangle((12,47,55,77),fill="black")
+        lost=deepcopy(self.frame);lost["name_scope"]="main_unverified"
+        self.control.screenshot_png.return_value=encoded(repaint)
+        self.inspect.side_effect=[self.frame,DesktopError("accessibility_frame_changed"),lost]
+        with patch.object(actions,"park_from_rail",return_value=None),patch.object(actions.time,"sleep"), \
+             patch.object(actions,"_run",return_value=b"tab_target_verified\n") as launch:
+            result=self.call(self.svc.issue(self.frame,"A"))
+        self.assertEqual(result,actions._result("tab_verified",attempted=True))
+        launch.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","probe_public_tab_hit","채팅",
+                                      "6,82,62,138,50019",timeout=4)
+        self.control.click_positioned.assert_called_once()
+        self.move.assert_called_once()
+
+    def test_final_redraw_native_refusal_or_target_change_never_dispatches(self):
+        from PIL import ImageDraw
+        pre,encoded=self._rendered_public_pair()
+        for failure in ("native","target","heading","after_probe"):
+            self.control.click_positioned.reset_mock();self.move.reset_mock()
+            latest=pre.copy();ImageDraw.Draw(latest).rectangle((220,500,240,520),fill="blue")
+            changed=latest.copy();ImageDraw.Draw(changed).point((29,111),fill="red")
+            if failure=="target": latest=changed
+            if failure=="heading": ImageDraw.Draw(latest).point((90,40),fill="red")
+            self.control.screenshot_png.side_effect=[encoded(latest),encoded(changed if failure=="after_probe" else latest)]
+            with self.subTest(failure=failure),patch.object(actions,"park_from_rail",return_value=None), \
+                 patch.object(actions,"_run",return_value=b"target_unverified" if failure=="native" else b"tab_target_verified") as probe:
+                result=self.call(self.svc.issue(self.frame,"A"))
+            self.assertEqual(result["state"],"blocked")
+            self.assertFalse(result["action_attempted"])
+            self.assertEqual(probe.call_count,int(failure in {"native","after_probe"}))
+            self.move.assert_called_once()
+
+    def test_final_unrelated_body_redraw_still_needs_fresh_native_target_receipt(self):
+        from PIL import ImageDraw
+        pre,encoded=self._rendered_public_pair()
+        latest=pre.copy();ImageDraw.Draw(latest).rectangle((220,500,240,520),fill="blue")
+        self.control.screenshot_png.return_value=encoded(latest)
+        with patch.object(actions,"park_from_rail",return_value=None), \
+             patch.object(actions,"_run",return_value=b"tab_target_verified") as probe:
+            result=self.call(self.svc.issue(self.frame,"A"))
+        self.assertEqual(result,actions._result("tab_verified",attempted=True))
+        probe.assert_called_once()
+
     def test_old_clip_and_target_settle_share_one_recovery_budget(self):
         # 목적/방법: 새 neutral branch가 old pointer 복구를 소비한 후
         # target에서 새 overlay가 나타나도 둘째 clip 요청/클릭은 안 한다.

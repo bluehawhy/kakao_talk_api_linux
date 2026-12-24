@@ -36,6 +36,8 @@ class Evidence:
     heading_image: bytes
     rows: tuple[tuple[int, ...], ...]
     image_digests: tuple[bytes, ...]
+    query_caret: tuple[int, ...] | None = None
+    query_masked: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,29 @@ def _png(image):
     stream=BytesIO()
     image.save(stream,format="PNG")
     return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def _query_caret_digest(data,edit,query):
+    # Bind a caret exception only to the exact measured native Edit/caret
+    # rectangle. Never mask a guessed cursor, a glyph-width band or a changed
+    # position. Original unmasked hash is always retained separately.
+    caret=data.get("_native_search_caret")
+    if (not caret or len(caret)!=5 or caret[0]!=edit[0] or
+            not 1<=caret[3]<=3 or not 6<=caret[4]<=32):
+        return None,None
+    _,x,y,w,h=caret
+    x-=edit[1];y-=edit[2]
+    if not (0<=x<x+w<=query.width and 0<=y<y+h<=query.height):
+        return None,None
+    masked=query.copy()
+    ImageDraw.Draw(masked).rectangle((x,y,x+w-1,y+h-1),fill=(0,0,0))
+    return (x,y,w,h),_pixels(masked)
+
+
+def _same_query(before,after):
+    return (before.query_image==after.query_image or
+            before.query_caret is not None and before.query_caret==after.query_caret and
+            before.query_masked is not None and before.query_masked==after.query_masked)
 
 
 def _snapshot_evidence(data,*,authorized_recheck=False):
@@ -98,8 +123,9 @@ def _snapshot_evidence(data,*,authorized_recheck=False):
             _reject("open_review_frame_changed")
         result.append(screenshot.crop((x,top,right,bottom)))
     query=screenshot.crop(_rect(edit))
+    caret,masked=_query_caret_digest(data,edit,query)
     evidence=Evidence(tuple(data["bounds"]),tuple(edit[1:6]),_pixels(query),_pixels(heading),
-                      tuple(tuple(r) for r in rows),tuple(_pixels(img) for img in result))
+                      tuple(tuple(r) for r in rows),tuple(_pixels(img) for img in result),caret,masked)
     return evidence,query,result,rows
 
 
@@ -110,7 +136,7 @@ def _same_evidence(before,after):
     def identity(rows):
         return tuple((row[1:6],bool(row[10]&65536)) for row in rows)
     return (before.bounds==after.bounds and before.edit==after.edit and
-            before.query_image==after.query_image and before.heading_image==after.heading_image and
+            _same_query(before,after) and before.heading_image==after.heading_image and
             identity(before.rows)==identity(after.rows) and
             before.image_digests==after.image_digests)
 
@@ -453,7 +479,15 @@ class OpenReview:
                 h._guard_shell(item.shell,data)
                 after,_,_,rows=_snapshot_evidence(data,authorized_recheck=True)
                 if _same_evidence(item.evidence,after):
+                    if item.evidence.query_image!=after.query_image:
+                        print("KAKAO_OPEN_REVIEW measured_caret_only",flush=True)
                     break
+                print("KAKAO_OPEN_REVIEW frame_recheck",attempt+1,
+                      "bounds_same",item.evidence.bounds==after.bounds,
+                      "edit_same",item.evidence.edit==after.edit,
+                      "query_same",_same_query(item.evidence,after),
+                      "header_same",item.evidence.heading_image==after.heading_image,
+                      "titles_same",item.evidence.image_digests==after.image_digests,flush=True)
                 # A blinking input caret can alter only the search field
                 # pixels. Reobserve twice; never ignore a changed string.
                 if (item.evidence.image_digests!=after.image_digests or

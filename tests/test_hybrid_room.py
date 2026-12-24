@@ -208,6 +208,50 @@ class HybridRoomTests(unittest.TestCase):
         self.assertEqual(png.size,(240,110))
         self.assertEqual(png.getextrema(),(0,255))
 
+    def test_pale_literal_digit_retained_and_not_assumed_participant_count(self):
+        # Synthetic title tail: low contrast is not proof of group UI chrome.
+        image,data=self._render_result_titles()
+        first=data["rows"][0]
+        y=first[2]
+        ImageDraw.Draw(image).rectangle((234,y+22,239,y+31),fill=(205,205,205))
+        crop,reason=h._isolated_title_line(image,first)
+        self.assertIsNone(reason)
+        self.assertIn(205,crop.tobytes())
+        with patch.object(h,"_image",return_value=image), \
+             patch.object(h,"_plain_title_line",side_effect=["합성 3"]*2+["다른 방"]*2):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                h._row(data,"합성")
+        with patch.object(h,"_image",return_value=image), \
+             patch.object(h,"_plain_title_line",side_effect=["합성 3"]*2+["다른 방"]*2):
+            self.assertEqual(h._row(data,"합성 3"),first)
+
+    def test_new_title_profiles_keep_mixed_tokens_and_confidence_floor(self):
+        pixels=Image.new("L",(100,15),245)
+        ImageDraw.Draw(pixels).rectangle((5,3,35,12),fill=40)
+        ImageDraw.Draw(pixels).rectangle((45,3,52,12),fill=205)
+        words=[[Word("합성",80,5,3,30,10),Word("3",85,45,3,7,10)]]
+        with patch.object(h,"_read_title_words",return_value=words) as reader:
+            self.assertEqual(h._plain_title_line(pixels,"kor+eng",profile="natural"),"합성 3")
+            self.assertEqual(h._plain_title_line(pixels,"kor+eng",profile="soft"),"합성 3")
+            self.assertEqual([c.kwargs["scale"] for c in reader.call_args_list],[(5,5),(4,4)])
+            self.assertTrue(all(c.kwargs["join_hangul"] is False for c in reader.call_args_list))
+        words[0][1]=Word("3",64,45,3,7,10)
+        with patch.object(h,"_read_title_words",return_value=words):
+            self.assertIsNone(h._plain_title_line(pixels,"kor+eng",profile="soft"))
+
+    def test_four_result_candidates_require_each_independent_exact_disposition(self):
+        candidates=[row(i+1) for i in range(4)]
+        data=snapshot(*candidates)
+        # Exact selected name, three confident distinct full names.
+        results=[("합성", "consistent"),("다른 1","consistent"),("다른 2","consistent"),("다른 3","consistent")]
+        with patch.object(h,"_result_ocr_line",side_effect=results):
+            self.assertEqual(h._row(data,"합성"),candidates[0])
+        # A conflicting/unknown competitor cannot be discarded.
+        results[-1]=(None,"profiles_disagree")
+        with patch.object(h,"_result_ocr_line",side_effect=results):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                h._row(data,"합성")
+
     def test_isolated_exact_title_disambiguates_a_different_group(self):
         # 목적/방법: 폭이 넓어도 이름 전체가 두 번 정확히 확인되고 다른 행 이름도 확인될 때만 고른다.
         image,data=self._render_result_titles()
