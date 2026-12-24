@@ -90,13 +90,14 @@ class AccessibilitySelfTests(unittest.TestCase):
             with self.assertRaises(a.AutoSelfError):
                 self.service.open(NAME,authorize=Mock())
         self.assertEqual([c.args[-2] for c in call.call_args_list], ["tab", "probe"])
+        self.assertTrue(all(c.kwargs["expected_xid"]==SHELL.id for c in call.call_args_list))
         self.assertIn("KAKAO_UIA_PROBE",out.getvalue())
         self.assertNotIn(NAME,out.getvalue())
         self.desktop.press.assert_not_called()
         out=StringIO()
         counts["uia_header"]="private title"
         with patch.object(a,"_run",return_value=json.dumps(counts).encode()),redirect_stdout(out):
-            self.service._probe(NAME)
+            self.service._probe(NAME,expected_xid=SHELL.id)
         self.assertEqual(out.getvalue(),"")
 
     def test_navigation_metadata_never_logs_raw_control_name(self):
@@ -110,6 +111,6 @@ class AccessibilitySelfTests(unittest.TestCase):
         for row, should_log in ((valid,True),([*valid[:5],"private",4,1],False)):
             out=StringIO()
             with patch.object(a,"_run",return_value=json.dumps({**counts,"nav":[row]}).encode()),redirect_stdout(out):
-                self.service._probe(NAME)
+                self.service._probe(NAME,expected_xid=SHELL.id)
             self.assertEqual("KAKAO_UIA_PROBE" in out.getvalue(),should_log)
             self.assertNotIn("private",out.getvalue())

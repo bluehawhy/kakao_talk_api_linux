@@ -15,7 +15,7 @@ from app import accessibility_navigation as nav, keyboard_focus, search_result_e
 from app.accessibility_overlay import _crop, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _ocr, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
-from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
+from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction, native_context_env
 from app.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
 from app.ownership_probe import ClipRecovery
 from app.named_chat import NamedChatError
@@ -262,7 +262,7 @@ class LiveSearchCheck:
         self._guard(shell,geo,authorize)
         try:
             mode="click_main_chat_tab" if tab else "focus_main_search"
-            _run("wine","/opt/kakao/kakao-accessibility.exe",mode,"가",rect,timeout=8)
+            _run("wine","/opt/kakao/kakao-accessibility.exe",mode,"가",rect,timeout=8,expected_xid=shell.id)
         except DesktopCommandError as exc:
             if exc.kind=="exit" and exc.returncode in {32,63,67,69,70,75,76}:
                 raise LiveSearchError("native_chat_tab_target_unverified" if tab else "native_search_focus_target_unverified") from exc
@@ -432,7 +432,7 @@ class LiveSearchCheck:
             if stage=="baseline":
                 before_image=_image(frame)
                 before_heading=tab_timeline.rendered_baseline(before_image)
-                before_native=tab_timeline.baseline(guard,geometry)
+                before_native=tab_timeline.baseline(guard,geometry,expected_xid=shell.id)
                 return
             if dispatch_ns is not None and stage=="unconfirmed":
                 trace["input_timeline"]={"dispatch_monotonic_ns":dispatch_ns,
@@ -441,7 +441,7 @@ class LiveSearchCheck:
             elif dispatch_ns is not None:
                 trace["input_timeline"]=tab_timeline.observe(
                     self.desktop,guard,geometry,frame["bounds"],before_image,before_heading,
-                    before_native,dispatch_ns,returned_ns,request_ns)
+                    before_native,dispatch_ns,returned_ns,request_ns,expected_xid=shell.id)
                 trace["input_timeline"]["x11_command_result"]="returned"
             if "input_timeline" in trace:
                 print("KAKAO_CHAT_TAB_TIMELINE",trace["input_timeline"],flush=True)
@@ -534,7 +534,7 @@ class LiveSearchCheck:
                 raise LiveSearchError("keyboard_tab_source_unverified")
             reference=_image(frame)
             initial_focus=keyboard_focus.raw_x11_focus(shell.id)
-            before_native=tab_timeline.baseline(guard,geo,target=target)
+            before_native=tab_timeline.baseline(guard,geo,target=target,expected_xid=shell.id)
             trace["native_baseline"]=before_native[0]
             if tab_timeline._selected(before_native[0],target):
                 raise LiveSearchError("keyboard_tab_baseline_conflict")
@@ -551,13 +551,13 @@ class LiveSearchCheck:
                     raise LiveSearchError("keyboard_tab_x11_focus_changed")
             outcome,ack,returned=tab_keyboard.press(
                 target,geo,approve,min(time.monotonic_ns()+6*tab_timeline.NSEC,
-                                       request_ns+16*tab_timeline.NSEC))
+                                       request_ns+16*tab_timeline.NSEC),expected_xid=shell.id)
             trace.update(key_receipt=outcome,key_attempted=ack is not None and outcome!="prekey_focus_changed")
             if not trace["key_attempted"]:
                 raise LiveSearchError("keyboard_tab_prekey_refused")
             timeline=tab_timeline.observe(
                 self.desktop,guard,geo,frame["bounds"],reference,source,before_native,
-                ack,returned,request_ns,target=target,transport="native_tab_space")
+                ack,returned,request_ns,target=target,transport="native_tab_space",expected_xid=shell.id)
             trace["input_timeline"]=timeline
             print("KAKAO_KEYBOARD_TAB_TIMELINE",target,timeline,flush=True)
             if timeline["stop"]=="capture_or_context_unverified":
@@ -614,7 +614,7 @@ class LiveSearchCheck:
             proc=subprocess.run(
                 ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard",query,rect],
                 stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                timeout=timeout,check=False)
+                timeout=timeout,check=False,env=native_context_env(shell.id))
         except subprocess.TimeoutExpired as exc:
             error=LiveSearchError("native_search_clipboard_unconfirmed",True)
             error.clipboard_progress=_clipboard_last_progress(exc.output)
@@ -664,7 +664,7 @@ class LiveSearchCheck:
         self._guard(shell,geo,authorize)
         try:
             receipt=_run("wine","/opt/kakao/kakao-accessibility.exe","staged_search_motion",
-                         "가",rect,timeout=6).split()
+                         "가",rect,timeout=6,expected_xid=shell.id).split()
         except DesktopCommandError as exc:
             refused=exc.kind=="exit" and exc.returncode in {30,31,32,90,91,92,93,94,95,96}
             raise LiveSearchError("search_motion_unconfirmed",not refused) from exc
@@ -688,8 +688,8 @@ class LiveSearchCheck:
                 raise LiveSearchError("server_keyboard_window_changed",attempted) from exc
         guard()
         try:
-            native=(keyboard_focus.native_sample(rect,require_verified_edit=True)
-                    if require_verified_edit else keyboard_focus.native_sample(rect))
+            native=(keyboard_focus.native_sample(rect,require_verified_edit=True,expected_xid=shell.id)
+                    if require_verified_edit else keyboard_focus.native_sample(rect,expected_xid=shell.id))
         except (DesktopError,OSError,ValueError) as exc:
             reason=("server_public_search_edit_unverified" if require_verified_edit else
                     "server_win32_focus_probe_unconfirmed")

@@ -140,7 +140,8 @@ class LiveSearchTests(TestCase):
                 before,after=frame(kind=source),frame(kind=target)
                 self.desktop.screenshot_png.return_value=base64.b64decode(before["png"])
                 self.snap.side_effect=[before,after]
-                def send(goal,geometry,approve,_deadline):
+                def send(goal,geometry,approve,_deadline,*,expected_xid):
+                    self.assertEqual(expected_xid,SHELL.id)
                     self.assertEqual((goal,geometry),(target,GEO))
                     approve()
                     return "space_sent",100,150
@@ -307,7 +308,7 @@ class LiveSearchTests(TestCase):
                                  "action_attempted":True,"focus_restored":False})
         self.assertEqual(self.post("motion",**payload).json()["detail"]["code"],"search_request_already_used")
         self.commands.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","staged_search_motion",
-                                              "가","122,83,286,102",timeout=6)
+                                              "가","122,83,286,102",timeout=6,expected_xid=SHELL.id)
         self.native_write.assert_not_called()
         self.desktop.press.assert_not_called()
 
@@ -551,7 +552,8 @@ class LiveSearchTests(TestCase):
         self.desktop.screenshot_png.return_value=base64.b64decode(self.empty["png"])
         request=str(uuid4())
         events=[]
-        def sample(_rect):
+        def sample(_rect,*,expected_xid):
+            self.assertEqual(expected_xid,SHELL.id)
             events.append("native")
             return self.keyboard_sample()
         self.commands.side_effect=lambda *_args,**_kwargs:events.append("click") or b""
@@ -664,7 +666,7 @@ class LiveSearchTests(TestCase):
         self.assertTrue(out["keyboard_preflight"]["key_attempted"])
         self.assertIsNone(out["keyboard_preflight"]["prior_empty"])
         self.assertNotIn("query_ticket",out)
-        sample.assert_called_once_with("122,83,286,102",require_verified_edit=True)
+        sample.assert_called_once_with("122,83,286,102",require_verified_edit=True,expected_xid=SHELL.id)
         self.desktop.press.assert_called_once_with("a")
         self.native_write.assert_not_called()
 
@@ -716,7 +718,7 @@ class LiveSearchTests(TestCase):
         self.assertEqual(detail["code"],"server_public_search_edit_unverified")
         self.assertFalse(detail["action_attempted"])
         self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
-        sample.assert_called_once_with("122,83,286,102",require_verified_edit=True)
+        sample.assert_called_once_with("122,83,286,102",require_verified_edit=True,expected_xid=SHELL.id)
         raw.assert_not_called()
         self.desktop.press.assert_not_called()
         self.native_write.assert_not_called()
@@ -738,7 +740,7 @@ class LiveSearchTests(TestCase):
         self.assertTrue(detail["action_attempted"])
         self.assertTrue(detail["keyboard_preflight"]["focus_click_attempted"])
         self.assertFalse(detail["keyboard_preflight"]["key_attempted"])
-        self.assertEqual(sample.call_args_list,[call("122,83,286,102",require_verified_edit=True)]*2)
+        self.assertEqual(sample.call_args_list,[call("122,83,286,102",require_verified_edit=True,expected_xid=SHELL.id)]*2)
         self.commands.assert_called_once_with("xdotool","click","1",timeout=2)
         self.desktop.press.assert_not_called()
 
@@ -1499,7 +1501,7 @@ class LiveSearchTests(TestCase):
         self.assertIn("native_clipboard_attempted_paste_sent",r.json()["query_steps"])
         self.assertNotIn("native_input_attempted",r.json()["query_steps"])
         bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","staged_search_query",
-                                       "합성검색","122,83,286,102",timeout=9)
+                                       "합성검색","122,83,286,102",timeout=9,expected_xid=8)
         self.native_paste.assert_called_once()
         self.desktop.press.assert_not_called()
 
@@ -1684,7 +1686,8 @@ class LiveSearchTests(TestCase):
         command.assert_called_once_with(
             ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard","합성검색","122,83,286,102"],
             stdin=checks.subprocess.DEVNULL,stdout=checks.subprocess.PIPE,
-            stderr=checks.subprocess.DEVNULL,timeout=13.0,check=False)
+            stderr=checks.subprocess.DEVNULL,timeout=13.0,check=False,env=ANY)
+        self.assertEqual(command.call_args.kwargs["env"]["KAKAO_EXPECTED_XID"],str(SHELL.id))
         self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
         self.desktop.press.assert_not_called()
 
@@ -1897,7 +1900,7 @@ class LiveSearchTests(TestCase):
              patch.object(checks,"confirm_pointer",return_value="position"):
             r=self.query(tab,frames=[no_caret,self.empty,self.empty,self.empty,self.exact,self.exact])
         self.assertEqual(r.json()["focus"],"native_edit_focus")
-        self.assertIn(call("wine","/opt/kakao/kakao-accessibility.exe","focus_main_search","가","122,83,286,102",timeout=8),
+        self.assertIn(call("wine","/opt/kakao/kakao-accessibility.exe","focus_main_search","가","122,83,286,102",timeout=8,expected_xid=8),
                       self.commands.call_args_list)
         self.assertFalse(any(i.args[:2]==("xdotool","click") for i in self.commands.call_args_list))
         self.native_paste.assert_called_once()

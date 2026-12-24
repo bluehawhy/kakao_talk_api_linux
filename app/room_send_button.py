@@ -117,7 +117,7 @@ class RoomSendButton:
     @staticmethod
     def _call(focus,mode,*rects):
         return _run("wine","/opt/kakao/kakao-accessibility.exe",mode,
-                    focus.title,";".join(_encoded(r) for r in rects),timeout=8).strip()
+                    focus.title,";".join(_encoded(r) for r in rects),timeout=8,expected_xid=focus.window).strip()
 
     def plan(self,focus,data,row,authorize):
         editor=_rect_at(data,row)

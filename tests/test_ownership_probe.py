@@ -61,7 +61,7 @@ class OwnershipProbeTests(unittest.TestCase):
              patch.object(p,"_run",return_value=b"clip_ids 2 9\nclip_release_requested\n") as run:
             self.assertTrue(p.release_matching_clip(2,point,Mock()))
         run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
-            "release_verified_clip","채팅","2,9,598,216",timeout=4)
+            "release_verified_clip","채팅","2,9,598,216",timeout=4,expected_xid=2)
 
     def test_foreign_or_nonfullscreen_overlay_is_never_released(self):
         # 목적/방법: 일반 InputOutput 팝업, 다른 Wine property의 XID 등은

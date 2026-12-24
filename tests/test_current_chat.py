@@ -175,7 +175,7 @@ class CurrentChatTests(TestCase):
             with self.subTest(receipt=receipt),patch.object(m,"_run",return_value=receipt) as run:
                 self.assertEqual(_read_room_kind(self.focus),expected)
                 run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
-                    "inspect_room_kind",self.focus.title,timeout=3)
+                    "inspect_room_kind",self.focus.title,timeout=3,expected_xid=self.focus.window)
 
     def test_strict_current_send_cannot_fall_back_to_untracked_native_input(self):
         # Exact room is still insufficient if the viewer's exact staged draft

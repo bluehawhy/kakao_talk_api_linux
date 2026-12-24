@@ -45,7 +45,7 @@ _KIND_RECEIPTS = {
 def _read_room_kind(focus):
     try:
         receipt=_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room_kind",
-                     focus.title,timeout=3)
+                     focus.title,timeout=3,expected_xid=focus.window)
     except (DesktopError,OSError,ValueError):
         return "unknown",None
     lines=receipt.strip().splitlines()
@@ -152,7 +152,7 @@ class CurrentChat:
                     frame=nav.MainRenderRecovery(shell,authorize,observe)()
                     if frame is None or nav.main_render_missing(frame):
                         raise NamedChatError("main_render_unconfirmed")
-                _run("wine", "/opt/kakao/kakao-accessibility.exe", "open_selected", "채팅", timeout=8)
+                _run("wine", "/opt/kakao/kakao-accessibility.exe", "open_selected", "채팅", timeout=8,expected_xid=shell.id)
             except (DesktopError, ValueError, OSError):
                 raise NamedChatError("selected_chat_unverified") from None
             for _ in range(12):

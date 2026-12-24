@@ -435,7 +435,9 @@ class SameMainApiCycleTests(unittest.TestCase):
         target=wm.Window(17,62,"test-process","카카오톡")
         size=[1280,800]
         commands=[]
-        def run(*args,timeout):
+        def run(*args,timeout,expected_xid=None):
+            if args[0]!="wine":
+                self.assertIsNone(expected_xid)
             if args[0]=="xprop":
                 if args[1]=="-root":
                     return b"_NET_CURRENT_DESKTOP = 0\n_NET_WORKAREA = 0, 0, 1280, 800"
@@ -449,6 +451,7 @@ class SameMainApiCycleTests(unittest.TestCase):
                 return (f"  Absolute upper-left X:  0\n  Absolute upper-left Y:  0\n"
                         f"  Width: {size[0]}\n  Height: {size[1]}\n  Map State: IsViewable\n").encode()
             if args[0]=="wine":
+                self.assertEqual(expected_xid,target.xid)
                 self.assertEqual(args[1],"/opt/kakao/kakao-accessibility.exe")
                 self.assertEqual(args[-1],target.title)
                 if args[2]=="window_state":

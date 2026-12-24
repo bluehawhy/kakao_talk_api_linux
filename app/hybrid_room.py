@@ -644,7 +644,7 @@ class HybridRoom:
         authorize()
         try:
             mode="staged_search_query" if staged else "replace_search_query"
-            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,name,rect,timeout=9)
+            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,name,rect,timeout=9,expected_xid=shell.id)
         except DesktopCommandError as exc:
             reason={30:"invalid_query",32:"window",90:"invalid_query",91:"bounds",
                     92:"gui_caret_unverified",93:"uia_focus_contradiction",94:"edit_tree_not_unique",
@@ -720,7 +720,7 @@ class HybridRoom:
         self._guard_shell(shell,data)
         authorize()
         try:
-            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","read_search_value",name,rect,timeout=5)
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","read_search_value",name,rect,timeout=5,expected_xid=shell.id)
         except DesktopCommandError as exc:
             self._guard_shell(shell,data)
             authorize()
@@ -1652,7 +1652,7 @@ class HybridRoom:
         self._guard_shell(shell,data)
         spec=f"{ox+x},{oy+y},{w},{h},{row[5]}"
         try:
-            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","direct_reviewed_open","채팅",spec,timeout=8)
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","direct_reviewed_open","채팅",spec,timeout=8,expected_xid=shell.id)
         except (DesktopError,OSError):
             print("KAKAO_UIA_DIRECT helper_unconfirmed",flush=True)
             _reject("direct_uia_open_unconfirmed")
@@ -1842,7 +1842,7 @@ class HybridRoom:
             spec=f"{ox+x},{oy+y},{w},{h},{row[5]},{point[0]},{point[1]}"
             try:
                 evidence=parse_win32(_run("wine","/opt/kakao/kakao-accessibility.exe",
-                    "probe_result_hit","채팅",spec,timeout=8),point)
+                    "probe_result_hit","채팅",spec,timeout=8,expected_xid=shell.id),point)
             except (DesktopError,OSError,ValueError):
                 print("KAKAO_DUAL_RESULT win32_probe_unconfirmed",flush=True)
                 _reject("hybrid_control_unverified")
@@ -1896,7 +1896,7 @@ class HybridRoom:
                 ox,oy,_,_=data["bounds"];x,y,w,h=row[1:5]
                 spec=f"{ox+x},{oy+y},{w},{h},{row[5]},{point[0]},{point[1]}"
                 try:
-                    receipt=parse_win32(_run("wine","/opt/kakao/kakao-accessibility.exe","probe_result_hit","채팅",spec,timeout=4),point)
+                    receipt=parse_win32(_run("wine","/opt/kakao/kakao-accessibility.exe","probe_result_hit","채팅",spec,timeout=4,expected_xid=shell.id),point)
                 except (DesktopError,ValueError,OSError):
                     _reject("hybrid_control_unverified")
                 fg,hit,uia=receipt["foreground"],receipt["hit"],receipt["uia_native"]
@@ -1922,7 +1922,7 @@ class HybridRoom:
         g1=_geometry(shell)
         before=self.desktop.screenshot_png()
         args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
-        data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),room=True),g1)
+        data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,expected_xid=focus.window),room=True),g1)
         rect=data["bounds"]
         if _geometry(shell)!=g1:
             print("KAKAO_HYBRID composer_rejected window_geometry",flush=True)
@@ -1936,7 +1936,7 @@ class HybridRoom:
                 _reject("room_render_unconfirmed")
             # The previous accessibility tree predates a geometry change.
             before=self.desktop.screenshot_png()
-            data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),room=True),g1)
+            data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,expected_xid=focus.window),room=True),g1)
             if _geometry(shell)!=g1 or data["bounds"]!=rect or room_surface_state(_crop(before,rect))!="rendered":
                 _reject("room_render_unconfirmed")
             data["native_geometry"]=g1
@@ -1960,7 +1960,7 @@ class HybridRoom:
         rows=edits(data,"message" if expected_text is not None else "room")
         probes=[data]
         if len(rows)!=1 and expected_text is not None:
-            ordinary=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=native_timeout),room=True),g1)
+            ordinary=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=native_timeout,expected_xid=focus.window),room=True),g1)
             if ordinary["bounds"]==rect:
                 probes.append(ordinary)
                 rows=edits(ordinary,"room_retry")
@@ -2085,7 +2085,7 @@ class HybridRoom:
         mode="focus_room_composer" if set_focus else "check_room_composer_focus"
         self._guard_composer_geometry(focus,data,authorize)
         try:
-            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,focus.title,bounds,timeout=native_timeout)
+            receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,focus.title,bounds,timeout=native_timeout,expected_xid=focus.window)
         except DesktopCommandError as exc:
             outcome=("timeout" if exc.kind=="timeout" else
                      {32:"window",63:"bounds",64:"edit_missing",65:"set_failed",

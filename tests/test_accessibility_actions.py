@@ -330,7 +330,7 @@ class ByNumberTests(unittest.TestCase):
             result=self.call(self.svc.issue(self.frame,"A"))
         self.assertEqual(result,{**actions._result("tab_verified",attempted=True),"attempt_count":1})
         launch.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","probe_public_tab_hit","채팅",
-                                      "6,82,62,138,50019",timeout=4)
+                                      "6,82,62,138,50019",timeout=4,expected_xid=self.frame["_native_shell"].id)
         self.control.click_positioned.assert_called_once()
         self.move.assert_called_once()
 

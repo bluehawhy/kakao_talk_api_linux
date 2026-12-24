@@ -42,13 +42,13 @@ class AccessibilitySelf:
         self.desktop = desktop if desktop is not None else DesktopControl()
 
     @staticmethod
-    def _call(mode, name):
+    def _call(mode, name, *, expected_xid):
         # Native helper never returns raw UI values or screen pixels. No retry:
         # a timeout after an Invoke/SetValue may mean it has already occurred.
         if not is_smoke_test(name, TEST_MESSAGE):
             raise AutoSelfError("self_chat_accessibility_unverified")
         try:
-            _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, name, timeout=10)
+            _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, name, timeout=10,expected_xid=expected_xid)
         except DesktopError as exc:
             reason = Reason.UIA_UNAVAILABLE
             if isinstance(exc, DesktopCommandError):
@@ -56,19 +56,19 @@ class AccessibilitySelf:
                           _CODES.get(exc.returncode, reason))
             emit(Step.SEARCH, Event.UIA_REJECTED, reason=reason)
             if mode in {"tab", "search", "query", "open"} and isinstance(exc, DesktopCommandError) and exc.returncode in range(33,40):
-                AccessibilitySelf._probe(name)
+                AccessibilitySelf._probe(name,expected_xid=expected_xid)
             raise AutoSelfError("self_chat_accessibility_unverified") from None
         emit(Step.SEARCH, Event.UIA_VERIFIED)
 
     @staticmethod
-    def _probe(name):
+    def _probe(name, *, expected_xid):
         """Read-only, numeric evidence; never pass native output directly to logs."""
         fields = {"uia_descendants", "uia_header", "uia_tab", "msaa_examined",
                   "msaa_header", "msaa_tab", "msaa_search"}
         if not is_smoke_test(name, TEST_MESSAGE):
             return
         try:
-            raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "probe", name, timeout=15)
+            raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "probe", name, timeout=15,expected_xid=expected_xid)
             if len(raw) > 4096:
                 return
             data = json.loads(raw)
@@ -108,7 +108,7 @@ class AccessibilitySelf:
             with phase(stage):
                 authorize()
                 self.native.guard(shell)
-                self._call(mode, name)
+                self._call(mode, name,expected_xid=shell.id)
                 if mode != "open":
                     self.native.guard(shell)
                     time.sleep(.6)
@@ -124,7 +124,7 @@ class AccessibilitySelf:
                     if focus.window == shell.id or (focus.pid, focus.process_start) != (shell.pid, shell.process_start):
                         break
                     authorize()
-                    self._call("composer", name)  # Empty focused edit only.
+                    self._call("composer", name,expected_xid=focus.window)  # Empty focused edit only.
                     actual = current_focus()
                     if (actual.window, actual.title, actual.pid, actual.process_start) == (
                         focus.window, name, focus.pid, focus.process_start
@@ -138,7 +138,7 @@ class AccessibilitySelf:
     def verify_draft(self, name, focus):
         if current_focus() != focus:
             raise AutoSelfError("self_chat_accessibility_unverified")
-        self._call("draft", name)
+        self._call("draft", name,expected_xid=focus.window)
         if current_focus() != focus:
             raise AutoSelfError("self_chat_accessibility_unverified")
 

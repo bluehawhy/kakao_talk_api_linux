@@ -199,7 +199,7 @@ class Diagnostics:
               "same_list_geometry",initial==current,flush=True)
 
     @staticmethod
-    def _native_tab_hit(kind,rect,role,guard):
+    def _native_tab_hit(kind,rect,role,guard,*,expected_xid):
         """Read only the exact public target; broad private Name scope unchanged."""
         public={"friends_tab":"친구","chats_tab":"채팅"}.get(kind)
         if public is None:
@@ -207,7 +207,7 @@ class Diagnostics:
         guard()
         try:
             raw=_run("wine","/opt/kakao/kakao-accessibility.exe","probe_public_tab_hit",public,
-                     ",".join(map(str,(*rect,role))),timeout=4).strip()
+                     ",".join(map(str,(*rect,role))),timeout=4,expected_xid=expected_xid).strip()
         except (DesktopError,OSError):
             raw=b"probe_unavailable"
         allowed={b"tab_target_verified",b"target_unverified",b"ambiguous_target",b"invalid_target",b"probe_unavailable"}
@@ -336,7 +336,7 @@ class Diagnostics:
                         stage="keyboard_native"
                         outcome,ack,_=tab_keyboard.press(_TAB[kind],proof.geometry,ready,
                                                          time.monotonic_ns()+6_000_000_000,
-                                                         expected_rect=rect)
+                                                         expected_rect=rect,expected_xid=proof.shell.id)
                         hresult={"tab_set_focus_unsupported":"0x80004001","tab_set_focus_access_denied":"0x80070005"}.get(outcome)
                         print("KAKAO_UIA_NUMBER_KEYBOARD",outcome,"ack",ack is not None,
                               "focus_hresult",hresult or "not_reported",flush=True)
@@ -360,7 +360,7 @@ class Diagnostics:
                         ready()
                         attempted=True
                         raw=_run("wine","/opt/kakao/kakao-accessibility.exe","diagnostic_uia_action","가",
-                                 ",".join(map(str,(*rect,_NATIVE[kind]))),timeout=5)
+                                 ",".join(map(str,(*rect,_NATIVE[kind]))),timeout=5,expected_xid=proof.shell.id)
                         allowed={b"invalid_target",b"main_scope_unverified",b"ambiguous_target",b"target_unverified",
                                  b"invoke_unavailable",b"selection_unavailable",b"focus_unavailable"}
                         raw=raw.strip()
@@ -482,7 +482,7 @@ class Diagnostics:
                                 raise DesktopError("snapshot_frame_changed")
                             if confirm_pointer(point,xid,observe=observe_idle) is not None:
                                 raise DesktopError("pointer_owner_unverified")
-                            self._native_tab_hit(kind,rect,role,guard)
+                            self._native_tab_hit(kind,rect,role,guard,expected_xid=proof.shell.id)
                             # A read is not dispatch. Recheck the actual tab
                             # and heading pixels AND X11 receipt after native
                             # proof before sending just one click.

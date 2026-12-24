@@ -63,7 +63,7 @@ def parse_native(raw, n):
         raise BubbleReadError("visible_bubbles_native_invalid") from None
 
 
-def _native_text(name, bounds, origin, boxes, deadline):
+def _native_text(name, bounds, origin, boxes, deadline, *, expected_xid=None):
     """Only send rectangles proved inside the visible conversation crop."""
     remaining = deadline - time.monotonic()
     if not boxes or remaining < 2.5:
@@ -73,7 +73,7 @@ def _native_text(name, bounds, origin, boxes, deadline):
     spec = ";".join(",".join(str(value) for value in rect) for rect in rects)
     try:
         raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "read_visible_bubbles", name, spec,
-                   timeout=min(3.0, remaining-1.5))
+                   timeout=min(3.0, remaining-1.5),expected_xid=expected_xid)
     except DesktopCommandError as e:
         # A concrete Wine owner/geometry rejection is not 'no provider'.
         if e.returncode in (32, 39):
@@ -405,7 +405,7 @@ def capture(hybrid, expected_room, authorize):
         boxes=boxes[-MAX_ROWS:]  # Keep the bottom-most visible rows, in display order.
         surface="detected_shapes" if boxes else _surface_without_boxes(page)
         if boxes:
-            answers,conflicts,provider=_native_text(focus.title,bounds,(x+rect[0],y+rect[1]),boxes,deadline)
+            answers,conflicts,provider=_native_text(focus.title,bounds,(x+rect[0],y+rect[1]),boxes,deadline,expected_xid=focus.window)
         else:
             answers,conflicts,provider={},set(),"not_run_no_boxes"
         items=[]

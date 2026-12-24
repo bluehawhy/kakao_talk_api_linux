@@ -73,7 +73,7 @@ def probe_history_bottom(hybrid, focus, geometry, data, composer, authorize, *, 
         if remaining<.2:
             return None
         receipt=_run("wine","/opt/kakao/kakao-accessibility.exe",
-                     "probe_history_bottom",focus.title,spec,timeout=min(2.5,remaining-.1))
+                     "probe_history_bottom",focus.title,spec,timeout=min(2.5,remaining-.1),expected_xid=focus.window)
     except (DesktopError,OSError):
         return None
     if deadline<=time.monotonic() or not guard():

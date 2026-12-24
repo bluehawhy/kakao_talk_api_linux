@@ -3,6 +3,10 @@ const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8
 const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
 const broker=scripts.find(s=>s.includes("const uiaNumberActions="));
 const tree=scripts.find(s=>s.includes('document.getElementById("uia-tree-"'));
+const withBinding=data=>data?.name_scope&&data.context_binding===undefined?{...data,context_binding:{
+  scope:data.name_scope==="verified_chat_room"?"room":"main",foreground:true,
+  x11_window:data.window_identity?.x11?.window_id||101,
+  hwnd:data.window_identity?.win32?.active?.hwnd||201,win32_pid:data.window_identity?.win32?.active?.pid||301}}:data;
 class Node {
   constructor(){this.events={};this.value="";this.open=false}
   addEventListener(n,f){(this.events[n]??=[]).push(f)}
@@ -18,13 +22,13 @@ function fixture(handler){
   const nodes={},el=n=>nodes[n]??=new Node(),requests=[];
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
     document:{getElementById:el},navigator:{clipboard:{writeText:async()=>{}}},
-    api:async(path,options)=>{requests.push({path,options});return handler(path,options)},
+    api:async(path,options)=>{requests.push({path,options});const data=await handler(path,options);return path.includes("/names?")?withBinding(data):data},
     expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
   vm.createContext(world);vm.runInContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);vm.runInContext(broker,world);vm.runInContext(scripts.find(s=>s.includes("const uiaRoomIdentity=")),world);vm.runInContext(tree,world);
   return {world,requests,el,session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 test("auth-bound tree ticket survives dialog close, authorizes only listed ID, and is consumed before dispatch",async()=>{
-  const f=fixture(path=>path.endsWith("/names")?snapshot:{state:"verified",action_attempted:true});
+  const f=fixture(path=>path.includes("/names?scope=main")?snapshot:{state:"verified",action_attempted:true});
   f.session("viewer");await f.el("uia-tree-button").fire("click");
   assert.equal(JSON.parse(f.el("uia-tree-json").value).action_ticket,undefined);
   f.el("uia-tree-dialog").close();
@@ -43,7 +47,7 @@ test("mobile-like number input explains missing IDs and submits observed unverif
   const data={...snapshot,total:13,
     rows:[...snapshot.rows,[13,280,32,32,32,50000,1,1,3,0,48]],
     action_notes:[[1,"element_action_unverified"],[2,"candidate"],[13,"element_owner_unverified"]]};
-  const f=fixture(path=>path.endsWith("/names")?data:{
+  const f=fixture(path=>path.includes("/names?scope=main")?data:{
     state:"blocked",reason:"element_owner_unverified",action_attempted:false});
   f.session("viewer");await f.el("uia-tree-button").fire("click");f.el("uia-tree-dialog").close();
   const input=f.el("uia-number-keyboard"),click=f.el("uia-number-keyboard-click");
@@ -126,6 +130,7 @@ test("input can be requested without any tree and preserves a definitely blocked
 
 test("current room report cannot enable numeric action even with an erroneously attached ticket",async()=>{
   const f=fixture(()=>({...snapshot,name_scope:"verified_chat_room"}));
+  f.el("uia-diagnostic-scope").value="room";f.el("uia-diagnostic-scope").fire("change");
   f.session("viewer");await f.el("uia-tree-button").fire("click");f.el("uia-tree-dialog").close();
   assert.match(f.el("uia-number-eligible").textContent,/대화창.*읽기 전용/);
   for(const mode of ["keyboard","mouse"]){
@@ -134,4 +139,14 @@ test("current room report cannot enable numeric action even with an erroneously 
     assert.equal(button.disabled,true);await button.fire("click");
   }
   assert.equal(f.requests.length,1);
+});
+
+test("changing main to room invalidates numbered action token without a new lookup",async()=>{
+  const f=fixture(()=>snapshot);f.session("viewer");
+  await f.el("uia-tree-button").fire("click");f.el("uia-tree-dialog").close();
+  const input=f.el("uia-number-mouse"),button=f.el("uia-number-mouse-click");
+  input.value="2";input.fire("input");assert.equal(button.disabled,false);
+  f.el("uia-diagnostic-scope").value="room";f.el("uia-diagnostic-scope").fire("change");
+  assert.equal(input.value,"");assert.equal(button.disabled,true);
+  await button.fire("click");assert.equal(f.requests.length,1);
 });

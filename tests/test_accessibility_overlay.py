@@ -657,3 +657,117 @@ class RoomComparisonTests(unittest.TestCase):
         self.assertEqual(result["uia_compare"],"compare_unavailable")
         self.assertEqual(result["native_window"]["state"],"unavailable")
         self.assertEqual(result["root"]["state"],"unavailable")
+
+
+class SeparateWindowContextTests(unittest.TestCase):
+    """명시적 창 분리, Wine XID 직접 결합 및 동일 PID의 다른 root를 검증한다."""
+    setUp=RoomComparisonTests.setUp
+    # Only these new cases opt into the explicit scope API.
+    def add_room_binding(self):
+        self.data["context_binding"]={"scope":"room","x11_window":10,"hwnd":100,
+                                      "win32_pid":424,"foreground":True}
+        self.data["companion_main"]={"x11_window":20,"hwnd":300,"pid":424,
+                                     "rect":[0,0,1288,834],"foreground":False}
+        other=Shell(20,15,"4","카카오톡",1280,800)
+        self.enterContext(patch.object(overlay,"_main_shell",return_value=other))
+        self.geometry.side_effect=lambda shell:(0,0,1280,800) if shell.id==20 else (10,20,400,640)
+        return other
+
+    def explicit(self,scope):
+        return overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                               allow_current_room=True,scope=scope)
+
+    def test_same_pid_overlapping_main_and_room_independent(self):
+        self.add_room_binding()
+        # The Win32 UIA hit selects the MAIN root behind this room.
+        self.data["rows"][3][-1]=32
+        other=room_window_ref(hwnd=300,active=False,kind="EVA_Window")
+        self.data["room_edit_hits"][3]=room_edit_hit(self.data["rows"][3],native=room_window_ref("absent"),
+            hit=other,root=other,parent=room_window_ref("foreign_process"),owner=room_window_ref("absent"),
+            root_owner=other,root_same=False,pid_same=True,compare="element_from_point_unavailable")
+        result=self.explicit("room")
+        self.assertEqual(result["context_binding"]["x11_window"],10)
+        self.assertEqual(result["window_contexts"]["main"]["x11"]["window_id"],20)
+        self.assertEqual(result["window_contexts"]["main"]["win32"]["hwnd"],300)
+        self.assertFalse(result["window_contexts"]["main"]["win32"]["foreground"])
+        self.assertTrue(result["window_contexts"]["room"]["win32"]["foreground"])
+        self.assertFalse(result["room_edit_diagnostics"][3]["eligible"])
+        self.assertEqual(result["actionable"],[])
+        self.assertEqual(self.run.call_args_list[1].kwargs["expected_xid"],10)
+        self.assertEqual(self.run.call_args_list[1].kwargs["main_xid"],20)
+
+    def test_explicit_wrong_scope_never_falls_back(self):
+        with self.assertRaisesRegex(DesktopError,"accessibility_main_not_active"):
+            self.explicit("main")
+        self.current.assert_not_called()
+        self.control.screenshot_png.assert_not_called()
+        self.current.side_effect=DesktopError("not_a_chat_window")
+        with self.assertRaisesRegex(DesktopError,"accessibility_room_not_active"):
+            self.explicit("room")
+        self.control.screenshot_png.assert_not_called()
+        self.assertNotIn("wine",[c.args[0] for c in self.run.call_args_list])
+
+    def test_missing_or_other_xid_rejected_even_when_rect_and_win32_pid_match(self):
+        with patch.object(overlay,"_main_shell",side_effect=DesktopError("no main")):
+            with self.assertRaisesRegex(DesktopError,"accessibility_context_binding_unverified"):
+                self.explicit("room")
+            self.control.screenshot_png.side_effect=[picture("red"),picture("red")]
+            self.data["context_binding"]={"scope":"room","x11_window":11,"hwnd":100,
+                                          "win32_pid":424,"foreground":True}
+            with self.assertRaisesRegex(DesktopError,"accessibility_context_binding_unverified"):
+                self.explicit("room")
+
+    def test_same_root_companion_and_foreign_root_blocked(self):
+        from copy import deepcopy
+        self.add_room_binding()
+        for mutation in (
+                lambda d:d["companion_main"].update(hwnd=100),
+                lambda d:d["companion_main"].update(foreground=True),
+                lambda d:d["context_binding"].update(win32_pid=999),
+                lambda d:d["room_win32_identity"].update(root=room_window_ref(hwnd=999,active=False)),
+                lambda d:d["context_binding"].update(scope="main")):
+            d=deepcopy(self.data); mutation(d)
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps(d).encode(),room=True,include_names=True)
+
+    def test_stale_companion_cannot_bind_to_selected_room(self):
+        other=self.add_room_binding()
+        from dataclasses import replace
+        # A changed background context doesn't contaminate the still-valid
+        # selected room. Don't publish private/foreign HWND information.
+        overlay._main_shell.side_effect=[other,replace(other,id=21)]
+        result=self.explicit("room")
+        self.assertEqual(result["window_contexts"]["main"],{"state":"unverified","x11":None,"win32":None})
+        self.assertEqual(result["window_contexts"]["room"]["state"],"verified")
+
+    def test_explicit_main_uses_its_own_root_and_xid(self):
+        shell=Shell(20,15,"4","카카오톡",400,640)
+        active=room_window_ref(hwnd=300)
+        self.data={"bounds":[10,20,400,640],"total":1,
+                   "rows":[[1,6,82,56,56,50019,0,1,1,0,48]],
+                   "name_scope":"signed_in_main","actionable":[],
+                   "names":[{"id":1,"status":"read","source":"uia_current_name","name":"채팅"}],
+                   "context_binding":{"scope":"main","x11_window":20,"hwnd":300,"win32_pid":424,"foreground":True},
+                   "main_win32_identity":{"active":active,"root":active,"root_owner":active,
+                      "uia_root":{"role":50032,"native_window":active,"pid_state":"same"}}}
+        overlay.shell_identity.side_effect=None
+        overlay.shell_identity.return_value=shell
+        self.enterContext(patch.object(overlay,"_main_shell",return_value=shell))
+        self.run.side_effect=lambda *a,**k:json.dumps(self.data).encode() if a[0]=="wine" else b"20"
+        result=self.explicit("main")
+        self.current.assert_not_called()
+        self.assertEqual(result["window_identity"]["win32"]["active"]["hwnd"],300)
+        self.assertEqual(result["window_contexts"]["main"]["x11"]["window_id"],20)
+        self.assertEqual(result["window_contexts"]["room"]["state"],"unverified")
+        self.assertEqual(self.run.call_args_list[1].kwargs["expected_xid"],20)
+
+    def test_api_selected_scope_auth_and_fixed_errors(self):
+        client=TestClient(main.app)
+        path="/v1/desktop/chat-send/accessibility/names?scope=room"
+        with patch.object(main,"authorize_viewer_session"), patch.object(overlay,"inspect",side_effect=
+                DesktopError("accessibility_room_not_active")) as inspect, patch.object(main._uia_diagnostics,"issue") as issue:
+            result=client.post(path,headers={"Authorization":"Bearer fixture"})
+            self.assertEqual(result.status_code,409)
+            self.assertEqual(result.json()["detail"]["code"],"accessibility_room_not_active")
+            self.assertEqual(inspect.call_args.kwargs["scope"],"room")
+            issue.assert_not_called()

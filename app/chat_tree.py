@@ -46,7 +46,7 @@ def inspect(hybrid, authorize):
                 raise DesktopError("accessibility_window_changed")
 
         def probe(mode, *, flat=False):
-            raw = _run("wine","/opt/kakao/kakao-accessibility.exe",mode,room.title,timeout=8 if not flat else 12)
+            raw = _run("wine","/opt/kakao/kakao-accessibility.exe",mode,room.title,timeout=8 if not flat else 12,expected_xid=room.window)
             return parse(raw, before, flat=flat)
 
         try:

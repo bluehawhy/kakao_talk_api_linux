@@ -192,7 +192,7 @@ class OpenReviewTests(TestCase):
         self.assertEqual(result,dict(state="search_input_pixels_changed",paste_attempted=True,paint_changed=True))
         self.h._click_main.assert_called_once()
         self.assertEqual([call.args[-1] for call in self.keys.call_args_list],["ctrl+a","ctrl+v"])
-        self.assertTrue(all(call.kwargs=={"require_verified_edit":True} for call in self.native.call_args_list))
+        self.assertTrue(all(call.kwargs=={"require_verified_edit":True,"expected_xid":self.shell.id} for call in self.native.call_args_list))
         self.lease.assert_called_once_with(self.name.encode("utf-8"))
         self.assertEqual(self.clip_verify.call_count,2)
         with self.assertRaisesRegex(NamedChatError,"focused_search_duplicate_request"):

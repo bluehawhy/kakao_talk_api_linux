@@ -2,6 +2,10 @@ const test=require("node:test"),assert=require("node:assert/strict"),fs=require(
 const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
 const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('document.getElementById("uia-tree-"'));
 const identityScript=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes("const uiaRoomIdentity="));
+const withBinding=data=>data?.name_scope&&data.context_binding===undefined?{...data,context_binding:{
+  scope:data.name_scope==="verified_chat_room"?"room":"main",foreground:true,
+  x11_window:data.window_identity?.x11?.window_id||101,
+  hwnd:data.window_identity?.win32?.active?.hwnd||201,win32_pid:data.window_identity?.win32?.active?.pid||301}}:data;
 class Node {
   constructor(){this.events={};this.value="";this.open=false}
   addEventListener(n,f){this.events[n]=f}
@@ -15,9 +19,9 @@ function fixture(response,clipboard=async value=>{}) {
   const nodes={},get=n=>nodes[n]??=new Node(),requests=[],copied=[];
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
-    api:async (path,options)=>{requests.push(path);return response(options)},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
+    api:async (path,options)=>{requests.push(path);const data=await response(options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
   vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {requests,copied,el:n=>get("uia-tree-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {requests,copied,el:n=>get("uia-tree-"+n),scope:v=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire("change")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
 test("authenticated viewer copies exact UIA Name snapshots and numeric rows but no tickets or images",async()=>{
@@ -34,10 +38,10 @@ test("authenticated viewer copies exact UIA Name snapshots and numeric rows but 
   assert.equal(f.el("button").disabled,true);
   await f.el("button").fire("click");assert.equal(f.requests.length,0);
   f.session("token");await f.el("button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names"]);
-  assert.deepEqual(JSON.parse(f.el("json").value),report);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=main"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),withBinding(report));
   assert.equal(f.el("dialog").open,true);
-  await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),report);
+  await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),withBinding(report));
   f.el("dialog").close();assert.equal(f.el("json").value,"");assert.equal(f.el("copy").disabled,true);
 });
 test("logout or dialog closure invalidates outstanding snapshots",async()=>{
@@ -54,7 +58,7 @@ test("snapshot errors and clipboard restrictions fail safely",async()=>{
   const f=fixture(()=>{throw Object.assign(new Error("failed"),{code:"accessibility_window_changed"})});
   f.session("token");await f.el("button").fire("click");
   assert.match(f.el("status").textContent,/accessibility_window_changed/);assert.equal(f.el("copy").disabled,true);
-  const g=fixture(()=>tree,async()=>{throw Error("denied")});g.session("token");
+  const g=fixture(()=>({...tree,name_scope:"signed_in_main"}),async()=>{throw Error("denied")});g.session("token");
   await g.el("button").fire("click");await g.el("copy").fire("click");
   assert.equal(g.el("json").selected,true);assert.match(g.el("status").textContent,/직접 복사/);
 });
@@ -141,7 +145,7 @@ test("room diagnostics export verified scope and allowlisted metadata in numeric
     names:[{id:1,status:"blocked_policy",source:null,name:null,value:"secret"}],
     room_edit_diagnostics:[{...diag,value:"secret",handle:12345},{...diag,id:3}],
     token:"secret",action_ticket:"never copied",png:"never copied"}));
-  f.session("viewer");
+  f.scope("room");f.session("viewer");
   for(const btn of ["normal","button"]){
     await f.el(btn).fire("click");
     const result=JSON.parse(f.el("json").value);
@@ -169,7 +173,7 @@ test("raw room identity and Edit hit paths copy exact same-process IDs, never fo
     owner:absent,root_owner:{...absent,state:"not_sampled"},hit_root_same:false,hit_pid_same:null,uia_compare:"compare_unavailable"};
   const f=fixture(()=>({...tree,name_scope:"verified_chat_room",window_identity:{...identity,token:"secret"},
     room_edit_hits:[{...hit,private_text:"secret",center:[15,22]},{...hit,id:1},{...hit,id:3},{...hit,id:4}]}));
-  f.session("viewer");
+  f.scope("room");f.session("viewer");
   for(const btn of ["normal","button"]){
     await f.el(btn).fire("click");
     const value=JSON.parse(f.el("json").value);
@@ -180,8 +184,7 @@ test("raw room identity and Edit hit paths copy exact same-process IDs, never fo
   }
 });
 test("main raw tree never exports unexpected room identity fields",async()=>{
-  const f=fixture(()=>({...tree,name_scope:"signed_in_main",window_identity:{x11:{window_id:123},win32:{}},
-    room_edit_hits:[{id:1}]}));
+  const f=fixture(()=>({...tree,name_scope:"signed_in_main",room_edit_hits:[{id:1}]}));
   f.session("viewer");await f.el("button").fire("click");
   const data=JSON.parse(f.el("json").value);
   assert.equal(data.window_identity,undefined);assert.equal(data.room_edit_hits,undefined);
@@ -195,9 +198,28 @@ test("room identity client also hides falsely labelled same-process PID mismatch
       win32:{active,root:active,root_owner:mislabeled,uia_root:{role:50032,native_window:active,pid_state:"same"}}},
     room_edit_hits:[{id:1,center:[15,22],native_window:mislabeled,hit:mislabeled,root:mislabeled,parent:mislabeled,owner:mislabeled,
       root_owner:mislabeled,uia_pid_state:"different",hit_root_same:false,hit_pid_same:false,uia_compare:"different"}]}));
-  f.session("viewer");await f.el("button").fire("click");
+  f.scope("room");f.session("viewer");await f.el("button").fire("click");
   const data=JSON.parse(f.el("json").value);
   assert.equal(data.window_identity.win32.root_owner.state,"unavailable");
   assert.equal(data.room_edit_hits[0].hit.hwnd,null);
   assert.doesNotMatch(f.el("json").value,/999999|999998|BADCLASS/);
+});
+
+test("explicit main/room scope labels and context binding separate numeric and original JSON",async()=>{
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",window_contexts:{
+    main:{state:"not_found",x11:{window_id:999},win32:{hwnd:999}},
+    room:{state:"verified",x11:{window_id:101,pid:12,rect:[0,0,380,640]},
+      win32:{hwnd:201,pid:301,rect:[0,0,380,640],foreground:true}}
+  }}));
+  f.session("token");await f.el("button").fire("click");
+  assert.equal(f.el("json").value,"");
+  assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
+  f.scope("room");await f.el("button").fire("click");
+  const value=JSON.parse(f.el("json").value);
+  assert.equal(value.context_binding.scope,"room");
+  assert.equal(value.window_contexts.main.x11,null);
+  assert.equal(value.window_contexts.main.win32,null);
+  assert.equal(value.window_contexts.room.win32.hwnd,201);
+  assert.match(f.el("title").textContent,/열린 대화창/);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=main","/v1/desktop/chat-send/accessibility/names?scope=room"]);
 });

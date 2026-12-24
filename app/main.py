@@ -1061,16 +1061,19 @@ _uia_diagnostics=AccessibilityDiagnostics()
 
 
 @app.post("/v1/desktop/chat-send/accessibility/names")
-def inspect_accessibility_names(image: bool = False, authorization: str | None = Header(default=None)) -> Response:
+def inspect_accessibility_names(image: bool = False, scope: Literal["main","room"] | None = None, authorization: str | None = Header(default=None)) -> Response:
     """Read-only snapshot; main-only action references, never input values."""
     def authorize():
         authorize_viewer_session(authorization)
 
     try:
         authorize()
-        data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True)
+        data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,scope=scope)
         keys=("bounds","total","rows","name_scope","names")
         result={key:data[key] for key in keys}
+        for key in ("window_identity","context_binding","window_contexts"):
+            if key in data:
+                result[key]=data[key]
         if data["name_scope"]=="verified_chat_room":
             for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
                         "window_identity","room_edit_hits"):
@@ -1088,7 +1091,8 @@ def inspect_accessibility_names(image: bool = False, authorization: str | None =
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
     except (DesktopError,ValueError,OSError) as exc:
         fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed",
-               "search_client_changed","accessibility_room_scope_unverified"}
+               "search_client_changed","accessibility_room_scope_unverified","accessibility_main_not_active",
+               "accessibility_room_not_active","accessibility_main_context_unverified","accessibility_context_binding_unverified"}
         code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
         # These are fixed receipts. Never log the exception payload, native
         # stdout, Name strings, credentials, screenshot or bearer token.

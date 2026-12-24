@@ -323,7 +323,7 @@ def _resize_for_restore(target, guard, measure, wait, baseline):
 
 def _native_window(target, action):
     return _run("wine", "/opt/kakao/kakao-accessibility.exe",
-                "window_" + action, target.title, timeout=3).strip()
+                "window_" + action, target.title, timeout=3,expected_xid=target.xid).strip()
 
 
 def _native_zoomed(target):

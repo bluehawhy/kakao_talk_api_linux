@@ -193,7 +193,7 @@ class HybridSelf:
         shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
         g1=_geometry(shell)
         before=control.screenshot_png()
-        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16))
+        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",focus.title,timeout=16,expected_xid=focus.window))
         rect=data["bounds"]
         if self._focus(session)!=focus or _geometry(shell)!=g1 or any(abs(a-b)>16 for a,b in zip(rect,g1)):
             raise DesktopError("self_window_unverified")

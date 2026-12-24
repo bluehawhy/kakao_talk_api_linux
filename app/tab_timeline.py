@@ -9,7 +9,7 @@ import time
 from PIL import ImageChops
 
 from app.accessibility_overlay import _crop, align_snapshot
-from app.desktop_control import DesktopCommandError, DesktopError, _run
+from app.desktop_control import DesktopCommandError, DesktopError, _run, native_context_env
 from app.wine_list_previews import _ocr, _text
 
 NSEC=1_000_000_000
@@ -73,10 +73,11 @@ def _native_command(target):
     return NATIVE_COMMAND
 
 
-def baseline(guard,geometry,*,target="chats"):
+def baseline(guard,geometry,*,target="chats",expected_xid=None):
     guard()
     try:
-        receipt=_decode_native(_run(*_native_command(target),timeout=1.7),geometry,target)
+        options={} if expected_xid is None else {"expected_xid":expected_xid}
+        receipt=_decode_native(_run(*_native_command(target),timeout=1.7,**options),geometry,target)
     except DesktopCommandError as exc:
         receipt={"state":_command_failure(exc)},None
     guard()
@@ -90,9 +91,10 @@ class _NativeLane:
     checks. The child has no input action; we never wait on a desktop lock
     from a second Python thread or signal a shared wineserver.
     """
-    def __init__(self,geometry,identity,origin,deadline,guard,clock,target="chats"):
+    def __init__(self,geometry,identity,origin,deadline,guard,clock,target="chats",expected_xid=None):
         self.geometry=geometry
         self.target=target
+        self.expected_xid=expected_xid
         self.identity=identity
         self.origin=origin
         self.deadline=deadline
@@ -158,8 +160,9 @@ class _NativeLane:
         self.attempts+=1
         proc=None
         try:
+            options={} if self.expected_xid is None else {"env":native_context_env(self.expected_xid)}
             proc=subprocess.Popen(_native_command(self.target),stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,**options)
             self.process=proc
             # Even if an unrelated descendant held a copy of stdout open,
             # reading the finished helper's bounded receipt cannot block.
@@ -231,10 +234,10 @@ def rendered_baseline(reference):
 
 def observe(control,guard,geometry,bounds,reference,initial_view,native_baseline,
             dispatch_ns,returned_ns,request_ns,*,clock=time.monotonic_ns,sleep=time.sleep,
-            target="chats",transport="x11_click"):
+            target="chats",transport="x11_click",expected_xid=None):
     deadline=min(returned_ns+WINDOW_NS,request_ns+21*NSEC)
     native_before,identity=native_baseline
-    native=_NativeLane(geometry,identity,dispatch_ns,deadline,guard,clock,target)
+    native=_NativeLane(geometry,identity,dispatch_ns,deadline,guard,clock,target,expected_xid)
     timing=("x11_command_return_ms" if transport=="x11_click" else "native_key_ack_to_receipt_ms")
     trace={"dispatch_monotonic_ns":dispatch_ns,timing:_ms(returned_ns-dispatch_ns),
            "native_baseline":native_before,"rendered_heading_baseline":initial_view,"samples":[]}

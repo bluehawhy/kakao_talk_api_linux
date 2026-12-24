@@ -185,7 +185,7 @@ def release_matching_clip(xid, point, guard, *, room_title=None):
     spec=f"{xid},{overlay},{point[0]},{point[1]}"
     evidence=f"clip_ids {xid} {overlay}"
     def native(mode):
-        raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode+scope,target,spec,timeout=4)
+        raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode+scope,target,spec,timeout=4,expected_xid=xid)
         lines=raw.decode("ascii",errors="replace").strip().splitlines()
         if (len(lines)!=2 or not re.fullmatch(r"clip_ids [0-9]+ [0-9]+",lines[0]) or
                 lines[1] not in {"not_wine_clip","clip_state_unverified","clip_state_verified",
@@ -286,7 +286,7 @@ def inspect(xid,point,spec,guard):
         raise DesktopError("ownership_probe_point_unverified")
     guard()
     win32=parse_win32(_run("wine","/opt/kakao/kakao-accessibility.exe","probe_reviewed_owner",
-                           "채팅",spec,timeout=8),point)
+                           "채팅",spec,timeout=8,expected_xid=xid),point)
     guard()
     metadata=[]
     target=x11_window(xid)

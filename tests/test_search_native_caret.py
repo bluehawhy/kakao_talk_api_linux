@@ -121,7 +121,7 @@ class NativeCaretTests(TestCase):
                  patch.object(h,"_run",return_value=evidence) as native:
                 self.assertEqual(room._native_read_search_value(shell,data,owned,"합성 이름🩷",Mock()),expected)
                 native.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","read_search_value",
-                                               "합성 이름🩷","122,83,1166,102",timeout=5)
+                                               "합성 이름🩷","122,83,1166,102",timeout=5,expected_xid=shell.id)
         room.desktop.press.assert_not_called()
 
     def test_readback_after_resize_does_not_repeat_an_attempted_copy(self):
@@ -195,7 +195,7 @@ class NativeCaretTests(TestCase):
              patch.object(h,"temporary_clipboard") as clipboard,patch.object(h.time,"sleep"):
             self.assertEqual(room._prepare_search_once(shell,name,authorize=Mock()),(shell,exact,True))
         command.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","replace_search_query",
-                                        name,"162,103,1206,122",timeout=9)
+                                        name,"162,103,1206,122",timeout=9,expected_xid=shell.id)
         room.desktop.press.assert_not_called()
         room.native.shortcut.assert_not_called()
         clipboard.assert_not_called()

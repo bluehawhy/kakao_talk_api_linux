@@ -103,9 +103,31 @@ def desktop_transaction(timeout: float = 15.0) -> Iterator[None]:
             _THREAD_LOCK.release()
 
 
-def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> bytes:
+def native_context_env(xid: int, *, main_xid: int | None = None) -> dict[str, str]:
+    """Private server-selected Wine scope; never accept a browser HWND/XID."""
+    if type(xid) is not int or not 0 < xid <= 0xffffffff:
+        raise DesktopError("native_window_context_unverified")
+    if main_xid is not None and (type(main_xid) is not int or not 0 < main_xid <= 0xffffffff):
+        raise DesktopError("native_window_context_unverified")
+    env = os.environ.copy()
+    env["KAKAO_EXPECTED_XID"] = str(xid)
+    env.pop("KAKAO_MAIN_CONTEXT_XID", None)
+    if main_xid is not None:
+        env["KAKAO_MAIN_CONTEXT_XID"] = str(main_xid)
+    return env
+
+
+def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0,
+         expected_xid: int | None = None, main_xid: int | None = None) -> bytes:
     """Do not log arguments, output, clipboard content, or screenshots."""
     operation = " ".join(args[:2])
+    options = {}
+    if expected_xid is not None:
+        if args[:2] != ("wine", "/opt/kakao/kakao-accessibility.exe"):
+            raise DesktopError("native_window_context_unverified")
+        options["env"] = native_context_env(expected_xid, main_xid=main_xid)
+    elif main_xid is not None:
+        raise DesktopError("native_window_context_unverified")
     try:
         result = subprocess.run(
             args,
@@ -117,6 +139,7 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0) -> 
             stderr=subprocess.DEVNULL,
             timeout=timeout,
             check=False,
+            **options,
         )
     except subprocess.TimeoutExpired as exc:
         raise DesktopCommandError(f"{operation} timed out after {timeout:.1f}s", kind="timeout") from exc

@@ -14,7 +14,7 @@ import re
 
 from PIL import Image, ImageChops, ImageDraw
 
-from app.auto_self_room import _geometry
+from app.auto_self_room import _geometry, _main_shell
 from app.closed_room_target import NativeSearch, Shell, shell_identity
 from app.internal_draft import current_focus
 from app.internal_room_target import assert_unique_room
@@ -133,8 +133,8 @@ def _diagnostic_ref(ref, *, pid=None, hwnd=None):
         raise ValueError("invalid room window reference")
 
 
-def _room_identity_evidence(data):
-    identity=data.get("room_win32_identity")
+def _win32_identity_evidence(data, key):
+    identity=data.get(key)
     fields={"active","root","root_owner","uia_root"}
     if not isinstance(identity,dict) or set(identity)!=fields:
         raise ValueError("invalid room Win32 identity")
@@ -151,6 +151,40 @@ def _room_identity_evidence(data):
             type(uia["pid_state"]) is not str or uia["pid_state"] not in PROVIDER_PID_STATES):
         raise ValueError("invalid room UIA root")
     _diagnostic_ref(uia["native_window"],pid=pid,hwnd=hwnd)
+    return identity
+
+
+def _context_binding_evidence(data, *, room):
+    key="room_win32_identity" if room else "main_win32_identity"
+    identity=_win32_identity_evidence(data,key)
+    binding=data.get("context_binding")
+    if (not isinstance(binding,dict) or set(binding)!={"scope","x11_window","hwnd","win32_pid","foreground"} or
+            binding["scope"]!=("room" if room else "main") or binding["foreground"] is not True or
+            type(binding["x11_window"]) is not int or not 0<binding["x11_window"]<=0xffffffff or
+            type(binding["hwnd"]) is not int or binding["hwnd"]!=identity["active"]["hwnd"] or
+            type(binding["win32_pid"]) is not int or binding["win32_pid"]!=identity["active"]["pid"] or
+            identity["root"]["state"]!="same_process" or not identity["root"]["is_active"]):
+        raise ValueError("invalid window context binding")
+    candidate=data.get("companion_main")
+    if candidate is not None:
+        if (not room or not isinstance(candidate,dict) or
+                set(candidate)!={"x11_window","hwnd","pid","rect","foreground"} or
+                type(candidate["x11_window"]) is not int or not 0<candidate["x11_window"]<=0xffffffff or
+                candidate["x11_window"]==binding["x11_window"] or
+                type(candidate["hwnd"]) is not int or not 0<candidate["hwnd"]<=9007199254740991 or
+                candidate["hwnd"]==binding["hwnd"] or type(candidate["pid"]) is not int or
+                not 0<candidate["pid"]<=0xffffffff or candidate["foreground"] is not False or
+                not isinstance(candidate["rect"],list) or len(candidate["rect"])!=4 or
+                any(type(v) is not int for v in candidate["rect"]) or
+                not (-32768<=candidate["rect"][0]<=32768 and -32768<=candidate["rect"][1]<=32768 and
+                     1<=candidate["rect"][2]<=16384 and 1<=candidate["rect"][3]<=16384)):
+            raise ValueError("invalid companion main context")
+    return binding
+
+
+def _room_identity_evidence(data):
+    identity=_win32_identity_evidence(data,"room_win32_identity")
+    pid,hwnd=identity["active"]["pid"],identity["active"]["hwnd"]
     rows={r[0]:r for r in data["rows"] if r[5]==50004}
     hits=data.get("room_edit_hits")
     if not isinstance(hits,list) or len(hits)!=len(rows):
@@ -206,7 +240,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
     if include_names and not result_titles:
-        optional.update(("names","name_scope","actionable"))
+        optional.update(("names","name_scope","actionable","context_binding"))
+        optional.add("companion_main" if room else "main_win32_identity")
         if room:
             optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
     if result_titles and not room:
@@ -253,6 +288,10 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
+    if "context_binding" in data:
+        _context_binding_evidence(data,room=room)
+    elif "main_win32_identity" in data or "companion_main" in data:
+        raise ValueError("missing window context binding")
     if include_names and room:
         if data["name_scope"]!="verified_chat_room" or data.get("actionable",[])!=[]:
             raise ValueError("invalid UIA room scope")
@@ -605,8 +644,11 @@ def room_edit_diagnostics(data):
 
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
-            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False):
+            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None):
     control = control or DesktopControl()
+    if scope not in (None,"main","room") or (scope is not None and
+            (not include_names or not native_context or tab_target is not None)):
+        raise ValueError("invalid window scope")
     if tab_target is not None and (not include_names or not native_context or
                                    type(tab_target) is not int or not 1<=tab_target<=256):
         raise ValueError("invalid tab frame request")
@@ -620,20 +662,50 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         authorize()
         xid = int(_run("xdotool", "getactivewindow", timeout=1))
         focus=None
-        try:
-            shell = shell_identity(xid, focused=True)
-        except DesktopError:
-            if not allow_current_room:
-                raise
+        companion=None
+        if scope=="room":
+            # Explicit room selection never attempts the main probe first.
             try:
                 focus=current_focus()
                 if focus.window!=xid:
-                    raise DesktopError("accessibility_room_scope_unverified")
+                    raise DesktopError("accessibility_room_not_active")
                 assert_unique_room(focus.title,focus)
                 geo=control.window_geometry(focus.window)
                 shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
             except (DesktopError,ValueError,OSError,KeyError):
-                raise DesktopError("accessibility_room_scope_unverified") from None
+                raise DesktopError("accessibility_room_not_active") from None
+        else:
+            try:
+                shell = shell_identity(xid, focused=True)
+            except DesktopError:
+                if scope=="main":
+                    raise DesktopError("accessibility_main_not_active") from None
+                if not allow_current_room:
+                    raise
+                try:
+                    focus=current_focus()
+                    if focus.window!=xid:
+                        raise DesktopError("accessibility_room_scope_unverified")
+                    assert_unique_room(focus.title,focus)
+                    geo=control.window_geometry(focus.window)
+                    shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
+                except (DesktopError,ValueError,OSError,KeyError):
+                    raise DesktopError("accessibility_room_scope_unverified") from None
+        if scope=="main":
+            try:
+                if _main_shell(adaptive=True)!=shell:
+                    raise DesktopError("accessibility_main_context_unverified")
+            except (DesktopError,ValueError,OSError):
+                raise DesktopError("accessibility_main_context_unverified") from None
+        elif scope=="room":
+            # Resolve the main independently, including when it is behind the
+            # room. No activation, screenshot or tree is taken of that target.
+            try:
+                other=_main_shell(adaptive=True)
+                if other.id!=focus.window:
+                    companion=(other,_geometry(other))
+            except (DesktopError,ValueError,OSError):
+                pass
 
         def unchanged():
             if focus is None:
@@ -659,8 +731,15 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
                 raise ValueError("invalid result title probe")
             args=("inspect_result_titles",target_name,result_title_key)
-        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),
+        binding_options={"expected_xid":xid}
+        if companion is not None:
+            binding_options["main_xid"]=companion[0].id
+        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
                    result_titles=result_title_key is not None,include_names=include_names,room=focus is not None)
+        binding=data.get("context_binding")
+        if ((scope is not None and binding is None) or
+                (binding is not None and binding["x11_window"]!=xid)):
+            raise DesktopError("accessibility_context_binding_unverified")
         g2 = _geometry(shell)
         if not unchanged() or g1 != g2:
             raise DesktopError("accessibility_window_changed")
@@ -681,6 +760,37 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if neighbour:
             print("KAKAO_UIA_NUMBER_FRAME sibling_rail_redraw_verified",flush=True)
         authorize()
+        if binding is not None:
+            selected_key="room_win32_identity" if focus is not None else "main_win32_identity"
+            identity=data[selected_key]
+            selected={"state":"verified","x11":{"window_id":xid,"pid":shell.pid,"rect":list(g1)},
+                      "win32":{"hwnd":binding["hwnd"],"pid":binding["win32_pid"],
+                               "rect":identity["active"]["rect"],"foreground":True}}
+            scopes={"main":{"state":"unverified","x11":None,"win32":None},
+                    "room":{"state":"unverified","x11":None,"win32":None}}
+            scopes[binding["scope"]]=selected
+            native_main=data.pop("companion_main",None)
+            if focus is not None and companion is not None and native_main is not None:
+                other,other_geo=companion
+                # Require both independent namespaces to retain their exact
+                # identities. Win32 and Linux PIDs are intentionally NOT equal.
+                try:
+                    win_rect=native_main["rect"]
+                    # Overlay still aligns each window independently. No
+                    # shared scaling, clipping or foreground-hit assumptions.
+                    agree=max(abs(a-b) for a,b in zip(win_rect,other_geo))<=48
+                    if (native_main["x11_window"]==other.id and agree and
+                            _main_shell(adaptive=True)==other and _geometry(other)==other_geo and
+                            unchanged() and _geometry(shell)==g1):
+                        scopes["main"]={"state":"verified",
+                            "x11":{"window_id":other.id,"pid":other.pid,"rect":list(other_geo)},
+                            "win32":{k:native_main[k] for k in ("hwnd","pid","rect","foreground")}}
+                except (DesktopError,ValueError,OSError):
+                    pass
+            data["window_contexts"]=scopes
+            print("KAKAO_UIA_CONTEXT",{"binding":binding,"windows":scopes},flush=True)
+            if focus is None:
+                data["window_identity"]={"x11":selected["x11"],"win32":data.pop("main_win32_identity")}
         if focus is not None:
             data["room_edit_diagnostics"]=room_edit_diagnostics(data)
             data.pop("room_edit_meta")

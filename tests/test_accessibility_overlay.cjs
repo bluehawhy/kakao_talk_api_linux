@@ -2,6 +2,10 @@ const test=require("node:test"), assert=require("node:assert/strict"),fs=require
 const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
 const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('const el = id => document.getElementById("uia-inspect-"'));
 const identityScript=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes("const uiaRoomIdentity="));
+const withBinding=data=>data?.name_scope&&data.context_binding===undefined?{...data,context_binding:{
+  scope:data.name_scope==="verified_chat_room"?"room":"main",foreground:true,
+  x11_window:data.window_identity?.x11?.window_id||101,
+  hwnd:data.window_identity?.win32?.active?.hwnd||201,win32_pid:data.window_identity?.win32?.active?.pid||301}}:data;
 class Node {
   constructor(){this.children=[];this.events={};this.attrs={};this.style={setProperty:(key,value)=>this.style[key]=value};this.scrolls=0}
   addEventListener(n,f){this.events[n]=f}
@@ -19,10 +23,10 @@ function fixture(api){
   const world={window:new Node(),screenRefreshButton:new Node(),ocrNotice:new Node(),token:"",atob,Uint8Array,Blob,
     document:{getElementById:get,createElement:()=>new Node(),createElementNS:()=>new Node()},
     URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL:x=>revoked.push(x)},
-    api:async (path,options)=>{requests.push(path);return api(path,options)},expireSession:()=>{}};
+    api:async (path,options)=>{requests.push(path);const data=await api(path,options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{}};
   world.window.matchMedia=()=>({matches:true});
   vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {world,requests,revoked,el:n=>get("uia-inspect-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {world,requests,revoked,el:n=>get("uia-inspect-"+n),scope:v=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire("change")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const example={total:2,bounds:[0,0,400,640],png:"AA==",name_scope:"signed_in_main",names:[
   {id:1,status:"read",source:"uia_current_name",name:"채팅"},
@@ -38,7 +42,7 @@ test("maps actual image coordinates, toggles rows and highlights without clickin
     return {...example,visual_ticket:"ignored",self_open_ticket:"ignored"};
   }); f.session("short");
   await f.el("button").fire("click");
-  assert.equal(f.requests[0],"/v1/desktop/chat-send/accessibility/names?image=true");
+  assert.equal(f.requests[0],"/v1/desktop/chat-send/accessibility/names?image=true&scope=main");
   assert.equal(f.el("svg").attrs.viewBox,"0 0 400 640");
   assert.equal(f.el("rows").children.length,2);
   assert.equal(f.el("rows").children[0].children[4].textContent,"“채팅” · UIA CurrentName");
@@ -69,7 +73,7 @@ test("old verification controls still require the separate legacy comparison req
   await f.el("button").fire("click");
   assert.equal(f.el("open").hidden,true);
   await f.el("mode").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true","/v1/desktop/screenshot?accessibility_overlay=true"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=main","/v1/desktop/screenshot?accessibility_overlay=true"]);
   assert.equal(f.el("open").hidden,false);
   assert.equal(f.el("rows").children[0].children[4].textContent,"원문 미조회");
 });
@@ -89,7 +93,7 @@ test("unverified native main view shows a geometry map and offers only an explic
   assert.equal(f.el("preview-button").hidden,false);
   assert.equal(f.requests.length,1);
   await f.el("preview-button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true","/v1/desktop/screenshot?accessibility_overlay=true"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=main","/v1/desktop/screenshot?accessibility_overlay=true"]);
   assert.equal(f.el("svg").attrs.viewBox,"0 0 1280 800");
   assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
   assert.equal(f.el("image").hidden,false);
@@ -131,7 +135,7 @@ const room={bounds:[0,0,380,640],total:2,png:"AA==",name_scope:"verified_chat_ro
     hit_root:true,hit_pid:false,uia_same:false,uia_owned:false,eligible:false}]};
 test("verified current room comparison shows ownership rejection, screenshot, and no legacy actions on mobile",async()=>{
   // 목적/방법: 현재 대화창의 실패 단계 및 개별 소유권 상태만 표시하며, 레거시 조회·클릭을 하지 않는다.
-  const f=fixture(()=>({...room,visual_ticket:"ignored",self_open_ticket:"ignored"}));
+  const f=fixture(()=>({...room,visual_ticket:"ignored",self_open_ticket:"ignored"}));f.scope("room");
   f.session("viewer");await f.el("button").fire("click");
   assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
   assert.equal(f.el("dialog").open,true);
@@ -148,7 +152,7 @@ test("verified current room comparison shows ownership rejection, screenshot, an
   assert.equal(f.el("frame").scrolls,1);assert.equal(f.requests.length,1);
 });
 test("changed verified room frame shows geometry only and explicitly says why",async()=>{
-  const f=fixture(()=>({...room,room_frame_stable:false}));
+  const f=fixture(()=>({...room,room_frame_stable:false}));f.scope("room");
   f.session("viewer");await f.el("button").fire("click");
   // Even a stray PNG cannot be rendered when the server has not proved a stable frame.
   assert.equal(f.el("frame").attrs["data-preview"],"geometry");
@@ -175,7 +179,7 @@ test("read-only current room identity separates X11 XID from Win32 HWND and show
     win32:{active:ref,root:ref,root_owner:absent,uia_root:{role:50032,native_window:ref,pid_state:"same"}}};
   const hit={id:2,center:[150,530],native_window:ref,uia_pid_state:"unavailable",hit:foreign,root:foreign,parent:{state:"unavailable"},
     owner:absent,root_owner:{state:"not_sampled"},hit_root_same:false,hit_pid_same:null,uia_compare:"element_from_point_unavailable"};
-  const f=fixture(()=>({...room,window_identity:wi,room_edit_hits:[hit]}));
+  const f=fixture(()=>({...room,window_identity:wi,room_edit_hits:[hit]}));f.scope("room");
   f.session("viewer");await f.el("button").fire("click");
   assert.equal(f.el("identity").hidden,false);
   assert.match(f.el("identity-text").textContent,/X11 활성 XID 123456 \(0x1E240\).*Linux PID 444/);
@@ -200,8 +204,34 @@ test("read-only current room identity separates X11 XID from Win32 HWND and show
   assert.equal(f.el("identity").hidden,true);assert.equal(f.el("identity-text").textContent,"");
 });
 test("main comparison discards unexpected room identity and hit fields",async()=>{
-  const f=fixture(()=>({...example,window_identity:{x11:{window_id:123},win32:{}},room_edit_hits:[{id:1}]}));
+  const f=fixture(()=>({...example,room_edit_hits:[{id:1}]}));
   f.session("viewer");await f.el("button").fire("click");
-  assert.equal(f.el("identity").hidden,true);assert.equal(f.el("identity-text").textContent,"");
+  assert.match(f.el("identity-text").textContent,/조회 범위: 카카오톡 메인 창/);
   assert.equal(f.el("hit-detail").hidden,true);
+});
+
+test("scope switch cancels pending main comparison and never falls back on room activation failure",async()=>{
+  let finish;const f=fixture(path=>path.includes("scope=main")?new Promise(r=>finish=r):
+    Promise.reject(Object.assign(Error(),{code:"accessibility_room_not_active"})));
+  f.session("viewer");const pending=f.el("button").fire("click");
+  f.scope("room");finish(example);await pending;
+  assert.notEqual(f.el("dialog").open,true);
+  await f.el("button").fire("click");
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=main","/v1/desktop/chat-send/accessibility/names?image=true&scope=room"]);
+  assert.match(f.el("status").textContent,/열린 대화창.*활성화되지 않았어요/);
+  assert.notEqual(f.el("dialog").open,true);
+});
+test("comparison rejects missing or contradictory requested context binding before showing pixels or rows",async()=>{
+  for(const data of [
+    {...example,context_binding:null},
+    {...example,context_binding:{scope:"room",foreground:true,x11_window:1,hwnd:2,win32_pid:3}},
+    {...example,context_binding:{scope:"main",foreground:false,x11_window:1,hwnd:2,win32_pid:3}},
+    {...example,context_binding:{scope:"main",foreground:true,x11_window:1,hwnd:2,win32_pid:3},
+      window_identity:{x11:{window_id:4},win32:{active:{state:"same_process",is_active:true,hwnd:2,pid:3}}}},
+  ]){
+    const f=fixture(()=>data);f.session("viewer");await f.el("button").fire("click");
+    assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
+    assert.notEqual(f.el("dialog").open,true);assert.equal(f.el("image").src,undefined);
+    assert.equal(f.requests.length,1);
+  }
 });

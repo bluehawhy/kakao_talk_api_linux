@@ -53,7 +53,7 @@ class HybridRoomTests(unittest.TestCase):
                     else:
                         r._invoke_reviewed_result(shell,data,target,Mock())
                     run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
-                        "direct_reviewed_open","채팅","510,202,320,60,50007",timeout=8)
+                        "direct_reviewed_open","채팅","510,202,320,60,50007",timeout=8,expected_xid=shell.id)
                     pointer.assert_not_called()
                     r.desktop.click.assert_not_called()
                     r.desktop.press.assert_not_called()
@@ -1213,7 +1213,7 @@ class HybridRoomTests(unittest.TestCase):
              patch.object(h,"_run",return_value=b"focused_exact_uia\n") as bridge:
             self.assertEqual(room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True),"uia_focus")
             bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
-                "focus_room_composer","합성방","122,519,443,609",timeout=8)
+                "focus_room_composer","합성방","122,519,443,609",timeout=8,expected_xid=focus.window)
         control.click.assert_not_called()
         control.press.assert_not_called()
 

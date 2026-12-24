@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import select
 import subprocess
+
+from app.desktop_control import native_context_env
 import time
 
 
@@ -35,7 +37,7 @@ def _line(pipe,deadline,clock):
     return "invalid_receipt"
 
 
-def press(target,geometry,approve,deadline,*,expected_rect=None,clock=time.monotonic_ns):
+def press(target,geometry,approve,deadline,*,expected_rect=None,expected_xid=None,clock=time.monotonic_ns):
     """Native helper must acknowledge no action until our single ACK.
 
     An uncertain ACK is an attempted key. The caller never tries another
@@ -52,8 +54,9 @@ def press(target,geometry,approve,deadline,*,expected_rect=None,clock=time.monot
     try:
         if clock()>=deadline:
             return "timeout",None,clock()
+        options={} if expected_xid is None else {"env":native_context_env(expected_xid)}
         proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                              bufsize=0)
+                              bufsize=0,**options)
         ready=_line(proc.stdout,deadline,clock)
         if ready!="ready":
             result=ready if ready in _PREKEY|{"timeout","unavailable","invalid_receipt"} else "invalid_receipt"

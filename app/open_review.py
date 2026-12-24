@@ -299,7 +299,7 @@ class OpenReview:
             ox,oy,_,_=data["bounds"]
             l,t,r,b=_rect(edit)
             coords=",".join(map(str,(ox+l,oy+t,ox+r,oy+b)))
-            native=keyboard_focus.native_sample(coords,require_verified_edit=True)
+            native=keyboard_focus.native_sample(coords,require_verified_edit=True,expected_xid=shell.id)
             raw=keyboard_focus.raw_x11_focus(shell.id)
             current=(native["root"],native["pid"],native["focus"],raw)
             h._guard_shell(shell,data)

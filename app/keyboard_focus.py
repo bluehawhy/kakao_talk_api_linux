@@ -30,9 +30,10 @@ def raw_x11_focus(expected):
     raise DesktopError("x11_keyboard_focus_unverified")
 
 
-def native_sample(rect,*,require_verified_edit=False):
+def native_sample(rect,*,require_verified_edit=False,expected_xid=None):
     mode="staged_public_search_edit_probe" if require_verified_edit else "staged_search_focus_probe"
-    raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,"가",rect,timeout=5)
+    options={} if expected_xid is None else {"expected_xid":expected_xid}
+    raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,"가",rect,timeout=5,**options)
     if len(raw)>4096:
         raise ValueError("invalid keyboard sample")
     data=json.loads(raw)

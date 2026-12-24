@@ -45,6 +45,33 @@ static bool owner(HWND hwnd, DWORD &pid, const wchar_t *expected) {
     return base && (!_wcsicmp(base+1,L"KakaoTalkUI.exe") || !_wcsicmp(base+1,L"KakaoTalk.exe"));
 }
 
+// This Wine property is the precise X11 whole-window ID (not the HWND or
+// Windows PID). A server-provided XID is checked locally; no public HWND
+// selector is accepted. An unavailable or contradictory binding fails closed.
+static unsigned long long whole_window_xid(HWND hwnd) {
+    return static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(
+        GetPropW(hwnd,L"__wine_x11_whole_window")));
+}
+static bool context_xid(const wchar_t *name,unsigned long long &value) {
+    wchar_t buf[16]{};
+    const DWORD size=GetEnvironmentVariableW(name,buf,ARRAYSIZE(buf));
+    if(!size) { value=0; return GetLastError()==ERROR_ENVVAR_NOT_FOUND; }
+    if(size>=ARRAYSIZE(buf) || size>10 || wcsspn(buf,L"0123456789")!=size) return false;
+    value=wcstoull(buf,nullptr,10);
+    return value>0 && value<=0xffffffffULL;
+}
+static bool reserved_room_title(const wchar_t *title) {
+    if(!title || !*title) return true;
+    if(!_wcsicmp(title,L"KakaoTalk") || !wcscmp(title,L"카카오톡")) return true;
+    wchar_t lower[128]{};
+    if(wcslen(title)>=ARRAYSIZE(lower)) return true;
+    wcscpy(lower,title);
+    CharLowerBuffW(lower,static_cast<DWORD>(wcslen(lower)));
+    for(const auto *part:{L"setup",L"installer",L"login",L"설치",L"로그인"})
+        if(wcsstr(lower,part)) return true;
+    return false;
+}
+
 struct Client {
     HWND hwnd;
     DWORD pid=0;
@@ -52,11 +79,17 @@ struct Client {
     RECT bounds{};
     Ptr<IUIAutomation> uia;
     Ptr<IUIAutomationElement> root;
+    unsigned long long expected_xid=0;
+    unsigned long long main_context_xid=0;
 
+    bool bound() const {
+        return !expected_xid || (GetAncestor(hwnd,GA_ROOT)==hwnd &&
+                                  whole_window_xid(hwnd)==expected_xid);
+    }
     bool guard() const {
         DWORD current=0; RECT now{};
         return GetForegroundWindow()==hwnd && owner(hwnd,current,title) &&
-            current==pid && GetWindowRect(hwnd,&now) && EqualRect(&now,&bounds);
+            current==pid && bound() && GetWindowRect(hwnd,&now) && EqualRect(&now,&bounds);
     }
     bool owns(IUIAutomationElement *e) const {
         if(!e || !guard()) return false;
@@ -1765,6 +1798,36 @@ static void write_room_win32_identity(const RoomWin32Identity &d) {
     std::printf(",\"pid_state\":\"%s\"}}",d.uia_root_pid);
 }
 
+
+struct ContextMainScan {
+    unsigned long long xid;
+    HWND result=nullptr;
+    DWORD pid=0;
+    unsigned matches=0;
+};
+static BOOL CALLBACK find_context_main(HWND win,LPARAM arg) {
+    auto &scan=*reinterpret_cast<ContextMainScan *>(arg);
+    if(whole_window_xid(win)!=scan.xid || GetAncestor(win,GA_ROOT)!=win) return TRUE;
+    DWORD pid=0;
+    if(!owner(win,pid,nullptr)) return TRUE;
+    ++scan.matches; scan.result=win; scan.pid=pid;
+    return TRUE;
+}
+static void write_context_main(const Client &c) {
+    ContextMainScan scan{c.main_context_xid};
+    if(scan.xid) EnumWindows(find_context_main,reinterpret_cast<LPARAM>(&scan));
+    RECT r{}; DWORD pid=0;
+    if(scan.matches!=1 || !scan.result || !owner(scan.result,pid,nullptr) || pid!=scan.pid ||
+       whole_window_xid(scan.result)!=scan.xid || GetAncestor(scan.result,GA_ROOT)!=scan.result ||
+       !GetWindowRect(scan.result,&r) || r.right<=r.left || r.bottom<=r.top) {
+        std::printf("null"); return;
+    }
+    std::printf("{\"x11_window\":%llu,\"hwnd\":%llu,\"pid\":%lu,\"rect\":[%ld,%ld,%ld,%ld],\"foreground\":%s}",
+        scan.xid,static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(scan.result)),
+        static_cast<unsigned long>(pid),r.left,r.top,r.right-r.left,r.bottom-r.top,
+        GetForegroundWindow()==scan.result?"true":"false");
+}
+
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
                    bool include_names=false) {
@@ -2075,6 +2138,21 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         std::printf("]");
     }
     std::printf("]");
+    if(include_names && c.expected_xid) {
+        const auto identity=room_win32_identity(c);
+        if(!c.guard() || !identity.active.hwnd || !identity.active.rect_valid ||
+           !EqualRect(&identity.active.rect,&c.bounds)) return 32;
+        std::printf(",\"context_binding\":{\"scope\":\"%s\",\"x11_window\":%llu,\"hwnd\":%llu,\"win32_pid\":%lu,\"foreground\":true}",
+                    room?"room":"main",c.expected_xid,identity.active.hwnd,static_cast<unsigned long>(c.pid));
+        if(!room) {
+            std::printf(",\"main_win32_identity\":");
+            write_room_win32_identity(identity);
+        } else {
+            std::printf(",\"companion_main\":");
+            write_context_main(c);
+        }
+        if(!c.guard()) return 32;
+    }
     if(room_names) {
         // Inspect the native Edit geometry only. In contrast to the real
         // composer's fallback, this never reads input text or alters focus.
@@ -4351,7 +4429,7 @@ static int native_window_action(const Client &c,const wchar_t *mode) {
         for(int i=0;i<14;i++) {
             Sleep(75);
             DWORD pid=0;
-            if(GetForegroundWindow()!=c.hwnd || !owner(c.hwnd,pid,c.title) || pid!=c.pid) return 32;
+            if(GetForegroundWindow()!=c.hwnd || !c.bound() || !owner(c.hwnd,pid,c.title) || pid!=c.pid) return 32;
             if(IsZoomed(c.hwnd)) {
                 puts("maximized");
                 return 0;
@@ -4373,7 +4451,7 @@ static int native_window_action(const Client &c,const wchar_t *mode) {
         for(int i=0;i<14;i++) {
             Sleep(75);
             DWORD pid=0; RECT after{};
-            if(GetForegroundWindow()!=c.hwnd || !owner(c.hwnd,pid,c.title) ||
+            if(GetForegroundWindow()!=c.hwnd || !c.bound() || !owner(c.hwnd,pid,c.title) ||
                pid!=c.pid || !GetWindowRect(c.hwnd,&after)) return 32;
             if(!IsZoomed(c.hwnd) && ((before.right-before.left)-(after.right-after.left)>=16 ||
                                      (before.bottom-before.top)-(after.bottom-after.top)>=16)) {
@@ -4445,14 +4523,17 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
-       ((clip_room || room_names_mode) && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
+       ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
-    if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds)) return 32;
+    if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
+       !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
+       (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
+    if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);
     // X11 clip ownership is Win32 evidence, independent of UIA support.
     if(clip_mode) return verify_clip(c,argv[3],!wcsncmp(mode,L"release_",8));
