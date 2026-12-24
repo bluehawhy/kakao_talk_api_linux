@@ -27,7 +27,10 @@ class NativeRoomStructureTests(unittest.TestCase):
     def test_dispatch_requires_exact_xid_and_title(self):
         self.assertIn('if(!wcscmp(mode,L"probe_room_structure")) return probe_room_structure(c);',SOURCE)
         self.assertIn('room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;',SOURCE)
-        self.assertIn('((room_structure_mode || room_bubbles_mode',SOURCE)
+        gate=SOURCE.split('if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid)',1)[1].split("&& !c.expected_xid)",1)[0]
+        for mode in ('room_structure_mode','room_bubbles_mode','main_diag_mode',
+                     '!wcscmp(mode,L"read_visible_bubbles_readonly")'):
+            self.assertIn(mode,gate)
         self.assertIn('(composer||native_window||clip_room)?argv[2]:nullptr',SOURCE)
 
 if __name__=="__main__":

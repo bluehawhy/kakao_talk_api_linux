@@ -2222,6 +2222,404 @@ static LONG room_bubble_boundary(const Client &c,IUIAutomationElementArray *cont
     return candidates==1?candidate:fallback;
 }
 
+// Independent provider diagnostics. No raw per-provider values reach logs;
+// legacy production message readers do not call these functions.
+struct BubbleProvider {
+    const char *status="unavailable";
+    HRESULT hr=E_NOTIMPL;
+    int type=VT_EMPTY,length=-1;
+    String data{};
+};
+static constexpr const char *bubble_provider_keys[]={
+    "uia_name_property","uia_current_name","uia_value_property","uia_value_pattern",
+    "legacy_name","legacy_value","uia_text","msaa_name","msaa_value"
+};
+static void provider_bstr(BubbleProvider &p,HRESULT hr,BSTR raw) {
+    p.hr=hr; p.type=raw?VT_BSTR:VT_EMPTY;
+    p.length=raw?static_cast<int>(SysStringLen(raw)):-1;
+    if(hr!=S_OK || !raw) { SysFreeString(raw); return; }
+    p.data=bounded_bubble_text(raw);
+    p.status=!p.data?"rejected":p.length?"read":"empty";
+}
+static void provider_property(BubbleProvider &p,IUIAutomationElement *e,PROPERTYID prop) {
+    VARIANT v; VariantInit(&v);
+    const HRESULT hr=e->GetCurrentPropertyValueEx(prop,TRUE,&v);
+    if(hr==S_OK && V_VT(&v)==VT_BSTR && V_BSTR(&v))
+        provider_bstr(p,hr,SysAllocStringLen(V_BSTR(&v),SysStringLen(V_BSTR(&v))));
+    else {
+        p.hr=hr; p.type=V_VT(&v);
+        // An unsupported property's reserved sentinel is a VT_UNKNOWN
+        // object, not a provider string or a meaningful empty string.
+        if(hr==S_OK && V_VT(&v)!=VT_UNKNOWN && V_VT(&v)!=VT_EMPTY && V_VT(&v)!=VT_NULL)
+            p.status="type_mismatch";
+    }
+    VariantClear(&v);
+}
+static bool diagnostic_history_member(const Client &c,IUIAutomationElement *e,const RECT &r,LONG boundary,bool &edit,bool main=false) {
+    CONTROLTYPEID role=0; RECT now{};
+    if(!scoped_diagnostic_name_member(c,e,r) || explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 ||
+        explicit_bool(e,UIA_IsPasswordPropertyId)!=0 ||
+        FAILED(e->get_CurrentControlType(&role)) ||
+        (role!=UIA_EditControlTypeId && role!=UIA_TextControlTypeId && role!=UIA_HeaderControlTypeId && role!=UIA_HeaderItemControlTypeId) ||
+        FAILED(e->get_CurrentBoundingRectangle(&now)) || !EqualRect(&r,&now) ||
+        r.top<c.bounds.top || r.bottom>boundary || r.right-r.left<8 || r.bottom-r.top<8)
+        return false;
+    edit=role==UIA_EditControlTypeId;
+    if(edit) return !main && r.top>=c.bounds.top+76 && room_readonly_source(e)!=nullptr;
+    // Static Text role is independent of Edit's writable composer. Explicit
+    // contradictory Value/Text/legacy states still veto this narrow read.
+    if(explicit_bool(e,UIA_ValueIsReadOnlyPropertyId)==0) return false;
+    auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    BOOL ro=FALSE;
+    if(value && (value->get_CurrentIsReadOnly(&ro)!=S_OK || !ro)) return false;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && (legacy->get_CurrentState(&state)!=S_OK ||
+        state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_UNAVAILABLE)))
+        return false;
+    return c.guard();
+}
+// Read native IAccessible from the exact root-descendant legacy child.
+// A concrete MSAA owner, role, state and exact accLocation are mandatory;
+// point hit failure is not a veto for this read-only operation.
+static void diagnostic_msaa(const Client &c,IUIAutomationLegacyIAccessiblePattern *legacy,
+                            const RECT &rect,bool edit,BubbleProvider &name,BubbleProvider &value) {
+    if(!legacy) return;
+    name.status=value.status="unsafe";
+    IAccessible *legacy_raw=nullptr;
+    int child_id=0;
+    HRESULT hr=legacy->GetIAccessible(&legacy_raw);
+    Ptr<IAccessible> known(legacy_raw);
+    name.hr=value.hr=hr;
+    if(hr!=S_OK || !known) return;
+    hr=legacy->get_CurrentChildId(&child_id);
+    name.hr=value.hr=hr;
+    if(hr!=S_OK || child_id<0) return;
+    VARIANT child,role,state; VariantInit(&child); VariantInit(&role); VariantInit(&state);
+    V_VT(&child)=VT_I4; V_I4(&child)=child_id;
+    HWND hwnd=nullptr; LONG x=0,y=0,w=0,h=0;
+    const bool same_child=SUCCEEDED(WindowFromAccessibleObject(known.get(),&hwnd)) &&
+        room_owns_hwnd(c,hwnd) &&
+        known->get_accRole(child,&role)==S_OK && V_VT(&role)==VT_I4 &&
+        V_I4(&role)==(edit?ROLE_SYSTEM_TEXT:ROLE_SYSTEM_STATICTEXT) &&
+        known->get_accState(child,&state)==S_OK && V_VT(&state)==VT_I4 &&
+        !(V_I4(&state)&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_UNAVAILABLE)) &&
+        (!edit || (V_I4(&state)&STATE_SYSTEM_READONLY)) &&
+        known->accLocation(&x,&y,&w,&h,child)==S_OK &&
+        x==rect.left && y==rect.top && w==rect.right-rect.left && h==rect.bottom-rect.top && c.guard();
+    if(same_child) {
+        BSTR raw=nullptr; HRESULT status=known->get_accName(child,&raw);
+        name.status="unavailable"; provider_bstr(name,status,raw);
+        raw=nullptr;
+        status=known->get_accValue(child,&raw);
+        value.status="unavailable"; provider_bstr(value,status,raw);
+    }
+    VariantClear(&child); VariantClear(&role); VariantClear(&state);
+}
+
+// A separate, bounded native MSAA client-root inventory supplies a fallback
+// when UIA's Legacy route is missing. Only geometry, role and state are
+// collected until one exact candidate survives a complete traversal.
+struct MsaaHistoryCandidate {
+    Ptr<IAccessible> object;
+    LONG id=0;
+    RECT rect{};
+    bool edit=false;
+};
+struct MsaaHistoryIndex {
+    bool scanned=false,complete=false;
+    int budget=128;
+    HRESULT status=E_NOTIMPL;
+    std::vector<MsaaHistoryCandidate> candidates;
+    bool identify(const Client &c,IAccessible *acc,LONG id,RECT &rect,bool &edit,bool &safe) {
+        VARIANT child,role,state;
+        VariantInit(&child); VariantInit(&role); VariantInit(&state);
+        V_VT(&child)=VT_I4; V_I4(&child)=id;
+        safe=false;
+        const HRESULT role_status=acc->get_accRole(child,&role);
+        bool ok=role_status==S_OK && V_VT(&role)==VT_I4;
+        if(ok && (V_I4(&role)==ROLE_SYSTEM_TEXT || V_I4(&role)==ROLE_SYSTEM_STATICTEXT)) {
+            edit=V_I4(&role)==ROLE_SYSTEM_TEXT;
+            LONG x=0,y=0,w=0,h=0;
+            HWND window=nullptr;
+            ok=acc->accLocation(&x,&y,&w,&h,child)==S_OK &&
+                w>0 && h>0 && x>=-32768 && y>=-32768 &&
+                x<=32768 && y<=32768 && w<=32768 && h<=32768;
+            if(ok) {
+                rect={x,y,x+w,y+h};
+                // Offscreen or protected entries are never read. Their
+                // geometry cannot authorize a transfer from the provider.
+                safe=acc->get_accState(child,&state)==S_OK && V_VT(&state)==VT_I4 &&
+                    !(V_I4(&state)&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_UNAVAILABLE)) &&
+                    (!edit || (V_I4(&state)&STATE_SYSTEM_READONLY)) &&
+                    WindowFromAccessibleObject(acc,&window)==S_OK && room_owns_hwnd(c,window) &&
+                    c.guard();
+            }
+        }
+        VariantClear(&child); VariantClear(&role); VariantClear(&state);
+        return ok;
+    }
+    bool scan(const Client &c,IAccessible *acc,LONG id,int depth) {
+        if(!c.guard() || --budget<0) return false;
+        // A native client tree can include proxies to other windows. Do not
+        // walk a foreign object or a hidden/protected subtree even for metadata.
+        HWND owner_window=nullptr;
+        if(WindowFromAccessibleObject(acc,&owner_window)!=S_OK || !room_owns_hwnd(c,owner_window)) return false;
+        VARIANT child,state; VariantInit(&child); VariantInit(&state);
+        V_VT(&child)=VT_I4; V_I4(&child)=id;
+        const HRESULT state_status=acc->get_accState(child,&state);
+        const bool known_state=state_status==S_OK && V_VT(&state)==VT_I4;
+        const bool protected_subtree=known_state &&
+            (V_I4(&state)&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN));
+        VariantClear(&state); VariantClear(&child);
+        if(!known_state || !c.guard()) return false;
+        if(protected_subtree) return true; // no descendant text from hidden/credential controls
+        RECT rect{}; bool edit=false,safe=false;
+        if(!identify(c,acc,id,rect,edit,safe)) return false;
+        if(safe) {
+            acc->AddRef();
+            candidates.push_back({Ptr<IAccessible>(acc),id,rect,edit});
+        }
+        if(id!=CHILDID_SELF) return true;
+        LONG count=0;
+        if(acc->get_accChildCount(&count)!=S_OK || count<0 || count>budget || count>128 ||
+            (depth>=8 && count>0)) return false;
+        if(count==0) return true;
+        VARIANT children[128]{};
+        for(LONG i=0;i<count;++i) VariantInit(&children[i]);
+        LONG obtained=0;
+        bool ok=AccessibleChildren(acc,0,count,children,&obtained)==S_OK && obtained==count;
+        for(LONG i=0;i<obtained && ok;++i) {
+            auto &child=children[i];
+            if(V_VT(&child)==VT_DISPATCH && V_DISPATCH(&child)) {
+                IAccessible *raw=nullptr;
+                HRESULT hr=V_DISPATCH(&child)->QueryInterface(IID_IAccessible,reinterpret_cast<void **>(&raw));
+                Ptr<IAccessible> descendant(raw);
+                ok=hr==S_OK && descendant && scan(c,descendant.get(),CHILDID_SELF,depth+1);
+            } else if(V_VT(&child)==VT_I4 && V_I4(&child)>0) {
+                ok=scan(c,acc,V_I4(&child),depth+1);
+            } else ok=false;
+        }
+        for(LONG i=0;i<count;++i) VariantClear(&children[i]);
+        return ok && c.guard();
+    }
+    void read(const Client &c,const RECT &rect,bool edit,BubbleProvider &name,BubbleProvider &value) {
+        if(!c.guard()) return;
+        if(!scanned) {
+            scanned=true;
+            IAccessible *raw=nullptr;
+            status=AccessibleObjectFromWindow(c.hwnd,OBJID_CLIENT,IID_IAccessible,reinterpret_cast<void **>(&raw));
+            Ptr<IAccessible> root(raw);
+            HWND hwnd=nullptr;
+            complete=status==S_OK && root &&
+                WindowFromAccessibleObject(root.get(),&hwnd)==S_OK && room_owns_hwnd(c,hwnd) &&
+                scan(c,root.get(),CHILDID_SELF,0);
+        }
+        const bool need_name=std::strcmp(name.status,"read") && std::strcmp(name.status,"empty");
+        const bool need_value=std::strcmp(value.status,"read") && std::strcmp(value.status,"empty");
+        if(!need_name && !need_value) return;
+        if(!complete) {
+            if(need_name) {name.status="unsafe";name.hr=status;}
+            if(need_value) {value.status="unsafe";value.hr=status;}
+            return;
+        }
+        MsaaHistoryCandidate *target=nullptr;
+        for(auto &item:candidates) {
+            if(item.edit!=edit || !EqualRect(&item.rect,&rect)) continue;
+            if(target) {
+                if(need_name) name.status="conflict";
+                if(need_value) value.status="conflict";
+                return;
+            }
+            target=&item;
+        }
+        if(!target) return;
+        RECT latest{}; bool latest_edit=false,safe=false;
+        if(!identify(c,target->object.get(),target->id,latest,latest_edit,safe) ||
+            !safe || latest_edit!=edit || !EqualRect(&latest,&rect) || !c.guard()) return;
+        VARIANT child; VariantInit(&child); V_VT(&child)=VT_I4; V_I4(&child)=target->id;
+        if(need_name) {
+            BSTR raw=nullptr; HRESULT hr=target->object->get_accName(child,&raw);
+            name=BubbleProvider{}; provider_bstr(name,hr,raw);
+        }
+        if(need_value) {
+            BSTR raw=nullptr; HRESULT hr=target->object->get_accValue(child,&raw);
+            value=BubbleProvider{}; provider_bstr(value,hr,raw);
+        }
+        VariantClear(&child);
+        if(!identify(c,target->object.get(),target->id,latest,latest_edit,safe) ||
+            !safe || latest_edit!=edit || !EqualRect(&latest,&rect) || !c.guard()) {
+            if(need_name) {name=BubbleProvider{};name.status="unsafe";}
+            if(need_value) {value=BubbleProvider{};value.status="unsafe";}
+        }
+    }
+};
+struct ProviderRead {
+    RoomBubbleRead read;
+    bool edit;
+    std::array<BubbleProvider,9> channels{};
+};
+static ProviderRead diagnose_room_text(const Client &c,int id,IUIAutomationElement *e,const RECT &r,const char *proof,bool edit,MsaaHistoryIndex &msaa) {
+    ProviderRead out{{id,proof,{},{},{}},edit,{}};
+    auto &p=out.channels;
+    provider_property(p[0],e,UIA_NamePropertyId);
+    BSTR raw=nullptr; HRESULT hr=e->get_CurrentName(&raw);
+    provider_bstr(p[1],hr,raw);
+    if(p[0].type==VT_UNKNOWN && p[1].length==0) p[1].status="unavailable";
+    provider_property(p[2],e,UIA_ValueValuePropertyId);
+    auto val=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    BOOL ro=FALSE;
+    if(val) {
+        hr=val->get_CurrentIsReadOnly(&ro);
+        if(hr==S_OK && ro) { raw=nullptr; hr=val->get_CurrentValue(&raw); provider_bstr(p[3],hr,raw); }
+        else { p[3].status="unsafe"; p[3].hr=hr; }
+    }
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy) {
+        hr=legacy->get_CurrentState(&state);
+        if(hr==S_OK && !(state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_UNAVAILABLE)) &&
+           (!edit || state&STATE_SYSTEM_READONLY)) {
+            raw=nullptr; hr=legacy->get_CurrentName(&raw); provider_bstr(p[4],hr,raw);
+            raw=nullptr; hr=legacy->get_CurrentValue(&raw); provider_bstr(p[5],hr,raw);
+            diagnostic_msaa(c,legacy.get(),r,edit,p[7],p[8]);
+        } else { p[4].status=p[5].status=p[7].status=p[8].status="unsafe"; p[4].hr=p[5].hr=hr; }
+    }
+    if((std::strcmp(p[7].status,"read") && std::strcmp(p[7].status,"empty")) ||
+       (std::strcmp(p[8].status,"read") && std::strcmp(p[8].status,"empty")))
+        msaa.read(c,r,edit,p[7],p[8]);
+    auto tp=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+    if(tp) {
+        IUIAutomationTextRangeArray *rr=nullptr;
+        hr=tp->GetVisibleRanges(&rr);
+        Ptr<IUIAutomationTextRangeArray> ranges(rr);
+        int n=0;
+        if(hr==S_OK && ranges && ranges->get_Length(&n)==S_OK && n>=1 && n<=16) {
+            Ptr<IUIAutomationTextRange> previous;
+            std::vector<wchar_t> combined;
+            bool safe=true;
+            for(int i=0;i<n && safe;++i) {
+                IUIAutomationTextRange *rg=nullptr;
+                hr=ranges->GetElement(i,&rg);
+                Ptr<IUIAutomationTextRange> range(rg);
+                if(hr!=S_OK || !range) { safe=false; break; }
+                IUIAutomationElement *en=nullptr;
+                hr=range->GetEnclosingElement(&en);
+                Ptr<IUIAutomationElement> enclosing(en);
+                BOOL equal=FALSE;
+                VARIANT attr; VariantInit(&attr);
+                const HRESULT attr_hr=range->GetAttributeValue(40015,&attr);
+                const bool readonly=attr_hr==S_OK && V_VT(&attr)==VT_BOOL && V_BOOL(&attr)!=VARIANT_FALSE;
+                VariantClear(&attr);
+                safe=readonly && hr==S_OK && enclosing &&
+                   c.uia->CompareElements(e,enclosing.get(),&equal)==S_OK && equal &&
+                   range_within_bubble(range.get(),r) && c.guard();
+                if(safe && previous) {
+                    // Do not fill missing gaps or reorder provider ranges.
+                    // A positive gap or overlap would invent or duplicate text.
+                    int endpoint=0;
+                    hr=previous->CompareEndpoints(TextPatternRangeEndpoint_End,range.get(),TextPatternRangeEndpoint_Start,&endpoint);
+                    safe=hr==S_OK && endpoint==0;
+                }
+                if(!safe) break;
+                raw=nullptr; hr=range->GetText(2049,&raw);
+                auto part=bounded_bubble_text(raw);
+                if(hr!=S_OK || !part || combined.size()+SysStringLen(part.get())>2048) {
+                    safe=false; break;
+                }
+                combined.insert(combined.end(),part.get(),part.get()+SysStringLen(part.get()));
+                previous=std::move(range);
+            }
+            if(safe && c.guard()) {
+                BSTR joined=SysAllocStringLen(combined.empty()?nullptr:combined.data(),static_cast<UINT>(combined.size()));
+                provider_bstr(p[6],S_OK,joined);
+            } else { p[6].status="unsafe"; p[6].hr=hr; }
+            if(!combined.empty()) SecureZeroMemory(combined.data(),combined.size()*sizeof(wchar_t));
+        } else { p[6].status="unsafe"; p[6].hr=hr; }
+    }
+    // Select nonempty corroborated values; missing/empty providers must not
+    // mask another provider. A disagreement is explicit metadata, no guess.
+    const auto select=[&](std::initializer_list<size_t> indexes) -> String {
+        BubbleProvider *chosen=nullptr; bool conflict=false;
+        for(size_t idx:indexes) {
+            auto &v=p[idx];
+            if(!std::strcmp(v.status,"conflict")) conflict=true;
+            if(!v.data || v.length<=0 || std::strcmp(v.status,"read")) continue;
+            if(!chosen) chosen=&v;
+            else if(!same(v.data.get(),chosen->data.get())) conflict=true;
+        }
+        if(conflict) {
+            for(size_t idx:indexes) if(p[idx].data && p[idx].length>0) p[idx].status="conflict";
+            return {};
+        }
+        if(chosen) return String(SysAllocStringLen(chosen->data.get(),SysStringLen(chosen->data.get())));
+        for(size_t idx:indexes) if(p[idx].data && !std::strcmp(p[idx].status,"empty"))
+            return String(SysAllocStringLen(nullptr,0));
+        return {};
+    };
+    out.read.name=select({0,1,4,7});
+    out.read.value=select({2,3,5,8});
+    out.read.text=select({6});
+    return out;
+}
+
+struct RoomProviderDiagnostics {
+    LONG boundary=0;
+    std::vector<ProviderRead> items;
+    MsaaHistoryIndex msaa;
+    size_t text_units=0;
+    bool main=false;
+
+    bool collect(const Client &c,int id,IUIAutomationElement *e,const RECT &r) {
+        bool edit=false;
+        if(items.size()>=24 || !diagnostic_history_member(c,e,r,boundary,edit,main)) return true;
+        const char *proof=edit?room_readonly_source(e):"static_text";
+        if(!proof) return true;
+        auto item=diagnose_room_text(c,id,e,r,proof,edit,msaa);
+        bool confirmed_edit=false;
+        if(!diagnostic_history_member(c,e,r,boundary,confirmed_edit,main) || confirmed_edit!=edit) return false;
+        for(String *value:{&item.read.name,&item.read.value,&item.read.text}) {
+            if(!*value) continue;
+            const auto length=SysStringLen(value->get());
+            if(text_units+length>8192) value->reset();
+            else text_units+=length;
+        }
+        items.push_back(std::move(item));
+        return true;
+    }
+
+    void write(LONG origin) const {
+        if(!main) std::printf(",\"room_bubble_boundary\":%ld",boundary-origin);
+        for(bool edits:{true,false}) {
+            if(main && edits) continue;
+            std::printf(",\"%s\":[",main?"main_text_reads":edits?"room_bubble_reads":"room_text_reads");
+            bool comma=false;
+            for(const auto &item:items) {
+                if(item.edit!=edits) continue;
+                const auto &read=item.read;
+                std::printf("%s{\"id\":%d,\"proof\":\"%s\",\"name\":",comma?",":"",read.id,read.proof);
+                write_bubble_string(read.name);
+                std::printf(",\"value\":"); write_bubble_string(read.value);
+                std::printf(",\"text\":"); write_bubble_string(read.text); std::putchar('}');
+                comma=true;
+            }
+            std::putchar(']');
+        }
+        std::printf(",\"%s\":[",main?"main_provider_diagnostics":"room_provider_diagnostics");
+        bool comma=false;
+        for(const auto &item:items) {
+            std::printf("%s{\"id\":%d,\"sources\":{",comma?",":"",item.read.id);
+            for(size_t k=0;k<item.channels.size();++k) {
+                const auto &v=item.channels[k];
+                std::printf("%s\"%s\":{\"status\":\"%s\",\"hr\":%ld,\"type\":%d,\"length\":%d}",
+                    k?",":"",bubble_provider_keys[k],v.status,static_cast<long>(v.hr),v.type,v.length);
+            }
+            std::printf("}}"); comma=true;
+        }
+        std::putchar(']');
+    }
+};
+
 struct RoomBubbleDiagnostics {
     LONG boundary=0;
     std::vector<RoomBubbleRead> items;
@@ -2256,10 +2654,13 @@ struct RoomBubbleDiagnostics {
     }
 };
 
+
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
                    bool include_names=false,bool include_bubbles=false,bool panel=false,bool panel_only=false,
-                   const wchar_t *requested_title=nullptr) {
+                   const wchar_t *requested_title=nullptr,bool provider_diag=false,bool main_diag=false) {
+    if(main_diag && (room || !include_names || !c.expected_xid || !c.guard())) return 32;
+    if(provider_diag && (!room || !include_bubbles || !include_names || !c.expected_xid || !c.guard())) return 32;
     if(panel && (room || !c.expected_xid || !c.guard())) return 32;
     auto controls=all_controls(c);
     const auto title_proof=title_key?result_title_search_scope(c,controls.get()):ResultTitleScope{};
@@ -2285,7 +2686,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     int scoped_rows=0,blocked_rows=0,readable_rows=0;
     std::vector<DiagnosticName> names;
     RoomBubbleDiagnostics bubbles;
-    if(include_bubbles) bubbles.boundary=room_bubble_boundary(c,controls.get());
+    RoomProviderDiagnostics providers;
+    if(main_diag) { providers.main=true; providers.boundary=c.bounds.bottom; }
+    if(include_bubbles) bubbles.boundary=providers.boundary=room_bubble_boundary(c,controls.get());
     std::vector<std::array<int,4>> room_edit_meta;
     std::vector<RoomEditHit> room_edit_hits;
     std::vector<DiagnosticTarget> choices;
@@ -2348,8 +2751,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             // value without changing the sender's historic row predicate.
             room_edit_meta.push_back({i+1,explicit_bool(e.get(),UIA_IsOffscreenPropertyId),
                 explicit_bool(e.get(),UIA_IsPasswordPropertyId),explicit_bool(e.get(),UIA_IsEnabledPropertyId)});
-            if(include_bubbles && !bubbles.collect(c,i+1,e.get(),r)) return 32;
+            if(include_bubbles && !provider_diag && !bubbles.collect(c,i+1,e.get(),r)) return 32;
         }
+        if((provider_diag || (main_diag && semantic_scope.verified())) && !providers.collect(c,i+1,e.get(),r)) return 32;
         // Inspect labels/actions only on small public navigation candidates.
         bool top_edit=type==UIA_EditControlTypeId &&
             ((!room && y>=25 && y<=108 && h<=100) ||
@@ -2707,7 +3111,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         }
         std::putchar(']');
         const char *native_probe=scan.ambiguous?"ambiguous":scan.found?"unique_geometry":"missing";
-        if(include_bubbles) bubbles.write(c.bounds.top);
+        if(include_bubbles) { if(provider_diag) providers.write(c.bounds.top); else bubbles.write(c.bounds.top); }
         std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
         for(size_t i=0;i<room_edit_meta.size();++i) {
             const auto &r=room_edit_meta[i];
@@ -2715,6 +3119,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         }
         std::putchar(']');
     }
+    if(main_diag) providers.write(c.bounds.top);
     if(include_names) {
         std::printf(",\"name_scope\":\"%s\",\"names\":[",
                     room_names?"verified_chat_room":signed_in?"signed_in_main":"main_unverified");
@@ -4866,7 +5271,7 @@ static bool visible_room_geometry(const Client &c,const RECT &supplied,RECT &vis
     }
     return IntersectRect(&visible,&supplied,&c.bounds) && c.guard();
 }
-static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
+static int read_visible_bubbles(const Client &c,const wchar_t *encoded,bool history_only=false) {
     if(!encoded || !c.guard() || !_wcsicmp(c.title,L"KakaoTalk") ||
        !wcscmp(c.title,L"카카오톡") || wcslen(encoded)>1024) return 30;
     const wchar_t *p=encoded;
@@ -4886,7 +5291,10 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
         boxes.push_back(box);
     }
     if(boxes.empty()) return 30;
-    for(const RECT &box:boxes) {
+    // Only the strict send proof requires pointer ownership. The explicitly
+    // requested read-only history probe has independently captured visible
+    // boxes, exact foreground XID/HWND and verified root descendants.
+    if(!history_only) for(const RECT &box:boxes) {
         const LONG bx=box.right-box.left,by=box.bottom-box.top;
         for(const LONG px : {box.left+bx/4,box.left+bx/2,box.left+3*bx/4})
             if(!native_owned_point(c,POINT{px,box.top+by/2})) return 32;
@@ -4898,6 +5306,7 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
     // role and rectangle are read-only evidence from this exact root; Wine's
     // windowless nodes need not expose point identity or a native handle.
     LONG composer_top=0;
+    bool multiple_composers=false;
     for(int i=0;i<n;++i) {
         auto e=at(controls.get(),i);
         CONTROLTYPEID role=0; RECT r{};
@@ -4908,11 +5317,23 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
         if(!scoped_diagnostic_name_member(c,e.get(),r) ||
            explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=0 ||
            explicit_bool(e.get(),UIA_ValueIsReadOnlyPropertyId)==1) continue;
-        if(composer_top) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
+        if(composer_top) {
+            if(!history_only) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
+            multiple_composers=true;
+        }
         composer_top=r.top;
     }
-    if(!composer_top) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
-    for(const RECT &box:boxes) if(box.bottom>composer_top) return 30;
+    if(!composer_top || multiple_composers) {
+        if(!history_only) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
+        // The explicitly requested history read additionally requires the
+        // caller's stable visible bubble frame; no composer is required
+        // for proven readonly descendants above this conservative boundary.
+        composer_top=std::min(supplied.top+h*65/100,
+            c.bounds.top+(c.bounds.bottom-c.bounds.top)*65/100);
+        std::fprintf(stderr,"KAKAO_VISIBLE_BUBBLE_PROVIDER boundary_fallback composer_%s\n",
+                     multiple_composers?"ambiguous":"missing");
+    }
+    if(!history_only) for(const RECT &box:boxes) if(box.bottom>composer_top) return 30;
     struct BubbleValue { String text; bool ambiguous=false; bool msaa=false; };
     std::vector<BubbleValue> values(boxes.size());
     const auto scoped_text=[&](IUIAutomationElement *e,const RECT &expected,CONTROLTYPEID kind) {
@@ -4925,7 +5346,9 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
         // The message rectangle is already independently visible and in the
         // exact foreground root. A missing UIA CompareElements hit doesn't
         // make static Name or positively read-only Edit content inaccessible.
-        return kind==UIA_TextControlTypeId || room_readonly_source(e)!=nullptr;
+        return (kind==UIA_TextControlTypeId && (!history_only ||
+                 explicit_bool(e,UIA_IsPasswordPropertyId)==0)) ||
+               (kind==UIA_EditControlTypeId && room_readonly_source(e)!=nullptr);
     };
     size_t total=0;
     for(int i=0;i<n;++i) {
@@ -4936,7 +5359,7 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
            FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
         size_t box=boxes.size();
         for(size_t k=0;k<boxes.size();++k) {
-            if(bubble_contains(boxes[k],r)) { box=k; break; }
+            if((!history_only || boxes[k].bottom<=composer_top) && bubble_contains(boxes[k],r)) { box=k; break; }
         }
         if(box==boxes.size() || values[box].ambiguous) continue;
         auto &value=values[box];
@@ -5725,16 +6148,19 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_names_for_title_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true,false,name);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_names")) return inspect(c,nullptr,false,nullptr,nullptr,true);
+    if(!wcscmp(mode,L"inspect_main_provider_diagnostics")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,false,false,nullptr,false,true);
     if(!wcscmp(mode,L"diagnostic_uia_action")) return diagnostic_uia_action(c,expected_text);
     if(!wcscmp(mode,L"probe_public_tab_hit")) return probe_public_tab_hit(c,name,expected_text);
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_bubbles")) return inspect(c,nullptr,true,nullptr,nullptr,true,true);
+    if(!wcscmp(mode,L"inspect_room_bubbles_diagnostics")) return inspect(c,nullptr,true,nullptr,nullptr,true,true,false,false,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_names")) return inspect(c,nullptr,true,nullptr,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"probe_room_structure")) return probe_room_structure(c);
     if(!wcscmp(mode,L"read_visible_bubbles")) return read_visible_bubbles(c,expected_text);
+    if(!wcscmp(mode,L"read_visible_bubbles_readonly")) return read_visible_bubbles(c,expected_text,true);
     if(!wcscmp(mode,L"probe_history_bottom")) return probe_history_bottom(c,expected_text);
     if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
     if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
@@ -5986,6 +6412,7 @@ int wmain(int argc,wchar_t **argv) {
                                    search_clipboard_mode || !wcscmp(mode,L"staged_search_motion") ||
                                    !wcscmp(mode,L"staged_search_focus_probe") ||
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
+    const bool main_diag_mode=!wcscmp(mode,L"inspect_main_provider_diagnostics");
     const bool names_title_mode=!wcscmp(mode,L"inspect_names_for_title_panel");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
@@ -5997,11 +6424,11 @@ int wmain(int argc,wchar_t **argv) {
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
     if((keyboard_tab || public_tab_probe) && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
-    const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles");
+    const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles") || !wcscmp(mode,L"read_visible_bubbles_readonly");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
     const bool room_structure_mode=!wcscmp(mode,L"probe_room_structure");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;
-    const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles");
+    const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles") || !wcscmp(mode,L"inspect_room_bubbles_diagnostics");
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
     const bool direct_room_mode=!wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
@@ -6033,13 +6460,13 @@ int wmain(int argc,wchar_t **argv) {
        ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !names_title_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && !main_diag_mode && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
+       ((!wcscmp(mode,L"read_visible_bubbles_readonly") || main_diag_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

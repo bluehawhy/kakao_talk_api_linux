@@ -489,7 +489,7 @@
     </dialog>
     <dialog id="uia-inspect-dialog" class="capture-dialog" aria-labelledby="uia-inspect-title">
       <form method="dialog" class="compare-top"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
-      <p>번호는 이 화면에서만 유효합니다. 메인 창 Name에는 채팅방 이름이나 미리보기가 포함될 수 있습니다. 현재 대화창 비교에서는 대화 본문·입력값을 읽지 않으며 번호로 동작하지 않습니다.</p>
+      <p>번호는 이 화면에서만 유효합니다. 현재 활성 창의 화면에 보이는 일반 접근성 Name과 검증된 읽기 전용 대화·시간 텍스트를 조회합니다. 비밀번호 원문, 인증 정보, 다른 창이나 화면 밖 요소는 표시하지 않습니다. 쓰기 가능한 입력칸 값은 조회하지 않으며 대화창에서는 번호로 동작하지 않습니다.</p>
       <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button><button id="uia-inspect-confirm-empty" type="button" hidden>이 검색창이 빈 것을 확인하고 본인 방 입력</button>
       <button id="uia-inspect-open" type="button" hidden>본인 방(나 표식·이름) 확인하고 열기</button>
       <button id="uia-inspect-mode" type="button">기존 판정·동작 보기</button></div>
@@ -537,7 +537,7 @@
     </dialog>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 메인 창 Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 대화창에서는 확인된 읽기 전용 말풍선의 Name·Value·Text(room_bubble_reads), 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID와 소유권 경로를 표시합니다. 작성 중인 입력값·이미지·동작 토큰은 JSON에 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
+        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 활성 창의 일반 Name에는 채팅방 이름·미리보기·버튼과 일반 텍스트가 포함될 수 있습니다. 메인 창의 일반 텍스트와 공급자 진단은 main_text_reads 및 main_provider_diagnostics에 별도 표시합니다. 대화창에서는 확인된 읽기 전용 말풍선과 일반 텍스트의 Name·Value·Text(room_bubble_reads, room_text_reads), 공급자별 확인 상태(room_provider_diagnostics), 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID와 소유권 경로를 표시합니다. 작성 중인 입력값·이미지·동작 토큰은 JSON에 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -1903,21 +1903,73 @@
         hitSummary(h)
       ].join("\n");
       // The raw JSON and comparison table display exactly the same fields.
-      const bubbleReads=data=>{
+      const roomReadAllowed=data=>{
         // Explicit native-only receipt from the same verified room, with no
         // screenshot: text remains useful as a sample, not an overlay.
         const nativeOnly=data?.frame_stable===false&&data.room_frame_stable===false&&
           ["room","auto"].includes(data.requested_scope)&&scopeCheck(data,"room")&&typeof data.png!=="string";
-        if(data?.name_scope!=="verified_chat_room"||data.context_binding?.scope!=="room"||
-           !(nativeOnly||data.room_frame_stable===true&&data.frame_stable!==false)||
-           !Array.isArray(data.room_bubble_reads))return [];
+        return data?.name_scope==="verified_chat_room"&&data.context_binding?.scope==="room"&&
+           scopeCheck(data,"room")&&Array.isArray(data.rows)&&
+           (nativeOnly||data.room_frame_stable===true&&data.frame_stable!==false);
+      };
+      const bubbleReads=data=>{
+        if(!roomReadAllowed(data)||!Array.isArray(data.room_bubble_reads))return [];
         const edits=new Set(data.rows.filter(r=>r[5]===50004).map(r=>r[0]));
         return data.room_bubble_reads.filter(d=>d&&edits.has(d.id)&&
           ["value_readonly","text_readonly","legacy_readonly"].includes(d.proof)&&
           [d.name,d.value,d.text].every(v=>v===null||typeof v==="string"))
           .map(({id,proof,name,value,text})=>({id,proof,name,value,text}));
       };
-      return {decode,bubbleReads,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
+      const mainReadAllowed=data=>data?.name_scope==="signed_in_main"&&scopeCheck(data,"main")&&
+        Array.isArray(data.rows)&&(data.frame_stable!==false||typeof data.png!=="string");
+      const textReads=data=>{
+        const main=data?.name_scope==="signed_in_main", reads=main?data.main_text_reads:data?.room_text_reads;
+        if(!(main?mainReadAllowed(data):roomReadAllowed(data))||!Array.isArray(reads))return [];
+        const roles=[50020,50034,50035];
+        const ids=new Set(data.rows.filter(r=>roles.includes(r[5])&&r[6]===1&&r[3]>=8&&r[4]>=8).map(r=>r[0]));
+        return reads.filter(d=>d&&ids.has(d.id)&&d.proof==="static_text"&&
+          reads.filter(x=>x?.id===d.id).length===1&&
+          [d.name,d.value,d.text].every(v=>v===null||typeof v==="string"))
+          .map(({id,proof,name,value,text})=>({id,proof,name,value,text}));
+      };
+      const providerPaths={uia_name_property:"UIA Name 속성 (명시)",uia_current_name:"UIA CurrentName (기본값 포함)",
+        uia_value_property:"UIA Value 속성 (명시)",uia_value_pattern:"ValuePattern",legacy_name:"Legacy Name",
+        legacy_value:"Legacy Value",uia_text:"TextPattern",msaa_name:"MSAA Name",msaa_value:"MSAA Value"};
+      const providerStates={read:"읽음",empty:"빈 값",unavailable:"미지원·호출 실패·미제공",type_mismatch:"반환 자료형 불일치",
+        rejected:"반환값 검증 실패·제공 제한",unsafe:"보호된 입력값·안전 검증 실패",conflict:"공급자 또는 범위 불일치"};
+      const providerDiagnostics=data=>{
+        const main=data?.name_scope==="signed_in_main", diagnostics=main?data.main_provider_diagnostics:data?.room_provider_diagnostics;
+        if(!(main?mainReadAllowed(data):roomReadAllowed(data))||!Array.isArray(diagnostics))return [];
+        const roles=main?[50020,50034,50035]:[50004,50020,50034,50035];
+        const ids=new Set(data.rows.filter(r=>roles.includes(r[5])&&r[6]===1&&r[3]>=8&&r[4]>=8).map(r=>r[0]));
+        const result=[];
+        for(const d of diagnostics){
+          if(!d||!ids.has(d.id)||diagnostics.filter(x=>x?.id===d.id).length!==1||!d.sources)continue;
+          const sources={};
+          for(const key of Object.keys(providerPaths)){
+            const value=d.sources[key];
+            if(!value||!Object.hasOwn(providerStates,value.status)||!Number.isInteger(value.hr)||value.hr< -2147483648||value.hr>2147483647||
+               !Number.isInteger(value.type)||value.type< -1||value.type>65535||
+               !Number.isInteger(value.length)||value.length< -1||value.length>2147483647||
+               (value.status==="read"&&(value.length<1||value.length>2048))||
+               (value.status==="empty"&&value.length!==0)||(value.status==="unsafe"&&value.length!==-1))continue;
+            sources[key]={status:value.status,hr:value.hr,type:value.type,length:value.length};
+          }
+          if(Object.keys(sources).length===Object.keys(providerPaths).length)result.push({id:d.id,sources});
+        }
+        return result;
+      };
+      const providerText=d=>d?"공급자별 읽기 진단 (읽기 전용)\n"+Object.entries(d.sources).map(([key,value])=>{
+        const hr="0x"+(value.hr>>>0).toString(16).toUpperCase().padStart(8,"0");
+        let state=providerStates[value.status];
+        if(value.status==="empty")state=key==="uia_current_name"&&d.sources.uia_name_property.status!=="empty"?
+          "빈 값 (기본값일 수 있음)":"명시적 빈 값";
+        if(value.status==="unavailable")state=hr==="0x80004001"?"미구현·미지원":
+          hr==="0x80040204"||value.hr===0&&value.type===13?"공급자 미지원":value.hr<0?"호출 실패":"반환값 미제공";
+        return providerPaths[key]+": "+state+" · "+hr+
+          (value.type>=0?" · 형식 "+value.type:"")+(value.length>=0?" · 길이 "+value.length:"");
+      }).join("\n"):"";
+      return {decode,bubbleReads,textReads,providerDiagnostics,providerText,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
     })();
   </script>
   <script>
@@ -2017,6 +2069,8 @@
             if(!normalOnly && Array.isArray(data.room_bubble_reads) &&
                (data.room_frame_stable===true || data.frame_stable===false))
               raw.room_bubble_reads=uiaRoomIdentity.bubbleReads(data);
+            if(!normalOnly&&Array.isArray(data.room_text_reads))raw.room_text_reads=uiaRoomIdentity.textReads(data);
+            if(!normalOnly&&Array.isArray(data.room_provider_diagnostics))raw.room_provider_diagnostics=uiaRoomIdentity.providerDiagnostics(data);
             if(typeof data.room_frame_stable==="boolean")raw.room_frame_stable=data.room_frame_stable;
             if(["missing","ambiguous","unique_geometry"].includes(data.room_native_edit_probe))
               raw.room_native_edit_probe=data.room_native_edit_probe;
@@ -2032,6 +2086,10 @@
                 return report;
               });
             }
+          }
+          if(scoped&&!normalOnly&&data.name_scope==="signed_in_main"){
+            if(Array.isArray(data.main_text_reads))raw.main_text_reads=uiaRoomIdentity.textReads(data);
+            if(Array.isArray(data.main_provider_diagnostics))raw.main_provider_diagnostics=uiaRoomIdentity.providerDiagnostics(data);
           }
           if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room"].includes(data.name_scope)) {
             raw.name_scope=data.name_scope;
@@ -2119,7 +2177,7 @@
       const bubbleReadText=entry=>{
         if(!entry)return "";
         const label=v=>typeof v==="string"?(v===""?"(빈 값)":v):"미제공";
-        return "읽기 전용 말풍선 · "+entry.proof+"\nName: "+label(entry.name)+"\nValue: "+label(entry.value)+"\nText: "+label(entry.text);
+        return (entry.proof==="static_text"?"읽기 전용 일반 텍스트":"읽기 전용 말풍선")+" · "+entry.proof+"\nName: "+label(entry.name)+"\nValue: "+label(entry.value)+"\nText: "+label(entry.text);
       };
       const editStages={position_rejected:"입력칸 예상 위치 불일치",width_rejected:"입력칸 폭 기준 불일치",
         navigation_rejected:"UIA 후보 미선정",ownership_rejected:"창 소유권 검증 실패",eligible:"입력칸 검증 적격"};
@@ -2208,7 +2266,7 @@
           const actionState=snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
             snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
           const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
-          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,(bubbleReadText(snapshot.bubbleReads?.get(id))||nameText(snapshot.names.get(id))),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
+          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
             (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
           }
@@ -2225,7 +2283,9 @@
           " · 입력칸 "+edits.length+"개 · 적격 "+edits.filter(d=>d.eligible===true).length+"개"+
           (snapshot.bubbleReads?.size?" · 읽기 전용 말풍선 "+snapshot.bubbleReads.size+"개 · 원문 제공 "+
             [...snapshot.bubbleReads.values()].filter(d=>[d.name,d.value,d.text].some(v=>typeof v==="string"&&v.trim())).length+"개":""):"";
-        summary.textContent=uiaRoomIdentity.label(snapshot.nameScope==="verified_chat_room"?"room":"main")+" · 전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary;
+        const providerSummary=(snapshot.textReads?.size?" · 일반 텍스트 "+snapshot.textReads.size+"개":"")+
+          (snapshot.providerDiagnostics?.size?" · 공급자 진단 "+snapshot.providerDiagnostics.size+"개":"");
+        summary.textContent=uiaRoomIdentity.label(snapshot.nameScope==="verified_chat_room"?"room":"main")+" · 전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary+providerSummary;
       };
       openSelf.addEventListener("click",async()=>{
         if(!token||!openTicket||busy) return;
@@ -2304,7 +2364,7 @@
             image.hidden=false;image.src=url;
             previewNote.textContent=view==="capture"?
               "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
-              roomScope?"현재 검증된 대화창의 스크린샷과 좌표예요. 읽기 전용 말풍선만 펼쳤고 실제 입력칸과 미확인 Edit은 가렸어요. 번호를 누르면 위치만 강조됩니다.":
+              roomScope?"현재 검증된 대화창의 스크린샷과 좌표예요. 검증된 읽기 전용 말풍선·일반 텍스트를 조회하며 실제 입력칸과 미확인 Edit은 가렸어요. 번호를 누르면 위치만 강조됩니다.":
               "같은 메인 창의 스크린샷과 좌표예요. 민감하거나 보호된 부분만 가립니다. 소유권이 미확인된 일반 목록의 모습은 그대로 표시될 수 있어요. 번호는 위치만 강조합니다.";
           } else {
             previewNote.textContent=data.name_scope==="main_unverified"?
@@ -2314,11 +2374,13 @@
             if(data.frame_stable===false)previewNote.textContent=
               "화면이 변경되었거나 캡처할 수 없어 스크린샷을 표시하지 않았어요. 같은 활성 창에서 조회한 UIA 원문과 조회 시점의 위치도만 표시합니다. 동작은 제공하지 않습니다.";
             else if(roomScope)previewNote.textContent=(data.room_frame_stable===false?
-              "검사 중 대화창의 화면 내용이 변해 스크린샷을 표시하지 않았어요. 같은 대화창에서 조회한 좌표와 입력칸 검증 상태만 표시합니다.":
-              "현재 대화창은 좌표만 제공되었습니다.")+" 화면이 안정되면 비교 버튼으로 다시 조회할 수 있어요.";
+              "검사 중 대화창의 화면 내용이 변해 스크린샷을 표시하지 않았어요. 같은 대화창에서 조회한 검증된 읽기 전용 정보와 좌표를 표시합니다.":
+              "현재 대화창은 스크린샷 없이 조회된 좌표와 읽기 전용 정보를 제공합니다.")+" 화면이 안정되면 비교 버튼으로 다시 조회할 수 있어요.";
           }
           const names=new Map(withNames && Array.isArray(data.names)?data.names.map(n=>[n.id,n]):[]);
           const bubbleReads=new Map(roomScope?uiaRoomIdentity.bubbleReads(data).map(d=>[d.id,d]):[]);
+          const textReads=new Map(withNames?uiaRoomIdentity.textReads(data).map(d=>[d.id,d]):[]);
+          const providerDiagnostics=new Map(withNames?uiaRoomIdentity.providerDiagnostics(data).map(d=>[d.id,d]):[]);
           const editDiagnostics=new Map(roomScope&&Array.isArray(data.room_edit_diagnostics)?
             data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&data.rows.some(r=>r[0]===d.id&&r[5]===50004)).map(d=>[d.id,d]):[]);
           const identities=uiaRoomIdentity.decode(data);
@@ -2333,7 +2395,7 @@
           const actionable=new Set(withNames&&data.frame_stable!==false&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
             /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
             data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.

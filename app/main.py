@@ -1259,6 +1259,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
             data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,
                                      scope=scope,read_bubbles=read_bubbles,
                                      allow_unpainted_read=scope is not None,
+                                     provider_diagnostics=scope=="main" or read_bubbles,
                                      **({"expected_room_focus":auto_target.focus}
                                         if auto_target is not None and scope=="room" else {}))
             keys=("bounds","total","rows","name_scope","names")
@@ -1293,11 +1294,18 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                     # Explicit native-only receipt can retain valid read-only
                     # text without a pixel overlay. Legacy strict responses
                     # still suppress text when their image changed.
-                    result["room_bubble_reads"]=(data.get("room_bubble_reads",[])
-                        if data["room_frame_stable"] or data.get("frame_stable") is False else [])
+                    publish_values=data["room_frame_stable"] or data.get("frame_stable") is False
+                    result["room_bubble_reads"]=data.get("room_bubble_reads",[]) if publish_values else []
+                    if "room_text_reads" in data:
+                        result["room_text_reads"]=data["room_text_reads"] if publish_values else []
+                    if "room_provider_diagnostics" in data:
+                        result["room_provider_diagnostics"]=data["room_provider_diagnostics"]
                 if image and data["room_frame_stable"] and data.get("frame_stable",True) and "png" in data:
                     result["png"]=uia_overlay.public_room_preview(data)
             else:
+                for key in ("main_text_reads","main_provider_diagnostics"):
+                    if key in data:
+                        result[key]=data[key]
                 # A native-only sample is not an action observation, even
                 # if a provider offered a stale action hint.
                 ticket=(_uia_diagnostics.issue(data,authorization)
@@ -1336,6 +1344,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
               "invalid UIA room scope":"room_scope","invalid UIA room native edit probe":"room_native_edit_probe",
               "invalid UIA room Edit metadata":"room_edit_metadata",
               "invalid room bubble evidence":"room_bubble_evidence",
+              "invalid room provider diagnostics":"room_provider_diagnostics",
               "invalid room bubble scope":"room_bubble_scope",
               "invalid room bubble text":"room_bubble_text",
               "unexpected private or action evidence in room":"room_private_evidence",

@@ -65,7 +65,7 @@ def parse_native(raw, n):
         raise BubbleReadError("visible_bubbles_native_invalid") from None
 
 
-def _native_text(name, bounds, origin, boxes, deadline, *, expected_xid=None):
+def _native_text(name, bounds, origin, boxes, deadline, *, expected_xid=None, history_only=False):
     """Only send rectangles proved inside the visible conversation crop."""
     remaining = deadline - time.monotonic()
     if not boxes or remaining < 2.5:
@@ -74,7 +74,8 @@ def _native_text(name, bounds, origin, boxes, deadline, *, expected_xid=None):
     rects = [bounds] + [(ox+l, oy+t, ox+r, oy+b) for l,t,r,b in (box.rect for box in boxes)]
     spec = ";".join(",".join(str(value) for value in rect) for rect in rects)
     try:
-        raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "read_visible_bubbles", name, spec,
+        mode = "read_visible_bubbles_readonly" if history_only else "read_visible_bubbles"
+        raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, name, spec,
                    timeout=min(3.0, remaining-1.5),expected_xid=expected_xid)
     except DesktopCommandError as e:
         # A concrete Wine owner/geometry rejection is not 'no provider'.
@@ -381,7 +382,7 @@ def redraw_after_open(hybrid,focus,authorize):
             return finish("render_window_changed" if receipt["resize_confirmed"] else "render_resize_unconfirmed")
 
 
-def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
+def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False):
     """Match independently proved visible read-only Edit values to one box.
 
     Active-window probe is read-only. A rectangle and direction come only
@@ -397,6 +398,7 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
             # and after this read. A repaint elsewhere (e.g. caret/header)
             # must not discard independently bound read-only Edit values.
             allow_unpainted_read=True,
+            **({"provider_diagnostics":True} if history_only else {}),
             native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
     except DesktopCommandError as exc:
         if exc.returncode in (32,39):
@@ -417,7 +419,12 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
     rows={r[0]:r for r in snapshot["rows"]}
     matched={}
     conflicts=set()
-    for read in snapshot.get("room_bubble_reads",[]):
+    reads=list(snapshot.get("room_bubble_reads",[]))
+    diagnostics={}
+    if history_only:
+        reads.extend(snapshot.get("room_text_reads",[]))
+        diagnostics={item["id"]:item["sources"] for item in snapshot.get("room_provider_diagnostics",[])}
+    for read in reads:
         row=rows[read["id"]]
         x,y,w,h=row[1:5]
         l,t=x+bounds[0]-ox,y+bounds[1]-oy
@@ -428,10 +435,18 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
             continue
         i=candidates[0]
         values={read[key] for key in ("name","value","text") if _text_valid(read[key])}
-        if len(values)>1 or i in matched:
+        sources=diagnostics.get(read["id"],{})
+        provider_conflict=any(source["status"]=="conflict" for source in sources.values())
+        if len(values)>1 or i in matched or provider_conflict:
             conflicts.add(i); matched.pop(i,None)
         elif len(values)==1 and i not in conflicts:
-            matched[i]=("uia",values.pop())
+            source="uia"
+            if history_only and sources and not any(key.startswith("uia_") and item["status"]=="read"
+                                                      for key,item in sources.items()):
+                if any(key.startswith(("legacy_","msaa_")) and item["status"]=="read"
+                       for key,item in sources.items()):
+                    source="msaa"
+            matched[i]=(source,values.pop())
     return matched,conflicts
 
 
@@ -466,13 +481,13 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
     origin=(x+rect[0],y+rect[1])
     answers,conflicts,provider={},set(),"not_run_no_boxes"
     if boxes:
-        answers,conflicts=_scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline)
+        answers,conflicts=_scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,history_only=True)
         missing=[i for i in range(len(boxes)) if i not in answers and i not in conflicts]
         if missing:
             # Older provider exposes static Text UIA/MSAA Name instead of
             # read-only Edit. Query only still-unresolved scoped boxes.
             extra,ambiguous,provider=_native_text(focus.title,bounds,origin,[boxes[i] for i in missing],
-                                                      deadline,expected_xid=focus.window)
+                                                      deadline,expected_xid=focus.window,history_only=True)
             answers.update({missing[i]:value for i,value in extra.items()})
             conflicts.update(missing[i] for i in ambiguous)
         else:

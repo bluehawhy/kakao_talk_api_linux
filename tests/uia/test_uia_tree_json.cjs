@@ -273,3 +273,38 @@ test("explicit bound room native-only receipt retains readonly values without im
   f.el("dialog").close();await f.el("normal").fire("click");
   assert.equal(JSON.parse(f.el("json").value).room_bubble_reads,undefined);
 });
+
+test("provider diagnostics JSON allowlists metadata and text proof, rejects duplicate and wrong roles, geometry excludes text",async()=>{
+  const blank={status:"empty",hr:0,type:8,length:0,secret:"must_not_copy"};
+  const sources=Object.fromEntries(["uia_name_property","uia_current_name","uia_value_property","uia_value_pattern","legacy_name","legacy_value","uia_text","msaa_name","msaa_value"].map(k=>[k,blank]));
+  const item={id:8,proof:"static_text",name:"오전 6:56",value:null,text:null};
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",room_frame_stable:true,
+    rows:[[8,10,150,90,24,50020,1,0,0,0,0],[9,10,200,10,10,50000,1,0,0,0,0],[10,10,250,80,20,50020,1,0,0,0,0]],total:3,
+    room_text_reads:[item,{...item,id:9,name:"must_not_copy"},{...item,id:10},{...item,id:10}],
+    room_provider_diagnostics:[{id:8,sources},{id:9,sources},{id:10,sources},{id:10,sources}],action_ticket:"must_not_copy"}));
+  f.scope("room");f.session("viewer");await f.el("button").fire("click");
+  const raw=JSON.parse(f.el("json").value);assert.deepEqual(raw.room_text_reads,[item]);
+  assert.equal(raw.room_provider_diagnostics.length,1);assert.equal(raw.room_provider_diagnostics[0].id,8);
+  assert.equal(raw.room_provider_diagnostics[0].sources.uia_current_name.length,0);
+  assert.doesNotMatch(f.el("json").value,/must_not_copy/);
+  f.el("dialog").close();await f.el("normal").fire("click");
+  assert.equal(JSON.parse(f.el("json").value).room_text_reads,undefined);
+  assert.equal(JSON.parse(f.el("json").value).room_provider_diagnostics,undefined);
+});
+
+test("main provider JSON is confined to a verified main and visible ordinary text",async()=>{
+  const blank={status:"empty",hr:0,type:8,length:0,secret:"not_copied"};
+  const sources=Object.fromEntries(["uia_name_property","uia_current_name","uia_value_property","uia_value_pattern","legacy_name","legacy_value","uia_text","msaa_name","msaa_value"].map(k=>[k,blank]));
+  for(const scope of ["signed_in_main","main_unverified"]){
+    const f=fixture(()=>({...tree,name_scope:scope,rows:[[1,10,80,120,24,50035,1,0,0,0,0],[2,10,250,80,20,50004,1,0,0,0,0]],total:2,
+      main_text_reads:[{id:1,proof:"static_text",name:"일반",value:null,text:null},{id:2,proof:"static_text",name:"not_copied",value:null,text:null}],
+      main_provider_diagnostics:[{id:1,sources},{id:2,sources}]}));
+    f.session("viewer");await f.el("button").fire("click");const raw=JSON.parse(f.el("json").value);
+    if(scope==="signed_in_main"){
+      assert.deepEqual(raw.main_text_reads,[{id:1,proof:"static_text",name:"일반",value:null,text:null}]);
+      assert.equal(raw.main_provider_diagnostics.length,1);assert.equal(raw.main_provider_diagnostics[0].id,1);
+    }else{assert.equal(raw.main_text_reads,undefined);assert.equal(raw.main_provider_diagnostics,undefined);}
+    assert.doesNotMatch(f.el("json").value,/not_copied/);
+    f.el("dialog").close();await f.el("normal").fire("click");assert.equal(JSON.parse(f.el("json").value).main_text_reads,undefined);
+  }
+});

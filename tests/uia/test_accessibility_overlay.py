@@ -412,6 +412,42 @@ class RawNameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"read-only list Name"):
             self.parse()
 
+    def test_main_provider_mode_bound_visible_static_name_and_api_no_raw_log(self):
+        from io import StringIO
+        from contextlib import redirect_stdout
+        from app.uia.room_bubble_diagnostics import PROVIDER_PATHS
+        self.bind_main_read_scope()
+        self.data["rows"][4][5:7]=[50020,1]
+        private="합성 표시 텍스트"
+        sources={key:{"status":"unavailable","hr":-2147467263,"type":0,"length":-1} for key in PROVIDER_PATHS}
+        sources["uia_current_name"]={"status":"read","hr":0,"type":8,"length":len(private)}
+        self.data["main_text_reads"]=[{"id":5,"proof":"static_text","name":private,"value":None,"text":None}]
+        self.data["main_provider_diagnostics"]=[{"id":5,"sources":sources}]
+        with self.assertRaises(ValueError):self.parse()
+        shell=Shell(10,15,"4","카카오톡",400,640)
+        control=Mock();control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        log=StringIO()
+        with patch.object(overlay,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(overlay,"shell_identity",return_value=shell), \
+             patch.object(overlay,"_main_shell",return_value=shell), \
+             patch.object(overlay,"_geometry",return_value=(10,20,400,640)), \
+             patch.object(overlay,"_run",side_effect=lambda *a,**k:
+                          json.dumps(self.data).encode() if a[0]=="wine" else b"10") as run, \
+             redirect_stdout(log):
+            result=overlay.inspect(Mock(),control,include_names=True,native_context=True,
+                                   scope="main",allow_unpainted_read=True,provider_diagnostics=True)
+        self.assertEqual(run.call_args_list[1].args[2],"inspect_main_provider_diagnostics")
+        self.assertNotIn(private,log.getvalue())
+        self.assertEqual(result["main_text_reads"],self.data["main_text_reads"])
+        with patch.object(main,"authorize_viewer_session"),patch.object(overlay,"inspect",return_value=result) as inspect:
+            response=TestClient(main.app).post("/v1/desktop/chat-send/accessibility/names?scope=main",
+                                              headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertTrue(inspect.call_args.kwargs["provider_diagnostics"])
+            self.assertEqual(response.json()["main_provider_diagnostics"],self.data["main_provider_diagnostics"])
+            self.assertEqual(response.json()["main_text_reads"],self.data["main_text_reads"])
+            self.assertNotIn("action_ticket",response.json())
+
     def test_explicit_main_repaint_retains_scoped_names_without_png_or_ticket(self):
         self.bind_main_read_scope()
         self.data["actionable"]=[{"id":1,"kind":"chats_tab"}]
@@ -858,6 +894,40 @@ class SeparateWindowContextTests(unittest.TestCase):
             overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
                             scope="room",allow_current_room=True,allow_unpainted_read=True,
                             expected_room_focus=other)
+
+    def test_provider_diagnostics_explicit_room_route_and_privacy(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from app.uia.room_bubble_diagnostics import PROVIDER_PATHS
+        self.add_room_binding()
+        private="합성 테스트 본문 private sentinel"
+        source={k:{"status":"unavailable","hr":-2147467263,"type":0,"length":-1} for k in PROVIDER_PATHS}
+        source["uia_current_name"]={"status":"read","hr":0,"type":8,
+                                   "length":len(private.encode("utf-16-le"))//2}
+        self.data.update(room_bubble_boundary=416,room_bubble_reads=[],
+            room_text_reads=[{"id":5,"proof":"static_text","name":private,"value":None,"text":None}],
+            room_provider_diagnostics=[{"id":5,"sources":source}])
+        # Strict-send and old room reader cannot accept extended metadata.
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,allow_bubbles=True)
+        output=StringIO()
+        with redirect_stdout(output):
+            result=overlay.inspect(Mock(),self.control,scope="room",include_names=True,
+                                  native_context=True,allow_current_room=True,read_bubbles=True,
+                                  allow_unpainted_read=True,provider_diagnostics=True)
+        self.assertEqual(self.run.call_args_list[1].args[2],"inspect_room_bubbles_diagnostics")
+        self.assertNotIn(private,output.getvalue())
+        self.assertIn("KAKAO_UIA_ROOM_PROVIDER",output.getvalue())
+        self.assertEqual(result["room_text_reads"],self.data["room_text_reads"])
+        self.assertEqual(result["actionable"],[])
+        with patch.object(main,"authorize_viewer_session"),patch.object(overlay,"inspect",return_value=result) as inspect:
+            response=TestClient(main.app).post("/v1/desktop/chat-send/accessibility/names?scope=room",
+                                              headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json()["room_text_reads"],self.data["room_text_reads"])
+            self.assertEqual(response.json()["room_provider_diagnostics"],self.data["room_provider_diagnostics"])
+            self.assertNotIn("action_ticket",response.json())
+            self.assertTrue(inspect.call_args.kwargs["provider_diagnostics"])
 
     def test_readonly_bubble_in_verified_subtree_unmasks_only_that_edit(self):
         # A real read-only Edit has no point ownership flags. It is not an

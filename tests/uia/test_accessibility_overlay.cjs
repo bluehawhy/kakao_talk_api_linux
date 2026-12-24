@@ -336,3 +336,45 @@ test("native-only room receipt shows provider text and sampled location map, not
   assert.match(f.el("status").textContent,/화면 미결합 · 읽기 전용 · 동작 불가/);
   assert.equal(f.el("preview-button").hidden,true);
 });
+
+test("provider text diagnostics distinguish explicit absence, blank default, errors, and visible static Text",async()=>{
+  const unavailable={status:"unavailable",hr:-2147467263,type:0,length:-1};
+  const empty={status:"empty",hr:0,type:8,length:0};
+  const read={status:"read",hr:0,type:8,length:6};
+  const sources={uia_name_property:{status:"unavailable",hr:0,type:13,length:-1},uia_current_name:empty,
+    uia_value_property:unavailable,uia_value_pattern:unavailable,legacy_name:empty,legacy_value:unavailable,
+    uia_text:{status:"conflict",hr:0,type:8,length:0},msaa_name:{status:"unsafe",hr:-2147467263,type:0,length:-1},msaa_value:unavailable};
+  const f=fixture(()=>({...room,rows:[...room.rows,[3,10,195,85,18,50020,1,0,0,0,0]],total:3,
+    room_bubble_reads:[{id:2,proof:"value_readonly",name:"",value:null,text:null}],
+    room_text_reads:[{id:3,proof:"static_text",name:"오전 6:56",value:null,text:null}],
+    room_provider_diagnostics:[{id:2,sources},{id:3,sources:{...sources,uia_name_property:read}}]}));
+  f.scope("room");f.session("viewer");await f.el("button").fire("click");
+  const bubble=f.el("rows").children[1].children[4].textContent;
+  assert.match(bubble,/UIA Name 속성 \(명시\): 공급자 미지원/);
+  assert.match(bubble,/UIA CurrentName \(기본값 포함\): 빈 값 \(기본값일 수 있음\)/);
+  assert.match(bubble,/Legacy Name: 명시적 빈 값/);
+  assert.match(bubble,/ValuePattern: 미구현·미지원 · 0x80004001/);
+  assert.match(bubble,/TextPattern: 공급자 또는 범위 불일치/);
+  assert.match(bubble,/MSAA Name: 보호된 입력값·안전 검증 실패/);
+  assert.match(f.el("rows").children[2].children[4].textContent,/읽기 전용 일반 텍스트.*\nName: 오전 6:56/);
+  assert.match(f.el("summary").textContent,/일반 텍스트 1개 · 공급자 진단 2개/);
+  assert.equal(f.el("open").hidden,true);assert.equal(f.el("confirm-empty").hidden,true);
+  f.scope("main");assert.equal(f.el("rows").children.length,0);
+});
+
+test("signed-in main displays ordinary static/header providers but never writable or hidden rows",async()=>{
+  const metadata={status:"read",hr:0,type:8,length:4};
+  const sources=Object.fromEntries(["uia_name_property","uia_current_name","uia_value_property","uia_value_pattern","legacy_name","legacy_value","uia_text","msaa_name","msaa_value"].map(k=>[k,metadata]));
+  const row=(id,role,visible)=>[id,10,70+id*40,120,24,role,visible,0,0,0,0];
+  const projection=(id,name)=>({id,proof:"static_text",name,value:null,text:null});
+  const f=fixture(()=>({...example,total:4,rows:[row(1,50020,1),row(2,50034,1),row(3,50004,1),row(4,50035,0)],
+    main_text_reads:[projection(1,"친구 이름"),projection(2,"일반 헤더"),projection(3,"보호 원문"),projection(4,"숨은 원문")],
+    main_provider_diagnostics:[1,2,3,4].map(id=>({id,sources}))}));
+  f.session("viewer");await f.el("button").fire("click");
+  assert.match(f.el("rows").children[0].children[4].textContent,/친구 이름.*\nValue: 미제공/);
+  assert.match(f.el("rows").children[1].children[4].textContent,/일반 헤더.*\nValue: 미제공/);
+  assert.doesNotMatch(f.el("rows").children[2].children[4].textContent,/보호 원문|공급자별 읽기 진단/);
+  assert.doesNotMatch(f.el("rows").children[3].children[4].textContent,/숨은 원문|공급자별 읽기 진단/);
+  assert.match(f.el("summary").textContent,/일반 텍스트 2개 · 공급자 진단 2개/);
+  assert.match(f.el("rows").children[1].children[3].textContent,/동작 후보 아님/);
+});

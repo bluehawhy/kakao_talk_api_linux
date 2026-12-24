@@ -199,6 +199,44 @@ class SnapshotTests(TestCase):
             with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
                 service._scoped_edit_text(Mock(),focus,Mock(),(0,0,853,600),(0,80),[box],service.time.monotonic()+5)
 
+    def test_explicit_history_provider_text_is_scoped_and_conflict_not_guessed(self):
+        focus=Focus(17,17,TITLE,51,"start")
+        geo=(0,0,1280,800)
+        snapshot={"_native_room_focus":focus,"context_binding":{"x11_window":17},
+                  "window_identity":{"x11":{"rect":list(geo)}},"bounds":list(geo),
+                  "rows":[[1,20,100,25,18,50020,0,0,0,0,0],
+                          [2,95,100,20,18,50020,0,0,0,0,0]],
+                  "room_bubble_reads":[],
+                  "room_text_reads":[{"id":1,"proof":"static_text","name":"합성 본문","value":None,"text":None},
+                                     {"id":2,"proof":"static_text","name":"outside","value":None,"text":None}],
+                  "room_provider_diagnostics":[{"id":1,"sources":{"legacy_name":{"status":"read"}}}]}
+        box=service.chat_ocr.Bubble("left",(15,18,55,42))
+        import copy
+        with patch.object(service.accessibility_overlay,"inspect",return_value=snapshot) as inspect:
+            read,conflicts=service._scoped_edit_text(Mock(),focus,Mock(),geo,(0,80),[box],
+                                                     service.time.monotonic()+5,history_only=True)
+            self.assertEqual((read,conflicts),({0:("msaa","합성 본문")},set()))
+            self.assertTrue(inspect.call_args.kwargs["provider_diagnostics"])
+            # The strict send reader does not adopt the broader diagnostic values.
+            self.assertEqual(service._scoped_edit_text(Mock(),focus,Mock(),geo,(0,80),[box],
+                                                       service.time.monotonic()+5),({},set()))
+            self.assertNotIn("provider_diagnostics",inspect.call_args.kwargs)
+        conflicting=copy.deepcopy(snapshot)
+        conflicting["room_provider_diagnostics"][0]["sources"]["legacy_name"]["status"]="conflict"
+        with patch.object(service.accessibility_overlay,"inspect",return_value=conflicting):
+            self.assertEqual(service._scoped_edit_text(Mock(),focus,Mock(),geo,(0,80),[box],
+                service.time.monotonic()+5,history_only=True),({}, {0}))
+
+    def test_explicit_history_native_probe_does_not_replace_strict_send_probe(self):
+        box=service.chat_ocr.Bubble("left",(8,5,81,27))
+        reply=json.dumps({"rows":[],"ambiguous":[]}).encode()
+        with patch.object(service,"_run",return_value=reply) as run:
+            for history_only,mode in ((False,"read_visible_bubbles"),(True,"read_visible_bubbles_readonly")):
+                self.assertEqual(service._native_text(TITLE,(0,0,380,640),(2,83),[box],
+                          service.time.monotonic()+5,expected_xid=17,history_only=history_only),({},set(),"no_scoped_text"))
+                self.assertEqual(run.call_args.args[2],mode)
+                self.assertEqual(run.call_args.kwargs["expected_xid"],17)
+
     def test_native_schema_accepts_only_scoped_matches_with_no_duplicate_rows(self):
         valid={"rows":[[1,"msaa","테스트"]],"ambiguous":[0]}
         self.assertEqual(service.parse_native(json.dumps(valid).encode(),2),({1:("msaa","테스트")},{0}))

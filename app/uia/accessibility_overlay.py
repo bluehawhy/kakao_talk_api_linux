@@ -18,7 +18,7 @@ from app.handler.auto_self_room import _geometry, _main_shell
 from app.handler.closed_room_target import NativeSearch, Shell, shell_identity
 from app.handler.internal_draft import current_focus
 from app.handler.internal_room_target import assert_unique_room
-from app.uia.room_bubble_diagnostics import validate_room_bubbles, clipped_edit_masks
+from app.uia.room_bubble_diagnostics import validate_room_bubbles, validate_main_provider, clipped_edit_masks
 from app.desktop.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
@@ -234,9 +234,10 @@ def _room_identity_evidence(data):
             raise ValueError("unexpected room Edit hit probe")
 
 
-def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False, include_panel=False):
+def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False,
+          include_panel=False, allow_provider_diagnostics=False):
     # The room-only ancestry report is bounded by the 256-row cap.
-    if len(raw) > (524288 if room and include_names else 65536):
+    if len(raw) > (524288 if include_names and (room or allow_provider_diagnostics) else 65536):
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
@@ -247,12 +248,16 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         optional.add("companion_main" if room else "main_win32_identity")
         if not room:
             optional.add("list_names_read_only")
+            if allow_provider_diagnostics:
+                optional.update(("main_text_reads","main_provider_diagnostics"))
             if include_panel:
                 optional.add("title_labels")
         if room:
             optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
             if allow_bubbles:
                 optional.update(("room_bubble_boundary","room_bubble_reads"))
+                if allow_provider_diagnostics:
+                    optional.update(("room_text_reads","room_provider_diagnostics"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -366,6 +371,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 if rail_slot or header_slot or row_slot:
                     eligible.add(idx)
         _parse_names(data["names"],ids,eligible,list_rows=list_rows,redact_unknown=scope=="signed_in_main")
+        validate_main_provider(data,rows)
         if "title_labels" in data:
             # Internal target-relative, read-only comparison: never raw
             # title text, preview, or a click capability. Same root binding
@@ -526,8 +532,10 @@ def align_snapshot(data, geometry):
         if ax>=left and ay>=top and ax+caret[3]<=right and ay+caret[4]<=bottom:
             result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
     retained={row[0] for row in rows}
-    if "room_bubble_reads" in result:
-        result["room_bubble_reads"]=[item for item in result["room_bubble_reads"] if item["id"] in retained]
+    for field in ("room_bubble_reads","room_text_reads","room_provider_diagnostics",
+                  "main_text_reads","main_provider_diagnostics"):
+        if field in result:
+            result[field]=[item for item in result[field] if item["id"] in retained]
     if data.get("name_scope")=="verified_chat_room":
         # Mask any partial Edit too. Clipping cannot reveal an unverified draft.
         approved={item["id"] for item in result.get("room_bubble_reads",[])}
@@ -707,7 +715,8 @@ def room_edit_diagnostics(data):
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
             native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None,
-            read_bubbles=False, allow_unpainted_read=False, expected_room_focus=None):
+            read_bubbles=False, allow_unpainted_read=False, expected_room_focus=None,
+            provider_diagnostics=False):
     control = control or DesktopControl()
     # Actions and implicit probes retain all original frame guards. Only an
     # explicitly bound current-window Name or internal main target query
@@ -722,6 +731,10 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             not native_context or not allow_unpainted_read or not allow_current_room or
             target_name is not None or result_title_key is not None or tab_target is not None):
         raise ValueError("invalid exact room scope")
+    if provider_diagnostics and (scope not in {"main","room"} or
+            (scope=="room" and not read_bubbles) or not include_names or
+            not native_context or not allow_unpainted_read):
+        raise ValueError("invalid provider diagnostic scope")
     if read_bubbles and (scope!="room" or not include_names):
         raise ValueError("invalid window scope")
     if scope not in (None,"main","room") or (scope is not None and
@@ -824,8 +837,10 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if include_names:
             if target_name is not None or result_title_key is not None:
                 raise ValueError("invalid UIA Name query")
-            args=(("inspect_room_bubbles" if read_bubbles else "inspect_room_names",focus.title)
-                  if focus is not None else ("inspect_names","가"))
+            args=(("inspect_room_bubbles_diagnostics" if provider_diagnostics else
+                   "inspect_room_bubbles" if read_bubbles else "inspect_room_names",focus.title)
+                  if focus is not None else ("inspect_main_provider_diagnostics" if provider_diagnostics else
+                                             "inspect_names","가"))
         if result_title_key is not None:
             if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
                 raise ValueError("invalid result title probe")
@@ -834,7 +849,11 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if companion is not None:
             binding_options["main_xid"]=companion[0].id
         data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
-                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,allow_bubbles=read_bubbles)
+                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,
+                   allow_bubbles=read_bubbles,allow_provider_diagnostics=provider_diagnostics)
+        if not provider_diagnostics and ({"room_text_reads","room_provider_diagnostics",
+                                          "main_text_reads","main_provider_diagnostics"}&data.keys()):
+            raise ValueError("unexpected provider diagnostics")
         binding=data.get("context_binding")
         # Numeric target reads have no public Name binding receipt; the
         # native inspect_target command is still bound to expected_xid, and
@@ -926,6 +945,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             print("KAKAO_UIA_CONTEXT",{"binding":binding,"windows":scopes},flush=True)
             if focus is None:
                 data["window_identity"]={"x11":selected["x11"],"win32":data.pop("main_win32_identity")}
+        if provider_diagnostics and "main_provider_diagnostics" in data:
+            print("KAKAO_UIA_MAIN_PROVIDER",{"rows":data["main_provider_diagnostics"]},flush=True)
         if focus is not None:
             data["room_edit_diagnostics"]=room_edit_diagnostics(data)
             data.pop("room_edit_meta")
@@ -940,6 +961,12 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 # Explicit native-only reads have a verified active-window
                 # binding and omit the screenshot instead.
                 data["room_bubble_reads"]=[]
+                if "room_text_reads" in data:
+                    data["room_text_reads"]=[]
+            if read_bubbles and "room_provider_diagnostics" in data:
+                # Validated enums and numeric receipts only, never actual
+                # provider Name/Value/Text or a private chat label.
+                print("KAKAO_UIA_ROOM_PROVIDER",{"rows":data["room_provider_diagnostics"]},flush=True)
             print("KAKAO_UIA_ROOM comparison",{"rows":len(data["rows"]),
                   "total":data["total"],"frame_stable":whole_frame,
                   "native_edit_probe":data["room_native_edit_probe"],
