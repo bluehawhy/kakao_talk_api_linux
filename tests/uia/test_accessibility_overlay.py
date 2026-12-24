@@ -838,6 +838,27 @@ class SeparateWindowContextTests(unittest.TestCase):
         return overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
                                allow_current_room=True,scope=scope)
 
+    def test_auto_exact_foreground_room_reads_duplicate_title_without_action_permission(self):
+        self.add_room_binding()
+        self.room.side_effect=DesktopError("room_ambiguous")
+        # The public explicit path still needs the original title-unique
+        # proof. Only server-pinned auto diagnostic scope bypasses it.
+        with self.assertRaisesRegex(DesktopError,"accessibility_room_context_unverified"):
+            self.explicit("room")
+        self.room.reset_mock()
+        result=overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                               scope="room",allow_current_room=True,allow_unpainted_read=True,
+                               expected_room_focus=self.focus)
+        self.assertEqual(result["context_binding"]["x11_window"],self.focus.window)
+        self.assertEqual(result["actionable"],[])
+        self.room.assert_not_called()
+        other=type(self.focus)(self.focus.window+1,self.focus.window+1,self.focus.title,
+                    self.focus.pid,self.focus.process_start)
+        with self.assertRaisesRegex(DesktopError,"accessibility_room_context_unverified"):
+            overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                            scope="room",allow_current_room=True,allow_unpainted_read=True,
+                            expected_room_focus=other)
+
     def test_readonly_bubble_in_verified_subtree_unmasks_only_that_edit(self):
         # A real read-only Edit has no point ownership flags. It is not an
         # input target. The same room's writable composer remains masked.

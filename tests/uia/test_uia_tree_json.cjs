@@ -20,8 +20,8 @@ function fixture(response,clipboard=async value=>{}) {
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
     api:async (path,options)=>{requests.push(path);const data=await response(options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
-  vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {requests,copied,el:n=>get("uia-tree-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire(event)},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  get("uia-diagnostic-scope").value="main";vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
+  return {requests,copied,el:n=>get("uia-tree-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
 test("authenticated viewer copies exact UIA Name snapshots and numeric rows but no tickets or images",async()=>{
@@ -38,7 +38,7 @@ test("authenticated viewer copies exact UIA Name snapshots and numeric rows but 
   assert.equal(f.el("button").disabled,true);
   await f.el("button").fire("click");assert.equal(f.requests.length,0);
   f.session("token");await f.el("button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=main"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=auto"]);
   assert.deepEqual(JSON.parse(f.el("json").value),withBinding(report));
   assert.equal(f.el("dialog").open,true);
   await f.el("copy").fire("click");assert.deepEqual(JSON.parse(f.copied[0]),withBinding(report));
@@ -221,7 +221,7 @@ test("explicit main/room scope labels and context binding separate numeric and o
   assert.equal(value.window_contexts.main.win32,null);
   assert.equal(value.window_contexts.room.win32.hwnd,201);
   assert.match(f.el("title").textContent,/열린 대화창/);
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=main","/v1/desktop/chat-send/accessibility/names?scope=room"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=auto","/v1/desktop/chat-send/accessibility/names?scope=auto"]);
 });
 
 test("JSON copies only coordinate context verified against aligned numeric rows",async()=>{
@@ -237,7 +237,7 @@ test("both raw tree buttons read selected room scope after mobile input",async()
   f.session("viewer");f.scope("room","input");
   for(const btn of ["normal","button"]){
     await f.el(btn).fire("click");
-    assert.match(f.requests.at(-1),btn==="normal"?/scope=room&bubbles=false$/:/scope=room$/);
+    assert.match(f.requests.at(-1),btn==="normal"?/scope=auto&bubbles=false$/:/scope=auto$/);
     assert.match(f.el("status").textContent,/열린 대화창/);
     f.el("dialog").close();
   }
@@ -255,7 +255,7 @@ test("room original JSON retains each readonly bubble provider separately; geome
   f.el("dialog").close();
   await f.el("normal").fire("click");
   assert.equal(JSON.parse(f.el("json").value).room_bubble_reads,undefined);
-  assert.match(f.requests.at(-1),/scope=room&bubbles=false$/);
+  assert.match(f.requests.at(-1),/scope=auto&bubbles=false$/);
 });
 
 test("explicit bound room native-only receipt retains readonly values without image or tickets",async()=>{

@@ -25,8 +25,8 @@ function fixture(api){
     URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL:x=>revoked.push(x)},
     api:async (path,options)=>{requests.push(path);requestOptions.push(options);const data=await api(path,options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{}};
   world.window.matchMedia=()=>({matches:true});
-  vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire(event)},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  get("uia-diagnostic-scope").value="main";vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
+  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const example={total:2,bounds:[0,0,400,640],png:"AA==",name_scope:"signed_in_main",names:[
   {id:1,status:"read",source:"uia_current_name",name:"채팅"},
@@ -42,7 +42,7 @@ test("maps actual image coordinates, toggles rows and highlights without clickin
     return {...example,visual_ticket:"ignored",self_open_ticket:"ignored"};
   }); f.session("short");
   await f.el("button").fire("click");
-  assert.equal(f.requests[0],"/v1/desktop/chat-send/accessibility/names?image=true&scope=main");
+  assert.equal(f.requests[0],"/v1/desktop/chat-send/accessibility/names?image=true&scope=auto");
   assert.equal(f.el("svg").attrs.viewBox,"0 0 400 640");
   assert.equal(f.el("rows").children.length,2);
   assert.equal(f.el("rows").children[0].children[4].textContent,"읽음 · “채팅” · UIA CurrentName");
@@ -73,7 +73,7 @@ test("old verification controls still require the separate legacy comparison req
   await f.el("button").fire("click");
   assert.equal(f.el("open").hidden,true);
   await f.el("mode").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=main","/v1/desktop/screenshot?accessibility_overlay=true"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=auto","/v1/desktop/screenshot?accessibility_overlay=true"]);
   assert.equal(f.el("open").hidden,false);
   assert.equal(f.el("rows").children[0].children[4].textContent,"원문 미조회");
 });
@@ -93,7 +93,7 @@ test("unverified native main view shows a geometry map and offers only an explic
   assert.equal(f.el("preview-button").hidden,false);
   assert.equal(f.requests.length,1);
   await f.el("preview-button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=main","/v1/desktop/screenshot?accessibility_overlay=true"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=auto","/v1/desktop/screenshot?accessibility_overlay=true"]);
   assert.equal(f.el("svg").attrs.viewBox,"0 0 1280 800");
   assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
   assert.equal(f.el("image").hidden,false);
@@ -211,13 +211,13 @@ test("main comparison discards unexpected room identity and hit fields",async()=
 });
 
 test("scope switch cancels pending main comparison and never falls back on room activation failure",async()=>{
-  let finish;const f=fixture(path=>path.includes("scope=main")?new Promise(r=>finish=r):
+  let finish,first=true;const f=fixture(()=>first?(first=false,new Promise(r=>finish=r)):
     Promise.reject(Object.assign(Error(),{code:"accessibility_room_not_active"})));
   f.session("viewer");const pending=f.el("button").fire("click");
   f.scope("room");finish(example);await pending;
   assert.notEqual(f.el("dialog").open,true);
   await f.el("button").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=main","/v1/desktop/chat-send/accessibility/names?image=true&scope=room"]);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=auto","/v1/desktop/chat-send/accessibility/names?image=true&scope=auto"]);
   assert.match(f.el("status").textContent,/열린 대화창.*활성화되지 않았어요/);
   assert.notEqual(f.el("dialog").open,true);
 });
@@ -236,30 +236,6 @@ test("comparison rejects missing or contradictory requested context binding befo
   }
 });
 
-test("explicit activation makes one scope request and refreshes only after confirmed matching result",async()=>{
-  let resolve;const f=fixture(path=>path.includes("/activate?")?new Promise(r=>resolve=r):room);
-  f.scope("room");f.session("viewer");
-  const pending=f.el("activate").fire("click");
-  assert.equal(f.el("activate").disabled,true);
-  await f.el("button").fire("click");
-  await f.el("activate").fire("click");
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/activate?scope=room"]);
-  resolve({state:"activated",scope:"room",active_window:{scope:"room",title:"가상 방",x11_window:101,hwnd:201},raise_requested:true,above_previous_window:null});await pending;
-  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/activate?scope=room","/v1/desktop/chat-send/accessibility/names?image=true&scope=room"]);
-  assert.equal(f.el("dialog").open,true);
-  assert.deepEqual(JSON.parse(f.requestOptions[0].body),{room_title:null});
-  assert.match(f.el("status").textContent,/앞으로 올리기 요청됨 · 이전 창 대비 쌓임 순서 미확인/);
-});
-test("activation failure and stale scope response never trigger a new comparison",async()=>{
-  for(const late of [false,true]){
-    let resolve;const f=fixture(()=>late?new Promise(r=>resolve=r):Promise.reject(Object.assign(Error(),{code:"room_target_not_enrolled"})));
-    f.session("viewer");const pending=f.el("activate").fire("click");
-    if(late){f.scope("room");resolve({state:"activated",scope:"main"});}
-    await pending;
-    assert.equal(f.requests.length,1);assert.notEqual(f.el("dialog").open,true);
-    if(!late)assert.match(f.el("status").textContent,/room_target_not_enrolled/);
-  }
-});
 test("coordinates distinguish overlay aligned, X11 relative, and absolute; malformed rows fail closed",async()=>{
   const c={x11_origin:[100,200],aligned_origin:[110,205],rows:example.rows.map(([id,x,y,w,h])=>({
     id,window_relative:[x+10,y+5,w,h],absolute:[x+110,y+205,w,h]}))};
@@ -269,26 +245,6 @@ test("coordinates distinguish overlay aligned, X11 relative, and absolute; malfo
     if(invalid)assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
     else assert.match(f.el("rows").children[0].children[2].textContent,/정렬: 12, 40, 30, 30\n창 상대: 22, 45, 30, 30\n절대: 122, 245, 30, 30/);
   }
-});
-
-test("verified room title is retained across scope switch and encoded exactly for activation",async()=>{
-  const title="가상 방 🩷";
-  const detail={...room,switch_room_title:title,active_window:{scope:"room",title,x11_window:101,hwnd:201}};
-  const f=fixture(path=>path.includes("/activate?")?{state:"activated",scope:"room",switch_room_title:title,active_window:detail.active_window}:detail);
-  f.session("viewer");f.scope("room");await f.el("button").fire("click");f.el("dialog").close();
-  assert.match(f.el("window-context").textContent,/실제 활성 창: 가상 방/);
-  f.scope("main");f.scope("room");
-  await f.el("activate").fire("click");
-  assert.equal(f.requests[1],"/v1/desktop/chat-send/accessibility/activate?scope=room");
-  assert.deepEqual(JSON.parse(f.requestOptions[1].body),{room_title:title});
-  assert.equal(f.requests.length,3);
-});
-
-test("activation cannot refresh on success-looking response without valid actual window",async()=>{
-  const f=fixture(()=>({scope:"main",state:"activated"}));
-  f.session("viewer");await f.el("activate").fire("click");
-  assert.equal(f.requests.length,1);
-  assert.match(f.el("status").textContent,/window_activation_unverified/);
 });
 
 test("read-only list Name is shown independently of unconfirmed hit and server action candidate",async()=>{
@@ -311,16 +267,16 @@ test("read-only list Name is shown independently of unconfirmed hit and server a
 });
 
 test("mobile input event immediately clears main inactive error and room query uses actual selected scope",async()=>{
-  const f=fixture(path=>path.endsWith("scope=main")?Promise.reject(Object.assign(Error(),{code:"accessibility_main_not_active"})):
+  let first=true;const f=fixture(()=>first?(first=false,Promise.reject(Object.assign(Error(),{code:"accessibility_main_not_active"}))):
     Promise.reject(Object.assign(Error(),{code:"accessibility_room_not_active"})));
   f.session("viewer");await f.el("button").fire("click");
   assert.match(f.el("status").textContent,/카카오톡 메인 창.*accessibility_main_not_active/);
   f.scope("room","input");
-  assert.match(f.el("status").textContent,/열린 대화창 · 조회 대상 변경됨/);
+  assert.equal(f.el("status").textContent,"");
   assert.doesNotMatch(f.el("status").textContent,/accessibility_main_not_active/);
   f.scope("room","change");
   await f.el("button").fire("click");
-  assert.match(f.requests[1],/scope=room$/);
+  assert.match(f.requests[1],/scope=auto$/);
   assert.match(f.el("status").textContent,/열린 대화창.*accessibility_room_not_active/);
 });
 test("late main failure cannot replace room selection notice",async()=>{
@@ -328,7 +284,7 @@ test("late main failure cannot replace room selection notice",async()=>{
   const f=fixture(()=>new Promise((_,r)=>reject=r));
   f.session("viewer");const pending=f.el("button").fire("click");
   f.scope("room","input");reject(Object.assign(Error(),{code:"accessibility_main_not_active"}));await pending;
-  assert.match(f.el("status").textContent,/열린 대화창 · 조회 대상 변경됨/);
+  assert.equal(f.el("status").textContent,"");
   assert.doesNotMatch(f.el("status").textContent,/accessibility_main_not_active/);
 });
 
@@ -337,7 +293,7 @@ test("active manual room can be inspected even when no switch target is saved",a
     active_window:{scope:"room",title:"가상 대화창",x11_window:101,hwnd:201}}));
   f.session("viewer");f.scope("room");await f.el("button").fire("click");
   assert.equal(f.el("dialog").open,true);
-  assert.match(f.el("window-context").textContent,/실제 활성 창: 가상 대화창.*저장된 전환 대상 없음.*현재 활성 대화창 조회는 가능/);
+  assert.match(f.el("summary").textContent,/현재 대화창 읽기 전용/);
 });
 test("explicit mismatched requested_scope is rejected on result and error",async()=>{
   for(const error of [false,true]){

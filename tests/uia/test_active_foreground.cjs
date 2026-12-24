@@ -1,0 +1,75 @@
+const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const html=fs.readFileSync(new URL('../../index.html',require('node:url').pathToFileURL(__filename)),'utf8');
+const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]);
+class Node{
+  constructor(){this.events={};this.children=[];this.dataset={};this.value='';this.replacements=0;}
+  addEventListener(n,f){(this.events[n]??=[]).push(f);}
+  dispatchEvent(event){return this.fire(event.type);}
+  fire(n){return this.events[n]?.reduce((last,f)=>f(),undefined);}
+  replaceChildren(...children){this.children=children;this.replacements++;}
+}
+const A='a'.repeat(64),B='b'.repeat(64),main={scope:'main',title:'카카오톡',x11_window:11,hwnd:21},room={scope:'room',title:'합성 방',x11_window:12,hwnd:22};
+const list={windows:[{...main,id:A,active:true},{...room,id:B,active:false}]};
+function fixture(handler){
+  const nodes={},el=n=>nodes[n]??=new Node(),requests=[],events=[];
+  const world={document:{getElementById:el,createElement:()=>new Node()},window:new Node(),token:'viewer',
+    Event:class{constructor(type){this.type=type;}},setTimeout:()=>1,clearTimeout:()=>{},
+    uiaNumberActions:{isBusy:()=>false},expireSession:()=>{world.token='';},
+    api:async(path,options)=>{requests.push({path,options});return handler(path,options);}};
+  world.window.addEventListener('kakao-uia-foreground',()=>events.push(el('uia-diagnostic-scope').value));
+  vm.createContext(world);vm.runInContext(scripts.find(s=>s.includes('const uiaRoomIdentity=')),world);
+  vm.runInContext(scripts.find(s=>s.includes('const uiaForeground=')),world);
+  return {world,el,requests,events,poll:()=>vm.runInContext('uiaForeground.poll()',world),ready:()=>{
+    el('diagnostics-panel').open=true;el('status').dataset.kind='ready';}};
+}
+test('poll only connected expanded authenticated fold, observe actual status, no automatic activation',async()=>{
+  let current=main;const f=fixture(path=>path.endsWith('/active')?{state:'verified',active_window:current}:list);
+  await f.poll();assert.equal(f.requests.length,0);f.ready();await f.poll();
+  assert.equal(f.requests.length,2);assert.equal(f.el('uia-diagnostic-scope').value,'main');
+  assert.match(f.el('uia-diagnostic-scope').textContent,/카카오톡/);
+  assert.equal(f.el('uia-window-list').children.length,3);
+  const renders=f.el('uia-window-list').replacements;
+  await f.poll();assert.equal(f.requests.length,3);assert.equal(f.el('uia-window-list').replacements,renders);
+  current=room;await f.poll();assert.equal(f.el('uia-diagnostic-scope').value,'room');
+  assert.deepEqual(f.events,['main','room']);assert.equal(f.el('uia-window-list').replacements,renders);
+  assert.ok(f.requests.every(r=>!r.options||r.options.method!=='POST'));
+  f.el('status').dataset.kind='error';f.world.window.fire('kakao-viewer-state-changed');
+  assert.equal(f.el('uia-diagnostic-scope').value,null);assert.equal(f.el('uia-window-list').disabled,true);
+});
+test('explicit selection submits one opaque ID and never derives diagnostic scope from selected room',async()=>{
+  let current=main,resolve;
+  const f=fixture(path=>path.endsWith('/active')?{state:'verified',active_window:current}:path.endsWith('/windows')?list:new Promise(r=>resolve=r));
+  f.ready();await f.poll();const combo=f.el('uia-window-list');combo.value=B;
+  const pending=combo.fire('change');assert.equal(f.el('uia-diagnostic-scope').value,null);
+  assert.deepEqual(JSON.parse(f.requests.at(-1).options.body),{window_id:B});
+  assert.equal(f.requests.at(-1).path,'/v1/desktop/chat-send/accessibility/windows/activate');
+  current=room;resolve({state:'activated',active_window_id:B,active_window:{...room,id:B},above_verified_windows:true});await pending;
+  await new Promise(r=>setImmediate(r));assert.equal(f.el('uia-diagnostic-scope').value,'room');
+  assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,1);
+  assert.match(f.el('uia-window-status').textContent,/다른 카카오톡 창보다 위에 있음/);
+});
+test('late foreground response after disconnect or logout cannot restore a window',async()=>{
+  let resolve;const f=fixture(()=>new Promise(r=>resolve=r));f.ready();const pending=f.poll();
+  f.world.token='';f.world.window.fire('kakao-chat-session');resolve({state:'verified',active_window:room});await pending;
+  assert.equal(f.el('uia-diagnostic-scope').value,null);assert.equal(f.el('uia-window-list').disabled,true);
+});
+test('inventory failure does not erase separately verified active window',async()=>{
+  const f=fixture(path=>path.endsWith('/active')?{state:'verified',active_window:main}:Promise.reject(Error('unavailable')));
+  f.ready();await f.poll();assert.equal(f.el('uia-diagnostic-scope').value,'main');assert.equal(f.el('uia-window-list').disabled,true);
+});
+
+test('duplicate title windows use separate opaque IDs and popup only shows observed status',async()=>{
+  const C='c'.repeat(64),D='d'.repeat(64),popup={scope:'popup_or_unverified',title:'합성 팝업',x11_window:13,hwnd:23};
+  let actual=main;
+  const inventory={windows:[{...main,id:A,active:true},{...room,id:B,active:false},
+    {...room,x11_window:14,hwnd:24,id:C,active:false},{...popup,id:D,active:false}]};
+  const f=fixture(path=>path.endsWith('/active')?{active_window:actual,state:actual===popup?'unverified':'verified'}:inventory);
+  f.ready();await f.poll();
+  const options=f.el('uia-window-list').children.filter(n=>[B,C].includes(n.value));
+  assert.equal(options.length,2);
+  assert.notEqual(options[0].textContent,options[1].textContent);
+  actual=popup;await f.poll();
+  assert.equal(f.el('uia-diagnostic-scope').value,null);
+  assert.match(f.el('uia-diagnostic-scope').textContent,/합성 팝업/);
+  assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,0);
+});

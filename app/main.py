@@ -56,6 +56,7 @@ from app.uia import chat_tree
 from app.history import visible_bubbles
 from app.desktop import window_maximize
 from app.desktop.window_switch import WindowSwitch, WindowSwitchError
+from app.desktop.window_inventory import WindowInventory, WindowInventoryError
 from app.handler.hybrid_review import HybridReview
 from app.handler.open_review import OpenReview
 from app.handler.live_search_check import LiveSearchCheck, LiveSearchError
@@ -1166,23 +1167,100 @@ def inspect_login_accessibility(authorization: str | None = Header(default=None)
 
 _uia_diagnostics=AccessibilityDiagnostics()
 _window_switch=WindowSwitch()
+_window_inventory=WindowInventory()
+
+
+class UiaWindowInventoryActivation(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    window_id:StrictStr=Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@app.get("/v1/desktop/chat-send/accessibility/windows")
+def list_accessibility_windows(authorization: str | None = Header(default=None)) -> Response:
+    """Read only independently verified Kakao top-level window identities."""
+    def authorize():
+        authorize_viewer_session(authorization)
+    try:
+        authorize()
+        result=_window_inventory.inventory(authorization,authorize,
+            verified_open=_current_chat.verified_open_focus(),room_pin=_window_switch._pin(authorization))
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError):
+        return JSONResponse({"state":"unverified","windows":[],"complete":False,"active_window_id":None},
+                            headers=NO_STORE)
+
+
+@app.post("/v1/desktop/chat-send/accessibility/windows/activate")
+def activate_inventory_window(body: UiaWindowInventoryActivation,
+                              authorization: str | None = Header(default=None)) -> Response:
+    """Explicitly focus one exact opaque inventory ID, no arbitrary title or XID."""
+    def authorize():
+        authorize_viewer_session(authorization)
+    try:
+        authorize()
+        result=_window_inventory.activate(body.window_id,authorization,authorize,_uia_diagnostics.invalidate_all,
+            verified_open=_current_chat.verified_open_focus(),room_pin=_window_switch._pin(authorization))
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except WindowInventoryError as exc:
+        print("KAKAO_WINDOW_INVENTORY blocked",exc.code,"attempted",exc.attempted,flush=True)
+        return JSONResponse({"detail":{"code":exc.code,"action_attempted":exc.attempted}},
+                            status_code=409,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError):
+        return JSONResponse({"detail":{"code":"window_inventory_unverified","action_attempted":False}},
+                            status_code=409,headers=NO_STORE)
+
+
+@app.get("/v1/desktop/chat-send/accessibility/active")
+def active_accessibility_scope(authorization: str | None = Header(default=None)) -> Response:
+    """Discover the actual foreground scope, without activation or a UIA action."""
+    def authorize():
+        authorize_viewer_session(authorization)
+
+    try:
+        authorize()
+        result=_window_switch.active_status(authorization,authorize,
+            verified_open=_current_chat.verified_open_focus(),
+            invalidate=_uia_diagnostics.invalidate_all,
+            remember=lambda target:_window_inventory.remember_active(authorization,target))
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError):
+        return JSONResponse({"state":"unverified","active_window":None,"switch_room_title":None},
+                            headers=NO_STORE)
 
 
 @app.post("/v1/desktop/chat-send/accessibility/names")
-def inspect_accessibility_names(image: bool = False, scope: Literal["main","room"] | None = None, bubbles: bool = True, authorization: str | None = Header(default=None)) -> Response:
+def inspect_accessibility_names(image: bool = False, scope: Literal["main","room","auto"] | None = None, bubbles: bool = True, authorization: str | None = Header(default=None)) -> Response:
     """Read-only snapshot; main-only action references, never input values."""
     def authorize():
         authorize_viewer_session(authorization)
 
+    requested_scope=scope
+    auto_target=None
     try:
         # Keep snapshot, optional room pin and action ticket issuance inside
         # the same desktop transaction as the activation endpoint.
         with desktop_transaction(timeout=3):
             authorize()
+            if scope=="auto":
+                auto_target=_window_switch.active_target(authorization,authorize,
+                    verified_open=_current_chat.verified_open_focus(),
+                    invalidate=_uia_diagnostics.invalidate_all)
+                if auto_target is None or auto_target.scope not in {"main","room"}:
+                    raise DesktopError("accessibility_active_scope_unverified")
+                scope=auto_target.scope
+                _window_inventory.remember_active(authorization,auto_target)
             read_bubbles=scope=="room" and bubbles
             data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,
                                      scope=scope,read_bubbles=read_bubbles,
-                                     allow_unpainted_read=scope is not None)
+                                     allow_unpainted_read=scope is not None,
+                                     **({"expected_room_focus":auto_target.focus}
+                                        if auto_target is not None and scope=="room" else {}))
             keys=("bounds","total","rows","name_scope","names")
             result={key:data[key] for key in keys}
             for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only","frame_stable"):
@@ -1194,7 +1272,15 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                         (scope=="room" and (data["name_scope"]!="verified_chat_room" or data.get("actionable")!=[])) or
                         (scope=="main" and data["name_scope"]=="verified_chat_room")):
                     raise DesktopError("accessibility_context_binding_unverified")
-                result["requested_scope"]=scope
+                if auto_target is not None and (
+                    (binding["x11_window"],binding["hwnd"],binding["win32_pid"])!=
+                    (auto_target.focus.window,auto_target.native.hwnd,auto_target.native.pid) or
+                    data["_native_scope_title"]!=auto_target.focus.title or
+                    tuple(data["window_identity"]["x11"]["rect"])!=auto_target.rect):
+                    raise DesktopError("accessibility_window_changed")
+                if auto_target is not None and scope=="room":
+                    _window_switch.recheck_read_only_room(auto_target,authorize)
+                result["requested_scope"]=requested_scope
                 result["active_window"]={"scope":scope,"title":data["_native_scope_title"],
                                         "x11_window":binding["x11_window"],"hwnd":binding["hwnd"]}
                 result["switch_room_title"]=(_window_switch.remember_snapshot(data,authorization,authorize,verified_open=_current_chat.verified_open_focus())
@@ -1227,7 +1313,8 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
         fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed",
                "search_client_changed","accessibility_room_scope_unverified","accessibility_main_not_active",
                "accessibility_room_not_active","accessibility_room_context_unverified",
-               "accessibility_main_context_unverified","accessibility_context_binding_unverified"}
+               "accessibility_main_context_unverified","accessibility_context_binding_unverified",
+               "accessibility_active_scope_unverified"}
         code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
         # These are fixed receipts. Never log the exception payload, native
         # stdout, Name strings, credentials, screenshot or bearer token.
@@ -1267,10 +1354,10 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
         # The requested scope is a public fixed enum, not a room name.
         # Capture it in each failure receipt so old main results are never
         # mistaken for a new room request or a successful fallback.
-        print("KAKAO_UIA_NAME blocked",reason,"requested_scope",scope or "legacy",flush=True)
+        print("KAKAO_UIA_NAME blocked",reason,"requested_scope",requested_scope or "legacy",flush=True)
         detail={"code":code,"reason":reason}
-        if scope is not None:
-            detail["requested_scope"]=scope
+        if requested_scope is not None:
+            detail["requested_scope"]=requested_scope
         return JSONResponse({"detail":detail},status_code=409,headers=NO_STORE)
 
 

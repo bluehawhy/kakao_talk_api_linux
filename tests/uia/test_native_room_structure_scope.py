@@ -1,0 +1,34 @@
+"""Static native contract checks; runtime Wine observations remain separate."""
+from pathlib import Path
+import unittest
+
+SOURCE=(Path(__file__).resolve().parents[2]/"docker/kakao-accessibility.cpp").read_text()
+
+class NativeRoomStructureTests(unittest.TestCase):
+    def setUp(self):
+        self.body=SOURCE.split("static int probe_room_structure(const Client &c)",1)[1].split("static int act(",1)[0]
+
+    def test_read_only_fixed_receipt(self):
+        self.assertIn('puts(ok?"room_structure verified":"room_structure unverified")',self.body)
+        for forbidden in ("SendInput","SetFocus","SetValue","Invoke(","GetText(","get_CurrentValue","printf(","ElementFromPoint"):
+            self.assertNotIn(forbidden,self.body)
+        self.assertIn("!c.expected_xid",self.body)
+        self.assertIn("reserved_room_title(c.title)",self.body)
+        self.assertIn("scoped_diagnostic_name_member",self.body)
+
+    def test_requires_distinct_chat_semantics(self):
+        for marker in ("UIA_EditControlTypeId","UIA_ListControlTypeId","UIA_DocumentControlTypeId",
+                       "UIA_IsPasswordPropertyId)==0","writable_composer","edit_count!=1",
+                       "name_is(e.get(),c.title)","header_count!=1","UIA_ButtonControlTypeId",
+                       "r.bottom<=composer.top+2","r.top>=header.bottom",
+                       "history && button && c.guard()"):
+            self.assertIn(marker,self.body)
+
+    def test_dispatch_requires_exact_xid_and_title(self):
+        self.assertIn('if(!wcscmp(mode,L"probe_room_structure")) return probe_room_structure(c);',SOURCE)
+        self.assertIn('room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;',SOURCE)
+        self.assertIn('((room_structure_mode || room_bubbles_mode',SOURCE)
+        self.assertIn('(composer||native_window||clip_room)?argv[2]:nullptr',SOURCE)
+
+if __name__=="__main__":
+    unittest.main()

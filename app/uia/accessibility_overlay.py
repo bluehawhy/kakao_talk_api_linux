@@ -707,7 +707,7 @@ def room_edit_diagnostics(data):
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
             native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None,
-            read_bubbles=False, allow_unpainted_read=False):
+            read_bubbles=False, allow_unpainted_read=False, expected_room_focus=None):
     control = control or DesktopControl()
     # Actions and implicit probes retain all original frame guards. Only an
     # explicitly bound current-window Name or internal main target query
@@ -718,6 +718,10 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
     if allow_unpainted_read and not numeric_main_read and (scope not in {"main","room"} or
                                  not include_names or not native_context or tab_target is not None):
         raise ValueError("invalid unpainted UIA read")
+    if expected_room_focus is not None and (scope!="room" or not include_names or
+            not native_context or not allow_unpainted_read or not allow_current_room or
+            target_name is not None or result_title_key is not None or tab_target is not None):
+        raise ValueError("invalid exact room scope")
     if read_bubbles and (scope!="room" or not include_names):
         raise ValueError("invalid window scope")
     if scope not in (None,"main","room") or (scope is not None and
@@ -750,7 +754,11 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 # changed process/root, or unavailable geometry. This differs
                 # from selecting the wrong foreground window; don't say that
                 # the main window needs activation and never fall back to it.
-                assert_unique_room(focus.title,focus)
+                if expected_room_focus is not None:
+                    if focus!=expected_room_focus or current_focus()!=focus:
+                        raise DesktopError("accessibility_room_context_unverified")
+                else:
+                    assert_unique_room(focus.title,focus)
                 geo=control.window_geometry(focus.window)
                 shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
             except (DesktopError,ValueError,OSError,KeyError):
@@ -794,6 +802,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             try:
                 # Recheck current keyboard focus, exact unique title, PID and
                 # process start without activating or reopening any window.
+                if expected_room_focus is not None:
+                    return current_focus()==focus==expected_room_focus
                 assert_unique_room(focus.title,focus)
                 return True
             except (DesktopError,ValueError,OSError):

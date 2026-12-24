@@ -15,7 +15,7 @@ from threading import Lock
 from app.handler.auto_self_room import _geometry, _main_shell
 from app.handler.closed_room_target import Shell
 from app.desktop.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
-from app.handler.internal_draft import Focus
+from app.handler.internal_draft import Focus, current_focus
 from app.handler.internal_room_target import _unique_candidate, _validate_name
 
 _STACK = re.compile(rb"_NET_CLIENT_LIST_STACKING\(WINDOW\): window id #(.*)\n?\Z")
@@ -148,12 +148,39 @@ def _measure(scope,title,control):
     return Target(scope,focus,native,tuple(rect))
 
 
+def _measure_focus(focus,control):
+    """Exact already foreground Kakao Focus, without title-uniqueness lookup.
+
+    This is a read-only automatic diagnostic path, never used in activation
+    or send/recipient authorization. The selected XID identifies duplicate
+    titles independently and must retain its current native root.
+    """
+    if current_focus()!=focus or _x11_foreground()!=focus.window:
+        raise WindowSwitchError("window_switch_source_unverified")
+    size=control.window_geometry(focus.window)
+    shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,size["width"],size["height"])
+    rect=tuple(_geometry(shell))
+    native=_native_probe(focus)
+    x,y,w,h=rect
+    nx,ny,nw,nh=native.rect
+    if (not native.foreground or
+            max(abs(a-b) for a,b in zip((x,y,x+w,y+h),(nx,ny,nx+nw,ny+nh)))>48):
+        raise WindowSwitchError("window_switch_geometry_unverified")
+    if (current_focus()!=focus or _x11_foreground()!=focus.window or
+            tuple(_geometry(shell))!=rect or _native_probe(focus)!=native or
+            current_focus()!=focus):
+        raise WindowSwitchError("window_switch_target_changed")
+    return Target("room",focus,native,rect)
+
+
 class WindowSwitch:
     def __init__(self, *, desktop=None, clock=time.monotonic):
         self.desktop=desktop or DesktopControl()
         self.clock=clock
         self._lock=Lock()
         self._rooms={}
+        self._structural_rooms={}
+        self._observed_foreground=object()
 
     def _pin(self,authorization):
         key=_hash(authorization)
@@ -222,6 +249,106 @@ class WindowSwitch:
         if not source.native.foreground or source.focus.window!=active:
             raise WindowSwitchError("window_switch_source_unverified")
         return source
+
+    def _structural_room(self,target,authorize):
+        """Cache only a short-lived structural verdict, keyed by exact identity.
+
+        The native probe sees only same-root roles and geometry, not content.
+        A failed or incomplete probe never authorizes the automatic room path.
+        """
+        key=target.identity()
+        now=self.clock()
+        with self._lock:
+            self._structural_rooms={k:v for k,v in self._structural_rooms.items() if v[0]>now}
+            cached=self._structural_rooms.get(key)
+        if cached is not None and cached[1]==target.rect:
+            return cached[2]
+        authorize()
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe","probe_room_structure",target.focus.title,
+                     expected_xid=target.focus.window,timeout=3)
+            if raw.strip() not in {b"room_structure verified",b"room_structure unverified"}:
+                return False
+            actual=_measure_focus(target.focus,self.desktop)
+            if actual!=target or not actual.native.foreground:
+                return False
+            verified=raw.strip()==b"room_structure verified"
+            authorize()
+        except (DesktopError,ValueError,OSError,KeyError):
+            return False
+        with self._lock:
+            while len(self._structural_rooms)>=16:
+                del self._structural_rooms[next(iter(self._structural_rooms))]
+            self._structural_rooms[key]=(self.clock()+10,target.rect,verified)
+        return verified
+
+    def _observe_foreground(self,target,invalidate):
+        # Caller holds desktop_transaction. The monotonic scope observation
+        # invalidates every viewer's old numbered action proof on change.
+        identity=target.identity() if target is not None else None
+        if identity!=self._observed_foreground:
+            if invalidate is not None:
+                invalidate()
+            self._observed_foreground=identity
+
+    def active_target(self,authorization,authorize,*,verified_open=None,invalidate=None,
+                      lock_timeout=3):
+        """Read the exact current X11+Win32 foreground; never switch or raise.
+
+        A non-main Kakao HWND isn't automatically a chat: a notification or
+        other popup can have its own title. Only a previously proven opened
+        room or the session's exact room pin can authorize auto room scope.
+        """
+        with desktop_transaction(timeout=lock_timeout):
+            authorize()
+            pin=self._pin(authorization)
+            try:
+                active=_x11_foreground()
+                try:
+                    main=_measure("main",None,self.desktop)
+                except (DesktopError,ValueError,OSError,KeyError):
+                    main=None
+                if main is not None and main.native.foreground and main.focus.window==active:
+                    target=main
+                else:
+                    focus=current_focus()
+                    if focus.window!=active:
+                        raise WindowSwitchError("window_switch_source_unverified")
+                    target=_measure_focus(focus,self.desktop)
+                    if target.focus!=focus or not target.native.foreground:
+                        raise WindowSwitchError("window_switch_source_unverified")
+                    known=(
+                        (pin is not None and pin.identity()==target.identity()) or
+                        (isinstance(verified_open,Focus) and verified_open==focus and
+                         not (pin is not None and pin.focus==focus and pin.identity()!=target.identity()))
+                    )
+                    if not known and not self._structural_room(target,authorize):
+                        target=Target("popup_or_unverified",target.focus,target.native,target.rect)
+                if _x11_foreground()!=target.focus.window:
+                    raise WindowSwitchError("window_switch_source_unverified")
+                authorize()
+                self._observe_foreground(target,invalidate)
+                return target
+            except (DesktopError,ValueError,OSError,KeyError):
+                authorize()
+                self._observe_foreground(None,invalidate)
+                return None
+
+    def recheck_read_only_room(self,target,authorize):
+        authorize()
+        if target.scope!="room" or _measure_focus(target.focus,self.desktop)!=target:
+            raise WindowSwitchError("accessibility_window_changed")
+        authorize()
+
+    def active_status(self,authorization,authorize,*,verified_open=None,invalidate=None,
+                      remember=None):
+        target=self.active_target(authorization,authorize,verified_open=verified_open,
+                                  invalidate=invalidate,lock_timeout=.25)
+        if remember is not None:
+            remember(target)
+        return {"state":"verified" if target is not None and target.scope in {"main","room"} else "unverified",
+                "active_window":target.public() if target is not None else None,
+                "switch_room_title":self.room_title(authorization)}
 
     def activate(self,scope,room_title,authorization,authorize,invalidate):
         if scope not in {"main","room"} or (scope=="main" and room_title is not None):

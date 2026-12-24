@@ -5647,6 +5647,62 @@ static int direct_login_keys(const Client &c,bool password) {
     return guard()?0:98;
 }
 
+// A manually opened non-main HWND is not automatically a chat. This is
+// read-only semantics from its own exact active root: a room title header,
+// broad List/Document history and one writable lower Edit. No text values,
+// names, handles, or other metadata leave this diagnostic.
+static int probe_room_structure(const Client &c) {
+    const auto reply=[](bool ok){puts(ok?"room_structure verified":"room_structure unverified");return 0;};
+    if(!c.expected_xid || !c.guard() || reserved_room_title(c.title)) return reply(false);
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    if(width<180 || height<200) return reply(false);
+    auto tree=all_controls(c);
+    const int n=count(tree.get());
+    if(n<1) return reply(false);
+    RECT composer{},header{};
+    int edit_count=0,header_count=0;
+    std::vector<RECT> histories,buttons;
+    for(int i=0;i<n;++i) {
+        auto e=at(tree.get(),i); CONTROLTYPEID role=0; RECT r{};
+        if(!e || FAILED(e->get_CurrentControlType(&role)) ||
+           FAILED(e->get_CurrentBoundingRectangle(&r)) ||
+           !scoped_diagnostic_name_member(c,e.get(),r)) continue;
+        const LONG w=r.right-r.left,h=r.bottom-r.top;
+        const LONG y=r.top-c.bounds.top;
+        if(role==UIA_EditControlTypeId && y>=height*60/100 &&
+           r.bottom>=c.bounds.top+height*78/100 && w>=width/3 && h>=16 &&
+           explicit_bool(e.get(),UIA_IsEnabledPropertyId)!=0 &&
+           explicit_bool(e.get(),UIA_IsPasswordPropertyId)==0 &&
+           explicit_bool(e.get(),UIA_ValueIsReadOnlyPropertyId)!=1 &&
+           writable_composer(e.get())) {
+            composer=r; ++edit_count;
+        }
+        if((role==UIA_ListControlTypeId || role==UIA_DocumentControlTypeId) &&
+           y>=24 && y<=height/3 && w>=width*2/3 && h>=height/4)
+            histories.push_back(r);
+        if(y>=8 && r.bottom<=c.bounds.top+(height/4<120?height/4:120) &&
+           h>=5 && h<=48 && w>=5 && w<=width*9/10) {
+            if((role==UIA_TextControlTypeId || role==UIA_HeaderControlTypeId ||
+                role==UIA_HeaderItemControlTypeId) && name_is(e.get(),c.title)) {
+                // Nested duplicate identical geometry doesn't make a second
+                // room header. Different titles/rectangles do not corroborate.
+                if(!header_count || !EqualRect(&header,&r)) { header=r; ++header_count; }
+            }
+            if(role==UIA_ButtonControlTypeId && y>=20 && w<=80)
+                buttons.push_back(r);
+        }
+    }
+    if(edit_count!=1 || header_count!=1 || !c.guard()) return reply(false);
+    bool history=false,button=false;
+    for(const RECT &r:histories)
+        if(r.top>=header.bottom && r.bottom<=composer.top+2 &&
+           r.bottom>=composer.top-height/5) history=true;
+    for(const RECT &r:buttons)
+        if(r.top<header.bottom && r.bottom>header.top &&
+           (r.left>=header.right || r.right<=header.left)) button=true;
+    return reply(history && button && c.guard());
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"diagnose_input_compare")) {
@@ -5677,6 +5733,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_room_bubbles")) return inspect(c,nullptr,true,nullptr,nullptr,true,true);
     if(!wcscmp(mode,L"inspect_room_names")) return inspect(c,nullptr,true,nullptr,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
+    if(!wcscmp(mode,L"probe_room_structure")) return probe_room_structure(c);
     if(!wcscmp(mode,L"read_visible_bubbles")) return read_visible_bubbles(c,expected_text);
     if(!wcscmp(mode,L"probe_history_bottom")) return probe_history_bottom(c,expected_text);
     if(!wcscmp(mode,L"inspect_chat_tree")) return inspect_chat_tree(c,false);
@@ -5942,7 +5999,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
-    const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
+    const bool room_structure_mode=!wcscmp(mode,L"probe_room_structure");
+    const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;
     const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles");
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
     const bool direct_room_mode=!wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
@@ -5981,7 +6039,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
+       ((room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);
