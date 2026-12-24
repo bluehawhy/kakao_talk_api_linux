@@ -7,6 +7,7 @@ from io import BytesIO
 import os
 import re
 import sqlite3
+from app.runtime.ocr_policy import ocr_disabled
 import time
 from typing import Generic, TypeVar
 
@@ -246,6 +247,8 @@ class PreviewWatch:
         return self.read_list(image, label)
 
     def tick(self):
+        if ocr_disabled():
+            return
         sample = self.banner()
         if sample is None:
             self.misses += 1

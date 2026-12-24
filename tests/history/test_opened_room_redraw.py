@@ -70,7 +70,7 @@ class OpenedRoomRedrawTests(TestCase):
             self.assertNotIn(self.focus.title,log.getvalue())
             self.assertNotIn("alpha",log.getvalue())
             self.assertNotIn("beta",log.getvalue())
-            self.assertEqual(display.call_count,2)
+            self.assertEqual(display.call_count,0 if initial=="shapes" else 2)
             self.assertTrue(all(not any(a in str(c) for a in ("paste","press","scroll","click")) for c in hybrid.mock_calls))
         return receipt,hybrid
 
@@ -88,9 +88,11 @@ class OpenedRoomRedrawTests(TestCase):
         self.assertEqual(result["reason"],"detected_shapes")
         self.assertEqual(result["after"],list(self.normal))
 
-    def test_already_painted_open_still_changes_once(self):
+    def test_already_painted_open_does_not_resize(self):
         result,_=self.path(self.normal,self.full,initial="shapes")
         self.assertEqual((result["before_surface"],result["reason"]),("detected_shapes","detected_shapes"))
+        self.assertFalse(result["resize_confirmed"])
+        self.assertEqual(result["after"],list(self.normal))
 
     def test_resize_alone_is_not_render_success(self):
         result,_=self.path(self.normal,self.full,later="blue")

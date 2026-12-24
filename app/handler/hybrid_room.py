@@ -20,6 +20,7 @@ from app.uia import accessibility_navigation as nav
 from app.desktop import window_maximize
 from app.uia import tab_retry
 from app.uia.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
+from app.uia.search_row_names import result_name_states
 from app.handler.auto_self_room import AutoSelfError, AutoSelfRoom, Frame, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
 from app.handler.closed_room_target import ClosedRoomError, NativeSearch, Shell, copy_guarded_search, shell_identity, verified_new_foreground
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, DesktopControl, _run
@@ -115,8 +116,51 @@ def _result_hit(row):
     return nav._hit(row) or _result_title_owned(row)
 
 
+def _uia_result_choice(data):
+    """All visible titles must be distinguishable; only selected row is acted on."""
+    rows=candidate_result_rows(data)
+    if len(rows)>12:
+        _reject("room_ambiguous")
+    if not rows:
+        return None
+    geometries=[tuple(row[1:6]) for row in rows]
+    if len(set(geometries))!=len(rows):
+        _reject("room_ambiguous")
+    names=data.get("_open_result_names",{})
+    choices=[]
+    unknown=False
+    for row,key in zip(rows,geometries):
+        state=names.get(key,"unknown")
+        if row[10]&65536:
+            if state=="different":
+                _reject("hybrid_result_unverified")
+            state="exact"
+        if state=="exact":
+            choices.append(row)
+        elif state=="unknown":
+            unknown=True
+    if len(choices)>1:
+        _reject("room_ambiguous")
+    if unknown:
+        return None
+    if len(choices)!=1:
+        _reject("hybrid_result_unverified")  # Explicit different values, not a retry.
+    chosen=choices[0]
+    # No point-hit requirement for reading. A concrete foreign HWND is still
+    # contradictory; actual Win32 target hit and X11 pointer must be proved
+    # separately immediately before the one dispatch.
+    if chosen[10]&1 and chosen[10]&6!=6:
+        _reject("hybrid_control_unverified")
+    return chosen
+
+
 def result_rows(data):
     rows=candidate_result_rows(data)
+    if "_uia_exact_result" in data:
+        chosen=_uia_result_choice(data)
+        if chosen is None or tuple(chosen[1:6])!=data["_uia_exact_result"]:
+            _reject("hybrid_result_unverified")
+        return rows
     if not rows or len(rows)>12 or any(not _result_hit(r) or r[8] not in {4,5} for r in rows):
         # Only the anonymous role, geometry and boolean match/ownership flags
         # are needed to distinguish the result detector from name rejection.
@@ -287,6 +331,8 @@ def _plain_title_line(gray,language,*,threshold=None,profile=None):
     out=BytesIO()
     ImageOps.expand(enlarged,border=20,fill=255).save(out,format="PNG")
     try:
+        from app.runtime.ocr_policy import require_legacy_ocr
+        require_legacy_ocr()
         proc=subprocess.run(["tesseract","stdin","stdout","-l",language,"--psm","7","--dpi","300"],
             input=out.getvalue(),capture_output=True,check=False,timeout=2,
             env={**os.environ,"OMP_THREAD_LIMIT":"1"})
@@ -375,6 +421,8 @@ def _plain_korean_title(image,area):
     scaled=trimmed.resize((trimmed.width*5,trimmed.height*5))
     out=BytesIO();ImageOps.expand(scaled,border=15,fill=255).save(out,format="PNG")
     try:
+        from app.runtime.ocr_policy import require_legacy_ocr
+        require_legacy_ocr()
         result=subprocess.run(["tesseract","stdin","stdout","-l","kor","--psm","7"],
             input=out.getvalue(),capture_output=True,check=False,timeout=3,
             env={**os.environ,"OMP_THREAD_LIMIT":"1"})
@@ -385,15 +433,25 @@ def _plain_korean_title(image,area):
 
 
 def _row(data, name):
-    rows=result_rows(data)
+    names=data.get("_open_result_names")
+    # Read-only evidence can cover rows whose point ownership is unknown.
+    # Choosing a name and permission to dispatch are separate checks.
+    rows=candidate_result_rows(data) if names is not None else result_rows(data)
+    if not rows or len(rows)>12:
+        _reject("hybrid_result_unverified")
     img=_image(data)
     matched=[]
     unresolved=False
     print("KAKAO_HYBRID result_rows",len(rows),"uia_exact",sum(bool(r[10]&65536) for r in rows),flush=True)
     for row in rows:
         exact=bool(row[10]&65536)
-        if exact:
+        name_state=names.get(tuple(row[1:6]),"unknown") if names is not None else "unknown"
+        if exact and name_state=="different":
+            _reject("hybrid_result_unverified")
+        if exact or name_state=="exact":
             matched.append(row)
+            continue
+        if name_state=="different":
             continue
         expected=_norm(name)
         jamo=expected and all(0x3131<=ord(ch)<=0x318e for ch in expected)
@@ -433,6 +491,10 @@ def _row(data, name):
     if len(matched)>1:
         _reject("room_ambiguous")
     if len(matched)!=1 or unresolved:
+        _reject("hybrid_result_unverified")
+    # Do not turn a successful read into a new action capability. The existing
+    # result geometry, concrete owner checks and native title proof still apply.
+    if names is not None and matched[0] not in result_rows(data):
         _reject("hybrid_result_unverified")
     return matched[0]
 
@@ -480,6 +542,71 @@ class HybridRoom:
                     raise
                 print("KAKAO_HYBRID geometry_read_retry",str(exc),flush=True)
                 time.sleep(.25)
+
+    def _read_open_result_names(self,shell,data,name,authorize,*,required=False,native_only=False):
+        """Use the same scoped Name reader as the developer's original tree.
+
+        The names are transient, used here only to classify candidate titles.
+        Never copy names, previews, or diagnostic action tickets into the
+        opening snapshot. An unbound/different frame cannot authorize a click.
+        """
+        def unavailable(reason):
+            print("KAKAO_RESULT_NAMES",reason,flush=True)
+            if required:
+                _reject("hybrid_result_unverified")
+            return data
+        self._guard_shell(shell,data)
+        authorize()
+        try:
+            options={"allow_unpainted_read":True} if native_only else {}
+            current=inspect(authorize,self.desktop,include_names=True,native_context=True,
+                            scope="main",native_timeout=8,**options)
+            self._guard_shell(shell,current)
+            binding=current.get("context_binding",{})
+            if (current.get("name_scope")!="signed_in_main" or binding.get("scope")!="main" or
+                    binding.get("x11_window")!=shell.id or binding.get("foreground") is not True or
+                    not binding.get("hwnd") or not binding.get("win32_pid") or
+                    data["bounds"]!=current["bounds"] or
+                    (not native_only and not same_frame(_image(data),_image(current),data))):
+                if native_only:
+                    _reject("hybrid_window_unverified")
+                return unavailable("scope_or_frame_unverified")
+            before=candidate_result_rows(data)
+            after=candidate_result_rows(current)
+            states=result_name_states(before,after,current["names"],name)
+        except NamedChatError:
+            if native_only:
+                raise
+            return unavailable("read_unavailable")
+        except DesktopError as exc:
+            if native_only and str(exc) in {"accessibility_window_changed","accessibility_main_not_active",
+                                            "accessibility_main_context_unverified","accessibility_context_binding_unverified",
+                                            "accessibility_geometry_mismatch","search_client_changed"}:
+                raise
+            return unavailable("read_unavailable")
+        except (KeyError,TypeError,ValueError,OSError):
+            return unavailable("read_unavailable")
+        if states is None:
+            if native_only:
+                _reject("hybrid_result_unverified")
+            return unavailable("row_geometry_changed")
+        count={state:sum(value==state for value in states.values())
+               for state in ("exact","different","unknown")}
+        print("KAKAO_RESULT_NAMES read",len(states),"exact",count["exact"],
+              "different",count["different"],"unknown",count["unknown"],flush=True)
+        if not count["exact"] and not count["different"]:
+            return unavailable("all_names_unavailable")
+        return {**data,"_open_result_names":states}
+
+    def _recheck_open_result_names(self,shell,original,fresh,row,name,authorize):
+        previous=original.get("_open_result_names")
+        if previous is None:
+            return fresh
+        fresh=self._read_open_result_names(shell,fresh,name,authorize,required=True)
+        if (fresh.get("_open_result_names")!=previous or
+                _row(fresh,name)[1:6]!=row[1:6]):
+            _reject("hybrid_result_unverified")
+        return fresh
 
     def _main_target(self,shell,data,row,authorize,*,result=False,recovery=None):
         authorize()
@@ -582,6 +709,28 @@ class HybridRoom:
                 _reject("hybrid_click_unconfirmed")
             raise
         return point
+
+    def prepare_search_uia(self,name,*,authorize,before_search=None,expected_shell=None):
+        """Automated search, using only active-window accessibility/Win32 proof."""
+        from app.uia.automatic_navigation import ActiveMain
+        authorize()
+        shell=_main_shell(adaptive=True) if expected_shell is None else expected_shell
+        self.native.activate(shell)
+        if before_search is not None:
+            before_search(shell)
+            fresh=shell_identity(shell.id,focused=True)
+            if not self._same_client(shell,fresh):
+                _reject("task_window_changed")
+            shell=fresh
+        active=ActiveMain(shell,authorize,self.desktop)
+        active.ensure_tab("chats")
+        data=active.query(self,name)
+        return shell,data,True
+
+    def verify_search_uia(self,shell,name,*,authorize,recover=False):
+        """Fresh read-only exact search evidence; no typing or OCR."""
+        from app.uia.automatic_navigation import ActiveMain
+        return ActiveMain(shell,authorize,self.desktop).verify_query(self,name,recover=recover)
 
     def prepare_search(self,name,*,authorize,strict=False,before_search=None,require_exact_query=False,
                        recover_query_paint=False):
@@ -1546,6 +1695,57 @@ class HybridRoom:
                 _reject("search_text_unverified")
             raise
 
+    def open_uia(self,name,*,authorize,before_search=None):
+        """UIA-only automatic room open; never re-enter a dispatched query."""
+        options={"before_search":before_search} if before_search is not None else {}
+        shell,data,verified=self.prepare_search_uia(name,authorize=authorize,**options)
+        if not verified:
+            _reject("search_text_unverified")
+        # Unavailable provider evidence alone allows at most two verified
+        # alternate-size reads. A different explicit value, duplicate title,
+        # foreign window, or failed resize is an immediate stop.
+        for attempt in range(3):
+            self._guard_shell(shell,data)
+            data=self._read_open_result_names(shell,data,name,authorize,native_only=True)
+            row=_uia_result_choice(data)
+            if row is not None:
+                data={**data,"_uia_exact_result":tuple(row[1:6])}
+                return self.select_open(shell,data,row,name,authorize=authorize)
+            if attempt==2:
+                break
+            expected=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
+            if not window_maximize.alternate_verified_mode(authorize,expected):
+                _reject("hybrid_window_geometry_changed")
+            fresh=shell_identity(shell.id,focused=True)
+            if not self._same_client(shell,fresh) or (fresh.width,fresh.height)==(shell.width,shell.height):
+                _reject("hybrid_window_unverified")
+            shell=fresh
+            data=self.verify_search_uia(shell,name,authorize=authorize,recover=False)
+        _reject("hybrid_result_unverified")
+
+    def _uia_result_action_guard(self,shell,data,row,authorize,name):
+        """No screenshot coincidence or other-row hit ownership as click proof."""
+        def check(point=None,*,final=False):
+            authorize()
+            self._guard_shell(shell,data)
+            if final:
+                # Fresh actual query and actual Name of the uniquely selected
+                # result, in the same active window at the same rectangle.
+                # No second click/resize/retype if this last proof is missing.
+                fresh=self.verify_search_uia(shell,name,authorize=authorize,recover=False)
+                fresh=self._read_open_result_names(shell,fresh,name,authorize,
+                                                  required=True,native_only=True)
+                chosen=_uia_result_choice(fresh)
+                if chosen is None or chosen[1:6]!=row[1:6]:
+                    _reject("hybrid_result_unverified")
+                self._guard_shell(shell,fresh)
+            self._guard_shell(shell,data)
+            if point is not None and confirm_pointer(point,shell.id,
+                      observe=lambda:_pointer_path(require_idle=True)) is not None:
+                _reject("hybrid_control_unverified")
+            return final  # Existing final dispatch re-probes the Win32 hit.
+        return check
+
     def open(self,name,*,authorize,before_search=None,recover_query_paint=False):
         options={"before_search":before_search} if before_search is not None else {}
         if recover_query_paint:
@@ -1553,8 +1753,12 @@ class HybridRoom:
         shell,data,query_verified=self.prepare_search(name,authorize=authorize,**options)
         if recover_query_paint and not query_verified:
             _reject("search_text_unverified")
-        # The search string is a filter, not the identity. If OCR cannot
-        # read it, independently verified unique result+native title suffices.
+        # The explicit web Open flow already verified the query. Read the
+        # actual scoped list Names first; only unavailable/ambiguous titles
+        # fall back to the historical localized OCR. This does not modify
+        # the strict send or accessibility-only exact-title contract.
+        if recover_query_paint:
+            data=self._read_open_result_names(shell,data,name,authorize)
         row=_row(data,name)
         data,row=self._park_exact_result(shell,data,row,name,authorize)
         return self.select_open(shell,data,row,name,authorize=authorize)
@@ -1588,6 +1792,7 @@ class HybridRoom:
                 _reject("strict_uia_room_unverified")
             selected=candidates[0]
         else:
+            fresh=self._recheck_open_result_names(shell,data,fresh,row,name,authorize)
             selected=_row(fresh,name)
         if selected[1:6]!=row[1:6]:
             _reject("hybrid_result_unverified")
@@ -1764,11 +1969,16 @@ class HybridRoom:
                 if not protected:
                     _reject("hybrid_frame_changed")
                 scoped=True
-            if final and scoped:
+            if final and (scoped or "_open_result_names" in data):
                 # Fresh all-candidate re-observation is mandatory if any
-                # outside-region pixels changed; don't simply trust old rows.
+                # outside-region pixels changed, or the selected title relied
+                # on scoped read-only Name. Recheck native hit after either.
+                if evidence is None:
+                    evidence,_,_,_=_snapshot_evidence(data,authorized_recheck=True)
+                    panel=list_gaps(data,original)
                 fresh=inspect(authorize,self.desktop,target_name=name,native_context=True,native_timeout=4)
                 self._guard_shell(shell,fresh)
+                fresh=self._recheck_open_result_names(shell,data,fresh,row,name,authorize)
                 after,_,_,rows=_snapshot_evidence(fresh,authorized_recheck=True)
                 edit=nav._search_edits(fresh)
                 exact_edit=edit[0] if len(edit)==1 else nav._keyboard_search_edit(fresh)
@@ -1785,6 +1995,7 @@ class HybridRoom:
                 if not _same_evidence(after,final_evidence) or panel!=list_gaps(fresh,latest):
                     _reject("hybrid_frame_changed")
                 print("KAKAO_RESULT_FRAME fresh_all_candidates_verified",len(rows),flush=True)
+                scoped=True
             self._guard_shell(shell,data)
             if point is not None and confirm_pointer(point,shell.id,observe=lambda:_pointer_path(require_idle=True)) is not None:
                 _reject("hybrid_control_unverified")
@@ -1813,13 +2024,14 @@ class HybridRoom:
         points=tuple(dict.fromkeys((anchor[0]+dx,anchor[1]+dy) for dx,dy in
             ((0,0),(-14,0),(14,0),(0,-6),(0,6),(-14,-6),(14,6))
             if ox+x+15<anchor[0]+dx<ox+x+w-15 and oy+y+4<anchor[1]+dy<oy+y+h//2))
-        expected_frame=_image(data)
+        expected_frame=_image(data) if frame_guard is None else None
         def verify_frame(point=None):
             if frame_guard is not None:
                 return frame_guard(point)
             return self._guard_click_frame(shell,data,authorize,point)
         recovery=ClipRecovery()
-        for point in points:
+        # UIA automation permits at most three candidate pointer proofs.
+        for point in (points[:3] if "_uia_exact_result" in data else points):
             authorize()
             self._guard_shell(shell,data)
             if frame_guard is None:
@@ -1883,7 +2095,10 @@ class HybridRoom:
         _reject("hybrid_control_unverified")
 
     def _click_verified_result(self,shell,data,row,authorize,*,name=None):
-        frame_guard=self._result_action_guard(shell,data,row,authorize,name) if name is not None else None
+        if name is not None and "_uia_exact_result" in data:
+            frame_guard=self._uia_result_action_guard(shell,data,row,authorize,name)
+        else:
+            frame_guard=self._result_action_guard(shell,data,row,authorize,name) if name is not None else None
         point=self._dual_result_point(shell,data,row,authorize,**({"frame_guard":frame_guard} if frame_guard else {}))
         # One native double-click gesture. All title/window and pointer proof
         # remains; the result-only scoped path never changes output/draft/send.
@@ -2122,6 +2337,20 @@ class HybridRoom:
         current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
         if not _same_pixels(image,current):
             _reject("hybrid_frame_changed")
+        if allow_native_focus:
+            # A fresh exact native proof that this Edit is already focused
+            # needs no pointer movement or additional click.
+            try:
+                self._native_composer_focus(focus,data,row,authorize)
+            except NamedChatError as exc:
+                if exc.code!="hybrid_composer_unverified":
+                    raise
+            else:
+                self._guard_composer_geometry(focus,data,authorize)
+                current=_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
+                if not _same_pixels(image,current):
+                    _reject("hybrid_frame_changed")
+                return "uia_focus"
         point=self._composer_point(data,row)
         # The X11 move may be queued; poll the exact point without re-clicking
         # or accepting another window. Read geometry/pixels and then verify the
@@ -2149,42 +2378,115 @@ class HybridRoom:
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
 
-    def paste_accessibility(self,focus,text,*,authorize):
-        data,row,image=self._snapshot_room(focus,authorize,text)
-        print("KAKAO_STRICT_UIA empty_value",bool(row[10]&512),
-              "name_values",sum(bool(x[10]&32768) for x in data["rows"]),flush=True)
-        if not row[10]&512:
-            _reject("strict_uia_empty_unverified")
-        self._click_composer(focus,data,row,image,authorize)
-        paste_draft(text,window_id=focus.window,expected_title=focus.title)
-        self._repaint(focus,authorize)
+    def _snapshot_native_composer(self,focus,authorize,expected_text=None,*,require="known",max_attempts=3):
+        """Exact active native Edit; no image sampling/OCR. Retry only absent evidence."""
+        if require not in {"known","empty","exact"} or max_attempts not in {1,2,3}:
+            raise ValueError("invalid native composer proof")
+        deadline=time.monotonic()+18
+        target=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+        args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
+        for attempt in range(max_attempts):
+            self._guard_room(focus,authorize)
+            size=self.desktop.window_geometry(focus.window)
+            shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,size["width"],size["height"])
+            geo=_geometry(shell)
+            remaining=deadline-time.monotonic()
+            if remaining<.5:
+                break
+            try:
+                data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,
+                    timeout=min(4,remaining),expected_xid=focus.window),room=True),geo)
+            except DesktopCommandError as exc:
+                # Timeout is uncertain rather than evidence that a different
+                # target is safe. Never resize/retry a concrete owner mismatch.
+                if exc.kind!="timeout":
+                    raise
+                data=None
+            self._guard_room(focus,authorize)
+            if _geometry(shell)!=geo:
+                _reject("hybrid_window_geometry_changed")
+            if data is not None:
+                rect=data["bounds"]
+                data["native_geometry"]=geo
+                candidates=[r for r in data["rows"] if r[5]==50004 and r[7]
+                    and (r[2]>=rect[3]*.65 or (r[10]&262144 and r[2]>=rect[3]*.60-1
+                                              and r[2]+r[4]/2>=rect[3]*.72-1))
+                    and r[3]>=rect[2]/3]
+                # Presence, wrong value or ambiguous ownership is not absence.
+                if candidates and (len(candidates)!=1 or not nav._hit(candidates[0])):
+                    _reject("hybrid_composer_unverified")
+                if candidates:
+                    row=candidates[0]
+                    empty,nonempty,exact=map(bool,(row[10]&512,row[10]&1024,row[10]&16384))
+                    if (empty and (nonempty or exact)) or (require=="empty" and nonempty):
+                        _reject("hybrid_composer_not_empty" if require=="empty" else "hybrid_composer_unverified")
+                    if require=="exact" and (empty or (nonempty and not exact)):
+                        _reject("strict_uia_draft_unverified")
+                    if ((require=="empty" and empty) or (require=="known" and (empty or nonempty)) or
+                            (require=="exact" and exact)):
+                        print("KAKAO_NATIVE_COMPOSER",require,"verified",attempt+1,flush=True)
+                        return data,row,None
+            print("KAKAO_NATIVE_COMPOSER",require,"missing",attempt+1,flush=True)
+            if attempt+1>=max_attempts or deadline-time.monotonic()<4:
+                break
+            receipt=window_maximize.display_mode(authorize,expected=target)
+            action={"normal":"maximize","maximized":"restore"}.get(receipt.get("mode"))
+            if receipt.get("state")!="observed" or action is None or receipt.get("geometry",{}).get("after")!=list(geo[2:]):
+                break
+            self._guard_room(focus,authorize)
+            changed=window_maximize.display_mode(authorize,action,expected=target)
+            self._guard_room(focus,authorize)
+            if (changed.get("state")!="changed" or changed.get("mode")!=("maximized" if action=="maximize" else "normal") or
+                    changed.get("geometry",{}).get("before")!=list(geo[2:]) or
+                    changed.get("geometry",{}).get("after")==list(geo[2:])):
+                _reject("hybrid_window_geometry_changed")
+        _reject("strict_uia_draft_unverified" if require=="exact" else "strict_uia_empty_unverified" if require=="empty" else "hybrid_composer_unverified")
 
-    def verify_accessibility(self,focus,text,*,authorize):
-        data,row,image=self._snapshot_room(focus,authorize,text)
-        print("KAKAO_STRICT_UIA draft_exact",bool(row[10]&16384),flush=True)
-        if not row[10]&16384:
-            _reject("strict_uia_draft_unverified")
-        return data,row,image
+    @staticmethod
+    def _same_native_composer(first,row,second,edit):
+        return (first["native_geometry"]==second["native_geometry"] and first["bounds"]==second["bounds"]
+                and row[1:6]==edit[1:6])
+
+    def _focus_native_composer(self,focus,data,row,authorize):
+        try:
+            self._native_composer_focus(focus,data,row,authorize,native_timeout=3)
+        except NamedChatError as exc:
+            if exc.code!="hybrid_composer_unverified":
+                raise
+            self._native_composer_focus(focus,data,row,authorize,set_focus=True,native_timeout=4)
+        self._native_composer_focus(focus,data,row,authorize,native_timeout=3)
+
+    def paste_accessibility(self,focus,text,*,authorize,allow_native_focus=True):
+        # The historical allow_native_focus option is accepted for compatibility;
+        # automated input now always requires the exact native Edit and focus.
+        data,row,_=self._snapshot_native_composer(focus,authorize,require="empty")
+        self._focus_native_composer(focus,data,row,authorize)
+        def guard_paste():
+            fresh,edit,_=self._snapshot_native_composer(focus,authorize,require="empty",max_attempts=1)
+            if not self._same_native_composer(data,row,fresh,edit):
+                _reject("hybrid_composer_unverified")
+            self._native_composer_focus(focus,fresh,edit,authorize,native_timeout=3)
+        paste_draft(text,window_id=focus.window,expected_title=focus.title,before_dispatch=guard_paste)
+        # The caller verifies the exact native value after the single paste.
+
+    def verify_accessibility(self,focus,text,*,authorize,max_attempts=3):
+        return self._snapshot_native_composer(focus,authorize,text,require="exact",max_attempts=max_attempts)
 
     def send_accessibility(self,focus,text,*,authorize,before_dispatch):
-        data,row,image=self.verify_accessibility(focus,text,authorize=authorize)
-        self._click_composer(focus,data,row,image,authorize)
-        current,verified_row,verified_image=self.verify_accessibility(focus,text,authorize=authorize)
-        if current["native_geometry"]!=data["native_geometry"] or verified_row[1:6]!=row[1:6] or not _same_pixels(image,verified_image):
-            _reject("hybrid_frame_changed")
-        self._guard_composer_geometry(focus,current,authorize)
+        from app.handler.room_send_button import RoomSendButton
+        data,row,_=self.verify_accessibility(focus,text,authorize=authorize)
+        self._focus_native_composer(focus,data,row,authorize)
+        button=RoomSendButton(self)
+        plan=button.plan(focus,data,row,authorize,uia_only=True)
+        current,edit,_=self.verify_accessibility(focus,text,authorize=authorize,max_attempts=1)
+        if not self._same_native_composer(data,row,current,edit):
+            _reject("hybrid_composer_unverified")
+        self._native_composer_focus(focus,current,edit,authorize,native_timeout=3)
         before_dispatch()
         try:
-            self._guard_composer_geometry(focus,current,authorize)
-            self.desktop.press("Return")
-        except DesktopError:
+            button.dispatch(focus,current,edit,plan,authorize)
+        except (DesktopError,NamedChatError,OSError,ValueError):
             raise SendUnconfirmed() from None
-        try:
-            self._repaint(focus,authorize)
-            after,_,_=self._snapshot_room(focus,authorize,text)
-            print("KAKAO_STRICT_UIA chat_exact",sum(bool(x[10]&32768 and x[10]&16384) for x in after["rows"]),flush=True)
-        except (DesktopError,NamedChatError,ValueError,OSError):
-            pass
 
     def _verify_empty_composer_anchor(self,focus,data,row,image,authorize):
         # Loaded lazily because the visual path shares _same_pixels from

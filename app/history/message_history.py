@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from PIL import Image, ImageChops, ImageOps
 from fastapi import HTTPException
 
+from app.runtime.ocr_policy import ocr_disabled, OcrDisabled
 from app.ocr import chat_ocr
 from app.desktop import window_maximize
 from app.uia.accessibility_overlay import _crop
@@ -507,6 +508,8 @@ class Reader:
 
     def scan(self,room,tail,known,authorize,deadline,*,focus=None,_blue_restored=False,
              _wheel_resized=False,_clip_recovery=None):
+        if ocr_disabled():
+            raise HistoryError(OcrDisabled.code)
         # A send commonly needs 10–20 seconds. Wait for its exact desktop
         # transaction to finish; never race it or retry an executed read.
         with desktop_transaction(timeout=DESKTOP_WAIT_SECONDS):
@@ -727,6 +730,8 @@ class Service:
         try:
             with phase(Phase.AUTHORIZE):
                 authorize()
+            if ocr_disabled():
+                raise HistoryError(OcrDisabled.code)
             with phase(Phase.HISTORY_BASELINE):
                 tail,known=self.archive.tail(room)
             with phase(Phase.HISTORY_SCAN):

@@ -7,19 +7,21 @@ from app import main
 
 
 class UiaSearchCountTests(unittest.TestCase):
-    def test_search_counts_owned_rows_without_open_or_send(self):
-        # 목적/방법: 접근성 검색만 수행하고 소속이 확인된 목록 행만 센다.
+    def test_search_counts_scoped_rows_without_open_or_send(self):
+        # 목적/방법: 접근성 검색만 수행하고 현재 활성 UIA 목록 행을 좌표 소유권에 관계없이 센다.
         rows = [[1,70,122,320,60,50007,0,1,4,0,48|2048|65536],
                 [2,70,182,320,60,50007,0,1,4,0,48|2048],
                 [3,70,242,320,60,50007,0,1,5,0,8192]]
         data = {"bounds":[0,0,400,640],"total":3,"rows":rows,"name_evidence":[[1,1,0,0,0,0,0]],"png":"not exported"}
         with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid:
-            hybrid.prepare_search.return_value=(None,data,False)
+            hybrid.prepare_search_uia.return_value=(None,data,True)
+            hybrid._read_open_result_names.return_value=data
             res=TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이"})
             self.assertEqual(res.status_code,200)
-            self.assertEqual(res.json(),{"count":2,"candidate_rows":3,"query_uia_verified":False,"full_match_ids":[1],"candidate_only_ids":[2],"tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
-            hybrid.prepare_search.assert_called_once()
-            self.assertTrue(hybrid.prepare_search.call_args.kwargs["strict"])
+            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"full_match_ids":[1],"candidate_only_ids":[2],"tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
+            hybrid.prepare_search_uia.assert_called_once()
+            hybrid.prepare_search.assert_not_called()
+            self.assertTrue(hybrid._read_open_result_names.call_args.kwargs["native_only"])
             hybrid.select_open.assert_not_called()
             hybrid.send.assert_not_called()
 

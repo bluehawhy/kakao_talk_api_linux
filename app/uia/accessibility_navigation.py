@@ -57,7 +57,7 @@ def _header_rows(data):
 
 
 def _header(data):
-    return bool(_header_rows(data)) or data.get("_verified_visual_chat") is True
+    return bool(_header_rows(data)) or data.get("_verified_visual_chat") is True or data.get("_verified_native_chat") is True
 
 
 def record_chat_tab(trace, stage, data):
@@ -843,3 +843,34 @@ def _navigate_once(action, authorize, control, *, visual_ticket=None, authorizat
                     return {"state":"render_unconfirmed","action":action}
             return {"state":"navigation_verified","action":action}
         return {"state":"navigation_unconfirmed","action":action}
+
+
+def navigate_uia(action, authorize, control=None, **legacy_options):
+    """Automated menu API: exact active main, no OCR and no visual tickets."""
+    from app.uia.automatic_navigation import ActiveMain
+    from app.handler.hybrid_room import HybridRoom
+    from app.handler.auto_self_room import _main_shell
+    if legacy_options.get("visual_ticket") is not None:
+        raise NavigationError("visual_ticket_invalid")
+    if action not in {"chat_tab","friends_tab","search_button","query_self"}:
+        raise NavigationError("unknown_navigation")
+    control=control or DesktopControl()
+    with desktop_transaction(timeout=2):
+        authorize()
+        shell=_main_shell(adaptive=True)
+        active=ActiveMain(shell,authorize,control)
+        active.guard()
+        if action in {"chat_tab","friends_tab"}:
+            attempts=active.ensure_tab("friends" if action=="friends_tab" else "chats")
+            return {"state":"navigation_verified","action":action,"attempt_count":attempts} if attempts else {
+                    "state":"already_verified","action":action}
+        if active.read(active.view)!="chats":
+            raise NavigationError("chat_view_unverified")
+        if action=="search_button":
+            active.search_edit()
+            return {"state":"navigation_verified" if active.action_attempted else "already_verified","action":action}
+        name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
+        if not NativeSearch.unicode_keys(name):
+            raise NavigationError("self_search_not_configured")
+        active.query(HybridRoom(desktop=control),name,empty_only=True)
+        return {"state":"query_verified","action":action}

@@ -132,7 +132,7 @@ class NoticeArchiveTests(unittest.TestCase):
         with patch.object(main,"authorize_viewer_session",side_effect=verify_auth),patch.object(main,"_notice_config",return_value=None),patch.object(main,"_notice_db") as db:
             self.assertEqual(client.get(route).status_code,401)
             allowed=client.get(route,headers={"Authorization":"Bearer fixture"})
-            self.assertEqual(allowed.json(),{"enabled":False,"items":[]})
+            self.assertEqual(allowed.json(),{"enabled":False,"items":[],"collector":{"state":"paused","reason":"uia_only_ocr_disabled","body_state":"uia_unavailable","stored_new_preview":False}})
             self.assertEqual(allowed.headers["cache-control"],"no-store")
             self.assertEqual(client.post(route,headers={"Authorization":"Bearer fixture"}).status_code,405)
             db.latest.assert_not_called()
@@ -179,7 +179,7 @@ class NoticeArchiveTests(unittest.TestCase):
         with patch.object(main,"authorize_viewer_session",side_effect=verify_auth),patch.object(main,"_notice_config",return_value=None),patch.object(main,"_notice_watch",watch),patch.object(main,"_notice_db") as db,patch.object(n,"capture") as capture:
             self.assertEqual(client.get(route).status_code,401)
             response=client.get(route,headers={"Authorization":"Bearer fixture"})
-            self.assertEqual(response.json(),{"enabled":False,"items":[],"watch":{"last_observed_at":1234,"profiles":[profile]}})
+            self.assertEqual(response.json(),{"enabled":False,"items":[],"watch":{"last_observed_at":1234,"profiles":[profile]},"collector":{"state":"paused","reason":"uia_only_ocr_disabled","body_state":"uia_unavailable","stored_new_preview":False}})
             self.assertEqual(response.headers["cache-control"],"no-store")
             capture.assert_not_called()
             self.assertEqual(db.mock_calls,[])

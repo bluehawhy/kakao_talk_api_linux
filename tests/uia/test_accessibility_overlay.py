@@ -391,6 +391,81 @@ class RawNameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"read-only list Name"):
             self.parse()
 
+    def test_explicit_main_repaint_retains_scoped_names_without_png_or_ticket(self):
+        self.bind_main_read_scope()
+        self.data["actionable"]=[{"id":1,"kind":"chats_tab"}]
+        shell=Shell(10,15,"4","카카오톡",400,640)
+        control=Mock()
+        control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        auth=Mock()
+        with patch.object(overlay,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(overlay,"shell_identity",return_value=shell), \
+             patch.object(overlay,"_main_shell",return_value=shell), \
+             patch.object(overlay,"_geometry",return_value=(10,20,400,640)), \
+             patch.object(overlay,"_run",side_effect=lambda *a,**k:
+                      json.dumps(self.data).encode() if a[0]=="wine" else b"10"):
+            out=overlay.inspect(auth,control,include_names=True,native_context=True,
+                                scope="main",allow_unpainted_read=True)
+            self.assertFalse(out["frame_stable"])
+            self.assertEqual(out["names"][2]["name"],self.data["names"][2]["name"])
+            self.assertEqual(out["actionable"],[])
+            self.assertNotIn("png",out)
+            # Ordinary action observers cannot adopt the read-only exception.
+            control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+            with self.assertRaisesRegex(DesktopError,"accessibility_frame_changed"):
+                overlay.inspect(auth,control,include_names=True,native_context=True)
+            with self.assertRaisesRegex(ValueError,"invalid unpainted UIA read"):
+                overlay.inspect(auth,control,include_names=True,native_context=True,
+                                allow_unpainted_read=True)
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"), \
+             patch.object(overlay,"inspect",return_value=out) as inspect, \
+             patch.object(main._uia_diagnostics,"issue") as issue:
+            response=client.post("/v1/desktop/chat-send/accessibility/names?scope=main&image=true",
+                                 headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertTrue(inspect.call_args.kwargs["allow_unpainted_read"])
+            result=response.json()
+            self.assertFalse(result["frame_stable"])
+            self.assertEqual(result["names"][2]["name"],self.data["names"][2]["name"])
+            self.assertNotIn("png",result)
+            self.assertNotIn("action_ticket",result)
+            self.assertNotIn("actionable",result)
+            issue.assert_not_called()
+
+    def test_explicit_main_target_retains_numeric_rows_across_repaint(self):
+        # Internal target hint only: no raw names, action ticket, or stale PNG.
+        numeric={k:self.data[k] for k in ("bounds","total","rows")}
+        shell=Shell(10,15,"4","카카오톡",400,640)
+        control=Mock()
+        control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        auth=Mock()
+        with patch.object(overlay,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(overlay,"shell_identity",return_value=shell), \
+             patch.object(overlay,"_main_shell",return_value=shell) as main_shell, \
+             patch.object(overlay,"_geometry",return_value=(10,20,400,640)), \
+             patch.object(overlay,"_run",side_effect=lambda *a,**k:
+                          json.dumps(numeric).encode() if a[0]=="wine" else b"10") as run:
+            options=dict(target_name="sample",scope="main",native_context=True,allow_unpainted_read=True)
+            result=overlay.inspect(auth,control,**options)
+            self.assertEqual(result["rows"],numeric["rows"])
+            self.assertEqual(result["_native_shell"],shell)
+            self.assertFalse(result["frame_stable"])
+            self.assertEqual(result["actionable"],[])
+            self.assertNotIn("png",result)
+            self.assertNotIn("names",result)
+            self.assertEqual(run.call_args.args[-2:],("inspect_target","sample"))
+            self.assertEqual(run.call_args.kwargs["expected_xid"],10)
+            # The same opt-in must not use an unrelated active window.
+            main_shell.return_value=Shell(11,15,"4","카카오톡",400,640)
+            with self.assertRaisesRegex(DesktopError,"accessibility_main_context_unverified"):
+                overlay.inspect(auth,control,**options)
+            for bad in ({"scope":None},{"scope":"room"},{"target_name":None},
+                        {"native_context":False},{"allow_current_room":True},
+                        {"tab_target":1},{"result_title_key":"a"*32}):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    overlay.inspect(auth,control,**(options|bad))
+
     def test_scoped_read_only_metadata_requires_exact_scope_and_list_rows(self):
         # 목적/방법: 단순 정수 ID, 비목록, 중복, scope 없음/다른 창은 원문 조회 증거가 아니다.
         self.bind_main_read_scope()
@@ -790,6 +865,51 @@ class SeparateWindowContextTests(unittest.TestCase):
         self.assertEqual(out["room_bubble_reads"],[])
         self.assertNotIn("png",out)
 
+
+    def test_explicit_native_only_room_values_omit_image_and_action_proof(self):
+        self.data["rows"][0][2]=180
+        self.data["room_edit_meta"][0]=[1,0,0,1]
+        private={"id":1,"proof":"value_readonly","name":"","value":"합성 본문","text":None}
+        self.data.update(room_bubble_boundary=416,room_bubble_reads=[private])
+        self.add_room_binding()
+        for frames in ([picture("red"),picture("blue")],
+                       [DesktopError("capture_unavailable"),picture("blue")]):
+            self.control.screenshot_png.side_effect=frames
+            out=overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                                scope="room",read_bubbles=True,allow_unpainted_read=True)
+            self.assertFalse(out["frame_stable"])
+            self.assertFalse(out["room_frame_stable"])
+            self.assertEqual(out["room_bubble_reads"],[private])
+            self.assertEqual(out["actionable"],[])
+            self.assertNotIn("png",out)
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"), \
+             patch.object(overlay,"inspect",return_value=out) as inspect, \
+             patch.object(main._uia_diagnostics,"issue") as issue, \
+             patch.object(main._window_switch,"remember_snapshot") as pin:
+            path="/v1/desktop/chat-send/accessibility/names?scope=room&image=true"
+            reply=client.post(path,headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(reply.status_code,200)
+            self.assertTrue(inspect.call_args.kwargs["allow_unpainted_read"])
+            self.assertEqual(reply.json()["room_bubble_reads"],[private])
+            self.assertNotIn("png",reply.json())
+            self.assertNotIn("action_ticket",reply.json())
+            issue.assert_not_called()
+            pin.assert_not_called()
+
+    def test_native_only_repaint_does_not_permit_changed_or_unbound_room(self):
+        self.add_room_binding()
+        self.control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        self.room.side_effect=[None,DesktopError("focus_changed")]
+        with self.assertRaisesRegex(DesktopError,"accessibility_window_changed"):
+            overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                            scope="room",allow_unpainted_read=True)
+        self.room.side_effect=None
+        self.data["context_binding"]["x11_window"]=999
+        self.control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        with self.assertRaisesRegex(DesktopError,"accessibility_context_binding_unverified"):
+            overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                            scope="room",allow_unpainted_read=True)
 
     def test_missing_scope_or_geometry_only_cannot_request_private_fields(self):
         self.add_room_binding()

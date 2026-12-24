@@ -11,7 +11,7 @@ from app.handler.internal_draft import DraftRejected, current_focus
 from app.handler.internal_room_target import RoomTargetError, open_registered_room
 from app.selftest.internal_self_test import SendUnconfirmed
 from app.handler.named_chat import NamedChatError
-from app.desktop.window_render import retry_white_login_form
+from app.desktop.window_render import resize_unavailable_login_form
 
 
 @dataclass(frozen=True)
@@ -50,6 +50,31 @@ class StageSlot:
             self.current = None
         return current
 
+
+class LoginProbe:
+    """Bind every native operation to the active XID; only missing reads recover."""
+    _READ_ONLY = frozenset({"login_form", "login_fields", "login_verify_account"})
+
+    def __init__(self, desktop, window, native, authorize):
+        self.desktop, self.window = desktop, window
+        self.native, self.authorize = native, authorize
+        self.xid = window.get("id")
+        self.resizes = 0
+
+    def active(self):
+        self.authorize()
+        return type(self.xid) is int and self.xid > 0 and self.desktop.active_window() == self.window
+
+    def run(self, mode, *, account=None):
+        while True:
+            if not self.active():
+                return 51
+            result = self.native(mode, account=account, expected_xid=self.xid)
+            if result != 50 or mode not in self._READ_ONLY or self.resizes >= 2:
+                return result
+            self.resizes += 1
+            if not resize_unavailable_login_form(self.desktop, self.window, self.authorize):
+                return result
 
 class LoginSteps:
     def __init__(self, desktop, native, slot=None):
@@ -90,21 +115,11 @@ class LoginSteps:
                         not hmac.compare_digest(digest,self.slot.digest(account))):
                     raise NamedChatError("stage_expired_or_changed")
 
-            recovery_used=False
+            probe = LoginProbe(desktop, current, self.native, authorize)
 
             def check(mode, error, *, account=None):
-                nonlocal recovery_used
-                if desktop.active_window() != current:
+                if probe.run(mode, account=account):
                     raise NamedChatError(error)
-                if not self.native(mode, account=account):
-                    return
-                # The only retries here are read-only native probes, not
-                # focusing an Edit, pasting a secret or submitting credentials.
-                if not recovery_used and mode in {"login_fields","login_verify_account","login_check_password"}:
-                    recovery_used=True
-                    if retry_white_login_form(desktop,current,authorize) and not self.native(mode,account=account):
-                        return
-                raise NamedChatError(error)
 
             if action in {"account","password"}:
                 check("login_fields","kakao_login_fields_not_detected")
@@ -112,7 +127,11 @@ class LoginSteps:
                     check("login_"+action,"kakao_login_focus_unverified")
                     desktop.set_clipboard(account if action == "account" else password)
                     check("login_check_"+action,"kakao_login_focus_unverified")
+                    if not probe.active():
+                        raise NamedChatError("kakao_login_focus_unverified")
                     desktop.press("ctrl+a")
+                    if not probe.active():
+                        raise NamedChatError("kakao_login_focus_unverified")
                     desktop.press("ctrl+v")
                     if action == "account":
                         check("login_verify_account","kakao_login_account_unverified",account=account)
@@ -130,7 +149,7 @@ class LoginSteps:
             check("login_submit","kakao_login_submit_unverified")
             for _ in range(3):
                 try:
-                    if self.native("login_status") == 53:
+                    if probe.run("login_status") == 53:
                         return {"state":"credentials_rejected"}
                 except DesktopError:
                     break
@@ -156,8 +175,7 @@ class ChatSteps:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-                opener = self.hybrid.open_accessibility if uia_only else self.hybrid.open
-                focus = opener(name,authorize=authorize)
+                focus = self.hybrid.open_uia(name,authorize=authorize)
             self.hybrid._guard_room(focus,authorize)
             return self._opened(session,name,focus,uia_only)
 
@@ -200,12 +218,8 @@ class ChatSteps:
             fingerprint=self.service._fingerprint(name,text)
             self.service.ledger.begin(request_id,fingerprint)
             try:
-                if strict:
-                    self.hybrid.paste_accessibility(focus,text,authorize=authorize)
-                    self.hybrid.verify_accessibility(focus,text,authorize=authorize)
-                else:
-                    before=self.hybrid.paste(focus,text,authorize=authorize)
-                    self.hybrid.verify(focus,text,authorize=authorize,fallback=before)
+                self.hybrid.paste_accessibility(focus,text,authorize=authorize)
+                self.hybrid.verify_accessibility(focus,text,authorize=authorize)
                 authorize()
                 return {"state":"draft_verified","request_id":request_id,
                         "ticket":self.slot.issue(session,"draft",name,focus,strict,request_id,fingerprint)}
@@ -229,10 +243,7 @@ class ChatSteps:
                 reserved=True
             try:
                 self.hybrid._guard_room(focus,authorize)
-                if strict:
-                    self.hybrid.send_accessibility(focus,text,authorize=authorize,before_dispatch=reserve)
-                else:
-                    self.hybrid.send(focus,text,authorize=authorize,before_dispatch=reserve)
+                self.hybrid.send_accessibility(focus,text,authorize=authorize,before_dispatch=reserve)
             except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
                 if reserved or isinstance(exc,SendUnconfirmed):
                     self.service.ledger.change(request_id,"dispatching" if reserved else "prepared","dispatch_unknown")

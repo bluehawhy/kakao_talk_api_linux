@@ -257,3 +257,19 @@ test("room original JSON retains each readonly bubble provider separately; geome
   assert.equal(JSON.parse(f.el("json").value).room_bubble_reads,undefined);
   assert.match(f.requests.at(-1),/scope=room&bubbles=false$/);
 });
+
+test("explicit bound room native-only receipt retains readonly values without image or tickets",async()=>{
+  const bubble={id:1,proof:"value_readonly",name:"",value:"합성 본문",text:null};
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",requested_scope:"room",
+    frame_stable:false,room_frame_stable:false,total:1,rows:[[1,10,100,120,24,50004,1,0,0,0,0]],
+    names:[{id:1,status:"blocked_policy",source:null,name:null}],
+    room_bubble_reads:[bubble],action_ticket:"discard"}));
+  f.scope("room");f.session("viewer");await f.el("button").fire("click");
+  const raw=JSON.parse(f.el("json").value);
+  assert.equal(raw.frame_stable,false);
+  assert.deepEqual(raw.room_bubble_reads,[bubble]);
+  assert.equal(raw.png,undefined);assert.equal(raw.action_ticket,undefined);
+  assert.match(f.el("status").textContent,/화면과 결합하지 않은 UIA/);
+  f.el("dialog").close();await f.el("normal").fire("click");
+  assert.equal(JSON.parse(f.el("json").value).room_bubble_reads,undefined);
+});

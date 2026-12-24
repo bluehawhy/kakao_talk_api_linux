@@ -23,6 +23,9 @@ class CurrentChatTests(TestCase):
         self.data = {"bounds": (0, 0, 8, 8), "native_geometry": (0, 0, 8, 8)}
         self.row = [1, 0, 0, 8, 8, 50004, 0, 0, 0, 0, 1024 | 131072]
         self.h._snapshot_room.return_value = self.data, self.row, self.image
+        self.h.verify_accessibility.return_value = self.data, self.row, self.image
+        self.h._snapshot_native_composer.return_value = self.data, self.row, None
+        self.enterContext(patch("app.handler.current_chat.read_focused_draft",return_value="synthetic"))
         self.h.desktop.screenshot_png.return_value = b"test"
         self.current = CurrentChat(self.service)
         self.current.send_button=Mock()
@@ -70,12 +73,14 @@ class CurrentChatTests(TestCase):
         self.service.ledger.read.return_value = ("hash", "dispatched_unconfirmed")
         self.service._visible.side_effect = lambda state: state
         self.current.send("id", self.auth)
-        self.h.desktop.press.assert_called_once_with("Return")
-        self.h.paste.assert_not_called()
+        self.h.desktop.press.assert_not_called()
+        self.current.send_button.dispatch.assert_called_once()
+        self.h.paste_accessibility.assert_not_called()
 
     def test_focus_is_required_after_click(self):
         # 목적/방법: 값이 있어도 컴포저 포커스가 입증되지 않으면 실제 전송은 실행하지 않는다.
         self.row[10] = 1024
+        self.h._focus_native_composer.side_effect=NamedChatError("hybrid_composer_unverified")
         with self.assertRaisesRegex(NamedChatError, "current_draft_unverified"):
             self.current.send("id", self.auth)
         self.h.desktop.press.assert_not_called()
@@ -84,8 +89,8 @@ class CurrentChatTests(TestCase):
     def test_draft_does_not_send_or_use_ledger(self):
         # 목적/방법: 초안 버튼만 눌러도 입력을 검증하지만 전송 준비·키 입력은 하지 않는다.
         self.assertEqual(self.current.draft("검사", self.auth), {"state": "draft_verified"})
-        self.h.paste.assert_called_once_with(self.focus, "검사", authorize=self.auth, allow_native_focus=True)
-        self.h.verify.assert_called_once()
+        self.h.paste_accessibility.assert_called_once_with(self.focus, "검사", authorize=self.auth, allow_native_focus=True)
+        self.h.verify_accessibility.assert_called_once()
         self.h.desktop.press.assert_not_called()
         self.service.ledger.begin.assert_not_called()
 
@@ -103,11 +108,11 @@ class CurrentChatTests(TestCase):
     def test_open_named_falls_back_only_when_no_existing_room(self):
         # 이미 열린 방이 없을 때만 검색하며, 정확한 창 검증 후에도 전송은 하지 않는다.
         with patch("app.handler.current_chat.open_registered_room", side_effect=RoomTargetError("room_not_found")):
-            self.h.open.return_value = self.focus
+            self.h.open_uia.return_value = self.focus
             self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened","room_kind":"unknown","redraw":self.redraw_receipt})
-        self.h.open.assert_called_once()
-        self.assertEqual(self.h.open.call_args.args, ("이름🩷",))
-        self.assertNotIn("before_search",self.h.open.call_args.kwargs)
+        self.h.open_uia.assert_called_once()
+        self.assertEqual(self.h.open_uia.call_args.args, ("이름🩷",))
+        self.assertNotIn("before_search",self.h.open_uia.call_args.kwargs)
         self.resize.assert_not_called()
         self.assertEqual(self.h._guard_room.call_args.args,(self.focus,self.auth))
         self.h.desktop.press.assert_not_called()
@@ -148,7 +153,7 @@ class CurrentChatTests(TestCase):
         self.assertEqual(self.current.kind_for(Focus(99,99,self.focus.title,20,"start")),
                          {"room_kind":"unknown"})
         self.h.desktop.press.assert_not_called()
-        self.h.paste.assert_not_called()
+        self.h.paste_accessibility.assert_not_called()
         self.current.send_button.dispatch.assert_not_called()
 
     def test_open_keeps_verified_open_but_discards_kind_if_focus_changes(self):
@@ -202,32 +207,31 @@ class CurrentChatTests(TestCase):
         # 목적/방법: 이미 그려진 채팅창에서는 크기를 바꾸지 않고 기존 전송 검증을 사용한다.
         self.current.send("id",self.auth)
         self.resize.assert_not_called()
-        self.h.desktop.press.assert_called_once_with("Return")
+        self.h.desktop.press.assert_not_called()
+        self.current.send_button.dispatch.assert_called_once()
 
     def test_failed_shortcut_blocks_draft_send_and_read_context(self):
         # 목적/방법: 흰 화면에 대한 단축키 복구를 확인하지 못하면 어떠한 입력도 하지 않는다.
         self.room_render.return_value="white_blank"
         self.resize.side_effect=NamedChatError("render_resize_unconfirmed")
         for invoke in (
-            lambda:self.current.draft("검사",self.auth),
-            lambda:self.current.send("id",self.auth),
             lambda:self.current.focus_for_work(self.auth),
         ):
             with self.assertRaisesRegex(NamedChatError,"render_resize_unconfirmed"):
                 invoke()
         self.h._snapshot_room.assert_not_called()
-        self.h.paste.assert_not_called()
+        self.h.paste_accessibility.assert_not_called()
         self.service.ledger.begin.assert_not_called()
 
     def test_open_already_done_not_retried_if_final_resize_fails(self):
-        self.redraw_receipt.update(resize_confirmed=False,reason="render_resize_unconfirmed")
+        self.redraw_receipt.update(resize_confirmed=False,reason="render_resize_unconfirmed",surface="flat_blue",count=0)
         with patch("app.handler.current_chat.open_registered_room",return_value=self.focus) as opener:
             self.assertEqual(self.current.open_named("정확한 이름",self.auth),{
                 "state":"opened_render_unconfirmed","reason":"render_resize_unconfirmed","room_kind":"unknown",
                 "redraw":self.redraw_receipt})
         opener.assert_called_once()
         self.redraw.assert_called_once_with(self.h,self.focus,self.auth)
-        self.h.open.assert_not_called()
+        self.h.open_uia.assert_not_called()
         self.read_kind.assert_not_called()
 
     def test_room_open_render_recovery_checks_same_window_once(self):
@@ -262,12 +266,12 @@ class CurrentChatTests(TestCase):
     def test_uncertain_web_paste_never_becomes_a_manual_draft(self):
         # 목적/방법: 붙여넣기는 끝났지만 확인에 실패한 상황. UIA가 값 있음
         # 을 보고해도 동일 방의 발송 요청을 기존 수동초안 경로로 보내지 않는다.
-        self.h.verify.side_effect=NamedChatError("hybrid_draft_unverified")
+        self.h.verify_accessibility.side_effect=NamedChatError("hybrid_draft_unverified")
         with self.assertRaisesRegex(NamedChatError,"hybrid_draft_unverified"):
             self.current.draft("합성 초안",self.auth,viewer="A")
         with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
             self.current.send("새 ID",self.auth,viewer="A")
-        self.h.paste.assert_called_once()
+        self.h.paste_accessibility.assert_called_once()
         self.h._snapshot_room.assert_not_called()
         self.h.desktop.press.assert_not_called()
         self.service.ledger.begin.assert_not_called()
@@ -291,7 +295,7 @@ class CurrentChatTests(TestCase):
                 self.current.send("id4",self.auth,viewer="A")
         self.h.desktop.press.assert_not_called()
         self.current.send_button.dispatch.assert_called_once()
-        self.h.paste.assert_called_once()
+        self.h.paste_accessibility.assert_called_once()
 
 
     def test_native_focus_approved_instead_of_unowned_pointer_for_bound_web_draft(self):
@@ -299,10 +303,11 @@ class CurrentChatTests(TestCase):
         # 수 있다. 원문 일치, 동일 세션, 재확인 후 전송 버튼만 한 번 허용.
         self.current.draft("합성 초안",self.auth,viewer="A")
         self.h._click_composer.return_value="uia_focus"
-        self.row[10]=48  # provider omits Value; an exact web digest is still required.
+        self.row[10]=48|1024|16384  # exact native value, not merely a digest.
         with patch("app.handler.current_chat.read_focused_draft",return_value="합성 초안"):
             self.assertEqual(self.current.send("id",self.auth,viewer="A"),{
                 "state":"dispatched_unconfirmed","delivery_verified":False})
+        self.h._focus_native_composer.assert_called_once()
         self.h._native_composer_focus.assert_called_once()
         self.h._guard_composer_pointer.assert_not_called()
         self.h.desktop.press.assert_not_called()

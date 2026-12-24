@@ -1,4 +1,4 @@
-"""LIVE-03 checks through the production FastAPI route with a simulated Wine desktop."""
+"""Retained legacy manual diagnostic regressions (synthetic Wine/paint fixtures)."""
 import base64
 from dataclasses import replace
 from io import BytesIO
@@ -77,6 +77,9 @@ class LiveSearchTests(TestCase):
         self.desktop=Mock()
         self.desktop.click_positioned.side_effect=lambda *,guard:guard()
         self.worker=checks.LiveSearchCheck(self.desktop)
+        # Keep the old manual diagnostic implementation covered, independently
+        # of the production OCR-free route tested in test_live_search_uia.py.
+        self.enterContext(patch.object(self.worker,"run_uia",side_effect=self.worker.run))
         self.enterContext(patch.object(self.worker.native,"guard"))
         self.native_write=self.enterContext(patch.object(self.worker.hybrid,"_native_replace_search",return_value=None))
         self.native_write.side_effect=self.native_write_result
@@ -92,6 +95,7 @@ class LiveSearchTests(TestCase):
         self.commands=self.enterContext(patch.object(checks,"_run",return_value=b"8"))
         self.enterContext(patch.object(checks.nav,"_run",self.commands))
         self.enterContext(patch.object(checks.nav,"visually_chat",side_effect=lambda f,**_k:f["_test_kind"]=="chats"))
+        self.enterContext(patch.object(checks.nav,"public_tab_view",side_effect=lambda f:f["_test_kind"]))
         self.enterContext(patch.object(checks.nav,"main_render_missing",side_effect=lambda f:f["_test_kind"]=="blank"))
         self.enterContext(patch.object(checks,"settle_pointer",return_value=None))
         self.confirm_pointer=self.enterContext(patch.object(checks,"confirm_pointer",return_value=None))

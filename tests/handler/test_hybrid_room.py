@@ -515,6 +515,59 @@ class HybridRoomTests(unittest.TestCase):
         edit=[1,10,500,350,100,50004,1,1,0,0,48|512]
         return {"bounds":[0,0,400,640],"native_geometry":(0,0,400,640)},edit,Image.new("RGB",(350,100),"white")
 
+    def test_native_composer_proof_never_uses_screenshot_or_ocr(self):
+        focus=Focus(42,42,"synthetic",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data,row,_=self._prior_composer();data["rows"]=[row]
+        room.desktop.window_geometry.return_value={"width":400,"height":640}
+        with patch.object(room,"_guard_room"),patch.object(h,"_geometry",return_value=(0,0,400,640)), \
+             patch.object(h,"_run",return_value=b"fixture"),patch.object(h,"parse",return_value=data), \
+             patch.object(h,"align_snapshot",side_effect=lambda d,g:d), \
+             patch.object(h.window_maximize,"display_mode") as mode:
+            self.assertEqual(room._snapshot_native_composer(focus,Mock(),require="empty"),(data,row,None))
+            mode.assert_not_called()
+            row[10]=48|1024
+            with self.assertRaisesRegex(NamedChatError,"hybrid_composer_not_empty"):
+                room._snapshot_native_composer(focus,Mock(),require="empty")
+            with self.assertRaisesRegex(NamedChatError,"strict_uia_draft_unverified"):
+                room._snapshot_native_composer(focus,Mock(),"expected",require="exact")
+            mode.assert_not_called()
+        room.desktop.screenshot_png.assert_not_called()
+        room.desktop.press.assert_not_called()
+
+    def test_native_composer_retries_only_missing_max_three(self):
+        focus=Focus(42,42,"synthetic",9,"10"); room=h.HybridRoom(desktop=Mock(),native=Mock())
+        normal=(0,0,400,640); large=(0,0,1280,800)
+        active=[normal]
+        room.desktop.window_geometry.side_effect=lambda _: {"width":active[0][2],"height":active[0][3]}
+        def mode(auth,action=None,*,expected):
+            self.assertEqual(expected.xid,42)
+            before=active[0]
+            if action is None:
+                return {"state":"observed","mode":"normal" if before==normal else "maximized","geometry":{"after":list(before[2:])}}
+            active[0]=large if action=="maximize" else normal
+            return {"state":"changed","mode":"maximized" if action=="maximize" else "normal","geometry":{"before":list(before[2:]),"after":list(active[0][2:])}}
+        with patch.object(room,"_guard_room"),patch.object(h,"_geometry",side_effect=lambda _:active[0]), \
+             patch.object(h,"_run",return_value=b"fixture") as read,patch.object(h,"parse",return_value={"rows":[]}), \
+             patch.object(h,"align_snapshot",side_effect=lambda d,g:{**d,"bounds":g}), \
+             patch.object(h.window_maximize,"display_mode",side_effect=mode) as display:
+            with self.assertRaisesRegex(NamedChatError,"strict_uia_empty_unverified"):
+                room._snapshot_native_composer(focus,Mock(),require="empty")
+        self.assertEqual(read.call_count,3);self.assertEqual(display.call_count,4)
+        room.desktop.screenshot_png.assert_not_called();room.desktop.press.assert_not_called()
+
+    def test_native_send_invokes_once_and_does_not_press_return(self):
+        focus=Focus(42,42,"synthetic",9,"10"); room=h.HybridRoom(desktop=Mock(),native=Mock())
+        data,row,_=self._prior_composer();row[10]=48|1024|16384
+        auth=Mock();reserve=Mock()
+        with patch.object(room,"verify_accessibility",return_value=(data,row,None)), \
+             patch.object(room,"_focus_native_composer"),patch.object(room,"_native_composer_focus"), \
+             patch("app.handler.room_send_button.RoomSendButton") as button:
+            room.send_accessibility(focus,"expected",authorize=auth,before_dispatch=reserve)
+            reserve.assert_called_once();button.return_value.plan.assert_called_once_with(focus,data,row,auth,uia_only=True)
+            button.return_value.dispatch.assert_called_once()
+        room.desktop.press.assert_not_called();room.desktop.screenshot_png.assert_not_called()
+
     def test_repaint_two_edits_keeps_only_prior_exact_region(self):
         # 목적: 작성 직후 Qt/Wine이 재노출하는 추가 Edit 때문에 전송 검증이 멈추지 않는다.
         # 방법: 이전 작성란과 다른 Edit를 반환시키고 이전 위치만 유지하며 오래된 값 플래그는 제거되는지 확인.
@@ -1210,9 +1263,11 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_guard_composer_geometry"), \
              patch.object(h,"_crop",return_value=Image.new("RGB",(400,639),"white")), \
              patch.object(h,"settle_pointer",return_value="owner"), \
-             patch.object(h,"_run",return_value=b"focused_exact_uia\n") as bridge:
+             patch.object(h,"_run",side_effect=[b"",b"focused_exact_uia\n"]) as bridge:
             self.assertEqual(room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True),"uia_focus")
-            bridge.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe",
+            self.assertEqual(bridge.call_count,2)
+            self.assertEqual(bridge.call_args_list[0].args[2],"check_room_composer_focus")
+            bridge.assert_called_with("wine","/opt/kakao/kakao-accessibility.exe",
                 "focus_room_composer","합성방","122,519,443,609",timeout=8,expected_xid=focus.window)
         control.click.assert_not_called()
         control.press.assert_not_called()
@@ -1242,10 +1297,11 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_guard_composer_geometry"), \
              patch.object(h,"_crop",return_value=Image.new("RGB",(400,640),"white")), \
              patch.object(h,"settle_pointer",return_value="position"), \
-             patch.object(room,"_native_composer_focus") as bridge, \
+             patch.object(room,"_native_composer_focus",side_effect=NamedChatError("hybrid_composer_unverified")) as bridge, \
              self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
             room._click_composer(focus,data,row,img,Mock(),allow_native_focus=True)
-        bridge.assert_not_called()
+        bridge.assert_called_once()
+        self.assertFalse(bridge.call_args.kwargs.get("set_focus"))
         room.desktop.click.assert_not_called()
 
 

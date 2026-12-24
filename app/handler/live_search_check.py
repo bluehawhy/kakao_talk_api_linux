@@ -14,11 +14,13 @@ from app.uia import tab_keyboard, tab_timeline
 from app.uia import accessibility_navigation as nav, keyboard_focus, search_result_evidence
 from app.desktop import window_maximize
 from app.uia.accessibility_overlay import _crop, same_frame
-from app.handler.auto_self_room import AutoSelfRoom, Frame, _geometry, _ocr, _pointer_path, confirm_pointer, settle_pointer
+from app.handler.auto_self_room import AutoSelfRoom, Frame, _geometry, _main_shell, _ocr, _pointer_path, confirm_pointer, settle_pointer
 from app.handler.closed_room_target import NativeSearch, copy_guarded_search, shell_identity
 from app.desktop.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction, native_context_env
 from app.handler.hybrid_room import HybridRoom, _image, _result_hit, candidate_result_rows, title_rect
 from app.uia.ownership_probe import ClipRecovery
+from app.uia.automatic_navigation import ActiveMain
+from app.uia.search_row_names import result_name_states
 from app.handler.named_chat import NamedChatError
 
 
@@ -80,6 +82,7 @@ class TabProof:
     expiry: float
     requests: set[str] = field(default_factory=set)
     result: object = None
+    native_identity: tuple | None = None
 
 
 @dataclass
@@ -91,6 +94,15 @@ class QueryProof:
     caret: tuple | None
     before: bytes
     expiry: float
+
+
+@dataclass
+class NativeQueryProof:
+    key: str
+    query: str
+    edit: tuple
+    expiry: float
+
 
 
 def _search_edits(data):
@@ -1322,6 +1334,159 @@ class LiveSearchCheck:
         if len(matches)==1 and kind is not None:
             return {"state":"result_kind_unconfirmed",**fields}
         return {"state":"results_unconfirmed",**fields}
+
+    def _number_active(self,shell,geometry,authorize,binding=None):
+        active=ActiveMain(shell,authorize,self.desktop)
+        if active.geometry!=geometry:
+            raise DesktopError("window_changed")
+        active.guard()
+        if binding is not None:
+            if (binding.get("scope")!="main" or binding.get("x11_window")!=shell.id or
+                    binding.get("foreground") is not True or not binding.get("hwnd") or
+                    not binding.get("win32_pid")):
+                raise DesktopError("window_changed")
+            active.identity=(binding["hwnd"],binding["win32_pid"])
+        return active
+
+    def _number_view(self,shell,geometry,authorize,*,binding=None):
+        return self._number_active(shell,geometry,authorize,binding).view()
+
+    def _number_search_focus(self,shell,geometry,authorize,*,binding=None):
+        self._number_active(shell,geometry,authorize,binding).focused_search()
+        return True
+
+    def _number_input(self,shell,geometry,authorize,text):
+        active=self._number_active(shell,geometry,authorize)
+        try:
+            attempted=active.focused_query(self.hybrid,text)
+            return {"state":"query_verified" if attempted else "query_already_exact"}
+        except (NamedChatError,DesktopError,ValueError,OSError) as exc:
+            raise LiveSearchError(getattr(exc,"code",str(exc)) if isinstance(exc,(NamedChatError,DesktopError))
+                                  else "search_text_unverified",active.action_attempted) from None
+
+    def _active_uia(self,book,authorize):
+        active=ActiveMain(book.shell,authorize,self.desktop)
+        if active.geometry!=book.geometry or book.native_identity is None:
+            raise LiveSearchError("kakao_main_changed")
+        active.identity=book.native_identity
+        active.guard()
+        return active
+
+    def _tab_uia(self,session,authorize):
+        shell=_main_shell(adaptive=True)
+        active=ActiveMain(shell,authorize,self.desktop)
+        try:
+            attempts=active.ensure_tab("chats")
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            raise LiveSearchError(getattr(exc,"code",str(exc)) if isinstance(exc,(DesktopError,NamedChatError)) else
+                                  "chat_tab_readback_failed",active.action_attempted) from None
+        token=self._tab_receipt(session,shell,active.geometry)
+        self.tabs[token].native_identity=active.identity
+        return {"state":"tab_verified" if attempts else "already_on_chats","after":"chats",
+                **({"before":"friends"} if attempts else {}),"tab_ticket":token,
+                "transport":"active_window_uia","attempt_count":attempts,
+                "client_size":list(active.geometry[2:]),"readbacks":["chats"]}
+
+    def _query_uia(self,book,query,request,authorize):
+        self._claim_request(book,request)
+        active=self._active_uia(book,authorize)
+        try:
+            if active.read(active.view)!="chats":
+                raise LiveSearchError("chat_view_unconfirmed")
+            frame=active.query(self.hybrid,query)
+            rows=[r for r in frame["rows"] if r[5]==50004 and r[7] and
+                  nav._layout(frame)[2]<=r[1] and 58<=r[2]<=nav._layout(frame)[4] and
+                  12<=r[4]<=48 and r[3]>=min(frame["bounds"][2]/8,120)]
+            if len(rows)!=1:
+                raise LiveSearchError("search_edit_ambiguous")
+            # Exact preexisting query is not a new input test.
+            if not active.query_input_attempted:
+                return {"state":"query_already_exact","client_size":list(active.geometry[2:]),
+                        "query_steps":["uia_value_exact"]}
+            key=secrets.token_urlsafe(24)
+            book.result=NativeQueryProof(key,query,tuple(rows[0][1:6]),self.clock()+120)
+            return {"state":"query_verified","evidence":"active_window_uia_or_native_value",
+                    "focus":"native_caret","input_transport":"guarded_native_search",
+                    "client_size":list(active.geometry[2:]),"initial_client_size":list(book.geometry[2:]),
+                    "query_steps":["active_main","chats_uia_verified","exact_value_verified"],
+                    "query_ticket":key}
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            raise LiveSearchError(getattr(exc,"code",str(exc)) if isinstance(exc,(DesktopError,NamedChatError)) else
+                                  "search_input_unconfirmed",active.action_attempted) from None
+
+    def _named_results(self,active,query,*,proof=None):
+        if proof is not None:
+            frame=active.verify_query(self.hybrid,query,recover=False)
+            if not any(r[5]==50004 and tuple(r[1:6])==proof.edit for r in frame["rows"]):
+                raise LiveSearchError("search_query_changed")
+        data=active.snapshot_names()
+        if data["_native_view"]!="chats":
+            raise LiveSearchError("chat_view_unconfirmed")
+        named_rows=candidate_result_rows(data)
+        rows=sorted(candidate_result_rows(frame) if proof is not None else named_rows,key=lambda r:(r[2],r[1]))
+        states=result_name_states(rows,named_rows,data["names"],query)
+        if states is None:
+            raise LiveSearchError("results_unconfirmed")
+        result=[states[tuple(row[1:6])] for row in rows]
+        return tuple(tuple(row[1:6]) for row in rows),tuple(result)
+
+    def _results_uia(self,book,key,kind,authorize,*,reference=None):
+        proof=None if reference is not None else book.result
+        if reference is None and (not isinstance(proof,NativeQueryProof) or not key or
+                not secrets.compare_digest(proof.key,key) or self.clock()>proof.expiry):
+            raise LiveSearchError("search_ticket_invalid")
+        active=self._active_uia(book,authorize)
+        query=reference if reference is not None else proof.query
+        try:
+            before=self._named_results(active,query,proof=proof)
+            time.sleep(.24)
+            # Name/geometry stability of only candidate rows; no whole-screen
+            # screenshots, pixel hashes, OCR or result selection.
+            second=self._named_results(active,query,proof=proof)
+        except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+            raise LiveSearchError(getattr(exc,"code",str(exc)) if isinstance(exc,(DesktopError,NamedChatError)) else
+                                  "results_unconfirmed") from None
+        if before!=second:
+            raise LiveSearchError("results_still_changing")
+        _,states=second
+        exact=[i for i,state in enumerate(states,1) if state=="exact"]
+        fields={"visible_rows":len(states),"exact_rows":exact,"client_size":list(book.geometry[2:])}
+        complete=bool(states) and "unknown" not in states
+        if reference is not None:
+            return {"state":"visible_result_title_scan","action_attempted":False,
+                    "verified_titles":sum(s!="unknown" for s in states),
+                    "visible_titles_complete":complete,**fields}
+        if len(exact)>1:
+            return {"state":"results_duplicate",**fields}
+        if len(exact)==1 and complete:
+            return {"state":"results_exact" if kind is None else "result_kind_unconfirmed",**fields}
+        # Empty UIA rows are not a verified zero-result label. No OCR fallback.
+        return {"state":"results_unconfirmed",**fields}
+
+    def run_uia(self,stage,authorization,authorize,*,tab=None,query=None,request=None,result=None,kind=None):
+        """Production LIVE-03 stages 3-1/2/3. Legacy diagnostics stay explicit."""
+        authorize()
+        if stage not in {"tab","query","results","title_scan"}:
+            # Retained legacy fixtures are explicitly offline; never dispatch
+            # a diagnostic key or click before an OCR policy refusal.
+            raise LiveSearchError("uia_only_ocr_disabled")
+        session=hashlib.sha256(authorization.encode()).digest()
+        with desktop_transaction(timeout=5):
+            for key,item in tuple(self.tabs.items()):
+                if item.expiry<self.clock():
+                    del self.tabs[key]
+                elif item.result is not None and item.result.expiry<self.clock():
+                    item.result=None
+            if stage=="tab":
+                return self._tab_uia(session,authorize)
+            book=self.tabs.get(tab)
+            if not book or not secrets.compare_digest(book.session,session):
+                raise LiveSearchError("search_ticket_invalid")
+            if stage=="query":
+                return self._query_uia(book,query,request,authorize)
+            if stage=="title_scan":
+                return self._results_uia(book,None,None,authorize,reference=query)
+            return self._results_uia(book,result,kind,authorize)
 
     def run(self,stage,authorization,authorize,*,tab=None,query=None,request=None,result=None,kind=None):
         started=time.monotonic()

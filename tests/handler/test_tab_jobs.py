@@ -73,7 +73,7 @@ class TabJobTests(unittest.TestCase):
             result=self.client.post(PATH+path+"?deferred=true",headers=A,json=body)
             self.assertEqual(result.status_code,422,(path,result.text))
         self.assertFalse(self.jobs.jobs)
-        with patch.object(main.uia_navigation,"navigate",return_value={"state":"navigation_verified"}) as nav:
+        with patch.object(main.uia_navigation,"navigate_uia",return_value={"state":"navigation_verified"}) as nav:
             r=self.client.post(PATH+"/navigation",headers=A,json={"action":"chat_tab"})
             self.assertEqual(r.status_code,200);nav.assert_called_once()
         self.assertFalse(self.jobs.jobs)
@@ -101,7 +101,7 @@ class TabJobTests(unittest.TestCase):
             if allows:
                 tab_retry.record_dispatch()
             return {"state":"navigation_unconfirmed","would_retry":allows}
-        with patch.object(main.uia_navigation,"navigate",side_effect=nav):
+        with patch.object(main.uia_navigation,"navigate_uia",side_effect=nav):
             sync=self.client.post(PATH+"/navigation",headers=A,json={"action":"chat_tab"})
             self.assertFalse(sync.json()["would_retry"])
             start=self.client.post(PATH+"/navigation?deferred=true",headers=A,json={"action":"chat_tab"})

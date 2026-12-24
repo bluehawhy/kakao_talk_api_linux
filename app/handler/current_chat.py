@@ -10,14 +10,14 @@ from app.history import visible_bubbles
 from app.desktop import window_maximize
 from app.handler.closed_room_target import shell_identity
 from app.desktop.desktop_control import DesktopError, _run, desktop_transaction
-from app.handler.hybrid_room import _crop, _rect, _same_pixels, _exact_ocr
+from app.handler.hybrid_room import _crop, _rect, _same_pixels
 from app.handler.internal_draft import DraftRejected, current_focus, paste_draft
 from app.selftest.internal_self_test import read_focused_draft
 from app.handler.internal_room_target import RoomTargetError, open_registered_room
 from app.handler.named_chat import NamedChatError
 from app.handler.room_send_button import RoomSendButton
 from app.handler.web_steps import ChatSteps
-from app.handler.visual_composer import VisualComposer, VisualDraft, _digest
+from app.handler.visual_composer import _digest
 from app.desktop.window_render import recover_room, room_render_evidence
 
 
@@ -66,7 +66,6 @@ class CurrentChat:
     def __init__(self, service):
         self.service = service
         self.hybrid = service.hybrid
-        self.visual = VisualComposer(self.hybrid)
         self.send_button = RoomSendButton(self.hybrid)
         # Per exact native room/window identity. A None entry means a web
         # paste or dispatch was attempted but there is no consumable proof.
@@ -113,7 +112,7 @@ class CurrentChat:
         self._last_verified_open_focus=focus
         self._last_open_kind=None
         redraw=visible_bubbles.redraw_after_open(self.hybrid,focus,authorize)
-        if not redraw["resize_confirmed"] or redraw["reason"]!="detected_shapes":
+        if redraw["reason"]!="detected_shapes" or redraw.get("count",0)<=0:
             return {"state":"opened_render_unconfirmed","reason":redraw["reason"],
                     "room_kind":"unknown","redraw":redraw}
         authorize()
@@ -140,7 +139,7 @@ class CurrentChat:
             except RoomTargetError as exc:
                 if exc.code != "room_not_found":
                     raise
-                focus = self.hybrid.open(name, authorize=authorize, recover_query_paint=True)
+                focus = self.hybrid.open_uia(name, authorize=authorize)
             return self._finish_open(focus, authorize)
 
     def open_selected(self, authorize):
@@ -180,29 +179,24 @@ class CurrentChat:
     def draft(self, text, authorize, *, viewer=None, expected_focus=None):
         ChatSteps.valid_text(text)
         with desktop_transaction(timeout=5):
-            focus = (self.focus_for_work(authorize) if expected_focus is None else
-                     self.focus_for_work(authorize,expected_focus=expected_focus))
+            focus=self.focus(authorize)
+            if expected_focus is not None and focus!=expected_focus:
+                raise NamedChatError("strict_direct_room_changed")
             untracked=object()
             prior=self._drafts.get(focus,untracked)
-            self._drafts[focus] = None
+            self._drafts[focus]=None
             try:
-                before = self.hybrid.paste(focus, text, authorize=authorize, allow_native_focus=True)
+                self.hybrid.paste_accessibility(focus,text,authorize=authorize,allow_native_focus=True)
             except NamedChatError as exc:
                 if exc.code=="hybrid_composer_not_empty":
-                    # This code is emitted before any click or paste. Existing
-                    # manual drafts must remain usable when this request did
-                    # not attempt any write.
                     if prior is untracked:
                         del self._drafts[focus]
                     else:
                         self._drafts[focus]=prior
-                if expected_focus is not None or not viewer or exc.code != "hybrid_composer_unverified":
-                    raise
-                self._drafts[focus] = self.visual.draft(focus,text,viewer,authorize)
-            else:
-                self.hybrid.verify(focus, text, authorize=authorize, fallback=before, allow_native_focus=True)
-                self._drafts[focus] = NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
-            return {"state": "draft_verified"}
+                raise
+            self.hybrid.verify_accessibility(focus,text,authorize=authorize)
+            self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
+            return {"state":"draft_verified"}
 
     def draft_focused(self,text,authorize,*,viewer,expected_focus):
         """Developer input only: never move focus, resize, select or send."""
@@ -215,7 +209,7 @@ class CurrentChat:
             data,row,image=h._snapshot_room(focus,authorize,allow_render_recovery=False,native_timeout=4)
             if row[10]&1024:
                 raise NamedChatError("hybrid_composer_not_empty")
-            if not row[10]&512 and not h._verify_empty_composer_anchor(focus,data,row,image,authorize):
+            if not row[10]&512:
                 raise NamedChatError("hybrid_composer_unverified")
             def checked():
                 try:
@@ -257,9 +251,7 @@ class CurrentChat:
             except (NamedChatError,DesktopError,OSError,ValueError):
                 raise NamedChatError("hybrid_draft_unverified") from None
             if not edit[10]&16384:
-                # Do not override an authoritative empty/nonmatching value.
-                if edit[10]&1536 or not _exact_ocr(pixels,(0,0,*pixels.size),text):
-                    raise NamedChatError("hybrid_draft_unverified")
+                raise NamedChatError("hybrid_draft_unverified")
             try:
                 h._guard_composer_geometry(focus,after,authorize)
             except (NamedChatError,DesktopError,OSError,ValueError):
@@ -268,112 +260,68 @@ class CurrentChat:
             return {"state":"draft_verified"}
 
     def send(self, request_id, authorize, *, viewer=None, ticket_binding=None):
-        """Dispatch once if the active native composer is proven nonempty.
-
-        The web does not transmit draft text here. Compare the native composer
-        before dispatch, and never treat a key event as delivery confirmation.
-        """
-        h = self.hybrid
-        ledger = self.service.ledger
+        """Dispatch an exact native composer once; no visual or OCR fallback."""
+        h=self.hybrid
+        ledger=self.service.ledger
         with desktop_transaction(timeout=5):
             authorize()
-            previous = ledger.read(request_id)
+            previous=ledger.read(request_id)
             if previous is not None:
-                return {"state": self.service._visible(previous[1]), "delivery_verified": False}
+                return {"state":self.service._visible(previous[1]),"delivery_verified":False}
             required_focus,required_digest,bound_fingerprint=(None,None,None) if ticket_binding is None else ticket_binding
-            focus = (self.focus_for_work(authorize) if required_focus is None else
-                     self.focus_for_work(authorize,expected_focus=required_focus))
-            proof = self._drafts.get(focus)
+            focus=self.focus(authorize)
+            if required_focus is not None and focus!=required_focus:
+                raise NamedChatError("strict_direct_room_changed")
+            proof=self._drafts.get(focus)
             if ticket_binding is not None and (
-                    required_focus is None or not isinstance(proof,(NativeDraft,VisualDraft)) or
-                    not hmac.compare_digest(proof.digest,required_digest) or
-                    not _is_direct_kind(focus)):
+                    required_focus is None or not isinstance(proof,NativeDraft) or
+                    not hmac.compare_digest(proof.digest,required_digest) or not _is_direct_kind(focus)):
                 raise NamedChatError("strict_direct_draft_unverified")
-            if focus in self._drafts and proof is None:
-                print("KAKAO_CURRENT_SEND draft_attempt_unverified",flush=True)
+            if focus in self._drafts and not isinstance(proof,NativeDraft):
                 raise NamedChatError("current_draft_unverified")
-            if isinstance(proof,VisualDraft):
-                if ticket_binding is not None:
-                    raise NamedChatError("strict_direct_draft_unverified")
-                if not viewer:
-                    raise NamedChatError("current_draft_unverified")
-                reviewed=self.visual.verify(proof,focus,viewer,authorize)
-                fingerprint = bound_fingerprint or self.service._fingerprint(focus.title, "current-composer:" + request_id)
-                ledger.begin(request_id,fingerprint)
-                ledger.change(request_id,"prepared","dispatching")
-                self._drafts[focus] = None
-                try:
-                    self.visual.dispatch(proof,focus,authorize,reviewed=reviewed)
-                except (NamedChatError,DesktopError,OSError,ValueError):
-                    ledger.change(request_id,"dispatching","dispatch_unknown")
-                    return {"state":"dispatch_unknown","delivery_verified":False}
-                ledger.change(request_id,"dispatching","dispatched_unconfirmed")
-                return {"state":"dispatched_unconfirmed","delivery_verified":False}
             if isinstance(proof,NativeDraft):
                 actual=_viewer_digest(viewer)
                 if (time.monotonic()>=proof.expires or ((actual is None)!=(proof.viewer is None)) or
                         (actual is not None and not hmac.compare_digest(actual,proof.viewer))):
                     raise NamedChatError("current_draft_unverified")
-            data, row, image = h._snapshot_room(focus, authorize, allow_equivalent=True)
-            if row[10] & 512 or (not row[10] & 1024 and not isinstance(proof,NativeDraft)):
+            data,row,_=h._snapshot_native_composer(focus,authorize)
+            if row[10]&512 or (not row[10]&1024 and not isinstance(proof,NativeDraft)):
                 raise NamedChatError("current_draft_unverified")
-            method=h._click_composer(focus,data,row,image,authorize,allow_native_focus=True)
-            focused, live_row, live_image = h._snapshot_room(focus, authorize)
-            if ((method!="uia_focus" and not live_row[10] & 131072) or live_row[10]&512 or
-                    live_row[1:6] != row[1:6] or
-                    focused["bounds"] != data["bounds"] or
-                    focused.get("native_geometry") != data.get("native_geometry") or
-                    not _same_pixels(image, live_image)):
-                raise NamedChatError("current_draft_unverified")
-            plan=None
-            if isinstance(proof,NativeDraft):
-                # Kakao/Wine can expose only a nonempty flag for an otherwise
-                # valid Edit. Confirm the exact requested text, not that flag,
-                # and verify the same pixels again after clipboard comparison.
-                h._guard_composer_geometry(focus,data,authorize)
-                if method=="uia_focus":
-                    h._native_composer_focus(focus,data,row,authorize)
-                try:
-                    observed=read_focused_draft(focus)
-                except DesktopError:
-                    raise NamedChatError("current_draft_unverified") from None
-                if not hmac.compare_digest(_digest(observed),proof.digest):
+            try:
+                h._focus_native_composer(focus,data,row,authorize)
+                # Clipboard retrieves a candidate string; it is not proof.
+                # Fresh exact UIA/MSAA value must independently match it.
+                observed=read_focused_draft(focus)
+                ChatSteps.valid_text(observed)
+                if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
                     raise NamedChatError("current_draft_unverified")
-                latest=_crop(h.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))
-                if not _same_pixels(image,latest):
-                    raise NamedChatError("hybrid_frame_changed")
-                plan=self.send_button.plan(focus,data,row,authorize)
-            fingerprint = bound_fingerprint or self.service._fingerprint(focus.title, "current-composer:" + request_id)
-            ledger.begin(request_id, fingerprint)
-            ledger.change(request_id, "prepared", "dispatching")
-            if isinstance(proof,NativeDraft):
-                self._drafts[focus] = None
+                verified,edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
+            except (DesktopError,NamedChatError):
+                raise NamedChatError("current_draft_unverified") from None
+            if (edit[1:6]!=row[1:6] or verified["bounds"]!=data["bounds"] or
+                    verified["native_geometry"]!=data["native_geometry"]):
+                raise NamedChatError("current_draft_unverified")
+            plan=self.send_button.plan(focus,verified,edit,authorize,uia_only=True)
+            fingerprint=bound_fingerprint or self.service._fingerprint(focus.title,"current-composer:"+request_id)
+            ledger.begin(request_id,fingerprint)
+            ledger.change(request_id,"prepared","dispatching")
+            self._drafts[focus]=None
             action_attempted=False
             try:
                 if isinstance(proof,NativeDraft) and time.monotonic()>=proof.expires:
                     raise NamedChatError("current_draft_unverified")
-                h._guard_composer_geometry(focus, data, authorize)
-                latest = _crop(h.desktop.screenshot_png(), data["bounds"]).crop(_rect(row))
-                if not _same_pixels(image, latest):
+                # The current exact native value must still match immediately
+                # before the one allowed Invoke. No unknown text or repeat Send.
+                final,final_edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
+                if (final_edit[1:6]!=edit[1:6] or final["bounds"]!=verified["bounds"] or
+                        final["native_geometry"]!=verified["native_geometry"]):
                     raise NamedChatError("hybrid_frame_changed")
-                h._guard_composer_geometry(focus, data, authorize)
-                if plan is not None:
-                    # The helper rechecks the exact composer and button in
-                    # the same room. Never fall back to Return after trying.
-                    action_attempted=True
-                    self.send_button.dispatch(focus,data,row,plan,authorize)
-                else:
-                    if method=="uia_focus":
-                        h._native_composer_focus(focus,data,row,authorize)
-                    else:
-                        h._guard_composer_pointer(focus,data,row)
-                    action_attempted=True
-                    print("KAKAO_CURRENT_SEND return_attempt",flush=True)
-                    h.desktop.press("Return")
-                    print("KAKAO_CURRENT_SEND return_dispatched",flush=True)
-            except (NamedChatError, DesktopError, OSError, ValueError):
-                print("KAKAO_CURRENT_SEND", "action_unconfirmed" if action_attempted else "pre_action_blocked",flush=True)
-                ledger.change(request_id, "dispatching", "dispatch_unknown")
-                return {"state": "dispatch_unknown", "delivery_verified": False}
-            ledger.change(request_id, "dispatching", "dispatched_unconfirmed")
-            return {"state": "dispatched_unconfirmed", "delivery_verified": False}
+                h._native_composer_focus(focus,final,final_edit,authorize)
+                action_attempted=True
+                self.send_button.dispatch(focus,final,final_edit,plan,authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                print("KAKAO_CURRENT_SEND","action_unconfirmed" if action_attempted else "pre_action_blocked",flush=True)
+                ledger.change(request_id,"dispatching","dispatch_unknown")
+                return {"state":"dispatch_unknown","delivery_verified":False}
+            ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            return {"state":"dispatched_unconfirmed","delivery_verified":False}

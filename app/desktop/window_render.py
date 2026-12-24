@@ -82,30 +82,20 @@ def room_render_evidence(hybrid,focus,authorize):
         return "window_unverified"
 
 
-def retry_white_login_form(desktop,window,authorize):
-    """Allow a fresh read of the failed login form, never repeat an input."""
-    xid=window.get("id")
-    if type(xid) is not int or window.get("title") not in {"카카오톡","KakaoTalk"}:
+def resize_unavailable_login_form(desktop, window, authorize):
+    """Change one verified active login window size; no capture or OCR."""
+    xid = window.get("id")
+    if type(xid) is not int or xid <= 0 or window.get("title") not in {"카카오톡", "KakaoTalk"}:
         return False
     try:
-        expected=window_maximize.foreground_kakao()
-        if expected.xid!=xid or expected.title!=window["title"]:
+        authorize()
+        expected = window_maximize.foreground_kakao()
+        if expected.xid != xid or expected.title != window["title"] or desktop.active_window() != window:
             return False
-        payload,bounds,context=desktop.capture_foreground_png(expected_window_id=xid)
-        if context[0]!=xid or window_maximize.foreground_kakao()!=expected:
+        if not window_maximize.alternate_verified_mode(authorize, expected):
             return False
-        with Image.open(BytesIO(payload)) as source:
-            image=source.crop(bounds).convert("RGB")
-        # Login can be mostly white; require an essentially empty whole body,
-        # not merely a white rectangle near the account/password controls.
-        w,h=image.size
-        if w<260 or h<360:
-            return False
-        core=image.crop((w//10,h//7,w-w//10,int(h*.9))).resize((60,60))
-        if any(min(p)<238 or max(p)-min(p)>12 for p in core.getdata()):
-            return False
-        window_maximize.repaint_shortcut(authorize,expected)
+        authorize()
         time.sleep(.30)
-        return desktop.active_window()==window and window_maximize.foreground_kakao()==expected
-    except (DesktopError,NamedChatError,TypeError,ValueError,OSError):
+        return desktop.active_window() == window and window_maximize.foreground_kakao() == expected
+    except (DesktopError, NamedChatError, TypeError, ValueError, OSError):
         return False

@@ -235,7 +235,7 @@ class NavigationTests(unittest.TestCase):
         def auth(value):
             if value!="Bearer valid":
                 raise HTTPException(401)
-        with patch.object(main,"authorize_viewer_session",side_effect=auth),patch.object(nav,"navigate",return_value={"state":"navigation_verified","action":"chat_tab"}) as call:
+        with patch.object(main,"authorize_viewer_session",side_effect=auth),patch.object(nav,"navigate_uia",return_value={"state":"navigation_verified","action":"chat_tab"}) as call:
             self.assertEqual(client.post(path,json={"action":"chat_tab"}).status_code,401)
             headers={"Authorization":"Bearer valid"}
             for body in [{"action":"chat_tab","x":1},{"action":"send"}]:

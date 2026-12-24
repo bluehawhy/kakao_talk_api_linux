@@ -20,7 +20,7 @@ class SendPlan:
     editor: tuple[int,int,int,int]
     button: tuple[int,int,int,int]
     geometry: tuple[int,int,int,int]
-    pixels: Image.Image
+    pixels: Image.Image | None
 
 
 def _reject(reason):
@@ -119,14 +119,14 @@ class RoomSendButton:
         return _run("wine","/opt/kakao/kakao-accessibility.exe",mode,
                     focus.title,";".join(_encoded(r) for r in rects),timeout=8,expected_xid=focus.window).strip()
 
-    def plan(self,focus,data,row,authorize):
+    def plan(self,focus,data,row,authorize,*,uia_only=False):
         editor=_rect_at(data,row)
         geometry=tuple(data["native_geometry"])
         self.hybrid._guard_composer_geometry(focus,data,authorize)
         try:
             receipt=self._call(focus,"probe_room_send_button",editor)
         except DesktopCommandError as exc:
-            if exc.returncode!=80:
+            if exc.returncode!=80 or uia_only:
                 _reject(_failure(exc))
         except (DesktopError,OSError):
             _reject("helper")
@@ -134,10 +134,12 @@ class RoomSendButton:
             if not re.fullmatch(rb"uia -?\d+,-?\d+,-?\d+,-?\d+",receipt):
                 _reject("receipt")
             button=tuple(map(int,receipt[4:].split(b",")))
-            frame=self._capture(focus,data,authorize)
             l,t,r,b=_local(button,geometry)
-            if not (0<=l<r<=frame.width and 0<=t<b<=frame.height):
+            if not (0<=l<r<=geometry[2] and 0<=t<b<=geometry[3]):
                 _reject("bounds")
+            if uia_only:
+                return SendPlan("uia",editor,button,geometry,None)
+            frame=self._capture(focus,data,authorize)
             return SendPlan("uia",editor,button,geometry,frame.crop((l,t,r,b)))
         first=self._capture(focus,data,authorize)
         local_editor=_local(editor,geometry)
@@ -159,10 +161,17 @@ class RoomSendButton:
     def dispatch(self,focus,data,row,plan,authorize):
         if plan.geometry!=tuple(data["native_geometry"]) or plan.editor!=_rect_at(data,row):
             _reject("bounds")
-        frame=self._capture(focus,data,authorize)
+        self.hybrid._guard_composer_geometry(focus,data,authorize)
         local=_local(plan.button,plan.geometry)
-        if ImageChops.difference(plan.pixels,frame.crop(local)).getbbox() is not None:
-            _reject("pixels_changed")
+        # Native Invoke revalidates fresh exact button Name, role, enabled,
+        # composer focus and hit. No screenshot inference on UIA-only plan.
+        if plan.pixels is None:
+            if plan.mode!="uia":
+                _reject("mode")
+        else:
+            frame=self._capture(focus,data,authorize)
+            if ImageChops.difference(plan.pixels,frame.crop(local)).getbbox() is not None:
+                _reject("pixels_changed")
         if plan.mode=="visual":
             if _yellow_boxes(frame,_local(plan.editor,plan.geometry))!=[local]:
                 _reject("visual_changed")

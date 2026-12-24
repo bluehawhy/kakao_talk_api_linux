@@ -14,6 +14,7 @@ from io import BytesIO
 import os
 from pathlib import Path
 import re
+from app.runtime.ocr_policy import require_legacy_ocr
 import subprocess
 import threading
 import time
@@ -217,6 +218,7 @@ class DesktopControl:
 
     def recognize_screen(self, *, ocr_language: str | None = None) -> dict[str, object]:
         """Read window text and keep word boxes in virtual screen coordinates."""
+        require_legacy_ocr()
         with desktop_transaction(timeout=8.0):
             window = self.active_window()
             geometry = self.window_geometry(int(window["id"]))

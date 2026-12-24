@@ -24,6 +24,7 @@ from app.handler.closed_room_target import Shell
 from app.desktop.desktop_control import DesktopError, desktop_transaction
 from app.history.message_history import history_region, visual_history_region, MAX_HISTORY_VIEW_WIDTH
 from app.uia.native_history_bottom import probe_history_bottom
+from app.history.visible_bubbles import _scoped_edit_text, _native_text
 from app.desktop.window_render import room_surface_state
 
 
@@ -73,7 +74,7 @@ def _frame_signature(page, *, deadline):
         key=hmac.new(_KEY,f"{box.side}:{crop.width}:{crop.height}:".encode()+crop.tobytes(),hashlib.sha256).digest()
         sequence.append((box.side,key))
         if box.side == "right":
-            outgoing=crop
+            outgoing=box
     if outgoing is None:
         # Earlier outgoing text could be above the visible viewport.
         raise SendProofError("send_history_outgoing_unavailable")
@@ -163,9 +164,15 @@ def capture_tail(hybrid,focus,expected_title,expected_text,authorize,*,
         a,b=first.crop(area),second.crop(area)
         if not _same(a,b):
             raise SendProofError("send_history_changed")
-        sequence,crop=_frame_signature(b,deadline=deadline)
-        equal=_read_latest(crop,expected_text,deadline=deadline)
-        # Keep the proved view unchanged through OCR and final kind check.
+        sequence,box=_frame_signature(b,deadline=deadline)
+        origin=(rect[0],rect[1])
+        answers,conflicts=_scoped_edit_text(hybrid,focus,authorize,geo,origin,[box],deadline)
+        if not answers and not conflicts:
+            answers,conflicts,_=_native_text(focus.title,(geo[0],geo[1],geo[0]+geo[2],geo[1]+geo[3]),origin,[box],deadline,expected_xid=focus.window)
+        if conflicts or 0 not in answers:
+            raise SendProofError("send_history_text_unverified")
+        equal=answers[0][1]==expected_text
+        # Keep the proved view unchanged through native reading and final kind check.
         if not _same(b,capture().crop(area)):
             raise SendProofError("send_history_changed")
         if direct_probe(focus) is not True:

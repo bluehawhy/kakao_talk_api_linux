@@ -78,7 +78,8 @@ class Diagnostics:
         self._pace={}
 
     def issue(self,data,authorization):
-        if data["name_scope"]!="signed_in_main" or not data["rows"]:
+        if (data["name_scope"]!="signed_in_main" or not data["rows"] or
+                data.get("frame_stable") is False or "png" not in data):
             return None
         choices={a["id"]:_fingerprint(data,a["id"],a["kind"]) for a in data.get("actionable",[])}
         # Other snapshot rows may only be examined read-only; they are not
@@ -320,7 +321,7 @@ class Diagnostics:
                     # stop immediately if a late transition already landed.
                     tab_retry.same_named_target(frame,_TAB[kind],(rx,ry,w,h,role),
                                                 proof.shell,proof.geometry,proof.bounds)
-                    observed=live._view(frame)
+                    observed=live._number_view(proof.shell,proof.geometry,authorize,binding=frame.get("context_binding"))
                     print("KAKAO_TAB_RETRY",_TAB[kind],"fresh_view",observed,flush=True)
                     if observed==_TAB[kind]:
                         return done("tab_verified")
@@ -349,8 +350,7 @@ class Diagnostics:
                         if outcome=="target_already_selected":
                             stage="verify_already_selected"
                             try:
-                                after=live._snapshot(proof.shell,proof.geometry,authorize,native_timeout=3)
-                                observed=live._view(after)
+                                observed=live._number_view(proof.shell,proof.geometry,authorize,binding=frame.get("context_binding"))
                                 print("KAKAO_UIA_NUMBER_KEYBOARD","post_view",observed,flush=True)
                                 if observed==_TAB[kind]:
                                     return done("tab_already_selected")
@@ -466,7 +466,7 @@ class Diagnostics:
                     self._log_target_frame(stage,frame,idx)
                     self._log_pointer_reflow(before_motion,frame)
                     if retry:
-                        observed=live._view(frame)
+                        observed=live._number_view(proof.shell,proof.geometry,authorize,binding=frame.get("context_binding"))
                         if observed==_TAB[kind]:
                             return done("tab_verified")
                         if observed!=tab_retry.OPPOSITE[_TAB[kind]]:
@@ -513,13 +513,13 @@ class Diagnostics:
                     # Only a confirmed returned tab action and positive opposite
                     # readback can qualify for the outer bounded retry.
                     try:
-                        after=live._snapshot(proof.shell,proof.geometry,authorize,native_timeout=3)
                         if kind in _TAB:
-                            observed=live._view(after)
+                            observed=live._number_view(proof.shell,proof.geometry,authorize,binding=frame.get("context_binding"))
                             print("KAKAO_UIA_NUMBER_READBACK","view",observed,"expected",_TAB[kind],flush=True)
                             if observed==_TAB[kind]:
                                 return done("tab_verified",attempted=True)
-                        if kind in {"search_button","search_edit"} and live._owned_search_focus(after):
+                        if kind in {"search_button","search_edit"} and live._number_search_focus(
+                                proof.shell,proof.geometry,authorize,binding=frame.get("context_binding")):
                             return done("focus_verified",attempted=True)
                     except (DesktopError,ValueError,OSError):
                         observed=None
@@ -560,19 +560,12 @@ class Diagnostics:
 
             if len(text)>32:
                 return _result("blocked","search_input_too_long")
-            started=time.monotonic()
             try:
                 shell=shell_identity(int(_run("xdotool","getactivewindow",timeout=1)),focused=True)
                 geometry=_geometry(shell)
-                frame=live._snapshot(shell,geometry,authorize,native_timeout=4)
-                if live._view(frame)!="chats" or not live._owned_search_focus(frame):
-                    return _result("blocked","search_focus_unverified")
-                # Private per-request proof, never put into the public tab
-                # ticket cache. _query re-observes the owned caret before each key.
-                if frame.get("_native_shell")!=shell or tuple(frame.get("_native_geometry",()))!=geometry:
-                    return _result("blocked","search_focus_unverified")
-                book=TabProof(_session(authorization),shell,geometry,live.clock()+30)
-                outcome=live._query(book,text,secrets.token_urlsafe(16),authorize,started=started,focused_only=True)
+                # No activation, focus recovery, visual/OCR verification or
+                # resize. The native helper owns the exact existing caret.
+                outcome=live._number_input(shell,geometry,authorize,text)
                 if outcome["state"] in {"query_already_exact","query_verified"}:
                     return _result("input_verified",attempted=outcome["state"]=="query_verified")
                 return _result("unconfirmed","input_result_unconfirmed",True)

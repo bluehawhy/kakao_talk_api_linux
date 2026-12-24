@@ -7,6 +7,7 @@ from io import BytesIO
 import os
 import re
 from statistics import median
+from app.runtime.ocr_policy import require_legacy_ocr
 import subprocess
 import time
 
@@ -30,6 +31,7 @@ class Word:
 
 
 def _read(image, *, language, psm, origin, scale, border, deadline, join_hangul=True):
+    require_legacy_ocr()
     remaining = deadline - time.monotonic()
     if remaining <= 0.1:
         return None

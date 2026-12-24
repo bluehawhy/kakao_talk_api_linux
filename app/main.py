@@ -45,7 +45,7 @@ from app.selftest.internal_self_test import SendUnconfirmed
 from app.selftest.self_test_control import SelfChatCheck
 from app.handler.web_self_room import WebSelfRoom
 from app.handler.web_chat_send import WebChatSend
-from app.handler.web_steps import ChatSteps, LoginSteps
+from app.handler.web_steps import ChatSteps, LoginProbe, LoginSteps
 from app.handler.current_chat import CurrentChat
 from app.handler.tab_jobs import TabJobs
 from app.uia import tab_retry
@@ -62,6 +62,7 @@ from app.handler.hybrid_room import candidate_result_rows
 from app.runtime.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
 from app.install.installer_diagnostics import installer_log
+from app.runtime.ocr_policy import automated_uia_only, ocr_disabled, require_legacy_ocr, OcrDisabled
 from app.install.installer_flow import (
     InstallerFlowError,
     advance_installer,
@@ -100,8 +101,13 @@ async def strip_public_api_prefix(request, call_next):
     # Legacy synchronous APIs retain their single-attempt deadline. Only
     # explicitly requested, whitelisted background jobs may wait and retry.
     # This also keeps old message-send flows from receiving longer retries.
-    with tab_retry.operation_policy(retry=False):
+    with automated_uia_only(), tab_retry.operation_policy(retry=False):
         return await call_next(request)
+
+@app.exception_handler(OcrDisabled)
+async def _ocr_disabled_response(request, exc):
+    return JSONResponse({"detail":{"code":exc.code}}, status_code=409,
+                        headers={"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"})
 
 PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 STATE_FILE = Path("/tmp/kakao-runtime-state")
@@ -223,12 +229,10 @@ def _notice_config():
 async def start_notice_archive():
     global _notice_task, _notice_watch, _notice_watch_task, _notice_list, _notice_list_task
     if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1":
-        list_enabled = os.environ.get("KAKAO_NOTICE_LIST_ENABLED") == "1"
-        # Use one storage source at a time; diagnostics remain independent.
-        _notice_task = asyncio.create_task(notice_archive.collect(None if list_enabled else _notice_config(), _notice_db))
-        if list_enabled:
-            _notice_list = wine_list_previews.PreviewWatch(_notice_db)
-            _notice_list_task = asyncio.create_task(_notice_list.run())
+        # Preserve retention and structural notification detection, pause both
+        # OCR preview collectors. Previously stored previews remain readable.
+        with automated_uia_only():
+            _notice_task = asyncio.create_task(notice_archive.collect(None, _notice_db))
         if os.environ.get("KAKAO_NOTICE_WATCH_ENABLED") == "1":
             _notice_watch = notice_archive.DetectionWatch(
                 diagnostic=notice_archive.popup_diagnostics, path=notice_archive._DIAG_FILE)
@@ -253,9 +257,10 @@ async def startup() -> None:
         applied_revision = load_settings()["revision"]
     except (OSError, InvalidSettings):
         applied_revision = None
-    installer_automation_task = asyncio.create_task(server_installer_automation())
-    if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1" and reinstall_in_progress():
-        reinstall_task = asyncio.create_task(run_kakao_reinstall(recovery=True))
+    with automated_uia_only():
+        installer_automation_task = asyncio.create_task(server_installer_automation())
+        if os.environ.get("KAKAO_CONTAINER_MANAGED") == "1" and reinstall_in_progress():
+            reinstall_task = asyncio.create_task(run_kakao_reinstall(recovery=True))
 
 
 @app.on_event("shutdown")
@@ -283,10 +288,12 @@ async def server_installer_automation() -> None:
     prior_reinstall_id: str | None = None
     installer_log("worker", "started", ocr_interval_seconds=interval)
     emit(Step.INSTALL, Event.WORKER_READY)
+    if ocr_disabled():
+        print("KAKAO_INSTALLER_UI ocr_automation_paused", flush=True)
     while True:
         tick_started = time.monotonic()
         stage = install_progress()["stage"]
-        if stage in {"wine_initialization", "wine_dependencies"}:
+        if stage in {"wine_initialization", "wine_dependencies"} and not ocr_disabled():
             if not wine_mono_click_sent:
                 try:
                     await asyncio.to_thread(click_wine_mono_install)
@@ -300,7 +307,7 @@ async def server_installer_automation() -> None:
         else:
             wine_mono_click_sent = False
 
-        if stage == "kakao_installation":
+        if stage == "kakao_installation" and not ocr_disabled():
             try:
                 window = await asyncio.to_thread(DesktopControl().active_window)
                 window_title = str(window.get("title", "")).strip()
@@ -720,7 +727,7 @@ async def reconcile_installed_desktop(
         mark_reinstall_window("reinstall_confirmation_required", state)
     # A new setup window after the launch timed out is evidence to block
     # retry, not permission to click or start another program.
-    if previous_state == "launch_timed_out" or not completed_job_id:
+    if previous_state == "launch_timed_out" or not completed_job_id or ocr_disabled():
         return
     desktop = DesktopControl()
     manager = reinstall.instance()
@@ -909,7 +916,8 @@ def install_progress() -> dict[str, object]:
         "steps_total": 6,
         "phase": "wine" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "kakao",
         "phase_label": "Wine 환경 준비" if stage in {"install_required", "install_failed", "wine_initialization", "wine_dependencies", "wine_ready", "failed_wine_initialization", "failed_wine_dependencies"} else "카카오톡 설치",
-        "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies"},
+        "wine_mono_action_available": stage in {"wine_initialization", "wine_dependencies"} and not ocr_disabled(),
+        "ocr_automation_paused": ocr_disabled(),
         "wine_install_available": not busy and install_mode in {"install_required", "install_failed"},
         "kakao_install_available": not busy and install_mode == "wine_ready",
         "install_available": not busy and install_mode in {"install_required", "install_failed"},
@@ -1006,6 +1014,7 @@ def installation_status(authorization: str | None = Header(default=None)) -> dic
 def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Read OCR text and coordinates from the virtual screen without clicking."""
     authorize_viewer_session(authorization)
+    require_legacy_ocr()
     try:
         return DesktopControl().recognize_screen()
     except DesktopError as exc:
@@ -1094,6 +1103,7 @@ def observe_chat(body: ChatObservationRequest, authorization: str | None = Heade
     if region.width * region.height > chat_ocr.MAX_AREA:
         emit(Step.READ, Event.INVALID_INPUT)
         return JSONResponse({"detail": {"code": "invalid_chat_region"}}, status_code=422, headers=NO_STORE)
+    require_legacy_ocr()
     if not _chat_scan_lock.acquire(blocking=False):
         emit(Step.READ, Event.BUSY)
         return JSONResponse({"detail": {"code": "chat_ocr_busy"}}, status_code=429, headers=NO_STORE)
@@ -1169,10 +1179,11 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
             authorize()
             read_bubbles=scope=="room" and bubbles
             data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,
-                                     scope=scope,read_bubbles=read_bubbles)
+                                     scope=scope,read_bubbles=read_bubbles,
+                                     allow_unpainted_read=scope is not None)
             keys=("bounds","total","rows","name_scope","names")
             result={key:data[key] for key in keys}
-            for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only"):
+            for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only","frame_stable"):
                 if key in data:
                     result[key]=data[key]
             if scope is not None:
@@ -1185,20 +1196,27 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                 result["active_window"]={"scope":scope,"title":data["_native_scope_title"],
                                         "x11_window":binding["x11_window"],"hwnd":binding["hwnd"]}
                 result["switch_room_title"]=(_window_switch.remember_snapshot(data,authorization,authorize,verified_open=_current_chat.verified_open_focus())
-                                             if scope=="room" else _window_switch.room_title(authorization))
+                                             if scope=="room" and data.get("frame_stable",True) else _window_switch.room_title(authorization))
             if data["name_scope"]=="verified_chat_room":
                 for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
                             "window_identity","room_edit_hits"):
                     result[key]=data[key]
                 if read_bubbles:
-                    result["room_bubble_reads"]=data.get("room_bubble_reads",[]) if data["room_frame_stable"] else []
-                if image and data["room_frame_stable"] and "png" in data:
+                    # Explicit native-only receipt can retain valid read-only
+                    # text without a pixel overlay. Legacy strict responses
+                    # still suppress text when their image changed.
+                    result["room_bubble_reads"]=(data.get("room_bubble_reads",[])
+                        if data["room_frame_stable"] or data.get("frame_stable") is False else [])
+                if image and data["room_frame_stable"] and data.get("frame_stable",True) and "png" in data:
                     result["png"]=uia_overlay.public_room_preview(data)
             else:
-                ticket=_uia_diagnostics.issue(data,authorization)
+                # A native-only sample is not an action observation, even
+                # if a provider offered a stale action hint.
+                ticket=(_uia_diagnostics.issue(data,authorization)
+                        if data.get("frame_stable",True) and "png" in data else None)
                 if ticket:
                     result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
-                if image and data["name_scope"]=="signed_in_main":
+                if image and data["name_scope"]=="signed_in_main" and data.get("frame_stable",True) and "png" in data:
                     result["png"]=uia_overlay.public_name_preview(data)
             return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
@@ -1426,6 +1444,7 @@ def sync_received_history(body: HistorySyncRequest, background: BackgroundTasks,
     auth()
     if body.confirm_read is not True:
         return JSONResponse({"detail":{"code":"history_read_confirmation_required"}},status_code=422,headers=NO_STORE)
+    require_legacy_ocr()
     try:
         room=_history_room_name(body.name)
         request_id=str(body.request_id)
@@ -1472,6 +1491,7 @@ def save_reviewed_history(body:HistoryReviewedSaveRequest,authorization: str | N
     auth()
     if body.confirm is not True:
         return JSONResponse({"detail":{"code":"history_review_confirmation_required"}},status_code=422,headers=NO_STORE)
+    require_legacy_ocr()
     try:
         result=_reviewed_chat.save(authorization,body.ticket,body.texts,auth,_message_history.archive)
     except (message_history.HistoryError,DesktopError,OSError,message_history.sqlite3.Error) as exc:
@@ -1580,12 +1600,12 @@ def notification_previews(authorization: str | None = Header(default=None)):
     config = _notice_config()
     status = {"watch": _notice_watch.status()} if _notice_watch is not None else {}
     collector = _notice_list
-    if collector is not None:
-        status["collector"] = collector.status()
-    if config is None and collector is None:
+    list_enabled = os.environ.get("KAKAO_NOTICE_LIST_ENABLED") == "1"
+    status["collector"] = {"state":"paused","reason":OcrDisabled.code,"body_state":"uia_unavailable","stored_new_preview":False}
+    if config is None and collector is None and not list_enabled:
         return JSONResponse({"enabled":False,"items":[], **status}, headers=NO_STORE)
     try:
-        items = _notice_db.latest(None if collector is not None else config.rooms)
+        items = _notice_db.latest(None if collector is not None or list_enabled else config.rooms)
     except (OSError, notice_archive.sqlite3.Error):
         return JSONResponse({"detail":{"code":"notification_archive_unavailable"}}, status_code=503, headers=NO_STORE)
     authorize_viewer_session(authorization)
@@ -1762,7 +1782,13 @@ def _named_chat_error(exc) -> JSONResponse:
     if isinstance(exc, (NamedChatError, RoomTargetError, ClosedRoomError)):
         return JSONResponse({"detail": {"code": exc.code}}, status_code=exc.status, headers=NO_STORE)
     if isinstance(exc, DesktopError) and str(exc) in {"neutral_pointer_unavailable","neutral_pointer_changed",
-            "neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held"}:
+            "neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held",
+            "navigation_uia_unavailable","navigation_window_changed","navigation_target_unverified",
+            "navigation_target_ambiguous","navigation_pointer_unverified","tab_native_context_unverified",
+            "tab_native_state_conflict","tab_native_state_changed","tab_native_transition_unconfirmed",
+            "chat_view_unverified","search_field_ambiguous","search_field_changed",
+            "search_value_mismatch","search_text_unverified","render_resize_unconfirmed",
+            "render_restore_unconfirmed"}:
         return JSONResponse({"detail":{"code":str(exc)}},status_code=409,headers=NO_STORE)
     return JSONResponse({"detail": {"code": "desktop_blocked"}}, status_code=409, headers=NO_STORE)
 
@@ -1958,6 +1984,7 @@ def _start_open_review(body,authorization,guard=lambda:None):
         authorize_viewer_session(authorization)
         guard()
     auth()
+    require_legacy_ocr()
     try:
         return JSONResponse(_open_review.start(authorization,body.name,auth,ignore_emoji=body.ignore_emoji,
                                                **({"existing_only":True} if body.existing_only else {})),headers=NO_STORE)
@@ -1970,6 +1997,7 @@ def retry_open_review_input(body: OpenReviewRetryInputRequest,authorization: str
     def auth():
         authorize_viewer_session(authorization)
     auth()
+    require_legacy_ocr()
     try:
         result=_open_review.retry_input(authorization,body.name,str(body.request_id),auth)
         return JSONResponse(result,headers=NO_STORE)
@@ -1982,6 +2010,7 @@ def confirm_open_review(body: OpenReviewConfirmRequest, authorization: str | Non
     def auth():
         authorize_viewer_session(authorization)
     auth()
+    require_legacy_ocr()
     try:
         return JSONResponse(_open_review.open(authorization,body.ticket,body.name,body.index,
                                                body.confirmed,body.query_confirmed,auth,ignore_emoji=body.ignore_emoji,
@@ -2104,6 +2133,7 @@ def _current_chat_action(body,background,authorization,guard=lambda:None):
                     _current_chat.hybrid._guard_room(focus, auth)
                     result = {"state": "archive", "items": items}
                 else:
+                    require_legacy_ocr()
                     focus = _current_chat.focus_for_work(auth)
                     request_id = str(body.request_id)
                     state, created = _message_history.archive.start(request_id, focus.title)
@@ -2143,6 +2173,7 @@ def run_chat_step(body: ChatStepRequest, background: BackgroundTasks,
             _,focus=_chat_steps.read_context(authorization,body.ticket,auth)
             result=window_maximize.maximize(auth,expected=focus)
         elif body.action=="read" and body.ticket and body.request_id and body.confirm_read and not (body.name or body.text or body.uia_only):
+            require_legacy_ocr()
             room,focus=_chat_steps.read_context(authorization,body.ticket,auth)
             request_id=str(body.request_id)
             state,created=_message_history.archive.start(request_id,room)
@@ -2187,12 +2218,12 @@ def _check_accessibility_navigation(body,authorization,guard=lambda:None):
     try:
         if body.visual_ticket is not None and body.action!="query_self":
             return JSONResponse({"detail":{"code":"visual_ticket_invalid"}}, status_code=422, headers=NO_STORE)
-        result = uia_navigation.navigate(body.action, auth, visual_ticket=body.visual_ticket, authorization=authorization)
+        result = uia_navigation.navigate_uia(body.action, auth, visual_ticket=body.visual_ticket, authorization=authorization)
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
-    except (DesktopError, ValueError, OSError) as exc:
-        allowed={"chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held"}
-        code=str(exc) if str(exc) in allowed else "navigation_unavailable"
+    except (DesktopError, NamedChatError, ValueError, OSError) as exc:
+        allowed={"chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held","tab_native_state_conflict","tab_native_context_unverified","tab_native_state_changed","tab_native_transition_unconfirmed","search_value_mismatch","search_text_unverified","search_field_ambiguous","search_field_changed","navigation_uia_unavailable","navigation_target_ambiguous","render_resize_unconfirmed","render_restore_unconfirmed"}
+        code=getattr(exc,"code",str(exc)) if getattr(exc,"code",str(exc)) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)
 
@@ -2236,7 +2267,7 @@ def _live_search_check(body,authorization,guard=lambda:None):
             body.query is not None and (not body.query.isprintable() or not body.query.strip())):
         return JSONResponse({"detail":{"code":"invalid_live_search_request"}},status_code=422,headers=NO_STORE)
     try:
-        result=_live_search.run(body.stage,authorization,auth,tab=body.tab_ticket,query=body.query,
+        result=_live_search.run_uia(body.stage,authorization,auth,tab=body.tab_ticket,query=body.query,
                                 request=str(body.request_id) if body.request_id else None,
                                 result=body.query_ticket,kind=body.expected_kind)
     except (DesktopError,OSError,ValueError) as exc:
@@ -2280,15 +2311,17 @@ def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | Non
     try:
         with desktop_transaction(timeout=5):
             hybrid=_web_chat_send.hybrid
-            _,data,query_verified=hybrid.prepare_search(body.query,authorize=auth,strict=True)
+            shell,data,query_verified=hybrid.prepare_search_uia(body.query,authorize=auth)
+            data=hybrid._read_open_result_names(shell,data,body.query,auth,native_only=True)
             auth()
             # Count only the accessible list/data items; a virtualized list may
             # expose fewer than the complete result set. Do not select rows.
             candidates=candidate_result_rows(data)
-            verified=[r for r in candidates if uia_navigation._hit(r) and r[8] in {4,5}]
-            count=len(verified)
-            full_match_ids=[r[0] for r in verified if r[10]&65536]
-            prefix_only_ids=[r[0] for r in verified if r[10]&2048 and not r[10]&65536]
+            # Read-only list count is independent of point ownership.
+            count=len(candidates)
+            names=data.get("_open_result_names",{})
+            full_match_ids=[r[0] for r in candidates if r[10]&65536 or names.get(tuple(r[1:6]))=="exact"]
+            prefix_only_ids=[r[0] for r in candidates if r[10]&2048 and r[0] not in full_match_ids]
             snapshot={k:data[k] for k in ("bounds","total","rows","name_evidence") if k in data}
             print("KAKAO_UIA_SEARCH_COUNT", {"rows":count,"candidate_rows":len(candidates),
                   "query_uia_verified":query_verified,"full_match_count":len(full_match_ids),"candidate_only_count":len(prefix_only_ids)},flush=True)
@@ -2355,6 +2388,7 @@ def review_hybrid_named_chat(body: HybridReviewRequest, authorization: str | Non
     def auth():
         authorize_viewer_session(authorization)
     auth()
+    require_legacy_ocr()
     try:
         if body.action=="start" and body.request_id and body.name and body.text and not body.ticket:
             result=_hybrid_review.start(authorization,str(body.request_id),body.name,body.text,auth)
@@ -2444,6 +2478,7 @@ def click_ocr_button(
     selected = normalize(body.text)
     if selected not in allowed_labels:
         raise HTTPException(status_code=400, detail={"code": "unsupported_button_label"})
+    require_legacy_ocr()
 
     control = DesktopControl()
     try:
@@ -2494,6 +2529,7 @@ def browser_wine_mono_install(authorization: str | None = Header(default=None)) 
 
 
 def _wine_mono_install_action() -> dict[str, object]:
+    require_legacy_ocr()
     progress = install_progress()
     if not progress["wine_mono_action_available"]:
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
@@ -2524,6 +2560,7 @@ def _wine_mono_install_action() -> dict[str, object]:
 def advance_kakao_installer(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Advance one recognized KakaoTalk installer dialog."""
     authorize(authorization)
+    require_legacy_ocr()
     progress = install_progress()
     if progress["stage"] != "kakao_installation":
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
@@ -2551,6 +2588,7 @@ def advance_kakao_installer(authorization: str | None = Header(default=None)) ->
 def confirm_kakao_setup_warning_step(authorization: str | None = Header(default=None)) -> dict[str, object]:
     """Click OK only on KakaoTalk's recognized current-user warning dialog."""
     authorize(authorization)
+    require_legacy_ocr()
     progress = install_progress()
     if progress["stage"] != "kakao_installation":
         raise HTTPException(status_code=409, detail={"code": "wrong_installation_step", **progress})
@@ -2647,11 +2685,12 @@ if PUBLIC_API_PREFIX:
     )
 
 
-def _native_login(mode: str, *, account: str | None = None) -> int:
+def _native_login(mode: str, *, expected_xid: int, account: str | None = None) -> int:
     """Read native status codes only; never send a password to the helper."""
     try:
         _run("wine", "/opt/kakao/kakao-accessibility.exe", mode, "가",
-             timeout=8, input_bytes=None if account is None else (account + "\n").encode("utf-8"))
+             timeout=8, expected_xid=expected_xid,
+             input_bytes=None if account is None else (account + "\n").encode("utf-8"))
     except DesktopCommandError as exc:
         # These modes are static literals; command output and input are never logged.
         print("KAKAO_LOGIN_UIA", {"stage": mode, "kind": exc.kind,
@@ -2731,17 +2770,12 @@ def login(
                     raise HTTPException(status_code=409, detail={"code":"kakao_login_window_not_active"})
                 emit(Step.LOGIN, Event.WINDOW_VERIFIED)
 
-                def guarded(mode: str, *, account: str | None = None):
-                    if control.active_window() != window:
-                        return 51
-                    return _native_login(mode, account=account)
-
+                probe = LoginProbe(control, window, _native_login,
+                                   lambda: authorize_viewer_session(authorization))
+                guarded = probe.run
                 if guarded("login_form"):
-                    from app.desktop.window_render import retry_white_login_form
-                    if (not retry_white_login_form(control,window,lambda:authorize_viewer_session(authorization)) or
-                            guarded("login_form")):
-                        emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
-                        raise HTTPException(status_code=409, detail={"code":"kakao_login_fields_not_detected"})
+                    emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_fields_not_detected"})
 
             def paste(value: str, mode: str, step: Event):
                 if guarded("login_" + mode):
@@ -2750,7 +2784,11 @@ def login(
                 if guarded("login_check_" + mode):
                     raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
                 emit(Step.LOGIN, step)
+                if not probe.active():
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
                 control.press("ctrl+a")
+                if not probe.active():
+                    raise HTTPException(status_code=409, detail={"code":"kakao_login_focus_unverified"})
                 control.press("ctrl+v")
 
             try:
@@ -2772,7 +2810,7 @@ def login(
             # Observe only the owned foreground app and never return its raw text.
             for _ in range(3):
                 try:
-                    if _native_login("login_status") == 53:
+                    if guarded("login_status") == 53:
                         raise HTTPException(status_code=422, detail={"code":"kakao_credentials_rejected"})
                 except DesktopError:
                     break

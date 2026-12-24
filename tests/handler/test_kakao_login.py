@@ -41,7 +41,10 @@ class KakaoLoginTests(unittest.TestCase):
         self.native.assert_not_called()
         self.desktop.active_window.return_value = {"id":18,"title":"카카오톡"}
         self.native.return_value=50
-        self.assertEqual(self.submit().json()["detail"]["code"],"kakao_login_fields_not_detected")
+        with patch("app.handler.web_steps.resize_unavailable_login_form",return_value=True) as resize:
+            self.assertEqual(self.submit().json()["detail"]["code"],"kakao_login_fields_not_detected")
+            self.assertEqual(resize.call_count,2)
+            self.assertEqual(self.native.call_count,3)
         self.desktop.set_clipboard.assert_not_called()
         self.desktop.recognize_screen.assert_not_called()
 
@@ -53,10 +56,10 @@ class KakaoLoginTests(unittest.TestCase):
         self.assertEqual(response.status_code,422)
         self.assertEqual(response.json()["detail"]["code"],"kakao_credentials_rejected")
         self.assertEqual(self.native.call_args_list,[
-            call("login_form",account=None),call("login_account",account=None),
-            call("login_check_account",account=None),call("login_verify_account",account=self.payload["username"]),
-            call("login_password",account=None),call("login_check_password",account=None),
-            call("login_check_password",account=None),call("login_submit",account=None),call("login_status")
+            call("login_form",account=None,expected_xid=18),call("login_account",account=None,expected_xid=18),
+            call("login_check_account",account=None,expected_xid=18),call("login_verify_account",account=self.payload["username"],expected_xid=18),
+            call("login_password",account=None,expected_xid=18),call("login_check_password",account=None,expected_xid=18),
+            call("login_check_password",account=None,expected_xid=18),call("login_submit",account=None,expected_xid=18),call("login_status",account=None,expected_xid=18)
         ])
         self.desktop.set_clipboard.assert_has_calls([call(self.payload["username"]),call(self.payload["password"]),call("")])
         self.desktop.recognize_screen.assert_not_called()
@@ -89,6 +92,32 @@ class KakaoLoginTests(unittest.TestCase):
     def test_account_comparison_is_not_process_argument(self):
         # 목적/방법: 비교할 아이디는 명령행 대신 표준입력으로 전달하고 반환은 숫자만 받는다.
         with patch.object(main,"_run",side_effect=DesktopCommandError("fixture",kind="exit",returncode=52)) as run:
-            self.assertEqual(native_login_runner("login_verify_account",account=self.payload["username"]),52)
+            self.assertEqual(native_login_runner("login_verify_account",account=self.payload["username"],expected_xid=18),52)
         self.assertNotIn(self.payload["username"],run.call_args.args)
         self.assertEqual(run.call_args.kwargs["input_bytes"],b"fixture@example.invalid\n")
+        self.assertEqual(run.call_args.kwargs["expected_xid"],18)
+
+    def test_form_missing_is_recovered_but_explicit_mismatch_is_not(self):
+        self.native.side_effect=[50,50,0,0,0,52]
+        with patch("app.handler.web_steps.resize_unavailable_login_form",return_value=True) as resize:
+            self.assertEqual(self.submit().json()["detail"]["code"],"kakao_login_account_unverified")
+            self.assertEqual(resize.call_count,2)
+        self.assertNotIn("login_submit",[c.args[0] for c in self.native.call_args_list])
+        self.assertEqual(self.desktop.set_clipboard.call_args,call(""))
+        self.desktop.capture_foreground_png.assert_not_called()
+
+    def test_resize_helper_never_captures_and_rejects_changed_window(self):
+        from app.desktop import window_render, window_maximize
+        window = {"id":18,"title":"카카오톡"}
+        exact = window_maximize.Window(18,42,"fixture","카카오톡")
+        other = window_maximize.Window(19,42,"fixture","카카오톡")
+        auth=lambda:None
+        with patch.object(window_maximize,"foreground_kakao",side_effect=[exact,exact]),patch.object(
+                window_maximize,"alternate_verified_mode",return_value=True) as resize,patch.object(window_render.time,"sleep"):
+            self.assertTrue(window_render.resize_unavailable_login_form(self.desktop,window,auth))
+            resize.assert_called_once_with(auth,exact)
+        with patch.object(window_maximize,"foreground_kakao",return_value=other),patch.object(window_maximize,"alternate_verified_mode") as resize:
+            self.assertFalse(window_render.resize_unavailable_login_form(self.desktop,window,auth))
+            resize.assert_not_called()
+        self.desktop.capture_foreground_png.assert_not_called()
+        self.desktop.recognize_screen.assert_not_called()

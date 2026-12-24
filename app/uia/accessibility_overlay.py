@@ -669,12 +669,22 @@ def room_edit_diagnostics(data):
 
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
-            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None, read_bubbles=False):
+            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None,
+            read_bubbles=False, allow_unpainted_read=False):
     control = control or DesktopControl()
+    # Actions and implicit probes retain all original frame guards. Only an
+    # explicitly bound current-window Name or internal main target query
+    # may omit the painted frame. No room target strings or title digests.
+    numeric_main_read = (allow_unpainted_read and scope=="main" and native_context
+                         and not include_names and isinstance(target_name,str) and bool(target_name)
+                         and tab_target is None and result_title_key is None and not allow_current_room)
+    if allow_unpainted_read and not numeric_main_read and (scope not in {"main","room"} or
+                                 not include_names or not native_context or tab_target is not None):
+        raise ValueError("invalid unpainted UIA read")
     if read_bubbles and (scope!="room" or not include_names):
         raise ValueError("invalid window scope")
     if scope not in (None,"main","room") or (scope is not None and
-            (not include_names or not native_context or tab_target is not None)):
+            (not (include_names or numeric_main_read) or not native_context or tab_target is not None)):
         raise ValueError("invalid window scope")
     if tab_target is not None and (not include_names or not native_context or
                                    type(tab_target) is not int or not 1<=tab_target<=256):
@@ -753,7 +763,14 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 return False
 
         g1 = _geometry(shell)
-        before = control.screenshot_png()
+        def screenshot():
+            try:
+                return control.screenshot_png()
+            except (DesktopError, ValueError, OSError):
+                if not allow_unpainted_read:
+                    raise
+                return None
+        before = screenshot()
         owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
         args=(("inspect_target",target_name) if target_name is not None else
               ("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가"))
@@ -772,7 +789,10 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
                    result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,allow_bubbles=read_bubbles)
         binding=data.get("context_binding")
-        if ((scope is not None and binding is None) or
+        # Numeric target reads have no public Name binding receipt; the
+        # native inspect_target command is still bound to expected_xid, and
+        # shell_identity/_main_shell and geometry are independently checked.
+        if ((scope is not None and binding is None and not numeric_main_read) or
                 (binding is not None and binding["x11_window"]!=xid)):
             raise DesktopError("accessibility_context_binding_unverified")
         g2 = _geometry(shell)
@@ -780,20 +800,37 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             raise DesktopError("accessibility_window_changed")
         data = align_snapshot(data,g1)
         rect = data["bounds"]
-        first = _crop(before, rect)
-        second = _crop(control.screenshot_png(), rect)
-        whole_frame=(ImageChops.difference(first,second).getbbox() is None if focus is not None else
-                     same_frame(first,second,data))
-        neighbour=not whole_frame and tab_target is not None and same_tab_action_frame(first,second,data,tab_target)
+        first=second=None
+        try:
+            after=screenshot()
+            if before is not None and after is not None:
+                first=_crop(before,rect)
+                second=_crop(after,rect)
+        except (DesktopError, ValueError, OSError):
+            if not allow_unpainted_read:
+                raise
+        has_frames=first is not None and second is not None
+        whole_frame=has_frames and (ImageChops.difference(first,second).getbbox() is None if focus is not None else
+                                    same_frame(first,second,data))
+        neighbour=(has_frames and not whole_frame and tab_target is not None and
+                   same_tab_action_frame(first,second,data,tab_target))
         if (not unchanged() or _geometry(shell) != g1):
             raise DesktopError("accessibility_window_changed")
-        if focus is None and not (whole_frame or neighbour):
-            delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
+        if focus is None and not (whole_frame or neighbour) and not allow_unpainted_read:
+            delta=ImageChops.difference(first,second).getbbox() if has_frames and first.size==second.size else None
             print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"]),
                    "native_search_caret": "search_caret" in data}, flush=True)
             raise DesktopError("accessibility_frame_changed")
         if neighbour:
             print("KAKAO_UIA_NUMBER_FRAME sibling_rail_redraw_verified",flush=True)
+        if allow_unpainted_read:
+            data["frame_stable"]=whole_frame
+            if not whole_frame:
+                # Names/readonly values come from the verified HWND sample,
+                # not screenshots. Do not turn that sample into click proof
+                # or pair it with another frame's pixels.
+                data["actionable"]=[]
+                print("KAKAO_UIA_OVERLAY native_only_frame_unavailable",flush=True)
         authorize()
         if binding is not None:
             selected_key="room_win32_identity" if focus is not None else "main_win32_identity"
@@ -851,8 +888,10 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             # frame repaints. Never overlay it on a different image, never
             # issue a ticket, and tell the user why only geometry is shown.
             data["room_frame_stable"]=whole_frame
-            if read_bubbles and not whole_frame:
-                # Never pair raw content with a changed frame.
+            if read_bubbles and not whole_frame and not allow_unpainted_read:
+                # Legacy strict sample: no bubble values on a changed frame.
+                # Explicit native-only reads have a verified active-window
+                # binding and omit the screenshot instead.
                 data["room_bubble_reads"]=[]
             print("KAKAO_UIA_ROOM comparison",{"rows":len(data["rows"]),
                   "total":data["total"],"frame_stable":whole_frame,
@@ -865,7 +904,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                   "sampled_count":len(sampled),"edit_hits":sampled[:24],
                   "not_sampled_ids":[h["id"] for h in data["room_edit_hits"] if h["center"] is None],
                   "log_truncated":len(sampled)>24},flush=True)
-        if focus is None or whole_frame:
+        if whole_frame or (focus is None and neighbour):
             stream = BytesIO()
             second.save(stream, format="PNG")
             data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
@@ -879,7 +918,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             data["_result_title_scope"]=title_scope
             data["_result_title_scope_reason"]=title_reason
             data["_result_title_chat_view_proof"]=title_chat_view
-        if caret is not None and not same_frame(first,second,data):
+        if caret is not None and has_frames and not same_frame(first,second,data):
             print("KAKAO_UIA_OVERLAY native_caret_frame_verified",flush=True)
         if native_context and focus is None:
             if caret is not None:

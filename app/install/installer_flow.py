@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 import hashlib
 import re
+from app.runtime.ocr_policy import require_legacy_ocr
 import subprocess
 import time
 
@@ -25,6 +26,7 @@ class InstallerFlowError(RuntimeError):
 
 
 def _screen_text(desktop: DesktopControl, *, language: str = "kor+eng") -> str:
+    require_legacy_ocr()
     png = desktop.screenshot_png()
     errors = False
     succeeded = False
@@ -273,6 +275,7 @@ def _is_current_user_notice(body: str) -> bool:
 @phased(Phase.INSTALL_DIALOG)
 def confirm_post_reinstall_notice(desktop: DesktopControl, claim: Callable[[], bool]) -> bool:
     """Acknowledge a single known notice only when the completed job allows it."""
+    require_legacy_ocr()
     step = "post_reinstall_current_user_notice"
     with desktop_transaction(timeout=45):
         window = desktop.active_window()
@@ -353,6 +356,7 @@ def click_and_confirm(
     expected_window: dict[str, object] | None = None,
 ) -> dict[str, object]:
     """Click one recognized button and confirm that the visible page changes."""
+    require_legacy_ocr()
     before_window, before_text, before_lines = _recognized_dialog_lines(desktop)
     if expected_window is not None and before_window != expected_window:
         raise InstallerFlowError("installer window changed before follow-up input")
@@ -498,6 +502,7 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
     is the authoritative completion signal; this function reports the click
     dispatch separately and never retries the click itself.
     """
+    require_legacy_ocr()
     desktop = desktop or DesktopControl()
     step = "wine_mono_install"
     with desktop_transaction(timeout=45.0):
@@ -543,6 +548,7 @@ def click_wine_mono_install(desktop: DesktopControl | None = None) -> dict[str, 
 @phased(Phase.INSTALL_DIALOG)
 def confirm_kakao_setup_warning(desktop: DesktopControl | None = None) -> dict[str, object]:
     """Dismiss only the warning matched by OCR title, body, and final OK line."""
+    require_legacy_ocr()
     desktop = desktop or DesktopControl()
     with desktop_transaction(timeout=45.0):
         window, screen_text, lines = _recognized_dialog_lines(desktop)
@@ -583,6 +589,7 @@ def advance_installer(
     follow_up_attempts: set[tuple[int, str]] | None = None,
 ) -> dict[str, object]:
     """Resolve the active dialog independently and advance only its mapped button."""
+    require_legacy_ocr()
     desktop = desktop or DesktopControl()
     _step_log("kakao_installer", "step_request_received")
     with desktop_transaction(timeout=45.0):

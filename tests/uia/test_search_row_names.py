@@ -1,0 +1,54 @@
+"""Private Name comparison; synthetic labels only, no actual account data."""
+import unittest
+from app.uia.search_row_names import classify_name, result_name_states
+
+
+class SearchRowNameTests(unittest.TestCase):
+    def test_complete_composite_and_exact_plain_title(self):
+        for observed in ("합성(친구)", "합성(친구), 합성 내용, 오전 6:56",
+                         "합성(친구), 합성 내용, 오후 12:05",
+                         "합성(친구), 합성 내용, 23:59"):
+            with self.subTest(observed=observed):
+                self.assertEqual(classify_name(observed,"합성(친구)"),"exact")
+
+    def test_participant_preview_and_similar_title_are_not_exact(self):
+        for observed in ("다른 단체방, 합성(친구) 대화, 오전 6:56",
+                         "다른 방, 합성(친구), 오전 6:56",
+                         "합성(친구)2, 합성 내용, 오전 6:56",
+                         "합성(친구)🩷, 합성 내용, 오전 6:56"):
+            with self.subTest(observed=observed):
+                self.assertEqual(classify_name(observed,"합성(친구)"),"different")
+
+    def test_composite_boundary_and_count_ambiguity_not_guessed(self):
+        for observed in ("합성(친구), 다른 참가자, 합성 내용, 오전 6:56",
+                         "합성(친구), 합성, 내용, 오전 6:56",
+                         "합성(친구), 내용",
+                         "합성(친구), 내용, 오전 25:99",
+                         "합성(친구) 3, 내용, 오후 3:30",
+                         "합성(친구) 3"):
+            with self.subTest(observed=observed):
+                self.assertEqual(classify_name(observed,"합성(친구)"),"unknown")
+        self.assertEqual(classify_name("합성, 친구, 내용, 오전 6:56","합성, 친구"),"unknown")
+
+    def test_self_badge_is_not_inferred_or_emoji_removed(self):
+        self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성",self_badge=True),"exact")
+        self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성"),"different")
+        self.assertEqual(classify_name("합성🩷, 내용, 오전 6:56","합성"),"different")
+
+    def test_geometry_mapping_does_not_require_read_only_row_ownership(self):
+        row=[20,82,114,304,70,50007,0,1,5,0,8192]
+        moved_id=[35,*row[1:]]
+        result=result_name_states([row],[moved_id],[
+            {"id":35,"status":"read","source":"uia_current_name","name":"합성, 내용, 오전 6:56"}],
+            "합성")
+        self.assertEqual(result,{tuple(row[1:6]):"exact"})
+        unread=result_name_states([row],[moved_id],[{"id":35,"status":"blocked_scope","name":None}],"합성")
+        self.assertEqual(unread,{tuple(row[1:6]):"unknown"})
+        moved_id[2]+=1
+        self.assertIsNone(result_name_states([row],[moved_id],[],"합성"))
+
+    def test_duplicate_geometries_or_duplicate_observation_ids_refuse(self):
+        row=[20,82,114,304,70,50007,1,1,5,0,8192]
+        copy=[21,*row[1:]]
+        self.assertIsNone(result_name_states([row,copy],[row,copy],[],"합성"))
+        self.assertIsNone(result_name_states([row],[row],[{"id":20},{"id":20}],"합성"))

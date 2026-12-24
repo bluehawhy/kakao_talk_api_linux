@@ -10,6 +10,7 @@ import re
 import sqlite3
 import stat
 import tempfile
+from app.runtime.ocr_policy import ocr_disabled
 import time
 from pathlib import Path
 
@@ -309,7 +310,7 @@ class Collector:
 
 
 async def collect(config, archive):
-    worker = Collector(config,archive) if config else None
+    worker = Collector(config,archive) if config and not ocr_disabled() else None
     next_prune = 0
     while True:
         try:

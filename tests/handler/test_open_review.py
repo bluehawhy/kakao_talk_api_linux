@@ -399,16 +399,14 @@ class OpenReviewTests(TestCase):
             self.assertEqual(client.post(path+"/retry-input",json=payload).status_code,401)
             for invalid in ({**payload,"text":"금지"},{**payload,"request_id":"not-a-uuid"}):
                 self.assertEqual(client.post(path+"/retry-input",json=invalid,headers=headers).status_code,422)
-            with patch.object(self.review,"retry_input",return_value={"state":"search_input_unconfirmed"}) as retry:
+            with patch.object(self.review,"retry_input") as retry:
                 retry_response=client.post(path+"/retry-input",json=payload,headers=headers)
-                self.assertEqual(retry_response.json(),{"state":"search_input_unconfirmed"})
+                self.assertEqual(retry_response.json(),{"detail":{"code":"uia_only_ocr_disabled"}})
                 self.assertEqual(retry_response.headers["cache-control"],"no-store")
-                self.assertEqual(retry.call_args.args[:3],("Bearer fixture",self.name,payload["request_id"]))
+                retry.assert_not_called()
             self.assertEqual(client.post(path+"/start",json={"name":self.name,"text":"금지"},headers=headers).status_code,422)
             offered=client.post(path+"/start",json={"name":self.name},headers=headers)
-            self.assertEqual(offered.status_code,200)
+            self.assertEqual(offered.status_code,409)
             self.assertEqual(offered.headers["cache-control"],"no-store")
-            response=client.post(path+"/confirm",headers=headers,json={
-                "name":self.name,"ticket":offered.json()["ticket"],"index":0,"confirmed":True,"query_confirmed":True})
-            self.assertEqual(response.json(),{"state":"opened","room_kind":"unknown"})
+            self.assertEqual(offered.json()["detail"]["code"],"uia_only_ocr_disabled")
             self.assert_no_message_action()

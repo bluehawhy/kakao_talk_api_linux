@@ -115,11 +115,8 @@ class EmojiOpenReviewTests(TestCase):
         auth={"Authorization":"Bearer fixture"}
         with patch.object(main,"authorize_viewer_session"),patch.object(main,"_open_review",self.review):
             result=client.post(path+"/start",json={"name":self.name,"ignore_emoji":True},headers=auth)
-            self.assertEqual(result.status_code,200)
-            ticket=result.json()["ticket"]
-            opened=client.post(path+"/confirm",json={"name":self.name,"ignore_emoji":True,
-                "ticket":ticket,"index":0,"confirmed":True,"query_confirmed":True},headers=auth)
-            self.assertEqual(opened.json()["ignore_emoji"],True)
+            self.assertEqual(result.status_code,409)
+            self.assertEqual(result.json()["detail"]["code"],"uia_only_ocr_disabled")
             rejected=client.post("/v1/desktop/chat-send/current-action",headers=auth,
                 json={"action":"send","request_id":"8f2e5126-0a0d-4d55-9ca9-ce082d971388","ignore_emoji":True})
             self.assertEqual(rejected.status_code,422)

@@ -36,6 +36,8 @@ class ByNumberTests(unittest.TestCase):
         self.auth=Mock()
         self.live=Mock()
         self.live._view.return_value="chats"
+        self.live._number_view.side_effect=lambda *_a,**_k:self.live._view(self.frame)
+        self.live._number_search_focus.side_effect=lambda *_a,**_k:self.live._owned_search_focus(self.frame)
         self.control.screenshot_png.return_value=png()
         self.control.click_positioned.side_effect=lambda guard:guard()
         self.enterContext(patch.object(actions,"desktop_transaction",return_value=nullcontext()))
@@ -49,6 +51,11 @@ class ByNumberTests(unittest.TestCase):
 
     def call(self,key,mode="mouse",viewer="A",idx=4):
         return self.svc.activate(mode,idx,key,viewer,self.auth,self.live)
+
+    def test_native_only_sample_refuses_numbered_action_receipt(self):
+        self.assertIsNone(self.svc.issue({**self.frame,"frame_stable":False},"A"))
+        without_image={k:v for k,v in self.frame.items() if k!="png"}
+        self.assertIsNone(self.svc.issue(without_image,"A"))
 
     def test_one_verified_mouse_click_and_no_replay(self):
         # 목적/방법: 키보드 없이 서버가 계산한 현재 좌표에 한 번 클릭하고 토큰을 재사용하지 못한다.
@@ -456,16 +463,15 @@ class ByNumberTests(unittest.TestCase):
         current=Mock()
         current.focus.side_effect=NamedChatError("not_a_chat_window")
         self.enterContext(patch.object(actions,"_run",return_value=b"10"))
-        self.live._view.return_value="unknown"
+        self.live._number_input.side_effect=actions.LiveSearchError("search_focus_unverified")
         self.assertEqual(self.svc.input("검색용","A",self.auth,current,self.live)["reason"],"search_focus_unverified")
-        self.live._view.return_value="chats"
-        self.live._snapshot.return_value=self.frame
-        self.live.clock.return_value=0
+        self.live._number_input.side_effect=None
         self.live.tabs={}
-        self.live._query.return_value={"state":"query_verified"}
+        self.live._number_input.return_value={"state":"query_verified"}
         self.assertEqual(self.svc.input("검색용","B",self.auth,current,self.live)["state"],"input_verified")
-        self.assertTrue(self.live._query.call_args.kwargs["focused_only"])
-        self.assertIsInstance(self.live._query.call_args.args[0],actions.TabProof)
+        self.live._number_input.assert_called_with(self.shell,(0,0,400,640),self.auth,"검색용")
+        self.live._query.assert_not_called()
+        self.live._snapshot.assert_not_called()
         self.assertEqual(self.live.tabs,{})
         self.live._existing_search.assert_not_called()
         self.live._tab.assert_not_called()

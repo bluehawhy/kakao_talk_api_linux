@@ -94,8 +94,10 @@ class TailCaptureTests(unittest.TestCase):
              patch("app.handler.strict_send_proof.room_surface_state",return_value="rendered"), \
              patch("app.handler.strict_send_proof.history_region",return_value=(2,72,198,230)), \
              patch("app.handler.strict_send_proof._frame_signature",return_value=((("right",b"opaque"),),self.image)), \
-             patch("app.handler.strict_send_proof._read_latest",return_value=True):
+             patch("app.handler.strict_send_proof._scoped_edit_text",return_value=({0:("uia","synthetic text.")},set())), \
+             patch("app.handler.strict_send_proof._read_latest") as ocr:
             proof=self.capture()
+        ocr.assert_not_called()
         self.assertTrue(proof.latest_outgoing_equal)
         self.assertEqual(proof.sequence,(("right",b"opaque"),))
         self.assertGreaterEqual(self.hybrid._guard_room.call_count,5)

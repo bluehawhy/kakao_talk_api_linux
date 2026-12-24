@@ -368,3 +368,15 @@ test("unstable room frame never displays even a stray bubble text receipt",async
   f.session("viewer");await f.el("button").fire("click");
   assert.doesNotMatch(f.el("rows").children[1].children[4].textContent,/불안정/);
 });
+
+test("native-only room receipt shows provider text and sampled location map, not painted pixels",async()=>{
+  const {png,...nativeRoom}=room;
+  const f=fixture(()=>({...nativeRoom,requested_scope:"room",frame_stable:false,room_frame_stable:false,
+    room_bubble_reads:[{id:2,proof:"value_readonly",name:"",value:"합성 본문",text:null}]}));
+  f.scope("room");f.session("viewer");await f.el("button").fire("click");
+  assert.equal(f.el("frame").attrs["data-preview"],"geometry");
+  assert.equal(f.el("image").src,undefined);
+  assert.match(f.el("rows").children[1].children[4].textContent,/Value: 합성 본문/);
+  assert.match(f.el("status").textContent,/화면 미결합 · 읽기 전용 · 동작 불가/);
+  assert.equal(f.el("preview-button").hidden,true);
+});

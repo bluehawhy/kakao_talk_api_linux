@@ -19,6 +19,7 @@ from app.handler.closed_room_target import Shell
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
 from app.handler.internal_draft import current_focus
 from app.handler.named_chat import NamedChatError
+from app.uia import accessibility_overlay
 from app.desktop.window_render import chat_surface_edge, room_surface_state
 
 
@@ -304,7 +305,7 @@ def _render_surface(frame):
 
 
 def redraw_after_open(hybrid,focus,authorize):
-    """After an explicit verified Open, resize exactly once and observe fresh paint.
+    """After an explicit verified Open, resize only if paint is unverified.
 
     A blue history pane with a real composer edge isn't proof of drawn
     bubbles. Normal→maximize or maximized→restore requests use the existing
@@ -327,7 +328,14 @@ def redraw_after_open(hybrid,focus,authorize):
             shell,geo=_owned_geometry(hybrid,focus,authorize)
             before=_owned_frame(hybrid,focus,authorize,shell,geo)
             receipt["before"]=list(geo[2:])
-            receipt["before_surface"]=_render_surface(before)[0]
+            state,count,_=_render_surface(before)
+            receipt.update(before_surface=state,surface=state,count=count)
+            if state=="detected_shapes":
+                # The already visible conversation needs no cosmetic action.
+                # Readability is verified separately by the native reader.
+                hybrid._guard_room(focus,authorize)
+                receipt["after"]=receipt["before"]
+                return finish(state)
             mode=window_maximize.display_mode(authorize,expected=expected)
             action={"normal":"maximize","maximized":"restore"}.get(mode["mode"])
             wanted={"maximize":"maximized","restore":"normal"}.get(action)
@@ -373,80 +381,156 @@ def redraw_after_open(hybrid,focus,authorize):
             return finish("render_window_changed" if receipt["resize_confirmed"] else "render_resize_unconfirmed")
 
 
+def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
+    """Match independently proved visible read-only Edit values to one box.
+
+    Active-window probe is read-only. A rectangle and direction come only
+    from the currently rendered conversation; no composer or masked node
+    can become a bubble. Conflicting representations are not OCR candidates.
+    """
+    if time.monotonic()>=deadline-2:
+        return {},set()
+    try:
+        snapshot=accessibility_overlay.inspect(authorize,hybrid.desktop,
+            include_names=True,native_context=True,scope="room",read_bubbles=True,
+            native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
+    except DesktopCommandError as exc:
+        if exc.returncode in (32,39):
+            raise BubbleReadError("visible_bubbles_window_changed") from None
+        return {},set()
+    except DesktopError as exc:
+        if str(exc) in {"accessibility_window_changed","accessibility_room_not_active",
+                        "accessibility_context_binding_unverified","accessibility_room_context_unverified"}:
+            raise BubbleReadError("visible_bubbles_window_changed") from None
+        return {},set()
+    hybrid._guard_room(focus,authorize)
+    if (snapshot.get("_native_room_focus")!=focus or
+            snapshot.get("context_binding",{}).get("x11_window")!=focus.window or
+            tuple(snapshot.get("window_identity",{}).get("x11",{}).get("rect",()))!=geo):
+        raise BubbleReadError("visible_bubbles_window_changed")
+    ox,oy=origin
+    bounds=snapshot["bounds"]
+    rows={r[0]:r for r in snapshot["rows"]}
+    matched={}
+    conflicts=set()
+    for read in snapshot.get("room_bubble_reads",[]):
+        row=rows[read["id"]]
+        x,y,w,h=row[1:5]
+        l,t=x+bounds[0]-ox,y+bounds[1]-oy
+        r,b=l+w,t+h
+        candidates=[i for i,box in enumerate(boxes)
+                    if box.rect[0]<=l<r<=box.rect[2] and box.rect[1]<=t<b<=box.rect[3]]
+        if len(candidates)!=1:
+            continue
+        i=candidates[0]
+        values={read[key] for key in ("name","value","text") if _text_valid(read[key])}
+        if len(values)>1 or i in matched:
+            conflicts.add(i); matched.pop(i,None)
+        elif len(values)==1 and i not in conflicts:
+            matched[i]=("uia",values.pop())
+    return matched,conflicts
+
+
+def _capture_once(hybrid,focus,authorize,deadline):
+    shell,geo=_owned_geometry(hybrid,focus,authorize)
+    x,y,w,h=geo
+    bounds=(x,y,x+w,y+h)
+
+    def frame():
+        if time.monotonic() >= deadline:
+            raise BubbleReadError("visible_bubbles_time_budget")
+        return _owned_frame(hybrid,focus,authorize,shell,geo)
+
+    first, second = frame(), frame()
+    rect = _bounds(first)
+    if _bounds(second) != rect:
+        raise BubbleReadError("visible_bubbles_frame_changed")
+    page = second.crop(rect)
+    if not _same(first.crop(rect),page):
+        raise BubbleReadError("visible_bubbles_frame_changed")
+    # Segmentation establishes box coordinates and direction only. Text
+    # recognition is exclusively the active native accessibility tree.
+    details={}
+    boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True,details=details)
+    clipped=details["clipped"]
+    limited=details["found"]>MAX_ROWS
+    boxes=boxes[-MAX_ROWS:]
+    surface="detected_shapes" if boxes else _surface_without_boxes(page)
+    origin=(x+rect[0],y+rect[1])
+    answers,conflicts,provider={},set(),"not_run_no_boxes"
+    if boxes:
+        answers,conflicts=_scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline)
+        missing=[i for i in range(len(boxes)) if i not in answers and i not in conflicts]
+        if missing:
+            # Older provider exposes static Text UIA/MSAA Name instead of
+            # read-only Edit. Query only still-unresolved scoped boxes.
+            extra,ambiguous,provider=_native_text(focus.title,bounds,origin,[boxes[i] for i in missing],
+                                                      deadline,expected_xid=focus.window)
+            answers.update({missing[i]:value for i,value in extra.items()})
+            conflicts.update(missing[i] for i in ambiguous)
+        else:
+            provider="scoped_edit"
+    items=[]
+    counts=Counter()
+    for i,box in enumerate(boxes):
+        direction="incoming" if box.side=="left" else "outgoing"
+        source,body=answers.get(i,(None,None))
+        status="read" if source else ("provider_conflict" if i in conflicts else "provider_unavailable")
+        counts[source or status]+=1
+        items.append({"direction":direction,"source":source,"status":status,"text":body,
+                      "ocr_score":None,"ocr_profile":None})
+    last = frame()
+    if _bounds(last) != rect or not _same(last.crop(rect),page):
+        raise BubbleReadError("visible_bubbles_frame_changed")
+    authorize()
+    read_count=sum(counts[s] for s in ("uia","msaa"))
+    print("KAKAO_VISIBLE_BUBBLES",provider,"surface",surface,"count",len(items),
+          "uia",counts["uia"],"msaa",counts["msaa"],"unread",len(items)-read_count,
+          "clipped",clipped,"limited",limited,flush=True)
+    return {"room_name":focus.title,
+            "state":"no_detected_text" if not items else
+                ("partial" if read_count<len(items) or clipped or limited else "read"),
+            "items":items,"clipped":clipped,"limited":limited,"surface":surface,
+            "clipped_or_limited":clipped or limited}
+
+
 def capture(hybrid, expected_room, authorize):
-    """No navigation, focus changes, resize, scrolling, files, or DB writes."""
-    deadline = time.monotonic()+MAX_SECONDS
+    """Read active native bubbles; at most two guarded same-room size toggles."""
+    deadline=time.monotonic()+MAX_SECONDS
     with desktop_transaction(timeout=3):
         authorize()
-        focus = current_focus()
-        if focus.title != expected_room:
+        focus=current_focus()
+        if focus.title!=expected_room:
             raise BubbleReadError("visible_bubbles_room_changed")
-        shell,geo=_owned_geometry(hybrid,focus,authorize)
-        x,y,w,h=geo
-        bounds=(x,y,x+w,y+h)
-
-        def frame():
-            if time.monotonic() >= deadline:
-                raise BubbleReadError("visible_bubbles_time_budget")
-            return _owned_frame(hybrid,focus,authorize,shell,geo)
-
-        first, second = frame(), frame()
-        rect = _bounds(first)
-        if _bounds(second) != rect:
-            raise BubbleReadError("visible_bubbles_frame_changed")
-        page = second.crop(rect)
-        if not _same(first.crop(rect),page):
-            raise BubbleReadError("visible_bubbles_frame_changed")
-        # A uniformly blue view can mean Wine did not draw it; 'no detected
-        # text bubbles' is deliberately not proof of an empty conversation.
-        details={}
-        boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True,details=details)
-        clipped=details["clipped"]
-        limited=details["found"]>MAX_ROWS
-        boxes=boxes[-MAX_ROWS:]  # Keep the bottom-most visible rows, in display order.
-        surface="detected_shapes" if boxes else _surface_without_boxes(page)
-        if boxes:
-            answers,conflicts,provider=_native_text(focus.title,bounds,(x+rect[0],y+rect[1]),boxes,deadline,expected_xid=focus.window)
-        else:
-            answers,conflicts,provider={},set(),"not_run_no_boxes"
-        items=[]
-        counts=Counter()
-        for i,box in enumerate(boxes):
-            direction="incoming" if box.side=="left" else "outgoing"
-            source,body=answers.get(i,(None,None))
-            score=profile=None
-            if source:
-                status="read"
-            elif i in conflicts:
-                status="provider_conflict"
-            else:
-                # Give lower visible bubbles time even if early OCR rescans
-                # stall; preserve display order in the returned list.
-                remaining=max(0,deadline-2-time.monotonic())
-                row_deadline=time.monotonic()+min(2.8,remaining/(len(boxes)-i))
-                body,status,score,profile=_ocr_text(page.crop(box.rect),deadline=row_deadline)
-                if body is not None:
-                    source="ocr"
-            counts[source or status]+=1
-            if profile in {"english_confirmed","bilingual_geometry","bilingual_recovered"}:
-                counts[profile]+=1
-            items.append({"direction":direction,"source":source,"status":status,"text":body,
-                          "ocr_score":score,"ocr_profile":profile})
-        last = frame()
-        if _bounds(last) != rect or not _same(last.crop(rect),page):
-            raise BubbleReadError("visible_bubbles_frame_changed")
-        authorize()
-        read_count=sum(counts[s] for s in ("uia","msaa","ocr"))
-        print("KAKAO_VISIBLE_BUBBLES",provider,"surface",surface,"count",len(items),
-              "uia",counts["uia"],"msaa",counts["msaa"],"ocr",counts["ocr"],
-              "english",counts["english_confirmed"],"unread",len(items)-read_count,
-              "no_text",counts["ocr_no_text"],"low_score",counts["ocr_low_confidence"],
-              "english_conflict",counts["ocr_english_disagreement"],
-              "layout_refined",counts["bilingual_geometry"],"bilingual_recovered",counts["bilingual_recovered"],
-              "bilingual_conflict",counts["ocr_bilingual_disagreement"],"clipped",clipped,
-              "limited",limited,"unanchored",details["unanchored"],flush=True)
-        return {"room_name":focus.title,
-                "state":"no_detected_text" if not items else
-                    ("partial" if read_count<len(items) or clipped or limited else "read"),
-                "items":items,"clipped":clipped,"limited":limited,"surface":surface,
-                "clipped_or_limited":clipped or limited}
+        expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+        for attempt in range(3):
+            hybrid._guard_room(focus,authorize)
+            try:
+                result=_capture_once(hybrid,focus,authorize,deadline)
+            except BubbleReadError as exc:
+                if str(exc)!="visible_bubbles_boundary_unverified" or attempt==2:
+                    raise
+                result=None
+            unavailable=(result is None or result["state"]=="no_detected_text" or
+                         any(item["status"]=="provider_unavailable" for item in result["items"]))
+            if not unavailable or attempt==2 or deadline-time.monotonic()<4:
+                if result is None:
+                    raise BubbleReadError("visible_bubbles_boundary_unverified")
+                return result
+            # Never retry a foreign or ambiguous dispatch, only a scoped read.
+            shell,geo=_owned_geometry(hybrid,focus,authorize)
+            observed=window_maximize.display_mode(authorize,expected=expected)
+            action={"normal":"maximize","maximized":"restore"}.get(observed.get("mode"))
+            if (observed.get("state")!="observed" or action is None or
+                    observed.get("geometry",{}).get("after")!=list(geo[2:])):
+                if result is None:
+                    raise BubbleReadError("visible_bubbles_boundary_unverified")
+                return result
+            hybrid._guard_room(focus,authorize)
+            changed=window_maximize.display_mode(authorize,action,expected=expected)
+            hybrid._guard_room(focus,authorize)
+            if (changed.get("state")!="changed" or
+                    changed.get("mode")!=("maximized" if action=="maximize" else "normal") or
+                    changed.get("geometry",{}).get("before")!=list(geo[2:])):
+                raise BubbleReadError("visible_bubbles_window_changed")
+            time.sleep(.25)

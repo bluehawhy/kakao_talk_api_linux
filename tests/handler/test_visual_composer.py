@@ -67,27 +67,27 @@ class VisualComposerTests(TestCase):
             click.assert_called_once()
         h.desktop.press.assert_not_called()
 
-    def test_web_visual_draft_sends_at_most_once_after_full_validation(self):
+    def test_web_native_provider_failure_never_uses_visual_draft_or_send(self):
         service=Mock()
         service.ledger.read.return_value=None
         qc=CurrentChat(service)
-        qc.visual=Mock()
+        qc.visual=Mock()  # Guard against accidentally reintroducing this legacy path.
         focus=Focus(1,1,"본인 방",4,"start")
-        proof=v.VisualDraft(focus,(0,0,1280,800),(13,730),b"digest",b"viewer",10)
-        service.hybrid.paste.side_effect=NamedChatError("hybrid_composer_unverified")
-        qc.visual.draft.return_value=proof
+        service.hybrid.paste_accessibility.side_effect=NamedChatError("hybrid_composer_unverified")
         auth=Mock()
         from contextlib import nullcontext
         with patch("app.handler.current_chat.desktop_transaction",return_value=nullcontext()), \
-             patch.object(qc,"focus_for_work",return_value=focus):
-            self.assertEqual(qc.draft("합성 초안",auth,viewer="A"),{"state":"draft_verified"})
-            qc.visual.dispatch.assert_not_called()
-            self.assertEqual(qc.send("id",auth,viewer="A")["state"],"dispatched_unconfirmed")
+             patch.object(qc,"focus",return_value=focus):
+            with self.assertRaisesRegex(NamedChatError,"hybrid_composer_unverified"):
+                qc.draft("합성 초안",auth,viewer="A")
             self.assertIsNone(qc._drafts[focus])
-            service.ledger.read.return_value=("hashed","dispatched_unconfirmed")
-            qc.send("id",auth,viewer="A")
-        qc.visual.verify.assert_called_once_with(proof,focus,"A",auth)
-        qc.visual.dispatch.assert_called_once_with(proof,focus,auth,reviewed=qc.visual.verify.return_value)
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+                qc.send("id",auth,viewer="A")
+        qc.visual.draft.assert_not_called()
+        qc.visual.verify.assert_not_called()
+        qc.visual.dispatch.assert_not_called()
+        service.ledger.begin.assert_not_called()
+        service.hybrid.desktop.press.assert_not_called()
 
 
     def test_visual_draft_does_not_click_again_after_paste(self):

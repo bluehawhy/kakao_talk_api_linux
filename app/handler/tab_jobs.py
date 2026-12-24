@@ -16,6 +16,7 @@ import time
 from fastapi import HTTPException, Response
 from fastapi.responses import JSONResponse
 
+from app.runtime.ocr_policy import automated_uia_only, OcrDisabled
 from app.uia import tab_retry
 
 NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -80,13 +81,15 @@ class TabJobs:
             receipt=[0]
             try:
                 guard()
-                with tab_retry.operation_policy(retry=True,receipt=receipt):
+                with automated_uia_only(), tab_retry.operation_policy(retry=True,receipt=receipt):
                     result = operation(guard)
                 if not isinstance(result, Response):
                     result = JSONResponse(result, headers=NO_STORE)
                 # Every whitelisted handler returns a bounded JSON response.
                 if len(result.body) > 12 * 1024 * 1024 or result.background is not None:
                     result = _response("tab_job_result_unavailable", 409)
+            except OcrDisabled as exc:
+                result = _response(exc.code, 409)
             except HTTPException as exc:
                 result = JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
             except Exception:

@@ -41,10 +41,11 @@ test("visible reader sends verified current room only and renders ordered escape
   assert.deepEqual(f.calls.map(x=>x.path),["/v1/desktop/chat-send/current-room","/v1/desktop/chat-send/visible-bubbles"]);
   assert.deepEqual(JSON.parse(f.calls[1].options.body),{room_name:"fake exact room"});
   assert.equal(f.el("items").children[0].children[1].textContent,"<script>fixture</script>");
-  assert.match(f.el("items").children[1].children[0].textContent,/보낸 말 · 화면 인식 · 영문 보조 · 인식 점수 94.5/);
+  assert.match(f.el("items").children[1].children[0].textContent,/보낸 말 · 읽지 못함/);
+  assert.notEqual(f.el("items").children[1].children[1].textContent,"rough");
   assert.match(f.el("items").children[0].children[0].textContent,/받은 말 · 접근성/);
   assert.match(f.el("items").children[2].children[0].textContent,/읽지 못함/);
-  assert.match(f.el("status").textContent,/3개 중 2개/);
+  assert.match(f.el("status").textContent,/3개 중 1개/);
   f.el("clear").fire("click");assert.equal(f.el("items").children.length,0);
 });
 

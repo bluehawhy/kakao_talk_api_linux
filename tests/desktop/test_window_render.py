@@ -62,7 +62,7 @@ class RenderRecoveryTests(unittest.TestCase):
         hybrid.desktop.click.assert_not_called()
         hybrid.desktop.press.assert_not_called()
 
-    def test_actual_navigation_route_recovers_one_blank_without_click(self):
+    def test_legacy_manual_navigation_recovers_one_blank_without_click(self):
         # 목적/방법: 인증된 탭 검사에서 실제 클릭 전 흰 지갑 화면이면 같은 창
         # 최대화와 새 스냅샷을 하고, 채팅 제목이 확인되면 불필요한 클릭은 생략한다.
         shell=Shell(10,20,"5","카카오톡",400,640)
@@ -76,6 +76,7 @@ class RenderRecoveryTests(unittest.TestCase):
             if token!="Bearer fixture":
                 raise HTTPException(401)
         with patch.object(main,"authorize_viewer_session",side_effect=auth), \
+             patch.object(nav,"navigate_uia",side_effect=nav.navigate), \
              patch.object(nav,"DesktopControl",return_value=desktop), \
              patch.object(nav,"desktop_transaction",return_value=nullcontext()), \
              patch.object(nav,"_run",return_value=b"10"), \
@@ -93,6 +94,29 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertEqual(maximize.call_args.args[1],nav.window_maximize.Window(10,20,"5","카카오톡"))
         desktop.click.assert_not_called()
         desktop.press.assert_not_called()
+
+    def test_production_navigation_rechecks_unknown_native_state_without_click(self):
+        from app.uia import automatic_navigation as active
+        from app.handler import auto_self_room
+        shell=Shell(10,20,"5","카카오톡",400,640)
+        desktop=Mock()
+        def observation(selection,heading):
+            return ({"state":"observed","selection":selection,"native_heading":heading},(44,55))
+        receipts=[observation("unavailable","unavailable"),observation("unavailable","unavailable"),
+                  observation("not_selected","unavailable"),observation("selected","uia_chats")]
+        with patch.object(main,"authorize_viewer_session"), \
+             patch.object(auto_self_room,"_main_shell",return_value=shell), \
+             patch.object(nav,"DesktopControl",return_value=desktop), \
+             patch.object(active,"_geometry",return_value=(0,0,400,640)), \
+             patch.object(active,"shell_identity",return_value=shell), \
+             patch.object(active.tab_timeline,"baseline",side_effect=receipts), \
+             patch.object(active.window_maximize,"repaint_shortcut") as repaint:
+            result=TestClient(main.app).post("/v1/desktop/chat-send/navigation",
+                  json={"action":"chat_tab"},headers={"Authorization":"Bearer fixture"})
+        self.assertEqual({"state":"already_verified","action":"chat_tab"},result.json())
+        repaint.assert_called_once()
+        desktop.screenshot_png.assert_not_called()
+        desktop.click_positioned.assert_not_called()
 
     def test_recovery_blocks_failed_maximize_and_wrong_window(self):
         # 목적/방법: 창 정체성이 바뀌거나 최대화가 거절되면 픽셀/검색/입력으로 넘어가지 않는다.

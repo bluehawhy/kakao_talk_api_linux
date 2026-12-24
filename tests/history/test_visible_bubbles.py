@@ -52,6 +52,8 @@ class SnapshotTests(TestCase):
              patch.object(service,"current_focus",return_value=Focus(17,17,TITLE,51,"start")), \
              patch.object(service,"_geometry",return_value=(10,20,w,h)), \
              patch.object(service,"_native_text",return_value=native or ({},set(),"unavailable")) as run, \
+             patch.object(service,"_scoped_edit_text",return_value=({},set())), \
+             patch.object(service.window_maximize,"display_mode",return_value={"state":"unavailable"}), \
              patch.object(service,"_ocr_text",return_value=ocr or ("beta","read",92.0,"bilingual")) as read, \
              patch("sys.stdout",new_callable=StringIO) as log:
             try:
@@ -66,31 +68,29 @@ class SnapshotTests(TestCase):
                 self.assertNotIn("beta",log.getvalue())
         return result,run,read
 
-    def test_uses_each_accessibility_value_before_its_cropped_ocr_in_display_order(self):
-        # 목적/방법: 1번째 접근성 본문은 유지하고 2번째 개별 윤곽 안만 OCR.
+    def test_uses_only_accessibility_values_in_display_order(self):
+        # 첫 접근성 원문은 유지하고 미제공 말풍선도 OCR 하지 않는다.
         for w,h in [(380,640),(1280,800)]:
             with self.subTest(w=w):
                 result,run,read = self.capture(w=w,h=h,native=({0:("uia","alpha")},set(),"matched"))
-                self.assertEqual(result["state"],"read")
+                self.assertEqual(result["state"],"partial")
                 self.assertEqual([(r["direction"],r["source"],r["text"]) for r in result["items"]],
-                                 [("incoming","uia","alpha"),("outgoing","ocr","beta")])
-                self.assertLess(read.call_args.args[0].width,140)
-                self.assertLess(read.call_args.args[0].height,45)
+                                 [("incoming","uia","alpha"),("outgoing",None,None)])
                 self.assertEqual(run.call_args.args[2][0],12)
-                self.assertEqual(read.call_count,1)
+                read.assert_not_called()
 
     def test_conflict_and_unreadables_are_not_dropped_or_replaced(self):
         # 충돌한 첫 말풍선은 OCR하지 않으며, 두 번째 모호한 본문도 원문을 지어내지 않음.
         result,_,read = self.capture(native=({}, {0}, "conflict"),ocr=(None,"ocr_low_confidence",None,None))
         self.assertEqual(result["state"],"partial")
-        self.assertEqual([r["status"] for r in result["items"]],["provider_conflict","ocr_low_confidence"])
+        self.assertEqual([r["status"] for r in result["items"]],["provider_conflict","provider_unavailable"])
         self.assertEqual([r["text"] for r in result["items"]],[None,None])
-        self.assertEqual(read.call_count,1)
+        read.assert_not_called()
 
     def test_clipped_bubble_uses_read_only_partial_state(self):
         frame=self.make(clipped=True)
         result,_,read=self.capture(images=[frame]*3)
-        self.assertEqual((result["state"],result["clipped_or_limited"],read.call_count),("partial",True,1))
+        self.assertEqual((result["state"],result["clipped_or_limited"],read.call_count),("partial",True,0))
 
     def test_changed_room_boundary_and_popup_like_frames_fail_closed(self):
         # 서로 다른 방, 렌더되지 않은 화면, 판독 도중 바뀐 픽셀은 본문을 반환하지 않음.
@@ -102,6 +102,28 @@ class SnapshotTests(TestCase):
         for inputs,code in cases:
             with self.subTest(code=code),self.assertRaisesRegex(service.BubbleReadError,code):
                 self.capture(**inputs)
+
+    def test_missing_native_provider_attempts_at_most_three_exact_room_reads(self):
+        hybrid=Mock(); focus=Focus(17,17,TITLE,51,"start"); auth=Mock()
+        partial={"state":"partial","items":[{"status":"provider_unavailable"}]}
+        normal=(10,20,380,640); large=(0,0,1280,800)
+        receipts=[{"state":"observed","mode":"normal","geometry":{"after":[380,640]}},
+                  {"state":"changed","mode":"maximized","geometry":{"before":[380,640],"after":[1280,800]}},
+                  {"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}},
+                  {"state":"changed","mode":"normal","geometry":{"before":[1280,800],"after":[380,640]}}]
+        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"current_focus",return_value=focus), \
+             patch.object(service,"_capture_once",return_value=partial) as read, \
+             patch.object(service,"_owned_geometry",side_effect=[(None,normal),(None,large)]), \
+             patch.object(service.window_maximize,"display_mode",side_effect=receipts) as mode, \
+             patch.object(service.time,"sleep"):
+            self.assertEqual(service.capture(hybrid,TITLE,auth),partial)
+        self.assertEqual(read.call_count,3)
+        self.assertEqual(mode.call_count,4)
+        self.assertEqual([c.args[1] for c in mode.call_args_list if len(c.args)==2],["maximize","restore"])
+        self.assertTrue(all(c.kwargs["expected"].xid==17 for c in mode.call_args_list))
+        hybrid.desktop.scroll.assert_not_called()
+        hybrid.desktop.press.assert_not_called()
 
     def test_native_schema_accepts_only_scoped_matches_with_no_duplicate_rows(self):
         valid={"rows":[[1,"msaa","테스트"]],"ambiguous":[0]}

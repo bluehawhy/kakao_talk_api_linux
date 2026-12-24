@@ -121,6 +121,8 @@ def self_screen(*,altered=False,white=False):
 
 class ReviewRouteTests(TestCase):
     def setUp(self):
+        # Offline-only legacy algorithm fixtures; HTTP policy covered separately.
+        self.enterContext(patch.object(main,"require_legacy_ocr"))
         self.tmp=self.enterContext(TemporaryDirectory())
         self.archive=h.Archive(Path(self.tmp),clock=lambda:101)
         self.reviews=r.Reviews()

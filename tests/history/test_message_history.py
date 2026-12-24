@@ -613,8 +613,12 @@ class ApiTests(unittest.TestCase):
         # 목적/방법: 명시 POST에만 수집이 일어나고 GET/DB 조회는 방 열기나 수집을 하지 않는다.
         with patch.object(main,"_message_history",self.service),patch.object(main,"authorize_viewer_session"):
             r=self.web.post("/v1/desktop/chat-history/sync",json=self.payload,headers=self.headers)
-            self.assertEqual(r.status_code,202)
+            self.assertEqual(r.status_code,409)
+            self.assertEqual(r.json()["detail"]["code"],"uia_only_ocr_disabled")
             self.assertEqual(r.headers["cache-control"],"no-store")
+            # Seed through isolated legacy service, not production HTTP.
+            self.service.archive.start(self.payload["request_id"],self.payload["name"])
+            self.service.sync(self.payload["request_id"],self.payload["name"],lambda:None)
             r=self.web.get("/v1/desktop/chat-history/"+self.payload["request_id"],headers=self.headers)
             self.assertEqual(r.json()["state"],"complete")
             r=self.web.post("/v1/desktop/chat-history/latest",json={"name":"테스트방"},headers=self.headers)

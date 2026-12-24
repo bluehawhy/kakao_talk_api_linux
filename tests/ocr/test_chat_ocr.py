@@ -134,7 +134,8 @@ class AppendTests(unittest.TestCase):
 
 
 class ViewerApiTests(unittest.TestCase):
-    def test_reuses_viewer_auth_and_checks_it_again_before_returning_content(self):
+    @patch.object(main, "require_legacy_ocr")
+    def test_reuses_viewer_auth_and_checks_it_again_before_returning_content(self, _offline_legacy):
         # 목적: 미인증·도중 만료 요청에 OCR 본문이 반환되지 않습니다.
         # 방법: 권한 및 캡처를 대체하고 만료 시점과 응답 헤더를 검사합니다.
         web = TestClient(main.app)
@@ -150,7 +151,8 @@ class ViewerApiTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", denied.text)
         self.assertEqual(denied.headers["Cache-Control"], "no-store")
 
-    def test_observations_use_gateways_desktop_route_and_never_click(self):
+    @patch.object(main, "require_legacy_ocr")
+    def test_observations_use_gateways_desktop_route_and_never_click(self, _offline_legacy):
         # 목적: OCR 결과가 뷰어 제어 컨테이너가 아닌 데스크톱으로 가며 입력 동작이 없습니다.
         # 방법: 라우팅 대상과 인증 후의 ROI 전달 및 이전 관찰 재사용을 확인합니다.
         self.assertEqual(gateway.upstream_for(API.lstrip("/")), gateway.DESKTOP_URL)
