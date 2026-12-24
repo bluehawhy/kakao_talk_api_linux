@@ -432,12 +432,110 @@ class AutomaticNavigationTests(unittest.TestCase):
         self.active.identity=(12,34)
         with patch.object(self.active,"_named_search",return_value=(frame,edit,before)) as observe, \
              patch.object(self.active,"_search_observation") as obsolete, patch.object(self.active,"repaint") as resize, \
+             patch.object(self.active,"refresh_query_tabs") as refresh, \
              patch("app.uia.automatic_navigation.time.sleep"):
             with self.assertRaisesRegex(DesktopError,"navigation_uia_unavailable"):
                 self.active.verify_query(room,"ㅁㅅㅋㅋ",before=(self.geo,before))
             self.assertEqual(3,observe.call_count)
+            refresh.assert_called_once()
             resize.assert_not_called()
             room._native_direct_search.assert_not_called()
+
+    def test_query_refresh_requires_verified_roundtrip_and_never_types(self):
+        with patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"ensure_tab",side_effect=[1,1]) as tabs, \
+             patch("app.uia.automatic_navigation.time.sleep"):
+            self.active.refresh_query_tabs()
+        self.assertEqual([("friends",),("chats",)],[c.args for c in tabs.call_args_list])
+        self.control.press.assert_not_called()
+        with patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"ensure_tab",return_value=0) as tabs:
+            with self.assertRaisesRegex(DesktopError,"tab_native_transition_unconfirmed"):
+                self.active.refresh_query_tabs()
+        tabs.assert_called_once_with("friends")
+        with patch.object(self.active,"view",return_value="friends"), \
+             patch.object(self.active,"ensure_tab") as tabs:
+            with self.assertRaisesRegex(DesktopError,"chat_view_unverified"):
+                self.active.refresh_query_tabs()
+        tabs.assert_not_called()
+
+    def test_direct_input_stale_result_refreshes_tabs_then_exact_name_without_retyping(self):
+        name="내사랑🩷"
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        rows=[[20+i,82,114+i*70,304,70,50007,0,1,0,0,0] for i in range(7)]
+        data={"bounds":list(self.geo),"rows":[edit,*rows]}
+        result_data={"bounds":list(self.geo),"rows":[edit,rows[0]]}
+        before=(self.geo,tuple((tuple(row[1:6]),"different") for row in rows))
+        stale=((tuple(rows[0][1:6]),"different"),)
+        exact=((tuple(rows[0][1:6]),"exact"),)
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        room._native_direct_search.return_value=False
+        events=[]
+        def write(*_):
+            events.append("keys")
+            return False
+        room._native_direct_search.side_effect=write
+        snapshots=iter([(result_data,edit,stale),(result_data,edit,exact)])
+        def observe(*_):
+            events.append("name_read")
+            return next(snapshots)
+        with patch.object(self.active,"search_edit",return_value=(data,edit)), \
+             patch.object(self.active,"_search_observation",return_value=(data,edit)), \
+             patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
+             patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
+             patch.object(self.active,"_baseline",return_value=before), \
+             patch.object(self.active,"_named_search",side_effect=observe), \
+             patch.object(self.active,"refresh_query_tabs",side_effect=lambda:events.append("refresh")) as refresh, \
+             patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
+            result=self.active.query(room,name)
+        self.assertEqual(["keys","name_read","refresh","name_read"],events)
+        self.assertEqual(dict(exact),result["_open_result_names"])
+        self.assertEqual("내사랑",result["_query_list_proof"].search_text)
+        self.assertEqual(name,result["_query_list_proof"].name)
+        room._native_direct_search.assert_called_once_with(self.shell,data,edit,"내사랑",self.authorize)
+        refresh.assert_called_once()
+        resize.assert_not_called()
+
+    def test_only_one_tab_refresh_and_at_most_three_postwrite_observations(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        key=(82,114,304,70,50007)
+        before=(self.geo,((key,"different"),))
+        absent=({},{},None)
+        unknown=({},edit,((key,"unknown"),))
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        with patch.object(self.active,"_named_search",side_effect=[None,unknown,None]) as read, \
+             patch.object(self.active,"refresh_query_tabs") as refresh, \
+             patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
+            with self.assertRaisesRegex(DesktopError,"navigation_uia_unavailable"):
+                self.active.verify_query(room,"검수",before=before)
+        self.assertEqual(3,read.call_count)
+        refresh.assert_called_once()
+        resize.assert_called_once()
+        room._native_direct_search.assert_not_called()
+
+    def test_postwrite_stale_value_can_refresh_but_blocked_or_duplicate_never_does(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        key=(82,114,304,70,50007)
+        before=(self.geo,((key,"different"),))
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.side_effect=["mismatch","unavailable"]
+        with patch.object(self.active,"_named_search",side_effect=[({},edit,before[1]),({},edit,((key,"exact"),))]), \
+             patch.object(self.active,"refresh_query_tabs") as refresh, patch("app.uia.automatic_navigation.time.sleep"):
+            result=self.active.verify_query(room,"검수",before=before)
+        self.assertEqual("exact",result["_open_result_names"][key]);refresh.assert_called_once()
+        for verdict,entries,code in [("blocked",before[1],"search_text_unverified"),
+            ("unavailable",((key,"exact"),((82,184,304,70,50007),"exact")),"room_ambiguous")]:
+            room._native_read_search_value.side_effect=None
+            room._native_read_search_value.return_value=verdict
+            with patch.object(self.active,"_named_search",return_value=({},edit,entries)), \
+                 patch.object(self.active,"refresh_query_tabs") as refresh, \
+                 patch.object(self.active,"repaint") as resize:
+                with self.assertRaisesRegex(DesktopError,code):
+                    self.active.verify_query(room,"검수",before=before)
+            refresh.assert_not_called();resize.assert_not_called()
+        room._native_direct_search.assert_not_called()
 
     def test_tab_retry_only_observed_opposite(self):
         frame={"_native_view":"friends"}

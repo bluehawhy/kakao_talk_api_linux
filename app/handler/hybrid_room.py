@@ -1774,12 +1774,21 @@ class HybridRoom:
                 selected={**selected,"_uia_exact_result":tuple(row[1:6])}
                 return self.select_open(active.shell,selected,row,name,authorize=authorize)
             entries=observed[2] if observed is not None else None
-            if entries is not None and entries and all(state!="unknown" for _,state in entries):
-                _reject("hybrid_result_unverified")
-            if attempt==2 or active.resizes>=2:
+            missing=entries is None or not entries or any(state=="unknown" for _,state in entries)
+            reason="name_unavailable" if missing else "no_exact_title"
+            print("KAKAO_SEARCH_REFRESH existing_value_read_unconfirmed",attempt+1,reason,flush=True)
+            if attempt==2:
                 break
-            active.resizes+=1
-            active.repaint()
+            if attempt==0:
+                # The already exact Edit Value is not proof the list has
+                # caught up. Use the same observed public tab recovery,
+                # without entering the search text a second time.
+                active.refresh_query_tabs()
+            elif missing and active.resizes<2:
+                active.resizes+=1
+                active.repaint()
+            else:
+                time.sleep(.35)
         _reject("hybrid_result_unverified")
 
     def _uia_result_action_guard(self,shell,data,row,authorize,name):

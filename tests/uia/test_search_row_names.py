@@ -42,6 +42,23 @@ class SearchRowNameTests(unittest.TestCase):
             self.assertEqual(classify_name("나와의 채팅, 다른이름","다른이름"),"unknown")
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ","다른이름"),"different")
             self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 오전 8:03","ㅁㅅㅋㅋ"),"different")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 합성 미리보기, 오전 8:03","ㅁㅅㅋㅋ"),"exact")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 합성 미리보기, 오전 8:03","다른이름"),"different")
+            self.assertEqual(classify_name("나와의 채팅, 다른이름, ㅁㅅㅋㅋ, 오전 8:03","다른이름"),"unknown")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 쉼표, 오전 8:03","ㅁㅅㅋㅋ"),"unknown")
+            self.assertEqual(classify_name("나와의 채팅, ㅁㅅㅋㅋ, 내용, 오전 25:03","ㅁㅅㅋㅋ"),"unknown")
+            self.assertEqual(classify_name("일반방, ㅁㅅㅋㅋ, 내용, 오전 8:03","ㅁㅅㅋㅋ"),"unknown")
+
+    def test_multiline_preview_not_title_and_exact_zwj_emoji(self):
+        self.assertEqual(classify_name("합성, 첫째 줄\n둘째 줄, 오전 8:03","합성"),"exact")
+        self.assertEqual(classify_name("다른방, 합성\n둘째 줄, 오전 8:03","합성"),"different")
+        self.assertEqual(classify_name("합성\n다른제목, 미리보기, 오전 8:03","합성"),"unknown")
+        self.assertEqual(classify_name("합성, 줄1\n줄2, 쉼표, 오전 8:03","합성"),"unknown")
+        family="합성👩\u200d👧"
+        self.assertEqual(classify_name(family,family),"exact")
+        self.assertEqual(classify_name(family+", 줄1\n줄2, 오전 8:03",family),"exact")
+        self.assertEqual(classify_name("합성👩👧",family),"different")
+        self.assertEqual(classify_name(family,"합성"),"different")
 
     def test_geometry_mapping_does_not_require_read_only_row_ownership(self):
         row=[20,82,114,304,70,50007,0,1,5,0,8192]

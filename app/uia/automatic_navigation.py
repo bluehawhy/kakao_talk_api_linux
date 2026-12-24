@@ -319,6 +319,33 @@ class ActiveMain:
             if not tab_retry.wait_for_retry(target,attempts,returned,observed,self.guard):
                 raise DesktopError("tab_native_transition_unconfirmed")
 
+    def refresh_query_tabs(self):
+        """Repaint the *existing* filter via two verified public tab moves.
+
+        A Wine list may still describe the previous filter even after the
+        Unicode keys have reached the Edit. Switching away and back is the
+        observed recovery; it grants no search-value or room-title proof.
+        Never enter text again, focus an arbitrary Edit, or replay a click.
+        """
+        self.guard()
+        if self.read(self.view)!="chats":
+            raise DesktopError("chat_view_unverified")
+        print("KAKAO_SEARCH_REFRESH start",flush=True)
+        # This recovery is one round trip, not a retry of either individual
+        # click. The existing tab method still verifies the exact target,
+        # active HWND, Win32/X11 dispatch ownership and opposite readback.
+        with tab_retry.operation_policy(retry=False):
+            friends=self.ensure_tab("friends")
+            if friends!=1:
+                raise DesktopError("tab_native_transition_unconfirmed")
+            print("KAKAO_SEARCH_REFRESH friends_verified",flush=True)
+            chats=self.ensure_tab("chats")
+            if chats!=1:
+                raise DesktopError("tab_native_transition_unconfirmed")
+        self.guard()
+        print("KAKAO_SEARCH_REFRESH chats_verified",flush=True)
+        time.sleep(.35)
+
     def _search_observation(self,name=None):
         from app.uia import accessibility_navigation as nav
         data=self.snapshot(name)
@@ -433,8 +460,10 @@ class ActiveMain:
                     list_proof.name!=name or list_proof.search_text!=search_text):
                 raise DesktopError("search_client_changed")
         missing=[True]
-        def verify():
+        reason=["scope_unavailable"]
+        def verify(*,defer_stale=False):
             missing[0]=True
+            reason[0]="scope_unavailable"
             # For a fresh-list or existing-list proof use ONE Name capture.
             # Exact Value-only legacy receipts still have a narrow Edit probe.
             if before is not None or list_proof is not None:
@@ -463,6 +492,14 @@ class ActiveMain:
                     selected=self.existing_result(name,(data,row,entries))
                     if selected is not None:
                         return selected
+                if result=="mismatch" and defer_stale:
+                    # The first post-key snapshot can expose the old value.
+                    # A single public tab refresh may update it, but do not
+                    # claim success or type again. Other security refusals
+                    # (blocked/invalid/foreign) are not a recoverable stale UI.
+                    missing[0]=False
+                    reason[0]="value_mismatch"
+                    return None
                 raise DesktopError("search_value_mismatch" if result=="mismatch" else "search_text_unverified")
             if list_proof is not None:
                 if tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries:
@@ -470,7 +507,8 @@ class ActiveMain:
                 proof=list_proof
             elif before is not None and entries is not None:
                 states=tuple(state for _,state in entries)
-                missing[0]="unknown" in states
+                missing[0]=not states or "unknown" in states
+                reason[0]="name_unavailable" if missing[0] else "no_new_exact_filter"
                 if states.count("exact")>1:
                     raise DesktopError("room_ambiguous")
                 # Independent exact Edit Value remains sufficient for query
@@ -485,14 +523,14 @@ class ActiveMain:
                         selected=self.existing_result(name,(data,row,entries))
                         if selected is not None:
                             return selected
-                    if result in _GOOD:
+                    if result in _GOOD and not allow_existing_result and not defer_stale:
                         return data
                     print("KAKAO_SEARCH_NAMES no_new_exact_filter",len(entries),flush=True)
                     return None
                 proof=FilteredListProof(self.shell,self.identity,self.geometry,name,search_text,
                                         tuple(row[1:6]),entries)
             else:
-                if result in _GOOD:
+                if result in _GOOD and not (before is not None and (allow_existing_result or defer_stale)):
                     return data
                 return None
             print("KAKAO_SEARCH_VERIFY existing_result_revalidated" if proof.existing else
@@ -503,13 +541,23 @@ class ActiveMain:
         if recover and list_proof is None:
             for attempt in range(3):
                 self.guard()
-                result=verify()
+                # A write has a single baseline. Post-write evidence is read
+                # at most three times, with one verified Friend→Chats cycle
+                # ahead of the old resize fallback. A standalone read-only
+                # verification (no baseline) must never navigate the UI.
+                result=verify(defer_stale=before is not None and attempt==0)
                 self.guard()
                 if result is not None:
+                    if before is not None:
+                        print("KAKAO_SEARCH_REFRESH verified_read",attempt+1,flush=True)
                     return result
+                if before is not None:
+                    print("KAKAO_SEARCH_REFRESH read_unconfirmed",attempt+1,reason[0],flush=True)
                 if attempt==2:
                     break
-                if missing[0] and (before is None or attempt!=0):
+                if before is not None and attempt==0:
+                    self.refresh_query_tabs()
+                elif missing[0] and (before is None or attempt!=0):
                     if self.resizes>=2:
                         break
                     self.resizes+=1

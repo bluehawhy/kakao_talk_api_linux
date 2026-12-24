@@ -162,19 +162,38 @@ class ScopedOpenNamesTests(unittest.TestCase):
         resize.assert_not_called()
         self.ocr.assert_not_called()
 
-    def test_uia_missing_names_limit_three_reads_two_resizes(self):
+    def test_uia_missing_names_limit_three_reads_one_tab_refresh_one_resize(self):
         self.names["names"][1].update(status="unavailable",source=None,name=None)
         with patch.object(self.room,"prepare_search_uia",return_value=(self.shell,self.data,True)), \
              patch.object(self.room,"verify_search_uia",return_value=self.data) as verify, \
+             patch.object(ActiveMain,"refresh_query_tabs") as refresh, \
              patch.object(ActiveMain,"repaint") as resize, \
              patch.object(self.room,"select_open") as dispatch:
             with self.assertRaisesRegex(h.NamedChatError,"hybrid_result_unverified"):
                 self.room.open_uia("합성(친구)",authorize=self.auth)
-        self.assertEqual(resize.call_count,2)
+        refresh.assert_called_once()
+        resize.assert_called_once()
         self.assertEqual(self.named.call_count,3)
         self.read.assert_not_called()
         verify.assert_not_called()
         dispatch.assert_not_called()
+        self.ocr.assert_not_called()
+
+    def test_uia_exact_value_stale_result_refreshes_before_room_selection(self):
+        actual=self.names["names"][0]["name"]
+        self.names["names"][0]["name"]="다른 방, 가상 미리보기, 오전 6:56"
+        def refreshed():
+            self.names["names"][0]["name"]=actual
+        with patch.object(self.room,"prepare_search_uia",return_value=(self.shell,self.data,True)), \
+             patch.object(ActiveMain,"refresh_query_tabs",side_effect=refreshed) as refresh, \
+             patch.object(ActiveMain,"repaint") as resize, \
+             patch.object(self.room,"select_open",return_value="opened") as dispatch:
+            self.assertEqual(self.room.open_uia("합성(친구)",authorize=self.auth),"opened")
+        refresh.assert_called_once()
+        resize.assert_not_called()
+        self.assertEqual(self.named.call_count,2)
+        dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.args[2],self.target)
         self.ocr.assert_not_called()
 
     def test_uia_duplicate_and_foreign_do_not_resize_or_dispatch(self):
