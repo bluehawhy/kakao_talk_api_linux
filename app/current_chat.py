@@ -72,6 +72,7 @@ class CurrentChat:
         # Never treat that draft as a manually composed native draft.
         self._drafts = {}
         self._last_open_kind = None
+        self._last_verified_open_focus = None
 
     def focus(self, authorize):
         authorize()
@@ -99,8 +100,16 @@ class CurrentChat:
         _,kind,source=observed
         return {"room_kind":kind,**({"room_kind_source":source} if source else {})}
 
+    def verified_open_focus(self):
+        """Private receipt of the exact separate room opened by this service."""
+        return self._last_verified_open_focus
+
     def _finish_open(self, focus, authorize):
         self.hybrid._guard_room(focus, authorize)
+        # The exact title/unique foreground was proved by the existing Open
+        # workflow before any redraw. UIA room Name alone cannot prove a
+        # nonreserved Kakao popup is a real opened chat.
+        self._last_verified_open_focus=focus
         self._last_open_kind=None
         redraw=visible_bubbles.redraw_after_open(self.hybrid,focus,authorize)
         if not redraw["resize_confirmed"] or redraw["reason"]!="detected_shapes":

@@ -19,14 +19,14 @@ class Node {
   showModal(){this.open=true}
 }
 function fixture(api){
-  const nodes={}, get=n=>nodes[n]??=new Node(), revoked=[], requests=[];
+  const nodes={}, get=n=>nodes[n]??=new Node(), revoked=[], requests=[], requestOptions=[];
   const world={window:new Node(),screenRefreshButton:new Node(),ocrNotice:new Node(),token:"",atob,Uint8Array,Blob,
     document:{getElementById:get,createElement:()=>new Node(),createElementNS:()=>new Node()},
     URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL:x=>revoked.push(x)},
-    api:async (path,options)=>{requests.push(path);const data=await api(path,options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{}};
+    api:async (path,options)=>{requests.push(path);requestOptions.push(options);const data=await api(path,options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{}};
   world.window.matchMedia=()=>({matches:true});
   vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {world,requests,revoked,el:n=>get("uia-inspect-"+n),scope:v=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire("change")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:v=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire("change")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const example={total:2,bounds:[0,0,400,640],png:"AA==",name_scope:"signed_in_main",names:[
   {id:1,status:"read",source:"uia_current_name",name:"채팅"},
@@ -234,4 +234,59 @@ test("comparison rejects missing or contradictory requested context binding befo
     assert.notEqual(f.el("dialog").open,true);assert.equal(f.el("image").src,undefined);
     assert.equal(f.requests.length,1);
   }
+});
+
+test("explicit activation makes one scope request and refreshes only after confirmed matching result",async()=>{
+  let resolve;const f=fixture(path=>path.includes("/activate?")?new Promise(r=>resolve=r):room);
+  f.scope("room");f.session("viewer");
+  const pending=f.el("activate").fire("click");
+  assert.equal(f.el("activate").disabled,true);
+  await f.el("button").fire("click");
+  await f.el("activate").fire("click");
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/activate?scope=room"]);
+  resolve({state:"activated",scope:"room",active_window:{scope:"room",title:"가상 방",x11_window:101,hwnd:201},raise_requested:true,above_previous_window:null});await pending;
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/activate?scope=room","/v1/desktop/chat-send/accessibility/names?image=true&scope=room"]);
+  assert.equal(f.el("dialog").open,true);
+  assert.deepEqual(JSON.parse(f.requestOptions[0].body),{room_title:null});
+  assert.match(f.el("status").textContent,/앞으로 올리기 요청됨 · 이전 창 대비 쌓임 순서 미확인/);
+});
+test("activation failure and stale scope response never trigger a new comparison",async()=>{
+  for(const late of [false,true]){
+    let resolve;const f=fixture(()=>late?new Promise(r=>resolve=r):Promise.reject(Object.assign(Error(),{code:"room_target_not_enrolled"})));
+    f.session("viewer");const pending=f.el("activate").fire("click");
+    if(late){f.scope("room");resolve({state:"activated",scope:"main"});}
+    await pending;
+    assert.equal(f.requests.length,1);assert.notEqual(f.el("dialog").open,true);
+    if(!late)assert.match(f.el("status").textContent,/room_target_not_enrolled/);
+  }
+});
+test("coordinates distinguish overlay aligned, X11 relative, and absolute; malformed rows fail closed",async()=>{
+  const c={x11_origin:[100,200],aligned_origin:[110,205],rows:example.rows.map(([id,x,y,w,h])=>({
+    id,window_relative:[x+10,y+5,w,h],absolute:[x+110,y+205,w,h]}))};
+  for(const invalid of [false,true]){
+    const data={...example,bounds:[110,205,400,640],coordinate_context:{...c,rows:invalid?[...c.rows].reverse():c.rows}};
+    const f=fixture(()=>data);f.session("viewer");await f.el("button").fire("click");
+    if(invalid)assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
+    else assert.match(f.el("rows").children[0].children[2].textContent,/정렬: 12, 40, 30, 30\n창 상대: 22, 45, 30, 30\n절대: 122, 245, 30, 30/);
+  }
+});
+
+test("verified room title is retained across scope switch and encoded exactly for activation",async()=>{
+  const title="가상 방 🩷";
+  const detail={...room,switch_room_title:title,active_window:{scope:"room",title,x11_window:101,hwnd:201}};
+  const f=fixture(path=>path.includes("/activate?")?{state:"activated",scope:"room",switch_room_title:title,active_window:detail.active_window}:detail);
+  f.session("viewer");f.scope("room");await f.el("button").fire("click");f.el("dialog").close();
+  assert.match(f.el("window-context").textContent,/실제 활성 창: 가상 방/);
+  f.scope("main");f.scope("room");
+  await f.el("activate").fire("click");
+  assert.equal(f.requests[1],"/v1/desktop/chat-send/accessibility/activate?scope=room");
+  assert.deepEqual(JSON.parse(f.requestOptions[1].body),{room_title:title});
+  assert.equal(f.requests.length,3);
+});
+
+test("activation cannot refresh on success-looking response without valid actual window",async()=>{
+  const f=fixture(()=>({scope:"main",state:"activated"}));
+  f.session("viewer");await f.el("activate").fire("click");
+  assert.equal(f.requests.length,1);
+  assert.match(f.el("status").textContent,/window_activation_unverified/);
 });

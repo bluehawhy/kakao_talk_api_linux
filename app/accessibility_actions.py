@@ -98,6 +98,11 @@ class Diagnostics:
             self._tickets[token]=snap
         return token
 
+    def invalidate_all(self):
+        """Window activation invalidates every viewer's old numbered rows."""
+        with self._lock:
+            self._tickets.clear()
+
     def is_mouse_tab_ticket(self,mode,idx,token,authorization):
         """Read-only whitelist for the asynchronous public tab operation."""
         if mode!="mouse" or not authorization:

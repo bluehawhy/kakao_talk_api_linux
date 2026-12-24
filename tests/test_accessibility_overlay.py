@@ -739,6 +739,9 @@ class SeparateWindowContextTests(unittest.TestCase):
         result=self.explicit("room")
         self.assertEqual(result["window_contexts"]["main"],{"state":"unverified","x11":None,"win32":None})
         self.assertEqual(result["window_contexts"]["room"]["state"],"verified")
+        self.assertEqual(result["_native_scope_title"],self.focus.title)
+        self.assertEqual(result["coordinate_context"]["rows"][3],
+            {"id":4,"window_relative":[60,520,280,40],"absolute":[70,540,280,40]})
 
     def test_explicit_main_uses_its_own_root_and_xid(self):
         shell=Shell(20,15,"4","카카오톡",400,640)
@@ -759,6 +762,9 @@ class SeparateWindowContextTests(unittest.TestCase):
         self.assertEqual(result["window_identity"]["win32"]["active"]["hwnd"],300)
         self.assertEqual(result["window_contexts"]["main"]["x11"]["window_id"],20)
         self.assertEqual(result["window_contexts"]["room"]["state"],"unverified")
+        self.assertEqual(result["coordinate_context"],{"x11_origin":[10,20],"aligned_origin":[10,20],
+            "rows":[{"id":1,"window_relative":[6,82,56,56],"absolute":[16,102,56,56]}]})
+        self.assertEqual(result["_native_scope_title"],"카카오톡")
         self.assertEqual(self.run.call_args_list[1].kwargs["expected_xid"],20)
 
     def test_api_selected_scope_auth_and_fixed_errors(self):

@@ -4474,9 +4474,103 @@ static int native_window_action(const Client &c,const wchar_t *mode) {
     return 62;
 }
 
+// Independent read-only context probe for window switching. Unlike Client,
+// this may inspect an inactive top-level window, but it cannot activate it or
+// enter UIA. Bind the server-selected XID to exactly one Wine HWND.
+struct WindowContextScan {
+    unsigned long long xid;
+    HWND match=nullptr;
+    unsigned matches=0;
+    unsigned visited=0;
+};
+
+static BOOL CALLBACK scan_window_context(HWND win,LPARAM arg) {
+    auto &scan=*reinterpret_cast<WindowContextScan *>(arg);
+    if(++scan.visited>4096) return FALSE;
+    if(whole_window_xid(win)!=scan.xid) return TRUE;
+    // Count contradictory matches too, even if their title/executable does
+    // not qualify: filtering before uniqueness could mask a conflicting HWND.
+    ++scan.matches;
+    scan.match=win;
+    return scan.matches<=1;
+}
+
+struct WindowContextReceipt {
+    HWND hwnd=nullptr;
+    HWND foreground=nullptr;
+    DWORD pid=0;
+    unsigned long long process_start=0;
+    RECT rect{};
+};
+
+static bool window_process_start(DWORD pid,unsigned long long &value) {
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process) return false;
+    FILETIME created{},exited{},kernel{},user{};
+    const bool ok=GetProcessTimes(process,&created,&exited,&kernel,&user)!=FALSE;
+    CloseHandle(process);
+    if(!ok) return false;
+    value=(static_cast<unsigned long long>(created.dwHighDateTime)<<32)|created.dwLowDateTime;
+    return value!=0;
+}
+
+static bool read_window_context(unsigned long long xid,const wchar_t *title,WindowContextReceipt &receipt) {
+    WindowContextScan scan{xid};
+    const HWND active=GetForegroundWindow();
+    if(!EnumWindows(scan_window_context,reinterpret_cast<LPARAM>(&scan)) ||
+       scan.matches!=1 || !scan.match) return false;
+    const HWND win=scan.match;
+    DWORD pid=0,again=0;
+    RECT rect{},confirm{};
+    unsigned long long started=0,restarted=0;
+    if(GetAncestor(win,GA_ROOT)!=win || !owner(win,pid,title) ||
+       whole_window_xid(win)!=xid || !GetWindowRect(win,&rect) ||
+       !window_process_start(pid,started)) return false;
+    const auto width=static_cast<long long>(rect.right)-rect.left;
+    const auto height=static_cast<long long>(rect.bottom)-rect.top;
+    if(width<=0 || height<=0 || width>32768 || height>32768) return false;
+    // A process/window replacement, resize or active-window change during
+    // this observation invalidates it, even when its display title matches.
+    if(!owner(win,again,title) || again!=pid ||
+       !window_process_start(again,restarted) || restarted!=started ||
+       whole_window_xid(win)!=xid || GetAncestor(win,GA_ROOT)!=win ||
+       !GetWindowRect(win,&confirm) || !EqualRect(&rect,&confirm) ||
+       GetForegroundWindow()!=active) return false;
+    receipt={win,active,pid,started,rect};
+    return true;
+}
+
+static int probe_window_context(const wchar_t *title) {
+    unsigned long long xid=0,unexpected_main=0;
+    if(!context_xid(L"KAKAO_EXPECTED_XID",xid) || !xid ||
+       !context_xid(L"KAKAO_MAIN_CONTEXT_XID",unexpected_main) || unexpected_main ||
+       !title || !*title || wcslen(title)>120) return 30;
+    const bool main=!wcscmp(title,L"KakaoTalk") || !wcscmp(title,L"카카오톡");
+    if(!main && reserved_room_title(title)) return 30;
+    for(const wchar_t *p=title;*p;++p)
+        if(*p<32 || (*p>=127 && *p<=159)) return 30;
+    WindowContextReceipt first{},second{};
+    if(!read_window_context(xid,title,first) || !read_window_context(xid,title,second) ||
+       first.hwnd!=second.hwnd || first.foreground!=second.foreground ||
+       first.pid!=second.pid || first.process_start!=second.process_start ||
+       !EqualRect(&first.rect,&second.rect)) return 32;
+    const RECT &r=second.rect;
+    std::printf("{\"x11_window\":%llu,\"hwnd\":%llu,\"pid\":%lu,\"rect\":[%ld,%ld,%ld,%ld],"
+                "\"foreground\":%s,\"process_start\":\"%llu\"}\n",
+        xid,static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(second.hwnd)),
+        static_cast<unsigned long>(second.pid),r.left,r.top,r.right-r.left,r.bottom-r.top,
+        second.foreground==second.hwnd?"true":"false",second.process_start);
+    return 0;
+}
+
 int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
+    if(!wcscmp(mode,L"probe_window_context")) {
+        if(argc!=3) return 30;
+        SetProcessDPIAware();
+        return probe_window_context(argv[2]);
+    }
     bool message_mode=!wcscmp(mode,L"inspect_message");
     const bool direct_open_mode=!wcscmp(mode,L"direct_reviewed_open") || !wcscmp(mode,L"probe_reviewed_owner") || !wcscmp(mode,L"probe_result_hit");
     const bool clip_room=!wcscmp(mode,L"release_verified_room_clip") || !wcscmp(mode,L"probe_verified_room_clip");

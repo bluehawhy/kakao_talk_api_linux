@@ -223,3 +223,11 @@ test("explicit main/room scope labels and context binding separate numeric and o
   assert.match(f.el("title").textContent,/열린 대화창/);
   assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?scope=main","/v1/desktop/chat-send/accessibility/names?scope=room"]);
 });
+
+test("JSON copies only coordinate context verified against aligned numeric rows",async()=>{
+  const c={x11_origin:[0,0],aligned_origin:[1,2],rows:tree.rows.map(([id,x,y,w,h])=>({
+    id,window_relative:[x+1,y+2,w,h],absolute:[x+1,y+2,w,h]}))};
+  const f=fixture(()=>({...tree,name_scope:"signed_in_main",coordinate_context:{...c,secret:"discard"}}));
+  f.session("viewer");await f.el("normal").fire("click");
+  assert.deepEqual(JSON.parse(f.el("json").value).coordinate_context,c);
+});

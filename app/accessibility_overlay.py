@@ -788,6 +788,22 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 except (DesktopError,ValueError,OSError):
                     pass
             data["window_contexts"]=scopes
+            # Keep the original aligned row geometry for the overlay. These
+            # are separate, explicit per-window and screen coordinate views,
+            # recomputed from the current verified X11 origin (never scaled).
+            origin_x,origin_y,_,_=g1
+            aligned_x,aligned_y,_,_=data["bounds"]
+            data["coordinate_context"]={"x11_origin":[origin_x,origin_y],
+                "aligned_origin":[aligned_x,aligned_y],
+                "rows":[{"id":row[0],
+                         "window_relative":[aligned_x+row[1]-origin_x,aligned_y+row[2]-origin_y,row[3],row[4]],
+                         "absolute":[aligned_x+row[1],aligned_y+row[2],row[3],row[4]]}
+                        for row in data["rows"]]}
+            # Private internal title/identity proof, published only in the
+            # explicitly authorized scope response; no names in logs.
+            data["_native_scope_title"]=shell.title
+            if focus is not None:
+                data["_native_room_focus"]=focus
             print("KAKAO_UIA_CONTEXT",{"binding":binding,"windows":scopes},flush=True)
             if focus is None:
                 data["window_identity"]={"x11":selected["x11"],"win32":data.pop("main_win32_identity")}

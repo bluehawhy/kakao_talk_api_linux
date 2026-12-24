@@ -47,6 +47,7 @@ from app.tab_jobs import TabJobs
 from app import tab_retry
 from app.strict_direct_send import StrictDirectSend
 from app import bubble_preview, chat_tree, visible_bubbles, window_maximize
+from app.window_switch import WindowSwitch, WindowSwitchError
 from app.hybrid_review import HybridReview
 from app.open_review import OpenReview
 from app.live_search_check import LiveSearchCheck, LiveSearchError
@@ -1058,6 +1059,7 @@ def inspect_login_accessibility(authorization: str | None = Header(default=None)
 
 
 _uia_diagnostics=AccessibilityDiagnostics()
+_window_switch=WindowSwitch()
 
 
 @app.post("/v1/desktop/chat-send/accessibility/names")
@@ -1067,26 +1069,37 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
         authorize_viewer_session(authorization)
 
     try:
-        authorize()
-        data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,scope=scope)
-        keys=("bounds","total","rows","name_scope","names")
-        result={key:data[key] for key in keys}
-        for key in ("window_identity","context_binding","window_contexts"):
-            if key in data:
-                result[key]=data[key]
-        if data["name_scope"]=="verified_chat_room":
-            for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
-                        "window_identity","room_edit_hits"):
-                result[key]=data[key]
-            if image and data["room_frame_stable"] and "png" in data:
-                result["png"]=uia_overlay.public_room_preview(data)
-        else:
-            ticket=_uia_diagnostics.issue(data,authorization)
-            if ticket:
-                result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
-            if image and data["name_scope"]=="signed_in_main":
-                result["png"]=uia_overlay.public_name_preview(data)
-        return JSONResponse(result,headers=NO_STORE)
+        # Keep snapshot, optional room pin and action ticket issuance inside
+        # the same desktop transaction as the activation endpoint.
+        with desktop_transaction(timeout=3):
+            authorize()
+            data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,scope=scope)
+            keys=("bounds","total","rows","name_scope","names")
+            result={key:data[key] for key in keys}
+            for key in ("window_identity","context_binding","window_contexts","coordinate_context"):
+                if key in data:
+                    result[key]=data[key]
+            if scope is not None:
+                binding=data["context_binding"]
+                if binding["scope"]!=scope:
+                    raise DesktopError("accessibility_context_binding_unverified")
+                result["active_window"]={"scope":scope,"title":data["_native_scope_title"],
+                                        "x11_window":binding["x11_window"],"hwnd":binding["hwnd"]}
+                result["switch_room_title"]=(_window_switch.remember_snapshot(data,authorization,authorize,verified_open=_current_chat.verified_open_focus())
+                                             if scope=="room" else _window_switch.room_title(authorization))
+            if data["name_scope"]=="verified_chat_room":
+                for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
+                            "window_identity","room_edit_hits"):
+                    result[key]=data[key]
+                if image and data["room_frame_stable"] and "png" in data:
+                    result["png"]=uia_overlay.public_room_preview(data)
+            else:
+                ticket=_uia_diagnostics.issue(data,authorization)
+                if ticket:
+                    result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
+                if image and data["name_scope"]=="signed_in_main":
+                    result["png"]=uia_overlay.public_name_preview(data)
+            return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
     except (DesktopError,ValueError,OSError) as exc:
@@ -1127,6 +1140,36 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
         elif code!="accessibility_snapshot_unavailable": reason=code
         print("KAKAO_UIA_NAME blocked",reason,flush=True)
         return JSONResponse({"detail":{"code":code,"reason":reason}},status_code=409,headers=NO_STORE)
+
+
+class UiaWindowActivationRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    room_title:StrictStr|None=Field(default=None,min_length=1,max_length=120)
+
+
+@app.post("/v1/desktop/chat-send/accessibility/activate")
+def activate_uia_scope(scope:Literal["main","room"],body:UiaWindowActivationRequest|None=None,
+                       authorization:str|None=Header(default=None)):
+    """Select one previously verified exact window; no input or UIA action.
+
+    Keep private title in the authenticated JSON body, not the URL/logs.
+    """
+    def authorize():
+        authorize_viewer_session(authorization)
+    try:
+        authorize()
+        result=_window_switch.activate(scope,None if body is None else body.room_title,
+                                       authorization,authorize,_uia_diagnostics.invalidate_all)
+        return JSONResponse(result,headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except WindowSwitchError as exc:
+        print("KAKAO_WINDOW_SWITCH blocked",scope,exc.code,"attempted",exc.attempted,flush=True)
+        return JSONResponse({"detail":{"code":exc.code,"action_attempted":exc.attempted}},
+                            status_code=409,headers=NO_STORE)
+    except (DesktopError,ValueError,OSError):
+        return JSONResponse({"detail":{"code":"window_switch_target_unverified","action_attempted":False}},
+                            status_code=409,headers=NO_STORE)
 
 
 class UiaNumberActionRequest(BaseModel):
