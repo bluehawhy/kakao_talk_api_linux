@@ -393,6 +393,10 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
     try:
         snapshot=accessibility_overlay.inspect(authorize,hybrid.desktop,
             include_names=True,native_context=True,scope="room",read_bubbles=True,
+            # The surrounding capture checks the exact history crop before
+            # and after this read. A repaint elsewhere (e.g. caret/header)
+            # must not discard independently bound read-only Edit values.
+            allow_unpainted_read=True,
             native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
     except DesktopCommandError as exc:
         if exc.returncode in (32,39):
@@ -431,8 +435,11 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline):
     return matched,conflicts
 
 
-def _capture_once(hybrid,focus,authorize,deadline):
-    shell,geo=_owned_geometry(hybrid,focus,authorize)
+def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
+    # A verified size change invalidates all old pixel/box coordinates.
+    # The caller passes the newly sampled exact room and geometry after
+    # each change; the capture itself still revalidates before every frame.
+    shell,geo=_owned_geometry(hybrid,focus,authorize) if binding is None else binding
     x,y,w,h=geo
     bounds=(x,y,x+w,y+h)
 
@@ -495,7 +502,7 @@ def _capture_once(hybrid,focus,authorize,deadline):
 
 
 def capture(hybrid, expected_room, authorize):
-    """Read active native bubbles; at most two guarded same-room size toggles."""
+    """Read active native bubbles; at most three captures and two verified resizes."""
     deadline=time.monotonic()+MAX_SECONDS
     with desktop_transaction(timeout=3):
         authorize()
@@ -503,10 +510,12 @@ def capture(hybrid, expected_room, authorize):
         if focus.title!=expected_room:
             raise BubbleReadError("visible_bubbles_room_changed")
         expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+        binding=_owned_geometry(hybrid,focus,authorize)
         for attempt in range(3):
             hybrid._guard_room(focus,authorize)
+            shell,geo=binding
             try:
-                result=_capture_once(hybrid,focus,authorize,deadline)
+                result=_capture_once(hybrid,focus,authorize,deadline,binding=binding)
             except BubbleReadError as exc:
                 if str(exc)!="visible_bubbles_boundary_unverified" or attempt==2:
                     raise
@@ -517,20 +526,44 @@ def capture(hybrid, expected_room, authorize):
                 if result is None:
                     raise BubbleReadError("visible_bubbles_boundary_unverified")
                 return result
-            # Never retry a foreign or ambiguous dispatch, only a scoped read.
-            shell,geo=_owned_geometry(hybrid,focus,authorize)
+
+            # Retry only the unavailable read; old boxes/values cannot be
+            # reused after a resize. Before the operation require exactly
+            # the same room and X11 geometry as the preceding capture.
+            hybrid._guard_room(focus,authorize)
+            if _geometry(shell)!=geo:
+                raise BubbleReadError("visible_bubbles_window_changed")
             observed=window_maximize.display_mode(authorize,expected=expected)
             action={"normal":"maximize","maximized":"restore"}.get(observed.get("mode"))
+            if _geometry(shell)!=geo:
+                raise BubbleReadError("visible_bubbles_window_changed")
             if (observed.get("state")!="observed" or action is None or
                     observed.get("geometry",{}).get("after")!=list(geo[2:])):
+                # No resize requested: this capture's partial/native-only
+                # result remains valid. Never convert missing text to empty.
                 if result is None:
                     raise BubbleReadError("visible_bubbles_boundary_unverified")
                 return result
             hybrid._guard_room(focus,authorize)
             changed=window_maximize.display_mode(authorize,action,expected=expected)
             hybrid._guard_room(focus,authorize)
+            receipt=changed.get("geometry",{})
+            measured=receipt.get("after")
             if (changed.get("state")!="changed" or
                     changed.get("mode")!=("maximized" if action=="maximize" else "normal") or
-                    changed.get("geometry",{}).get("before")!=list(geo[2:])):
+                    receipt.get("before")!=list(geo[2:]) or
+                    type(measured) is not list or len(measured)!=2 or
+                    any(type(v) is not int or v<=0 for v in measured) or measured==list(geo[2:])):
                 raise BubbleReadError("visible_bubbles_window_changed")
+
+            # A real alternate-size receipt proves only the self-initiated
+            # geometry change, not the new frame or bubble content. Sample
+            # the same active room again after settling; require its actual
+            # measured client size to match the receipt. Win32 decorations
+            # need not numerically equal the X11 client rectangle, but all
+            # absolute bubble boxes below are freshly cropped from the latter.
             time.sleep(.25)
+            binding=_owned_geometry(hybrid,focus,authorize)
+            if list(binding[1][2:])!=measured:
+                raise BubbleReadError("visible_bubbles_window_changed")
+            print("KAKAO_VISIBLE_BUBBLES rebound",list(geo[2:]),measured,flush=True)

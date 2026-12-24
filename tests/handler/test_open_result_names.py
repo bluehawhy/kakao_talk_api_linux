@@ -3,6 +3,7 @@ import unittest
 from copy import deepcopy
 from unittest.mock import Mock, patch
 from app.handler import hybrid_room as h
+from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation
 from .test_result_scope import fixture, png, updated
 
 
@@ -32,6 +33,21 @@ class ScopedOpenNamesTests(unittest.TestCase):
         self.ocr=self.enterContext(patch.object(h,"_result_ocr_line",return_value=(None,"unread")))
         self.room.desktop.screenshot_png.return_value=png(self.image)
         self.enterContext(patch.object(h,"confirm_pointer",return_value=None))
+        self.enterContext(patch("app.uia.automatic_navigation._geometry",return_value=(0,0,400,640)))
+        def named(active,name):
+            current=deepcopy(self.names)
+            binding=current["context_binding"]
+            if binding["x11_window"]!=active.shell.id:
+                raise h.DesktopError("navigation_window_changed")
+            active._check_identity((binding["hwnd"],binding["win32_pid"]))
+            current.update(_native_view="chats",_native_shell=active.shell,
+                           _native_geometry=active.geometry,_native_identity=active.identity)
+            edits=[r for r in current["rows"] if r[5]==50004]
+            entries=_filtered_list_observation(current,name)
+            current.pop("names",None)
+            current.pop("actionable",None)
+            return current,edits[0],entries
+        self.named=self.enterContext(patch.object(ActiveMain,"_named_search",autospec=True,side_effect=named))
 
     def evidence(self):
         return self.room._read_open_result_names(self.shell,self.data,"합성(친구)",self.auth)
@@ -141,24 +157,23 @@ class ScopedOpenNamesTests(unittest.TestCase):
              patch.object(h.window_maximize,"alternate_verified_mode") as resize:
             self.assertEqual(self.room.open_uia("합성(친구)",authorize=self.auth),"opened")
         self.assertEqual(dispatch.call_args.args[2],self.target)
-        self.assertTrue(self.read.call_args.kwargs["allow_unpainted_read"])
+        self.named.assert_called_once()
+        self.read.assert_not_called()
         resize.assert_not_called()
         self.ocr.assert_not_called()
 
     def test_uia_missing_names_limit_three_reads_two_resizes(self):
         self.names["names"][1].update(status="unavailable",source=None,name=None)
-        larger=h.Shell(42,9,"10","카카오톡",1280,800)
         with patch.object(self.room,"prepare_search_uia",return_value=(self.shell,self.data,True)), \
              patch.object(self.room,"verify_search_uia",return_value=self.data) as verify, \
-             patch.object(h,"shell_identity",side_effect=[larger,self.shell]), \
-             patch.object(h.window_maximize,"alternate_verified_mode",return_value=True) as resize, \
+             patch.object(ActiveMain,"repaint") as resize, \
              patch.object(self.room,"select_open") as dispatch:
             with self.assertRaisesRegex(h.NamedChatError,"hybrid_result_unverified"):
                 self.room.open_uia("합성(친구)",authorize=self.auth)
         self.assertEqual(resize.call_count,2)
-        self.assertEqual(self.read.call_count,3)
-        self.assertEqual(verify.call_count,2)
-        self.assertFalse(verify.call_args.kwargs["recover"])
+        self.assertEqual(self.named.call_count,3)
+        self.read.assert_not_called()
+        verify.assert_not_called()
         dispatch.assert_not_called()
         self.ocr.assert_not_called()
 
@@ -167,10 +182,10 @@ class ScopedOpenNamesTests(unittest.TestCase):
              patch.object(h.window_maximize,"alternate_verified_mode") as resize, \
              patch.object(self.room,"select_open") as dispatch:
             self.names["names"][1]["name"]="합성(친구), 미리보기, 오전 7:05"
-            with self.assertRaisesRegex(h.NamedChatError,"room_ambiguous"):
+            with self.assertRaisesRegex(h.DesktopError,"room_ambiguous"):
                 self.room.open_uia("합성(친구)",authorize=self.auth)
             self.names["context_binding"]["x11_window"]=99
-            with self.assertRaisesRegex(h.NamedChatError,"hybrid_window_unverified"):
+            with self.assertRaisesRegex(h.DesktopError,"navigation_window_changed"):
                 self.room.open_uia("합성(친구)",authorize=self.auth)
         resize.assert_not_called()
         dispatch.assert_not_called()

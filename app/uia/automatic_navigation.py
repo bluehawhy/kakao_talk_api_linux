@@ -31,7 +31,7 @@ def content_view(data, nodes):
         _,x,y,w,h,role=r[:6]
         if kind in (1,2) and role in {50019,50020,50034,50035} and rail<=x<width*3/5 and 0<=y<70 and 8<=h<=48:
             headings.append((kind,x,y,w,h))
-        if kind==3 and role in {50008,50028} and rail<=x<width/2 and w>=width/3 and h>=24:
+        if kind==3 and role in {50008,50028} and rail<=x<width/2 and w>=width/3 and h>=14:
             lists.append((x,y,w,h))
     if len(headings)>1:
         raise DesktopError("tab_native_state_conflict")
@@ -83,27 +83,25 @@ def _without_literal_result_flags(data,name,search_text):
     return {**data,"rows":rows}
 
 
-def _filtered_list_observation(frame,named,name,edit):
-    """Join fresh same-root structural rows to read-only Names by geometry."""
+def _filtered_list_observation(named,name):
+    """Classify raw Names from one exact-root list capture, not two trees."""
     from app.handler.hybrid_room import candidate_result_rows
     from app.uia.search_row_names import result_name_states
-    if frame["bounds"]!=named["bounds"] or named["_native_view"]!="chats":
+    if named["_native_view"]!="chats":
         raise DesktopError("search_client_changed")
-    if not any(r[1:6]==edit[1:6] for r in named["rows"] if r[5]==50004):
-        raise DesktopError("search_field_changed")
-    rows=sorted(candidate_result_rows(frame),key=lambda r:(r[2],r[1]))
-    named_rows=candidate_result_rows(named)
-    states=result_name_states(rows,named_rows,named["names"],name)
+    rows=sorted(candidate_result_rows(named),key=lambda r:(r[2],r[1]))
+    states=result_name_states(rows,rows,named["names"],name)
     if states is None:
+        print("KAKAO_SEARCH_NAMES ambiguous_structure",len(rows),flush=True)
         return None
-    entries=tuple((tuple(r[1:6]),states[tuple(r[1:6])]) for r in rows)
-    if search_text_for_room(name)==name and any(
-            r[10]&65536 and states[tuple(r[1:6])]=="different" for r in rows):
-        raise DesktopError("search_result_conflict")
+    entries=tuple((tuple(row[1:6]),states[tuple(row[1:6])]) for row in rows)
+    counts=tuple(state for _,state in entries)
+    print("KAKAO_SEARCH_NAMES rows",len(entries),"exact",counts.count("exact"),
+          "different",counts.count("different"),"unknown",counts.count("unknown"),flush=True)
     return entries
 
 
-def _fresh_filtered_list(before,after):
+def _fresh_filtered_list(before,after,*,same_size=True):
     """No geometry-only or missing-name transition can prove a write."""
     if before is None or after is None:
         return False
@@ -115,7 +113,7 @@ def _fresh_filtered_list(before,after):
     # changed previews, or provider names becoming readable.
     if new.count("exact")!=1 or "unknown" in new:
         return False
-    return (len(new)<len(old) or
+    return ((same_size and len(new)<len(old)) or
             (bool(old) and "unknown" not in old and "exact" not in old)) and old!=new
 
 
@@ -151,6 +149,9 @@ class ActiveMain:
         except DesktopCommandError as exc:
             # Keep the public mode and exit status, never the argument or output.
             print("KAKAO_UIA_PANEL_FAILURE",mode,exc.kind,"exit",exc.returncode,flush=True)
+            if mode=="inspect_names_panel" and exc.kind=="exit" and exc.returncode==92:
+                self.guard()
+                raise DesktopError("navigation_uia_unavailable") from exc
             raise DesktopError("navigation_native_probe_failed") from exc
         try:
             data=parse(raw,include_names=names,include_panel=True)
@@ -216,9 +217,7 @@ class ActiveMain:
             self.repaint()
         raise DesktopError("navigation_uia_unavailable")
 
-    def snapshot(self, name=None):
-        mode="inspect_target_panel" if name is not None else "inspect_panel"
-        data=self._frame(mode,name if name is not None else "가")
+    def _bind_frame(self,data):
         data["_native_shell"]=self.shell
         data["_native_geometry"]=self.geometry
         data["_native_identity"]=self.identity
@@ -227,12 +226,17 @@ class ActiveMain:
             data["_native_search_caret"]=data.pop("search_caret")
         return data
 
+    def snapshot(self, name=None):
+        mode="inspect_target_panel" if name is not None else "inspect_panel"
+        return self._bind_frame(self._frame(mode,name if name is not None else "가"))
+
     def snapshot_names(self):
         """Private row Names remain local; header and list are from the SAME capture."""
         data=self._frame("inspect_names_panel","가",names=True)
         if data.get("name_scope")!="signed_in_main":
+            print("KAKAO_SEARCH_NAMES scope_unavailable",data.get("_native_view"),flush=True)
             raise DesktopError("navigation_uia_unavailable")
-        return data
+        return self._bind_frame(data)
 
     def tab_row(self, target, data):
         from app.uia import accessibility_navigation as nav
@@ -326,15 +330,20 @@ class ActiveMain:
         caret=nav._keyboard_search_edit(data)
         if len(choices)>1 or (choices and caret is not None and choices[0][1:6]!=caret[1:6]):
             raise DesktopError("search_field_ambiguous")
-        # Structural candidates can be read without point hit; actual
-        # input still needs exact native caret and owned edit below.
+        return data,self._structural_search_edit(data)
+
+    @staticmethod
+    def _structural_search_edit(data):
+        from app.uia import accessibility_navigation as nav
+        # Structural candidates can be read without a point hit. Native
+        # keyboard dispatch independently proves caret, ownership and focus.
         width,_,rail,_,search_top=nav._layout(data)
         structural=[r for r in data["rows"] if r[5]==50004 and r[7] and
                     rail<=r[1] and 58<=r[2]<=search_top and
                     12<=r[4]<=48 and r[3]>=min(width/8,120)]
         if len(structural)>1:
             raise DesktopError("search_field_ambiguous")
-        return data, structural[0] if structural else None
+        return structural[0] if structural else None
 
     def search_edit(self,name=None):
         observation=self.read(lambda:self._search_observation(name))
@@ -357,77 +366,140 @@ class ActiveMain:
             return "uia_value" if row[10]&16384 else "mismatch"
         return room._native_read_search_value(self.shell,data,row,name,self.authorize)
 
-    def _list_entries(self,data,row,name):
+    def _named_search(self,name):
+        """Read exact ListItem Names and the Edit geometry in one capture."""
         try:
-            named=self.snapshot_names()
+            data=self.snapshot_names()
         except DesktopError as exc:
             if str(exc)=="navigation_uia_unavailable":
                 return None
             raise
-        return _filtered_list_observation(data,named,name,row)
+        if data["_native_view"] is None:
+            print("KAKAO_SEARCH_NAMES chat_view_unavailable",flush=True)
+            return None
+        if data["_native_view"]!="chats":
+            raise DesktopError("chat_view_unverified")
+        row=self._structural_search_edit(data)
+        if row is None:
+            print("KAKAO_SEARCH_NAMES edit_structure_missing",flush=True)
+            return None
+        data=_without_literal_result_flags(data,name,search_text_for_room(name))
+        entries=_filtered_list_observation(data,name)
+        # Never forward private Names, previews or developer action receipts.
+        data={k:v for k,v in data.items() if k not in {"names","actionable","action_notes","list_names_read_only"}}
+        return data,row,entries
+
+    def existing_result(self,name,observed=None):
+        """One current exact result, independent of actual filter Value."""
+        if observed is None:
+            observed=self._named_search(name)
+        if observed is None:
+            return None
+        data,row,entries=observed
+        states=tuple(state for _,state in entries or ())
+        if states.count("exact")>1:
+            raise DesktopError("room_ambiguous")
+        if (self.identity is None or not 0<len(states)<=12 or
+                states.count("exact")!=1 or "unknown" in states):
+            return None
+        data["_query_list_proof"]=FilteredListProof(
+            self.shell,self.identity,self.geometry,name,search_text_for_room(name),
+            tuple(row[1:6]),entries,existing=True)
+        data["_open_result_names"]=dict(entries)
+        print("KAKAO_SEARCH_VERIFY existing_result_selected",len(entries),flush=True)
+        return data
 
     def _baseline(self,data,row,name):
         from app.handler.hybrid_room import candidate_result_rows
-        entries=self._list_entries(data,row,name)
+        named=self._named_search(name)
+        entries=named[2] if named is not None else None
         if entries is None:
-            # Before dispatch only, an exact active root can provide list
-            # structure even without Names. It can support a subsequent
-            # count contraction, never an unchanged-count Name transition.
+            # Read-only Name capability may be missing. An exact active root
+            # structural count can prove only a subsequent same-size contraction.
             keys=[tuple(r[1:6]) for r in candidate_result_rows(data)]
             if len(set(keys))==len(keys):
                 entries=tuple((key,"unknown") for key in keys)
+        print("KAKAO_SEARCH_NAMES baseline",len(entries) if entries is not None else -1,
+              "unknown",sum(state=="unknown" for _,state in entries or ()),flush=True)
         return self.geometry,entries
 
-    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None):
-        # New post-write receipt requires real list change at the same size;
-        # a later operation rechecks that exact receipt, never just a key ACK.
-        # Missing Value alone allows at most three observations; never retype.
+    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None,allow_existing_result=False):
+        """Verify one query, without repeating input or joining different list trees."""
         search_text=search_text_for_room(name)
-        if self.identity is None:
-            if (self.read(self.view) if recover else self.view())!="chats":
-                raise DesktopError("chat_view_unverified")
-        if list_proof is not None and (list_proof.shell!=self.shell or
-                list_proof.identity!=self.identity or list_proof.geometry!=self.geometry or
-                list_proof.name!=name or list_proof.search_text!=search_text):
-            raise DesktopError("search_client_changed")
+        if list_proof is not None:
+            # Final matching-window proof is bound to exact geometry and title.
+            self._check_identity(list_proof.identity)
+            if (list_proof.shell!=self.shell or list_proof.geometry!=self.geometry or
+                    list_proof.name!=name or list_proof.search_text!=search_text):
+                raise DesktopError("search_client_changed")
         missing=[True]
         def verify():
             missing[0]=True
-            observed=self._search_observation(search_text)
-            if observed is None or observed[1] is None:
-                return None
-            data,row=observed
-            data=_without_literal_result_flags(data,name,search_text)
+            # For a fresh-list or existing-list proof use ONE Name capture.
+            # Exact Value-only legacy receipts still have a narrow Edit probe.
+            if before is not None or list_proof is not None:
+                observed=self._named_search(name)
+                if observed is None:
+                    return None
+                data,row,entries=observed
+            else:
+                observed=self._search_observation(search_text)
+                if observed is None or observed[1] is None:
+                    return None
+                data,row=observed
+                data=_without_literal_result_flags(data,name,search_text)
+                entries=None
             existing=list_proof is not None and list_proof.existing
             result="unavailable" if existing else self._value(room,data,row,search_text)
-            print("KAKAO_SEARCH_VERIFY",("existing_result" if existing else result) if result in _GOOD|{"mismatch","blocked","unavailable"} else "unknown",
+            print("KAKAO_SEARCH_VERIFY",("existing_result" if existing else result)
+                  if result in _GOOD|{"mismatch","blocked","unavailable"} else "unknown",
                   "field_value","present" if row[10]&1024 else "empty" if row[10]&512 else "unavailable",flush=True)
-            if result in _GOOD:
-                return data
-            if result != "unavailable":
+            if result not in _GOOD|{"unavailable"}:
+                # Actual Open may independently select an exact current raw
+                # result even when the requested search Value was not proved.
+                # No caller gets this exception to the write-verification rule
+                # except explicit open_uia, and no new input success is claimed.
+                if allow_existing_result and result=="mismatch":
+                    selected=self.existing_result(name,(data,row,entries))
+                    if selected is not None:
+                        return selected
                 raise DesktopError("search_value_mismatch" if result=="mismatch" else "search_text_unverified")
-            if before is not None or list_proof is not None:
-                entries=self._list_entries(data,row,name)
-                if entries is not None:
-                    states=tuple(state for _,state in entries)
-                    missing[0]="unknown" in states
-                    if states.count("exact")>1:
-                        raise DesktopError("room_ambiguous")
-                if list_proof is not None:
-                    if (tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries):
-                        raise DesktopError("search_query_changed")
-                    proof=list_proof
-                elif self.geometry==before[0] and _fresh_filtered_list(before[1],entries):
-                    proof=FilteredListProof(self.shell,self.identity,self.geometry,name,search_text,
-                                            tuple(row[1:6]),entries)
-                else:
+            if list_proof is not None:
+                if tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries:
+                    raise DesktopError("search_query_changed")
+                proof=list_proof
+            elif before is not None and entries is not None:
+                states=tuple(state for _,state in entries)
+                missing[0]="unknown" in states
+                if states.count("exact")>1:
+                    raise DesktopError("room_ambiguous")
+                # Independent exact Edit Value remains sufficient for query
+                # proof, but only a unique full raw Name enables room selection.
+                # A count contraction cannot be explained by a viewport
+                # which is unchanged or actually grows. On a smaller viewport
+                # require known semantic different→exact, never geometry alone.
+                nonshrinking=(self.geometry[2]>=before[0][2] and self.geometry[3]>=before[0][3])
+                fresh=_fresh_filtered_list(before[1],entries,same_size=nonshrinking)
+                if not fresh:
+                    if allow_existing_result:
+                        selected=self.existing_result(name,(data,row,entries))
+                        if selected is not None:
+                            return selected
+                    if result in _GOOD:
+                        return data
+                    print("KAKAO_SEARCH_NAMES no_new_exact_filter",len(entries),flush=True)
                     return None
-                print("KAKAO_SEARCH_VERIFY existing_result_revalidated" if proof.existing else
-                      "KAKAO_SEARCH_VERIFY fresh_filtered_list",len(entries),flush=True)
-                data["_query_list_proof"]=proof
-                data["_open_result_names"]=dict(entries)
-                return data
-            return None
+                proof=FilteredListProof(self.shell,self.identity,self.geometry,name,search_text,
+                                        tuple(row[1:6]),entries)
+            else:
+                if result in _GOOD:
+                    return data
+                return None
+            print("KAKAO_SEARCH_VERIFY existing_result_revalidated" if proof.existing else
+                  "KAKAO_SEARCH_VERIFY fresh_filtered_list",len(entries),flush=True)
+            data["_query_list_proof"]=proof
+            data["_open_result_names"]=dict(entries)
+            return data
         if recover and list_proof is None:
             for attempt in range(3):
                 self.guard()
@@ -437,8 +509,6 @@ class ActiveMain:
                     return result
                 if attempt==2:
                     break
-                # A complete, currently unchanged list can be settling; wait
-                # on the same geometry so a resize never manufactures freshness.
                 if missing[0] and (before is None or attempt!=0):
                     if self.resizes>=2:
                         break
@@ -494,7 +564,8 @@ class ActiveMain:
             raise DesktopError("search_field_changed")
         final=self._value(room,data,confirmed,name)
         if final not in _GOOD:
-            entries=self._list_entries(data,confirmed,name) if final=="unavailable" and before else None
+            named=self._named_search(name) if final=="unavailable" and before else None
+            entries=named[2] if named is not None else None
             if not before or not _fresh_filtered_list(before[1],entries):
                 raise DesktopError("search_text_unverified")
         return self.query_input_attempted
@@ -509,18 +580,9 @@ class ActiveMain:
             # without manufacturing a new search operation. All visible
             # titles must be distinguishable; the final click rechecks
             # exactly this active window's rows. Never count it as new input.
-            entries=self._list_entries(data,row,name)
-            states=tuple(state for _,state in entries or ())
-            if states.count("exact")>1:
-                raise DesktopError("room_ambiguous")
-            if (self.identity is not None and 0<len(states)<=12 and
-                    states.count("exact")==1 and "unknown" not in states):
-                data["_query_list_proof"]=FilteredListProof(
-                    self.shell,self.identity,self.geometry,name,search_text,
-                    tuple(row[1:6]),entries,existing=True)
-                data["_open_result_names"]=dict(entries)
-                print("KAKAO_SEARCH_VERIFY existing_result_selected",len(entries),flush=True)
-                return data
+            selected=self.existing_result(name)
+            if selected is not None:
+                return selected
         # Current exact value is enough. Do not focus, type, redraw or copy.
         initial=self._value(room,data,row,search_text)
         if initial in _GOOD:
@@ -572,4 +634,5 @@ class ActiveMain:
             self.query_input_attempted=False
             raise DesktopError("search_text_unverified")
         time.sleep(.5)
-        return self.verify_query(room,name,before=before)
+        return self.verify_query(room,name,before=before,
+                                 **({"allow_existing_result":True} if allow_existing_result else {}))

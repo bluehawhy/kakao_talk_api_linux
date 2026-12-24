@@ -557,10 +557,22 @@ class HybridRoom:
             return data
         self._guard_shell(shell,data)
         authorize()
+        if native_only:
+            # ActiveMain's exact HWND/PID-bound Name capture contains both
+            # role/geometry and raw Names. Do not compare a second UIA tree
+            # or any screenshot to reconstruct the currently visible list.
+            from app.uia.automatic_navigation import ActiveMain
+            active=ActiveMain(shell,authorize,self.desktop)
+            active._check_identity(data.get("_native_identity"))
+            observed=active._named_search(name)
+            if observed is None or observed[2] is None:
+                return unavailable("native_names_unavailable")
+            current,_,entries=observed
+            self._guard_shell(shell,current)
+            return {**current,"_open_result_names":dict(entries)}
         try:
-            options={"allow_unpainted_read":True} if native_only else {}
             current=inspect(authorize,self.desktop,include_names=True,native_context=True,
-                            scope="main",native_timeout=8,**options)
+                            scope="main",native_timeout=8)
             self._guard_shell(shell,current)
             binding=current.get("context_binding",{})
             if (current.get("name_scope")!="signed_in_main" or binding.get("scope")!="main" or
@@ -897,9 +909,11 @@ class HybridRoom:
     def _native_read_search_value(self,shell,data,row,name,authorize):
         """Read a single proven focused Edit; the helper returns a fixed verdict."""
         caret=nav._keyboard_search_edit(data)
-        if (caret is None or caret[1:6]!=row[1:6] or not nav._header(data) or
-                not 58<=row[2]<=125 or not 12<=row[4]<=48):
+        if ((caret is not None and caret[1:6]!=row[1:6]) or not nav._header(data) or
+                row[5]!=50004 or not 58<=row[2]<=125 or not 12<=row[4]<=48):
             return "unavailable"
+        # Read-only native mode now independently checks one scoped Edit
+        # even if caret/hit is unavailable (unlike any actual input action).
         x,y,_,_=data["bounds"]
         l,t,r,b=_rect(row)
         rect=",".join(map(str,(x+l,y+t,x+r,y+b)))
@@ -912,7 +926,8 @@ class HybridRoom:
             authorize()
             # Old helper/COM capability absent is an unavailable provider,
             # not permission to use a different or unsafe field.
-            if exc.kind=="exit" and exc.returncode in {30,31}:
+            if exc.kind=="exit" and exc.returncode in {30,31,92}:
+                print("KAKAO_SEARCH_READ capability_unavailable",exc.returncode,flush=True)
                 return "unavailable"
             print("KAKAO_SEARCH_READ failed",exc.kind,
                   exc.returncode if type(exc.returncode) is int else 0,flush=True)
@@ -1743,26 +1758,28 @@ class HybridRoom:
                 _reject("hybrid_result_unverified")
             data={**data,"_uia_exact_result":tuple(row[1:6])}
             return self.select_open(shell,data,row,name,authorize=authorize)
-        # Unavailable provider evidence alone allows at most two verified
-        # alternate-size reads. A different explicit value, duplicate title,
-        # foreign window, or failed resize is an immediate stop.
+        # Exact Value-only query can still select a current exact result.
+        # One fresh same-capture Name list, no screenshot or tree geometry join.
+        from app.uia.automatic_navigation import ActiveMain
+        active=ActiveMain(shell,authorize,self.desktop)
+        active._check_identity(data.get("_native_identity"))
         for attempt in range(3):
-            self._guard_shell(shell,data)
-            data=self._read_open_result_names(shell,data,name,authorize,native_only=True)
-            row=_uia_result_choice(data)
-            if row is not None:
-                data={**data,"_uia_exact_result":tuple(row[1:6])}
-                return self.select_open(shell,data,row,name,authorize=authorize)
-            if attempt==2:
+            self._guard_shell(active.shell)
+            observed=active._named_search(name)
+            selected=active.existing_result(name,observed) if observed is not None else None
+            if selected is not None:
+                row=_uia_result_choice(selected)
+                if row is None:
+                    _reject("hybrid_result_unverified")
+                selected={**selected,"_uia_exact_result":tuple(row[1:6])}
+                return self.select_open(active.shell,selected,row,name,authorize=authorize)
+            entries=observed[2] if observed is not None else None
+            if entries is not None and entries and all(state!="unknown" for _,state in entries):
+                _reject("hybrid_result_unverified")
+            if attempt==2 or active.resizes>=2:
                 break
-            expected=window_maximize.Window(shell.id,shell.pid,shell.process_start,shell.title)
-            if not window_maximize.alternate_verified_mode(authorize,expected):
-                _reject("hybrid_window_geometry_changed")
-            fresh=shell_identity(shell.id,focused=True)
-            if not self._same_client(shell,fresh) or (fresh.width,fresh.height)==(shell.width,shell.height):
-                _reject("hybrid_window_unverified")
-            shell=fresh
-            data=self.verify_search_uia(shell,name,authorize=authorize,recover=False)
+            active.resizes+=1
+            active.repaint()
         _reject("hybrid_result_unverified")
 
     def _uia_result_action_guard(self,shell,data,row,authorize,name):

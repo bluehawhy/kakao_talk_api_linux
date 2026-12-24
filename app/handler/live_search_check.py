@@ -1385,9 +1385,13 @@ class LiveSearchCheck:
         data=active.snapshot_names()
         if data["_native_view"]!="chats":
             raise LiveSearchError("chat_view_unconfirmed")
-        named_rows=candidate_result_rows(data)
-        rows=sorted(candidate_result_rows(frame) if proof is not None else named_rows,key=lambda r:(r[2],r[1]))
-        states=result_name_states(rows,named_rows,data["names"],query)
+        # A value-only proof still binds the current Edit, not an earlier
+        # list geometry. Result Names and structural rows must come from the
+        # same active HWND capture, so a late redraw cannot splice snapshots.
+        if proof is not None and not any(r[5]==50004 and tuple(r[1:6])==proof.edit for r in data["rows"]):
+            raise LiveSearchError("search_query_changed")
+        rows=sorted(candidate_result_rows(data),key=lambda r:(r[2],r[1]))
+        states=result_name_states(rows,rows,data["names"],query)
         if states is None:
             raise LiveSearchError("results_unconfirmed")
         result=[states[tuple(row[1:6])] for row in rows]

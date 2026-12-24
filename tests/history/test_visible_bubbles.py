@@ -114,16 +114,90 @@ class SnapshotTests(TestCase):
         with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
              patch.object(service,"current_focus",return_value=focus), \
              patch.object(service,"_capture_once",return_value=partial) as read, \
-             patch.object(service,"_owned_geometry",side_effect=[(None,normal),(None,large)]), \
+             patch.object(service,"_owned_geometry",side_effect=[(normal,normal),(large,large),(normal,normal)]), \
+             patch.object(service,"_geometry",side_effect=lambda shell:shell), \
              patch.object(service.window_maximize,"display_mode",side_effect=receipts) as mode, \
              patch.object(service.time,"sleep"):
             self.assertEqual(service.capture(hybrid,TITLE,auth),partial)
         self.assertEqual(read.call_count,3)
+        self.assertEqual([c.kwargs["binding"][1] for c in read.call_args_list],[normal,large,normal])
         self.assertEqual(mode.call_count,4)
         self.assertEqual([c.args[1] for c in mode.call_args_list if len(c.args)==2],["maximize","restore"])
         self.assertTrue(all(c.kwargs["expected"].xid==17 for c in mode.call_args_list))
         hybrid.desktop.scroll.assert_not_called()
         hybrid.desktop.press.assert_not_called()
+
+    def test_own_verified_resize_rebinds_actual_crop_when_provider_omits_values(self):
+        # Same room survives a normal/full/normal transition. Different native
+        # decoration sizes are not reused as X11 client/visible bubble geometry.
+        hybrid=Mock();focus=Focus(17,17,TITLE,51,"start");auth=Mock()
+        normal=(10,20,853,600);large=(10,20,1280,800)
+        active=[normal]
+        hybrid.desktop.window_geometry.side_effect=lambda xid:{"width":active[0][2],"height":active[0][3]}
+        hybrid.desktop.capture_foreground_png.side_effect=lambda **kw:self.make(*active[0][2:])
+        def mode(authorize,action=None,*,expected):
+            self.assertEqual(expected.xid,focus.window)
+            before=list(active[0][2:])
+            if action is None:
+                return {"state":"observed","mode":"normal" if active[0]==normal else "maximized",
+                        "geometry":{"after":before}}
+            active[0]=large if action=="maximize" else normal
+            return {"state":"changed","mode":"maximized" if action=="maximize" else "normal",
+                    "geometry":{"before":before,"after":list(active[0][2:])}}
+        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"current_focus",return_value=focus), \
+             patch.object(service,"_geometry",side_effect=lambda shell:active[0]), \
+             patch.object(service,"_scoped_edit_text",return_value=({},set())), \
+             patch.object(service,"_native_text",return_value=({},set(),"no_scoped_text")) as native, \
+             patch.object(service.window_maximize,"display_mode",side_effect=mode), \
+             patch.object(service,"_ocr_text") as ocr,patch.object(service.time,"sleep"):
+            out=service.capture(hybrid,TITLE,auth)
+        self.assertEqual(out["state"],"partial")
+        self.assertEqual(out["surface"],"detected_shapes")
+        self.assertTrue(out["items"])
+        self.assertTrue(all(row["status"]=="provider_unavailable" and row["text"] is None and row["source"] is None
+                            for row in out["items"]))
+        self.assertEqual([call.args[1] for call in native.call_args_list],
+                         [(10,20,863,620),(10,20,1290,820),(10,20,863,620)])
+        self.assertEqual(native.call_count,3)
+        ocr.assert_not_called()
+        self.assertTrue(all(call.kwargs=={"expected_window_id":17}
+                            for call in hybrid.desktop.capture_foreground_png.call_args_list))
+
+    def test_resize_receipt_must_match_fresh_same_room_geometry(self):
+        focus=Focus(17,17,TITLE,51,"start");partial={"state":"partial","items":[{"status":"provider_unavailable"}]}
+        normal=(10,20,853,600);different=(0,0,1200,700)
+        receipts=[{"state":"observed","mode":"normal","geometry":{"after":[853,600]}},
+                  {"state":"changed","mode":"maximized","geometry":{"before":[853,600],"after":[1280,800]}}]
+        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"current_focus",return_value=focus), \
+             patch.object(service,"_capture_once",return_value=partial) as read, \
+             patch.object(service,"_owned_geometry",side_effect=[(normal,normal),(different,different)]), \
+             patch.object(service,"_geometry",side_effect=lambda shell:shell), \
+             patch.object(service.window_maximize,"display_mode",side_effect=receipts),patch.object(service.time,"sleep"):
+            with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
+                service.capture(Mock(),TITLE,Mock())
+        read.assert_called_once()
+
+    def test_read_only_edit_values_can_survive_unrelated_header_repaint(self):
+        focus=Focus(17,17,TITLE,51,"start")
+        geo=(0,0,1280,800)
+        # Actual aligned X11 client; native Win32 window can have an outer
+        # decoration margin. Values still need exact visible box containment.
+        snapshot={"_native_room_focus":focus,"context_binding":{"x11_window":17},
+                  "window_identity":{"x11":{"rect":list(geo)},"win32":{"rect":[0,0,1288,834]}},
+                  "bounds":list(geo),"rows":[[1,20,100,25,18,50004,0,0,0,0,0]],
+                  "room_frame_stable":False,
+                  "room_bubble_reads":[{"id":1,"name":"","value":"합성","text":None}]}
+        box=service.chat_ocr.Bubble("left",(15,18,55,42))
+        with patch.object(service.accessibility_overlay,"inspect",return_value=snapshot) as inspect:
+            read,conflicts=service._scoped_edit_text(Mock(),focus,Mock(),geo,(0,80),[box],service.time.monotonic()+5)
+        self.assertEqual((read,conflicts),({0:("uia","합성")},set()))
+        self.assertTrue(inspect.call_args.kwargs["allow_unpainted_read"])
+        # No matching active-room client geometry: do not adopt the values.
+        with patch.object(service.accessibility_overlay,"inspect",return_value=snapshot):
+            with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
+                service._scoped_edit_text(Mock(),focus,Mock(),(0,0,853,600),(0,80),[box],service.time.monotonic()+5)
 
     def test_native_schema_accepts_only_scoped_matches_with_no_duplicate_rows(self):
         valid={"rows":[[1,"msaa","테스트"]],"ambiguous":[0]}

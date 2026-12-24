@@ -9,6 +9,7 @@
 #include <oleauto.h>
 #include <oleacc.h>
 #include <bcrypt.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdint>
@@ -887,6 +888,70 @@ static bool scoped_diagnostic_name_member(const Client &c,IUIAutomationElement *
     return c.guard();
 }
 
+// Project only fixed public labels and list roles from this exact root.
+// This is read evidence, not permission to click, type, focus or select.
+static int scoped_panel_kind(const Client &c,IUIAutomationElement *e,const RECT &r,CONTROLTYPEID type) {
+    const LONG width=c.bounds.right-c.bounds.left;
+    const LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
+    const bool list=type==UIA_ListControlTypeId || type==UIA_DataGridControlTypeId;
+    const bool header=(type==UIA_TabItemControlTypeId || type==UIA_TextControlTypeId ||
+        type==UIA_HeaderControlTypeId || type==UIA_HeaderItemControlTypeId) &&
+        x>=0 && y>=0 && x<width*3/5 && y<70 && h>=8 && h<=48;
+    const bool rail=diagnostic_rail(x,y,w,h,width,type);
+    if(!(rail || (x>=chat_rail(width) && (list || header))) ||
+       !scoped_diagnostic_name_member(c,e,r)) return 0;
+    if(!rail && !header) return list?3:0;
+    auto name=diagnostic_name(e,public_main_name);
+    return friends_name(name.text.get())?(rail?4:1):
+           chat_name(name.text.get())?(rail?5:2):0;
+}
+
+struct MainNameScope {
+    int kind=0,headers=0,lists=0;
+    RECT header{};
+    std::vector<RECT> matching_lists;
+    bool verified() const { return headers==1 && kind && !matching_lists.empty(); }
+};
+
+static MainNameScope semantic_main_name_scope(const Client &c,IUIAutomationElementArray *all) {
+    MainNameScope scope;
+    const LONG width=c.bounds.right-c.bounds.left;
+    std::vector<RECT> lists;
+    // Exactly the same controls as the Name/role/row snapshot. Do not
+    // inspect rail selection, UIA hit equality, focus or private row Names.
+    if(!c.expected_xid || !c.guard() || count(all)<0) return scope;
+    for(int i=0;i<count(all);++i) {
+        auto item=at(all,i); RECT r{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentBoundingRectangle(&r)) ||
+           FAILED(item->get_CurrentControlType(&role))) continue;
+        const int kind=scoped_panel_kind(c,item.get(),r,role);
+        if(kind==1 || kind==2) {
+            ++scope.headers; scope.kind=kind; scope.header=r;
+        } else if(kind==3 && r.left<c.bounds.left+width/2 &&
+                  r.right-r.left>=width/3 && r.bottom-r.top>=14) {
+            // A short result pane can collapse to a single visible 14px
+            // row. It remains a List and still has to fit its heading.
+            lists.push_back(r);
+        }
+    }
+    scope.lists=int(lists.size());
+    if(scope.headers!=1 || !c.guard()) return scope;
+    for(const RECT &r:lists)
+        if(r.left<=scope.header.left+16 && r.right>scope.header.left &&
+           r.top>=scope.header.bottom && r.top<=scope.header.bottom+120)
+            scope.matching_lists.push_back(r);
+    return scope;
+}
+
+static bool same_semantic_main_scope(const MainNameScope &first,const MainNameScope &second) {
+    if(!first.verified() || !second.verified() || first.kind!=second.kind ||
+       !EqualRect(&first.header,&second.header) ||
+       first.matching_lists.size()!=second.matching_lists.size()) return false;
+    for(size_t i=0;i<first.matching_lists.size();++i)
+        if(!EqualRect(&first.matching_lists[i],&second.matching_lists[i])) return false;
+    return true;
+}
+
 // Independent of diagnostic_lists(), which deliberately keeps its Win32
 // point ownership and is still used by diagnostic_target (actual actions).
 static std::vector<RECT> scoped_diagnostic_name_lists(const Client &c,IUIAutomationElementArray *all) {
@@ -914,6 +979,21 @@ static bool diagnostic_list_row(const Client &c,const RECT &r,CONTROLTYPEID type
         if(r.left>=list.left && r.top>=list.top && r.right<=list.right && r.bottom<=list.bottom) ++containing;
     }
     return containing==1;
+}
+
+// Overlapping/nested provider lists can contain the same root-descendant
+// item (especially one filtered result). Containment scopes a read only;
+// the action predicate above still demands exactly one containing list.
+static bool scoped_diagnostic_name_row(const Client &c,const RECT &r,CONTROLTYPEID type,
+                                       const std::vector<RECT> &lists) {
+    if(type!=UIA_ListItemControlTypeId && type!=UIA_DataItemControlTypeId) return false;
+    const LONG width=c.bounds.right-c.bounds.left;
+    if(r.left<c.bounds.left+chat_rail(width) || r.top<c.bounds.top+110 ||
+       r.right-r.left<width/3 || r.bottom-r.top<14 || r.bottom-r.top>110) return false;
+    for(const RECT &list:lists)
+        if(r.left>=list.left && r.top>=list.top && r.right<=list.right && r.bottom<=list.bottom)
+            return true;
+    return false;
 }
 
 static Ptr<IUIAutomationElement> named_zone(const Client &c,const wchar_t *,int zone,
@@ -2124,17 +2204,34 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
     int rows[256][11]={}, emitted=0;
     int evidence[256][7]={}, evidence_count=0;
+    // The panel Name mode is exclusively read-only. Public diagnostics
+    // retain the old action gate, but their Name read can use independent
+    // same-root semantic heading/list proof when hit/selection is absent.
     const char *chat_proof=nullptr;
-    const bool signed_in=include_names && !room &&
+    const bool action_signed_in=include_names && !room && !panel &&
         (named_signed_in_rail(c,controls.get()) || chat_view(c,&chat_proof));
+    const MainNameScope semantic_scope=include_names && !room?
+        semantic_main_name_scope(c,controls.get()):MainNameScope{};
+    const bool signed_in=semantic_scope.verified() || action_signed_in;
+    int scoped_rows=0,blocked_rows=0,readable_rows=0;
     std::vector<DiagnosticName> names;
     RoomBubbleDiagnostics bubbles;
     if(include_bubbles) bubbles.boundary=room_bubble_boundary(c,controls.get());
     std::vector<std::array<int,4>> room_edit_meta;
     std::vector<RoomEditHit> room_edit_hits;
     std::vector<DiagnosticTarget> choices;
-    const auto lists=signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
-    const auto name_lists=signed_in?scoped_diagnostic_name_lists(c,controls.get()):std::vector<RECT>{};
+    const auto lists=action_signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
+    const auto scoped_lists=signed_in?scoped_diagnostic_name_lists(c,controls.get()):std::vector<RECT>{};
+    std::vector<RECT> name_lists;
+    for(const RECT &list:scoped_lists) {
+        bool matched=action_signed_in;
+        // Under semantic-only scope, read only lists proved beneath the
+        // public content heading (or their actually contained sublists).
+        for(const RECT &pane:semantic_scope.matching_lists)
+            if(list.left>=pane.left && list.top>=pane.top &&
+               list.right<=pane.right && list.bottom<=pane.bottom) { matched=true; break; }
+        if(matched) name_lists.push_back(list);
+    }
     std::vector<int> names_read_only;
     // One foreground ElementFromHandle tree. Only fixed public header labels
     // and list node IDs are projected; no row text, pixels or selection state.
@@ -2149,21 +2246,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         BOOL off=TRUE;
         e->get_CurrentIsOffscreen(&off);
         if(panel) {
-            const bool list=(type==UIA_ListControlTypeId || type==UIA_DataGridControlTypeId);
-            const bool header=(type==UIA_TabItemControlTypeId || type==UIA_TextControlTypeId ||
-                type==UIA_HeaderControlTypeId || type==UIA_HeaderItemControlTypeId) &&
-                x<width*3/5 && y<70 && h>=8 && h<=48;
-            const bool rail=diagnostic_rail(x,y,w,h,width,type);
-            int kind=0;
-            if((rail || (x>=chat_rail(width) && (list || header))) &&
-               scoped_diagnostic_name_member(c,e.get(),r)) {
-                if(rail || header) {
-                    auto name=diagnostic_name(e.get(),public_main_name);
-                    kind=friends_name(name.text.get())?(rail?4:1):
-                         chat_name(name.text.get())?(rail?5:2):0;
-                } else kind=3;
-                if(kind) panel_nodes.emplace_back(i+1,kind);
-            }
+            const int kind=scoped_panel_kind(c,e.get(),r,type);
+            if(kind) panel_nodes.emplace_back(i+1,kind);
             if(panel_only) {
                 // The view-only probe never samples an Edit value, any row
                 // Name, point hit, or selection pattern. It grants no actions.
@@ -2392,9 +2476,10 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                     // Read from the actual root-descendant node, not an
                     // element fetched at its screen coordinates. List geometry
                     // only bounds the display scope; it never approves a click.
-                    const bool name_scope=diagnostic_list_row(c,r,type,name_lists) &&
+                    const bool name_scope=scoped_diagnostic_name_row(c,r,type,name_lists) &&
                         scoped_diagnostic_name_member(c,e.get(),r);
                     if(name_scope) {
+                        ++scoped_rows;
                         name=diagnostic_name(e.get(),diagnostic_list_name);
                         // Recheck the same node's role, rect and window after
                         // provider calls. No Name leaves an inconsistent frame.
@@ -2406,18 +2491,26 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                         } else {
                             // Action eligibility is INDEPENDENT and retains
                             // every original exact hit, owner and list guard.
-                            if(list_row && name.text && exact_diagnostic_hit(c,e.get(),r))
+                            if(action_signed_in && list_row && name.text && exact_diagnostic_hit(c,e.get(),r))
                                 action=diagnostic_target(c,e.get(),r,type,true,name.text.get());
                             if(action==NoTarget) names_read_only.push_back(i+1);
                         }
-                    } else name.state="blocked_scope";
+                        if(name.text) ++readable_rows;
+                        else ++blocked_rows;
+                    } else { name.state="blocked_scope"; ++blocked_rows; }
                 } else if(diagnostic_public_slot(x,y,w,h,width,type) ||
                           (type==UIA_EditControlTypeId && y>=58 && y<=125)) {
                     if(explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=1 &&
                        diagnostic_public_hit(c,e.get(),r)) {
                         if(diagnostic_public_slot(x,y,w,h,width,type))
                             name=diagnostic_name(e.get(),public_main_name);
-                        action=diagnostic_target(c,e.get(),r,type,false,name.text.get());
+                        if(action_signed_in)
+                            action=diagnostic_target(c,e.get(),r,type,false,name.text.get());
+                    } else if(!action_signed_in && diagnostic_public_slot(x,y,w,h,width,type) &&
+                              scoped_diagnostic_name_member(c,e.get(),r)) {
+                        // Public labels only; no action candidate from scoped
+                        // root membership without the old action eligibility.
+                        name=diagnostic_name(e.get(),public_main_name);
                     } else name.state="owner_unverified";
                 }
             }
@@ -2438,6 +2531,15 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             ++emitted;
             ++n;
         }
+    }
+    if(include_names && !room) {
+        const bool stable=!semantic_scope.verified() ||
+            same_semantic_main_scope(semantic_scope,semantic_main_name_scope(c,controls.get()));
+        std::fprintf(stderr,"KAKAO_NAME_SCOPE headers=%d lists=%d matched=%zu readable=%d blocked=%d scoped=%d semantic=%d legacy_action=%d stable=%d\n",
+                     semantic_scope.headers,semantic_scope.lists,semantic_scope.matching_lists.size(),
+                     readable_rows,blocked_rows,scoped_rows,int(semantic_scope.verified()),
+                     int(action_signed_in),int(stable));
+        if(!stable) return 92;
     }
     if(!c.guard()) return 32;
     std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,",
@@ -3770,76 +3872,120 @@ static int set_verified_search_value(const Client &c,IUIAutomationElement *edit,
     return 0;
 }
 
-// Compare only the unique focused search Edit. Return fixed verdicts,
-// never the requested query, provider value, class name or window IDs.
+// Compare only the unique search Edit in the exact active Chats root.
+// These are read-only values, not key permission. A lost caret/hit after
+// dispatch or resize may remove Win32/MSAA evidence but does not invalidate
+// an independently scoped UIA Value. Never return the private value itself.
 static int read_search_value(const Client &c,const wchar_t *query,const wchar_t *encoded) {
     RECT rect{}; wchar_t extra=0;
     if(!valid_search_query(query) || !encoded || wcslen(encoded)>63 ||
        swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4)
         return 91;
-    const LONG width=c.bounds.right-c.bounds.left, y=rect.top-c.bounds.top;
-    if(rect.left<c.bounds.left+chat_rail(width) || rect.right>c.bounds.right ||
-       rect.bottom>c.bounds.bottom || y<58 || y>125 || rect.bottom-rect.top<12 ||
-       rect.bottom-rect.top>48 || rect.right-rect.left<(width/8<120?width/8:120)) return 91;
-    HWND focus=composer_gui_focus(c);
-    if(!c.guard() || !win32_owned_search_hit(c,focus,rect)) return 92;
+    const LONG width=c.bounds.right-c.bounds.left;
+    const auto slot=[&](const RECT &r) {
+        const LONG y=r.top-c.bounds.top;
+        return r.left>=c.bounds.left+chat_rail(width) && r.right<=c.bounds.right &&
+               r.bottom<=c.bounds.bottom && y>=58 && y<=125 && r.bottom-r.top>=12 &&
+               r.bottom-r.top<=48 && r.right-r.left>=(width/8<120?width/8:120);
+    };
+    if(!slot(rect)) return 91;
+    if(!c.expected_xid || !c.guard()) return 32;
+    const auto unavailable=[&](const char *reason) {
+        if(!c.guard()) return 32;
+        std::fprintf(stderr,"KAKAO_SEARCH_READ_SCOPE %s\n",reason);
+        puts("search_value_read unavailable");
+        return 0;
+    };
     auto tree=all_controls(c);
+    if(count(tree.get())<0) return unavailable("tree_unavailable");
+    const auto scope=semantic_main_name_scope(c,tree.get());
+    if(scope.verified() && scope.kind!=2) return 95;
+    if(!scope.verified()) return unavailable("chat_scope_unavailable");
     Ptr<IUIAutomationElement> edit;
+    int candidates=0;
     for(int i=0;i<count(tree.get());++i) {
         auto item=at(tree.get(),i);
         RECT bounds{}; CONTROLTYPEID role=0;
         if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
-           FAILED(item->get_CurrentBoundingRectangle(&bounds)) || !EqualRect(&bounds,&rect)) continue;
-        if(edit) return 94;
-        edit=std::move(item);
+           FAILED(item->get_CurrentBoundingRectangle(&bounds)) || !slot(bounds)) continue;
+        ++candidates;
+        if(EqualRect(&bounds,&rect)) edit=std::move(item);
     }
-    if(!edit || composer_hit(c,edit.get(),rect) || !writable_composer(edit.get())) return 95;
+    if(candidates>1) return 94;
+    if(!edit) return unavailable("search_edit_unavailable");
+    const int password=explicit_bool(edit.get(),UIA_IsPasswordPropertyId);
+    if(password==1) return 95;
+    if(password!=0) return unavailable("password_state_unavailable");
+    if(explicit_bool(edit.get(),UIA_IsOffscreenPropertyId)==1) return unavailable("edit_offscreen");
+    // Read permission is not write permission; UIA ValueIsReadOnly and
+    // keyboard enabled/focusability need not be available or writable.
+    if(!scoped_diagnostic_name_member(c,edit.get(),rect)) return 95;
     UIA_HWND concrete=nullptr;
+    HWND native_edit=nullptr;
     if(SUCCEEDED(edit->get_CurrentNativeWindowHandle(&concrete)) && concrete) {
-        HWND target=reinterpret_cast<HWND>(concrete);
-        if(!room_owns_hwnd(c,target) || (target!=focus && !IsChild(target,focus))) return 95;
+        native_edit=reinterpret_cast<HWND>(concrete);
+        if(!room_owns_hwnd(c,native_edit)) return 95;
     }
-    if(explicit_bool(edit.get(),UIA_IsPasswordPropertyId)!=0) return 95;
+    const auto same_scoped_edit=[&] {
+        RECT fresh{}; CONTROLTYPEID role=0;
+        return c.guard() && SUCCEEDED(edit->get_CurrentBoundingRectangle(&fresh)) &&
+            EqualRect(&fresh,&rect) && SUCCEEDED(edit->get_CurrentControlType(&role)) &&
+            role==UIA_EditControlTypeId && explicit_bool(edit.get(),UIA_IsPasswordPropertyId)==0 &&
+            scoped_diagnostic_name_member(c,edit.get(),rect);
+    };
+    if(!same_scoped_edit()) return unavailable("edit_changed");
 
     unsigned matched=0,mismatched=0;
     const auto witness=[&](BSTR value,unsigned channel) {
         if(value) (same(value,query)?matched:mismatched)|=channel;
     };
     const auto ui=accessible_value(edit.get());
+    if(!same_scoped_edit()) return unavailable("edit_changed");
     witness(ui.get(),1);
-    // Native hit+role+accLocation remain independent of the provider Value.
+    // MSAA's own native hit + role + location checks remain intact. A
+    // concealed/unfocused Edit simply has fewer independent observations.
     const auto msaa=msaa_read_at(c,rect,false);
     witness(msaa.get(),2);
-    // A point lookup can land on the Qt wrapper. The separately verified
-    // MSAA focus child may expose the value for the exact same edit.
-    BSTR msaa_focused=nullptr;
-    if(win32_owned_search_hit(c,focus,rect)) {
+    const HWND focus=composer_gui_focus(c);
+    bool owned_focus=win32_owned_search_hit(c,focus,rect);
+    if(owned_focus && native_edit && native_edit!=focus && !IsChild(native_edit,focus)) owned_focus=false;
+    if(owned_focus) {
+        BSTR msaa_focused=nullptr;
         focused_by_msaa(c,focus,rect,&msaa_focused);
         const String focused_value(msaa_focused);
-        witness(focused_value.get(),2);
+        if(win32_owned_search_hit(c,focus,rect)) witness(focused_value.get(),2);
     }
 
-    // WM_GETTEXT can return the wrong title for an arbitrary Qt/native
-    // wrapper. Use it on the exact, focused, real Unicode Edit child only.
-    wchar_t cls[24]{};
-    RECT win_rect{};
-    const LONG_PTR style=GetWindowLongPtrW(focus,GWL_STYLE);
-    if(focus!=c.hwnd && IsWindowUnicode(focus) && GetClassNameW(focus,cls,ARRAYSIZE(cls)) &&
-       !_wcsicmp(cls,L"Edit") && (style&WS_CHILD) && !(style&(WS_DISABLED|ES_PASSWORD|ES_MULTILINE)) &&
-       GetWindowRect(focus,&win_rect) && EqualRect(&win_rect,&rect) && win32_owned_search_hit(c,focus,rect)) {
+    // WM_GETTEXT on arbitrary Qt/root wrappers would read the wrong field.
+    // Only a real owned Unicode Edit at this exact rect can corroborate.
+    const HWND handle=native_edit?native_edit:(owned_focus?focus:nullptr);
+    auto exact_win32_edit=[&] {
+        if(!handle || handle==c.hwnd || !room_owns_hwnd(c,handle) ||
+           !IsWindowUnicode(handle) || !IsWindowVisible(handle) || !IsWindowEnabled(handle) ||
+           (!native_edit && !win32_owned_search_hit(c,focus,rect))) return false;
+        wchar_t cls[24]{}; RECT win_rect{};
+        const LONG_PTR style=GetWindowLongPtrW(handle,GWL_STYLE);
+        return GetClassNameW(handle,cls,ARRAYSIZE(cls)) && !_wcsicmp(cls,L"Edit") &&
+               (style&WS_CHILD) && !(style&(WS_DISABLED|ES_PASSWORD|ES_MULTILINE)) &&
+               GetWindowRect(handle,&win_rect) && EqualRect(&win_rect,&rect) && c.guard();
+    };
+    if(exact_win32_edit()) {
         const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
         DWORD_PTR length=0,copied=0;
         wchar_t text[241]{};
-        if(SendMessageTimeoutW(focus,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+        if(SendMessageTimeoutW(handle,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
            length<ARRAYSIZE(text) &&
-           SendMessageTimeoutW(focus,WM_GETTEXT,ARRAYSIZE(text),reinterpret_cast<LPARAM>(text),flags,150,&copied) &&
-           copied==length && copied==wcslen(text)) {
+           SendMessageTimeoutW(handle,WM_GETTEXT,ARRAYSIZE(text),reinterpret_cast<LPARAM>(text),flags,150,&copied) &&
+           copied==length && copied==wcslen(text) && exact_win32_edit()) {
             if(!wcscmp(text,query)) matched|=4;
             else mismatched|=4;
         }
         SecureZeroMemory(text,sizeof(text));
     }
-    if(!c.guard() || !win32_owned_search_hit(c,focus,rect) || composer_hit(c,edit.get(),rect)) return 92;
+    if(!c.guard()) return 32;
+    if(!same_scoped_edit() || !same_semantic_main_scope(scope,semantic_main_name_scope(c,tree.get())))
+        return unavailable("scope_changed");
+    std::fprintf(stderr,"KAKAO_SEARCH_READ_SCOPE matched=%u mismatched=%u focused=%d\n",matched,mismatched,int(owned_focus));
     if(matched && mismatched) puts("search_value_read conflict");
     else if(mismatched) puts("search_value_read mismatch");
     else if(matched) puts((matched&1)?"search_value_read uia":(matched&2)?"search_value_read msaa":"search_value_read win32");
@@ -4520,8 +4666,9 @@ static int probe_history_bottom(const Client &c,const wchar_t *encoded) {
 
 // Private, scoped visible bubble reads. The caller supplies the visually
 // segmented boxes; native text is never fetched until role, geometry and
-// current room ownership have been checked. No document-range, ValuePattern,
-// broad MSAA subtree or UI input is used here.
+// current room ownership have been checked. No broad MSAA subtree or UI
+// input is used. A positively read-only Edit may supply its Name, Value,
+// or bounded visible Text (never the whole document range).
 static bool bubble_contains(const RECT &outer,const RECT &inner) {
     return inner.left>=outer.left && inner.top>=outer.top &&
            inner.right<=outer.right && inner.bottom<=outer.bottom &&
@@ -4548,19 +4695,39 @@ static bool bubble_parse_rect(const wchar_t *&p,RECT &r) {
     }
     return r.right>r.left && r.bottom>r.top;
 }
+
+// X11 captures the visible rectangle; Wine can report the same maximized
+// window with an extra non-client border (observed 1280x800 vs 1288x834).
+// Match the exact foreground XID/HWND first, then intersect the two measured
+// rectangles just as align_snapshot does. Never rescale any bubble points.
+static bool visible_room_geometry(const Client &c,const RECT &supplied,RECT &visible) {
+    if(!c.expected_xid || !c.guard() || IsRectEmpty(&supplied)) return false;
+    const auto difference=[](const RECT &a,const RECT &b) {
+        return std::max({labs(a.left-b.left),labs(a.top-b.top),
+                         labs(a.right-b.right),labs(a.bottom-b.bottom)});
+    };
+    const LONG delta=difference(c.bounds,supplied);
+    if(delta>48) {
+        RECT client{}; POINT origin{};
+        if(delta>96 || !GetClientRect(c.hwnd,&client) || !ClientToScreen(c.hwnd,&origin)) return false;
+        OffsetRect(&client,origin.x,origin.y);
+        if(difference(client,supplied)>16) return false;
+    }
+    return IntersectRect(&visible,&supplied,&c.bounds) && c.guard();
+}
 static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
     if(!encoded || !c.guard() || !_wcsicmp(c.title,L"KakaoTalk") ||
        !wcscmp(c.title,L"카카오톡") || wcslen(encoded)>1024) return 30;
     const wchar_t *p=encoded;
-    RECT supplied{};
-    if(!bubble_parse_rect(p,supplied) || !EqualRect(&supplied,&c.bounds)) return 32;
+    RECT supplied{},visible{};
+    if(!bubble_parse_rect(p,supplied) || !visible_room_geometry(c,supplied,visible)) return 32;
     std::vector<RECT> boxes;
     const LONG w=supplied.right-supplied.left,h=supplied.bottom-supplied.top;
     if(w<120 || h<180) return 30;
     while(*p) {
         RECT box{};
         if(*p++!=L';' || boxes.size()>=24 || !bubble_parse_rect(p,box) ||
-           !bubble_contains(supplied,box) || box.top<supplied.top+64 ||
+           !bubble_contains(visible,box) || box.top<supplied.top+64 ||
            box.bottom>supplied.bottom-24 || box.right-box.left<8 ||
            box.bottom-box.top<8) return 30;
         for(const RECT &previous:boxes)
@@ -4576,17 +4743,20 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
     auto controls=all_controls(c);
     const int n=count(controls.get());
     if(n<=0 || n>256) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
-    // Confirm a singular composer boundary before reading a Text node. The
-    // caller's visual geometry alone cannot make an editor or toolbar a bubble.
+    // Confirm a singular composer boundary before reading a message node. Its
+    // role and rectangle are read-only evidence from this exact root; Wine's
+    // windowless nodes need not expose point identity or a native handle.
     LONG composer_top=0;
     for(int i=0;i<n;++i) {
         auto e=at(controls.get(),i);
         CONTROLTYPEID role=0; RECT r{};
         if(!e || FAILED(e->get_CurrentControlType(&role))) continue;
         if(role!=UIA_EditControlTypeId || FAILED(e->get_CurrentBoundingRectangle(&r)) ||
-           !bubble_contains(supplied,r) || r.top<supplied.top+h/2 ||
+           !bubble_contains(c.bounds,r) || r.top<supplied.top+h*65/100 ||
            r.right-r.left<w/3 || r.bottom-r.top<16) continue;
-        if(!c.owns(e.get()) || explicit_bool(e.get(),UIA_IsOffscreenPropertyId)==1) continue;
+        if(!scoped_diagnostic_name_member(c,e.get(),r) ||
+           explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=0 ||
+           explicit_bool(e.get(),UIA_ValueIsReadOnlyPropertyId)==1) continue;
         if(composer_top) { puts("{\"rows\":[],\"ambiguous\":[]}"); return c.guard()?0:32; }
         composer_top=r.top;
     }
@@ -4594,20 +4764,24 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
     for(const RECT &box:boxes) if(box.bottom>composer_top) return 30;
     struct BubbleValue { String text; bool ambiguous=false; bool msaa=false; };
     std::vector<BubbleValue> values(boxes.size());
-    const auto owns_text=[&](IUIAutomationElement *e,const RECT &expected) {
+    const auto scoped_text=[&](IUIAutomationElement *e,const RECT &expected,CONTROLTYPEID kind) {
         RECT r{};
         CONTROLTYPEID role=0;
-        if(!c.guard() || FAILED(e->get_CurrentControlType(&role)) || role!=UIA_TextControlTypeId ||
+        if(!c.guard() || FAILED(e->get_CurrentControlType(&role)) || role!=kind ||
            FAILED(e->get_CurrentBoundingRectangle(&r)) || !EqualRect(&r,&expected) ||
-           explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 || !c.owns(e)) return false;
-        POINT center{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
-        return room_owns_hwnd(c,WindowFromPoint(center)) && c.guard();
+           explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 || !bubble_contains(visible,r) ||
+           r.bottom>composer_top || !scoped_diagnostic_name_member(c,e,r)) return false;
+        // The message rectangle is already independently visible and in the
+        // exact foreground root. A missing UIA CompareElements hit doesn't
+        // make static Name or positively read-only Edit content inaccessible.
+        return kind==UIA_TextControlTypeId || room_readonly_source(e)!=nullptr;
     };
     size_t total=0;
     for(int i=0;i<n;++i) {
         auto e=at(controls.get(),i);
         CONTROLTYPEID role=0; RECT r{};
-        if(!e || FAILED(e->get_CurrentControlType(&role)) || role!=UIA_TextControlTypeId ||
+        if(!e || FAILED(e->get_CurrentControlType(&role)) ||
+           (role!=UIA_TextControlTypeId && role!=UIA_EditControlTypeId) ||
            FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
         size_t box=boxes.size();
         for(size_t k=0;k<boxes.size();++k) {
@@ -4623,21 +4797,37 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
                      !room_owns_hwnd(c,reinterpret_cast<HWND>(native)))) {
             value.ambiguous=true; value.text.reset(); continue;
         }
-        if(!owns_text(e.get(),r)) continue;
+        if(!scoped_text(e.get(),r,role)) continue;
         String uia_text,msaa_text;
         BSTR raw=nullptr;
-        if(SUCCEEDED(e->get_CurrentName(&raw))) uia_text.reset(raw);
-        else SysFreeString(raw);
-        auto legacy=reviewed_pattern<IUIAutomationLegacyIAccessiblePattern>(
-              e.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
-        DWORD legacy_role=0;
-        if(legacy && SUCCEEDED(legacy->get_CurrentRole(&legacy_role)) && legacy_role==ROLE_SYSTEM_STATICTEXT) {
-            raw=nullptr;
-            if(!owns_text(e.get(),r)) return 32;
-            if(SUCCEEDED(legacy->get_CurrentName(&raw))) msaa_text.reset(raw);
+        if(role==UIA_EditControlTypeId) {
+            // Only an explicitly read-only, non-password Edit entirely inside
+            // one visible bubble can be read. Never query writable content.
+            const char *proof=room_readonly_source(e.get());
+            if(!proof) return 32;
+            auto read=read_room_bubble(c,i+1,e.get(),r,proof);
+            for(auto *candidate:{&read.name,&read.value,&read.text}) {
+                if(!*candidate || !SysStringLen(candidate->get())) continue;
+                if(uia_text && !same(uia_text.get(),candidate->get())) {
+                    value.ambiguous=true; value.text.reset(); break;
+                }
+                if(!uia_text) uia_text=std::move(*candidate);
+            }
+        } else {
+            if(SUCCEEDED(e->get_CurrentName(&raw))) uia_text=bounded_bubble_text(raw);
             else SysFreeString(raw);
+            auto legacy=reviewed_pattern<IUIAutomationLegacyIAccessiblePattern>(
+              e.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+            DWORD legacy_role=0;
+            if(legacy && SUCCEEDED(legacy->get_CurrentRole(&legacy_role)) && legacy_role==ROLE_SYSTEM_STATICTEXT) {
+                raw=nullptr;
+                if(!scoped_text(e.get(),r,role)) return 32;
+                if(SUCCEEDED(legacy->get_CurrentName(&raw))) msaa_text=bounded_bubble_text(raw);
+                else SysFreeString(raw);
+            }
         }
-        if(!owns_text(e.get(),r)) return 32;
+        if(!scoped_text(e.get(),r,role)) return 32;
+        if(value.ambiguous) continue;
         const UINT u=uia_text?SysStringLen(uia_text.get()):0,m=msaa_text?SysStringLen(msaa_text.get()):0;
         if(!u && !m) continue;
         if(u>2048 || m>2048 || (u && m && (u!=m || wmemcmp(uia_text.get(),msaa_text.get(),u))) ||

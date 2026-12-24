@@ -88,6 +88,25 @@ class LiveSearchUiaTests(TestCase):
         self.assertEqual(2,self.active.verify_query.call_count)
         self.legacy.assert_not_called()
 
+    def test_value_only_result_uses_single_current_name_capture_after_list_redraw(self):
+        token=self.begin()
+        q=self.query(token)
+        # Value probe observed an older two-row list. Current Name capture
+        # has a changed, one-row filtered list with the same search edit.
+        current=[25,82,122,304,64,50007,0,1,0,0,0]
+        self.active.snapshot_names.return_value={
+            "bounds":list(GEO),"rows":[EDIT,current],"_native_view":"chats",
+            "names":[{"id":25,"status":"read","source":"uia_current_name",
+                      "name":"합성검색, 미리보기, 오전 9:00"}]}
+        result=self.post("results",tab_ticket=token,query_ticket=q.json()["query_ticket"])
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json()["state"],"results_exact")
+        self.assertEqual(result.json()["visible_rows"],1)
+        self.assertEqual(result.json()["exact_rows"],[1])
+        self.assertNotIn("미리보기",result.text)
+        self.desktop.screenshot_png.assert_not_called()
+        self.active.query.assert_called_once()
+
     def test_fresh_filtered_list_receipt_is_private_and_revalidated(self):
         token=self.begin()
         list_proof=("private-fixture",)

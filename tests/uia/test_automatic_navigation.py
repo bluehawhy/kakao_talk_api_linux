@@ -317,7 +317,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         named={**frame,"_native_view":"chats","names":[
             {"id":20+i,"status":"read","source":"uia_current_name","name":name}
             for i,name in enumerate(("내사랑","내사랑❤️","내사랑🩷"))]}
-        after=_filtered_list_observation(frame,named,"내사랑🩷",edit)
+        after=_filtered_list_observation(named,"내사랑🩷")
         self.assertEqual(("different","different","exact"),tuple(s for _,s in after))
         from app.handler.hybrid_room import _uia_result_choice
         safe=_without_literal_result_flags(frame,"내사랑🩷","내사랑")
@@ -326,7 +326,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         self.assertEqual(0,safe["rows"][1][10]&65536)
         self.assertEqual(65536,rows[0][10]&65536)
         named["names"][0]["name"]="내사랑🩷"
-        duplicate=_filtered_list_observation(frame,named,"내사랑🩷",edit)
+        duplicate=_filtered_list_observation(named,"내사랑🩷")
         with self.assertRaisesRegex(DesktopError,"room_ambiguous"):
             _fresh_filtered_list(after,duplicate)
 
@@ -340,7 +340,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         self.active.identity=(12,34)
         with patch.object(self.active,"search_edit",return_value=(data,edit)), \
              patch.object(self.active,"_search_observation",return_value=(data,edit)), \
-             patch.object(self.active,"_list_entries",return_value=entries) as names, \
+             patch.object(self.active,"_named_search",return_value=(data,edit,entries)) as names, \
              patch.object(self.active,"repaint") as resize:
             result=self.active.query(room,name,allow_existing_result=True)
             proof=result["_query_list_proof"]
@@ -355,11 +355,11 @@ class AutomaticNavigationTests(unittest.TestCase):
             room._native_read_search_value.assert_not_called()
             resize.assert_not_called()
         with patch.object(self.active,"_search_observation",return_value=(data,edit)), \
-             patch.object(self.active,"_list_entries",return_value=((tuple(rows[0][1:6]),"different"),)):
+             patch.object(self.active,"_named_search",return_value=(data,edit,((tuple(rows[0][1:6]),"different"),))):
             with self.assertRaisesRegex(DesktopError,"search_query_changed"):
                 self.active.verify_query(room,name,recover=False,list_proof=proof)
         with patch.object(self.active,"search_edit",return_value=(data,edit)), \
-             patch.object(self.active,"_list_entries",return_value=((tuple(rows[0][1:6]),"exact"),entries[1])):
+             patch.object(self.active,"_named_search",return_value=(data,edit,((tuple(rows[0][1:6]),"exact"),entries[1]))):
             with self.assertRaisesRegex(DesktopError,"room_ambiguous"):
                 self.active.query(room,name,allow_existing_result=True)
         room._native_direct_search.assert_not_called()
@@ -372,7 +372,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         named={**frame,"_native_view":"chats","names":[
             {"id":20,"status":"read","source":"uia_current_name","name":"나와의 채팅, ㅁㅅㅋㅋ"}]}
         with patch.dict("os.environ",{"KAKAO_WEB_AUTO_SELF_CHAT_NAME":"ㅁㅅㅋㅋ"}):
-            after=_filtered_list_observation(frame,named,"ㅁㅅㅋㅋ",edit)
+            after=_filtered_list_observation(named,"ㅁㅅㅋㅋ")
         before=((tuple(target[1:6]),"different"),(tuple(other[1:6]),"unknown"))
         self.assertTrue(_fresh_filtered_list(before,after))
         self.assertFalse(_fresh_filtered_list(after,after))
@@ -383,7 +383,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         room=Mock();room._native_read_search_value.return_value="unavailable"
         self.active.identity=(12,34)
         with patch.object(self.active,"_search_observation",return_value=(frame,edit)), \
-             patch.object(self.active,"_list_entries",return_value=after), patch.object(self.active,"repaint") as resize:
+             patch.object(self.active,"_named_search",return_value=(frame,edit,after)), patch.object(self.active,"repaint") as resize:
             result=self.active.verify_query(room,"ㅁㅅㅋㅋ",recover=False,before=(self.geo,before))
             proof=result["_query_list_proof"]
             self.assertEqual(dict(after),result["_open_result_names"])
@@ -393,9 +393,36 @@ class AutomaticNavigationTests(unittest.TestCase):
             with self.assertRaisesRegex(DesktopError,"navigation_uia_unavailable"):
                 self.active.verify_query(room,"ㅁㅅㅋㅋ",recover=False,before=((0,0,1280,800),before))
         with patch.object(self.active,"_search_observation",return_value=(frame,edit)), \
-             patch.object(self.active,"_list_entries",return_value=before):
+             patch.object(self.active,"_named_search",return_value=(frame,edit,before)):
             with self.assertRaisesRegex(DesktopError,"search_query_changed"):
                 self.active.verify_query(room,"ㅁㅅㅋㅋ",recover=False,list_proof=proof)
+
+    def test_single_name_capture_verifies_navis_without_old_tree_geometry(self):
+        name="권형주(나비스)"
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        result=[20,82,114,304,70,50007,0,1,0,0,0]
+        named={"bounds":list(self.geo),"rows":[edit,result],"_native_view":"chats","names":[
+            {"id":20,"status":"read","source":"uia_current_name",
+             "name":"권형주(나비스), 뭐 말할수가 읍네, 오전 6:56"}]}
+        old=(((88,150,300,68,50007),"different"),((88,218,300,68,50007),"unknown"))
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        self.active.identity=(12,34)
+        with patch.object(self.active,"snapshot_names",return_value=named) as capture, \
+             patch.object(self.active,"_search_observation",side_effect=AssertionError("old tree joined")):
+            data=self.active.verify_query(room,name,recover=False,before=((0,0,380,600),old))
+            self.assertEqual({tuple(result[1:6]):"exact"},data["_open_result_names"])
+            self.assertNotIn("names",data)
+            capture.assert_called_once()
+            self.assertFalse(data["_query_list_proof"].existing)
+            self.assertEqual(self.geo,data["_query_list_proof"].geometry)
+
+    def test_name_scan_exit92_is_read_only_unavailable_after_exact_guard(self):
+        with patch("app.uia.automatic_navigation._run",side_effect=DesktopCommandError("private",kind="exit",returncode=92)), \
+             patch.object(self.active,"guard") as guard:
+            self.assertIsNone(self.active._named_search("검수"))
+            self.assertGreaterEqual(guard.call_count,2)
+            with self.assertRaisesRegex(DesktopError,"navigation_native_probe_failed"):
+                self.active.snapshot("검수")
 
     def test_missing_value_same_list_is_never_proof_or_retyped(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
@@ -403,8 +430,8 @@ class AutomaticNavigationTests(unittest.TestCase):
         before=(((82,114,304,70,50007),"exact"),)
         room=Mock();room._native_read_search_value.return_value="unavailable"
         self.active.identity=(12,34)
-        with patch.object(self.active,"_search_observation",return_value=(frame,edit)) as observe, \
-             patch.object(self.active,"_list_entries",return_value=before), patch.object(self.active,"repaint") as resize, \
+        with patch.object(self.active,"_named_search",return_value=(frame,edit,before)) as observe, \
+             patch.object(self.active,"_search_observation") as obsolete, patch.object(self.active,"repaint") as resize, \
              patch("app.uia.automatic_navigation.time.sleep"):
             with self.assertRaisesRegex(DesktopError,"navigation_uia_unavailable"):
                 self.active.verify_query(room,"ㅁㅅㅋㅋ",before=(self.geo,before))
