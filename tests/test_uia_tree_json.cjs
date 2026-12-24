@@ -1,6 +1,7 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
 const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('document.getElementById("uia-tree-"'));
+const identityScript=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes("const uiaRoomIdentity="));
 class Node {
   constructor(){this.events={};this.value="";this.open=false}
   addEventListener(n,f){this.events[n]=f}
@@ -15,7 +16,7 @@ function fixture(response,clipboard=async value=>{}) {
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
     api:async (path,options)=>{requests.push(path);return response(options)},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
-  vm.runInNewContext(script,world);
+  vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
   return {requests,copied,el:n=>get("uia-tree-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
@@ -154,4 +155,49 @@ test("room diagnostics export verified scope and allowlisted metadata in numeric
     assert.match(f.el("status").textContent,/현재 대화창 읽기 전용.*적격 0개/);
     f.el("dialog").close();
   }
+});
+
+test("raw room identity and Edit hit paths copy exact same-process IDs, never foreign identifiers or arbitrary fields",async()=>{
+  const ref={state:"same_process",hwnd:48879,pid:555,class_name:"KakaoWindow",rect:[1,2,380,640],is_active:true};
+  const foreign={state:"foreign_process",hwnd:987654,pid:987653,class_name:"NEVER-COPY-FOREIGN",rect:[3,4,380,640],is_active:false};
+  const redacted={state:"foreign_process",hwnd:null,pid:null,class_name:null,rect:null,is_active:null};
+  const absent={state:"absent",hwnd:null,pid:null,class_name:null,rect:null,is_active:null};
+  const unknown={...absent,state:"unavailable"};
+  const identity={x11:{window_id:123456,pid:444,rect:[1,2,380,640]},win32:{active:ref,root:ref,root_owner:absent,
+    uia_root:{role:50032,native_window:ref,pid_state:"same"}}};
+  const hit={id:1,center:[15,22],native_window:ref,uia_pid_state:"unavailable",hit:foreign,root:foreign,parent:unknown,
+    owner:absent,root_owner:{...absent,state:"not_sampled"},hit_root_same:false,hit_pid_same:null,uia_compare:"compare_unavailable"};
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",window_identity:{...identity,token:"secret"},
+    room_edit_hits:[{...hit,private_text:"secret",center:[15,22]},{...hit,id:1},{...hit,id:3},{...hit,id:4}]}));
+  f.session("viewer");
+  for(const btn of ["normal","button"]){
+    await f.el(btn).fire("click");
+    const value=JSON.parse(f.el("json").value);
+    assert.deepEqual(value.window_identity,identity);
+    assert.deepEqual(value.room_edit_hits,[{...hit,hit:redacted,root:redacted}]);
+    assert.doesNotMatch(f.el("json").value,/987654|987653|NEVER-COPY-FOREIGN|secret/);
+    f.el("dialog").close();
+  }
+});
+test("main raw tree never exports unexpected room identity fields",async()=>{
+  const f=fixture(()=>({...tree,name_scope:"signed_in_main",window_identity:{x11:{window_id:123},win32:{}},
+    room_edit_hits:[{id:1}]}));
+  f.session("viewer");await f.el("button").fire("click");
+  const data=JSON.parse(f.el("json").value);
+  assert.equal(data.window_identity,undefined);assert.equal(data.room_edit_hits,undefined);
+});
+
+test("room identity client also hides falsely labelled same-process PID mismatch",async()=>{
+  const active={state:"same_process",hwnd:100,pid:300,class_name:"EVA_Window",rect:[1,2,380,640],is_active:true};
+  const mislabeled={...active,hwnd:999999,pid:999998,class_name:"BADCLASS",is_active:false};
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",
+    window_identity:{x11:{window_id:123,pid:15,rect:[1,2,380,640]},
+      win32:{active,root:active,root_owner:mislabeled,uia_root:{role:50032,native_window:active,pid_state:"same"}}},
+    room_edit_hits:[{id:1,center:[15,22],native_window:mislabeled,hit:mislabeled,root:mislabeled,parent:mislabeled,owner:mislabeled,
+      root_owner:mislabeled,uia_pid_state:"different",hit_root_same:false,hit_pid_same:false,uia_compare:"different"}]}));
+  f.session("viewer");await f.el("button").fire("click");
+  const data=JSON.parse(f.el("json").value);
+  assert.equal(data.window_identity.win32.root_owner.state,"unavailable");
+  assert.equal(data.room_edit_hits[0].hit.hwnd,null);
+  assert.doesNotMatch(f.el("json").value,/999999|999998|BADCLASS/);
 });

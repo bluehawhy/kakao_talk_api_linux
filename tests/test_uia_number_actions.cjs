@@ -20,7 +20,7 @@ function fixture(handler){
     document:{getElementById:el},navigator:{clipboard:{writeText:async()=>{}}},
     api:async(path,options)=>{requests.push({path,options});return handler(path,options)},
     expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
-  vm.createContext(world);vm.runInContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);vm.runInContext(broker,world);vm.runInContext(tree,world);
+  vm.createContext(world);vm.runInContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);vm.runInContext(broker,world);vm.runInContext(scripts.find(s=>s.includes("const uiaRoomIdentity=")),world);vm.runInContext(tree,world);
   return {world,requests,el,session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 test("auth-bound tree ticket survives dialog close, authorizes only listed ID, and is consumed before dispatch",async()=>{

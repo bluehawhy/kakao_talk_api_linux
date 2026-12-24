@@ -56,6 +56,10 @@
     #uia-inspect-dialog p { margin:8px 0; overflow-wrap:anywhere; }
     #uia-inspect-dialog .controls button { max-width:100%; overflow-wrap:anywhere; }
     #uia-inspect-summary, #uia-inspect-preview-note, #uia-inspect-selection { margin:8px 0; color:#cbd5e1; font-size:13px; }
+    #uia-inspect-identity, #uia-inspect-hit-detail { margin:8px 0; padding:8px; border:1px solid #47536c; border-radius:8px; font-size:13px; }
+    #uia-inspect-identity[hidden], #uia-inspect-hit-detail[hidden] { display:none; }
+    #uia-inspect-identity summary { cursor:pointer; overflow-wrap:anywhere; }
+    #uia-inspect-identity-text, #uia-inspect-hit-text { white-space:pre-wrap; overflow-wrap:anywhere; color:#cbd5e1; line-height:1.5; margin:8px 0 0; }
     #uia-inspect-frame { position:relative; width:min(100%,640px); margin:8px auto; background:#101725; border-radius:8px; overflow:hidden; }
     #uia-inspect-frame[data-preview="geometry"] {
       background-color:#101725;
@@ -467,6 +471,14 @@
         <svg id="uia-inspect-svg" aria-hidden="true"></svg>
       </div>
       <p id="uia-inspect-selection" role="status"></p>
+      <details id="uia-inspect-identity" hidden>
+        <summary>활성 창 ID · X11 / Win32 비교</summary>
+        <p id="uia-inspect-identity-text"></p>
+      </details>
+      <section id="uia-inspect-hit-detail" aria-label="선택 입력칸 Win32 소유권" hidden>
+        <strong>선택 입력칸 소유권 · Win32</strong>
+        <p id="uia-inspect-hit-text" aria-live="polite"></p>
+      </section>
       <p class="compare-table-tip">표는 좌우로 밀어 볼 수 있어요. 번호를 누르면 위에서 위치가 강조됩니다.</p>
       <div id="uia-inspect-table-pane" role="region" aria-label="접근성 요소 표" tabindex="0"><table>
         <thead><tr><th scope="col">번호</th><th scope="col">역할</th><th scope="col">위치·크기</th><th scope="col">이름 분류·동작</th><th scope="col">Name 원문 · 출처</th><th scope="col">소유권·ID</th></tr></thead>
@@ -495,7 +507,7 @@
     </dialog>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 메인 창 Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 대화창은 본문 대신 입력칸의 검증 단계와 소유권 정보(room_edit_diagnostics)를 표시합니다. 입력값·이미지·동작 토큰은 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
+        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 메인 창 Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 대화창은 본문 대신 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID(window_identity), 각 입력칸의 소유권 경로(room_edit_hits)를 표시합니다. 입력값·이미지·동작 토큰은 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -1560,6 +1572,102 @@
     })();
   </script>
   <script>
+    // Share one allowlist between on-screen identity diagnostics and copied JSON.
+    // Handles are evidence ONLY and cannot generate or be passed as action tickets.
+    const uiaRoomIdentity=(()=>{
+      const enums=(value,allowed,fallback)=>allowed.includes(value)?value:fallback;
+      const integer=value=>Number.isSafeInteger(value)?value:null;
+      const identifier=value=>Number.isSafeInteger(value)&&value>0?value:null;
+      const bool=value=>typeof value==="boolean"?value:null;
+      const coord=(value,length)=>Array.isArray(value)&&value.length===length&&value.every(Number.isSafeInteger)?[...value]:null;
+      const rect=value=>{
+        const r=coord(value,4);
+        return r&&r[2]>0&&r[3]>0?r:null;
+      };
+      const windowStates=["same_process","foreign_process","unavailable","absent","not_sampled"];
+      const pidStates=["same","different","unavailable"];
+      const compares=["same","different","element_from_point_unavailable","compare_unavailable","not_sampled"];
+      const windowRef=(value,active=null)=>{
+        let state=enums(value?.state,windowStates,"unavailable");
+        if(state==="same_process"&&(!identifier(value.hwnd)||!identifier(value.pid)||value.pid>0xffffffff||
+           (active&&(value.pid!==active.pid||value.is_active!==(value.hwnd===active.hwnd)))))state="unavailable";
+        const visible=state==="same_process";
+        const cn=value?.class_name;
+        // Even a malformed response cannot expose identifiers of a foreign or unknown process.
+        return {state,hwnd:visible?identifier(value.hwnd):null,pid:visible?identifier(value.pid):null,
+          class_name:visible&&typeof cn==="string"&&/^[A-Za-z0-9_#.:{} -]{1,96}$/.test(cn)?cn:null,
+          rect:visible?rect(value.rect):null,is_active:visible?bool(value.is_active):null};
+      };
+      const decode=data=>{
+        if(data?.name_scope!=="verified_chat_room")return {};
+        const result={}, wi=data.window_identity;
+        let active=null;
+        if(wi&&wi.x11&&wi.win32){
+          const x11=wi.x11,w=wi.win32,u=w.uia_root;
+          const candidate=windowRef(w.active);
+          if(candidate.state==="same_process"&&candidate.is_active===true)active=candidate;
+          result.window_identity={
+            x11:{window_id:identifier(x11.window_id),pid:identifier(x11.pid),rect:rect(x11.rect)},
+            win32:{active:active||windowRef(null),root:active?windowRef(w.root,active):windowRef(null),
+              root_owner:active?windowRef(w.root_owner,active):windowRef(null),
+              uia_root:{role:integer(u?.role),native_window:active?windowRef(u?.native_window,active):windowRef(null),
+                pid_state:enums(u?.pid_state,pidStates,"unavailable")}}
+          };
+        }
+        if(active&&Array.isArray(data.room_edit_hits)&&Array.isArray(data.rows)){
+          const seen=new Set();
+          result.room_edit_hits=[];
+          for(const h of data.room_edit_hits){
+            if(!h||!Number.isSafeInteger(h.id)||seen.has(h.id)||!data.rows.some(r=>Array.isArray(r)&&r[0]===h.id&&r[5]===50004))continue;
+            seen.add(h.id);
+            result.room_edit_hits.push({id:h.id,center:coord(h.center,2),native_window:windowRef(h.native_window,active),
+              uia_pid_state:enums(h.uia_pid_state,pidStates,"unavailable"),
+              hit:windowRef(h.hit,active),root:windowRef(h.root,active),parent:windowRef(h.parent,active),
+              owner:windowRef(h.owner,active),root_owner:windowRef(h.root_owner,active),
+              hit_root_same:bool(h.hit_root_same),hit_pid_same:bool(h.hit_pid_same),
+              uia_compare:enums(h.uia_compare,compares,"not_sampled")});
+          }
+        }
+        return result;
+      };
+      const windowLabel=v=>Number.isSafeInteger(v)&&v>0?v+" (0x"+v.toString(16).toUpperCase()+")":"미확인";
+      const coordinateLabel=v=>v?v.join(", "):"미확인";
+      const equality=v=>v===true?"일치":v===false?"불일치":"미확인";
+      const pidLabel=s=>s==="same"?"일치":s==="different"?"불일치":"제공 안 됨";
+      const stateLabel={same_process:"동일 프로세스",foreign_process:"다른 프로세스 · ID 비공개",
+        unavailable:"제공 안 됨",absent:"없음",not_sampled:"미검사"};
+      const winText=w=>w.state==="same_process"?
+        "HWND "+windowLabel(w.hwnd)+(w.class_name?" · "+w.class_name:"")+" · Win32 PID "+windowLabel(w.pid)+
+          " · 위치/크기 "+coordinateLabel(w.rect)+" · 활성 "+(w.is_active===true?"예":w.is_active===false?"아니요":"미확인"):
+        stateLabel[w.state]||"미확인";
+      const identityText=w=>[
+        "X11 활성 XID "+windowLabel(w.x11.window_id)+" · Linux PID "+windowLabel(w.x11.pid),
+        "X11 위치/크기 "+coordinateLabel(w.x11.rect),
+        "Win32 활성: "+winText(w.win32.active),
+        "Win32 Root: "+winText(w.win32.root),
+        "Win32 Root Owner: "+winText(w.win32.root_owner),
+        "UIA 루트 역할 "+(w.win32.uia_root.role??"미확인")+" · UIA PID "+pidLabel(w.win32.uia_root.pid_state),
+        "UIA 루트 Native Window: "+winText(w.win32.uia_root.native_window)
+      ].join("\n");
+      const compareLabel={same:"같은 요소",different:"다른 요소",element_from_point_unavailable:"ElementFromPoint 제공 안 됨",
+        compare_unavailable:"CompareElements 제공 안 됨",not_sampled:"미검사"};
+      const hitSummary=h=>"Hit Root "+equality(h.hit_root_same)+" · Hit PID "+equality(h.hit_pid_same)+
+        " · UIA 요소 "+compareLabel[h.uia_compare];
+      const hitText=h=>[
+        "#"+h.id+" · 실제 화면 절대 좌표 "+coordinateLabel(h.center),
+        "UIA 입력칸 Native Window: "+winText(h.native_window),
+        "UIA 입력칸 PID "+pidLabel(h.uia_pid_state),
+        "WindowFromPoint: "+winText(h.hit),
+        "Hit Root: "+winText(h.root),
+        "Hit Parent: "+winText(h.parent),
+        "Hit Owner: "+winText(h.owner),
+        "Hit Root Owner: "+winText(h.root_owner),
+        hitSummary(h)
+      ].join("\n");
+      return {decode,identityText,hitSummary,hitText};
+    })();
+  </script>
+  <script>
     (() => {
       const el = id => document.getElementById("uia-tree-" + id);
       const button = el("button"), normal = el("normal"), dialog = el("dialog"), output = el("json"),
@@ -1641,6 +1749,7 @@
           if(!searchQuery && data.name_scope==="verified_chat_room") {
             raw.name_scope=data.name_scope;
             if(typeof data.room_frame_stable==="boolean")raw.room_frame_stable=data.room_frame_stable;
+            Object.assign(raw,uiaRoomIdentity.decode(data));
             if(["missing","ambiguous","unique_geometry"].includes(data.room_native_edit_probe))
               raw.room_native_edit_probe=data.room_native_edit_probe;
             if(Array.isArray(data.room_edit_diagnostics)){
@@ -1713,6 +1822,7 @@
       let snapshot=null, url=null, seq=0, selected=null, navOnly=true, busy=false, visualTicket=null;
       const confirmEmpty=el("confirm-empty"), openSelf=el("open"), mode=el("mode"), frame=el("frame");
       const previewButton=el("preview-button"), previewNote=el("preview-note"), selection=el("selection");
+      const identity=el("identity"), identityText=el("identity-text"), hitDetail=el("hit-detail"), hitText=el("hit-text");
       let openTicket=null, shownView="names";
       const releaseImage=()=>{
         if(url) URL.revokeObjectURL(url);
@@ -1747,7 +1857,8 @@
       };
       const clean = (clearStatus=false) => {
         seq++; busy=false; snapshot=null; selected=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
-        mode.hidden=false;
+        mode.hidden=false;identity.hidden=true;identity.open=false;identityText.textContent="";
+        hitDetail.hidden=true;hitText.textContent="";
         if(clearStatus)status.textContent="";
         releaseImage();frame.hidden=true;previewButton.hidden=true;previewNote.textContent=selection.textContent="";
         svg.replaceChildren();body.replaceChildren();summary.textContent="";
@@ -1785,6 +1896,9 @@
           svg.append(node("text",{x:x+1,y:y+Math.min(h-1,11),fill:"#101820","font-size":10,"font-weight":"bold"},String(id)));
         }
         selection.textContent=selected===null?"":"선택한 위치: #"+selected;
+        const hit=snapshot.hits.get(selected);
+        hitDetail.hidden=!hit;
+        hitText.textContent=hit?uiaRoomIdentity.hitText(hit):"";
       };
       const draw=()=>{
         body.replaceChildren();
@@ -1808,8 +1922,9 @@
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
           const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
-          const editText=editDiagnosticText(snapshot.editDiagnostics.get(id));
-          for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",nameText(snapshot.names.get(id)),(flagsText||"미확인")+(editText?"\n"+editText:"")]) {
+          const editText=editDiagnosticText(snapshot.editDiagnostics.get(id)), hit=snapshot.hits.get(id);
+          for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",nameText(snapshot.names.get(id)),(flagsText||"미확인")+(editText?"\n"+editText:"")+
+            (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
           }
           body.append(tr);
@@ -1912,7 +2027,11 @@
           const names=new Map(withNames && Array.isArray(data.names)?data.names.map(n=>[n.id,n]):[]);
           const editDiagnostics=new Map(roomScope&&Array.isArray(data.room_edit_diagnostics)?
             data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&data.rows.some(r=>r[0]===d.id&&r[5]===50004)).map(d=>[d.id,d]):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,editDiagnostics,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          const identities=uiaRoomIdentity.decode(data);
+          identity.hidden=!identities.window_identity;
+          identityText.textContent=identities.window_identity?uiaRoomIdentity.identityText(identities.window_identity):"";
+          const hits=new Map((identities.room_edit_hits||[]).map(h=>[h.id,h]));
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,editDiagnostics,hits,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.

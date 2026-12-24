@@ -1072,7 +1072,8 @@ def inspect_accessibility_names(image: bool = False, authorization: str | None =
         keys=("bounds","total","rows","name_scope","names")
         result={key:data[key] for key in keys}
         if data["name_scope"]=="verified_chat_room":
-            for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable"):
+            for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
+                        "window_identity","room_edit_hits"):
                 result[key]=data[key]
             if image and data["room_frame_stable"] and "png" in data:
                 result["png"]=uia_overlay.public_room_preview(data)
@@ -1108,6 +1109,16 @@ def inspect_accessibility_names(image: bool = False, authorization: str | None =
               "invalid UIA room scope":"room_scope","invalid UIA room native edit probe":"room_native_edit_probe",
               "invalid UIA room Edit metadata":"room_edit_metadata",
               "unexpected private or action evidence in room":"room_private_evidence",
+              "invalid room window reference":"window_reference",
+              "room window reference outside verified process":"foreign_window_metadata",
+              "invalid room Win32 identity":"win32_identity",
+              "room Win32 identity geometry mismatch":"win32_identity_geometry",
+              "invalid room UIA root":"uia_root",
+              "invalid room Edit hit metadata":"room_edit_hits",
+              "room Edit evidence inconsistent":"room_edit_evidence_inconsistent",
+              "invalid room Edit hit center":"room_edit_hit_center",
+              "room Edit foreign ancestry not allowed":"foreign_ancestry",
+              "unexpected room Edit hit probe":"unexpected_hit_probe",
              }.get(str(exc),"decode_or_geometry")
         elif code!="accessibility_snapshot_unavailable": reason=code
         print("KAKAO_UIA_NAME blocked",reason,flush=True)

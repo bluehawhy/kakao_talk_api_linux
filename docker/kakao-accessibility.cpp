@@ -1626,6 +1626,145 @@ static ResultTitleScope result_title_search_scope(const Client &c,IUIAutomationE
     return finish("verified",true);
 }
 
+// Scoped structural receipts only, for the explicit room Name comparison.
+// The real input/send ownership predicates are unchanged. Never query the
+// class, rectangle, title or value of a window outside this proved process.
+struct DiagnosticWindowRef {
+    const char *state;
+    unsigned long long hwnd=0;
+    DWORD pid=0;
+    char class_name[97]{};
+    RECT rect{};
+    bool rect_valid=false;
+    bool is_active=false;
+};
+
+static DiagnosticWindowRef diagnostic_window_ref(const Client &c,HWND win,const char *null_state="unavailable") {
+    if(!win) return {null_state};
+    DWORD process=0;
+    if(!IsWindow(win) || !GetWindowThreadProcessId(win,&process) || !process)
+        return {"unavailable"};
+    if(process!=c.pid) return {"foreign_process"};
+    const auto id=static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(win));
+    if(!id || id>9007199254740991ULL) return {"unavailable"};
+    DiagnosticWindowRef out{"same_process"};
+    out.hwnd=id; out.pid=process; out.is_active=win==c.hwnd;
+    wchar_t name[98]{};
+    const int n=GetClassNameW(win,name,ARRAYSIZE(name));
+    if(n>0 && n<=96) {
+        bool valid=true;
+        for(int i=0;i<n;++i) {
+            const wchar_t ch=name[i];
+            if(!((ch>=L'a'&&ch<=L'z')||(ch>=L'A'&&ch<=L'Z')||(ch>=L'0'&&ch<=L'9')||
+                 ch==L'_'||ch==L'-'||ch==L'.'||ch==L'#'||ch==L':'||ch==L'{'||ch==L'}'||ch==L' ')) {
+                valid=false; break;
+            }
+            out.class_name[i]=static_cast<char>(ch);
+        }
+        if(!valid) out.class_name[0]=0;
+    }
+    RECT r{};
+    if(GetWindowRect(win,&r) && r.left>=-32768 && r.left<=32768 &&
+       r.top>=-32768 && r.top<=32768 && r.right>r.left && r.bottom>r.top &&
+       r.right-r.left<=16384 && r.bottom-r.top<=16384) {
+        out.rect=r; out.rect_valid=true;
+    }
+    DWORD check=0; // Discard observations if the HWND is destroyed/reassigned.
+    if(!IsWindow(win) || !GetWindowThreadProcessId(win,&check) || check!=process)
+        return {"unavailable"};
+    return out;
+}
+
+static void write_window_ref(const DiagnosticWindowRef &r) {
+    std::printf("{\"state\":\"%s\",\"hwnd\":",r.state);
+    if(!r.hwnd) {
+        std::printf("null,\"pid\":null,\"class_name\":null,\"rect\":null,\"is_active\":null}");
+        return;
+    }
+    std::printf("%llu,\"pid\":%lu,\"class_name\":",r.hwnd,static_cast<unsigned long>(r.pid));
+    if(*r.class_name) std::printf("\"%s\"",r.class_name); else std::printf("null");
+    std::printf(",\"rect\":");
+    if(r.rect_valid) std::printf("[%ld,%ld,%ld,%ld]",r.rect.left,r.rect.top,
+                                r.rect.right-r.rect.left,r.rect.bottom-r.rect.top);
+    else std::printf("null");
+    std::printf(",\"is_active\":%s}",r.is_active?"true":"false");
+}
+
+static const char *provider_pid_state(const Client &c,HRESULT status,int pid) {
+    if(FAILED(status) || pid<=0) return "unavailable";
+    return DWORD(pid)==c.pid?"same":"different";
+}
+
+static DiagnosticWindowRef provider_window_ref(const Client &c,HRESULT status,UIA_HWND handle) {
+    if(FAILED(status)) return {"unavailable"};
+    return diagnostic_window_ref(c,reinterpret_cast<HWND>(handle),"absent");
+}
+
+static void write_nullable_bool(int value) {
+    std::printf("%s",value<0?"null":value?"true":"false");
+}
+
+struct RoomEditHit {
+    int id=0;
+    bool sampled=false;
+    POINT center{};
+    DiagnosticWindowRef native_window{"unavailable"};
+    const char *uia_pid_state="unavailable";
+    DiagnosticWindowRef hit{"not_sampled"},root{"not_sampled"},parent{"not_sampled"},
+                        owner{"not_sampled"},root_owner{"not_sampled"};
+    int hit_root_same=-1,hit_pid_same=-1;
+    const char *uia_compare="not_sampled";
+};
+
+static void write_room_edit_hit(const RoomEditHit &d) {
+    std::printf("{\"id\":%d,\"center\":",d.id);
+    if(d.sampled) std::printf("[%ld,%ld]",d.center.x,d.center.y);
+    else std::printf("null");
+    std::printf(",\"native_window\":"); write_window_ref(d.native_window);
+    std::printf(",\"uia_pid_state\":\"%s\",\"hit\":",d.uia_pid_state); write_window_ref(d.hit);
+    std::printf(",\"root\":"); write_window_ref(d.root);
+    std::printf(",\"parent\":"); write_window_ref(d.parent);
+    std::printf(",\"owner\":"); write_window_ref(d.owner);
+    std::printf(",\"root_owner\":"); write_window_ref(d.root_owner);
+    std::printf(",\"hit_root_same\":"); write_nullable_bool(d.hit_root_same);
+    std::printf(",\"hit_pid_same\":"); write_nullable_bool(d.hit_pid_same);
+    std::printf(",\"uia_compare\":\"%s\"}",d.uia_compare);
+}
+
+struct RoomWin32Identity {
+    DiagnosticWindowRef active{"unavailable"},root{"unavailable"},root_owner{"unavailable"},
+                        uia_root_window{"unavailable"};
+    int uia_root_role=0;
+    const char *uia_root_pid="unavailable";
+};
+
+static RoomWin32Identity room_win32_identity(const Client &c) {
+    RoomWin32Identity d;
+    d.active=diagnostic_window_ref(c,c.hwnd);
+    d.root=diagnostic_window_ref(c,GetAncestor(c.hwnd,GA_ROOT));
+    d.root_owner=diagnostic_window_ref(c,GetAncestor(c.hwnd,GA_ROOTOWNER));
+    CONTROLTYPEID role=0;
+    if(SUCCEEDED(c.root->get_CurrentControlType(&role)) && role>0 && role<=100000)
+        d.uia_root_role=role;
+    UIA_HWND native=nullptr;
+    const HRESULT native_status=c.root->get_CurrentNativeWindowHandle(&native);
+    d.uia_root_window=provider_window_ref(c,native_status,native);
+    int pid=0;
+    const HRESULT pid_status=c.root->get_CurrentProcessId(&pid);
+    d.uia_root_pid=provider_pid_state(c,pid_status,pid);
+    return d;
+}
+
+static void write_room_win32_identity(const RoomWin32Identity &d) {
+    std::printf("{\"active\":"); write_window_ref(d.active);
+    std::printf(",\"root\":"); write_window_ref(d.root);
+    std::printf(",\"root_owner\":"); write_window_ref(d.root_owner);
+    std::printf(",\"uia_root\":{\"role\":");
+    if(d.uia_root_role) std::printf("%d",d.uia_root_role); else std::printf("null");
+    std::printf(",\"native_window\":"); write_window_ref(d.uia_root_window);
+    std::printf(",\"pid_state\":\"%s\"}}",d.uia_root_pid);
+}
+
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
                    bool include_names=false) {
@@ -1646,6 +1785,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         (named_signed_in_rail(c,controls.get()) || chat_view(c,&chat_proof));
     std::vector<DiagnosticName> names;
     std::vector<std::array<int,4>> room_edit_meta;
+    std::vector<RoomEditHit> room_edit_hits;
     std::vector<DiagnosticTarget> choices;
     const auto lists=signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
     for(int i=0;i<n;i++) {
@@ -1657,7 +1797,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         e->get_CurrentControlType(&type);
         BOOL off=TRUE;
         e->get_CurrentIsOffscreen(&off);
+        RoomEditHit *edit_hit=nullptr;
         if(room_names && type==UIA_EditControlTypeId) {
+            room_edit_hits.emplace_back();
+            edit_hit=&room_edit_hits.back();
+            edit_hit->id=i+1;
             // Explicit property probes distinguish unsupported from a negative
             // value without changing the sender's historic row predicate.
             room_edit_meta.push_back({i+1,explicit_bool(e.get(),UIA_IsOffscreenPropertyId),
@@ -1734,14 +1878,20 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         int label=0, supported=0, flags=0;
         UIA_HWND native=nullptr;
         DWORD actual=0;
-        if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native) {
+        const HRESULT native_status=e->get_CurrentNativeWindowHandle(&native);
+        if(SUCCEEDED(native_status) && native) {
             flags|=1;
             HWND win=reinterpret_cast<HWND>(native);
             if(GetAncestor(win,GA_ROOT)==c.hwnd) flags|=2;
             if(GetWindowThreadProcessId(win,&actual) && actual==c.pid) flags|=4;
         }
         int process=0;
-        if(SUCCEEDED(e->get_CurrentProcessId(&process)) && process>0 && DWORD(process)==c.pid) flags|=8;
+        const HRESULT process_status=e->get_CurrentProcessId(&process);
+        if(SUCCEEDED(process_status) && process>0 && DWORD(process)==c.pid) flags|=8;
+        if(edit_hit) {
+            edit_hit->native_window=provider_window_ref(c,native_status,native);
+            edit_hit->uia_pid_state=provider_pid_state(c,process_status,process);
+        }
         if(nav) {
             if(self_candidate) {
                 label=4;
@@ -1787,13 +1937,35 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             }
             POINT point{r.left+w/2,r.top+h/2};
             HWND hit=WindowFromPoint(point);
-            if(hit && GetAncestor(hit,GA_ROOT)==c.hwnd) flags|=16;
-            if(hit && GetWindowThreadProcessId(hit,&actual) && actual==c.pid) flags|=32;
+            const HWND hit_root=hit?GetAncestor(hit,GA_ROOT):nullptr;
+            if(hit_root==c.hwnd) flags|=16;
+            actual=0;
+            const bool hit_pid_known=hit && GetWindowThreadProcessId(hit,&actual) && actual!=0;
+            if(hit_pid_known && actual==c.pid) flags|=32;
+            if(edit_hit) {
+                edit_hit->sampled=true;
+                edit_hit->center=point;
+                edit_hit->hit_root_same=hit_root?int(hit_root==c.hwnd):-1;
+                edit_hit->hit_pid_same=hit_pid_known?int(actual==c.pid):-1;
+                edit_hit->hit=diagnostic_window_ref(c,hit);
+                // Do not explore foreign/unknown windows. For a same-process
+                // hit, each relationship is independently owner-checked.
+                if(edit_hit->hit.hwnd) {
+                    edit_hit->root=diagnostic_window_ref(c,hit_root);
+                    edit_hit->parent=diagnostic_window_ref(c,GetAncestor(hit,GA_PARENT),"absent");
+                    edit_hit->owner=diagnostic_window_ref(c,GetWindow(hit,GW_OWNER),"absent");
+                    edit_hit->root_owner=diagnostic_window_ref(c,GetAncestor(hit,GA_ROOTOWNER));
+                }
+                edit_hit->uia_compare="element_from_point_unavailable";
+            }
             IUIAutomationElement *raw=nullptr;
             if(SUCCEEDED(c.uia->ElementFromPoint(point,&raw)) && raw) {
                 Ptr<IUIAutomationElement> under(raw);
                 BOOL equal=FALSE;
-                if(SUCCEEDED(c.uia->CompareElements(e.get(),under.get(),&equal)) && equal) flags|=64;
+                const HRESULT compare_status=c.uia->CompareElements(e.get(),under.get(),&equal);
+                if(SUCCEEDED(compare_status) && equal) flags|=64;
+                if(edit_hit) edit_hit->uia_compare=SUCCEEDED(compare_status)?
+                    (equal?"same":"different"):"compare_unavailable";
             }
             if(c.owns(e.get())) flags|=128;
         }
@@ -1909,6 +2081,17 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         ComposerScan scan{c};
         EnumChildWindows(c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&scan));
         if(!c.guard()) return 32;
+        const auto identity=room_win32_identity(c);
+        if(!c.guard() || !identity.active.hwnd || !identity.active.rect_valid ||
+           !EqualRect(&identity.active.rect,&c.bounds)) return 32;
+        std::printf(",\"room_win32_identity\":");
+        write_room_win32_identity(identity);
+        std::printf(",\"room_edit_hits\":[");
+        for(size_t i=0;i<room_edit_hits.size();++i) {
+            if(i) std::putchar(',');
+            write_room_edit_hit(room_edit_hits[i]);
+        }
+        std::putchar(']');
         const char *native_probe=scan.ambiguous?"ambiguous":scan.found?"unique_geometry":"missing";
         std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
         for(size_t i=0;i<room_edit_meta.size();++i) {

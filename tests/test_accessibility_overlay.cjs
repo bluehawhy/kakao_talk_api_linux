@@ -1,6 +1,7 @@
 const test=require("node:test"), assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const html=fs.readFileSync(new URL("../index.html",`file://${__filename}`),"utf8");
 const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('const el = id => document.getElementById("uia-inspect-"'));
+const identityScript=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes("const uiaRoomIdentity="));
 class Node {
   constructor(){this.children=[];this.events={};this.attrs={};this.style={setProperty:(key,value)=>this.style[key]=value};this.scrolls=0}
   addEventListener(n,f){this.events[n]=f}
@@ -20,7 +21,7 @@ function fixture(api){
     URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL:x=>revoked.push(x)},
     api:async (path,options)=>{requests.push(path);return api(path,options)},expireSession:()=>{}};
   world.window.matchMedia=()=>({matches:true});
-  vm.runInNewContext(script,world);
+  vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
   return {world,requests,revoked,el:n=>get("uia-inspect-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const example={total:2,bounds:[0,0,400,640],png:"AA==",name_scope:"signed_in_main",names:[
@@ -164,4 +165,43 @@ test("comparison API failure is visible immediately below the button, even witho
   assert.doesNotMatch(f.el("status").textContent,/메인 창을 열고/);
   assert.equal(f.el("button").disabled,false);
   assert.match(html,/<button id="uia-inspect-button"[^>]*aria-describedby="uia-inspect-status"[^>]*>[^<]+<\/button>\s*<\/div>\s*<p id="uia-inspect-status"[^>]*role="status"/);
+});
+
+test("read-only current room identity separates X11 XID from Win32 HWND and shows selected Edit ancestors safely",async()=>{
+  const ref={state:"same_process",hwnd:48879,pid:555,class_name:"KakaoWindow",rect:[1,2,380,640],is_active:true};
+  const foreign={state:"foreign_process",hwnd:999999,pid:999998,class_name:"NEVER-SHOW-FOREIGN",rect:[3,4,380,640],is_active:false};
+  const absent={state:"absent"};
+  const wi={x11:{window_id:123456,pid:444,rect:[1,2,380,640]},
+    win32:{active:ref,root:ref,root_owner:absent,uia_root:{role:50032,native_window:ref,pid_state:"same"}}};
+  const hit={id:2,center:[150,530],native_window:ref,uia_pid_state:"unavailable",hit:foreign,root:foreign,parent:{state:"unavailable"},
+    owner:absent,root_owner:{state:"not_sampled"},hit_root_same:false,hit_pid_same:null,uia_compare:"element_from_point_unavailable"};
+  const f=fixture(()=>({...room,window_identity:wi,room_edit_hits:[hit]}));
+  f.session("viewer");await f.el("button").fire("click");
+  assert.equal(f.el("identity").hidden,false);
+  assert.match(f.el("identity-text").textContent,/X11 활성 XID 123456 \(0x1E240\).*Linux PID 444/);
+  assert.match(f.el("identity-text").textContent,/Win32 활성: HWND 48879 \(0xBEEF\).*KakaoWindow.*Win32 PID 555/);
+  assert.match(f.el("identity-text").textContent,/UIA 루트 역할 50032 · UIA PID 일치/);
+  assert.equal(f.el("hit-detail").hidden,true);
+  assert.match(f.el("rows").children[1].children[5].textContent,/Hit Root 불일치 · Hit PID 미확인 · UIA 요소 ElementFromPoint 제공 안 됨/);
+  f.el("rows").children[1].children[0].children[0].fire("click");
+  const shown=f.el("hit-text").textContent;
+  assert.equal(f.el("hit-detail").hidden,false);
+  assert.match(shown,/#2 · 실제 화면 절대 좌표 150, 530/);
+  assert.match(shown,/WindowFromPoint: 다른 프로세스 · ID 비공개/);
+  assert.match(shown,/Hit Parent: 제공 안 됨/);
+  assert.match(shown,/Hit Owner: 없음/);
+  assert.match(shown,/Hit Root Owner: 미검사/);
+  assert.doesNotMatch(shown,/999999|999998|NEVER-SHOW-FOREIGN/);
+  assert.equal(f.requests.length,1);
+  f.el("rows").children[1].children[0].children[0].fire("click");
+  assert.equal(f.el("hit-detail").hidden,true);
+  assert.equal(f.el("hit-text").textContent,"");
+  f.el("dialog").close();
+  assert.equal(f.el("identity").hidden,true);assert.equal(f.el("identity-text").textContent,"");
+});
+test("main comparison discards unexpected room identity and hit fields",async()=>{
+  const f=fixture(()=>({...example,window_identity:{x11:{window_id:123},win32:{}},room_edit_hits:[{id:1}]}));
+  f.session("viewer");await f.el("button").fire("click");
+  assert.equal(f.el("identity").hidden,true);assert.equal(f.el("identity-text").textContent,"");
+  assert.equal(f.el("hit-detail").hidden,true);
 });

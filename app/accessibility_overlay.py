@@ -102,15 +102,113 @@ def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=f
     return entries
 
 
+WINDOW_REF_STATES=frozenset({"same_process","foreign_process","unavailable","absent","not_sampled"})
+WINDOW_REF_KEYS=frozenset({"state","hwnd","pid","class_name","rect","is_active"})
+PROVIDER_PID_STATES=frozenset({"same","different","unavailable"})
+UIA_COMPARE_STATES=frozenset({"same","different","element_from_point_unavailable",
+                              "compare_unavailable","not_sampled"})
+ROOM_HIT_KEYS=frozenset({"id","center","native_window","uia_pid_state","hit","root","parent","owner",
+                         "root_owner","hit_root_same","hit_pid_same","uia_compare"})
+RELATED_WINDOW_KEYS=("hit","root","parent","owner","root_owner")
+
+
+def _diagnostic_ref(ref, *, pid=None, hwnd=None):
+    """Validate fixed structural results; foreign/unknown windows have no data."""
+    if (not isinstance(ref,dict) or set(ref)!=WINDOW_REF_KEYS or type(ref["state"]) is not str or
+            ref["state"] not in WINDOW_REF_STATES):
+        raise ValueError("invalid room window reference")
+    if ref["state"]!="same_process":
+        if any(ref[k] is not None for k in WINDOW_REF_KEYS-{"state"}):
+            raise ValueError("room window reference outside verified process")
+        return
+    ident,process,kind,rect,active=(ref[k] for k in ("hwnd","pid","class_name","rect","is_active"))
+    if (type(ident) is not int or not 1<=ident<=2**53-1 or
+            type(process) is not int or not 1<=process<=2**32-1 or type(active) is not bool or
+            (pid is not None and process!=pid) or (hwnd is not None and active!=(ident==hwnd)) or
+            (kind is not None and (type(kind) is not str or not re.fullmatch(r"[A-Za-z0-9_#.:{} -]{1,96}",kind))) or
+            (rect is not None and (not isinstance(rect,list) or len(rect)!=4 or
+             any(type(v) is not int for v in rect) or
+             not (-32768<=rect[0]<=32768 and -32768<=rect[1]<=32768 and
+                  1<=rect[2]<=16384 and 1<=rect[3]<=16384)))):
+        raise ValueError("invalid room window reference")
+
+
+def _room_identity_evidence(data):
+    identity=data.get("room_win32_identity")
+    fields={"active","root","root_owner","uia_root"}
+    if not isinstance(identity,dict) or set(identity)!=fields:
+        raise ValueError("invalid room Win32 identity")
+    active=identity["active"]
+    _diagnostic_ref(active)
+    if (active["state"]!="same_process" or not active["is_active"] or active["rect"]!=data["bounds"]):
+        raise ValueError("room Win32 identity geometry mismatch")
+    pid,hwnd=active["pid"],active["hwnd"]
+    for key in ("root","root_owner"):
+        _diagnostic_ref(identity[key],pid=pid,hwnd=hwnd)
+    uia=identity["uia_root"]
+    if (not isinstance(uia,dict) or set(uia)!={"role","native_window","pid_state"} or
+            (uia["role"] is not None and (type(uia["role"]) is not int or not 1<=uia["role"]<=100000)) or
+            type(uia["pid_state"]) is not str or uia["pid_state"] not in PROVIDER_PID_STATES):
+        raise ValueError("invalid room UIA root")
+    _diagnostic_ref(uia["native_window"],pid=pid,hwnd=hwnd)
+    rows={r[0]:r for r in data["rows"] if r[5]==50004}
+    hits=data.get("room_edit_hits")
+    if not isinstance(hits,list) or len(hits)!=len(rows):
+        raise ValueError("invalid room Edit hit metadata")
+    seen=set()
+    bx,by,_,_=data["bounds"]
+    for hit in hits:
+        if (not isinstance(hit,dict) or set(hit)!=ROOM_HIT_KEYS or type(hit["id"]) is not int or
+                hit["id"] not in rows or hit["id"] in seen or
+                type(hit["uia_pid_state"]) is not str or hit["uia_pid_state"] not in PROVIDER_PID_STATES or
+                type(hit["uia_compare"]) is not str or hit["uia_compare"] not in UIA_COMPARE_STATES or
+                any(hit[k] is not None and type(hit[k]) is not bool for k in ("hit_root_same","hit_pid_same"))):
+            raise ValueError("invalid room Edit hit metadata")
+        seen.add(hit["id"])
+        for key in ("native_window",*RELATED_WINDOW_KEYS):
+            _diagnostic_ref(hit[key],pid=pid,hwnd=hwnd)
+        _,x,y,w,h,_,_,nav,_,_,flags=rows[hit["id"]]
+        if (hit["uia_pid_state"]=="same")!=bool(flags&8):
+            raise ValueError("room Edit evidence inconsistent")
+        native=hit["native_window"]
+        if ((native["state"]=="same_process" and (flags&5)!=5) or
+                (native["state"]=="foreign_process" and (not flags&1 or flags&4)) or
+                (native["state"]=="absent" and flags&1) or native["state"]=="not_sampled"):
+            raise ValueError("room Edit evidence inconsistent")
+        if nav:
+            center=hit["center"]
+            if (not isinstance(center,list) or len(center)!=2 or any(type(v) is not int for v in center) or
+                    center!=[bx+x+w//2,by+y+h//2] or hit["uia_compare"]=="not_sampled" or
+                    hit["hit"]["state"]=="not_sampled"):
+                raise ValueError("invalid room Edit hit center")
+            if ((hit["hit_root_same"] is True)!=bool(flags&16) or
+                    (hit["hit_pid_same"] is True)!=bool(flags&32) or
+                    (hit["uia_compare"]=="same")!=bool(flags&64)):
+                raise ValueError("room Edit evidence inconsistent")
+            state=hit["hit"]["state"]
+            if ((state=="same_process" and hit["hit_pid_same"] is not True) or
+                    (state=="foreign_process" and hit["hit_pid_same"] is not False)):
+                raise ValueError("room Edit evidence inconsistent")
+            if state!="same_process" and any(hit[k]["state"]!="not_sampled" for k in RELATED_WINDOW_KEYS[1:]):
+                raise ValueError("room Edit foreign ancestry not allowed")
+            root=hit["root"]
+            if root["state"]=="same_process" and root["is_active"]!=hit["hit_root_same"]:
+                raise ValueError("room Edit evidence inconsistent")
+        elif (hit["center"] is not None or any(hit[k] is not None for k in ("hit_root_same","hit_pid_same")) or
+              hit["uia_compare"]!="not_sampled" or any(hit[k]["state"]!="not_sampled" for k in RELATED_WINDOW_KEYS)):
+            raise ValueError("unexpected room Edit hit probe")
+
+
 def parse(raw, *, room=False, result_titles=False, include_names=False):
-    if len(raw) > 65536:
+    # The room-only ancestry report is bounded by the 256-row cap.
+    if len(raw) > (524288 if room and include_names else 65536):
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
     if include_names and not result_titles:
         optional.update(("names","name_scope","actionable"))
         if room:
-            optional.update(("room_edit_meta","room_native_edit_probe"))
+            optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -169,6 +267,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                     any(v not in (-1,0,1) for v in r[1:]) for r in meta) or
                 {r[0] for r in meta}!=edits):
             raise ValueError("invalid UIA room Edit metadata")
+        _room_identity_evidence(data)
         # This mode does not read values, synthetic composer rows or message
         # Name samples. All flags for those former proofs must remain absent.
         if data.get("name_evidence") or any(r[10]&(512|1024|2048|4096|8192|16384|32768|65536|131072|262144|524288)
@@ -585,6 +684,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if focus is not None:
             data["room_edit_diagnostics"]=room_edit_diagnostics(data)
             data.pop("room_edit_meta")
+            data["window_identity"]={"x11":{"window_id":focus.window,"pid":focus.pid,"rect":list(g1)},
+                                     "win32":data.pop("room_win32_identity")}
             # The provider's metadata is a read-only sample even when the
             # frame repaints. Never overlay it on a different image, never
             # issue a ticket, and tell the user why only geometry is shown.
@@ -593,6 +694,13 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                   "total":data["total"],"frame_stable":whole_frame,
                   "native_edit_probe":data["room_native_edit_probe"],
                   "edit_diagnostics":data["room_edit_diagnostics"]},flush=True)
+            # Keep only fixed structural evidence for verified same-process
+            # references; no title, Name, message, credentials or foreign ID.
+            sampled=[h for h in data["room_edit_hits"] if h["center"] is not None]
+            print("KAKAO_UIA_ROOM_IDENTITY",{"window_identity":data["window_identity"],
+                  "sampled_count":len(sampled),"edit_hits":sampled[:24],
+                  "not_sampled_ids":[h["id"] for h in data["room_edit_hits"] if h["center"] is None],
+                  "log_truncated":len(sampled)>24},flush=True)
         if focus is None or whole_frame:
             stream = BytesIO()
             second.save(stream, format="PNG")

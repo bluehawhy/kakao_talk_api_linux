@@ -391,6 +391,28 @@ class RawNameTests(unittest.TestCase):
             self.assertNotIn("private not returned",r.text)
 
 
+def room_window_ref(state="same_process", *, hwnd=100, pid=424, kind="EVA_Window",
+                    rect=(10,20,400,640), active=True):
+    if state!="same_process":
+        hwnd=pid=kind=rect=active=None
+    return {"state":state,"hwnd":hwnd,"pid":pid,"class_name":kind,
+            "rect":list(rect) if rect is not None else None,"is_active":active}
+
+
+def room_edit_hit(row, origin=(10,20), *, native=None, provider_pid="unavailable",
+                  hit=None, root=None, parent=None, owner=None, root_owner=None,
+                  root_same=None, pid_same=None, compare="not_sampled"):
+    idx,x,y,w,h,_,_,nav,*_=row
+    return {"id":idx,"center":[origin[0]+x+w//2,origin[1]+y+h//2] if nav else None,
+        "native_window":native or room_window_ref("unavailable"),
+        "uia_pid_state":provider_pid,"hit":hit or room_window_ref("not_sampled"),
+        "root":root or room_window_ref("not_sampled"),
+        "parent":parent or room_window_ref("not_sampled"),
+        "owner":owner or room_window_ref("not_sampled"),
+        "root_owner":root_owner or room_window_ref("not_sampled"),
+        "hit_root_same":root_same,"hit_pid_same":pid_same,"uia_compare":compare}
+
+
 class RoomComparisonTests(unittest.TestCase):
     """Current room comparison is strictly read-only and scope-bound."""
 
@@ -408,6 +430,21 @@ class RoomComparisonTests(unittest.TestCase):
             {"id":i,"status":"blocked_policy","source":None,"name":None} for i in range(1,7)
         ],"actionable":[],"room_native_edit_probe":"missing",
            "room_edit_meta":[[1,-1,-1,-1],[2,1,0,1],[3,-1,0,1],[4,0,0,1]]}
+        active=room_window_ref()
+        self.data["room_win32_identity"]={"active":active,"root":active,"root_owner":active,
+               "uia_root":{"role":50032,"native_window":active,"pid_state":"different"}}
+        rows=self.data["rows"]
+        self.data["room_edit_hits"]=[
+            room_edit_hit(rows[0],native=room_window_ref("absent")),
+            room_edit_hit(rows[1],provider_pid="same"),
+            room_edit_hit(rows[2],native=room_window_ref(hwnd=200,active=False,kind="Edit"),
+                hit=room_window_ref(hwnd=201,active=False,kind="EVA_Child"),root=active,
+                parent=active,owner=room_window_ref("absent"),root_owner=active,
+                root_same=True,pid_same=True,compare="compare_unavailable"),
+            room_edit_hit(rows[3],native=room_window_ref("absent"),hit=active,root=active,
+                parent=room_window_ref("foreign_process"),owner=room_window_ref("absent"),
+                root_owner=active,root_same=True,pid_same=True,compare="different"),
+        ]
         self.data["names"][5].update(status="read",source="uia_current_name",name="전송")
         self.control=Mock()
         self.control.window_geometry.return_value={"x":10,"y":20,"width":400,"height":640}
@@ -431,6 +468,13 @@ class RoomComparisonTests(unittest.TestCase):
         self.assertNotIn("_native_shell",out)
         self.assertNotIn("_native_geometry",out)
         self.assertNotIn("room_edit_meta",out)
+        self.assertNotIn("room_win32_identity",out)
+        self.assertEqual(out["window_identity"]["x11"],{"window_id":10,"pid":15,"rect":[10,20,400,640]})
+        self.assertEqual(out["window_identity"]["win32"]["active"]["hwnd"],100)
+        self.assertEqual(out["window_identity"]["win32"]["active"]["pid"],424)
+        self.assertEqual(out["window_identity"]["win32"]["uia_root"]["role"],50032)
+        self.assertEqual(out["room_edit_hits"][2]["uia_compare"],"compare_unavailable")
+        self.assertEqual(out["room_edit_hits"][2]["hit"]["hwnd"],201)
         self.assertTrue(out["room_frame_stable"])
         self.assertIn("png",out)
         first,narrow,wrong,eligible=out["room_edit_diagnostics"]
@@ -532,6 +576,8 @@ class RoomComparisonTests(unittest.TestCase):
             self.assertNotIn("action_ticket",result)
             self.assertNotIn("actionable",result)
             self.assertNotIn("_native_shell",result)
+            self.assertEqual(result["window_identity"],data["window_identity"])
+            self.assertEqual(result["room_edit_hits"],data["room_edit_hits"])
             self.assertTrue(inspect.call_args.kwargs["allow_current_room"])
             with Image.open(BytesIO(base64.b64decode(result["png"]))) as photo:
                 self.assertEqual(photo.size,(400,640))
@@ -541,3 +587,73 @@ class RoomComparisonTests(unittest.TestCase):
             data["room_frame_stable"]=False
             self.assertNotIn("png",client.post(path+"?image=true",headers=headers).json())
             issue.assert_not_called()
+
+
+    def test_same_process_hit_different_root_keeps_eligibility_blocked(self):
+        # 실제 입력 후보가 같은 프로세스 안의 별도 최상위 창에 걸리는
+        # 경우에도 이전 HitRoot 필터는 유지하고 수치만 진단한다.
+        row=self.data["rows"][3]
+        row[-1]=32
+        foreign_root=room_window_ref(hwnd=300,kind="EVA_Overlay",active=False)
+        self.data["room_edit_hits"][3]=room_edit_hit(row,
+            native=room_window_ref("absent"),hit=foreign_root,root=foreign_root,
+            parent=room_window_ref("foreign_process"),owner=room_window_ref(),
+            root_owner=room_window_ref(),root_same=False,pid_same=True,compare="different")
+        result=self.inspect()
+        hit=result["room_edit_hits"][3]
+        self.assertEqual(hit["hit"]["hwnd"],300)
+        self.assertEqual(hit["root"]["class_name"],"EVA_Overlay")
+        self.assertEqual(hit["owner"]["hwnd"],100)
+        self.assertFalse(hit["hit_root_same"])
+        self.assertTrue(hit["hit_pid_same"])
+        self.assertFalse(result["room_edit_diagnostics"][3]["eligible"])
+
+    def test_foreign_process_reports_only_category_and_never_foreign_relationship_metadata(self):
+        # An unrelated hit provides only fixed negative/unknown receipts.
+        row=self.data["rows"][3]
+        row[-1]=0
+        self.data["room_edit_hits"][3]=room_edit_hit(row,
+            native=room_window_ref("absent"),hit=room_window_ref("foreign_process"),
+            root_same=False,pid_same=False,compare="element_from_point_unavailable")
+        result=self.inspect()
+        self.assertIsNone(result["room_edit_hits"][3]["hit"]["hwnd"])
+        self.assertEqual(result["room_edit_hits"][3]["root"]["state"],"not_sampled")
+        self.data["room_edit_hits"][3]["hit"]["hwnd"]=999
+        with self.assertRaisesRegex(ValueError,"outside verified process"):
+            overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True)
+        self.data["room_edit_hits"][3]["hit"]["hwnd"]=None
+        self.data["room_edit_hits"][3]["owner"]=room_window_ref()
+        with self.assertRaisesRegex(ValueError,"foreign ancestry"):
+            overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True)
+
+    def test_scope_geometry_hit_flags_and_private_fields_rejected(self):
+        from copy import deepcopy
+        for change in (
+            lambda d:d["room_win32_identity"]["active"].update(rect=[0,0,400,640]),
+            lambda d:d["room_win32_identity"]["uia_root"].update(name="private"),
+            lambda d:d["room_edit_hits"][2]["hit"].update(pid=999),
+            lambda d:d["room_edit_hits"][2]["hit"].update(class_name="bad\nprivate"),
+            lambda d:d["room_edit_hits"][2].update(hit_pid_same=False),
+            lambda d:d["room_edit_hits"][2].update(center=[11,21]),
+            lambda d:d["room_edit_hits"][0].update(root=room_window_ref()),
+            lambda d:d["room_edit_hits"][2].update(uia_compare="same"),
+        ):
+            data=deepcopy(self.data)
+            change(data)
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps(data).encode(),room=True,include_names=True)
+
+    def test_native_readability_axes_distinguish_unknown_vs_negative(self):
+        row=self.data["rows"][3]
+        row[-1]=32
+        hit=room_window_ref(hwnd=250,active=False,kind="EVA_Window")
+        self.data["room_edit_hits"][3]=room_edit_hit(row,native=room_window_ref("unavailable"),
+            hit=hit,root=room_window_ref("unavailable"),parent=room_window_ref("absent"),
+            owner=room_window_ref("absent"),root_owner=room_window_ref("unavailable"),
+            root_same=None,pid_same=True,compare="compare_unavailable")
+        result=self.inspect()["room_edit_hits"][3]
+        self.assertIsNone(result["hit_root_same"])
+        self.assertTrue(result["hit_pid_same"])
+        self.assertEqual(result["uia_compare"],"compare_unavailable")
+        self.assertEqual(result["native_window"]["state"],"unavailable")
+        self.assertEqual(result["root"]["state"],"unavailable")
