@@ -16,7 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool, StrictStr
 
-from app.settings import InvalidSettings, load_settings, update_desktop
+from app.runtime.settings import InvalidSettings, load_settings, update_desktop
 
 PASSFILE = Path(os.environ.get("KAKAO_SETTINGS_DIR", "/data/settings")) / ".debug-vnc-pass"
 STATE = Path("/tmp/kakao-debug-state")
@@ -284,7 +284,7 @@ def viewer_asset(asset_path: str) -> Response:
         return HTMLResponse(_managed_viewer_html(), headers={"Cache-Control": "no-store"})
     if asset_path == "managed-client.js":
         return FileResponse(
-            Path(__file__).with_name("viewer_client.js"), media_type="text/javascript",
+            Path(__file__).parent / "viewer" / "viewer_client.js", media_type="text/javascript",
             headers={"Cache-Control": "no-store"},
         )
     if asset_path == "managed-vnc.html":
@@ -301,7 +301,7 @@ def viewer_asset(asset_path: str) -> Response:
 
 
 def _managed_viewer_html() -> str:
-    return Path(__file__).with_name("viewer_managed.html").read_text(encoding="utf-8")
+    return (Path(__file__).parent / "viewer" / "viewer_managed.html").read_text(encoding="utf-8")
 
 
 @app.websocket("/websockify")

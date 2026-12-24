@@ -1,0 +1,452 @@
+"""An explicit, volatile read of the already open KakaoTalk text bubbles."""
+from __future__ import annotations
+
+import hashlib
+import re
+from collections import Counter
+from dataclasses import dataclass
+from io import BytesIO
+import json
+import math
+import time
+
+from PIL import Image, ImageChops, ImageOps
+
+from app.ocr import chat_ocr, screen_ocr
+from app.desktop import window_maximize
+from app.handler.auto_self_room import _geometry
+from app.handler.closed_room_target import Shell
+from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
+from app.handler.internal_draft import current_focus
+from app.handler.named_chat import NamedChatError
+from app.desktop.window_render import chat_surface_edge, room_surface_state
+
+
+MAX_ROWS = 24
+MAX_TEXT = 2048
+MAX_NATIVE_BYTES = 72_000
+MAX_SECONDS = 18
+
+
+class BubbleReadError(DesktopError):
+    """A fixed rejection reason; do not log names, images or message text."""
+
+
+def _text_valid(s):
+    return (isinstance(s, str) and 0 < len(s) <= MAX_TEXT and bool(s.strip())
+            and all(c in "\r\n\t" or (ord(c) >= 32 and not 127 <= ord(c) <= 159
+                                       and not 0xd800 <= ord(c) <= 0xdfff) for c in s))
+
+
+def parse_native(raw, n):
+    """Strict native schema. A contradictory provider result is not absence."""
+    if len(raw) > MAX_NATIVE_BYTES:
+        raise BubbleReadError("visible_bubbles_native_invalid")
+    try:
+        data = json.loads(raw)
+        rows, conflicts = data["rows"], data["ambiguous"]
+        if (set(data) != {"rows", "ambiguous"} or type(rows) is not list or type(conflicts) is not list
+                or len(rows) + len(conflicts) > n
+                or any(type(i) is not int or not 0 <= i < n for i in conflicts)
+                or len(set(conflicts)) != len(conflicts)):
+            raise ValueError
+        answers = {}
+        for row in rows:
+            if type(row) is not list or len(row) != 3:
+                raise ValueError
+            i, source, text = row
+            if (type(i) is not int or not 0 <= i < n or i in answers or i in conflicts
+                    or source not in ("uia", "msaa") or not _text_valid(text)):
+                raise ValueError
+            answers[i] = (source, text)
+        return answers, set(conflicts)
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        raise BubbleReadError("visible_bubbles_native_invalid") from None
+
+
+def _native_text(name, bounds, origin, boxes, deadline, *, expected_xid=None):
+    """Only send rectangles proved inside the visible conversation crop."""
+    remaining = deadline - time.monotonic()
+    if not boxes or remaining < 2.5:
+        return {}, set(), "unavailable"
+    ox, oy = origin
+    rects = [bounds] + [(ox+l, oy+t, ox+r, oy+b) for l,t,r,b in (box.rect for box in boxes)]
+    spec = ";".join(",".join(str(value) for value in rect) for rect in rects)
+    try:
+        raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "read_visible_bubbles", name, spec,
+                   timeout=min(3.0, remaining-1.5),expected_xid=expected_xid)
+    except DesktopCommandError as e:
+        # A concrete Wine owner/geometry rejection is not 'no provider'.
+        if e.returncode in (32, 39):
+            raise BubbleReadError("visible_bubbles_window_changed") from None
+        return {}, set(), "timeout" if e.kind == "timeout" else "unavailable"
+    answers, conflicts = parse_native(raw, len(boxes))
+    return answers, conflicts, "matched" if answers else ("conflict" if conflicts else "no_scoped_text")
+
+
+# Leave the existing language thresholds intact; the two recovery profiles
+# must each also pass them on individual (unmerged) words.
+_MIN_WORD, _MIN_MEAN = 58, 72
+_HANGUL = re.compile(r"[가-힣ㄱ-ㅎㅏ-ㅣ]+")
+
+
+@dataclass(frozen=True)
+class _Profile:
+    text: str | None
+    status: str
+    score: float | None = None
+    layout_refined: bool = False
+    korean_evidence: bool = False
+
+
+def _tight_hangul_seam(left, right, gray):
+    """Only remove a TSV delimiter when original ink confirms a tight seam."""
+    if not (_HANGUL.fullmatch(left.text) and _HANGUL.fullmatch(right.text)):
+        return False
+    l, r = left.x+left.width, right.x
+    top, bottom = max(left.y,right.y), min(left.y+left.height,right.y+right.height)
+    # On a small UI font a legitimate space may measure only two pixels.
+    # A conservative single source-pixel gap avoids treating it as a seam.
+    close = 1
+    if not (0 < left.x < l <= gray.width and 0 < r < r+right.width <= gray.width
+            and 0 <= top < bottom <= gray.height and bottom-top >= min(left.height,right.height)*.65
+            and -1 <= r-l <= close):
+        return False
+    # Windowed pixel votes, still at original resolution: a Tesseract box
+    # that overlaps another word or extends into blank padding is not proof.
+    pad = min(3,close+1)
+    width = min(gray.width,r+pad)-max(0,l-pad)
+    if width <= 0:
+        return False
+    x0 = max(0,l-pad)
+    pixels = gray.crop((x0,top,x0+width,bottom)).tobytes()
+    ink = {x0+x for x in range(width)
+           if sum(pixels[y*width+x] < 135 for y in range(bottom-top)) >= max(1,(bottom-top)//7)}
+    left_ink = [x for x in ink if l-pad <= x < l and x < r]
+    right_ink = [x for x in ink if r <= x < r+pad and x >= l]
+    return bool(left_ink and right_ink and min(right_ink)-max(left_ink)-1 <= close)
+
+
+def _render_rows(rows, layout=None):
+    rendered = []
+    for row in rows:
+        parts = [row[0].text]
+        for left, right in zip(row,row[1:]):
+            parts.append("" if layout is not None and _tight_hangul_seam(left,right,layout) else " ")
+            parts.append(right.text)
+        rendered.append("".join(parts))
+    return "\n".join(rendered)
+
+
+def _profile(body, *, language, psm, scale, deadline, min_word, min_mean, layout=None, strict=False):
+    """Read one proven bubble, never returning a low-confidence candidate."""
+    if time.monotonic() >= deadline-.15:
+        return _Profile(None,"time_budget")
+    try:
+        raw_rows = chat_ocr._read(body,language=language,psm=psm,origin=(0,0),scale=(scale,scale),border=16,
+                                  deadline=min(deadline,time.monotonic()+1.2),join_hangul=False)
+    except (DesktopError,OSError,ValueError):
+        return _Profile(None,"ocr_unavailable")
+    raw_words=[word for row in raw_rows or [] for word in row]
+    if not raw_words:
+        return _Profile(None,"ocr_no_text")
+    reliable = [word for word in raw_words if math.isfinite(word.confidence) and word.confidence >= min_word]
+    korean = sum("가" <= char <= "힣" for word in reliable for char in word.text) >= 3
+    # Keep the established baseline scoring/grouping. New refinements need
+    # confidence in every unmerged TSV word, so an average cannot hide a weak one.
+    words = [word for row in raw_rows for word in screen_ocr._join_hangul_fragments(row)]
+    raw_score = sum(word.confidence for word in raw_words)/len(raw_words)
+    raw_pass = len(reliable)==len(raw_words) and raw_score>=min_mean
+    if ((strict and not raw_pass)
+            or any(not math.isfinite(word.confidence) or word.confidence < min_word for word in words)):
+        return _Profile(None,"ocr_low_confidence",korean_evidence=korean)
+    score=sum(word.confidence for word in words)/len(words)
+    ordered = chat_ocr._reading_order(words)
+    baseline = _render_rows(ordered)
+    if score < min_mean or not _text_valid(baseline) or not any(c.isalnum() for c in baseline):
+        return _Profile(None,"ocr_low_confidence",korean_evidence=korean)
+    text = _render_rows(ordered,layout) if layout is not None and raw_pass else baseline
+    return _Profile(text,"read",round(min(score,raw_score) if strict else score,1),text!=baseline,korean)
+
+
+def _bilingual_retry(raw, *, layout, deadline):
+    """Recover only after two qualifying variants independently agree."""
+    if raw.width*raw.height*16>1_600_000 or time.monotonic()>=deadline-.65:
+        return None
+    gray=ImageOps.autocontrast(raw,cutoff=0)
+    single_line=raw.height<=32
+
+    def attempt(raster, scale, resampling, psm):
+        if time.monotonic()>=deadline-.25:
+            return None
+        reading=_profile(raster.resize((raw.width*scale,raw.height*scale),resampling),
+                         language="kor+eng",psm=psm,scale=scale,deadline=deadline,
+                         min_word=_MIN_WORD,min_mean=_MIN_MEAN,layout=layout,strict=True)
+        return reading if reading.text is not None and reading.korean_evidence else None
+
+    first=attempt(gray,4,Image.Resampling.BICUBIC,6)
+    second=attempt(gray,2,Image.Resampling.LANCZOS,7 if single_line else 6)
+    if first is None and second is None:
+        return None
+    if first is None or second is None:
+        # A contrasting raster is only useful to corroborate a qualifying
+        # reading. Never arbitrate between two contradictory valid results.
+        sharp=gray.point(lambda pixel: 0 if pixel<169 else 255)
+        first,second=first or second,attempt(sharp,3,Image.Resampling.LANCZOS,6)
+        if second is None:
+            return None
+    if first.text!=second.text:
+        return None,"ocr_bilingual_disagreement",None,None
+    return first.text,"read",min(first.score,second.score),"bilingual_recovered"
+
+
+def _ocr_text(crop, *, deadline):
+    """Read an in-memory crop only; separate layout proof from character recovery."""
+    if time.monotonic() >= deadline-.15:
+        return None,"time_budget",None,None
+    if min(crop.size) <= 6:
+        return None,"unsupported",None,None
+    raw=crop.crop((3,3,crop.width-3,crop.height-3)).convert("L")
+    scale=3 if raw.width*raw.height < 100_000 else 2
+    layout=ImageOps.autocontrast(raw,cutoff=1)
+    body=layout.resize((raw.width*scale,raw.height*scale),Image.Resampling.LANCZOS)
+    base=_profile(body,language="kor+eng",psm=7 if crop.height<=33 else 6,scale=scale,
+                  deadline=deadline,min_word=_MIN_WORD,min_mean=_MIN_MEAN,layout=layout)
+    if base.text is not None:
+        return base.text,base.status,base.score,"bilingual_geometry" if base.layout_refined else "bilingual"
+    if base.status=="ocr_low_confidence" and base.korean_evidence:
+        recovery=_bilingual_retry(raw,layout=layout,deadline=deadline)
+        if recovery is not None:
+            return recovery
+    if crop.height>45 or time.monotonic()>=deadline-.65:
+        return None,base.status,None,None
+    a=_profile(body,language="eng",psm=7,scale=scale,deadline=deadline,min_word=72,min_mean=80)
+    if not a.text or not re.fullmatch(r"[\x20-\x7e]+",a.text) or len(re.findall(r"[A-Za-z]",a.text))<2:
+        return None,base.status,None,None
+    # Distinct English preprocessing and segmentation keep the existing
+    # read-only short-Latin fallback separate from the bilingual retry.
+    contrast=ImageOps.autocontrast(raw,cutoff=2)
+    contrast=contrast.point(lambda c: 0 if c<146 else 255).resize(body.size,Image.Resampling.NEAREST)
+    b=_profile(contrast,language="eng",psm=6,scale=scale,deadline=deadline,min_word=72,min_mean=80)
+    if a.text!=b.text:
+        return None,"ocr_english_disagreement",None,None
+    return a.text,"read",min(a.score,b.score),"english_confirmed"
+
+
+def _surface_without_boxes(page):
+    """Observe palette, not content; 'flat blue' never proves an empty room."""
+    sample=list(page.resize((48,32),Image.Resampling.NEAREST).convert("RGB").getdata())
+    r,g,b=Counter(sample).most_common(1)[0][0]
+    if 130<=r<=215 and r+7<=g<=240 and g+5<=b<=255:
+        uniform=sum(abs(rr-r)<=2 and abs(gg-g)<=2 and abs(bb-b)<=2 for rr,gg,bb in sample)
+        if uniform*1000>=len(sample)*998:
+            return "flat_blue"
+    return "no_qualified_shapes"
+
+
+def _bounds(frame):
+    """Independently check a real history-to-input separator, even at max size."""
+    w,h = frame.size
+    edge = chat_surface_edge(frame)
+    top = max(72,min(112,int(h*.13)))
+    if edge is None or edge-5-top < 80:
+        raise BubbleReadError("visible_bubbles_boundary_unverified")
+    rect = (2,top,w-2,edge-5)
+    width,height = rect[2]-rect[0],rect[3]-rect[1]
+    if (not chat_ocr.MIN_WIDTH <= width <= 1280 or not chat_ocr.MIN_HEIGHT <= height <= 1000
+            or width*height > chat_ocr.MAX_AREA):
+        raise BubbleReadError("visible_bubbles_region_too_large")
+    return rect
+
+
+def _same(a,b):
+    return a.size == b.size and ImageChops.difference(a,b).getbbox() is None
+
+
+def _owned_geometry(hybrid, focus, authorize):
+    hybrid._guard_room(focus,authorize)
+    size=hybrid.desktop.window_geometry(focus.window)
+    shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,size["width"],size["height"])
+    geo=_geometry(shell)
+    hybrid._guard_room(focus,authorize)
+    return shell,geo
+
+
+def _owned_frame(hybrid,focus,authorize,shell,geo):
+    """Capture a fresh, completely visible frame of the exact native room."""
+    x,y,w,h=geo
+    bounds=(x,y,x+w,y+h)
+    title_hashes={hashlib.sha256((focus.title+suffix).encode()).hexdigest() for suffix in ("","\n")}
+    hybrid._guard_room(focus,authorize)
+    if _geometry(shell)!=geo:
+        raise BubbleReadError("visible_bubbles_window_changed")
+    png,actual,context=hybrid.desktop.capture_foreground_png(expected_window_id=focus.window)
+    if (context[0]!=focus.window or context[1] not in title_hashes or tuple(context[2:])!=geo
+            or tuple(actual)!=bounds or _geometry(shell)!=geo):
+        raise BubbleReadError("visible_bubbles_window_changed")
+    hybrid._guard_room(focus,authorize)
+    with Image.open(BytesIO(png)) as image:
+        if not (0<=x<x+w<=image.width and 0<=y<y+h<=image.height):
+            raise BubbleReadError("visible_bubbles_window_changed")
+        return image.crop(bounds).convert("RGB")
+
+
+def _render_surface(frame):
+    """Classify structure only: do not query message text or run OCR."""
+    try:
+        rect=_bounds(frame)
+    except BubbleReadError:
+        state=room_surface_state(frame)
+        return ("white_blank" if state=="white_blank" else "boundary_unverified"),0,None
+    page=frame.crop(rect)
+    boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True)
+    return ("detected_shapes" if boxes else _surface_without_boxes(page)),len(boxes),page
+
+
+def redraw_after_open(hybrid,focus,authorize):
+    """After an explicit verified Open, resize exactly once and observe fresh paint.
+
+    A blue history pane with a real composer edge isn't proof of drawn
+    bubbles. Normal→maximize or maximized→restore requests use the existing
+    measured foreground-window control, not a blind shortcut. This operation
+    never navigates, types, scrolls, extracts text or writes history. A later
+    visible-bubble read remains read-only and must acquire its own fresh frame.
+    """
+    receipt={"resize_confirmed":False,"before":None,"after":None,
+             "before_surface":"unverified","surface":"unverified","count":0}
+    def finish(reason):
+        receipt["reason"]=reason
+        # The receipt contains dimensions, counts and fixed states only.
+        print("KAKAO_ROOM_OPEN_REDRAW "+json.dumps(receipt,separators=(",",":")),flush=True)
+        return receipt
+
+    with desktop_transaction(timeout=3):
+        authorize()
+        expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+        try:
+            shell,geo=_owned_geometry(hybrid,focus,authorize)
+            before=_owned_frame(hybrid,focus,authorize,shell,geo)
+            receipt["before"]=list(geo[2:])
+            receipt["before_surface"]=_render_surface(before)[0]
+            mode=window_maximize.display_mode(authorize,expected=expected)
+            action={"normal":"maximize","maximized":"restore"}.get(mode["mode"])
+            wanted={"maximize":"maximized","restore":"normal"}.get(action)
+            if (mode["state"]!="observed" or action is None or
+                    mode.get("geometry",{}).get("after")!=receipt["before"] or _geometry(shell)!=geo):
+                return finish("render_resize_unconfirmed")
+            hybrid._guard_room(focus,authorize)
+            # No later retry if the action or its effect is uncertain.
+            result=window_maximize.display_mode(authorize,action,expected=expected)
+            measured=result.get("geometry",{})
+            if (result["state"]!="changed" or result["mode"]!=wanted or
+                    measured.get("before")!=receipt["before"] or measured.get("after") is None or
+                    measured["after"]==receipt["before"]):
+                return finish("render_resize_unconfirmed")
+            receipt["resize_confirmed"]=True
+            receipt["after"]=measured["after"]
+            shell,geo=_owned_geometry(hybrid,focus,authorize)
+            if list(geo[2:])!=receipt["after"]:
+                return finish("render_window_changed")
+            # The old frame/rectangle is discarded. A late Wine redraw may
+            # require several fresh captures; at most four, with no further
+            # resize and no input. Two consecutive stable conversation crops
+            # with shapes give positive evidence of rendered bubbles.
+            previous=None
+            stable=False
+            for _ in range(4):
+                time.sleep(.35)
+                frame=_owned_frame(hybrid,focus,authorize,shell,geo)
+                state,count,page=_render_surface(frame)
+                receipt.update(surface=state,count=count)
+                stable=(previous is not None and state==previous[0] and count==previous[1] and
+                        page is not None and previous[2] is not None and _same(previous[2],page))
+                if stable and count>0:
+                    hybrid._guard_room(focus,authorize)
+                    return finish("detected_shapes")
+                previous=(state,count,page)
+            hybrid._guard_room(focus,authorize)
+            if state in {"white_blank","boundary_unverified"} or stable:
+                return finish(state)
+            return finish("render_frame_changed")
+        except (DesktopError,NamedChatError,OSError,ValueError,TypeError,KeyError):
+            # No replacement window, click, second resize or text attempt.
+            return finish("render_window_changed" if receipt["resize_confirmed"] else "render_resize_unconfirmed")
+
+
+def capture(hybrid, expected_room, authorize):
+    """No navigation, focus changes, resize, scrolling, files, or DB writes."""
+    deadline = time.monotonic()+MAX_SECONDS
+    with desktop_transaction(timeout=3):
+        authorize()
+        focus = current_focus()
+        if focus.title != expected_room:
+            raise BubbleReadError("visible_bubbles_room_changed")
+        shell,geo=_owned_geometry(hybrid,focus,authorize)
+        x,y,w,h=geo
+        bounds=(x,y,x+w,y+h)
+
+        def frame():
+            if time.monotonic() >= deadline:
+                raise BubbleReadError("visible_bubbles_time_budget")
+            return _owned_frame(hybrid,focus,authorize,shell,geo)
+
+        first, second = frame(), frame()
+        rect = _bounds(first)
+        if _bounds(second) != rect:
+            raise BubbleReadError("visible_bubbles_frame_changed")
+        page = second.crop(rect)
+        if not _same(first.crop(rect),page):
+            raise BubbleReadError("visible_bubbles_frame_changed")
+        # A uniformly blue view can mean Wine did not draw it; 'no detected
+        # text bubbles' is deliberately not proof of an empty conversation.
+        details={}
+        boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True,details=details)
+        clipped=details["clipped"]
+        limited=details["found"]>MAX_ROWS
+        boxes=boxes[-MAX_ROWS:]  # Keep the bottom-most visible rows, in display order.
+        surface="detected_shapes" if boxes else _surface_without_boxes(page)
+        if boxes:
+            answers,conflicts,provider=_native_text(focus.title,bounds,(x+rect[0],y+rect[1]),boxes,deadline,expected_xid=focus.window)
+        else:
+            answers,conflicts,provider={},set(),"not_run_no_boxes"
+        items=[]
+        counts=Counter()
+        for i,box in enumerate(boxes):
+            direction="incoming" if box.side=="left" else "outgoing"
+            source,body=answers.get(i,(None,None))
+            score=profile=None
+            if source:
+                status="read"
+            elif i in conflicts:
+                status="provider_conflict"
+            else:
+                # Give lower visible bubbles time even if early OCR rescans
+                # stall; preserve display order in the returned list.
+                remaining=max(0,deadline-2-time.monotonic())
+                row_deadline=time.monotonic()+min(2.8,remaining/(len(boxes)-i))
+                body,status,score,profile=_ocr_text(page.crop(box.rect),deadline=row_deadline)
+                if body is not None:
+                    source="ocr"
+            counts[source or status]+=1
+            if profile in {"english_confirmed","bilingual_geometry","bilingual_recovered"}:
+                counts[profile]+=1
+            items.append({"direction":direction,"source":source,"status":status,"text":body,
+                          "ocr_score":score,"ocr_profile":profile})
+        last = frame()
+        if _bounds(last) != rect or not _same(last.crop(rect),page):
+            raise BubbleReadError("visible_bubbles_frame_changed")
+        authorize()
+        read_count=sum(counts[s] for s in ("uia","msaa","ocr"))
+        print("KAKAO_VISIBLE_BUBBLES",provider,"surface",surface,"count",len(items),
+              "uia",counts["uia"],"msaa",counts["msaa"],"ocr",counts["ocr"],
+              "english",counts["english_confirmed"],"unread",len(items)-read_count,
+              "no_text",counts["ocr_no_text"],"low_score",counts["ocr_low_confidence"],
+              "english_conflict",counts["ocr_english_disagreement"],
+              "layout_refined",counts["bilingual_geometry"],"bilingual_recovered",counts["bilingual_recovered"],
+              "bilingual_conflict",counts["ocr_bilingual_disagreement"],"clipped",clipped,
+              "limited",limited,"unanchored",details["unanchored"],flush=True)
+        return {"room_name":focus.title,
+                "state":"no_detected_text" if not items else
+                    ("partial" if read_count<len(items) or clipped or limited else "read"),
+                "items":items,"clipped":clipped,"limited":limited,"surface":surface,
+                "clipped_or_limited":clipped or limited}

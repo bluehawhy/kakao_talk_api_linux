@@ -1,0 +1,979 @@
+"""Read-only, viewer-authenticated UIA geometry compared to a stable X11 frame.
+
+Explicit Name diagnostics may return scoped labels, never native handles.
+The numbered rows are diagnostic
+and must never become click targets. Existing send ownership guards are unchanged.
+"""
+from __future__ import annotations
+
+import base64
+from io import BytesIO
+import json
+import os
+import re
+
+from PIL import Image, ImageChops, ImageDraw
+
+from app.handler.auto_self_room import _geometry, _main_shell
+from app.handler.closed_room_target import NativeSearch, Shell, shell_identity
+from app.handler.internal_draft import current_focus
+from app.handler.internal_room_target import assert_unique_room
+from app.uia.room_bubble_diagnostics import validate_room_bubbles, clipped_edit_masks
+from app.desktop.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
+
+
+TITLE_SCOPE_REASONS=frozenset({
+    "verified","focus_unverified","caret_unverified","native_chat_view_unverified",
+    "search_edit_ambiguous","search_edit_missing","search_edit_owner_or_safety_unverified",
+    "search_edit_enabled_unverified","search_edit_nonpassword_unverified","search_edit_win32_hit_unverified",
+})
+TITLE_CHAT_PROVEN=frozenset({"uia_header","msaa_header","msaa_selected_tab"})
+TITLE_CHAT_UNPROVEN=frozenset({"msaa_ambiguous","msaa_tab_not_selected","no_native_chats_proof","msaa_unavailable",
+                              "uia_visibility_unavailable","uia_visibility_and_msaa_unavailable"})
+
+
+PUBLIC_MAIN_NAMES=frozenset({
+    "채팅","채팅 탭","채팅 목록","채팅목록","Chats","Chat","친구","친구 탭","친구 목록","친구목록",
+    "Friends","검색","검색하기","검색 버튼","채팅 검색","채팅방 검색","채팅방검색","채팅방 검색하기",
+    "채팅 검색하기","채팅방 찾기","대화 검색","채팅방 참여자 검색","Search","Search chats","Find chat",
+    "더보기","설정","새 채팅","오픈채팅","새로운 채팅","채팅방, 참여자 검색","채팅방 및 참여자 검색",
+    "More","Settings","New chat","Open Chat",
+})
+PUBLIC_ROOM_NAMES=PUBLIC_MAIN_NAMES|frozenset({
+    "전송","Send","파일 첨부","사진","이모티콘","메시지 입력","메시지 입력창",
+    "Attach file","Photo","Emoticon","Type a message","닫기","Close",
+})
+PUBLIC_LOGIN_NAMES=frozenset({
+    "카카오계정","카카오 계정","카카오계정 (이메일 또는 전화번호)","카카오계정(이메일 또는 전화번호)",
+    "이메일 또는 전화번호","아이디","비밀번호","Kakao Account","Email or phone number","Password",
+})
+NAME_SOURCES=frozenset({"uia_current_name","legacy_iaccessible"})
+NAME_STATES=frozenset({"read","empty","unavailable","blocked_policy","blocked_scope","owner_unverified"})
+PUBLIC_NAME_ROLES=frozenset({50000,50004,50019,50020,50034,50035})
+SENSITIVE_LIST_NAMES=re.compile(
+    r"비밀\s*번호|인증\s*(?:번호|코드)|일회용\s*(?:번호|코드)|보안\s*(?:번호|코드)|"
+    r"(?:access|refresh|session|bearer|api)[ _-]*(?:token|key)|"
+    r"password|passcode|verification[ _-]*code|(?<![a-z])otp(?![a-z])|(?<![0-9])[0-9]{6,8}(?![0-9])|"
+    r"gh[pousr]_[A-Za-z0-9_]{12,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}", re.I,
+)
+
+
+def _valid_list_name(name):
+    return (len(name.encode("utf-16-le",errors="surrogatepass"))<=256 and
+            all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in name))
+
+
+def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=frozenset(), redact_unknown=False):
+    """Reject unexpected text as well as claims outside the reported scope."""
+    if not isinstance(entries,list) or len(entries)!=len(ids):
+        raise ValueError("invalid UIA Name metadata")
+    seen=set()
+    allowed=PUBLIC_LOGIN_NAMES if login else PUBLIC_ROOM_NAMES if room else PUBLIC_MAIN_NAMES
+    for e in entries:
+        if (not isinstance(e,dict) or set(e)!={"id","status","source","name"} or
+                type(e["id"]) is not int or e["id"] not in ids or e["id"] in seen or
+                type(e["status"]) is not str or e["status"] not in NAME_STATES or
+                (e["source"] is not None and (type(e["source"]) is not str or e["source"] not in NAME_SOURCES))):
+            raise ValueError("invalid UIA Name evidence")
+        idx,status,source,name=(e[k] for k in ("id","status","source","name"))
+        if idx not in eligible and (status not in {"blocked_scope","blocked_policy","owner_unverified"} or source):
+            if not redact_unknown:
+                raise ValueError("UIA Name outside authorized scope")
+            e.update(status="blocked_policy",source=None,name=None)
+            seen.add(idx)
+            continue
+        if status=="read":
+            if (type(name) is not str or not 1<=len(name)<=128 or not source or
+                    not (name in allowed or (not login and not room and
+                         re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name)) or
+                         (idx in list_rows and _valid_list_name(name)))):
+                if not redact_unknown:
+                    raise ValueError("invalid scoped UIA Name")
+                e.update(status="blocked_policy",source=source,name=None)
+            if idx in list_rows and type(name) is str and SENSITIVE_LIST_NAMES.search(name):
+                # A provider can combine a title and preview. A secret label
+                # is enough to withhold that entire Name, not just its digits.
+                e.update(status="blocked_policy",name=None)
+        elif status=="empty":
+            if name!="" or not source:
+                raise ValueError("unproved empty UIA Name")
+        elif name is not None or (status!="blocked_policy" and source):
+            raise ValueError("invalid UIA Name state")
+        seen.add(idx)
+    return entries
+
+
+WINDOW_REF_STATES=frozenset({"same_process","foreign_process","unavailable","absent","not_sampled"})
+WINDOW_REF_KEYS=frozenset({"state","hwnd","pid","class_name","rect","is_active"})
+PROVIDER_PID_STATES=frozenset({"same","different","unavailable"})
+UIA_COMPARE_STATES=frozenset({"same","different","element_from_point_unavailable",
+                              "compare_unavailable","not_sampled"})
+ROOM_HIT_KEYS=frozenset({"id","center","native_window","uia_pid_state","hit","root","parent","owner",
+                         "root_owner","hit_root_same","hit_pid_same","uia_compare"})
+RELATED_WINDOW_KEYS=("hit","root","parent","owner","root_owner")
+
+
+def _diagnostic_ref(ref, *, pid=None, hwnd=None):
+    """Validate fixed structural results; foreign/unknown windows have no data."""
+    if (not isinstance(ref,dict) or set(ref)!=WINDOW_REF_KEYS or type(ref["state"]) is not str or
+            ref["state"] not in WINDOW_REF_STATES):
+        raise ValueError("invalid room window reference")
+    if ref["state"]!="same_process":
+        if any(ref[k] is not None for k in WINDOW_REF_KEYS-{"state"}):
+            raise ValueError("room window reference outside verified process")
+        return
+    ident,process,kind,rect,active=(ref[k] for k in ("hwnd","pid","class_name","rect","is_active"))
+    if (type(ident) is not int or not 1<=ident<=2**53-1 or
+            type(process) is not int or not 1<=process<=2**32-1 or type(active) is not bool or
+            (pid is not None and process!=pid) or (hwnd is not None and active!=(ident==hwnd)) or
+            (kind is not None and (type(kind) is not str or not re.fullmatch(r"[A-Za-z0-9_#.:{} -]{1,96}",kind))) or
+            (rect is not None and (not isinstance(rect,list) or len(rect)!=4 or
+             any(type(v) is not int for v in rect) or
+             not (-32768<=rect[0]<=32768 and -32768<=rect[1]<=32768 and
+                  1<=rect[2]<=16384 and 1<=rect[3]<=16384)))):
+        raise ValueError("invalid room window reference")
+
+
+def _win32_identity_evidence(data, key):
+    identity=data.get(key)
+    fields={"active","root","root_owner","uia_root"}
+    if not isinstance(identity,dict) or set(identity)!=fields:
+        raise ValueError("invalid room Win32 identity")
+    active=identity["active"]
+    _diagnostic_ref(active)
+    if (active["state"]!="same_process" or not active["is_active"] or active["rect"]!=data["bounds"]):
+        raise ValueError("room Win32 identity geometry mismatch")
+    pid,hwnd=active["pid"],active["hwnd"]
+    for key in ("root","root_owner"):
+        _diagnostic_ref(identity[key],pid=pid,hwnd=hwnd)
+    uia=identity["uia_root"]
+    if (not isinstance(uia,dict) or set(uia)!={"role","native_window","pid_state"} or
+            (uia["role"] is not None and (type(uia["role"]) is not int or not 1<=uia["role"]<=100000)) or
+            type(uia["pid_state"]) is not str or uia["pid_state"] not in PROVIDER_PID_STATES):
+        raise ValueError("invalid room UIA root")
+    _diagnostic_ref(uia["native_window"],pid=pid,hwnd=hwnd)
+    return identity
+
+
+def _context_binding_evidence(data, *, room):
+    key="room_win32_identity" if room else "main_win32_identity"
+    identity=_win32_identity_evidence(data,key)
+    binding=data.get("context_binding")
+    if (not isinstance(binding,dict) or set(binding)!={"scope","x11_window","hwnd","win32_pid","foreground"} or
+            binding["scope"]!=("room" if room else "main") or binding["foreground"] is not True or
+            type(binding["x11_window"]) is not int or not 0<binding["x11_window"]<=0xffffffff or
+            type(binding["hwnd"]) is not int or binding["hwnd"]!=identity["active"]["hwnd"] or
+            type(binding["win32_pid"]) is not int or binding["win32_pid"]!=identity["active"]["pid"] or
+            identity["root"]["state"]!="same_process" or not identity["root"]["is_active"]):
+        raise ValueError("invalid window context binding")
+    candidate=data.get("companion_main")
+    if candidate is not None:
+        if (not room or not isinstance(candidate,dict) or
+                set(candidate)!={"x11_window","hwnd","pid","rect","foreground"} or
+                type(candidate["x11_window"]) is not int or not 0<candidate["x11_window"]<=0xffffffff or
+                candidate["x11_window"]==binding["x11_window"] or
+                type(candidate["hwnd"]) is not int or not 0<candidate["hwnd"]<=9007199254740991 or
+                candidate["hwnd"]==binding["hwnd"] or type(candidate["pid"]) is not int or
+                not 0<candidate["pid"]<=0xffffffff or candidate["foreground"] is not False or
+                not isinstance(candidate["rect"],list) or len(candidate["rect"])!=4 or
+                any(type(v) is not int for v in candidate["rect"]) or
+                not (-32768<=candidate["rect"][0]<=32768 and -32768<=candidate["rect"][1]<=32768 and
+                     1<=candidate["rect"][2]<=16384 and 1<=candidate["rect"][3]<=16384)):
+            raise ValueError("invalid companion main context")
+    return binding
+
+
+def _room_identity_evidence(data):
+    identity=_win32_identity_evidence(data,"room_win32_identity")
+    pid,hwnd=identity["active"]["pid"],identity["active"]["hwnd"]
+    rows={r[0]:r for r in data["rows"] if r[5]==50004}
+    hits=data.get("room_edit_hits")
+    if not isinstance(hits,list) or len(hits)!=len(rows):
+        raise ValueError("invalid room Edit hit metadata")
+    seen=set()
+    bx,by,_,_=data["bounds"]
+    for hit in hits:
+        if (not isinstance(hit,dict) or set(hit)!=ROOM_HIT_KEYS or type(hit["id"]) is not int or
+                hit["id"] not in rows or hit["id"] in seen or
+                type(hit["uia_pid_state"]) is not str or hit["uia_pid_state"] not in PROVIDER_PID_STATES or
+                type(hit["uia_compare"]) is not str or hit["uia_compare"] not in UIA_COMPARE_STATES or
+                any(hit[k] is not None and type(hit[k]) is not bool for k in ("hit_root_same","hit_pid_same"))):
+            raise ValueError("invalid room Edit hit metadata")
+        seen.add(hit["id"])
+        for key in ("native_window",*RELATED_WINDOW_KEYS):
+            _diagnostic_ref(hit[key],pid=pid,hwnd=hwnd)
+        _,x,y,w,h,_,_,nav,_,_,flags=rows[hit["id"]]
+        if (hit["uia_pid_state"]=="same")!=bool(flags&8):
+            raise ValueError("room Edit evidence inconsistent")
+        native=hit["native_window"]
+        if ((native["state"]=="same_process" and (flags&5)!=5) or
+                (native["state"]=="foreign_process" and (not flags&1 or flags&4)) or
+                (native["state"]=="absent" and flags&1) or native["state"]=="not_sampled"):
+            raise ValueError("room Edit evidence inconsistent")
+        if nav:
+            center=hit["center"]
+            if (not isinstance(center,list) or len(center)!=2 or any(type(v) is not int for v in center) or
+                    center!=[bx+x+w//2,by+y+h//2] or hit["uia_compare"]=="not_sampled" or
+                    hit["hit"]["state"]=="not_sampled"):
+                raise ValueError("invalid room Edit hit center")
+            if ((hit["hit_root_same"] is True)!=bool(flags&16) or
+                    (hit["hit_pid_same"] is True)!=bool(flags&32) or
+                    (hit["uia_compare"]=="same")!=bool(flags&64)):
+                raise ValueError("room Edit evidence inconsistent")
+            state=hit["hit"]["state"]
+            if ((state=="same_process" and hit["hit_pid_same"] is not True) or
+                    (state=="foreign_process" and hit["hit_pid_same"] is not False)):
+                raise ValueError("room Edit evidence inconsistent")
+            if state!="same_process" and any(hit[k]["state"]!="not_sampled" for k in RELATED_WINDOW_KEYS[1:]):
+                raise ValueError("room Edit foreign ancestry not allowed")
+            root=hit["root"]
+            if root["state"]=="same_process" and root["is_active"]!=hit["hit_root_same"]:
+                raise ValueError("room Edit evidence inconsistent")
+        elif (hit["center"] is not None or any(hit[k] is not None for k in ("hit_root_same","hit_pid_same")) or
+              hit["uia_compare"]!="not_sampled" or any(hit[k]["state"]!="not_sampled" for k in RELATED_WINDOW_KEYS)):
+            raise ValueError("unexpected room Edit hit probe")
+
+
+def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False):
+    # The room-only ancestry report is bounded by the 256-row cap.
+    if len(raw) > (524288 if room and include_names else 65536):
+        raise ValueError("oversized")
+    data = json.loads(raw)
+    optional={"name_evidence","client_bounds","search_caret"}
+    if include_names and not result_titles:
+        optional.update(("names","name_scope","actionable","context_binding"))
+        optional.add("companion_main" if room else "main_win32_identity")
+        if not room:
+            optional.add("list_names_read_only")
+        if room:
+            optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
+            if allow_bubbles:
+                optional.update(("room_bubble_boundary","room_bubble_reads"))
+    if result_titles and not room:
+        optional.update(("result_title_evidence","result_title_scope",
+                         "result_title_scope_reason","result_title_chat_view_proof"))
+    if (not isinstance(data,dict) or not {"bounds","total","rows"}<=data.keys()<=
+            {"bounds","total","rows"}|optional or
+            result_titles!=("result_title_evidence" in data) or
+            include_names!=("names" in data and "name_scope" in data)):
+        raise ValueError("invalid schema")
+    bounds, total, rows = data["bounds"], data["total"], data["rows"]
+    if (not isinstance(bounds, list) or len(bounds) != 4 or
+            not all(type(x) is int for x in bounds) or
+            not (-64 <= bounds[0] <= 10000 and -64 <= bounds[1] <= 10000 and
+                 1 <= bounds[2] <= 4096 and 1 <= bounds[3] <= 4096) or
+            type(total) is not int or not 0 <= total <= 256 or
+            not isinstance(rows, list) or len(rows) > total):
+        raise ValueError("invalid bounds")
+    if "client_bounds" in data:
+        client = data["client_bounds"]
+        if (not isinstance(client,list) or len(client)!=4 or
+                any(type(v) is not int for v in client) or
+                not (-64<=client[0]<=10000 and -64<=client[1]<=10000 and
+                     1<=client[2]<=4096 and 1<=client[3]<=4096)):
+            raise ValueError("invalid client bounds")
+    ids = set()
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 11 or
+                not all(type(x) is int and x >= 0 for x in row)):
+            raise ValueError("invalid row")
+        idx,x,y,w,h,role,visible,nav,label,actions,flags = row
+        if (idx in ids or not 1 <= idx <= total or w < 1 or h < 1 or
+                x+w > bounds[2] or y+h > bounds[3] or role > 100000 or
+                visible > 1 or nav > 1 or label > 5 or actions > 7 or flags > 1048575 or
+                (flags & 524288 and (room or not nav or label not in {4,5} or role not in {50007,50029})) or
+                (flags & 262144 and (not room or visible != 1 or not nav or role != 50004 or
+                                     (flags & 55) != 55 or not flags & 1536)) or
+                (flags & 131072 and (not room or not nav or role != 50004 or not flags & 1024)) or
+                (not nav and (label or actions or flags & 130800)) or
+                (label==4)!=(bool(flags&2048)) or (label==5)!=(bool(flags&8192)) or
+                (flags&8192 and role not in {50007,50029}) or
+                (flags&6144 and (role not in {50007,50029} or label!=4)) or
+                (flags&65536 and (not flags&2048 or role not in {50007,50029} or label!=4)) or
+                (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
+            raise ValueError("invalid row values")
+        ids.add(idx)
+    if "context_binding" in data:
+        _context_binding_evidence(data,room=room)
+    elif "main_win32_identity" in data or "companion_main" in data:
+        raise ValueError("missing window context binding")
+    if include_names and room:
+        if data["name_scope"]!="verified_chat_room" or data.get("actionable",[])!=[]:
+            raise ValueError("invalid UIA room scope")
+        if (type(data.get("room_native_edit_probe")) is not str or
+                data["room_native_edit_probe"] not in {"missing","ambiguous","unique_geometry"}):
+            raise ValueError("invalid UIA room native edit probe")
+        meta=data.get("room_edit_meta")
+        edits={r[0] for r in rows if r[5]==50004}
+        if (not isinstance(meta,list) or len(meta)!=len(edits) or
+                any(not isinstance(r,list) or len(r)!=4 or
+                    any(type(v) is not int for v in r) or r[0] not in edits or
+                    any(v not in (-1,0,1) for v in r[1:]) for r in meta) or
+                {r[0] for r in meta}!=edits):
+            raise ValueError("invalid UIA room Edit metadata")
+        _room_identity_evidence(data)
+        # Read-only evidence cannot supply a synthetic composer or action proof.
+        if data.get("name_evidence") or any(r[10]&(512|1024|2048|4096|8192|16384|32768|65536|131072|262144|524288)
+                                          or r[8] or r[9] for r in rows):
+            raise ValueError("unexpected private or action evidence in room")
+        width,height=bounds[2:]
+        password={r[0]:r[2] for r in meta}
+        eligible={idx for idx,x,y,w,h,role,*_ in rows if
+                  (role==50004 and y>=height*65//100 and w>=width//3 and password.get(idx)==0) or
+                  (role==50000 and (y<=76 or y>=height*65//100) and 10<=w<=width*2//3 and 10<=h<=80)}
+        _parse_names(data["names"],ids,eligible,room=True,redact_unknown=True)
+        if allow_bubbles:
+            validate_room_bubbles(data,rows,meta)
+        data["actionable"]=[]
+    elif include_names:
+        scope=data["name_scope"]
+        if scope not in ("signed_in_main","main_unverified"):
+            raise ValueError("invalid UIA Name scope")
+        eligible=set()
+        list_rows=set()
+        width=bounds[2]
+        rail=min(width//7,68)
+        lists=[(x,y,x+w,y+h) for _,x,y,w,h,role,*_ in rows
+               if role in {50008,50028} and x>=rail and y>=75]
+        for idx,x,y,w,h,role,*_ in rows:
+            rail_slot=role in {50000,50019} and x<rail and y<150 and 10<=w<=68 and 10<=h<=72
+            header_slot=role in PUBLIC_NAME_ROLES and x>=rail and y<=100 and 4<=h<=48 and w<=width*2/3
+            row_slot=(role in {50007,50029} and x>=rail and y>=110 and w>=width//3 and 14<=h<=110
+                      and any(lx<=x and ly<=y and x+w<=rx and y+h<=by for lx,ly,rx,by in lists))
+            if scope=="signed_in_main":
+                if row_slot:
+                    list_rows.add(idx)
+                if rail_slot or header_slot or row_slot:
+                    eligible.add(idx)
+        _parse_names(data["names"],ids,eligible,list_rows=list_rows,redact_unknown=scope=="signed_in_main")
+        read_only=data.get("list_names_read_only",[])
+        if "list_names_read_only" in data and (
+                scope!="signed_in_main" or "context_binding" not in data or
+                not isinstance(read_only,list) or any(type(i) is not int or i not in list_rows for i in read_only)
+                or len(set(read_only))!=len(read_only) or
+                any(row[0] in read_only and row[10]&1 and row[10]&6!=6 for row in rows)):
+            raise ValueError("invalid scoped read-only list Name")
+        read_only=set(read_only)
+        if scope=="main_unverified" and any(e["status"]!="blocked_scope" for e in data["names"]):
+            raise ValueError("UIA Name scope unverified")
+        action_rows=data.get("actionable",[])
+        by_id={r[0]:r for r in rows}
+        evidence={n["id"]:n for n in data["names"]}
+        if not isinstance(action_rows,list) or len(action_rows)>len(ids) or (scope!="signed_in_main" and action_rows):
+            raise ValueError("invalid UIA action metadata")
+        checked=[]
+        seen=set()
+        for item in action_rows:
+            if (not isinstance(item,dict) or set(item)!={"id","kind"} or type(item["id"]) is not int or
+                item["id"] not in ids or item["id"] in seen or item["kind"] not in
+                ("friends_tab","chats_tab","search_button","search_edit","list_item")):
+                raise ValueError("invalid UIA action entry")
+            idx,kind=item["id"],item["kind"]
+            seen.add(idx)
+            _,x,y,w,h,role,*_=by_id[idx]
+            name=evidence[idx]
+            if name["status"]=="blocked_policy" and (kind!="search_edit" or name["source"] is not None):
+                continue  # A masked Name never grants a labelled action.
+            if kind=="list_item" and (name["status"]!="read" or idx in read_only):
+                # A Name read from the verified window subtree without the
+                # independent point/ownership proof is not an action capability.
+                continue
+            if kind=="search_edit":
+                valid=role==50004 and x>=rail and 58<=y<=125 and 12<=h<=48 and w>=min(width//8,120)
+            elif kind=="list_item":
+                valid=idx in list_rows
+            elif kind=="search_button":
+                valid=role==50000 and x>=rail and y<=76 and 12<=w<=72 and 12<=h<=64
+            else:
+                valid=role in {50000,50019} and x<rail and y<150 and 10<=w<=68 and 10<=h<=72
+            if valid and (kind=="search_edit" or name["status"]=="read"):
+                checked.append(item)
+            # An invalid optional capability is discarded. No action can be
+            # authorised by this row, but other read-only Names remain useful.
+        data["actionable"]=checked
+    if "search_caret" in data:
+        caret=data["search_caret"]
+        if room or not isinstance(caret,list) or len(caret)!=5 or any(type(v) is not int for v in caret):
+            raise ValueError("invalid search caret")
+        row_id,x,y,w,h=caret
+        candidates=[r for r in rows if r[0]==row_id and r[5]==50004 and r[7]
+                    and (not r[10]&1 or (r[10]&6)==6)
+                    and r[1]<=x<x+w<=r[1]+r[3] and r[2]<=y<y+h<=r[2]+r[4]]
+        if not (1<=w<=3 and 6<=h<=32 and len(candidates)==1):
+            raise ValueError("invalid search caret")
+    evidence=data.get("name_evidence",[])
+    candidates={r[0] for r in rows if r[10]&2048 and r[10]&48==48}
+    seen=set()
+    if not isinstance(evidence,list) or len(evidence)>len(candidates):
+        raise ValueError("invalid name evidence")
+    for ev in evidence:
+        if (not isinstance(ev,list) or len(ev)!=7 or not all(type(v) is int for v in ev)):
+            raise ValueError("invalid name evidence")
+        idx,direct,msaa,children,title,badge,legacy_badge=ev
+        if (idx not in candidates or idx in seen or not 0<=direct<=12 or not 0<=msaa<=12 or
+                not -1<=children<=256 or any(v not in (0,1) for v in (title,badge,legacy_badge))):
+            raise ValueError("invalid name evidence")
+        seen.add(idx)
+    if result_titles:
+        titles=data["result_title_evidence"]
+        scope=data.get("result_title_scope")
+        if type(scope) is not bool or not scope and titles:
+            raise ValueError("invalid result title scope")
+        reason_present="result_title_scope_reason" in data
+        view_present="result_title_chat_view_proof" in data
+        if reason_present!=view_present:
+            raise ValueError("incomplete result title scope diagnostic")
+        if reason_present:
+            reason=data["result_title_scope_reason"]
+            view=data["result_title_chat_view_proof"]
+            if type(reason) is not str or reason not in TITLE_SCOPE_REASONS or (reason=="verified")!=scope:
+                raise ValueError("invalid result title scope diagnostic")
+            allowed_view=({"not_sampled"} if reason in {"focus_unverified","caret_unverified"}
+                          else TITLE_CHAT_UNPROVEN if reason=="native_chat_view_unverified"
+                          else TITLE_CHAT_PROVEN)
+            if type(view) is not str or view not in allowed_view:
+                raise ValueError("invalid result title scope chat proof")
+        eligible={r[0]:r for r in rows if r[5] in {50007,50029} and r[7] and r[8] in {4,5}
+                  and r[10]&524288 and (not r[10]&1 or r[10]&6==6)}
+        if not isinstance(titles,list) or len(titles)>min(len(eligible),12):
+            raise ValueError("invalid result title metadata")
+        seen=set()
+        for row in titles:
+            if (not isinstance(row,list) or len(row)!=9 or any(type(v) is not int for v in row[:7])
+                    or not isinstance(row[7],list) or len(row[7])!=4 or
+                    any(type(v) is not int for v in row[7]) or not isinstance(row[8],str)):
+                raise ValueError("invalid result title row")
+            idx,*states,source,exact,rect,digest=row
+            if (idx not in eligible or idx in seen or any(not 0<=v<=5 for v in states)
+                    or not -1<=source<=4 or exact not in (0,1)):
+                raise ValueError("invalid result title provenance")
+            x,y,w,h=rect
+            _,rx,ry,rw,rh,*_=eligible[idx]
+            if source>0:
+                if (states[source-1]!=4 or not re.fullmatch("[0-9a-f]{64}",digest) or
+                        not (rx<=x<x+w<=rx+rw and ry<=y<y+h<=ry+rh*58/100 and 6<=h<=32)):
+                    raise ValueError("invalid exact result title evidence")
+            elif exact or digest or any(rect):
+                raise ValueError("unproven result title receipt")
+            seen.add(idx)
+    return data
+
+
+def align_snapshot(data, geometry):
+    """Intersect agreeing Win32/X11 rectangles without rescaling UIA points."""
+    x,y,w,h=data["bounds"]
+    gx,gy,gw,gh=geometry
+    bounds=(x,y,x+w,y+h)
+    native=(gx,gy,gx+gw,gy+gh)
+    delta=max(abs(a-b) for a,b in zip(bounds,native))
+    client=data.get("client_bounds")
+    client_agrees=(client is not None and
+                   all(abs(a-b)<=16 for a,b in zip(client,geometry)))
+    if delta>48 and not (client_agrees and delta<=96):
+        print("KAKAO_UIA bounds_mismatch",tuple(data["bounds"]),tuple(geometry),
+              tuple(client) if client else None,flush=True)
+        raise DesktopError("accessibility_geometry_mismatch")
+    left,top=max(0,x,gx),max(0,y,gy)
+    right,bottom=min(x+w,gx+gw),min(y+h,gy+gh)
+    if left>=right or top>=bottom:
+        raise DesktopError("accessibility_geometry_mismatch")
+    result={k:v for k,v in data.items() if k!="client_bounds"}
+    result["bounds"]=[left,top,right-left,bottom-top]
+    rows=[]
+    for row in data["rows"]:
+        ax,ay=x+row[1],y+row[2]
+        if ax>=left and ay>=top and ax+row[3]<=right and ay+row[4]<=bottom:
+            rows.append([row[0],ax-left,ay-top,*row[3:]])
+    result["rows"]=rows
+    caret=result.pop("search_caret",None)
+    if caret is not None and any(r[0]==caret[0] for r in rows):
+        ax,ay=x+caret[1],y+caret[2]
+        if ax>=left and ay>=top and ax+caret[3]<=right and ay+caret[4]<=bottom:
+            result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
+    retained={row[0] for row in rows}
+    if "room_bubble_reads" in result:
+        result["room_bubble_reads"]=[item for item in result["room_bubble_reads"] if item["id"] in retained]
+    if data.get("name_scope")=="verified_chat_room":
+        # Mask any partial Edit too. Clipping cannot reveal an unverified draft.
+        approved={item["id"] for item in result.get("room_bubble_reads",[])}
+        masks=clipped_edit_masks(data,(x,y),result["bounds"],approved)
+        result["_room_mask_rects"]=masks
+    if "names" in result:
+        result["names"]=[name for name in result["names"] if name["id"] in retained]
+    if "actionable" in result:
+        result["actionable"]=[item for item in result["actionable"] if item["id"] in retained]
+    if "list_names_read_only" in result:
+        result["list_names_read_only"]=[i for i in result["list_names_read_only"] if i in retained]
+    if "name_evidence" in result:
+        result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
+    if "result_title_evidence" in result:
+        title_rows=[]
+        for ev in result["result_title_evidence"]:
+            if ev[0] not in retained:
+                continue
+            ax,ay,w1,h1=ev[7]
+            title_rows.append([*ev[:7],[x+ax-left,y+ay-top,w1,h1] if ev[5]>0 else ev[7],ev[8]])
+        result["result_title_evidence"]=title_rows
+    return result
+
+
+def _crop(png, rect):
+    x,y,w,h = rect
+    with Image.open(BytesIO(png)) as image:
+        if not (0 <= x < x+w <= image.width and 0 <= y < y+h <= image.height):
+            raise ValueError("out of screen")
+        return image.crop((x,y,x+w,y+h)).convert("RGB")
+
+
+def same_frame(first, second, data):
+    """Allow only a cursor-sized change within a verified top Edit rectangle.
+
+    Never ignore a general layout change, unread count, list row, or dialog.
+    A blinking caret can otherwise prevent every search-field observation.
+    """
+    if first.size!=second.size:
+        return False
+    delta=ImageChops.difference(first,second).getbbox()
+    if delta is None:
+        return True
+    left,top,right,bottom=delta
+    if right-left>3 or bottom-top>32 or bottom-top<6:
+        return False
+    search_top=max(108,min(156,data["bounds"][3]*.18))
+    edits=[r for r in data["rows"] if r[5]==50004 and r[7]
+           and (r[10]&48)==48 and (not r[10]&1 or (r[10]&6)==6) and 25<=r[2]<=search_top
+           and r[1]<=left<right<=r[1]+r[3] and r[2]<=top<bottom<=r[2]+r[4]]
+    if len(edits)==1:
+        return True
+    caret=data.get("_native_search_caret",data.get("search_caret"))
+    if len(edits)>1 or caret is None:
+        return False
+    row_id,cx,cy,cw,ch=caret
+    # The GUI-thread caret must match the observed ink difference, not
+    # merely be somewhere in a relative Edit box from a weak UIA provider.
+    candidates=[r for r in data["rows"] if r[0]==row_id and r[5]==50004 and r[7]
+                and (not r[10]&1 or (r[10]&6)==6)
+                and r[1]<=left<right<=r[1]+r[3] and r[2]<=top<bottom<=r[2]+r[4]]
+    return (len(candidates)==1 and abs(left-cx)<=1 and abs(right-(cx+cw))<=1 and
+            abs(top-cy)<=2 and abs(bottom-(cy+ch))<=2)
+
+
+_TAB_OPPOSITE={"friends_tab":"chats_tab","chats_tab":"friends_tab"}
+
+
+def same_tab_action_frame(first,second,data,target_id):
+    """Allow strictly the other proved rail tab's repaint, not the target.
+
+    Only numbered mouse tab operations use this. All other operations keep the
+    full-frame rule. Authentication, Win32/X11 ownership, geometry and the
+    exact target identity are checked separately and remain mandatory.
+    """
+    if first.size!=second.size:
+        return False
+    if same_frame(first,second,data):
+        return True
+    if data.get("name_scope")!="signed_in_main":
+        return False
+    roles={a["id"]:a["kind"] for a in data.get("actionable",())}
+    other=_TAB_OPPOSITE.get(roles.get(target_id))
+    if not other:
+        return False
+
+    def rectangle(row):
+        _,x,y,w,h,role,_,_,_,_,flags=row
+        if (role not in {50000,50019} or not (0<=x<min(data["bounds"][2]//7,68) and 0<=y<150)
+                or not 10<=w<=68 or not 10<=h<=72 or flags&48!=48 or (flags&1 and flags&6!=6)):
+            return None
+        return x,y,x+w,y+h
+
+    selected=[rectangle(r) for r in data["rows"] if r[0]==target_id]
+    siblings=[rectangle(r) for r in data["rows"] if roles.get(r[0])==other]
+    if len(selected)!=1 or len(siblings)!=1 or not selected[0] or not siblings[0]:
+        return False
+    ax,ay,ar,ab=selected[0]
+    lx,ly,rx,by=siblings[0]
+    if max(ax,lx)<min(ar,rx) and max(ay,ly)<min(ab,by):
+        return False
+    diff=ImageChops.difference(first,second).getbbox()
+    if diff is None:
+        return True
+    x,y,r,b=diff
+    return lx<=x<r<=rx and ly<=y<b<=by
+
+
+def same_tab_target_frame(first,second,data,target_id):
+    """Scope a redraw check to a currently proved PUBLIC tab and view heading.
+
+    This is never sufficient to authorize a click: only the numbered mouse
+    route can combine it with a new native exact target/point receipt. Do not
+    use it on result rows, Edit, credentials or chat send controls. The sibling
+    rail can repaint independently; selected target/heading cannot.
+    """
+    from app.desktop.pointer_neutral import _rail
+    if first.size!=second.size or first.size!=tuple(data["bounds"][2:]) or data.get("name_scope")!="signed_in_main":
+        return False
+    rail=_rail(data)
+    chosen=[r for r in rail if r[0]==target_id]
+    if len(chosen)!=1:
+        return False
+    row=chosen[0]
+    expected="chats_tab" if row[8]==1 else "friends_tab"
+    if [a["kind"] for a in data.get("actionable",()) if a["id"]==target_id]!=[expected]:
+        return False
+    x,y,w,h=row[1:5]
+    width,height=first.size
+    target=(max(0,x-2),max(0,y-2),min(width,x+w+2),min(height,y+h+2))
+    left=min(width//7,68)
+    heading=(left,20,min(width,left+110),min(height,74))
+    for area in (target,heading):
+        a,b=first.crop(area),second.crop(area)
+        lo,hi=a.convert("L").getextrema()
+        # A flat unpainted surface isn't evidence of a present native tab.
+        if hi-lo<12 or ImageChops.difference(a,b).getbbox() is not None:
+            return False
+    return True
+
+
+def room_edit_diagnostics(data):
+    """Replicate the existing sequential composer filter, without reading its Value.
+
+    False and unprobed are deliberately different: the legacy inspector does
+    not perform hit/equality checks on rows outside its navigation predicate.
+    These receipts are observations, not action-time ownership permissions.
+    """
+    width,height=data["bounds"][2:]
+    meta={r[0]:r[1:] for r in data["room_edit_meta"]}
+    out=[]
+    for idx,x,y,w,h,role,visible,nav,label,actions,flags in data["rows"]:
+        if role!=50004:
+            continue
+        off,password,enabled=meta[idx]
+        position=y>=height*.65
+        wide=w>=width/3
+        owned=(flags&48)==48 and (not flags&1 or (flags&6)==6)
+        stage=("navigation_rejected" if not nav else "position_rejected" if not position else
+               "width_rejected" if not wide else "ownership_rejected" if not owned else "eligible")
+        out.append({
+            "id":idx,"stage":stage,"position_ok":position,"width_ok":wide,
+            "navigation":bool(nav),"visible":bool(visible),
+            "visibility_state":{-1:"unavailable",0:"visible",1:"offscreen"}[off],
+            "password":None if password<0 else bool(password),
+            "enabled":None if enabled<0 else bool(enabled),
+            "native_hwnd":bool(flags&1),"native_root":bool(flags&2) if flags&1 else None,
+            "native_pid":bool(flags&4) if flags&1 else None,"uia_pid":bool(flags&8),
+            "hit_root":bool(flags&16) if nav else None,"hit_pid":bool(flags&32) if nav else None,
+            "uia_same":bool(flags&64) if nav else None,"uia_owned":bool(flags&128) if nav else None,
+            "eligible":stage=="eligible",
+        })
+    return out
+
+
+def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
+            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None, read_bubbles=False):
+    control = control or DesktopControl()
+    if read_bubbles and (scope!="room" or not include_names):
+        raise ValueError("invalid window scope")
+    if scope not in (None,"main","room") or (scope is not None and
+            (not include_names or not native_context or tab_target is not None)):
+        raise ValueError("invalid window scope")
+    if tab_target is not None and (not include_names or not native_context or
+                                   type(tab_target) is not int or not 1<=tab_target<=256):
+        raise ValueError("invalid tab frame request")
+    if allow_current_room and (not include_names or target_name is not None or
+                               result_title_key is not None or tab_target is not None):
+        raise ValueError("invalid room comparison request")
+    # Never activate any window; the owner chooses the current visible window.
+    # Room comparisons are explicit read-only queries, not action-context probes.
+    # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
+    with desktop_transaction(timeout=2):
+        authorize()
+        xid = int(_run("xdotool", "getactivewindow", timeout=1))
+        focus=None
+        companion=None
+        if scope=="room":
+            # Explicit room selection never attempts the main probe first.
+            try:
+                focus=current_focus()
+                if focus.window!=xid:
+                    raise DesktopError("accessibility_room_not_active")
+            except (DesktopError,ValueError,OSError,KeyError):
+                raise DesktopError("accessibility_room_not_active") from None
+            try:
+                # A focused Kakao window can still have an ambiguous title,
+                # changed process/root, or unavailable geometry. This differs
+                # from selecting the wrong foreground window; don't say that
+                # the main window needs activation and never fall back to it.
+                assert_unique_room(focus.title,focus)
+                geo=control.window_geometry(focus.window)
+                shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
+            except (DesktopError,ValueError,OSError,KeyError):
+                raise DesktopError("accessibility_room_context_unverified") from None
+        else:
+            try:
+                shell = shell_identity(xid, focused=True)
+            except DesktopError:
+                if scope=="main":
+                    raise DesktopError("accessibility_main_not_active") from None
+                if not allow_current_room:
+                    raise
+                try:
+                    focus=current_focus()
+                    if focus.window!=xid:
+                        raise DesktopError("accessibility_room_scope_unverified")
+                    assert_unique_room(focus.title,focus)
+                    geo=control.window_geometry(focus.window)
+                    shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
+                except (DesktopError,ValueError,OSError,KeyError):
+                    raise DesktopError("accessibility_room_scope_unverified") from None
+        if scope=="main":
+            try:
+                if _main_shell(adaptive=True)!=shell:
+                    raise DesktopError("accessibility_main_context_unverified")
+            except (DesktopError,ValueError,OSError):
+                raise DesktopError("accessibility_main_context_unverified") from None
+        elif scope=="room":
+            # Resolve the main independently, including when it is behind the
+            # room. No activation, screenshot or tree is taken of that target.
+            try:
+                other=_main_shell(adaptive=True)
+                if other.id!=focus.window:
+                    companion=(other,_geometry(other))
+            except (DesktopError,ValueError,OSError):
+                pass
+
+        def unchanged():
+            if focus is None:
+                return shell_identity(xid, focused=True)==shell
+            try:
+                # Recheck current keyboard focus, exact unique title, PID and
+                # process start without activating or reopening any window.
+                assert_unique_room(focus.title,focus)
+                return True
+            except (DesktopError,ValueError,OSError):
+                return False
+
+        g1 = _geometry(shell)
+        before = control.screenshot_png()
+        owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
+        args=(("inspect_target",target_name) if target_name is not None else
+              ("inspect_owner",owner) if NativeSearch.unicode_keys(owner) else ("inspect","가"))
+        if include_names:
+            if target_name is not None or result_title_key is not None:
+                raise ValueError("invalid UIA Name query")
+            args=(("inspect_room_bubbles" if read_bubbles else "inspect_room_names",focus.title)
+                  if focus is not None else ("inspect_names","가"))
+        if result_title_key is not None:
+            if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
+                raise ValueError("invalid result title probe")
+            args=("inspect_result_titles",target_name,result_title_key)
+        binding_options={"expected_xid":xid}
+        if companion is not None:
+            binding_options["main_xid"]=companion[0].id
+        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
+                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,allow_bubbles=read_bubbles)
+        binding=data.get("context_binding")
+        if ((scope is not None and binding is None) or
+                (binding is not None and binding["x11_window"]!=xid)):
+            raise DesktopError("accessibility_context_binding_unverified")
+        g2 = _geometry(shell)
+        if not unchanged() or g1 != g2:
+            raise DesktopError("accessibility_window_changed")
+        data = align_snapshot(data,g1)
+        rect = data["bounds"]
+        first = _crop(before, rect)
+        second = _crop(control.screenshot_png(), rect)
+        whole_frame=(ImageChops.difference(first,second).getbbox() is None if focus is not None else
+                     same_frame(first,second,data))
+        neighbour=not whole_frame and tab_target is not None and same_tab_action_frame(first,second,data,tab_target)
+        if (not unchanged() or _geometry(shell) != g1):
+            raise DesktopError("accessibility_window_changed")
+        if focus is None and not (whole_frame or neighbour):
+            delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
+            print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"]),
+                   "native_search_caret": "search_caret" in data}, flush=True)
+            raise DesktopError("accessibility_frame_changed")
+        if neighbour:
+            print("KAKAO_UIA_NUMBER_FRAME sibling_rail_redraw_verified",flush=True)
+        authorize()
+        if binding is not None:
+            selected_key="room_win32_identity" if focus is not None else "main_win32_identity"
+            identity=data[selected_key]
+            selected={"state":"verified","x11":{"window_id":xid,"pid":shell.pid,"rect":list(g1)},
+                      "win32":{"hwnd":binding["hwnd"],"pid":binding["win32_pid"],
+                               "rect":identity["active"]["rect"],"foreground":True}}
+            scopes={"main":{"state":"unverified","x11":None,"win32":None},
+                    "room":{"state":"unverified","x11":None,"win32":None}}
+            scopes[binding["scope"]]=selected
+            native_main=data.pop("companion_main",None)
+            if focus is not None and companion is not None and native_main is not None:
+                other,other_geo=companion
+                # Require both independent namespaces to retain their exact
+                # identities. Win32 and Linux PIDs are intentionally NOT equal.
+                try:
+                    win_rect=native_main["rect"]
+                    # Overlay still aligns each window independently. No
+                    # shared scaling, clipping or foreground-hit assumptions.
+                    agree=max(abs(a-b) for a,b in zip(win_rect,other_geo))<=48
+                    if (native_main["x11_window"]==other.id and agree and
+                            _main_shell(adaptive=True)==other and _geometry(other)==other_geo and
+                            unchanged() and _geometry(shell)==g1):
+                        scopes["main"]={"state":"verified",
+                            "x11":{"window_id":other.id,"pid":other.pid,"rect":list(other_geo)},
+                            "win32":{k:native_main[k] for k in ("hwnd","pid","rect","foreground")}}
+                except (DesktopError,ValueError,OSError):
+                    pass
+            data["window_contexts"]=scopes
+            # Keep the original aligned row geometry for the overlay. These
+            # are separate, explicit per-window and screen coordinate views,
+            # recomputed from the current verified X11 origin (never scaled).
+            origin_x,origin_y,_,_=g1
+            aligned_x,aligned_y,_,_=data["bounds"]
+            data["coordinate_context"]={"x11_origin":[origin_x,origin_y],
+                "aligned_origin":[aligned_x,aligned_y],
+                "rows":[{"id":row[0],
+                         "window_relative":[aligned_x+row[1]-origin_x,aligned_y+row[2]-origin_y,row[3],row[4]],
+                         "absolute":[aligned_x+row[1],aligned_y+row[2],row[3],row[4]]}
+                        for row in data["rows"]]}
+            # Private internal title/identity proof, published only in the
+            # explicitly authorized scope response; no names in logs.
+            data["_native_scope_title"]=shell.title
+            if focus is not None:
+                data["_native_room_focus"]=focus
+            print("KAKAO_UIA_CONTEXT",{"binding":binding,"windows":scopes},flush=True)
+            if focus is None:
+                data["window_identity"]={"x11":selected["x11"],"win32":data.pop("main_win32_identity")}
+        if focus is not None:
+            data["room_edit_diagnostics"]=room_edit_diagnostics(data)
+            data.pop("room_edit_meta")
+            data["window_identity"]={"x11":{"window_id":focus.window,"pid":focus.pid,"rect":list(g1)},
+                                     "win32":data.pop("room_win32_identity")}
+            # The provider's metadata is a read-only sample even when the
+            # frame repaints. Never overlay it on a different image, never
+            # issue a ticket, and tell the user why only geometry is shown.
+            data["room_frame_stable"]=whole_frame
+            if read_bubbles and not whole_frame:
+                # Never pair raw content with a changed frame.
+                data["room_bubble_reads"]=[]
+            print("KAKAO_UIA_ROOM comparison",{"rows":len(data["rows"]),
+                  "total":data["total"],"frame_stable":whole_frame,
+                  "native_edit_probe":data["room_native_edit_probe"],
+                  "edit_diagnostics":data["room_edit_diagnostics"]},flush=True)
+            # Keep only fixed structural evidence for verified same-process
+            # references; no title, Name, message, credentials or foreign ID.
+            sampled=[h for h in data["room_edit_hits"] if h["center"] is not None]
+            print("KAKAO_UIA_ROOM_IDENTITY",{"window_identity":data["window_identity"],
+                  "sampled_count":len(sampled),"edit_hits":sampled[:24],
+                  "not_sampled_ids":[h["id"] for h in data["room_edit_hits"] if h["center"] is None],
+                  "log_truncated":len(sampled)>24},flush=True)
+        if focus is None or whole_frame:
+            stream = BytesIO()
+            second.save(stream, format="PNG")
+            data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
+        caret=data.pop("search_caret",None)
+        titles=data.pop("result_title_evidence",None)
+        title_scope=data.pop("result_title_scope",None)
+        title_reason=data.pop("result_title_scope_reason",None)
+        title_chat_view=data.pop("result_title_chat_view_proof",None)
+        if titles is not None:
+            data["_result_title_evidence"]=titles
+            data["_result_title_scope"]=title_scope
+            data["_result_title_scope_reason"]=title_reason
+            data["_result_title_chat_view_proof"]=title_chat_view
+        if caret is not None and not same_frame(first,second,data):
+            print("KAKAO_UIA_OVERLAY native_caret_frame_verified",flush=True)
+        if native_context and focus is None:
+            if caret is not None:
+                data["_native_search_caret"]=caret
+            # Internal action proof only. The public diagnostic never receives
+            # native window handles, process identifiers or internal geometry.
+            data["_native_shell"]=shell
+            data["_native_geometry"]=g1
+        return data
+
+
+def public_name_preview(data):
+    """Keep protected/out-of-scope pixels masked; action hit uncertainty alone is not privacy redaction."""
+    masked={n["id"] for n in data["names"] if n["status"] in {"blocked_policy","blocked_scope"}}
+    boxes=[r[1:5] for r in data["rows"] if r[0] in masked and r[5] in {50007,50029}]
+    if not boxes:
+        return data["png"]
+    image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
+    draw=ImageDraw.Draw(image)
+    for x,y,w,h in boxes:
+        draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
+    stream=BytesIO()
+    image.save(stream,format="PNG")
+    return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def public_room_preview(data):
+    """Only the stable current room crop; obscure Edit contents in comparison."""
+    image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
+    draw=ImageDraw.Draw(image)
+    # Allow exceptions only from the validated, aligned mask.
+    masks=data.get("_room_mask_rects")
+    if masks is None:
+        masks=clipped_edit_masks(data,data["bounds"][:2],data["bounds"],set())
+    for x,y,w,h in masks:
+        draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
+    stream=BytesIO()
+    image.save(stream,format="PNG")
+    return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def inspect_login(authorize):
+    """Metadata/public Name only; never read values, capture or issue tickets."""
+    with desktop_transaction(timeout=2):
+        authorize()
+        xid = int(_run("xdotool", "getactivewindow", timeout=1))
+        shell = shell_identity(xid, focused=True)
+        geometry = _geometry(shell)
+        raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "inspect_login", "가", timeout=16)
+        if len(raw) > 16384:
+            raise ValueError("oversized login metadata")
+        data = json.loads(raw)
+        if not isinstance(data,dict) or set(data) not in ({"bounds","edits"},{"bounds","edits","edit_names"}):
+            raise ValueError("invalid login metadata")
+        bounds, edits = data["bounds"], data["edits"]
+        if (not isinstance(bounds, list) or len(bounds) != 4 or
+                any(type(v) is not int for v in bounds) or
+                not (0 <= bounds[0] <= 10000 and 0 <= bounds[1] <= 10000 and
+                     1 <= bounds[2] <= 4096 and 1 <= bounds[3] <= 4096) or
+                not isinstance(edits, list) or len(edits) > 256):
+            raise ValueError("invalid login geometry")
+        for row in edits:
+            if (not isinstance(row, list) or len(row) != 8 or
+                    any(type(v) is not int for v in row)):
+                raise ValueError("invalid login field")
+            x, y, w, h, password, enabled, focusable, focused = row
+            if (not (x >= 0 and y >= 0 and w > 0 and h > 0 and
+                     x + w <= bounds[2] and y + h <= bounds[3]) or
+                    password not in (-1, 0, 1) or
+                    any(v not in (0, 1) for v in (enabled, focusable, focused))):
+                raise ValueError("invalid login field")
+        if shell_identity(xid, focused=True) != shell or _geometry(shell) != geometry:
+            raise DesktopError("accessibility_window_changed")
+        if any(abs(a - b) > 16 for a, b in zip(bounds, geometry)):
+            raise DesktopError("accessibility_geometry_mismatch")
+        authorize()
+        eligible = [r for r in edits if r[5] and r[6]]
+        verified = False
+        if len(eligible) == 2 and sorted(r[4] for r in eligible) == [0, 1]:
+            first, second = sorted(eligible, key=lambda r: r[1])
+            # Duplicate or overlapping provider rectangles are not distinct fields.
+            verified = first[1] + first[3] <= second[1]
+        result={"bounds": bounds, "fields_verified": verified, "edits": [
+            {"bounds": r[:4], "is_password": None if r[4] < 0 else bool(r[4]),
+             "enabled": bool(r[5]), "focusable": bool(r[6]), "focused": bool(r[7])}
+            for r in edits
+        ]}
+        if "edit_names" in data:
+            ids=set(range(1,len(edits)+1))
+            eligible_ids={i for i,r in enumerate(edits,1) if verified and r[5] and r[6]}
+            entries=_parse_names(data["edit_names"],ids,eligible_ids,login=True)
+            for item in entries:
+                row=result["edits"][item["id"]-1]
+                row["name_evidence"]={k:item[k] for k in ("status","source","name")}
+                row["value_mask"]="*" if row["is_password"] is True else None
+                row["input_state"]="not_read"
+        return result

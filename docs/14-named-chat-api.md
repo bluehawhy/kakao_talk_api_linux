@@ -9,7 +9,7 @@
 3. 운영자가 해당 대화방과 빈 작성란에 놓인 커서를 확인한 뒤, 같은 데스크톱 컨테이너에서 그 창을 1회 지정합니다. 코드 유효 시간은 3분입니다.
 
    ```sh
-   python -m app.named_chat --name "$ROOM_TITLE" --window-id "$WINDOW_ID" --confirm-bound-chat
+   python -m app.handler.named_chat --name "$ROOM_TITLE" --window-id "$WINDOW_ID" --confirm-bound-chat
    ```
 
 4. `POST /internal/v1/chat/prepare`: `request_id`(UUID v4), `name`, `text`, `arm`을 보냅니다. 한 줄만 지원합니다. 방·포커스·프로세스가 바뀌지 않았고 같은 한글 초안을 작성란에서 되읽었을 때에만 `draft_verified`와 90초짜리 `ticket`을 줍니다.

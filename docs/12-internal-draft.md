@@ -12,7 +12,7 @@
 ```sh
 # WINDOW_ID와 ROOM_TITLE은 검수 대상으로 직접 확인한 값입니다.
 # 테스트 예시입니다. 실제 메시지는 표준 입력을 통해 전달합니다.
-printf %s '카카오톡 한글 검수' | python -m app.internal_draft \
+printf %s '카카오톡 한글 검수' | python -m app.handler.internal_draft \
   --window-id "$WINDOW_ID" --expected-title "$ROOM_TITLE" --focused-composer
 ```
 
@@ -25,9 +25,9 @@ printf %s '카카오톡 한글 검수' | python -m app.internal_draft \
 이 모듈은 테스트 문구 `테스트 성공!`만 전송할 수 있습니다. 카카오톡 자신의 프로필 메뉴에서 **나와의 채팅**을 직접 연 상태에서만 사용하세요. 이름이나 창 번호로 상대방을 추정하지 않습니다. 화면 뷰어는 검수에만 사용하며, 입력과 전송 자체는 서버 컨테이너의 로컬 X11에서 일어납니다.
 
 ```sh
-python -m app.internal_self_test draft --window-id "$WINDOW_ID" --expected-title "$ROOM_TITLE" --confirm-self-chat
+python -m app.selftest.internal_self_test draft --window-id "$WINDOW_ID" --expected-title "$ROOM_TITLE" --confirm-self-chat
 # 올바른 방의 작성란에 문구 하나만 있고 커서가 남아 있는지 확인한 후 실행:
-python -m app.internal_self_test send --window-id "$WINDOW_ID" --expected-title "$ROOM_TITLE" --confirm-self-chat
+python -m app.selftest.internal_self_test send --window-id "$WINDOW_ID" --expected-title "$ROOM_TITLE" --confirm-self-chat
 ```
 
 두 번째 명령은 작성란에서 되읽은 문구가 **정확히** 같을 때만 전송 키를 한 번 시도합니다. 새 말풍선이 확인되기 전까지 전송 성공으로 간주하지 마세요. 결과가 애매해도 맹목적으로 재시도하지 않습니다. 다른 사용자·채팅방 대상으로 기능을 확장하지 않으며 외부 API는 없습니다.

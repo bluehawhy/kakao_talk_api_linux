@@ -188,7 +188,7 @@ else
 fi
 # Capture pending intent before HTTP starts; the API worker owns recovery.
 reinstall_pending_at_boot=0
-if python -m app.reinstall pending; then
+if python -m app.install.reinstall pending; then
   reinstall_pending_at_boot=1
 fi
 # Start HTTP before Wine installation completes so failures remain observable.

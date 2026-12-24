@@ -30,7 +30,60 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 
 번호는 해당 조회에서만 유효합니다. 서버가 확인한 탭·검색 UI·보이는 목록 행만 번호로 각각 시험할 수 있고, 같은 조회의 승인 토큰은 한 번만 씁니다. 마우스는 한 번 클릭하며, 키보드 방식은 탭에 Space를 사용하고 다른 요소는 지원되는 표준 접근성 동작(활성화, 선택, 포커스)만 수행합니다. 입력의 전송 버튼은 검증된 검색칸 또는 열려 있는 대화창 입력란에 넣기만 합니다. 메시지는 보내지 않습니다.
 
-회귀 테스트: `python -m unittest discover -s tests` (Linux, GNU find). 임시 디렉터리와 모의 Wine·창 조회를 사용하며 실제 설치나 로그인은 하지 않습니다.
+## 소스 및 테스트 폴더 구조
+
+카카오톡 동작과 공개 HTTP API는 그대로 두고, 기능의 소유 영역별로 모듈을 나눕니다. 새 기능은 담당 패키지에 추가하고 같은 기능 폴더에 테스트를 둡니다.
+
+```text
+app/
+├── main.py               # KakaoTalk Function HTTP 진입점
+├── gateway.py            # 공개 API 전달 진입점
+├── viewer_agent.py       # Viewer Function HTTP/VNC 진입점
+├── desktop/              # 프로세스 실행·창 크기·X11 입력·창 상태 검증
+├── handler/              # 검색·방 선택·열기·현재 방·입력/전송 흐름
+├── history/              # 말풍선 읽기·대화 이력·알림·저장/중복 처리
+├── install/              # 설치·재설치·설치 진단
+├── ocr/                  # 화면/말풍선 OCR과 인식 전처리
+├── runtime/              # 설정·작업 로그·로컬 디버깅
+├── selftest/             # 명시적으로 승인한 본인 채팅 검수
+├── uia/                  # 접근성 트리·Name·말풍선 진단·대상/동작 검증
+└── viewer/               # 관리 화면 HTML/JS 자원
+
+tests/
+├── api/                  # HTTP/게이트웨이 계약, 전체 패키지/웹 구조 검증
+├── desktop/
+├── handler/
+├── history/
+├── install/
+├── ocr/
+├── runtime/
+├── selftest/
+├── uia/
+├── viewer/
+└── run-js.cjs            # 하위 폴더까지 JS 테스트 자동 발견
+docker/                   # 컨테이너 실행 스크립트 및 Wine/Windows 네이티브 헬퍼
+docs/test-runs/           # 커밋별 실검수 기록 (이전 기록 유지)
+index.html                # 정적 관리 웹 진입점
+```
+
+예: `app/chat_ocr.py` → `app/ocr/chat_ocr.py`,
+`app/accessibility_overlay.py` → `app/uia/accessibility_overlay.py`,
+`app/hybrid_room.py` → `app/handler/hybrid_room.py`,
+`app/message_history.py` → `app/history/message_history.py`,
+`app/window_switch.py` → `app/desktop/window_switch.py`.
+각 Python 패키지의 `__init__.py`는 초기화 부작용 없는 설명용 파일입니다.
+기존 ASGI 진입점(`app.main:app`, `app.gateway:app`, `app.viewer_agent:app`)과 API 주소는 유지합니다. 과거 문서에 있던 `python -m app.named_chat` 등 CLI 경로도 얇은 호환 진입점으로 남기고, 새 문서는 실제 패키지 경로를 사용합니다.
+
+**전체 회귀 테스트** (저장소 루트, Python은 Linux/GNU find 기준):
+
+```sh
+python -m unittest discover -s tests
+npm test
+npm run build
+```
+
+기능별 실행 예: `python -m unittest discover -s tests -t . -p 'test_chat_ocr.py'` 및 `node --test tests/uia/test_uia_tree_json.cjs`.
+전체 테스트 명령은 모든 하위 패키지를 발견합니다. 임시 디렉터리와 모의 Wine·창 조회를 사용하며 실제 설치나 로그인은 하지 않습니다.
 
 ## 목표
 

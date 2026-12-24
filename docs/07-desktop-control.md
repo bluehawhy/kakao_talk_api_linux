@@ -2,7 +2,7 @@
 
 > Docker의 Xvfb 화면을 대상으로 하는 초기 구현입니다. 실제 Docker·Wine·카카오톡과 한글 입력은 아직 검증하지 않았습니다.
 
-`app.desktop_control.DesktopControl`은 추후 로그인·채팅 자동화에서 사용할 내부 도구입니다. 임의 화면 조작을 위한 외부 HTTP API는 제공하지 않습니다. 이 모듈만으로 카카오톡의 현재 화면을 인식하거나 로그인, 채팅방 선택 및 메시지를 전송하지 않습니다.
+`app.desktop.desktop_control.DesktopControl`은 추후 로그인·채팅 자동화에서 사용할 내부 도구입니다. 임의 화면 조작을 위한 외부 HTTP API는 제공하지 않습니다. 이 모듈만으로 카카오톡의 현재 화면을 인식하거나 로그인, 채팅방 선택 및 메시지를 전송하지 않습니다.
 
 ## 제공 기능
 
@@ -23,7 +23,7 @@
 ## 사용 예
 
 ```python
-from app.desktop_control import DesktopControl, desktop_transaction
+from app.desktop.desktop_control import DesktopControl, desktop_transaction
 
 desktop = DesktopControl()
 with desktop_transaction():

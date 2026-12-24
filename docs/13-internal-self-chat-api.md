@@ -5,7 +5,7 @@
 1. 카카오톡에서 본인 프로필의 **나와의 채팅** 항목으로 방을 열고 빈 작성란에 커서를 둡니다. 컨테이너 내부에서 실제 창 번호와 제목을 확인한 뒤 해당 창을 3분간 1회 지정합니다.
 
    ```sh
-   python -m app.internal_self_chat_api --window-id "$WINDOW_ID" \
+   python -m app.selftest.internal_self_chat_api --window-id "$WINDOW_ID" \
      --expected-title "$ROOM_TITLE" --confirm-self-chat
    ```
 

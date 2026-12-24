@@ -9,10 +9,10 @@
 3. 빈 검색창 화면에서 `entry`를 등록합니다. 그 뒤 직접 정확한 방 이름을 검색하고 **필터 결과 전체가 보이며 원하는 방이 하나뿐인지** 확인합니다. 스크롤에 숨은 행이나 동명 방이 있어 구분할 수 없는 검색 결과는 등록하지 않습니다. 검색칸에 커서를 둔 채 결과 목록 전체의 사각형과 해당 행의 선택 지점을 지정해 `result`를 등록합니다. 목록 사각형은 후보가 추가됐는지 구분할 수 있도록 오른쪽 및 아래쪽 여유를 좁게 잡고 가능한 전체 후보 영역을 포함합니다.
 
 ```sh
-python -m app.closed_room_target entry --name "$ROOM_NAME" --window-id "$MAIN_XID" \
+python -m app.handler.closed_room_target entry --name "$ROOM_NAME" --window-id "$MAIN_XID" \
   --rect $ENTRY_X $ENTRY_Y $ENTRY_W $ENTRY_H --point $FIELD_X $FIELD_Y
 
-python -m app.closed_room_target result --name "$ROOM_NAME" --window-id "$MAIN_XID" \
+python -m app.handler.closed_room_target result --name "$ROOM_NAME" --window-id "$MAIN_XID" \
   --rect $LIST_X $LIST_Y $LIST_W $LIST_H --point $ROW_X $ROW_Y --clicks 2 \
   --confirm-visible-unique-result
 ```

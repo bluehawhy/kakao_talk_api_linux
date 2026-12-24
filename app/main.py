@@ -25,37 +25,44 @@ from typing import Annotated, Literal
 import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
-from app import accessibility_overlay as uia_overlay
-from app.accessibility_actions import Diagnostics as AccessibilityDiagnostics, number_notes
-from app import accessibility_navigation as uia_navigation
-from app.accessibility_self_hybrid import HybridSelf
-from app import chat_ocr, message_history, notice_archive, reinstall, reviewed_history, wine_list_previews, client_lifecycle
-from app.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
-from app.api_self_chat_check import ApiSelfChatCheck
-from app.closed_room_target import ClosedRoomError, ClosedRoomLauncher
-from app.internal_draft import DraftUnconfirmed
-from app.internal_self_chat_api import InternalSelfChat
-from app.internal_room_target import RoomTargetError, assert_unique_room, open_registered_room
-from app.named_chat import Ledger as NamedChatLedger, NamedChat, NamedChatError
-from app.internal_self_test import SendUnconfirmed
-from app.self_test_control import SelfChatCheck
-from app.web_self_room import WebSelfRoom
-from app.web_chat_send import WebChatSend
-from app.web_steps import ChatSteps, LoginSteps
-from app.current_chat import CurrentChat
-from app.tab_jobs import TabJobs
-from app import tab_retry
-from app.strict_direct_send import StrictDirectSend
-from app import bubble_preview, chat_tree, visible_bubbles, window_maximize
-from app.window_switch import WindowSwitch, WindowSwitchError
-from app.hybrid_review import HybridReview
-from app.open_review import OpenReview
-from app.live_search_check import LiveSearchCheck, LiveSearchError
-from app.hybrid_room import candidate_result_rows
-from app.settings import InvalidSettings, load_settings, update_desktop
-from app.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
-from app.installer_diagnostics import installer_log
-from app.installer_flow import (
+from app.uia import accessibility_overlay as uia_overlay
+from app.uia.accessibility_actions import Diagnostics as AccessibilityDiagnostics, number_notes
+from app.uia import accessibility_navigation as uia_navigation
+from app.selftest.accessibility_self_hybrid import HybridSelf
+from app.ocr import chat_ocr
+from app.history import message_history, notice_archive
+from app.install import reinstall
+from app.history import reviewed_history, wine_list_previews
+from app.desktop import client_lifecycle
+from app.runtime.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
+from app.selftest.api_self_chat_check import ApiSelfChatCheck
+from app.handler.closed_room_target import ClosedRoomError, ClosedRoomLauncher
+from app.handler.internal_draft import DraftUnconfirmed
+from app.selftest.internal_self_chat_api import InternalSelfChat
+from app.handler.internal_room_target import RoomTargetError, assert_unique_room, open_registered_room
+from app.handler.named_chat import Ledger as NamedChatLedger, NamedChat, NamedChatError
+from app.selftest.internal_self_test import SendUnconfirmed
+from app.selftest.self_test_control import SelfChatCheck
+from app.handler.web_self_room import WebSelfRoom
+from app.handler.web_chat_send import WebChatSend
+from app.handler.web_steps import ChatSteps, LoginSteps
+from app.handler.current_chat import CurrentChat
+from app.handler.tab_jobs import TabJobs
+from app.uia import tab_retry
+from app.handler.strict_direct_send import StrictDirectSend
+from app.history import bubble_preview
+from app.uia import chat_tree
+from app.history import visible_bubbles
+from app.desktop import window_maximize
+from app.desktop.window_switch import WindowSwitch, WindowSwitchError
+from app.handler.hybrid_review import HybridReview
+from app.handler.open_review import OpenReview
+from app.handler.live_search_check import LiveSearchCheck, LiveSearchError
+from app.handler.hybrid_room import candidate_result_rows
+from app.runtime.settings import InvalidSettings, load_settings, update_desktop
+from app.desktop.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
+from app.install.installer_diagnostics import installer_log
+from app.install.installer_flow import (
     InstallerFlowError,
     advance_installer,
     click_and_confirm,
@@ -2730,7 +2737,7 @@ def login(
                     return _native_login(mode, account=account)
 
                 if guarded("login_form"):
-                    from app.window_render import retry_white_login_form
+                    from app.desktop.window_render import retry_white_login_form
                     if (not retry_white_login_form(control,window,lambda:authorize_viewer_session(authorization)) or
                             guarded("login_form")):
                         emit(Step.LOGIN, Event.FIELDS_UNVERIFIED)
