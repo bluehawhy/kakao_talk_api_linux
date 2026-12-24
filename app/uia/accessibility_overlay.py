@@ -234,12 +234,14 @@ def _room_identity_evidence(data):
             raise ValueError("unexpected room Edit hit probe")
 
 
-def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False):
+def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False, include_panel=False):
     # The room-only ancestry report is bounded by the 256-row cap.
     if len(raw) > (524288 if room and include_names else 65536):
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
+    if include_panel and not room:
+        optional.add("panel")
     if include_names and not result_titles:
         optional.update(("names","name_scope","actionable","context_binding"))
         optional.add("companion_main" if room else "main_win32_identity")
@@ -293,6 +295,22 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
+    if include_panel:
+        panel=data.get("panel")
+        if (room or not isinstance(panel,dict) or set(panel)!={"xid","hwnd","pid","nodes"} or
+                not all(type(panel[k]) is int and 0<panel[k]<=0xffffffff for k in ("xid","pid")) or
+                type(panel["hwnd"]) is not int or not 0<panel["hwnd"]<=2**53-1 or
+                not isinstance(panel["nodes"],list) or len(panel["nodes"])>len(rows)):
+            raise ValueError("invalid active panel")
+        seen=set()
+        roles={r[0]:r[5] for r in rows}
+        for entry in panel["nodes"]:
+            if (not isinstance(entry,list) or len(entry)!=2 or any(type(i) is not int for i in entry) or
+                    entry[0] in seen or entry[0] not in ids or entry[1] not in (1,2,3,4,5) or
+                    roles[entry[0]] not in ({50008,50028} if entry[1]==3 else
+                    {50000,50019} if entry[1] in (4,5) else {50019,50020,50034,50035})):
+                raise ValueError("invalid active panel node")
+            seen.add(entry[0])
     if "context_binding" in data:
         _context_binding_evidence(data,room=room)
     elif "main_win32_identity" in data or "companion_main" in data:

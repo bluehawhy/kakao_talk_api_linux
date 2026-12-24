@@ -2070,7 +2070,8 @@ struct RoomBubbleDiagnostics {
 
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
-                   bool include_names=false,bool include_bubbles=false) {
+                   bool include_names=false,bool include_bubbles=false,bool panel=false,bool panel_only=false) {
+    if(panel && (room || !c.expected_xid || !c.guard())) return 32;
     auto controls=all_controls(c);
     const auto title_proof=title_key?result_title_search_scope(c,controls.get()):ResultTitleScope{};
     const bool title_scope=title_proof.verified;
@@ -2095,6 +2096,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     const auto lists=signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
     const auto name_lists=signed_in?scoped_diagnostic_name_lists(c,controls.get()):std::vector<RECT>{};
     std::vector<int> names_read_only;
+    // One foreground ElementFromHandle tree. Only fixed public header labels
+    // and list node IDs are projected; no row text, pixels or selection state.
+    std::vector<std::pair<int,int>> panel_nodes;
     for(int i=0;i<n;i++) {
         auto e=at(controls.get(),i); RECT r{};
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
@@ -2104,6 +2108,33 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         e->get_CurrentControlType(&type);
         BOOL off=TRUE;
         e->get_CurrentIsOffscreen(&off);
+        if(panel) {
+            const bool list=(type==UIA_ListControlTypeId || type==UIA_DataGridControlTypeId);
+            const bool header=(type==UIA_TabItemControlTypeId || type==UIA_TextControlTypeId ||
+                type==UIA_HeaderControlTypeId || type==UIA_HeaderItemControlTypeId) &&
+                x<width*3/5 && y<70 && h>=8 && h<=48;
+            const bool rail=diagnostic_rail(x,y,w,h,width,type);
+            int kind=0;
+            if((rail || (x>=chat_rail(width) && (list || header))) &&
+               scoped_diagnostic_name_member(c,e.get(),r)) {
+                if(rail || header) {
+                    auto name=diagnostic_name(e.get(),public_main_name);
+                    kind=friends_name(name.text.get())?(rail?4:1):
+                         chat_name(name.text.get())?(rail?5:2):0;
+                } else kind=3;
+                if(kind) panel_nodes.emplace_back(i+1,kind);
+            }
+            if(panel_only) {
+                // The view-only probe never samples an Edit value, any row
+                // Name, point hit, or selection pattern. It grants no actions.
+                if(kind) {
+                    const int row[11]={i+1,int(x),int(y),int(w),int(h),int(type),0,0,0,0,0};
+                    for(int j=0;j<11;j++) rows[emitted][j]=row[j];
+                    ++emitted;
+                }
+                continue;
+            }
+        }
         RoomEditHit *edit_hit=nullptr;
         if(room_names && type==UIA_EditControlTypeId) {
             room_edit_hits.emplace_back();
@@ -2375,7 +2406,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         std::printf("\"client_bounds\":[%ld,%ld,%ld,%ld],", origin.x, origin.y,
                     content.right-content.left, content.bottom-content.top);
     RECT caret{};
-    if(!room && search_native_caret(c,caret)) {
+    if(!panel_only && !room && search_native_caret(c,caret)) {
         const LONG x=caret.left-c.bounds.left,y=caret.top-c.bounds.top;
         const LONG cw=caret.right-caret.left,ch=caret.bottom-caret.top;
         int id=0;
@@ -2405,6 +2436,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         std::printf("]");
     }
     std::printf("]");
+    if(panel) {
+        std::printf(",\"panel\":{\"xid\":%llu,\"hwnd\":%llu,\"pid\":%lu,\"nodes\":[",
+                    c.expected_xid,(unsigned long long)(UINT_PTR)c.hwnd,(unsigned long)c.pid);
+        for(size_t i=0;i<panel_nodes.size();++i)
+            std::printf("%s[%d,%d]",i?",":"",panel_nodes[i].first,panel_nodes[i].second);
+        std::printf("]}");
+    }
     if(include_names && c.expected_xid) {
         const auto identity=room_win32_identity(c);
         if(!c.guard() || !identity.active.hwnd || !identity.active.rect_valid ||
@@ -4601,6 +4639,10 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"probe_result_hit")) return direct_reviewed_open(c,expected_text,true,true);
     if(!wcscmp(mode,L"inspect_login")) return inspect_login_fields(c);
     if(!wcsncmp(mode,L"login_",6)) return login_operation(c,mode);
+    if(!wcscmp(mode,L"observe_main_panel")) return inspect(c,nullptr,false,nullptr,nullptr,false,false,true,true);
+    if(!wcscmp(mode,L"inspect_panel")) return inspect(c,nullptr,false,nullptr,nullptr,false,false,true);
+    if(!wcscmp(mode,L"inspect_target_panel")) return inspect(c,name,false,nullptr,nullptr,false,false,true);
+    if(!wcscmp(mode,L"inspect_names_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_names")) return inspect(c,nullptr,false,nullptr,nullptr,true);
     if(!wcscmp(mode,L"diagnostic_uia_action")) return diagnostic_uia_action(c,expected_text);
@@ -4881,7 +4923,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
     if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
@@ -4897,7 +4939,7 @@ int wmain(int argc,wchar_t **argv) {
        ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};

@@ -1,5 +1,6 @@
 """Render recovery tests use only synthetic images and verify no private input."""
 import base64
+import json
 from contextlib import nullcontext
 from io import BytesIO
 import unittest
@@ -100,21 +101,27 @@ class RenderRecoveryTests(unittest.TestCase):
         from app.handler import auto_self_room
         shell=Shell(10,20,"5","카카오톡",400,640)
         desktop=Mock()
-        def observation(selection,heading):
-            return ({"state":"observed","selection":selection,"native_heading":heading},(44,55))
-        receipts=[observation("unavailable","unavailable"),observation("unavailable","unavailable"),
-                  observation("not_selected","unavailable"),observation("selected","uia_chats")]
+        current=[shell]
+        def frame(size,found):
+            rows=[[11,88,36,50,25,50019,0,0,0,0,0],[22,68,114,size[0]-68,348,50008,0,0,0,0,0]] if found else []
+            return json.dumps({"total":22,"bounds":[0,0,*size],"rows":rows,
+                               "panel":{"xid":10,"hwnd":44,"pid":55,"nodes":[[11,2],[22,3]] if found else []}}).encode()
+        receipts=[frame((400,640),False),frame((1280,800),True)]
+        def resize(auth,target):
+            current[0]=Shell(10,20,"5","카카오톡",1280,800)
+            return True
         with patch.object(main,"authorize_viewer_session"), \
              patch.object(auto_self_room,"_main_shell",return_value=shell), \
              patch.object(nav,"DesktopControl",return_value=desktop), \
-             patch.object(active,"_geometry",return_value=(0,0,400,640)), \
-             patch.object(active,"shell_identity",return_value=shell), \
-             patch.object(active.tab_timeline,"baseline",side_effect=receipts), \
-             patch.object(active.window_maximize,"repaint_shortcut") as repaint:
+             patch.object(active,"_geometry",side_effect=lambda s:(0,0,s.width,s.height)), \
+             patch.object(active,"shell_identity",side_effect=lambda *a,**k:current[0]), \
+             patch.object(active,"_run",side_effect=receipts) as reader, \
+             patch.object(active.window_maximize,"alternate_verified_mode",side_effect=resize) as repaint:
             result=TestClient(main.app).post("/v1/desktop/chat-send/navigation",
                   json={"action":"chat_tab"},headers={"Authorization":"Bearer fixture"})
         self.assertEqual({"state":"already_verified","action":"chat_tab"},result.json())
         repaint.assert_called_once()
+        self.assertEqual(2,reader.call_count)
         desktop.screenshot_png.assert_not_called()
         desktop.click_positioned.assert_not_called()
 

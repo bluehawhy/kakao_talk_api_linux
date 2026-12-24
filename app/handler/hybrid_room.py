@@ -566,6 +566,8 @@ class HybridRoom:
             if (current.get("name_scope")!="signed_in_main" or binding.get("scope")!="main" or
                     binding.get("x11_window")!=shell.id or binding.get("foreground") is not True or
                     not binding.get("hwnd") or not binding.get("win32_pid") or
+                    (native_only and data.get("_native_identity") is not None and
+                     data["_native_identity"]!=(binding["hwnd"],binding["win32_pid"])) or
                     data["bounds"]!=current["bounds"] or
                     (not native_only and not same_frame(_image(data),_image(current),data))):
                 if native_only:
@@ -725,7 +727,7 @@ class HybridRoom:
         active=ActiveMain(shell,authorize,self.desktop)
         active.ensure_tab("chats")
         data=active.query(self,name)
-        return shell,data,True
+        return active.shell,data,True
 
     def verify_search_uia(self,shell,name,*,authorize,recover=False):
         """Fresh read-only exact search evidence; no typing or OCR."""

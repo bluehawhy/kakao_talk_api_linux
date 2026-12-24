@@ -514,7 +514,8 @@ class Diagnostics:
                     # readback can qualify for the outer bounded retry.
                     try:
                         if kind in _TAB:
-                            observed=live._number_view(proof.shell,proof.geometry,authorize,binding=frame.get("context_binding"))
+                            observed=live._number_view(proof.shell,proof.geometry,authorize,
+                                                       binding=frame.get("context_binding"),recover=True)
                             print("KAKAO_UIA_NUMBER_READBACK","view",observed,"expected",_TAB[kind],flush=True)
                             if observed==_TAB[kind]:
                                 return done("tab_verified",attempted=True)

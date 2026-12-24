@@ -22,6 +22,7 @@ class LiveSearchUiaTests(TestCase):
         self.worker=checks.LiveSearchCheck(self.desktop)
         self.active=self.enterContext(patch.object(checks,"ActiveMain")).return_value
         self.active.geometry=GEO
+        self.active.shell=SHELL
         self.active.identity=(80,90)
         self.active.action_attempted=False
         self.active.query_input_attempted=True
@@ -86,6 +87,22 @@ class LiveSearchUiaTests(TestCase):
         self.active.query.assert_called_once()
         self.assertEqual(2,self.active.verify_query.call_count)
         self.legacy.assert_not_called()
+
+    def test_verified_resize_updates_tab_and_query_receipts(self):
+        bigger=Shell(SHELL.id,SHELL.pid,SHELL.process_start,SHELL.title,1280,800)
+        def resize_during_query(*_args):
+            self.active.shell=bigger
+            self.active.geometry=(0,0,1280,800)
+            return {**self.frame,"bounds":[0,0,1280,800],"rows":[[*EDIT[:3],980,*EDIT[4:]],ROW,ALT]}
+        token=self.begin()
+        self.active.query.side_effect=resize_during_query
+        result=self.query(token).json()
+        self.assertEqual([400,640],result["initial_client_size"])
+        self.assertEqual([1280,800],result["client_size"])
+        book=self.worker.tabs[token]
+        self.assertEqual(bigger,book.shell)
+        self.assertEqual((0,0,1280,800),book.geometry)
+        self.assertEqual(980,book.result.edit[2])
 
     def test_existing_exact_not_claimed_as_new_input(self):
         token=self.begin()

@@ -1348,8 +1348,9 @@ class LiveSearchCheck:
             active.identity=(binding["hwnd"],binding["win32_pid"])
         return active
 
-    def _number_view(self,shell,geometry,authorize,*,binding=None):
-        return self._number_active(shell,geometry,authorize,binding).view()
+    def _number_view(self,shell,geometry,authorize,*,binding=None,recover=False):
+        active=self._number_active(shell,geometry,authorize,binding)
+        return active.read(active.view) if recover else active.view()
 
     def _number_search_focus(self,shell,geometry,authorize,*,binding=None):
         self._number_active(shell,geometry,authorize,binding).focused_search()
@@ -1380,7 +1381,7 @@ class LiveSearchCheck:
         except (DesktopError,NamedChatError,OSError,ValueError) as exc:
             raise LiveSearchError(getattr(exc,"code",str(exc)) if isinstance(exc,(DesktopError,NamedChatError)) else
                                   "chat_tab_readback_failed",active.action_attempted) from None
-        token=self._tab_receipt(session,shell,active.geometry)
+        token=self._tab_receipt(session,active.shell,active.geometry)
         self.tabs[token].native_identity=active.identity
         return {"state":"tab_verified" if attempts else "already_on_chats","after":"chats",
                 **({"before":"friends"} if attempts else {}),"tab_ticket":token,
@@ -1389,6 +1390,7 @@ class LiveSearchCheck:
 
     def _query_uia(self,book,query,request,authorize):
         self._claim_request(book,request)
+        initial_geometry=book.geometry
         active=self._active_uia(book,authorize)
         try:
             if active.read(active.view)!="chats":
@@ -1399,6 +1401,10 @@ class LiveSearchCheck:
                   12<=r[4]<=48 and r[3]>=min(frame["bounds"][2]/8,120)]
             if len(rows)!=1:
                 raise LiveSearchError("search_edit_ambiguous")
+            # A verified redraw may change the client size. Only publish this
+            # view's newly measured shape, not coordinates from the old tab.
+            book.shell,book.geometry=active.shell,active.geometry
+            book.result=None
             # Exact preexisting query is not a new input test.
             if not active.query_input_attempted:
                 return {"state":"query_already_exact","client_size":list(active.geometry[2:]),
@@ -1407,7 +1413,7 @@ class LiveSearchCheck:
             book.result=NativeQueryProof(key,query,tuple(rows[0][1:6]),self.clock()+120)
             return {"state":"query_verified","evidence":"active_window_uia_or_native_value",
                     "focus":"native_caret","input_transport":"guarded_native_search",
-                    "client_size":list(active.geometry[2:]),"initial_client_size":list(book.geometry[2:]),
+                    "client_size":list(active.geometry[2:]),"initial_client_size":list(initial_geometry[2:]),
                     "query_steps":["active_main","chats_uia_verified","exact_value_verified"],
                     "query_ticket":key}
         except (DesktopError,NamedChatError,OSError,ValueError) as exc:
