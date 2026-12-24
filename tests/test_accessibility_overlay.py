@@ -826,5 +826,56 @@ class SeparateWindowContextTests(unittest.TestCase):
             result=client.post(path,headers={"Authorization":"Bearer fixture"})
             self.assertEqual(result.status_code,409)
             self.assertEqual(result.json()["detail"]["code"],"accessibility_room_not_active")
+            self.assertEqual(result.json()["detail"]["requested_scope"],"room")
             self.assertEqual(inspect.call_args.kwargs["scope"],"room")
+            issue.assert_not_called()
+
+    def test_active_room_with_ambiguous_identity_is_not_mislabeled_inactive(self):
+        # Exact foreground exists, but duplicate/title/geometry proof failed.
+        self.room.side_effect=DesktopError("room_ambiguous")
+        with self.assertRaisesRegex(DesktopError,"accessibility_room_context_unverified"):
+            self.explicit("room")
+        self.control.screenshot_png.assert_not_called()
+        self.assertNotIn("wine",[c.args[0] for c in self.run.call_args_list])
+
+    def test_manually_opened_room_is_visible_without_activation_pin_or_ticket(self):
+        # UIA read scope is independent of a service-open receipt. Exact
+        # native foreground is exposed, but can't register a switch or send.
+        self.add_room_binding()
+        data=self.explicit("room")
+        client=TestClient(main.app)
+        path="/v1/desktop/chat-send/accessibility/names?scope=room"
+        from app.window_switch import WindowSwitch
+        switch=WindowSwitch()
+        with patch.object(main,"authorize_viewer_session"), patch.object(overlay,"inspect",return_value=data), \
+                patch.object(main,"_window_switch",switch), patch.object(main._current_chat,"verified_open_focus",return_value=None), \
+                patch.object(main._uia_diagnostics,"issue") as issue:
+            r=client.post(path,headers={"Authorization":"Bearer manual-fixture"})
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.headers["Cache-Control"],"no-store")
+            result=r.json()
+            self.assertEqual(result["requested_scope"],"room")
+            self.assertEqual(result["active_window"],{"scope":"room","title":self.focus.title,"x11_window":10,"hwnd":100})
+            self.assertIsNone(result["switch_room_title"])
+            self.assertIsNone(switch.room_title("Bearer manual-fixture"))
+            self.assertNotIn("action_ticket",result)
+            issue.assert_not_called()
+
+    def test_scoped_endpoint_rejects_mismatched_main_room_response(self):
+        # Even stale/incorrect provider result cannot silently fall back or
+        # promote a read-only room into an action-ticket eligible main.
+        self.add_room_binding()
+        data=self.explicit("room")
+        client=TestClient(main.app)
+        headers={"Authorization":"Bearer fixture"}
+        with patch.object(main,"authorize_viewer_session"), patch.object(overlay,"inspect",return_value=data), \
+                patch.object(main._uia_diagnostics,"issue") as issue:
+            main_result=client.post("/v1/desktop/chat-send/accessibility/names?scope=main",headers=headers)
+            self.assertEqual(main_result.status_code,409)
+            self.assertEqual(main_result.json()["detail"]["requested_scope"],"main")
+            data["name_scope"]="signed_in_main"
+            room_result=client.post("/v1/desktop/chat-send/accessibility/names?scope=room",headers=headers)
+            self.assertEqual(room_result.status_code,409)
+            self.assertEqual(room_result.json()["detail"]["requested_scope"],"room")
+            self.assertEqual(room_result.json()["detail"]["code"],"accessibility_context_binding_unverified")
             issue.assert_not_called()

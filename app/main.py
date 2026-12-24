@@ -1081,8 +1081,11 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                     result[key]=data[key]
             if scope is not None:
                 binding=data["context_binding"]
-                if binding["scope"]!=scope:
+                if (binding["scope"]!=scope or
+                        (scope=="room" and (data["name_scope"]!="verified_chat_room" or data.get("actionable")!=[])) or
+                        (scope=="main" and data["name_scope"]=="verified_chat_room")):
                     raise DesktopError("accessibility_context_binding_unverified")
+                result["requested_scope"]=scope
                 result["active_window"]={"scope":scope,"title":data["_native_scope_title"],
                                         "x11_window":binding["x11_window"],"hwnd":binding["hwnd"]}
                 result["switch_room_title"]=(_window_switch.remember_snapshot(data,authorization,authorize,verified_open=_current_chat.verified_open_focus())
@@ -1105,7 +1108,8 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
     except (DesktopError,ValueError,OSError) as exc:
         fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed",
                "search_client_changed","accessibility_room_scope_unverified","accessibility_main_not_active",
-               "accessibility_room_not_active","accessibility_main_context_unverified","accessibility_context_binding_unverified"}
+               "accessibility_room_not_active","accessibility_room_context_unverified",
+               "accessibility_main_context_unverified","accessibility_context_binding_unverified"}
         code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
         # These are fixed receipts. Never log the exception payload, native
         # stdout, Name strings, credentials, screenshot or bearer token.
@@ -1139,8 +1143,14 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
               "unexpected room Edit hit probe":"unexpected_hit_probe",
              }.get(str(exc),"decode_or_geometry")
         elif code!="accessibility_snapshot_unavailable": reason=code
-        print("KAKAO_UIA_NAME blocked",reason,flush=True)
-        return JSONResponse({"detail":{"code":code,"reason":reason}},status_code=409,headers=NO_STORE)
+        # The requested scope is a public fixed enum, not a room name.
+        # Capture it in each failure receipt so old main results are never
+        # mistaken for a new room request or a successful fallback.
+        print("KAKAO_UIA_NAME blocked",reason,"requested_scope",scope or "legacy",flush=True)
+        detail={"code":code,"reason":reason}
+        if scope is not None:
+            detail["requested_scope"]=scope
+        return JSONResponse({"detail":detail},status_code=409,headers=NO_STORE)
 
 
 class UiaWindowActivationRequest(BaseModel):

@@ -1536,7 +1536,7 @@
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])
         window.addEventListener(event,()=>{if(busy){requestVersion++;busy=false;}invalidate();});
       screenRefreshButton.addEventListener("click",reset);
-      scopeSelect.addEventListener("change",()=>invalidate());
+      for(const event of ["input","change"])scopeSelect.addEventListener(event,invalidate);
       window.addEventListener("kakao-uia-switch-start",invalidate);
       window.addEventListener("kakao-uia-switch-end",sync);
       for(const field of [...Object.values(ids),input]){
@@ -1639,8 +1639,8 @@
       };
       const drawContext=()=>{
         const field=document.getElementById("uia-diagnostic-scope"), display=document.getElementById("uia-inspect-window-context"), a=field._uiaActiveWindow;
-        display.textContent=(a?"실제 활성 창: "+a.title+" · X11 XID "+windowLabel(a.x11_window)+" · HWND "+windowLabel(a.hwnd)+" (최근 확인)":"실제 활성 창: 미확인")+
-          " | 전환 대상 대화창: "+(field._uiaSwitchRoomTitle||"미확인 (먼저 원하는 대화창을 열고 조회하세요.)");
+        display.textContent="선택한 조회 대상: "+label(selected())+" | "+(a?"실제 활성 창: "+a.title+" · X11 XID "+windowLabel(a.x11_window)+" · HWND "+windowLabel(a.hwnd)+" (최근 확인)":"실제 활성 창: 미확인")+
+          " | 전환 대상 대화창: "+(field._uiaSwitchRoomTitle||(a?.scope==="room"?"저장된 전환 대상 없음 (현재 활성 대화창 조회는 가능)":"저장된 전환 대상 없음 (채팅창 열기 기능에서 원하는 방을 선택하세요.)"));
       };
       const coordinateContext=data=>{
         const c=data?.coordinate_context;
@@ -1660,7 +1660,8 @@
       };
       const scopeCheck=(data,scope)=>{
         const expected=scope==="room"?["verified_chat_room"]:["signed_in_main","main_unverified"];
-        if(!expected.includes(data?.name_scope))return false;
+        if(!expected.includes(data?.name_scope)||
+           (data.requested_scope!==undefined&&data.requested_scope!==scope))return false;
         const binding=contextBinding(data);
         // Explicitly scoped results must have a matching current-window binding.
         // This proof identifies only the diagnostic response, never an action target.
@@ -1680,7 +1681,8 @@
       const scopeErrors={
         accessibility_main_not_active:"메인 창이 활성화되지 않았어요. 카카오톡 메인 창으로 전환한 후 다시 조회하세요.",
         accessibility_room_not_active:"열린 대화창이 활성화되지 않았어요. 대화창에 포커스를 두고 다시 조회하세요.",
-        accessibility_scope_mismatch:"요청한 창과 응답 창이 일치하지 않아 표시하지 않았어요."
+        accessibility_scope_mismatch:"요청한 창과 응답 창이 일치하지 않아 표시하지 않았어요.",
+        accessibility_room_context_unverified:"활성 대화창의 고유 창 또는 좌표 검증에 실패했어요. 다른 창을 조회하지 않았습니다."
       };
       const contextSummary=contexts=>{
         if(!contexts)return "";
@@ -1697,6 +1699,7 @@
         const room=data.name_scope==="verified_chat_room";
         const result={}, wi=data.window_identity, binding=contextBinding(data);
         if(binding)result.context_binding=binding;
+        if(binding&&data.requested_scope===binding.scope)result.requested_scope=data.requested_scope;
         const activeRecord=activeWindow(data);
         if(activeRecord)result.active_window=activeRecord;
         if(Object.hasOwn(data,"switch_room_title"))result.switch_room_title=safeTitle(data.switch_room_title);
@@ -1798,7 +1801,7 @@
       window.addEventListener("kakao-chat-session", close);
       window.addEventListener("pagehide", close);
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,close);
-      scopeSelect.addEventListener("change",close);
+      for(const event of ["input","change"])scopeSelect.addEventListener(event,close);
       window.addEventListener("kakao-uia-switch-start",()=>{close();normal.disabled=button.disabled=true;});
       window.addEventListener("kakao-uia-switch-end",()=>{normal.disabled=button.disabled=!token;});
       screenRefreshButton.addEventListener("click", close);
@@ -1813,7 +1816,7 @@
         busy = true; normal.disabled = button.disabled = search.disabled = true;
         if (loginFields) loginFields.disabled = true;
         if (chat) chat.disabled = true;
-        dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : "현재 UIA 트리를 읽는 중…";
+        dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : (scoped?uiaRoomIdentity.label(scope)+" · ":"")+"현재 UIA 트리를 읽는 중…";
         try {
           const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
             chatOnly ? await api("/v1/desktop/chat-send/uia-tree") :
@@ -1908,9 +1911,13 @@
                 raw.name_scope==="main_unverified" ? " · 카카오톡 메인 화면 미확인으로 Name 비공개" :
                 Array.isArray(raw.names) ? " · Name 제공 " + raw.names.filter(n=>n.status==="read").length+"개" : "");
         } catch (error) {
-          if (run !== generation || session !== token || !dialog.open) return;
+          if (run !== generation || session !== token || !dialog.open || (scoped&&scope!==uiaRoomIdentity.selected())) return;
           if (/expired|session/i.test(error.code || error.message)) expireSession();
-          else state.textContent = (Object.hasOwn(uiaRoomIdentity.scopeErrors,error.code)?uiaRoomIdentity.scopeErrors[error.code]+" ":"UIA 트리를 읽지 못했습니다: ") + (error.code || "accessibility_snapshot_unavailable");
+          else {
+            const code=scoped&&error.detail?.requested_scope!==undefined&&error.detail.requested_scope!==scope?
+              "accessibility_scope_mismatch":error.code||"accessibility_snapshot_unavailable";
+            state.textContent = (scoped?uiaRoomIdentity.label(scope)+" · ":"")+(Object.hasOwn(uiaRoomIdentity.scopeErrors,code)?uiaRoomIdentity.scopeErrors[code]+" ":"UIA 트리를 읽지 못했습니다: ") + code;
+          }
         } finally {
           if (run === generation) {
             busy = false; normal.disabled = button.disabled = search.disabled = !token;
@@ -2002,7 +2009,18 @@
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,()=>{
         scopeSelect._uiaActiveWindow=null; scopeSelect._uiaSwitchRoomTitle=null;uiaRoomIdentity.drawContext();clearAll();
       });
-      scopeSelect.addEventListener("change",clearAll);
+      let lastScope=uiaRoomIdentity.selected();
+      const scopeChanged=()=>{
+        const scope=uiaRoomIdentity.selected();
+        // Mobile select controls can emit input before change. Invalidate
+        // exactly once for each new selection, before any stale reply arrives.
+        if(scope===lastScope)return;
+        lastScope=scope;clearAll();uiaRoomIdentity.drawContext();
+        if(typeof uiaNumberActions!=="undefined")uiaNumberActions.invalidate();
+        status.textContent=uiaRoomIdentity.label(scope)+" · 조회 대상 변경됨. 새로 조회하거나 창을 활성화하세요.";
+        ocrNotice.textContent=status.textContent;
+      };
+      for(const event of ["input","change"])scopeSelect.addEventListener(event,scopeChanged);
       screenRefreshButton.addEventListener("click",clearAll);
       dialog.addEventListener("close",()=>{if(!dialog.open) clean();});
       const drawBoxes = rows => {
@@ -2123,7 +2141,7 @@
         const id=seq, session=token;
         const proofVersion=typeof uiaNumberActions!=="undefined"?uiaNumberActions.begin():null;
         busy=true; button.disabled=activate.disabled=mode.disabled=previewButton.disabled=true;
-        status.textContent=ocrNotice.textContent="접근성 정보를 실제 화면과 비교하고 있습니다…";
+        status.textContent=ocrNotice.textContent=uiaRoomIdentity.label(scope)+" · 접근성 정보를 실제 화면과 비교하고 있습니다…";
         summary.textContent=ocrNotice.textContent;
         try {
           const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true&scope="+scope,{method:"POST"}):
@@ -2192,10 +2210,11 @@
             (data.room_frame_stable===false?"현재 대화창의 화면 내용이 변해 좌표와 진단만 표시합니다. ":"현재 대화창 접근성 비교를 열었습니다. ")+"읽기 전용이며 클릭이나 전송은 실행하지 않았습니다.":
             "접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
         } catch(error) {
-          if(id!==seq||session!==token) return;
+          if(id!==seq||session!==token||scope!==uiaRoomIdentity.selected()) return;
           const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다.",
             search_client_changed:"현재 카카오톡 창을 확인하지 못했습니다.",accessibility_room_scope_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",accessibility_room_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",...uiaRoomIdentity.scopeErrors};
-          const code=typeof error.code==="string"&&/^[a-z0-9_]{1,80}$/.test(error.code)?error.code:"accessibility_snapshot_unavailable";
+          const code=withNames&&error.detail?.requested_scope!==undefined&&error.detail.requested_scope!==scope?
+            "accessibility_scope_mismatch":typeof error.code==="string"&&/^[a-z0-9_]{1,80}$/.test(error.code)?error.code:"accessibility_snapshot_unavailable";
           const reason=typeof error.detail?.reason==="string"&&/^[a-z0-9_]{1,80}$/.test(error.detail.reason)&&error.detail.reason!==code?" · "+error.detail.reason:"";
           if(withNames){scopeSelect._uiaActiveWindow=null;uiaRoomIdentity.drawContext();}
           status.textContent=ocrNotice.textContent=uiaRoomIdentity.label(scope)+" · "+(reasons[code]||"접근성 화면을 확인하지 못했어요.")+

@@ -21,7 +21,7 @@ function fixture(response,clipboard=async value=>{}) {
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
     api:async (path,options)=>{requests.push(path);const data=await response(options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
   vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {requests,copied,el:n=>get("uia-tree-"+n),scope:v=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire("change")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {requests,copied,el:n=>get("uia-tree-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire(event)},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
 test("authenticated viewer copies exact UIA Name snapshots and numeric rows but no tickets or images",async()=>{
@@ -230,4 +230,15 @@ test("JSON copies only coordinate context verified against aligned numeric rows"
   const f=fixture(()=>({...tree,name_scope:"signed_in_main",coordinate_context:{...c,secret:"discard"}}));
   f.session("viewer");await f.el("normal").fire("click");
   assert.deepEqual(JSON.parse(f.el("json").value).coordinate_context,c);
+});
+
+test("both raw tree buttons read selected room scope after mobile input",async()=>{
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room"}));
+  f.session("viewer");f.scope("room","input");
+  for(const btn of ["normal","button"]){
+    await f.el(btn).fire("click");
+    assert.match(f.requests.at(-1),/scope=room$/);
+    assert.match(f.el("status").textContent,/열린 대화창/);
+    f.el("dialog").close();
+  }
 });

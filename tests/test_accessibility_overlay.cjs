@@ -26,7 +26,7 @@ function fixture(api){
     api:async (path,options)=>{requests.push(path);requestOptions.push(options);const data=await api(path,options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{}};
   world.window.matchMedia=()=>({matches:true});
   vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:v=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire("change")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;get("uia-diagnostic-scope").fire(event)},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const example={total:2,bounds:[0,0,400,640],png:"AA==",name_scope:"signed_in_main",names:[
   {id:1,status:"read",source:"uia_current_name",name:"채팅"},
@@ -308,4 +308,43 @@ test("read-only list Name is shown independently of unconfirmed hit and server a
   assert.match(f.el("summary").textContent,/Name 읽음 1개 · 동작 후보 1개/);
   assert.match(f.el("preview-note").textContent,/민감하거나 보호된 부분만 가립니다/);
   assert.equal(f.requests.length,1);
+});
+
+test("mobile input event immediately clears main inactive error and room query uses actual selected scope",async()=>{
+  const f=fixture(path=>path.endsWith("scope=main")?Promise.reject(Object.assign(Error(),{code:"accessibility_main_not_active"})):
+    Promise.reject(Object.assign(Error(),{code:"accessibility_room_not_active"})));
+  f.session("viewer");await f.el("button").fire("click");
+  assert.match(f.el("status").textContent,/카카오톡 메인 창.*accessibility_main_not_active/);
+  f.scope("room","input");
+  assert.match(f.el("status").textContent,/열린 대화창 · 조회 대상 변경됨/);
+  assert.doesNotMatch(f.el("status").textContent,/accessibility_main_not_active/);
+  f.scope("room","change");
+  await f.el("button").fire("click");
+  assert.match(f.requests[1],/scope=room$/);
+  assert.match(f.el("status").textContent,/열린 대화창.*accessibility_room_not_active/);
+});
+test("late main failure cannot replace room selection notice",async()=>{
+  let reject;
+  const f=fixture(()=>new Promise((_,r)=>reject=r));
+  f.session("viewer");const pending=f.el("button").fire("click");
+  f.scope("room","input");reject(Object.assign(Error(),{code:"accessibility_main_not_active"}));await pending;
+  assert.match(f.el("status").textContent,/열린 대화창 · 조회 대상 변경됨/);
+  assert.doesNotMatch(f.el("status").textContent,/accessibility_main_not_active/);
+});
+
+test("active manual room can be inspected even when no switch target is saved",async()=>{
+  const f=fixture(()=>({...room,requested_scope:"room",switch_room_title:null,
+    active_window:{scope:"room",title:"가상 대화창",x11_window:101,hwnd:201}}));
+  f.session("viewer");f.scope("room");await f.el("button").fire("click");
+  assert.equal(f.el("dialog").open,true);
+  assert.match(f.el("window-context").textContent,/실제 활성 창: 가상 대화창.*저장된 전환 대상 없음.*현재 활성 대화창 조회는 가능/);
+});
+test("explicit mismatched requested_scope is rejected on result and error",async()=>{
+  for(const error of [false,true]){
+    const f=fixture(()=>{if(error)throw Object.assign(Error(),{code:"accessibility_main_not_active",detail:{requested_scope:"main"}});
+      return {...room,requested_scope:"main"};});
+    f.session("viewer");f.scope("room");await f.el("button").fire("click");
+    assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
+    assert.notEqual(f.el("dialog").open,true);
+  }
 });

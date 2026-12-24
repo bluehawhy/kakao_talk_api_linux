@@ -683,11 +683,18 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 focus=current_focus()
                 if focus.window!=xid:
                     raise DesktopError("accessibility_room_not_active")
+            except (DesktopError,ValueError,OSError,KeyError):
+                raise DesktopError("accessibility_room_not_active") from None
+            try:
+                # A focused Kakao window can still have an ambiguous title,
+                # changed process/root, or unavailable geometry. This differs
+                # from selecting the wrong foreground window; don't say that
+                # the main window needs activation and never fall back to it.
                 assert_unique_room(focus.title,focus)
                 geo=control.window_geometry(focus.window)
                 shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
             except (DesktopError,ValueError,OSError,KeyError):
-                raise DesktopError("accessibility_room_not_active") from None
+                raise DesktopError("accessibility_room_context_unverified") from None
         else:
             try:
                 shell = shell_identity(xid, focused=True)
