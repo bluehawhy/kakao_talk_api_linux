@@ -552,6 +552,33 @@ class AutomaticNavigationTests(unittest.TestCase):
         resize.assert_called_once()
         room._native_direct_search.assert_not_called()
 
+    def test_observed_four_row_family_search_can_open_exact_unread_title_only(self):
+        from app.handler.hybrid_room import _uia_result_choice
+        name="합성 가족"
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        rows=[[20+i,82,114+70*i,304,70,50007,0,1,0,0,0] for i in range(4)]
+        texts=(f"{name}, 새로운 메시지 1개, 미리보기, 오후 8:30",
+               f"{name}, 친구, 미리보기, 3명",
+               f"{name}, 친구, 다른 친구, 미리보기, 26. 12. 21.",
+               f"{name}, 친구, 다른 친구, 동료, 미리보기, 26. 12. 21.")
+        frame={"bounds":list(self.geo),"rows":[edit,*rows]}
+        named={**frame,"_native_view":"chats","names":[{"id":r[0],"status":"read","source":"uia_current_name","name":n}
+                                                   for r,n in zip(rows,texts)]}
+        unresolved=set()
+        entries=_filtered_list_observation(named,name,unresolved_composites=unresolved)
+        self.assertEqual(("exact","unknown","unknown","unknown"),tuple(state for _,state in entries))
+        frame["_readable_unresolved_composites"]=tuple(sorted(unresolved))
+        self.active.identity=(12,34)
+        with patch.object(self.active,"_named_search",return_value=(frame,edit,entries)):
+            self.assertIsNone(self.active.existing_result(name))
+            selected=self.active.existing_result(name,open_only=True)
+            self.assertEqual(rows[0],_uia_result_choice(selected))
+        # If a second row claims an exact title, no standalone open.
+        named["names"][1]["name"]=f"{name}, 미리보기, 오전 7:55"
+        duplicate=_filtered_list_observation(named,name)
+        with self.assertRaisesRegex(DesktopError,"room_ambiguous"):
+            self.active.existing_result(name,(frame,edit,duplicate),open_only=True)
+
     def test_stale_caret_is_refocused_once_and_loss_after_baseline_blocks_keys(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
         frame={"bounds":list(self.geo),"rows":[edit]}

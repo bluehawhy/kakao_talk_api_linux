@@ -57,6 +57,18 @@ class SearchRowNameTests(unittest.TestCase):
             self.assertEqual(classify_name(text,name),"unknown")
         self.assertEqual(classify_name("합성, 다른 친구, 3명, 미리보기, 오전 6:56","합성"),"unknown")
 
+    def test_observed_unread_metadata_is_exact_and_not_group_title_guess(self):
+        name="합성 가족"
+        self.assertEqual(classify_name(f"{name}, 새로운 메시지 1개, 미리보기, 오후 8:30",name),"exact")
+        self.assertEqual(classify_name(f"{name}, 새로운 메시지 15개, 미리보기, 26. 12. 21.","다른 방"),"different")
+        for badge in ("새로운 메시지 0개","새로운 메시지 01개","새로운 메시지 2 개","새로운 메시지 2개 추가","새로운 메시지 두개"):
+            self.assertEqual(classify_name(f"{name}, {badge}, 미리보기, 오후 8:30",name),"unknown")
+        for text in (f"{name}, 새로운 메시지 1개, 미리보기, 오전 25:30",
+                     f"{name}, 새로운 메시지 1개, 미리보기, 다른 내용, 오후 8:30",
+                     f"{name}, 새로운 메시지 1개, , 오후 8:30",
+                     f"{name}, 다른 사람, 미리보기, 3명"):
+            self.assertEqual(classify_name(text,name),"unknown")
+
     def test_self_badge_is_not_inferred_or_emoji_removed(self):
         self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성",self_badge=True),"exact")
         self.assertEqual(classify_name("나 합성, 내용, 오전 6:56","합성"),"different")
@@ -155,7 +167,10 @@ class SearchRowNameTests(unittest.TestCase):
             ("합성, 다른 참가자, 미리보기, 오전 9:10","read",3,"uia_current_name",set()),
             ("합성, 다른 참가자, 미리보기, 오전 9:10","read",0,"unrecognized",set()),
             ("","empty",0,"uia_current_name",set()),
-            ("합성, 다른 참가자, 미리보기, 미확인","read",0,"uia_current_name",set())]:
+            ("합성, 다른 참가자, 미리보기, 미확인","read",0,"uia_current_name",set()),
+            ("합성, 다른 참가자, 미리보기, 3명","read",0,"uia_current_name",{key}),
+            ("합성, 다른 참가자, 미리보기, 03명","read",0,"uia_current_name",set()),
+            ("합성, 다른 참가자, 미리보기, 추가, 3명","read",0,"uia_current_name",set())]:
             unknown=set()
             states=result_name_states([row],[row],[{"id":20,"status":status,"source":source,"name":text}],
                         "합성",title_labels=[[20,label]],unresolved_composites=unknown)

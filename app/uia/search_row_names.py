@@ -14,6 +14,7 @@ import re
 # Unknown provider formats stay unresolved; UIA-only opening never guesses.
 _TIME = re.compile(r"(?:(?:오전|오후) (?:0?[1-9]|1[0-2])|(?:[01]?[0-9]|2[0-3])):[0-5][0-9]")
 _PARTICIPANTS = re.compile(r"[1-9][0-9]{0,5}명")
+_UNREAD = re.compile(r"새로운 메시지 [1-9][0-9]{0,5}개")
 _DATE = re.compile(r"(?:(?P<year>[0-9]{2}|[0-9]{4})\. )?(?P<month>[0-9]{1,2})\. (?P<day>[0-9]{1,2})\.")
 
 
@@ -91,10 +92,11 @@ def classify_name(text, expected, *, self_badge=False):
         if len(fields)==4 and self_badge and title==expected:
             return "exact"
         return "unknown"
-    # Actual group search row: complete room title, explicit participant
-    # badge (N명), preview, timestamp. Do not treat other extra fields as
-    # badges, or guess where a comma-rich title/preview ends.
-    if len(fields)==4 and _PARTICIPANTS.fullmatch(fields[1]) and _timestamp_kind(fields[3]):
+    # Observed Kakao result formats: complete title, explicit participant
+    # badge (N명) OR unread badge (새로운 메시지 N개), preview, timestamp.
+    # Never reinterpret other extra fields or guess a comma-rich boundary.
+    if (len(fields)==4 and (_PARTICIPANTS.fullmatch(fields[1]) or
+                           _UNREAD.fullmatch(fields[1])) and _timestamp_kind(fields[3])):
         title,_,preview,_=fields
         if (not _title_text(title) or not preview or title.strip()!=title or
                 preview.strip()!=preview or "," in title or "," in expected):
@@ -130,7 +132,7 @@ def _unresolved_shape(text, expected):
     else:
         prefix="other_first_field"
     count=min(len(fields),7)
-    tail=_timestamp_kind(fields[-1]) or "other_tail"
+    tail=_timestamp_kind(fields[-1]) or ("participant_tail" if _PARTICIPANTS.fullmatch(fields[-1]) else "other_tail")
     return f"{prefix}_fields{count}_{tail}"
 
 def _readable_unresolved_composite(text):
@@ -140,8 +142,13 @@ def _readable_unresolved_composite(text):
     if not all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in text):
         return False
     fields=text.split(", ")
+    # A complete four-field Name ending in the observed explicit group
+    # count badge may have no timestamp. A title boundary is still unknown;
+    # this is only readable composite evidence for standalone Open.
+    complete_tail=(_timestamp_kind(fields[-1]) is not None or
+                   (len(fields)==4 and _PARTICIPANTS.fullmatch(fields[-1]) is not None))
     return (len(fields)>=4 and fields[0]!="나와의 채팅" and
-            _title_text(fields[0]) and _timestamp_kind(fields[-1]) is not None and
+            _title_text(fields[0]) and complete_tail and
             all(field and field.strip()==field for field in fields))
 
 
