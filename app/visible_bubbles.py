@@ -12,12 +12,13 @@ import time
 
 from PIL import Image, ImageChops, ImageOps
 
-from app import chat_ocr, screen_ocr
+from app import chat_ocr, screen_ocr, window_maximize
 from app.auto_self_room import _geometry
 from app.closed_room_target import Shell
 from app.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
 from app.internal_draft import current_focus
-from app.window_render import chat_surface_edge
+from app.named_chat import NamedChatError
+from app.window_render import chat_surface_edge, room_surface_state
 
 
 MAX_ROWS = 24
@@ -261,6 +262,116 @@ def _same(a,b):
     return a.size == b.size and ImageChops.difference(a,b).getbbox() is None
 
 
+def _owned_geometry(hybrid, focus, authorize):
+    hybrid._guard_room(focus,authorize)
+    size=hybrid.desktop.window_geometry(focus.window)
+    shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,size["width"],size["height"])
+    geo=_geometry(shell)
+    hybrid._guard_room(focus,authorize)
+    return shell,geo
+
+
+def _owned_frame(hybrid,focus,authorize,shell,geo):
+    """Capture a fresh, completely visible frame of the exact native room."""
+    x,y,w,h=geo
+    bounds=(x,y,x+w,y+h)
+    title_hashes={hashlib.sha256((focus.title+suffix).encode()).hexdigest() for suffix in ("","\n")}
+    hybrid._guard_room(focus,authorize)
+    if _geometry(shell)!=geo:
+        raise BubbleReadError("visible_bubbles_window_changed")
+    png,actual,context=hybrid.desktop.capture_foreground_png(expected_window_id=focus.window)
+    if (context[0]!=focus.window or context[1] not in title_hashes or tuple(context[2:])!=geo
+            or tuple(actual)!=bounds or _geometry(shell)!=geo):
+        raise BubbleReadError("visible_bubbles_window_changed")
+    hybrid._guard_room(focus,authorize)
+    with Image.open(BytesIO(png)) as image:
+        if not (0<=x<x+w<=image.width and 0<=y<y+h<=image.height):
+            raise BubbleReadError("visible_bubbles_window_changed")
+        return image.crop(bounds).convert("RGB")
+
+
+def _render_surface(frame):
+    """Classify structure only: do not query message text or run OCR."""
+    try:
+        rect=_bounds(frame)
+    except BubbleReadError:
+        state=room_surface_state(frame)
+        return ("white_blank" if state=="white_blank" else "boundary_unverified"),0,None
+    page=frame.crop(rect)
+    boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True)
+    return ("detected_shapes" if boxes else _surface_without_boxes(page)),len(boxes),page
+
+
+def redraw_after_open(hybrid,focus,authorize):
+    """After an explicit verified Open, resize exactly once and observe fresh paint.
+
+    A blue history pane with a real composer edge isn't proof of drawn
+    bubbles. Normal→maximize or maximized→restore requests use the existing
+    measured foreground-window control, not a blind shortcut. This operation
+    never navigates, types, scrolls, extracts text or writes history. A later
+    visible-bubble read remains read-only and must acquire its own fresh frame.
+    """
+    receipt={"resize_confirmed":False,"before":None,"after":None,
+             "before_surface":"unverified","surface":"unverified","count":0}
+    def finish(reason):
+        receipt["reason"]=reason
+        # The receipt contains dimensions, counts and fixed states only.
+        print("KAKAO_ROOM_OPEN_REDRAW "+json.dumps(receipt,separators=(",",":")),flush=True)
+        return receipt
+
+    with desktop_transaction(timeout=3):
+        authorize()
+        expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+        try:
+            shell,geo=_owned_geometry(hybrid,focus,authorize)
+            before=_owned_frame(hybrid,focus,authorize,shell,geo)
+            receipt["before"]=list(geo[2:])
+            receipt["before_surface"]=_render_surface(before)[0]
+            mode=window_maximize.display_mode(authorize,expected=expected)
+            action={"normal":"maximize","maximized":"restore"}.get(mode["mode"])
+            wanted={"maximize":"maximized","restore":"normal"}.get(action)
+            if (mode["state"]!="observed" or action is None or
+                    mode.get("geometry",{}).get("after")!=receipt["before"] or _geometry(shell)!=geo):
+                return finish("render_resize_unconfirmed")
+            hybrid._guard_room(focus,authorize)
+            # No later retry if the action or its effect is uncertain.
+            result=window_maximize.display_mode(authorize,action,expected=expected)
+            measured=result.get("geometry",{})
+            if (result["state"]!="changed" or result["mode"]!=wanted or
+                    measured.get("before")!=receipt["before"] or measured.get("after") is None or
+                    measured["after"]==receipt["before"]):
+                return finish("render_resize_unconfirmed")
+            receipt["resize_confirmed"]=True
+            receipt["after"]=measured["after"]
+            shell,geo=_owned_geometry(hybrid,focus,authorize)
+            if list(geo[2:])!=receipt["after"]:
+                return finish("render_window_changed")
+            # The old frame/rectangle is discarded. A late Wine redraw may
+            # require several fresh captures; at most four, with no further
+            # resize and no input. Two consecutive stable conversation crops
+            # with shapes give positive evidence of rendered bubbles.
+            previous=None
+            stable=False
+            for _ in range(4):
+                time.sleep(.35)
+                frame=_owned_frame(hybrid,focus,authorize,shell,geo)
+                state,count,page=_render_surface(frame)
+                receipt.update(surface=state,count=count)
+                stable=(previous is not None and state==previous[0] and count==previous[1] and
+                        page is not None and previous[2] is not None and _same(previous[2],page))
+                if stable and count>0:
+                    hybrid._guard_room(focus,authorize)
+                    return finish("detected_shapes")
+                previous=(state,count,page)
+            hybrid._guard_room(focus,authorize)
+            if state in {"white_blank","boundary_unverified"} or stable:
+                return finish(state)
+            return finish("render_frame_changed")
+        except (DesktopError,NamedChatError,OSError,ValueError,TypeError,KeyError):
+            # No replacement window, click, second resize or text attempt.
+            return finish("render_window_changed" if receipt["resize_confirmed"] else "render_resize_unconfirmed")
+
+
 def capture(hybrid, expected_room, authorize):
     """No navigation, focus changes, resize, scrolling, files, or DB writes."""
     deadline = time.monotonic()+MAX_SECONDS
@@ -269,30 +380,14 @@ def capture(hybrid, expected_room, authorize):
         focus = current_focus()
         if focus.title != expected_room:
             raise BubbleReadError("visible_bubbles_room_changed")
-        hybrid._guard_room(focus,authorize)
-        size = hybrid.desktop.window_geometry(focus.window)
-        shell = Shell(focus.window,focus.pid,focus.process_start,focus.title,size["width"],size["height"])
-        x,y,w,h = _geometry(shell)
-        geo = (x,y,w,h)
-        bounds = (x,y,x+w,y+h)
-        title_hashes = {hashlib.sha256((focus.title+suffix).encode()).hexdigest() for suffix in ("","\n")}
+        shell,geo=_owned_geometry(hybrid,focus,authorize)
+        x,y,w,h=geo
+        bounds=(x,y,x+w,y+h)
 
         def frame():
             if time.monotonic() >= deadline:
                 raise BubbleReadError("visible_bubbles_time_budget")
-            authorize()
-            hybrid._guard_room(focus,authorize)
-            if _geometry(shell) != geo:
-                raise BubbleReadError("visible_bubbles_window_changed")
-            png, actual, context = hybrid.desktop.capture_foreground_png(expected_window_id=focus.window)
-            if (context[0] != focus.window or context[1] not in title_hashes or tuple(context[2:]) != geo
-                    or tuple(actual) != bounds or _geometry(shell) != geo):
-                raise BubbleReadError("visible_bubbles_window_changed")
-            hybrid._guard_room(focus,authorize)
-            with Image.open(BytesIO(png)) as image:
-                if not (0 <= x < x+w <= image.width and 0 <= y < y+h <= image.height):
-                    raise BubbleReadError("visible_bubbles_window_changed")
-                return image.crop(bounds).convert("RGB")
+            return _owned_frame(hybrid,focus,authorize,shell,geo)
 
         first, second = frame(), frame()
         rect = _bounds(first)

@@ -6,7 +6,7 @@ import hmac
 import re
 import time
 
-from app import window_maximize
+from app import visible_bubbles, window_maximize
 from app.closed_room_target import shell_identity
 from app.desktop_control import DesktopError, _run, desktop_transaction
 from app.hybrid_room import _crop, _rect, _same_pixels, _exact_ocr
@@ -102,15 +102,10 @@ class CurrentChat:
     def _finish_open(self, focus, authorize):
         self.hybrid._guard_room(focus, authorize)
         self._last_open_kind=None
-        try:
-            evidence,recovered=recover_room(self.hybrid,focus,authorize,inspect=room_render_evidence)
-        except NamedChatError as exc:
-            if exc.code not in {"render_window_changed","render_resize_unconfirmed","render_restore_unconfirmed"}:
-                raise
-            print("KAKAO_RENDER room_shortcut_unverified",exc.code,flush=True)
-            return {"state":"opened_render_unconfirmed","reason":exc.code,"room_kind":"unknown"}
-        if evidence!="rendered":
-            return {"state":"opened_render_unconfirmed","reason":evidence,"room_kind":"unknown"}
+        redraw=visible_bubbles.redraw_after_open(self.hybrid,focus,authorize)
+        if not redraw["resize_confirmed"] or redraw["reason"]!="detected_shapes":
+            return {"state":"opened_render_unconfirmed","reason":redraw["reason"],
+                    "room_kind":"unknown","redraw":redraw}
         authorize()
         kind,source=_read_room_kind(focus)
         # If focus changed during this optional read, keep the verified open
@@ -121,8 +116,8 @@ class CurrentChat:
             kind,source="unknown",None
         self._last_open_kind=(focus,kind,source)
         print("KAKAO_ROOM_KIND",kind,source or "unverified",flush=True)
-        return {"state":"opened",**self.kind_for(focus),
-                **({"render_recovered":True} if recovered else {})}
+        return {"state":"opened",**self.kind_for(focus),"redraw":redraw,
+                **({"render_recovered":True} if redraw["before_surface"]!="detected_shapes" else {})}
 
     def open_named(self, name, authorize):
         """Search/open one exact room name only for the explicit Open action."""

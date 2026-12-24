@@ -692,6 +692,24 @@
       const count=data?.attempt_count??data?.tab_trace?.attempt_count??data?.tab_attempt_count;
       return Number.isInteger(count)&&count>=0&&count<=3?" · "+(data?.tab_attempt_count!==undefined&&data?.attempt_count===undefined&&data?.tab_trace?.attempt_count===undefined?"탭 전환 요청 ":"동작 요청 ")+count+"회":"";
     }
+    function roomRedrawReceipt(data) {
+      const r=data?.redraw;
+      if(!r)return "";
+      const size=v=>Array.isArray(v)&&v.length===2&&v.every(n=>Number.isInteger(n)&&n>0&&n<=8192)?v.join("×"):null;
+      const before=size(r.before),after=size(r.after);
+      const resized=r.resize_confirmed===true&&before&&after&&before!==after;
+      const reason=({
+        detected_shapes:Number.isInteger(r.count)&&r.count>0&&r.count<=32?"말풍선 윤곽 "+r.count+"개 확인":"말풍선 윤곽 미확인",
+        flat_blue:"대화 영역은 여전히 파란 배경만 보여요",
+        no_qualified_shapes:"확인 가능한 말풍선 없음 (빈 방으로 단정할 수 없음)",
+        white_blank:"흰 화면이 계속 표시돼요",
+        boundary_unverified:"대화 영역 경계 미확인",
+        render_window_changed:"같은 창의 위치나 소유권을 확인하지 못했어요",
+        render_resize_unconfirmed:"실제 크기 변경 미확인",
+        render_frame_changed:"새 대화 화면이 안정되지 않았어요"
+      })[r.reason]||"화면 재확인 미완료";
+      return " · "+(resized?"크기 변경 "+before+" → "+after:"크기 변경 미확인")+" · "+reason;
+    }
     function supportedButton(text) {
       const value = text.toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
       return ["install","installi","install1","next","nextn","back","backb","cancel","cancelc","finish","ok","yes","no","설치","설치i","다음","다음n","뒤로","뒤로b","취소","취소c","마침","확인","예","아니오"].includes(value);
@@ -2591,7 +2609,7 @@
           items.hidden=clear.hidden=data.items.length===0;
           message.textContent=data.items.length===0?
             (data.surface==="flat_blue"?
-              "대화 영역에 파란 배경만 보여요. 창을 복원한 뒤 다시 확인해 주세요.":
+              "대화 영역에 파란 배경만 보여요. 창 크기를 한 번 변경한 뒤 다시 확인해 주세요.":
               "현재 화면에서 텍스트 말풍선을 찾지 못했어요. 대화가 없다는 뜻은 아니에요."):
             "보이는 말풍선 "+data.items.length+"개 중 "+readCount+"개 읽었어요."
               +(ocrCount?" 화면 인식 "+ocrCount+"개는 실제 문구와 다를 수 있어요.":"")
@@ -2747,7 +2765,7 @@
               opened: data.render_recovered?"채팅방이 열렸고 창을 확인한 뒤 화면이 표시됐어요.":"채팅방이 열렸고 화면도 확인했어요.",
               opened_not_maximized:"채팅방은 열었지만 최대화를 확인하지 못했어요.",
               opened_render_unconfirmed:"채팅방은 열었지만 화면이 표시됐는지 확인하지 못했어요. 추가 입력은 하지 않았어요."
-            })[data.state]+" · "+kind+tabAttemptReceipt(data);
+            })[data.state]+" · "+kind+tabAttemptReceipt(data)+roomRedrawReceipt(data);
             window.dispatchEvent(new Event("kakao-chat-window-changed"));
           }else if(action==="archive"&&data.state==="archive"){
             renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
@@ -3098,7 +3116,7 @@
             opened: data.render_recovered?"정확한 채팅방이 열렸고 창을 확인한 뒤 화면이 표시됐어요.":"정확한 채팅방이 열렸고 화면도 확인했어요.",
             opened_not_maximized:"정확한 채팅방은 열었지만 최대화를 확인하지 못했어요.",
             opened_render_unconfirmed:"정확한 채팅방은 열었지만 화면이 표시됐는지 확인하지 못했어요. 추가 입력은 하지 않았어요."
-          })[data.state]+" · "+kind+tabAttemptReceipt(data);
+          })[data.state]+" · "+kind+tabAttemptReceipt(data)+roomRedrawReceipt(data);
           window.dispatchEvent(new Event("kakao-chat-window-changed"));
         }catch(error){if(attempt===revision)explain(error);}
         finally{if(attempt===revision){busy=false;sync();}}

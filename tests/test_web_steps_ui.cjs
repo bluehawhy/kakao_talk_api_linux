@@ -116,3 +116,20 @@ test("close is explicit and independent of maximizing",async()=>{
   assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/close-active",body:null}]);
   assert.match(f.get("web-chat-window-status").textContent,/창을 닫았어요/);
 });
+
+test("open receipt distinguishes actual resized dimensions from fresh bubble paint",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const replies=[
+    {state:"opened_render_unconfirmed",redraw:{resize_confirmed:true,before:[380,640],after:[1280,800],count:0,reason:"flat_blue"}},
+    {state:"opened",redraw:{resize_confirmed:true,before:[1280,800],after:[380,640],count:3,reason:"detected_shapes"}}
+  ];
+  const f=fixture(s.slice(a),()=>replies.shift());
+  await f.get("web-chat-send-open").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/크기 변경 380×640 → 1280×800/);
+  assert.match(f.get("web-chat-send-status").textContent,/파란 배경만/);
+  await f.get("web-chat-send-open").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/크기 변경 1280×800 → 380×640/);
+  assert.match(f.get("web-chat-send-status").textContent,/말풍선 윤곽 3개 확인/);
+  assert.equal(f.requests.length,2);
+});

@@ -28,6 +28,10 @@ class CurrentChatTests(TestCase):
         self.current.send_button=Mock()
         self.resize=self.enterContext(patch.object(window_maximize,"repaint_shortcut"))
         self.room_render=self.enterContext(patch("app.current_chat.room_render_evidence",return_value="rendered"))
+        self.redraw_receipt={"resize_confirmed":True,"before":[380,640],"after":[1280,800],
+                             "before_surface":"detected_shapes","surface":"detected_shapes","count":2,
+                             "reason":"detected_shapes"}
+        self.redraw=self.enterContext(patch("app.visible_bubbles.redraw_after_open",return_value=self.redraw_receipt))
         self.read_kind=self.enterContext(patch("app.current_chat._read_room_kind",return_value=("unknown",None)))
         for name, args in [("desktop_transaction", {"return_value": nullcontext()}),
                            ("current_focus", {"return_value": self.focus}),
@@ -91,7 +95,7 @@ class CurrentChatTests(TestCase):
             "app.current_chat.shell_identity",
             return_value=SimpleNamespace(id=5, pid=20, process_start="start", title="카카오톡"),
         ), patch("app.accessibility_navigation._observe",return_value={}):
-            self.assertEqual(self.current.open_selected(self.auth), {"state": "opened","room_kind":"unknown"})
+            self.assertEqual(self.current.open_selected(self.auth), {"state": "opened","room_kind":"unknown","redraw":self.redraw_receipt})
         self.assertEqual(run.call_args.args[-2:], ("open_selected", "채팅"))
         self.resize.assert_not_called()
 
@@ -100,7 +104,7 @@ class CurrentChatTests(TestCase):
         # 이미 열린 방이 없을 때만 검색하며, 정확한 창 검증 후에도 전송은 하지 않는다.
         with patch("app.current_chat.open_registered_room", side_effect=RoomTargetError("room_not_found")):
             self.h.open.return_value = self.focus
-            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened","room_kind":"unknown"})
+            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened","room_kind":"unknown","redraw":self.redraw_receipt})
         self.h.open.assert_called_once()
         self.assertEqual(self.h.open.call_args.args, ("이름🩷",))
         self.assertNotIn("before_search",self.h.open.call_args.kwargs)
@@ -137,7 +141,7 @@ class CurrentChatTests(TestCase):
         self.read_kind.return_value=("group","uia_member_count")
         with patch("app.current_chat.open_registered_room",return_value=self.focus):
             self.assertEqual(self.current.open_named(self.focus.title,self.auth),
-                {"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"})
+                {"state":"opened","room_kind":"group","room_kind_source":"uia_member_count","redraw":self.redraw_receipt})
         self.read_kind.assert_called_once_with(self.focus)
         self.assertEqual(self.current.kind_for(self.focus),
                          {"room_kind":"group","room_kind_source":"uia_member_count"})
@@ -153,7 +157,7 @@ class CurrentChatTests(TestCase):
         self.h._guard_room.side_effect=[None,NamedChatError("hybrid_window_unverified")]
         with patch("app.current_chat.open_registered_room",return_value=self.focus):
             self.assertEqual(self.current.open_named(self.focus.title,self.auth),
-                {"state":"opened","room_kind":"unknown"})
+                {"state":"opened","room_kind":"unknown","redraw":self.redraw_receipt})
 
     def test_kind_probe_parses_only_privacy_safe_explicit_receipts(self):
         # 목적/방법: 숫자 2, 값 없음 또는 개인 텍스트를 1:1로 분류하거나 밖으로 내보내지 않는다.
@@ -216,40 +220,41 @@ class CurrentChatTests(TestCase):
         self.service.ledger.begin.assert_not_called()
 
     def test_open_already_done_not_retried_if_final_resize_fails(self):
-        self.room_render.return_value="white_blank"
-        self.resize.side_effect=NamedChatError("render_resize_unconfirmed")
+        self.redraw_receipt.update(resize_confirmed=False,reason="render_resize_unconfirmed")
         with patch("app.current_chat.open_registered_room",return_value=self.focus) as opener:
             self.assertEqual(self.current.open_named("정확한 이름",self.auth),{
-                "state":"opened_render_unconfirmed","reason":"render_resize_unconfirmed","room_kind":"unknown"})
+                "state":"opened_render_unconfirmed","reason":"render_resize_unconfirmed","room_kind":"unknown",
+                "redraw":self.redraw_receipt})
         opener.assert_called_once()
+        self.redraw.assert_called_once_with(self.h,self.focus,self.auth)
         self.h.open.assert_not_called()
-
+        self.read_kind.assert_not_called()
 
     def test_room_open_render_recovery_checks_same_window_once(self):
-        # 목적/방법: 현재 정확한 방 내용만 비어 있으면 그 창만 최대화하고 두 번째 픽셀을 확인한다.
-        self.room_render.side_effect=["white_blank","rendered"]
-        with patch("app.window_render.time.sleep"),patch("app.current_chat.open_registered_room",return_value=self.focus):
+        # 목적/방법: 파란 화면에서 새 말풍선이 확인된 경우에만 실제 렌더 복구를 반환.
+        self.redraw_receipt.update(before_surface="flat_blue")
+        with patch("app.current_chat.open_registered_room",return_value=self.focus):
             self.assertEqual(self.current.open_named(self.focus.title,self.auth),
-                             {"state":"opened","room_kind":"unknown","render_recovered":True})
-        self.resize.assert_called_once_with(self.auth,window_maximize.Window(10,20,"start",self.focus.title))
-        self.assertEqual(self.room_render.call_count,2)
+                             {"state":"opened","room_kind":"unknown","render_recovered":True,"redraw":self.redraw_receipt})
+        self.redraw.assert_called_once_with(self.h,self.focus,self.auth)
+        self.resize.assert_not_called()
         self.h.desktop.press.assert_not_called()
 
-    def test_room_open_blank_or_changed_after_recovery_is_not_a_render_success(self):
-        # 목적/방법: 단축키 뒤 두 번째 화면도 비었으면 열림만 보고하고 후속 입력하지 않는다.
-        self.room_render.side_effect=["white_blank","white_blank"]
-        with patch("app.window_render.time.sleep"):
-            self.assertEqual(self.current._finish_open(self.focus,self.auth),
-                             {"state":"opened_render_unconfirmed","reason":"white_blank","room_kind":"unknown"})
-        self.resize.assert_called_once()
+    def test_room_open_flat_or_changed_after_recovery_is_not_a_render_success(self):
+        # 목적/방법: 실제 치수가 바뀌어도 대화 내용 확인이 실패하면 성공으로 표시하지 않음.
+        self.redraw_receipt.update(surface="flat_blue",count=0,reason="flat_blue")
+        self.assertEqual(self.current._finish_open(self.focus,self.auth),
+                         {"state":"opened_render_unconfirmed","reason":"flat_blue","room_kind":"unknown",
+                          "redraw":self.redraw_receipt})
+        self.redraw.assert_called_once()
         self.read_kind.assert_not_called()
         self.h.desktop.press.assert_not_called()
 
-    def test_room_open_never_maximizes_unverified_window(self):
-        # 목적/방법: 현재 방의 소유권이 불확실할 때는 다른 창의 렌더가 보여도 최대화하지 않는다.
-        self.room_render.return_value="window_unverified"
-        self.assertEqual(self.current._finish_open(self.focus,self.auth),
-                         {"state":"opened_render_unconfirmed","reason":"window_unverified","room_kind":"unknown"})
+    def test_room_open_never_resizes_unverified_window(self):
+        self.h._guard_room.side_effect=NamedChatError("hybrid_window_unverified")
+        with self.assertRaisesRegex(NamedChatError,"hybrid_window_unverified"):
+            self.current._finish_open(self.focus,self.auth)
+        self.redraw.assert_not_called()
         self.resize.assert_not_called()
         self.read_kind.assert_not_called()
         self.h.desktop.press.assert_not_called()
