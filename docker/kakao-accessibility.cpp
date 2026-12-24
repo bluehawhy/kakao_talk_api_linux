@@ -554,6 +554,22 @@ static bool public_main_name(BSTR value) {
         same(value,L"Open Chat");
 }
 
+// Room diagnostics disclose only fixed UI labels, never the conversation
+// body, participant labels, draft content or any input Value.
+static bool public_room_name(BSTR value) {
+    return search_name(value)||same(value,L"전송")||same(value,L"Send")||
+        same(value,L"파일 첨부")||same(value,L"사진")||same(value,L"이모티콘")||
+        same(value,L"메시지 입력")||same(value,L"메시지 입력창")||
+        same(value,L"Attach file")||same(value,L"Photo")||same(value,L"Emoticon")||
+        same(value,L"Type a message")||same(value,L"닫기")||same(value,L"Close");
+}
+
+static bool diagnostic_room_slot(LONG y,LONG w,LONG h,LONG width,LONG height,CONTROLTYPEID type) {
+    if(type==UIA_EditControlTypeId) return y>=height*65/100 && w>=width/3;
+    return type==UIA_ButtonControlTypeId && (y<=76 || y>=height*65/100) &&
+           w>=10 && w<=width*2/3 && h>=10 && h<=80;
+}
+
 static bool diagnostic_list_name(BSTR value) {
     const UINT n=SysStringLen(value);
     if(!value || !n || n>128 || n!=wcslen(value)) return false;
@@ -1619,15 +1635,17 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     SearchTitleProbe title_probe(c,self_name,title_scope?title_key:nullptr);
     std::vector<TitleEvidence> title_rows;
     int n=count(controls.get());
-    if(n<0 && !room) return 31;
+    const bool room_names=room && include_names;
+    if(n<0 && (!room || room_names)) return 31;
     if(n<0) n=0;
     const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
     int rows[256][11]={}, emitted=0;
     int evidence[256][7]={}, evidence_count=0;
     const char *chat_proof=nullptr;
-    const bool signed_in=include_names &&
+    const bool signed_in=include_names && !room &&
         (named_signed_in_rail(c,controls.get()) || chat_view(c,&chat_proof));
     std::vector<DiagnosticName> names;
+    std::vector<std::array<int,4>> room_edit_meta;
     std::vector<DiagnosticTarget> choices;
     const auto lists=signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
     for(int i=0;i<n;i++) {
@@ -1639,6 +1657,12 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         e->get_CurrentControlType(&type);
         BOOL off=TRUE;
         e->get_CurrentIsOffscreen(&off);
+        if(room_names && type==UIA_EditControlTypeId) {
+            // Explicit property probes distinguish unsupported from a negative
+            // value without changing the sender's historic row predicate.
+            room_edit_meta.push_back({i+1,explicit_bool(e.get(),UIA_IsOffscreenPropertyId),
+                explicit_bool(e.get(),UIA_IsPasswordPropertyId),explicit_bool(e.get(),UIA_IsEnabledPropertyId)});
+        }
         // Inspect labels/actions only on small public navigation candidates.
         bool top_edit=type==UIA_EditControlTypeId &&
             ((!room && y>=25 && y<=108 && h<=100) ||
@@ -1795,7 +1819,19 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         if(include_names) {
             DiagnosticName name;
             DiagnosticTarget action=NoTarget;
-            if(!signed_in) name.state="blocked_scope";
+            if(room_names) {
+                // The room root is bound to exact foreground title and owner in
+                // wmain/Client::guard. Only narrow public UI labels may leave
+                // the provider, even if its Name contains a composite message.
+                // No legacy Value, WM_GETTEXT, action pattern or room action.
+                if(diagnostic_room_slot(y,w,h,width,height,type)) {
+                    const int password=explicit_bool(e.get(),UIA_IsPasswordPropertyId);
+                    if((type==UIA_EditControlTypeId?password==0:password!=1) &&
+                       exact_diagnostic_hit(c,e.get(),r))
+                        name=diagnostic_name(e.get(),public_room_name);
+                    else name.state="owner_unverified";
+                }
+            } else if(!signed_in) name.state="blocked_scope";
             else {
                 // Require positive element/visibility proof for list contents,
                 // not just the ownership of a point inside the main window.
@@ -1816,7 +1852,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         for(int j=0;j<11;j++) rows[emitted][j]=row[j];
         ++emitted;
     }
-    if(room && n<256 && emitted<256) {
+    if(room && !room_names && n<256 && emitted<256) {
         bool owned_uia=false;
         for(int i=0;i<emitted;++i) {
             const int *r=rows[i];
@@ -1867,8 +1903,23 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         std::printf("]");
     }
     std::printf("]");
+    if(room_names) {
+        // Inspect the native Edit geometry only. In contrast to the real
+        // composer's fallback, this never reads input text or alters focus.
+        ComposerScan scan{c};
+        EnumChildWindows(c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&scan));
+        if(!c.guard()) return 32;
+        const char *native_probe=scan.ambiguous?"ambiguous":scan.found?"unique_geometry":"missing";
+        std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
+        for(size_t i=0;i<room_edit_meta.size();++i) {
+            const auto &r=room_edit_meta[i];
+            std::printf("%s[%d,%d,%d,%d]",i?",":"",r[0],r[1],r[2],r[3]);
+        }
+        std::putchar(']');
+    }
     if(include_names) {
-        std::printf(",\"name_scope\":\"%s\",\"names\":[",signed_in?"signed_in_main":"main_unverified");
+        std::printf(",\"name_scope\":\"%s\",\"names\":[",
+                    room_names?"verified_chat_room":signed_in?"signed_in_main":"main_unverified");
         for(int i=0;i<emitted;i++) {
             if(i) std::putchar(',');
             write_diagnostic_name(rows[i][0],names[i]);
@@ -4021,6 +4072,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
+    if(!wcscmp(mode,L"inspect_room_names")) return inspect(c,nullptr,true,nullptr,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"read_visible_bubbles")) return read_visible_bubbles(c,expected_text);
     if(!wcscmp(mode,L"probe_history_bottom")) return probe_history_bottom(c,expected_text);
@@ -4184,6 +4236,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
+    const bool room_names_mode=!wcscmp(mode,L"inspect_room_names");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
@@ -4196,20 +4249,20 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_room") || message_mode;
     if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=visible_bubbles_mode || history_bottom_mode || chat_tree_mode || room_kind_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=visible_bubbles_mode || history_bottom_mode || chat_tree_mode || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool login_mode=!wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
         !wcscmp(mode,L"login_check_password") || !wcscmp(mode,L"login_verify_account") ||
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
-       (clip_room && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
+       ((clip_room || room_names_mode) && (!_wcsicmp(argv[2],L"KakaoTalk") || !wcscmp(argv[2],L"카카오톡")))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;

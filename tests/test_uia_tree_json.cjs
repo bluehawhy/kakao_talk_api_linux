@@ -130,3 +130,28 @@ test("login diagnostics prints one fixed mask and never prints a provider value"
   assert.equal(Object.hasOwn(data,"value"),false);
   assert.equal(Object.hasOwn(data,"length"),false);
 });
+
+test("room diagnostics export verified scope and allowlisted metadata in numeric and original trees",async()=>{
+  // 목적/방법: 대화창 숫자 배열을 그대로 복사하고 검증 실패 단계·소유권만 보이며 비밀 값은 제외한다.
+  const diag={id:1,stage:"ownership_rejected",position_ok:true,width_ok:true,navigation:true,visible:false,
+    visibility_state:"offscreen_or_unavailable",native_hwnd:false,native_root:null,native_pid:null,uia_pid:true,
+    hit_root:false,hit_pid:true,uia_same:false,uia_owned:false,eligible:false,password:null,enabled:true};
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",room_frame_stable:false,room_native_edit_probe:"missing",
+    names:[{id:1,status:"blocked_policy",source:null,name:null,value:"secret"}],
+    room_edit_diagnostics:[{...diag,value:"secret",handle:12345},{...diag,id:3}],
+    token:"secret",action_ticket:"never copied",png:"never copied"}));
+  f.session("viewer");
+  for(const btn of ["normal","button"]){
+    await f.el(btn).fire("click");
+    const result=JSON.parse(f.el("json").value);
+    assert.equal(result.name_scope,"verified_chat_room");
+    assert.equal(result.room_frame_stable,false);
+    assert.equal(result.room_native_edit_probe,"missing");
+    assert.deepEqual(result.room_edit_diagnostics,[diag]);
+    assert.equal(result.png,undefined);assert.equal(result.action_ticket,undefined);
+    if(btn==="normal")assert.equal(result.names,undefined);
+    else assert.equal(result.names[0].value,undefined);
+    assert.match(f.el("status").textContent,/현재 대화창 읽기 전용.*적격 0개/);
+    f.el("dialog").close();
+  }
+});

@@ -119,6 +119,8 @@
     .ocr-word small { color:#9aa6bd; display:block; font-size:11px; margin-top:3px; }
     .empty { color:#9aa6bd; font-size:14px; padding:8px 0; }
     .notice { color:#cbd5e1; font-size:13px; min-height:20px; }
+    #uia-inspect-status { overflow-wrap:anywhere; }
+    #uia-inspect-status:empty { display:none; }
     .account-login input { flex-basis:180px; }
     /* 전송·알림 중심으로 정리하고 저빈도 기능은 네이티브 details로 접는다. */
     .fold > summary { display:flex; align-items:center; gap:12px; padding:16px; cursor:pointer; list-style:none; font-weight:700; }
@@ -280,8 +282,9 @@
           <div class="controls diagnostic-controls">
             <button id="uia-tree-normal" type="button" disabled>UIA 트리 JSON</button>
             <button id="uia-tree-button" type="button" disabled>UIA 트리 원본</button>
-            <button id="uia-inspect-button" type="button" disabled>UIA 접근성 요소 비교</button>
+            <button id="uia-inspect-button" type="button" aria-describedby="uia-inspect-status" disabled>UIA 접근성 요소 비교</button>
           </div>
+          <p id="uia-inspect-status" class="notice" role="status" aria-live="polite"></p>
           <p class="ocr-summary">원본 Name에는 개인적인 채팅방 이름과 미리보기가 포함될 수 있어요. 최신 트리의 번호를 입력하면 동작 후보인지, 확인만 가능한지 알 수 있어요.</p>
           <p id="uia-number-eligible" class="ocr-summary">UIA 트리를 먼저 조회하세요.</p>
           <div class="controls">
@@ -452,7 +455,7 @@
     </dialog>
     <dialog id="uia-inspect-dialog" class="capture-dialog" aria-labelledby="uia-inspect-title">
       <form method="dialog" class="compare-top"><strong id="uia-inspect-title">접근성 요소 비교 (읽기 전용)</strong><button type="submit">닫기</button></form>
-      <p>번호는 이 화면에서만 유효합니다. Name에는 접근성 공급자가 제공한 채팅방 이름이나 미리보기가 포함될 수 있습니다. 입력값은 읽지 않습니다.</p>
+      <p>번호는 이 화면에서만 유효합니다. 메인 창 Name에는 채팅방 이름이나 미리보기가 포함될 수 있습니다. 현재 대화창 비교에서는 대화 본문·입력값을 읽지 않으며 번호로 동작하지 않습니다.</p>
       <div class="controls"><button id="uia-inspect-all" type="button">모든 요소</button><button id="uia-inspect-nav" type="button">메뉴 후보만</button><button id="uia-inspect-confirm-empty" type="button" hidden>이 검색창이 빈 것을 확인하고 본인 방 입력</button>
       <button id="uia-inspect-open" type="button" hidden>본인 방(나 표식·이름) 확인하고 열기</button>
       <button id="uia-inspect-mode" type="button">기존 판정·동작 보기</button></div>
@@ -492,7 +495,7 @@
     </dialog>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 메인 창의 실제 Name과 출처는 names에 따로 표시합니다. Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 입력값·이미지·동작 토큰은 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
+        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 메인 창 Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 대화창은 본문 대신 입력칸의 검증 단계와 소유권 정보(room_edit_diagnostics)를 표시합니다. 입력값·이미지·동작 토큰은 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -1436,7 +1439,7 @@
       };
       const kindNames={friends_tab:"친구 탭",chats_tab:"채팅 탭",search_button:"검색 버튼",
         search_edit:"검색 입력칸",list_item:"목록 항목"};
-      let version=0,proof=null,busy=false,requestVersion=0;
+      let version=0,proof=null,busy=false,requestVersion=0,readOnlyRoom=false;
       const numberOf=input=>{
         const value=input.value;
         return /^[1-9][0-9]{0,2}$/.test(value)&&Number(value)<=256?Number(value):null;
@@ -1462,17 +1465,22 @@
         eligible.textContent=proof?(proof.targets.size?
           "동작 후보 번호: "+[...proof.targets.keys()].sort((a,b)=>a-b).join(", "):
           "현재 실행할 동작 후보가 없어요. 최신 트리의 번호는 차단 이유를 확인할 수 있어요.") :
+          readOnlyRoom?"현재 대화창의 UIA 비교는 읽기 전용이에요. 번호 동작은 메인 창에서만 검증합니다.":
           "UIA 트리 JSON·원본·비교 중 하나를 다시 조회해 번호를 확인하세요.";
       };
       const invalidate=()=>{
-        version++;proof=null;
+        version++;proof=null;readOnlyRoom=false;
         for(const item of Object.values(ids)) item.value="";
         sync();
       };
       const begin=()=>{invalidate();return version;};
       const accept=(snapshotVersion,session,data)=>{
-        if(snapshotVersion!==version||session!==token||!token||busy||
-           data.name_scope!=="signed_in_main"||typeof data.action_ticket!=="string"||
+        if(snapshotVersion!==version||session!==token||!token||busy)return;
+        if(data.name_scope==="verified_chat_room"){
+          // Room comparison is never a source of numbered action credentials.
+          proof=null;readOnlyRoom=true;sync();return;
+        }
+        if(data.name_scope!=="signed_in_main"||typeof data.action_ticket!=="string"||
            !/^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)||
            !Array.isArray(data.actionable)||!Array.isArray(data.rows))return;
         const actual=new Set(data.rows.filter(r=>Array.isArray(r)&&Number.isInteger(r[0])).map(r=>r[0]));
@@ -1630,7 +1638,25 @@
           // or the one-use action tickets attached by the existing overlay API.
           const raw={bounds:data.bounds,total:data.total,rows:data.rows};
           if(Array.isArray(data.name_evidence)) raw.name_evidence=data.name_evidence;
-          if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified"].includes(data.name_scope)) {
+          if(!searchQuery && data.name_scope==="verified_chat_room") {
+            raw.name_scope=data.name_scope;
+            if(typeof data.room_frame_stable==="boolean")raw.room_frame_stable=data.room_frame_stable;
+            if(["missing","ambiguous","unique_geometry"].includes(data.room_native_edit_probe))
+              raw.room_native_edit_probe=data.room_native_edit_probe;
+            if(Array.isArray(data.room_edit_diagnostics)){
+              // Allowlist diagnostics separately, never copying arbitrary values or handles.
+              const fields=["position_ok","width_ok","navigation","visible","native_hwnd","native_root","native_pid","uia_pid","hit_root","hit_pid","uia_same","uia_owned","eligible","password","enabled"];
+              const stages=["position_rejected","width_rejected","navigation_rejected","ownership_rejected","eligible"];
+              raw.room_edit_diagnostics=data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&
+                data.rows.some(r=>r[0]===d.id&&r[5]===50004)&&stages.includes(d.stage)).map(d=>{
+                const report={id:d.id,stage:d.stage};
+                if(["visible","offscreen","unavailable","offscreen_or_unavailable"].includes(d.visibility_state))report.visibility_state=d.visibility_state;
+                for(const field of fields)report[field]=typeof d[field]==="boolean"?d[field]:null;
+                return report;
+              });
+            }
+          }
+          if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room"].includes(data.name_scope)) {
             raw.name_scope=data.name_scope;
             raw.names=data.names.map(({id,status,source,name})=>({id,status,source,name}));
           }
@@ -1645,7 +1671,8 @@
               (result.full_match_ids.length ? " (ID " + result.full_match_ids.join(", ") + ")" : "") +
               " · 후보 일치만 " + (result.candidate_only_ids || []).length + "개" : "") :
             "전체 " + data.total + "개 · 제공된 행 " + data.rows.length + "개" +
-              (raw.name_scope==="main_unverified" ? " · 카카오톡 메인 화면 미확인으로 Name 비공개" :
+              (raw.name_scope==="verified_chat_room" ? " · 현재 대화창 읽기 전용 · 입력칸 "+(raw.room_edit_diagnostics?.length||0)+"개 · 적격 "+(raw.room_edit_diagnostics?.filter(d=>d.eligible===true).length||0)+"개" :
+                raw.name_scope==="main_unverified" ? " · 카카오톡 메인 화면 미확인으로 Name 비공개" :
                 Array.isArray(raw.names) ? " · Name 제공 " + raw.names.filter(n=>n.status==="read").length+"개" : "");
         } catch (error) {
           if (run !== generation || session !== token || !dialog.open) return;
@@ -1682,7 +1709,7 @@
   <script>
     (() => {
       const el = id => document.getElementById("uia-inspect-" + id);
-      const button=el("button"), dialog=el("dialog"), image=el("image"), svg=el("svg"), body=el("rows"), summary=el("summary");
+      const button=el("button"), dialog=el("dialog"), image=el("image"), svg=el("svg"), body=el("rows"), summary=el("summary"), status=el("status");
       let snapshot=null, url=null, seq=0, selected=null, navOnly=true, busy=false, visualTicket=null;
       const confirmEmpty=el("confirm-empty"), openSelf=el("open"), mode=el("mode"), frame=el("frame");
       const previewButton=el("preview-button"), previewNote=el("preview-note"), selection=el("selection");
@@ -1695,7 +1722,7 @@
       const labels=["없음","채팅","검색","기타","본인 방 이름 일치","이름 시각 대조 필요"];
       const nameSources={uia_current_name:"UIA CurrentName",legacy_iaccessible:"LegacyIAccessible (MSAA)"};
       const nameStatus={empty:"빈 이름",unavailable:"제공 안 됨 / 미지원",blocked_policy:"비공개 요소 또는 민감한 이름",
-        blocked_scope:"메인 화면 미확인",owner_unverified:"요소 위치·소유권 미확인"};
+        blocked_scope:"현재 조회 범위 밖의 이름",owner_unverified:"요소 위치·소유권 미확인"};
       const nameText=entry=>{
         if(!entry) return "원문 미조회";
         const {status,source,name}=entry;
@@ -1703,8 +1730,25 @@
         if(status==="read"&&typeof name==="string") return "“"+name+"”"+origin;
         return (Object.hasOwn(nameStatus,status)?nameStatus[status]:"미확인")+origin;
       };
-      const clean = () => {
+      const editStages={position_rejected:"입력칸 예상 위치 불일치",width_rejected:"입력칸 폭 기준 불일치",
+        navigation_rejected:"UIA 후보 미선정",ownership_rejected:"창 소유권 검증 실패",eligible:"입력칸 검증 적격"};
+      const editDiagnosticText=d=>{
+        if(!d)return "";
+        const yn=v=>v===true?"일치":v===false?"불일치":"미확인";
+        const yes=v=>v===true?"예":v===false?"아니요":"미확인";
+        const visibility={visible:"표시",offscreen:"화면 밖",unavailable:"제공 안 됨",offscreen_or_unavailable:"화면 밖 또는 제공 안 됨"};
+        const vis=Object.hasOwn(visibility,d.visibility_state)?visibility[d.visibility_state]:yes(d.visible);
+        return (Object.hasOwn(editStages,d.stage)?editStages[d.stage]:"입력칸 진단 미확인")+
+          "\n위치 "+yn(d.position_ok)+" · 폭 "+yn(d.width_ok)+" · UIA 후보 "+yes(d.navigation)+" · 표시 "+vis+
+          "\nNative HWND "+yes(d.native_hwnd)+" · Root "+yn(d.native_root)+" · PID "+yn(d.native_pid)+
+          "\nHit Root "+yn(d.hit_root)+" · Hit PID "+yn(d.hit_pid)+" · UIA PID "+yn(d.uia_pid)+
+          "\nUIA 요소 일치 "+yes(d.uia_same)+" · UIA 소유 "+yes(d.uia_owned)+
+          "\n비밀번호 속성 "+yes(d.password)+" · 활성 속성 "+yes(d.enabled);
+      };
+      const clean = (clearStatus=false) => {
         seq++; busy=false; snapshot=null; selected=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
+        mode.hidden=false;
+        if(clearStatus)status.textContent="";
         releaseImage();frame.hidden=true;previewButton.hidden=true;previewNote.textContent=selection.textContent="";
         svg.replaceChildren();body.replaceChildren();summary.textContent="";
         button.disabled=!token;
@@ -1713,9 +1757,9 @@
         if(!url||!snapshot)return;
         releaseImage();frame.setAttribute("data-preview","geometry");
         previewNote.textContent="스크린샷을 표시하지 못했어요. 아래 표와 위치도는 같은 조회 결과예요.";
-        previewButton.hidden=shownView!=="names";
+        previewButton.hidden=shownView!=="names"||snapshot.nameScope==="verified_chat_room";
       });
-      const clearAll = () => { if(dialog.open) dialog.close(); clean(); };
+      const clearAll = () => { if(dialog.open) dialog.close(); clean(true); };
       window.addEventListener("kakao-chat-session",clearAll);
       window.addEventListener("pagehide",clearAll);
       screenRefreshButton.addEventListener("click",clearAll);
@@ -1764,15 +1808,22 @@
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
           const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
-          for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",nameText(snapshot.names.get(id)),flagsText||"미확인"]) {
+          const editText=editDiagnosticText(snapshot.editDiagnostics.get(id));
+          for(const value of [types[role]||String(role),[x,y,w,h].join(", "),nav?(labels[label]+" / "+(method||"없음")):"미검사",nameText(snapshot.names.get(id)),(flagsText||"미확인")+(editText?"\n"+editText:"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
           }
           body.append(tr);
         }
         const nameSummary=snapshot.nameScope==="signed_in_main" ?
           " · Name 제공 "+[...snapshot.names.values()].filter(n=>n.status==="read").length+"개" :
+          snapshot.nameScope==="verified_chat_room" ? " · 현재 대화창 읽기 전용" :
           snapshot.nameScope==="main_unverified" ? " · 메인 화면 미확인으로 Name 비공개" : "";
-        summary.textContent="전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 메뉴 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary;
+        const edits=[...snapshot.editDiagnostics.values()];
+        const nativeEdit={missing:"없음",ambiguous:"복수 후보",unique_geometry:"단일 위치 확인"};
+        const nativeSummary=Object.hasOwn(nativeEdit,snapshot.roomNativeEditProbe)?" · Win32 Edit 위치 "+nativeEdit[snapshot.roomNativeEditProbe]:"";
+        const editSummary=snapshot.nameScope==="verified_chat_room"?
+          " · 입력칸 "+edits.length+"개 · 적격 "+edits.filter(d=>d.eligible===true).length+"개":"";
+        summary.textContent="전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary;
       };
       openSelf.addEventListener("click",async()=>{
         if(!token||!openTicket||busy) return;
@@ -1820,7 +1871,7 @@
         const id=seq, session=token;
         const proofVersion=typeof uiaNumberActions!=="undefined"?uiaNumberActions.begin():null;
         busy=true; button.disabled=mode.disabled=previewButton.disabled=true;
-        ocrNotice.textContent="접근성 정보를 실제 화면과 비교하고 있습니다…";
+        status.textContent=ocrNotice.textContent="접근성 정보를 실제 화면과 비교하고 있습니다…";
         summary.textContent=ocrNotice.textContent;
         try {
           const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true",{method:"POST"}):
@@ -1836,37 +1887,52 @@
           frame.hidden=false;
           frame.setAttribute("data-preview","geometry");
           shownView=view;
+          const roomScope=data.name_scope==="verified_chat_room";
+          mode.hidden=roomScope;
           mode.textContent=withNames?"기존 판정·동작 보기":"Name 원문 보기";
-          if(typeof data.png==="string"&&(!withNames||data.name_scope==="signed_in_main")) {
+          if(typeof data.png==="string"&&(!roomScope||data.room_frame_stable===true)&&
+             (!withNames||["signed_in_main","verified_chat_room"].includes(data.name_scope))) {
             const bytes=Uint8Array.from(atob(data.png),c=>c.charCodeAt(0));
             url=URL.createObjectURL(new Blob([bytes],{type:"image/png"}));
             frame.setAttribute("data-preview","screenshot");
             image.hidden=false;image.src=url;
             previewNote.textContent=view==="capture"?
               "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
+              roomScope?"현재 검증된 대화창의 스크린샷과 좌표예요. 입력칸 내용은 가렸으며 번호를 누르면 위치만 강조됩니다.":
               "같은 화면의 스크린샷과 좌표예요. 표에서 번호를 누르면 해당 위치가 강조됩니다.";
           } else {
             previewNote.textContent=data.name_scope==="main_unverified"?
               "카카오톡 메인 화면을 확인하지 못해 스크린샷과 Name 원문은 표시하지 않았어요. 아래는 위치도입니다. 따로 캡처하면 현재 화면에 보이는 정보가 포함될 수 있어요.":
               "스크린샷이 제공되지 않아 위치도만 표시합니다. 현재 화면을 따로 캡처할 수 있어요.";
-            previewButton.hidden=false;
+            previewButton.hidden=roomScope;
+            if(roomScope)previewNote.textContent=(data.room_frame_stable===false?
+              "검사 중 대화창의 화면 내용이 변해 스크린샷을 표시하지 않았어요. 같은 대화창에서 조회한 좌표와 입력칸 검증 상태만 표시합니다.":
+              "현재 대화창은 좌표만 제공되었습니다.")+" 화면이 안정되면 비교 버튼으로 다시 조회할 수 있어요.";
           }
           const names=new Map(withNames && Array.isArray(data.names)?data.names.map(n=>[n.id,n]):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null};
+          const editDiagnostics=new Map(roomScope&&Array.isArray(data.room_edit_diagnostics)?
+            data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&data.rows.some(r=>r[0]===d.id&&r[5]===50004)).map(d=>[d.id,d]):[]);
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,editDiagnostics,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.
-          visualTicket=legacy&&typeof data.visual_ticket==="string"?data.visual_ticket:null;
+          visualTicket=legacy&&!roomScope&&typeof data.visual_ticket==="string"?data.visual_ticket:null;
           confirmEmpty.hidden=!visualTicket;confirmEmpty.disabled=!visualTicket;
-          openTicket=legacy&&typeof data.self_open_ticket==="string"?data.self_open_ticket:null;
+          openTicket=legacy&&!roomScope&&typeof data.self_open_ticket==="string"?data.self_open_ticket:null;
           openSelf.hidden=!openTicket;openSelf.disabled=!openTicket;
           if(withNames && typeof uiaNumberActions!=="undefined")uiaNumberActions.accept(proofVersion,session,data);
           draw(); if(!dialog.open) dialog.showModal();
-          ocrNotice.textContent="접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
+          status.textContent=ocrNotice.textContent=roomScope?
+            (data.room_frame_stable===false?"현재 대화창의 화면 내용이 변해 좌표와 진단만 표시합니다. ":"현재 대화창 접근성 비교를 열었습니다. ")+"읽기 전용이며 클릭이나 전송은 실행하지 않았습니다.":
+            "접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
         } catch(error) {
           if(id!==seq||session!==token) return;
-          const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다."};
-          ocrNotice.textContent=(reasons[error.code]||"접근성 화면을 확인하지 못했어요.")+" 카카오톡 메인 창을 열고 화면이 안정된 뒤 다시 시도하세요.";
+          const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다.",
+            search_client_changed:"현재 카카오톡 창을 확인하지 못했습니다.",accessibility_room_scope_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",accessibility_room_unverified:"현재 대화창의 소유권을 확인하지 못했습니다."};
+          const code=typeof error.code==="string"&&/^[a-z0-9_]{1,80}$/.test(error.code)?error.code:"accessibility_snapshot_unavailable";
+          const reason=typeof error.detail?.reason==="string"&&/^[a-z0-9_]{1,80}$/.test(error.detail.reason)&&error.detail.reason!==code?" · "+error.detail.reason:"";
+          status.textContent=ocrNotice.textContent=(reasons[code]||"접근성 화면을 확인하지 못했어요.")+
+            " ("+code+reason+") 현재 카카오톡 창이 활성화되고 화면이 안정된 뒤 다시 시도하세요.";
           if(keepMap) {
             summary.textContent=mapSummary;
             previewNote.textContent="현재 화면을 캡처하지 못해 이전 조회의 위치도를 그대로 표시합니다. "+(reasons[error.code]||"화면이 안정되면 다시 시도하세요.");
@@ -1875,8 +1941,8 @@
         } finally {if(id===seq){busy=false;button.disabled=mode.disabled=previewButton.disabled=!token;}}
       };
       button.addEventListener("click",()=>loadOverlay("names"));
-      previewButton.addEventListener("click",()=>loadOverlay("capture"));
-      mode.addEventListener("click",()=>loadOverlay(shownView==="names"?"legacy":"names"));
+      previewButton.addEventListener("click",()=>{if(snapshot?.nameScope!=="verified_chat_room")return loadOverlay("capture");});
+      mode.addEventListener("click",()=>{if(snapshot?.nameScope!=="verified_chat_room")return loadOverlay(shownView==="names"?"legacy":"names");});
       button.disabled=!token;
     })();
   </script>

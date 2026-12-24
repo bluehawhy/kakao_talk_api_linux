@@ -121,3 +121,47 @@ test("a failed image decode leaves the exact geometry map instead of a broken im
   assert.equal(f.el("preview-button").hidden,false);
   assert.deepEqual(f.revoked,["blob:fixture"]);
 });
+
+const room={bounds:[0,0,380,640],total:2,png:"AA==",name_scope:"verified_chat_room",room_frame_stable:true,
+  rows:[[1,0,4,320,30,50020,1,0,0,0,0],[2,10,480,300,100,50004,1,1,0,0,24]],
+  names:[{id:1,status:"blocked_policy",source:null,name:null},{id:2,status:"blocked_policy",source:null,name:null}],
+  room_edit_diagnostics:[{id:2,stage:"ownership_rejected",position_ok:true,width_ok:true,navigation:true,
+    visible:true,visibility_state:"visible",native_hwnd:false,native_root:null,native_pid:null,uia_pid:true,
+    hit_root:true,hit_pid:false,uia_same:false,uia_owned:false,eligible:false}]};
+test("verified current room comparison shows ownership rejection, screenshot, and no legacy actions on mobile",async()=>{
+  // 목적/방법: 현재 대화창의 실패 단계 및 개별 소유권 상태만 표시하며, 레거시 조회·클릭을 하지 않는다.
+  const f=fixture(()=>({...room,visual_ticket:"ignored",self_open_ticket:"ignored"}));
+  f.session("viewer");await f.el("button").fire("click");
+  assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
+  assert.equal(f.el("dialog").open,true);
+  assert.equal(f.el("rows").children.length,2);
+  assert.match(f.el("summary").textContent,/현재 대화창 읽기 전용.*입력칸 1개 · 적격 0개/);
+  const cell=f.el("rows").children[1].children[5].textContent;
+  assert.match(cell,/창 소유권 검증 실패/);
+  assert.match(cell,/Native HWND 아니요 · Root 미확인 · PID 미확인/);
+  assert.match(cell,/Hit Root 일치 · Hit PID 불일치/);
+  assert.equal(f.el("mode").hidden,true);assert.equal(f.el("preview-button").hidden,true);
+  assert.equal(f.el("confirm-empty").hidden,true);assert.equal(f.el("open").hidden,true);
+  await f.el("mode").fire("click");await f.el("preview-button").fire("click");
+  f.el("rows").children[1].children[0].children[0].fire("click");
+  assert.equal(f.el("frame").scrolls,1);assert.equal(f.requests.length,1);
+});
+test("changed verified room frame shows geometry only and explicitly says why",async()=>{
+  const f=fixture(()=>({...room,room_frame_stable:false}));
+  f.session("viewer");await f.el("button").fire("click");
+  // Even a stray PNG cannot be rendered when the server has not proved a stable frame.
+  assert.equal(f.el("frame").attrs["data-preview"],"geometry");
+  assert.equal(f.el("image").src,undefined);
+  assert.match(f.el("preview-note").textContent,/화면 내용이 변해 스크린샷을 표시하지 않았어요/);
+  assert.match(f.el("status").textContent,/화면 내용이 변해 좌표와 진단만/);
+  assert.equal(f.el("preview-button").hidden,true);
+});
+test("comparison API failure is visible immediately below the button, even without an opened dialog",async()=>{
+  const f=fixture(()=>{throw Object.assign(Error(),{code:"accessibility_snapshot_unavailable",detail:{reason:"native_timeout"}})});
+  f.session("viewer");await f.el("button").fire("click");
+  assert.notEqual(f.el("dialog").open,true);
+  assert.match(f.el("status").textContent,/accessibility_snapshot_unavailable · native_timeout/);
+  assert.doesNotMatch(f.el("status").textContent,/메인 창을 열고/);
+  assert.equal(f.el("button").disabled,false);
+  assert.match(html,/<button id="uia-inspect-button"[^>]*aria-describedby="uia-inspect-status"[^>]*>[^<]+<\/button>\s*<\/div>\s*<p id="uia-inspect-status"[^>]*role="status"/);
+});

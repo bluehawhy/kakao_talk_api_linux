@@ -123,3 +123,15 @@ test("input can be requested without any tree and preserves a definitely blocked
   assert.equal(field.value,"synthetic");assert.match(f.el("uia-number-status").textContent,/E_NOTIMPL/);
   assert.equal(f.requests.length,1);
 });
+
+test("current room report cannot enable numeric action even with an erroneously attached ticket",async()=>{
+  const f=fixture(()=>({...snapshot,name_scope:"verified_chat_room"}));
+  f.session("viewer");await f.el("uia-tree-button").fire("click");f.el("uia-tree-dialog").close();
+  assert.match(f.el("uia-number-eligible").textContent,/대화창.*읽기 전용/);
+  for(const mode of ["keyboard","mouse"]){
+    const field=f.el("uia-number-"+mode),button=f.el("uia-number-"+mode+"-click");
+    field.value="2";field.fire("input");
+    assert.equal(button.disabled,true);await button.fire("click");
+  }
+  assert.equal(f.requests.length,1);
+});

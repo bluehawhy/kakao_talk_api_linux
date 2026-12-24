@@ -1062,26 +1062,32 @@ _uia_diagnostics=AccessibilityDiagnostics()
 
 @app.post("/v1/desktop/chat-send/accessibility/names")
 def inspect_accessibility_names(image: bool = False, authorization: str | None = Header(default=None)) -> Response:
-    """Read-only snapshot and short-lived action/diagnostic reference; no input value."""
+    """Read-only snapshot; main-only action references, never input values."""
     def authorize():
         authorize_viewer_session(authorization)
 
     try:
         authorize()
-        data=uia_overlay.inspect(authorize,include_names=True,native_context=True)
+        data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True)
         keys=("bounds","total","rows","name_scope","names")
         result={key:data[key] for key in keys}
-        ticket=_uia_diagnostics.issue(data,authorization)
-        if ticket:
-            result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
-        if image and data["name_scope"]=="signed_in_main":
-            result["png"]=uia_overlay.public_name_preview(data)
+        if data["name_scope"]=="verified_chat_room":
+            for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable"):
+                result[key]=data[key]
+            if image and data["room_frame_stable"] and "png" in data:
+                result["png"]=uia_overlay.public_room_preview(data)
+        else:
+            ticket=_uia_diagnostics.issue(data,authorization)
+            if ticket:
+                result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
+            if image and data["name_scope"]=="signed_in_main":
+                result["png"]=uia_overlay.public_name_preview(data)
         return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
     except (DesktopError,ValueError,OSError) as exc:
         fixed={"accessibility_window_changed","accessibility_geometry_mismatch","accessibility_frame_changed",
-               "search_client_changed"}
+               "search_client_changed","accessibility_room_scope_unverified"}
         code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
         # These are fixed receipts. Never log the exception payload, native
         # stdout, Name strings, credentials, screenshot or bearer token.
@@ -1099,6 +1105,9 @@ def inspect_accessibility_names(image: bool = False, authorization: str | None =
               "invalid UIA Name evidence":"name_schema","UIA Name outside authorized scope":"name_out_of_scope",
               "invalid UIA Name state":"name_state","UIA Name scope unverified":"scope_not_verified",
               "invalid UIA action metadata":"action_metadata","invalid UIA action entry":"action_entry",
+              "invalid UIA room scope":"room_scope","invalid UIA room native edit probe":"room_native_edit_probe",
+              "invalid UIA room Edit metadata":"room_edit_metadata",
+              "unexpected private or action evidence in room":"room_private_evidence",
              }.get(str(exc),"decode_or_geometry")
         elif code!="accessibility_snapshot_unavailable": reason=code
         print("KAKAO_UIA_NAME blocked",reason,flush=True)

@@ -389,3 +389,155 @@ class RawNameTests(unittest.TestCase):
             self.assertEqual(r.status_code,409)
             self.assertEqual(r.json()["detail"]["reason"],"decode_or_geometry")
             self.assertNotIn("private not returned",r.text)
+
+
+class RoomComparisonTests(unittest.TestCase):
+    """Current room comparison is strictly read-only and scope-bound."""
+
+    def setUp(self):
+        from app.internal_draft import Focus
+        self.focus=Focus(10,10,"합성 테스트 방",15,"4")
+        self.data={"bounds":[10,20,400,640],"total":6,"rows":[
+            [1,20,50,250,20,50004,0,0,0,0,0],
+            [2,10,500,60,30,50004,0,0,0,0,8],
+            [3,45,470,300,30,50004,0,1,0,0,1|4|16|32],
+            [4,60,520,280,40,50004,1,1,0,0,48|128],
+            [5,40,240,200,40,50020,1,0,0,0,0],
+            [6,310,590,60,30,50000,1,0,0,0,0],
+        ],"name_scope":"verified_chat_room","names":[
+            {"id":i,"status":"blocked_policy","source":None,"name":None} for i in range(1,7)
+        ],"actionable":[],"room_native_edit_probe":"missing",
+           "room_edit_meta":[[1,-1,-1,-1],[2,1,0,1],[3,-1,0,1],[4,0,0,1]]}
+        self.data["names"][5].update(status="read",source="uia_current_name",name="전송")
+        self.control=Mock()
+        self.control.window_geometry.return_value={"x":10,"y":20,"width":400,"height":640}
+        self.control.screenshot_png.side_effect=[picture("red"),picture("red")]
+        self.enterContext(patch.object(overlay,"desktop_transaction",return_value=nullcontext()))
+        self.enterContext(patch.object(overlay,"shell_identity",side_effect=DesktopError("search_client_changed")))
+        self.current=self.enterContext(patch.object(overlay,"current_focus",return_value=self.focus))
+        self.room=self.enterContext(patch.object(overlay,"assert_unique_room"))
+        self.geometry=self.enterContext(patch.object(overlay,"_geometry",return_value=(10,20,400,640)))
+        self.run=self.enterContext(patch.object(overlay,"_run",side_effect=lambda *a,**k:
+            json.dumps(self.data).encode() if a[0]=="wine" else b"10"))
+
+    def inspect(self):
+        return overlay.inspect(Mock(),self.control,include_names=True,native_context=True,allow_current_room=True)
+
+    def test_active_room_geometry_and_all_edit_rejection_stages_without_actions(self):
+        out=self.inspect()
+        self.assertEqual(out["name_scope"],"verified_chat_room")
+        self.assertEqual(out["rows"],self.data["rows"])
+        self.assertEqual(out["actionable"],[])
+        self.assertNotIn("_native_shell",out)
+        self.assertNotIn("_native_geometry",out)
+        self.assertNotIn("room_edit_meta",out)
+        self.assertTrue(out["room_frame_stable"])
+        self.assertIn("png",out)
+        first,narrow,wrong,eligible=out["room_edit_diagnostics"]
+        self.assertEqual(first["stage"],"navigation_rejected")
+        self.assertFalse(first["position_ok"])
+        self.assertIsNone(first["hit_root"])
+        self.assertEqual(first["visibility_state"],"unavailable")
+        self.assertFalse(narrow["width_ok"])
+        self.assertEqual(narrow["visibility_state"],"offscreen")
+        self.assertEqual(wrong["stage"],"ownership_rejected")
+        self.assertTrue(wrong["hit_root"])
+        self.assertTrue(wrong["hit_pid"])
+        self.assertFalse(wrong["native_root"])
+        self.assertTrue(wrong["native_pid"])
+        self.assertEqual(eligible["stage"],"eligible")
+        self.assertTrue(eligible["eligible"])
+        self.assertIsNone(eligible["native_root"])
+        self.assertEqual(self.room.call_count,3)
+        self.assertEqual([c.args[:3] for c in self.run.call_args_list],
+                         [("xdotool","getactivewindow"),("wine","/opt/kakao/kakao-accessibility.exe","inspect_room_names")])
+        self.assertEqual(self.control.method_calls[0].args,(10,))
+        self.control.press.assert_not_called()
+        self.control.click.assert_not_called()
+        self.control.click_positioned.assert_not_called()
+
+    def test_nonmain_fallback_is_never_available_to_operations(self):
+        with self.assertRaisesRegex(DesktopError,"search_client_changed"):
+            overlay.inspect(Mock(),self.control,include_names=True,native_context=True)
+        self.current.assert_not_called()
+        self.room.assert_not_called()
+        self.control.screenshot_png.assert_not_called()
+
+    def test_foreign_or_login_window_rejected_before_native_query_or_capture(self):
+        for error in ("unexpected_process_image","not_a_chat_window"):
+            self.current.side_effect=DesktopError(error)
+            with self.assertRaisesRegex(DesktopError,"accessibility_room_scope_unverified"):
+                self.inspect()
+        self.room.assert_not_called()
+        self.control.screenshot_png.assert_not_called()
+        self.assertNotIn("wine",[c.args[0] for c in self.run.call_args_list])
+
+    def test_stale_window_after_sampling_cannot_return_image_or_tree(self):
+        self.room.side_effect=[None,DesktopError("focus_changed")]
+        with self.assertRaisesRegex(DesktopError,"accessibility_window_changed"):
+            self.inspect()
+        self.assertEqual(self.control.screenshot_png.call_count,1)
+
+    def test_different_active_xid_does_not_select_room(self):
+        from dataclasses import replace
+        self.current.return_value=replace(self.focus,window=11,keyboard_window=11)
+        with self.assertRaisesRegex(DesktopError,"accessibility_room_scope_unverified"):
+            self.inspect()
+        self.room.assert_not_called()
+        self.control.screenshot_png.assert_not_called()
+
+    def test_same_window_repaint_yields_geometry_only_without_click(self):
+        self.control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        out=self.inspect()
+        self.assertFalse(out["room_frame_stable"])
+        self.assertNotIn("png",out)
+        self.assertEqual(len(out["room_edit_diagnostics"]),4)
+        self.control.press.assert_not_called()
+        self.control.click.assert_not_called()
+
+    def test_room_parser_masks_private_names_and_blocks_value_or_action_metadata(self):
+        self.data["names"][4].update(status="read",source="uia_current_name",name="합성 메시지 본문")
+        self.data["names"][3].update(status="read",source="uia_current_name",name="합성 입력 내용")
+        parsed=overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True)
+        self.assertIsNone(parsed["names"][4]["name"])
+        self.assertIsNone(parsed["names"][3]["name"])
+        self.assertEqual(parsed["names"][5]["name"],"전송")
+        for invalid in ({"actionable":[{"id":6,"kind":"search_button"}]},
+                        {"room_edit_meta":[[1,0,0,1]]},{"room_native_edit_probe":"secret"},
+                        {"name_scope":"signed_in_main"}):
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps({**self.data,**invalid}).encode(),room=True,include_names=True)
+        self.data["rows"][3][-1]|=1024
+        with self.assertRaisesRegex(ValueError,"unexpected private"):
+            overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True)
+
+    def test_http_returns_room_only_to_owner_and_never_issues_ticket(self):
+        data=self.inspect()
+        client=TestClient(main.app)
+        def authorize(value):
+            if value!="Bearer fixture":
+                raise HTTPException(401,detail={"code":"viewer_session_required"})
+        with patch.object(main,"authorize_viewer_session",side_effect=authorize), \
+             patch.object(overlay,"inspect",return_value=data) as inspect, \
+             patch.object(main._uia_diagnostics,"issue") as issue:
+            path="/v1/desktop/chat-send/accessibility/names"
+            self.assertEqual(client.post(path).status_code,401)
+            inspect.assert_not_called()
+            headers={"Authorization":"Bearer fixture"}
+            reply=client.post(path+"?image=true",headers=headers)
+            self.assertEqual(reply.status_code,200)
+            self.assertEqual(reply.headers["Cache-Control"],"no-store")
+            result=reply.json()
+            self.assertEqual(result["name_scope"],"verified_chat_room")
+            self.assertNotIn("action_ticket",result)
+            self.assertNotIn("actionable",result)
+            self.assertNotIn("_native_shell",result)
+            self.assertTrue(inspect.call_args.kwargs["allow_current_room"])
+            with Image.open(BytesIO(base64.b64decode(result["png"]))) as photo:
+                self.assertEqual(photo.size,(400,640))
+                self.assertEqual(photo.getpixel((50,475)),(219,228,236))
+                self.assertEqual(photo.getpixel((10,300)),(255,0,0))
+            self.assertNotIn("png",client.post(path,headers=headers).json())
+            data["room_frame_stable"]=False
+            self.assertNotIn("png",client.post(path+"?image=true",headers=headers).json())
+            issue.assert_not_called()

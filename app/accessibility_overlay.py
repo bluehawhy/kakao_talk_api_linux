@@ -15,7 +15,9 @@ import re
 from PIL import Image, ImageChops, ImageDraw
 
 from app.auto_self_room import _geometry
-from app.closed_room_target import NativeSearch, shell_identity
+from app.closed_room_target import NativeSearch, Shell, shell_identity
+from app.internal_draft import current_focus
+from app.internal_room_target import assert_unique_room
 from app.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
@@ -35,6 +37,10 @@ PUBLIC_MAIN_NAMES=frozenset({
     "채팅 검색하기","채팅방 찾기","대화 검색","채팅방 참여자 검색","Search","Search chats","Find chat",
     "더보기","설정","새 채팅","오픈채팅","새로운 채팅","채팅방, 참여자 검색","채팅방 및 참여자 검색",
     "More","Settings","New chat","Open Chat",
+})
+PUBLIC_ROOM_NAMES=PUBLIC_MAIN_NAMES|frozenset({
+    "전송","Send","파일 첨부","사진","이모티콘","메시지 입력","메시지 입력창",
+    "Attach file","Photo","Emoticon","Type a message","닫기","Close",
 })
 PUBLIC_LOGIN_NAMES=frozenset({
     "카카오계정","카카오 계정","카카오계정 (이메일 또는 전화번호)","카카오계정(이메일 또는 전화번호)",
@@ -56,12 +62,12 @@ def _valid_list_name(name):
             all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in name))
 
 
-def _parse_names(entries, ids, eligible, *, login=False, list_rows=frozenset(), redact_unknown=False):
+def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=frozenset(), redact_unknown=False):
     """Reject unexpected text as well as claims outside the reported scope."""
     if not isinstance(entries,list) or len(entries)!=len(ids):
         raise ValueError("invalid UIA Name metadata")
     seen=set()
-    allowed=PUBLIC_LOGIN_NAMES if login else PUBLIC_MAIN_NAMES
+    allowed=PUBLIC_LOGIN_NAMES if login else PUBLIC_ROOM_NAMES if room else PUBLIC_MAIN_NAMES
     for e in entries:
         if (not isinstance(e,dict) or set(e)!={"id","status","source","name"} or
                 type(e["id"]) is not int or e["id"] not in ids or e["id"] in seen or
@@ -77,7 +83,7 @@ def _parse_names(entries, ids, eligible, *, login=False, list_rows=frozenset(), 
             continue
         if status=="read":
             if (type(name) is not str or not 1<=len(name)<=128 or not source or
-                    not (name in allowed or (not login and
+                    not (name in allowed or (not login and not room and
                          re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name)) or
                          (idx in list_rows and _valid_list_name(name)))):
                 if not redact_unknown:
@@ -101,8 +107,10 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
-    if include_names and not room and not result_titles:
+    if include_names and not result_titles:
         optional.update(("names","name_scope","actionable"))
+        if room:
+            optional.update(("room_edit_meta","room_native_edit_probe"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -147,7 +155,33 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
-    if include_names:
+    if include_names and room:
+        if data["name_scope"]!="verified_chat_room" or data.get("actionable",[])!=[]:
+            raise ValueError("invalid UIA room scope")
+        if (type(data.get("room_native_edit_probe")) is not str or
+                data["room_native_edit_probe"] not in {"missing","ambiguous","unique_geometry"}):
+            raise ValueError("invalid UIA room native edit probe")
+        meta=data.get("room_edit_meta")
+        edits={r[0] for r in rows if r[5]==50004}
+        if (not isinstance(meta,list) or len(meta)!=len(edits) or
+                any(not isinstance(r,list) or len(r)!=4 or
+                    any(type(v) is not int for v in r) or r[0] not in edits or
+                    any(v not in (-1,0,1) for v in r[1:]) for r in meta) or
+                {r[0] for r in meta}!=edits):
+            raise ValueError("invalid UIA room Edit metadata")
+        # This mode does not read values, synthetic composer rows or message
+        # Name samples. All flags for those former proofs must remain absent.
+        if data.get("name_evidence") or any(r[10]&(512|1024|2048|4096|8192|16384|32768|65536|131072|262144|524288)
+                                          or r[8] or r[9] for r in rows):
+            raise ValueError("unexpected private or action evidence in room")
+        width,height=bounds[2:]
+        password={r[0]:r[2] for r in meta}
+        eligible={idx for idx,x,y,w,h,role,*_ in rows if
+                  (role==50004 and y>=height*65//100 and w>=width//3 and password.get(idx)==0) or
+                  (role==50000 and (y<=76 or y>=height*65//100) and 10<=w<=width*2//3 and 10<=h<=80)}
+        _parse_names(data["names"],ids,eligible,room=True,redact_unknown=True)
+        data["actionable"]=[]
+    elif include_names:
         scope=data["name_scope"]
         if scope not in ("signed_in_main","main_unverified"):
             raise ValueError("invalid UIA Name scope")
@@ -437,18 +471,82 @@ def same_tab_target_frame(first,second,data,target_id):
     return True
 
 
+def room_edit_diagnostics(data):
+    """Replicate the existing sequential composer filter, without reading its Value.
+
+    False and unprobed are deliberately different: the legacy inspector does
+    not perform hit/equality checks on rows outside its navigation predicate.
+    These receipts are observations, not action-time ownership permissions.
+    """
+    width,height=data["bounds"][2:]
+    meta={r[0]:r[1:] for r in data["room_edit_meta"]}
+    out=[]
+    for idx,x,y,w,h,role,visible,nav,label,actions,flags in data["rows"]:
+        if role!=50004:
+            continue
+        off,password,enabled=meta[idx]
+        position=y>=height*.65
+        wide=w>=width/3
+        owned=(flags&48)==48 and (not flags&1 or (flags&6)==6)
+        stage=("navigation_rejected" if not nav else "position_rejected" if not position else
+               "width_rejected" if not wide else "ownership_rejected" if not owned else "eligible")
+        out.append({
+            "id":idx,"stage":stage,"position_ok":position,"width_ok":wide,
+            "navigation":bool(nav),"visible":bool(visible),
+            "visibility_state":{-1:"unavailable",0:"visible",1:"offscreen"}[off],
+            "password":None if password<0 else bool(password),
+            "enabled":None if enabled<0 else bool(enabled),
+            "native_hwnd":bool(flags&1),"native_root":bool(flags&2) if flags&1 else None,
+            "native_pid":bool(flags&4) if flags&1 else None,"uia_pid":bool(flags&8),
+            "hit_root":bool(flags&16) if nav else None,"hit_pid":bool(flags&32) if nav else None,
+            "uia_same":bool(flags&64) if nav else None,"uia_owned":bool(flags&128) if nav else None,
+            "eligible":stage=="eligible",
+        })
+    return out
+
+
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
-            native_timeout=16, include_names=False, tab_target=None):
+            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False):
     control = control or DesktopControl()
     if tab_target is not None and (not include_names or not native_context or
                                    type(tab_target) is not int or not 1<=tab_target<=256):
         raise ValueError("invalid tab frame request")
-    # Never activate any window; the owner chooses the visible Kakao main screen.
+    if allow_current_room and (not include_names or target_name is not None or
+                               result_title_key is not None or tab_target is not None):
+        raise ValueError("invalid room comparison request")
+    # Never activate any window; the owner chooses the current visible window.
+    # Room comparisons are explicit read-only queries, not action-context probes.
     # Two screenshots and independent Win32/X11 geometry prevent stale overlays.
     with desktop_transaction(timeout=2):
         authorize()
         xid = int(_run("xdotool", "getactivewindow", timeout=1))
-        shell = shell_identity(xid, focused=True)
+        focus=None
+        try:
+            shell = shell_identity(xid, focused=True)
+        except DesktopError:
+            if not allow_current_room:
+                raise
+            try:
+                focus=current_focus()
+                if focus.window!=xid:
+                    raise DesktopError("accessibility_room_scope_unverified")
+                assert_unique_room(focus.title,focus)
+                geo=control.window_geometry(focus.window)
+                shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,geo["width"],geo["height"])
+            except (DesktopError,ValueError,OSError,KeyError):
+                raise DesktopError("accessibility_room_scope_unverified") from None
+
+        def unchanged():
+            if focus is None:
+                return shell_identity(xid, focused=True)==shell
+            try:
+                # Recheck current keyboard focus, exact unique title, PID and
+                # process start without activating or reopening any window.
+                assert_unique_room(focus.title,focus)
+                return True
+            except (DesktopError,ValueError,OSError):
+                return False
+
         g1 = _geometry(shell)
         before = control.screenshot_png()
         owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
@@ -457,24 +555,26 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if include_names:
             if target_name is not None or result_title_key is not None:
                 raise ValueError("invalid UIA Name query")
-            args=("inspect_names","가")
+            args=("inspect_room_names",focus.title) if focus is not None else ("inspect_names","가")
         if result_title_key is not None:
             if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
                 raise ValueError("invalid result title probe")
             args=("inspect_result_titles",target_name,result_title_key)
         data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout),
-                   result_titles=result_title_key is not None,include_names=include_names)
+                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None)
         g2 = _geometry(shell)
-        if shell_identity(xid, focused=True) != shell or g1 != g2:
+        if not unchanged() or g1 != g2:
             raise DesktopError("accessibility_window_changed")
         data = align_snapshot(data,g1)
         rect = data["bounds"]
         first = _crop(before, rect)
         second = _crop(control.screenshot_png(), rect)
-        whole_frame=same_frame(first,second,data)
+        whole_frame=(ImageChops.difference(first,second).getbbox() is None if focus is not None else
+                     same_frame(first,second,data))
         neighbour=not whole_frame and tab_target is not None and same_tab_action_frame(first,second,data,tab_target)
-        if (shell_identity(xid, focused=True) != shell or _geometry(shell) != g1 or
-                not (whole_frame or neighbour)):
+        if (not unchanged() or _geometry(shell) != g1):
+            raise DesktopError("accessibility_window_changed")
+        if focus is None and not (whole_frame or neighbour):
             delta=ImageChops.difference(first,second).getbbox() if first.size==second.size else None
             print("KAKAO_UIA_OVERLAY frame_changed", {"delta": delta, "edit_candidates":sum(r[5]==50004 for r in data["rows"]),
                    "native_search_caret": "search_caret" in data}, flush=True)
@@ -482,9 +582,21 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if neighbour:
             print("KAKAO_UIA_NUMBER_FRAME sibling_rail_redraw_verified",flush=True)
         authorize()
-        stream = BytesIO()
-        second.save(stream, format="PNG")
-        data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
+        if focus is not None:
+            data["room_edit_diagnostics"]=room_edit_diagnostics(data)
+            data.pop("room_edit_meta")
+            # The provider's metadata is a read-only sample even when the
+            # frame repaints. Never overlay it on a different image, never
+            # issue a ticket, and tell the user why only geometry is shown.
+            data["room_frame_stable"]=whole_frame
+            print("KAKAO_UIA_ROOM comparison",{"rows":len(data["rows"]),
+                  "total":data["total"],"frame_stable":whole_frame,
+                  "native_edit_probe":data["room_native_edit_probe"],
+                  "edit_diagnostics":data["room_edit_diagnostics"]},flush=True)
+        if focus is None or whole_frame:
+            stream = BytesIO()
+            second.save(stream, format="PNG")
+            data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
         caret=data.pop("search_caret",None)
         titles=data.pop("result_title_evidence",None)
         title_scope=data.pop("result_title_scope",None)
@@ -497,7 +609,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             data["_result_title_chat_view_proof"]=title_chat_view
         if caret is not None and not same_frame(first,second,data):
             print("KAKAO_UIA_OVERLAY native_caret_frame_verified",flush=True)
-        if native_context:
+        if native_context and focus is None:
             if caret is not None:
                 data["_native_search_caret"]=caret
             # Internal action proof only. The public diagnostic never receives
@@ -517,6 +629,19 @@ def public_name_preview(data):
     draw=ImageDraw.Draw(image)
     for x,y,w,h in boxes:
         draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
+    stream=BytesIO()
+    image.save(stream,format="PNG")
+    return base64.b64encode(stream.getvalue()).decode("ascii")
+
+
+def public_room_preview(data):
+    """Only the stable current room crop; obscure Edit contents in comparison."""
+    image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
+    draw=ImageDraw.Draw(image)
+    for row in data["rows"]:
+        if row[5]==50004:
+            x,y,w,h=row[1:5]
+            draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
     stream=BytesIO()
     image.save(stream,format="PNG")
     return base64.b64encode(stream.getvalue()).decode("ascii")
