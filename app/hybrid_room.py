@@ -16,7 +16,7 @@ import os
 
 from PIL import Image, ImageChops, ImageOps
 
-from app import accessibility_navigation as nav, window_maximize
+from app import accessibility_navigation as nav, window_maximize, tab_retry
 from app.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
 from app.auto_self_room import AutoSelfError, AutoSelfRoom, Frame, _geometry, _main_shell, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import ClosedRoomError, NativeSearch, Shell, copy_guarded_search, shell_identity, verified_new_foreground
@@ -1133,35 +1133,105 @@ class HybridRoom:
                 except nav.NavigationError:
                     log_tab_failure("chat_tab_target_unverified")
                     _reject("hybrid_chat_header_unverified")
-                headings_before=bool(nav._heading_candidates(data))
-                nav.record_chat_tab(tab_trace,"tab_target",data)
-                tab_trace[-1]["selected_row"]=r[0]
-                clicked=self._click_main(shell,data,r,authorize,on_dispatch=on_dispatch,observe=snapshot)
-                if isinstance(clicked,tuple):
-                    tab_trace[-1]["screen_point"]=clicked
-                    print("KAKAO_NAV_POINT chat_tab",data["bounds"],r[1:5],clicked,flush=True)
-                time.sleep(.5)
-                data=snapshot()
-                nav.record_chat_tab(tab_trace,"after_tab_click",data)
-                needs_recovery=(not nav._header(data) and not headings_before and
-                                bool(nav._heading_candidates(data)))
-                blank=nav.main_render_missing(data)
-                if needs_recovery or blank:
-                    refreshed=recover() if blank else snapshot()
-                    if refreshed is not None:
-                        data=refreshed
-                        nav.record_chat_tab(tab_trace,"after_tab_render_recovery",data)
-                    if blank and (refreshed is None or nav.main_render_missing(data)):
+                # All attempts remain the same authorized public Chats tab.
+                # Never repeat a search input, a result click, or a message.
+                tab_geometry=self._guard_shell(shell,data)
+                tab_shell=shell
+                tab_bounds=tuple(data["bounds"])
+                signature=tuple(r[1:6])
+                attempts=0
+                retry_started=None
+                def same_tab_window():
+                    authorize()
+                    if shell!=tab_shell or self._guard_shell(tab_shell)!=tab_geometry:
+                        _reject("hybrid_window_geometry_changed")
+                def mark_tab_dispatch():
+                    tab_retry.record_dispatch()
+                    on_dispatch()
+                class LateTabSelected(DesktopError):
+                    pass
+                def retry_observe():
+                    # A newly rendered target during neutral pointer motion
+                    # is not a reason to click again. Revalidate the exact
+                    # named target and the current public heading again.
+                    current=inspect(authorize,self.desktop,include_names=True,native_context=True,native_timeout=6)
+                    same_tab_window()
+                    tab_retry.same_named_target(current,"chats",signature,tab_shell,tab_geometry,tab_bounds)
+                    state=nav.public_tab_view(current)
+                    if state=="chats":
+                        raise LateTabSelected()
+                    if state!="friends":
+                        _reject("hybrid_chat_header_unverified")
+                    return current
+                while True:
+                    headings_before=bool(nav._heading_candidates(data))
+                    nav.record_chat_tab(tab_trace,"tab_target",data)
+                    tab_trace[-1]["selected_row"]=r[0]
+                    tab_trace[-1]["attempt"]=attempts+1
+                    try:
+                        clicked=self._click_main(shell,data,r,authorize,on_dispatch=mark_tab_dispatch,
+                                                 observe=retry_observe if attempts else snapshot)
+                    except LateTabSelected:
+                        data=snapshot()
+                        data,rendered=verify_chat_view(data,allow_recovery=False)
+                        break
+                    attempts+=1
+                    returned_at=time.monotonic()
+                    if isinstance(clicked,tuple):
+                        tab_trace[-1]["screen_point"]=clicked
+                        print("KAKAO_NAV_POINT chat_tab",data["bounds"],r[1:5],clicked,flush=True)
+                    time.sleep(.5)
+                    data=snapshot()
+                    nav.record_chat_tab(tab_trace,"after_tab_click",data)
+                    needs_recovery=(not nav._header(data) and not headings_before and
+                                    bool(nav._heading_candidates(data)))
+                    blank=nav.main_render_missing(data)
+                    if needs_recovery or blank:
+                        refreshed=recover() if blank else snapshot()
+                        if refreshed is not None:
+                            data=refreshed
+                            nav.record_chat_tab(tab_trace,"after_tab_render_recovery",data)
+                        if blank and (refreshed is None or nav.main_render_missing(data)):
+                            _reject("main_render_unconfirmed")
+                    data,rendered=verify_chat_view(data,allow_recovery=not (needs_recovery or blank))
+                    if recovery.failed:
                         _reject("main_render_unconfirmed")
-                data,rendered=verify_chat_view(data,allow_recovery=not (needs_recovery or blank))
-                if recovery.failed:
-                    _reject("main_render_unconfirmed")
-                if strict and needs_recovery and rendered:
-                    # Shared root hit is not sufficient for a newly appearing
-                    # heading; keep the existing element-level guard.
-                    rendered=any(r[6] or (r[10]&64) for r in nav._header_rows(data))
-                if rendered and nav._header(data):
-                    print("KAKAO_HYBRID chat_tab_verified after_tab_click",flush=True)
+                    if strict and needs_recovery and rendered:
+                        rendered=any(row[6] or (row[10]&64) for row in nav._header_rows(data))
+                    if rendered and nav._header(data):
+                        print("KAKAO_HYBRID chat_tab_verified after_tab_click",attempts,flush=True)
+                        break
+                    # Strict UIA requests never add OCR. For ordinary search,
+                    # only a positively rendered Friends header permits waiting.
+                    if strict or blank or shell!=tab_shell or self._guard_shell(tab_shell)!=tab_geometry:
+                        break
+                    observed=nav.public_tab_view(data)
+                    if observed!="friends":
+                        break
+                    if retry_started is None:
+                        retry_started=time.monotonic()
+                    if not tab_retry.wait_for_retry("chats",attempts,returned_at,observed,same_tab_window):
+                        break
+                    try:
+                        fresh=inspect(authorize,self.desktop,include_names=True,native_context=True,native_timeout=6)
+                        same_tab_window()
+                        selected=tab_retry.same_named_target(fresh,"chats",signature,tab_shell,tab_geometry,tab_bounds)
+                        observed=nav.public_tab_view(fresh)
+                    except (DesktopError,OSError,ValueError):
+                        break
+                    print("KAKAO_TAB_RETRY","chats","hybrid_fresh_view",observed,flush=True)
+                    if observed=="chats":
+                        data=snapshot()
+                        data,rendered=verify_chat_view(data,allow_recovery=False)
+                        break
+                    if observed!="friends":
+                        break
+                    data,r=fresh,selected
+                if retry_started is not None:
+                    # Waiting and tab-only reproof must not consume the
+                    # original independent budget for later search readback.
+                    request_deadline+=time.monotonic()-retry_started
+                print("KAKAO_TAB_RETRY","chats","hybrid_finished",attempts,"verified",bool(rendered and nav._header(data)),flush=True)
             if not rendered or not nav._header(data):
                 print("KAKAO_HYBRID search_blocked header",len(nav._header_rows(data)),rendered,flush=True)
                 log_tab_failure("chat_header_unverified")

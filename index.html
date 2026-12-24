@@ -664,6 +664,34 @@
       }
       return data;
     }
+    // A deferred public-tab/open request is submitted exactly once. Only its
+    // authenticated job status is polled; a lost response is never replayed.
+    async function tabJob(path, payload, isCurrent, pending=()=>{}) {
+      const session=token, deadline=Date.now()+125000;
+      const stopped=()=>{
+        const e=new Error("tab_job_result_unconfirmed");e.code=e.message;return e;
+      };
+      const current=()=>session===token&&!!session&&isCurrent();
+      if(!current())throw stopped();
+      let data=await api(path+"?deferred=true",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      if(data.job_state!=="running")return data;
+      const id=data.job_id;
+      if(typeof id!=="string"||!/^[A-Za-z0-9_-]{32}$/.test(id))throw stopped();
+      for(let n=0;n<125&&Date.now()<deadline;n++){
+        if(!current())throw stopped();
+        pending();
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        if(!current()||Date.now()>=deadline)throw stopped();
+        data=await api("/v1/desktop/chat-send/tab-job/"+encodeURIComponent(id));
+        if(data.job_state!=="running")return data;
+        if(data.job_id!==id)throw stopped();
+      }
+      throw stopped();
+    }
+    function tabAttemptReceipt(data) {
+      const count=data?.attempt_count??data?.tab_trace?.attempt_count??data?.tab_attempt_count;
+      return Number.isInteger(count)&&count>=0&&count<=3?" · "+(data?.tab_attempt_count!==undefined&&data?.attempt_count===undefined&&data?.tab_trace?.attempt_count===undefined?"탭 전환 요청 ":"동작 요청 ")+count+"회":"";
+    }
     function supportedButton(text) {
       const value = text.toLocaleLowerCase().replace(/[^0-9a-z가-힣]/g, "");
       return ["install","installi","install1","next","nextn","back","backb","cancel","cancelc","finish","ok","yes","no","설치","설치i","다음","다음n","뒤로","뒤로b","취소","취소c","마침","확인","예","아니오"].includes(value);
@@ -1195,19 +1223,25 @@
       const chat=document.getElementById("uia-nav-chat"), search=document.getElementById("uia-nav-search"), query=document.getElementById("uia-nav-query");
       let busy=false, sequence=0;
       const sync=()=>{chat.disabled=search.disabled=query.disabled=!token||busy;};
-      window.addEventListener("kakao-chat-session",()=>{sequence++;busy=false;sync();});
+      for(const event of ["kakao-chat-session","pagehide"])
+        window.addEventListener(event,()=>{sequence++;busy=false;sync();});
       const run=async(action)=>{
         if(!token||busy) return;
         const session=token,id=++sequence;
         busy=true;sync();
         ocrNotice.textContent="서버에서 접근성 요소를 다시 확인하고 이동합니다…";
         try {
-          const result=await api("/v1/desktop/chat-send/navigation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
+          const result=action==="chat_tab"?
+            await tabJob("/v1/desktop/chat-send/navigation",{action},()=>id===sequence&&token===session,
+              ()=>{ocrNotice.textContent="서버 탭 전환 검증 중 · 10초 간격 최대 3회…";}):
+            await api("/v1/desktop/chat-send/navigation",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({action})});
           if(id!==sequence||token!==session) return;
-          ocrNotice.textContent=result.state==="query_verified"?"기존 서버 한글 입력과 정확한 검색어 읽기 확인에 성공했습니다.":result.state==="navigation_verified"?"접근성으로 식별한 메뉴로 이동했습니다.":result.state==="already_verified"?"이미 원하는 화면입니다.":result.state==="render_unconfirmed"?"카카오톡 화면이 실제로 그려졌는지 확인하지 못했습니다. 추가 입력은 하지 않았습니다.":"클릭 후 화면 검증을 완료하지 못했습니다. 자동 재시도하지 않습니다.";
+          ocrNotice.textContent=result.state==="query_verified"?"기존 서버 한글 입력과 정확한 검색어 읽기 확인에 성공했습니다.":result.state==="navigation_verified"?"접근성으로 식별한 메뉴로 이동했습니다.":result.state==="already_verified"?"이미 원하는 화면입니다.":result.state==="render_unconfirmed"?"카카오톡 화면이 실제로 그려졌는지 확인하지 못했습니다. 추가 입력은 하지 않았습니다.":"클릭 후 화면 검증을 완료하지 못했습니다. 브라우저는 다시 요청하지 않습니다.";
+          if(action==="chat_tab")ocrNotice.textContent+=tabAttemptReceipt(result);
         } catch(error) {
           if(id!==sequence||token!==session) return;
-          ocrNotice.textContent="메뉴 이동을 확인하지 못했습니다: "+(error.code||"navigation_unavailable");
+          ocrNotice.textContent="메뉴 이동을 확인하지 못했습니다: "+(error.code||"navigation_unavailable")+
+            (action==="chat_tab"?tabAttemptReceipt(error.detail):"");
           if(/expired|session/i.test(error.code||error.message)) expireSession();
         } finally {if(id===sequence){busy=false;sync();}}
       };
@@ -1274,7 +1308,10 @@
         busy=true;sync();
         status.textContent="카카오톡 실제 화면 확인 중…";
         try{
-          const r=await api("/v1/desktop/chat-send/live-search",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+          const r=stage==="tab"?
+            await tabJob("/v1/desktop/chat-send/live-search",body,()=>id===generation&&session===token,
+              ()=>{status.textContent="서버 탭 전환 검증 중 · 10초 간격 최대 3회…";}):
+            await api("/v1/desktop/chat-send/live-search",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
           if(id!==generation||session!==token) return;
           if((r.state==="tab_verified"||r.state==="already_on_chats")&&stage==="tab") tabProof=r.tab_ticket;
           if(r.state==="query_verified"&&stage==="query") queryProof=r.query_ticket;
@@ -1315,13 +1352,14 @@
             results_unconfirmed:"갱신된 목록은 읽었지만 전체 이름을 확인하지 못한 후보가 있어요."
           };
           status.textContent=(messages[r.state]||"검수 결과를 확인하지 못했어요.")+(titleCheck?"":counts)+
-            (stage==="results"?" 방은 열지 않았어요.":"");
+            (stage==="results"?" 방은 열지 않았어요.":"")+(stage==="tab"?tabAttemptReceipt(r):"");
         }catch(error){
           if(id!==generation||session!==token) return;
           if(/viewer_session_(required|expired)/.test(error.code||"")){expireSession();return;}
           status.textContent=error.code==="search_value_pattern_unavailable" ?
             "현재 검색창에서 접근성 값 설정을 확인하지 못했어요. 검색어는 입력하지 않았어요." :
             "검수 중단 ("+(error.code||"live_search_unavailable")+"). 자동 재시도하지 않아요.";
+          if(stage==="tab")status.textContent+=tabAttemptReceipt(error.detail);
           if(keyboardTab&&error.detail?.tab_trace){
             const trace=error.detail.tab_trace;
             const why=trace.key_receipt?" ("+trace.key_receipt+")":"";
@@ -1445,7 +1483,7 @@
       for(const event of ["kakao-chat-session","pagehide"])
         window.addEventListener(event,reset);
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])
-        window.addEventListener(event,invalidate);
+        window.addEventListener(event,()=>{if(busy){requestVersion++;busy=false;}invalidate();});
       screenRefreshButton.addEventListener("click",reset);
       for(const field of [...Object.values(ids),input]){
         field.addEventListener("input",sync);
@@ -1456,6 +1494,7 @@
         if(!token||busy||(!inserting&&!ready(mode))||(inserting&&!input.value.trim()))return;
         const id=inserting?null:numberOf(ids[mode]);
         const diagnostic=!inserting&&proof.notes.has(id);
+        const retryTab=mode==="mouse"&&!diagnostic&&["friends_tab","chats_tab"].includes(proof.targets.get(id));
         const body=inserting?{text:input.value}:{mode,id,ticket:proof.ticket};
         const session=token,attempt=++requestVersion;
         // A click or an input consumes the previous observation even on an
@@ -1463,22 +1502,27 @@
         busy=true;invalidate();if(inserting)input.value="";sync();
         status.textContent=inserting?"현재 입력칸을 확인하고 한 번만 입력합니다…" :
           diagnostic?`#${id}의 차단 이유를 서버에서 확인합니다. 클릭은 하지 않아요…` :
+          retryTab?"서버가 탭을 다시 확인합니다 · 10초 간격 최대 3회…":
           "서버가 해당 번호를 다시 확인하고 한 번만 동작합니다…";
         try{
-          const result=await api(inserting?"/v1/desktop/chat-send/accessibility/input":"/v1/desktop/chat-send/accessibility/by-number",
-            {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+          const result=retryTab?
+            await tabJob("/v1/desktop/chat-send/accessibility/by-number",body,
+              ()=>attempt===requestVersion&&session===token,
+              ()=>{status.textContent="서버 탭 전환 검증 중 · 10초 간격 최대 3회…";}):
+            await api(inserting?"/v1/desktop/chat-send/accessibility/input":"/v1/desktop/chat-send/accessibility/by-number",
+              {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
           if(attempt!==requestVersion||session!==token)return;
           const code=typeof result.state==="string"?result.state:"result_unconfirmed";
           if(inserting && result.state==="blocked" && result.action_attempted===false)input.value=body.text;
           const reason=typeof result.reason==="string"?
             " · "+(Object.hasOwn(notes,result.reason)?notes[result.reason]+" ("+result.reason+")":result.reason):"";
-          const dispatched=result.action_attempted===true?" · 동작 요청 1회":result.action_attempted===false?" · 동작 없음":" · 동작 여부 미확인";
+          const dispatched=retryTab?(tabAttemptReceipt(result)||" · 정확한 동작 횟수 미확인"):(result.action_attempted===true?" · 동작 요청 1회":result.action_attempted===false?" · 동작 없음":" · 동작 여부 미확인");
           status.textContent=(inserting?"입력 결과 (카톡 전송 없음): ":diagnostic?`#${id} 검증 결과: `:"동작 결과: ")+code+reason+dispatched+
-            " · 자동으로 재시도하지 않아요.";
+            (retryTab?" · 브라우저는 다시 요청하지 않아요.":" · 자동으로 재시도하지 않아요.");
         }catch(error){
           if(attempt!==requestVersion||session!==token)return;
           if(/expired|session/i.test(error.code||error.message)){expireSession();return;}
-          status.textContent="결과 확인 실패: "+(Object.hasOwn(notes,error.code)?notes[error.code]+" ("+error.code+")":error.code||"result_unconfirmed")+" · 자동으로 재시도하지 않아요.";
+          status.textContent="결과 확인 실패: "+(Object.hasOwn(notes,error.code)?notes[error.code]+" ("+error.code+")":error.code||"result_unconfirmed")+(retryTab?tabAttemptReceipt(error.detail):"")+" · 브라우저는 다시 요청하지 않아요.";
         }finally{
           if(attempt===requestVersion){busy=false;sync();}
         }
@@ -2673,6 +2717,7 @@
         if(chatSession===token)return;
         chatSession=token;version++;busy=false;body.value="";line.textContent="";readResults.replaceChildren();sync();
       });
+      window.addEventListener("pagehide",()=>{version++;busy=false;sync();});
       form.addEventListener("submit",event=>event.preventDefault());
       const step=payload=>api("/v1/desktop/chat-send/current-action",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
       const delay=ms=>new Promise(r=>setTimeout(r,ms));
@@ -2691,7 +2736,10 @@
           read:"열린 채팅방에서 말풍선 읽는 중…",archive:"현재 채팅방의 저장 결과 확인 중…",
           draft:"현재 채팅창에 메시지 입력 중…",send:"현재 입력칸의 메시지 확인 중…"})[action];
         try{
-          const data=await step(payload);
+          const data=action==="open"?
+            await tabJob("/v1/desktop/chat-send/current-action",payload,()=>attempt===version,
+              ()=>{line.textContent="서버에서 채팅방을 찾는 중 · 탭 전환은 10초 간격 최대 3회…";}):
+            await step(payload);
           if(attempt!==version)return;
           if(action==="open"&&["opened","opened_not_maximized","opened_render_unconfirmed"].includes(data.state)){
             const kind=({one_to_one:"1:1 채팅",group:"그룹 채팅",self:"나와의 채팅"})[data.room_kind]||"채팅 유형 미확인";
@@ -2699,7 +2747,7 @@
               opened: data.render_recovered?"채팅방이 열렸고 창을 확인한 뒤 화면이 표시됐어요.":"채팅방이 열렸고 화면도 확인했어요.",
               opened_not_maximized:"채팅방은 열었지만 최대화를 확인하지 못했어요.",
               opened_render_unconfirmed:"채팅방은 열었지만 화면이 표시됐는지 확인하지 못했어요. 추가 입력은 하지 않았어요."
-            })[data.state]+" · "+kind;
+            })[data.state]+" · "+kind+tabAttemptReceipt(data);
             window.dispatchEvent(new Event("kakao-chat-window-changed"));
           }else if(action==="archive"&&data.state==="archive"){
             renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
@@ -2948,6 +2996,7 @@
         sync();
       });
       window.addEventListener("kakao-chat-session",()=>{retryName="";clear();});
+      window.addEventListener("pagehide",clear);
       window.addEventListener("kakao-chat-window-closed",clear);
       room.addEventListener("input",clear);
       agree.addEventListener("change",sync);
@@ -2962,7 +3011,9 @@
         state.textContent=existingOnly?
           "보이는 검색 결과만 확인 중이에요. 검색어를 다시 입력하지 않아요.":"검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
         try{
-          const data=await request("start",existingOnly?{name,existing_only:true}:relax?{name,ignore_emoji:true}:{name});
+          const data=existingOnly?await request("start",{name,existing_only:true}):
+            await tabJob("/v1/desktop/chat-send/open-review/start",relax?{name,ignore_emoji:true}:{name},
+              ()=>attempt===revision,()=>{state.textContent="서버 검색 준비 중 · 탭 전환은 10초 간격 최대 3회…";});
           if(attempt!==revision||!token)return;
           const isPng=value=>typeof value==="string"&&/^[A-Za-z0-9+/]+=*$/.test(value);
           if(data.state!=="review_required"||existingOnly&&data.existing_only!==true||typeof data.ticket!=="string"||!isPng(data.query_png)||
@@ -3047,7 +3098,7 @@
             opened: data.render_recovered?"정확한 채팅방이 열렸고 창을 확인한 뒤 화면이 표시됐어요.":"정확한 채팅방이 열렸고 화면도 확인했어요.",
             opened_not_maximized:"정확한 채팅방은 열었지만 최대화를 확인하지 못했어요.",
             opened_render_unconfirmed:"정확한 채팅방은 열었지만 화면이 표시됐는지 확인하지 못했어요. 추가 입력은 하지 않았어요."
-          })[data.state]+" · "+kind;
+          })[data.state]+" · "+kind+tabAttemptReceipt(data);
           window.dispatchEvent(new Event("kakao-chat-window-changed"));
         }catch(error){if(attempt===revision)explain(error);}
         finally{if(attempt===revision){busy=false;sync();}}

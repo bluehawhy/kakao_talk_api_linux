@@ -43,6 +43,8 @@ from app.web_self_room import WebSelfRoom
 from app.web_chat_send import WebChatSend
 from app.web_steps import ChatSteps, LoginSteps
 from app.current_chat import CurrentChat
+from app.tab_jobs import TabJobs
+from app import tab_retry
 from app.strict_direct_send import StrictDirectSend
 from app import bubble_preview, chat_tree, visible_bubbles, window_maximize
 from app.hybrid_review import HybridReview
@@ -87,7 +89,11 @@ async def strip_public_api_prefix(request, call_next):
             if raw_path.startswith(encoded_prefix):
                 request.scope["raw_path"] = raw_path[len(encoded_prefix):] or b"/"
         request.scope["root_path"] = prefix
-    return await call_next(request)
+    # Legacy synchronous APIs retain their single-attempt deadline. Only
+    # explicitly requested, whitelisted background jobs may wait and retry.
+    # This also keeps old message-send flows from receiving longer retries.
+    with tab_retry.operation_policy(retry=False):
+        return await call_next(request)
 
 PUBLIC_API_PREFIX = urlsplit(os.environ.get("PUBLIC_API_URL", "")).path.rstrip("/")
 STATE_FILE = Path("/tmp/kakao-runtime-state")
@@ -916,6 +922,25 @@ def inspect_desktop_ocr(authorization: str | None = Header(default=None)) -> dic
 
 NO_STORE = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
 
+_tab_jobs = TabJobs(capacity=16)
+
+
+def _defer_tab(authorization, allowed, operation):
+    authorize_viewer_session(authorization)
+    if not allowed:
+        return JSONResponse({"detail":{"code":"tab_job_action_not_allowed"}},status_code=422,headers=NO_STORE)
+    return _tab_jobs.start(authorization, operation)
+
+
+@app.get("/v1/desktop/chat-send/tab-job/{job_id}")
+def poll_tab_job(job_id: str, authorization: str | None = Header(default=None)):
+    try:
+        authorize_viewer_session(authorization)
+        return _tab_jobs.poll(job_id, authorization)
+    except HTTPException as exc:
+        return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+
+
 
 class ChatRegion(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -1093,9 +1118,20 @@ class UiaDiagnosticInputRequest(BaseModel):
 
 
 @app.post("/v1/desktop/chat-send/accessibility/by-number")
-def run_uia_number_action(body:UiaNumberActionRequest,authorization:str|None=Header(default=None)):
-    def authorize():
+def run_uia_number_action(body:UiaNumberActionRequest,authorization:str|None=Header(default=None),deferred:bool=False):
+    if deferred:
         authorize_viewer_session(authorization)
+        allowed=_uia_diagnostics.is_mouse_tab_ticket(body.mode,body.id,body.ticket,authorization)
+        return _defer_tab(authorization,allowed,
+                          lambda guard:_run_uia_number_action(body,authorization,guard))
+    return _run_uia_number_action(body,authorization)
+
+
+def _run_uia_number_action(body,authorization,guard=lambda:None):
+    def authorize():
+        guard()
+        authorize_viewer_session(authorization)
+        guard()
     try:
         authorize()
         result=_uia_diagnostics.activate(body.mode,body.id,body.ticket,authorization,authorize,_live_search)
@@ -1730,9 +1766,18 @@ class OpenReviewConfirmRequest(OpenReviewName):
 
 
 @app.post("/v1/desktop/chat-send/open-review/start")
-def start_open_review(body: OpenReviewStartRequest, authorization: str | None = Header(default=None)):
+def start_open_review(body: OpenReviewStartRequest, authorization: str | None = Header(default=None),deferred:bool=False):
+    if deferred:
+        return _defer_tab(authorization,not body.existing_only,
+                          lambda guard:_start_open_review(body,authorization,guard))
+    return _start_open_review(body,authorization)
+
+
+def _start_open_review(body,authorization,guard=lambda:None):
     def auth():
+        guard()
         authorize_viewer_session(authorization)
+        guard()
     auth()
     try:
         return JSONResponse(_open_review.start(authorization,body.name,auth,ignore_emoji=body.ignore_emoji,
@@ -1843,9 +1888,19 @@ def current_chat_room(authorization: str | None = Header(default=None)):
 
 @app.post("/v1/desktop/chat-send/current-action")
 def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
-                        authorization: str | None = Header(default=None)):
+                        authorization: str | None = Header(default=None),deferred:bool=False):
+    if deferred:
+        allowed=body.action=="open" and body.text is None and body.request_id is None
+        return _defer_tab(authorization,allowed,
+                          lambda guard:_current_chat_action(body,BackgroundTasks(),authorization,guard))
+    return _current_chat_action(body,background,authorization)
+
+
+def _current_chat_action(body,background,authorization,guard=lambda:None):
     def auth():
+        guard()
         authorize_viewer_session(authorization)
+        guard()
     auth()
     try:
         action = body.action
@@ -1936,10 +1991,19 @@ class NavigationCheckRequest(BaseModel):
 
 @app.post("/v1/desktop/chat-send/navigation")
 def check_accessibility_navigation(body: NavigationCheckRequest,
-                                   authorization: str | None = Header(default=None)):
+                                   authorization: str | None = Header(default=None),deferred:bool=False):
     """Fixed public-menu operations only; no target coordinates, rooms or messages."""
+    if deferred:
+        return _defer_tab(authorization,body.action=="chat_tab" and body.visual_ticket is None,
+                          lambda guard:_check_accessibility_navigation(body,authorization,guard))
+    return _check_accessibility_navigation(body,authorization)
+
+
+def _check_accessibility_navigation(body,authorization,guard=lambda:None):
     def auth():
+        guard()
         authorize_viewer_session(authorization)
+        guard()
     auth()
     try:
         if body.visual_ticket is not None and body.action!="query_self":
@@ -1969,10 +2033,19 @@ class LiveSearchRequest(BaseModel):
 
 
 @app.post("/v1/desktop/chat-send/live-search")
-def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(default=None)):
+def live_search_check(body: LiveSearchRequest,authorization: str | None=Header(default=None),deferred:bool=False):
     """Run one explicit LIVE-03 stage; never open a room or read/send messages."""
+    if deferred:
+        return _defer_tab(authorization,body.stage=="tab" and body.model_fields_set=={"stage"},
+                          lambda guard:_live_search_check(body,authorization,guard))
+    return _live_search_check(body,authorization)
+
+
+def _live_search_check(body,authorization,guard=lambda:None):
     def auth():
+        guard()
         authorize_viewer_session(authorization)
+        guard()
     auth()
     present=body.model_fields_set-{"stage"}
     required={"tab":set(),"query":{"tab_ticket","query","request_id"},

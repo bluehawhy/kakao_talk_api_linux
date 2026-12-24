@@ -1010,6 +1010,31 @@ class HybridRoomTests(unittest.TestCase):
                 native.shortcut.assert_not_called()
                 control.press.assert_not_called()
 
+    def test_shared_room_search_tab_retries_only_confirmed_friends_and_stops_at_three(self):
+        # 목적/방법: 실제 방 열기 흐름에서 3회 탭 클릭 후에도 친구 화면이면
+        # 검색, 메시지 입력/전송을 실행하지 않는다. 새 Name·소유권·좌표 확인 필수.
+        shell=h.Shell(10,20,"5","카카오톡",400,640)
+        tab=[4,6,82,56,56,50019,0,1,1,0,48]
+        friend=[3,6,22,56,56,50019,0,1,3,0,48]
+        frame=snapshot(tab,friend)
+        named={**frame,"name_scope":"signed_in_main","_native_shell":shell,
+               "_native_geometry":(0,0,400,640),
+               "names":[{"id":4,"name":"채팅","status":"read","source":"uia_current_name"},
+                        {"id":3,"name":"친구","status":"read","source":"uia_current_name"}],
+               "actionable":[{"id":4,"kind":"chats_tab"},{"id":3,"kind":"friends_tab"}]}
+        for views,expected in ((["friends"]*5,3),(["friends","unknown"],1)):
+            room=h.HybridRoom(desktop=Mock(),native=Mock())
+            with self.subTest(expected=expected),patch.object(room,"_observe",return_value=frame), \
+                 patch.object(room,"_guard_shell",return_value=(0,0,400,640)), \
+                 patch.object(room,"_click_main") as click,patch.object(h,"inspect",return_value=named), \
+                 patch.object(h.nav,"public_tab_view",side_effect=views), \
+                 patch.object(h.nav,"visually_chat",return_value=False),patch.object(h.time,"sleep"):
+                with self.assertRaisesRegex(NamedChatError,"hybrid_chat_header_unverified"):
+                    room._prepare_search_once(shell,"합성",authorize=Mock())
+                self.assertEqual(click.call_count,expected)
+                room.native.shortcut.assert_not_called()
+                room.desktop.press.assert_not_called()
+
     def test_new_hidden_chat_headings_trigger_one_maximize_recheck_without_searching(self):
         # 목적/방법: 탭 뒤에 생긴 비가시 제목 후보는 재그리기 1회만 허용하고 검색 근거로 사용하지 않는다.
         shell=h.Shell(10,20,"5","카카오톡",1280,800)

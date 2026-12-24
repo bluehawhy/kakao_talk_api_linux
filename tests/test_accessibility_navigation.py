@@ -56,6 +56,36 @@ class NavigationTests(unittest.TestCase):
         self.control.click_positioned.assert_called_once()
         self.control.press.assert_not_called()
 
+    def test_confirmed_opposite_chat_retry_with_fresh_named_target(self):
+        # 목적/방법: 서버의 공통 채팅 탭 경로도 확정된 Friends readback과
+        # 현재 동일한 named rail, geometry가 있어야 한 번 더 클릭한다.
+        named={**self.before,"name_scope":"signed_in_main","_native_shell":self.shell,
+               "_native_geometry":(0,0,400,640),"rows":[self.tab,[3,6,22,56,56,50019,0,1,3,0,48]],
+               "names":[{"id":4,"name":"채팅","status":"read","source":"uia_current_name"},
+                        {"id":3,"name":"친구","status":"read","source":"uia_current_name"}],
+               "actionable":[{"id":4,"kind":"chats_tab"},{"id":3,"kind":"friends_tab"}]}
+        with patch.object(nav,"inspect",side_effect=[self.before,self.before,named,self.after]), \
+             patch.object(nav,"public_tab_view",side_effect=["friends","friends"]), \
+             patch.object(nav,"park_from_rail",return_value=None):
+            result=nav.navigate("chat_tab",Mock(),self.control)
+        self.assertEqual(result["state"],"navigation_verified")
+        self.assertEqual(result["attempt_count"],2)
+        self.assertEqual(self.control.click_positioned.call_count,2)
+
+    def test_late_target_at_fresh_retry_snapshot_does_not_click(self):
+        named={**self.before,"name_scope":"signed_in_main","_native_shell":self.shell,
+               "_native_geometry":(0,0,400,640),"rows":[self.tab,[3,6,22,56,56,50019,0,1,3,0,48]],
+               "names":[{"id":4,"name":"채팅","status":"read","source":"uia_current_name"},
+                        {"id":3,"name":"친구","status":"read","source":"uia_current_name"}],
+               "actionable":[{"id":4,"kind":"chats_tab"},{"id":3,"kind":"friends_tab"}]}
+        with patch.object(nav,"inspect",side_effect=[self.before,self.before,named]), \
+             patch.object(nav,"public_tab_view",side_effect=["friends","chats"]), \
+             patch.object(nav,"park_from_rail",return_value=None):
+            result=nav.navigate("chat_tab",Mock(),self.control)
+        self.assertEqual(result["state"],"navigation_verified")
+        self.assertEqual(result["attempt_count"],1)
+        self.control.click_positioned.assert_called_once()
+
     def test_clip_recovery_rechecks_pointer_and_frame_before_click(self):
         # 목적/방법: 복구가 성공해도 포인터 재검증에서 가려지면 클릭/완료 콜백이 없다.
         self.settle.return_value="owner"

@@ -454,6 +454,8 @@ class LiveSearchCheck:
             if landed["state"] in {"repaint_ready","already_on_chats"}:
                 return landed
             trace["navigation_receipt"]=landed["state"]
+            if "attempt_count" in landed:
+                trace["attempt_count"]=landed["attempt_count"]
             record=captured.get("before_click") or captured.get("initial")
             if record is None:
                 raise LiveSearchError("tab_window_observation_unavailable")

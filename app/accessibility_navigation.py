@@ -13,7 +13,7 @@ import secrets
 from threading import Lock
 from PIL import ImageChops
 
-from app import window_maximize
+from app import window_maximize, tab_retry
 from app.accessibility_overlay import _crop, inspect, same_frame
 from app.auto_self_room import AutoSelfRoom, Frame, _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.ownership_probe import ClipRecovery
@@ -557,22 +557,119 @@ def _observe(authorize,control,**options):
         return inspect(authorize,control,**options)
 
 
+def public_tab_view(data):
+    """Positive rendered public heading only. Missing/blank is not Friends."""
+    if not data.get("png") or main_render_missing(data):
+        return "unknown"
+    x,y,w,h=data["bounds"]
+    frame=Frame(_crop(base64.b64decode(data["png"]),[0,0,w,h]),x,y)
+    heading=AutoSelfRoom.header(frame)
+    if heading and heading[0] in {"친구","채팅"}:
+        return "friends" if heading[0]=="친구" else "chats"
+    return "unknown"
+
+
 def navigate(action, authorize, control=None, *, visual_ticket=None, authorization=None,
              blank_setup=None, observe_frame=None, dispatch_started=None, existing_search=None,
              diagnose_tab=None):
-    """The shared menu transport; optional observation callbacks are server-only."""
+    """Shared navigation; only a confirmed public Chats click may retry."""
     control=control or DesktopControl()
+    options=dict(visual_ticket=visual_ticket,authorization=authorization,blank_setup=blank_setup,
+                 existing_search=existing_search,diagnose_tab=diagnose_tab)
+    if action!="chat_tab":
+        return _navigate_once(action,authorize,control,observe_frame=observe_frame,
+                              dispatch_started=dispatch_started,**options)
+    binding=None
+    attempts=0
+    returned_at=None
+    captured={}
+    def capture(when,shell,geometry,frame,row):
+        captured[when]=(shell,geometry,frame,row)
+        if observe_frame is not None:
+            observe_frame(when,shell,geometry,frame,row)
+    def dispatch():
+        nonlocal attempts
+        tab_retry.record_dispatch()
+        attempts+=1
+        if dispatch_started is not None:
+            dispatch_started()
+    def returned():
+        nonlocal returned_at
+        returned_at=time.monotonic()
+    with desktop_transaction(timeout=2):
+        while True:
+            captured.clear()
+            returned_at=None
+            try:
+                result=_navigate_once(action,authorize,control,observe_frame=capture,
+                                      dispatch_started=dispatch,transport_returned=returned,
+                                      retry_binding=binding,**options)
+            except (DesktopError,ValueError,OSError):
+                if not attempts:
+                    raise
+                return {"state":"navigation_unconfirmed","action":action,
+                        "attempt_count":attempts,"reason":"tab_retry_target_unverified"}
+            if attempts:
+                result["attempt_count"]=attempts
+            if binding is not None and result["state"]=="already_verified":
+                # Late landing is success for the original, confirmed click;
+                # the retry preflight itself has dispatched no action.
+                result["state"]="navigation_verified"
+            if result["state"]!="navigation_unconfirmed" or returned_at is None:
+                return result
+            original=captured.get("before_click")
+            after=captured.get("after_click")
+            if original is None or after is None:
+                return result
+            shell,geometry,frame,row=original
+            if row is None or (after[0],after[1])!=(shell,geometry):
+                return result
+            observed=public_tab_view(after[2])
+            def guard():
+                authorize()
+                if shell_identity(shell.id,focused=True)!=shell or _geometry(shell)!=geometry:
+                    raise NavigationError("navigation_window_changed")
+            try:
+                if not tab_retry.wait_for_retry("chats",attempts,returned_at,observed,guard):
+                    return result
+            except (DesktopError,ValueError,OSError):
+                return {**result,"reason":"tab_retry_target_unverified"}
+            binding=(shell,geometry,tuple(frame["bounds"]),tuple(row[1:6]))
+
+
+def _navigate_once(action, authorize, control, *, visual_ticket=None, authorization=None,
+             blank_setup=None, observe_frame=None, dispatch_started=None, existing_search=None,
+             diagnose_tab=None,transport_returned=None,retry_binding=None):
+    """One transport attempt. Retries run through the same guards again."""
     with desktop_transaction(timeout=2):
         authorize()
         xid=int(_run("xdotool","getactivewindow",timeout=1))
         shell=shell_identity(xid,focused=True)
         geom=_geometry(shell)
         recovery=MainRenderRecovery(shell,authorize,lambda:_observe(authorize,control))
-        before=(_observe(authorize,control,native_context=True) if existing_search is not None
-                else _observe(authorize,control))
+        if retry_binding is not None:
+            expected,expected_geom,expected_bounds,signature=retry_binding
+            if shell!=expected or geom!=expected_geom:
+                return {"state":"navigation_unconfirmed","action":action,"reason":"tab_retry_target_unverified"}
+            try:
+                before=_observe(authorize,control,include_names=True,native_context=True,native_timeout=6)
+                tab_retry.same_named_target(before,"chats",signature,shell,geom,expected_bounds)
+                current=public_tab_view(before)
+            except (DesktopError,ValueError,OSError):
+                return {"state":"navigation_unconfirmed","action":action,"reason":"tab_retry_target_unverified"}
+            print("KAKAO_TAB_RETRY","chats","fresh_view",current,flush=True)
+            if current=="chats":
+                if observe_frame is not None:
+                    observe_frame("after_click",shell,geom,before,None)
+                return {"state":"already_verified","action":action}
+            if current!="friends":
+                return {"state":"navigation_unconfirmed","action":action,"reason":"tab_retry_view_unverified"}
+        else:
+            before=(_observe(authorize,control,native_context=True) if existing_search is not None
+                    else _observe(authorize,control))
         if observe_frame is not None:
             observe_frame("initial",shell,geom,before,None)
-        if action=="chat_tab" and existing_search is not None:
+        if retry_binding is None and action=="chat_tab" and existing_search is not None:
             receipt=existing_search(shell,geom,before)
             if receipt is not None:
                 return receipt
@@ -584,7 +681,7 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                 return {"state":"render_unconfirmed","action":action}
             shell=recovery.shell
             geom=recovery.geometry
-        if _header(before):
+        if retry_binding is None and _header(before):
             before,rendered=_refresh_logical_chat(before,shell,authorize,control,recovery=recovery)
             if not rendered:
                 return {"state":"render_unconfirmed","action":action}
@@ -616,8 +713,18 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                               observe_rail=lambda:_observe(authorize,control,include_names=True,
                                                       native_context=True,native_timeout=6))
         if parked is not None:
-            fresh=_observe(authorize,control)
+            fresh=(_observe(authorize,control,include_names=True,native_context=True,native_timeout=6)
+                   if retry_binding is not None else _observe(authorize,control))
             same_main()
+            if retry_binding is not None:
+                tab_retry.same_named_target(fresh,"chats",signature,shell,geom,expected_bounds)
+                current=public_tab_view(fresh)
+                if current=="chats":
+                    if observe_frame is not None:
+                        observe_frame("after_click",shell,geom,fresh,None)
+                    return {"state":"already_verified","action":action}
+                if current!="friends":
+                    return {"state":"navigation_unconfirmed","action":action,"reason":"tab_retry_view_unverified"}
             # Same exact UIA control and current bounds; never transfer the
             # old selection to a different row or silently enter another tab.
             selected=target(fresh,action)
@@ -694,6 +801,8 @@ def navigate(action, authorize, control=None, *, visual_ticket=None, authorizati
                 dispatch_started()
         try:
             control.click_positioned(guard=before_dispatch)
+            if transport_returned is not None:
+                transport_returned()
         except DesktopError:
             if action=="chat_tab" and diagnose_tab is not None:
                 diagnose_tab("unconfirmed",shell,geom,before,time.monotonic_ns())

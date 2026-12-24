@@ -10,7 +10,7 @@ from threading import Lock
 
 from PIL import ImageChops
 
-from app import accessibility_overlay as overlay, keyboard_focus, tab_keyboard
+from app import accessibility_overlay as overlay, keyboard_focus, tab_keyboard, tab_retry
 from app.auto_self_room import _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.closed_room_target import shell_identity
 from app.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
@@ -97,6 +97,16 @@ class Diagnostics:
                 del self._tickets[next(iter(self._tickets))]
             self._tickets[token]=snap
         return token
+
+    def is_mouse_tab_ticket(self,mode,idx,token,authorization):
+        """Read-only whitelist for the asynchronous public tab operation."""
+        if mode!="mouse" or not authorization:
+            return False
+        with self._lock:
+            proof=self._tickets.get(token)
+            return bool(proof and self.clock()<=proof.expires and
+                        hmac.compare_digest(proof.session,_session(authorization)) and
+                        proof.rows.get(idx,(None,))[0] in _TAB)
 
     def _consume(self,token,authorization):
         with self._lock:
@@ -208,7 +218,47 @@ class Diagnostics:
             raise DesktopError("tab_target_unverified")
 
     def activate(self,mode,idx,token,authorization,authorize,live):
+        # A retry belongs to the consumed original request and the exact same
+        # public tab, never a fresh ticket or a different control. Hold the
+        # desktop transaction through the bounded wait and all observations.
+        with desktop_transaction(timeout=2):
+            authorize()
+            proof=self._consume(token,authorization)
+            if proof is None:
+                print("KAKAO_UIA_NUMBER_RESULT",mode,idx,"request","blocked","snapshot_expired",
+                      "attempted",False,flush=True)
+                return _result("blocked","snapshot_expired")
+            target=_TAB.get(proof.rows.get(idx,(None,))[0]) if mode=="mouse" else None
+            total=0
+            retry=False
+            while True:
+                result=self._activate_once(mode,idx,proof,authorize,live,retry=retry)
+                total+=int(result.get("action_attempted") is True)
+                returned=result.pop("_tab_returned",None)
+                observed=result.pop("_tab_observed",None)
+                if target is None:
+                    return result
+                result.update(action_attempted=bool(total),attempt_count=total)
+                if total and result["state"]=="blocked":
+                    result["state"]="unconfirmed"
+                try:
+                    permitted=(self.clock()<=proof.expires and tab_retry.wait_for_retry(
+                        target,total,returned,observed,lambda:self._guard(proof,authorize)))
+                except (DesktopError,ValueError,OSError):
+                    result.update(state="unconfirmed" if total else "blocked",reason="tab_retry_target_unverified")
+                    permitted=False
+                if not permitted:
+                    print("KAKAO_TAB_RETRY",target,"finished",total,result["state"],flush=True)
+                    return result
+                if self.clock()>proof.expires:
+                    result.update(state="unconfirmed",reason="tab_retry_expired")
+                    return result
+                retry=True
+
+    def _activate_once(self,mode,idx,proof,authorize,live,*,retry=False):
         attempted=False
+        returned_at=None
+        observed=None
         stage="request"
         started=time.monotonic()
         def done(state,reason=None,attempted=False):
@@ -216,12 +266,13 @@ class Diagnostics:
             # This covers pre-key refusals formerly absent from the logs.
             print("KAKAO_UIA_NUMBER_RESULT",mode,idx,stage,state,reason or "none",
                   "attempted",attempted,"elapsed_ms",int((time.monotonic()-started)*1000),flush=True)
-            return _result(state,reason,attempted)
+            result=_result(state,reason,attempted)
+            if returned_at is not None:
+                result["_tab_returned"]=returned_at
+                result["_tab_observed"]=observed
+            return result
         with desktop_transaction(timeout=2):
             authorize()
-            proof=self._consume(token,authorization)
-            if proof is None:
-                return done("blocked","snapshot_expired")
             if idx not in proof.rows:
                 known=proof.inspected.get(idx)
                 if known is None:
@@ -247,7 +298,10 @@ class Diagnostics:
             x,y,*_=proof.bounds
             rect=(x+rx,y+ry,x+rx+w,y+ry+h)
             point=(rect[0]+w//2,rect[1]+h//2)
-            guard=lambda:self._guard(proof,authorize)
+            def guard():
+                if retry and self.clock()>proof.expires:
+                    raise DesktopError("tab_retry_expired")
+                self._guard(proof,authorize)
             rail=mode=="mouse" and kind in _TAB
             print("KAKAO_UIA_NUMBER_TARGET",mode,idx,kind,"xid",proof.shell.id,
                   "client",proof.geometry,"uia_bounds",proof.bounds,"rect",rect,"point",point,flush=True)
@@ -255,6 +309,18 @@ class Diagnostics:
             try:
                 frame=self._resolve(proof,idx,authorize,rail=rail)
                 self._log_target_frame(stage,frame,idx)
+                if retry:
+                    # Re-resolve the original public Name/role/rect, prove the
+                    # current opposite header at the new observation, and
+                    # stop immediately if a late transition already landed.
+                    tab_retry.same_named_target(frame,_TAB[kind],(rx,ry,w,h,role),
+                                                proof.shell,proof.geometry,proof.bounds)
+                    observed=live._view(frame)
+                    print("KAKAO_TAB_RETRY",_TAB[kind],"fresh_view",observed,flush=True)
+                    if observed==_TAB[kind]:
+                        return done("tab_verified")
+                    if observed!=tab_retry.OPPOSITE[_TAB[kind]]:
+                        return done("blocked","tab_retry_view_unverified")
                 if mode=="keyboard":
                     focus=keyboard_focus.raw_x11_focus(proof.shell.id)
                     print("KAKAO_UIA_NUMBER_KEYBOARD","x11_focus_verified","xid",focus,flush=True)
@@ -288,6 +354,8 @@ class Diagnostics:
                             return done("blocked","tab_selection_unconfirmed")
                         if outcome!="space_sent":
                             return done("unconfirmed" if attempted else "blocked",outcome,attempted)
+                        if attempted:
+                            returned_at=time.monotonic()
                     else:
                         ready()
                         attempted=True
@@ -392,6 +460,12 @@ class Diagnostics:
                         print("KAKAO_UIA_NUMBER_FRAME","same_protected_tab_pending_native_reproof",flush=True)
                     self._log_target_frame(stage,frame,idx)
                     self._log_pointer_reflow(before_motion,frame)
+                    if retry:
+                        observed=live._view(frame)
+                        if observed==_TAB[kind]:
+                            return done("tab_verified")
+                        if observed!=tab_retry.OPPOSITE[_TAB[kind]]:
+                            return done("blocked","tab_retry_view_unverified")
                     image=_image(frame)
                     def final():
                         nonlocal attempted,stage
@@ -418,16 +492,21 @@ class Diagnostics:
                         guard()
                         if confirm_pointer(point,xid,observe=observe_idle) is not None:
                             raise DesktopError("pointer_owner_unverified")
+                        if kind in _TAB:
+                            tab_retry.record_dispatch()
                         attempted=True
                         print("KAKAO_UIA_NUMBER_POINTER","click_authorized","point",point,flush=True)
                     # One intentional single click (no heuristic double click,
                     # no alternative keyboard action after an uncertain dispatch).
                     self.desktop.click_positioned(guard=final)
+                    if kind in _TAB:
+                        returned_at=time.monotonic()
                     print("KAKAO_UIA_NUMBER_POINTER","single_click_returned",flush=True)
 
                 stage="readback"
                 if kind in _TAB or kind in {"search_button","search_edit"}:
-                    # Read back the public heading/caret once; never click again.
+                    # Only a confirmed returned tab action and positive opposite
+                    # readback can qualify for the outer bounded retry.
                     try:
                         after=live._snapshot(proof.shell,proof.geometry,authorize,native_timeout=3)
                         if kind in _TAB:
@@ -438,11 +517,11 @@ class Diagnostics:
                         if kind in {"search_button","search_edit"} and live._owned_search_focus(after):
                             return done("focus_verified",attempted=True)
                     except (DesktopError,ValueError,OSError):
-                        pass
+                        observed=None
                 return done("dispatched","result_unconfirmed",True)
             except (DesktopError,ValueError,OSError) as exc:
                 codes={"window_changed","main_scope_unverified","snapshot_row_changed","ambiguous_target","keyboard_focus_changed",
-                       "snapshot_frame_changed","tab_target_unverified","pointer_owner_unverified","pointer_button_held","x11_keyboard_focus_unverified","accessibility_frame_changed",
+                       "snapshot_frame_changed","tab_target_unverified","tab_retry_target_unverified","tab_retry_expired","pointer_owner_unverified","pointer_button_held","x11_keyboard_focus_unverified","accessibility_frame_changed",
                        "accessibility_geometry_mismatch","accessibility_window_changed",
                        "neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable"}
                 reason=str(exc) if str(exc) in codes else "action_result_unavailable"

@@ -20,17 +20,18 @@ function fixture(handle){
   const context={token:"synthetic", document:{getElementById:node,createElement:tag=>new Node(tag)},window,
     api:async(path,request)=>{const body=JSON.parse(request.body);requests.push({path,body});return handle(path,body);},
     Event:class{constructor(type){this.type=type;}},expireSession:()=>{},crypto:{randomUUID:()=>"test-id"}};
+  vm.runInNewContext(page.slice(page.indexOf("    // A deferred public-tab"),page.indexOf("    function supportedButton")),context);
   vm.runInNewContext(source,context);
   return {window,context,requests,room:node("web-chat-send-room"),el:id=>node("web-open-review-"+id)};
 }
 const previewResult={state:"review_required",ticket:"fixture ticket",query_png:"AAA=",query_exact:false,
   candidates:[{index:0,title_png:"AAA=",uia_exact:false},{index:1,title_png:"AAB=",uia_exact:false}]};
 test("open review requires separate query and title confirmation and calls only open routes",async()=>{
-  const f=fixture(path=>path.endsWith("start")?previewResult:{state:"opened",room_kind:"one_to_one"});
+  const f=fixture(path=>path.includes("/start")?previewResult:{state:"opened",room_kind:"one_to_one"});
   f.room.value="합성방🩷";
   await f.window.fire("kakao-open-review-offer",f.room.value);
   await f.el("start").fire("click");
-  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/start",body:{name:"합성방🩷"}}]);
+  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/start?deferred=true",body:{name:"합성방🩷"}}]);
   assert.equal(f.el("query").children[0].alt,"카카오톡 검색 칸의 내용");
   const choose=f.el("results").querySelectorAll("button")[1];
   assert.equal(choose.disabled,true);
@@ -65,7 +66,7 @@ test("editing a target or logout clears pending preview and ignores late images"
   assert.equal(f.el("start").hidden,true);
 });
 test("emoji opt-in is scoped to open-review requests and changes the displayed literal query",async()=>{
-  const f=fixture(path=>path.endsWith("start")?
+  const f=fixture(path=>path.includes("/start")?
     {...previewResult,ignore_emoji:true,query_name:"합성방",candidates:[previewResult.candidates[0]]}:
     {state:"opened",room_kind:"unknown",ignore_emoji:true});
   f.room.value="합성방🩷";
@@ -84,7 +85,7 @@ test("emoji opt-in is scoped to open-review requests and changes the displayed l
 });
 
 test("direct UIA button is a distinct one-use, confirmed, open-only request",async()=>{
-  const f=fixture(path=>path.endsWith("start")?{...previewResult,direct_uia_available:true,
+  const f=fixture(path=>path.includes("/start")?{...previewResult,direct_uia_available:true,
     candidates:[previewResult.candidates[0]]}:{state:"opened"});
   f.room.value="합성방";
   await f.window.fire("kakao-open-review-offer",f.room.value);
@@ -101,7 +102,7 @@ test("direct UIA button is a distinct one-use, confirmed, open-only request",asy
 });
 
 test("ownership probe uses distinct read-only request and does not signal an opened room",async()=>{
-  const f=fixture(path=>path.endsWith("start")?{...previewResult,direct_uia_available:true,
+  const f=fixture(path=>path.includes("/start")?{...previewResult,direct_uia_available:true,
     candidates:[previewResult.candidates[0]]}:{state:"ownership_diagnosed",x11_owned:false,win32_owned:true,uia_owned:false});
   f.room.value="합성방";
   await f.window.fire("kakao-open-review-offer",f.room.value);
@@ -116,7 +117,7 @@ test("ownership probe uses distinct read-only request and does not signal an ope
 });
 
 test("existing results button asks for only a read-only preview, not new input or send",async()=>{
-  const f=fixture(path=>path.endsWith("start")?{...previewResult,existing_only:true}:{state:"opened",room_kind:"one_to_one"});
+  const f=fixture(path=>path.includes("/start")?{...previewResult,existing_only:true}:{state:"opened",room_kind:"one_to_one"});
   f.room.value="합성방";
   await f.room.fire("input");
   await f.el("existing").fire("click");

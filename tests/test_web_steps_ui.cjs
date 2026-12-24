@@ -16,6 +16,7 @@ function fixture(script,reply) {
     token:"fixture",api:async (path,options)=>{const body=options?.body?JSON.parse(options.body):null;requests.push({path,body});return reply(body);},
     kakaoLoginButton:get("kakao-login-button"),kakaoAccountInput:get("kakao-account"),
     kakaoPasswordInput:get("kakao-password"),kakaoLoginNotice:get("kakao-login-notice")};
+  vm.runInNewContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);
   vm.runInNewContext(script,world);
   return {get,requests,window:world.window};
 }
@@ -62,7 +63,7 @@ test("only Open uses the typed room; messages remain independent",async()=>{
     {action:"draft",text:"웹 입력칸에만 있는 초안"},
     {action:"open",name:"정확한 방"}
   ]);
-  assert.ok(f.requests.every(r=>r.path.endsWith("/current-action")));
+  assert.ok(f.requests.every(r=>r.path.endsWith("/current-action")||r.path.endsWith("/current-action?deferred=true")));
   assert.doesNotMatch(html,/id="web-chat-send-attach"/);
 });
 

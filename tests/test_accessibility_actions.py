@@ -58,6 +58,75 @@ class ByNumberTests(unittest.TestCase):
         self.control.click_positioned.assert_called_once()
         self.press.assert_not_called()
 
+    def retry_pair(self):
+        self.frame["rows"].append([3,6,22,56,56,50019,0,1,3,0,48])
+        self.frame["names"].append({"id":3,"name":"친구","status":"read","source":"uia_current_name"})
+        self.frame["actionable"].append({"id":3,"kind":"friends_tab"})
+
+    def test_tab_retry_second_and_third_success_and_cap(self):
+        # 목적/방법: 확정된 다른 탭에서만 정확한 같은 번호를 새로 증명,
+        # 10초 확인 간격 뒤 2/3번째 클릭 또는 최대 3회 중단.
+        self.retry_pair()
+        for views,expected,count,waits in (
+            (["chats"],"tab_verified",1,0),
+            (["friends","friends","friends","chats"],"tab_verified",2,1),
+            (["friends"]*6+["chats"],"tab_verified",3,2),
+            (["friends"]*7,"dispatched",3,2)):
+            with self.subTest(count=count,state=expected):
+                self.control.click_positioned.reset_mock()
+                self.live._view.side_effect=views
+                self.now=20
+                clock=[100.0]
+                def delay(seconds):clock[0]+=seconds
+                with patch.object(actions,"park_from_rail",return_value=None), \
+                     patch.object(actions.time,"monotonic",side_effect=lambda:clock[0]), \
+                     patch.object(actions.time,"sleep",side_effect=delay) as sleep:
+                    receipt=self.call(self.svc.issue(self.frame,"A"))
+                self.assertEqual(receipt["state"],expected)
+                self.assertEqual(receipt["attempt_count"],count)
+                self.assertEqual(self.control.click_positioned.call_count,count)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list],[10.0]*waits)
+
+    def test_tab_retry_late_landing_or_unknown_stops_without_second_click(self):
+        self.retry_pair()
+        for view,state in (("chats","tab_verified"),("unknown","unconfirmed")):
+            with self.subTest(view=view),patch.object(actions,"park_from_rail",return_value=None), \
+                 patch.object(actions.time,"sleep"):
+                self.control.click_positioned.reset_mock();self.live._view.side_effect=["friends",view]
+                result=self.call(self.svc.issue(self.frame,"A"))
+                self.assertEqual(result["state"],state)
+                self.assertEqual(result["attempt_count"],1)
+                self.control.click_positioned.assert_called_once()
+
+    def test_tab_retry_never_after_unknown_dispatch_or_changed_identity(self):
+        self.retry_pair()
+        with patch.object(actions,"park_from_rail",return_value=None),patch.object(actions.time,"sleep") as sleep:
+            self.live._view.return_value="unknown"
+            self.live._view.side_effect=None
+            result=self.call(self.svc.issue(self.frame,"A"))
+            self.assertEqual(result["attempt_count"],1);sleep.assert_not_called()
+            self.control.click_positioned.reset_mock()
+            self.live._view.return_value="friends"
+            self.control.click_positioned.side_effect=lambda guard:(guard(),(_ for _ in ()).throw(DesktopError("dispatch_uncertain")))
+            result=self.call(self.svc.issue(self.frame,"A"))
+            self.assertEqual(result["attempt_count"],1);sleep.assert_not_called()
+            self.control.click_positioned.assert_called_once()
+            self.control.click_positioned.side_effect=lambda guard:guard()
+            self.control.click_positioned.reset_mock()
+            with patch.object(actions.tab_retry,"same_named_target",side_effect=DesktopError("tab_retry_target_unverified")):
+                result=self.call(self.svc.issue(self.frame,"A"))
+            self.assertEqual(result["attempt_count"],1)
+            self.control.click_positioned.assert_called_once()
+
+    def test_mouse_tab_ticket_readonly_whitelist_and_session(self):
+        key=self.svc.issue(self.frame,"A")
+        self.assertTrue(self.svc.is_mouse_tab_ticket("mouse",4,key,"A"))
+        self.assertFalse(self.svc.is_mouse_tab_ticket("keyboard",4,key,"A"))
+        self.assertFalse(self.svc.is_mouse_tab_ticket("mouse",4,key,"B"))
+        self.assertFalse(self.svc.is_mouse_tab_ticket("mouse",13,key,"A"))
+        self.assertEqual(self.call(key)["state"],"tab_verified")
+        self.assertFalse(self.svc.is_mouse_tab_ticket("mouse",4,key,"A"))
+
     def test_scope_expiry_session_and_number_not_eligible(self):
         # 목적/방법: 세션이 다르거나 번호가 모호하거나 만료된 요청은 좌표 이동도 금지한다.
         key=self.svc.issue(self.frame,"A")
@@ -228,7 +297,7 @@ class ByNumberTests(unittest.TestCase):
                     ("move",(200,9)),("snapshot",(200,9)),("move",(34,110)),
                     ("snapshot",(34,110)),("click",(34,110))]
                 self.assertEqual(events,expected)
-                self.assertEqual(result,actions._result("tab_verified",attempted=True))
+                self.assertEqual(result,{**actions._result("tab_verified",attempted=True),"attempt_count":1})
 
     def _rendered_public_pair(self):
         from PIL import ImageDraw
@@ -259,7 +328,7 @@ class ByNumberTests(unittest.TestCase):
         with patch.object(actions,"park_from_rail",return_value=None),patch.object(actions.time,"sleep"), \
              patch.object(actions,"_run",return_value=b"tab_target_verified\n") as launch:
             result=self.call(self.svc.issue(self.frame,"A"))
-        self.assertEqual(result,actions._result("tab_verified",attempted=True))
+        self.assertEqual(result,{**actions._result("tab_verified",attempted=True),"attempt_count":1})
         launch.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","probe_public_tab_hit","채팅",
                                       "6,82,62,138,50019",timeout=4)
         self.control.click_positioned.assert_called_once()
@@ -291,7 +360,7 @@ class ByNumberTests(unittest.TestCase):
         with patch.object(actions,"park_from_rail",return_value=None), \
              patch.object(actions,"_run",return_value=b"tab_target_verified") as probe:
             result=self.call(self.svc.issue(self.frame,"A"))
-        self.assertEqual(result,actions._result("tab_verified",attempted=True))
+        self.assertEqual(result,{**actions._result("tab_verified",attempted=True),"attempt_count":1})
         probe.assert_called_once()
 
     def test_old_clip_and_target_settle_share_one_recovery_budget(self):
@@ -309,7 +378,7 @@ class ByNumberTests(unittest.TestCase):
                 result=self.call(self.svc.issue(self.frame,"A"))
         release.assert_called_once()
         self.assertEqual(release.call_args.args[:2],(10,(34,50)))
-        self.assertEqual(result,actions._result("blocked","pointer_owner_unverified"))
+        self.assertEqual(result,{**actions._result("blocked","pointer_owner_unverified"),"attempt_count":0})
         self.control.click_positioned.assert_not_called()
 
     def test_retry_requires_exact_row_and_idle_pointer_and_never_accepts_persistent_repaint(self):
@@ -338,7 +407,7 @@ class ByNumberTests(unittest.TestCase):
             result=self.call(self.svc.issue(self.frame,"A"))
             p.assert_called_once_with(require_idle=True)
             dispatch.assert_not_called()
-        self.assertEqual(result,actions._result("blocked","pointer_button_held"))
+        self.assertEqual(result,{**actions._result("blocked","pointer_button_held"),"attempt_count":0})
         self.control.click_positioned.assert_not_called()
 
     def test_keyboard_prekey_failure_is_logged_and_never_redirected_to_mouse(self):
@@ -365,7 +434,7 @@ class ByNumberTests(unittest.TestCase):
     def test_same_window_without_native_main_scope_is_not_reported_as_geometry_change(self):
         key=self.svc.issue(self.frame,"A")
         self.frame["name_scope"]="main_unverified"
-        self.assertEqual(self.call(key),actions._result("blocked","main_scope_unverified"))
+        self.assertEqual(self.call(key),{**actions._result("blocked","main_scope_unverified"),"attempt_count":0})
         self.move.assert_not_called()
         self.control.click_positioned.assert_not_called()
 

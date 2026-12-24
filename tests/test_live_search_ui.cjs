@@ -10,8 +10,9 @@ function setup(reply) {
   const nodes={}, get=id=>nodes[id]??=new Node(),calls=[];
   const context={document:{getElementById:get},window:new Node(),screenRefreshButton:new Node(),expireSession(){},
     crypto:{randomUUID:()=> "e1bde43a-ef95-4d26-8d80-22d8769bcc0a"},token:"viewer",
-    api:async (path,options)=>{assert.equal(path,"/v1/desktop/chat-send/live-search");
+    api:async (path,options)=>{assert.ok(["/v1/desktop/chat-send/live-search","/v1/desktop/chat-send/live-search?deferred=true"].includes(path));
       const body=JSON.parse(options.body);calls.push(body);return reply(body);}};
+  vm.runInNewContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),context);
   vm.runInNewContext(script,context);
   return {get:id=>get("live-search-"+id),calls,context};
 }
