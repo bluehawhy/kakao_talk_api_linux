@@ -158,6 +158,9 @@
       #chat-panel .chat-section .controls > button { flex:1 1 135px; min-width:0; }
       #chat-panel .chat-section .send-field input { width:100%; }
     }
+    .viewer-password-keyboard { padding:0 14px 12px; color:#cbd5e1; font-size:13px; display:flex; gap:8px 14px; flex-wrap:wrap; align-items:baseline; }
+    .viewer-password-keyboard label { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+    .viewer-password-keyboard small { color:#a8b1c7; line-height:1.5; overflow-wrap:anywhere; }
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
     @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
   </style>
@@ -172,9 +175,12 @@
       <form class="control-row" id="viewer-login-form">
         <strong class="row-title">화면연결</strong>
         <label for="vnc-password">비밀번호</label>
-        <input id="vnc-password" type="password" autocomplete="current-password" required maxlength="128" placeholder="화면연결 비밀번호">
+        <input id="vnc-password" type="password" lang="en" inputmode="text" autocapitalize="none" spellcheck="false" autocomplete="current-password" required maxlength="128" placeholder="화면연결 비밀번호" aria-describedby="viewer-password-keyboard-help">
         <button type="submit" id="viewer-login-button">연결</button>
       </form>
+      <div class="viewer-password-keyboard"><label><input id="viewer-password-english" type="checkbox" checked> 한글 자판을 영문으로 변환</label>
+        <small id="viewer-password-keyboard-help">직접 입력한 한글을 두벌식 영문 키로 바꿔요. 복사·붙여넣기와 자동완성은 그대로 유지합니다. 실제 한글 비밀번호라면 해제하세요. 한글 조합의 대·소문자를 정확히 복원할 수 없는 경우에는 영문 자판으로 입력하세요.</small>
+      </div>
     </section>
     <details class="card fold" id="chat-panel" aria-labelledby="web-chat-send-title" open>
       <summary><span id="web-chat-send-title">카카오톡 채팅</span><small>채팅창 제어 · 말풍선 읽기 · 채팅 보내기</small></summary>
@@ -562,6 +568,79 @@
     <footer>입력과 전송은 서버에서 실행됩니다. 화면 보기는 동작 검수용입니다.</footer>
   </main>
   <script>
+    // Translate only directly typed modern Korean keyboard input. The browser
+    // cannot force the OS IME into English. Passwords remain masked; pasted and
+    // password-manager values are not normalized or stored anywhere.
+    const viewerPasswordKeyboard=(()=>{
+      const initial=["r","R","s","e","E","f","a","q","Q","t","T","d","w","W","c","z","x","v","g"];
+      const medial=["k","o","i","O","j","p","u","P","h","hk","ho","hl","y","n","nj","np","nl","b","m","ml","l"];
+      const final=["","r","R","rt","s","sw","sg","e","f","fr","fa","fq","ft","fx","fv","fg","a","q","qt","t","T","d","w","c","z","x","v","g"];
+      const compat=["r","R","rt","s","sw","sg","e","E","f","fr","fa","fq","ft","fx","fv","fg","a","q","Q","qt","t","T","d","w","W","c","z","x","v","g",...medial];
+      const convert=text=>Array.from(text,ch=>{
+        const n=ch.codePointAt(0);
+        if(n>=0xAC00&&n<=0xD7A3){const k=n-0xAC00;return initial[Math.floor(k/588)]+medial[Math.floor(k%588/28)]+final[k%28];}
+        if(n>=0x1100&&n<=0x1112)return initial[n-0x1100];
+        if(n>=0x1161&&n<=0x1175)return medial[n-0x1161];
+        if(n>=0x11A8&&n<=0x11C2)return final[n-0x11A7];
+        if(n>=0x3131&&n<=0x3163)return compat[n-0x3131];
+        return ch;
+      }).join("");
+      const bind=(field,toggle)=>{
+        let before=null,composition=null,commit=null,timer=null;
+        const snap=()=>({value:field.value,start:field.selectionStart,end:field.selectionEnd});
+        const apply=(previous)=>{
+          if(!previous||!toggle.checked)return;
+          const value=field.value,old=previous.value;
+          let start=previous.start,end=previous.end;
+          // Prefer the actual caret/replacement selection when it still
+          // explains this edit; fall back to the precise changed substring.
+          if(!Number.isInteger(start)||!Number.isInteger(end)||start<0||end<start||end>old.length||
+             value.length<start+old.length-end||!value.startsWith(old.slice(0,start))||!value.endsWith(old.slice(end))){
+            start=0;while(start<old.length&&start<value.length&&old[start]===value[start])start++;
+            end=old.length;let suffix=value.length;
+            while(end>start&&suffix>start&&old[end-1]===value[suffix-1]){end--;suffix--;}
+          }
+          const stop=value.length-(old.length-end),piece=value.slice(start,stop),mapped=convert(piece);
+          if(piece===mapped)return;
+          const remap=position=>position===null?null:position<=start?position:
+            position>=stop?position+mapped.length-piece.length:start+convert(value.slice(start,position)).length;
+          const a=remap(field.selectionStart),b=remap(field.selectionEnd),direction=field.selectionDirection;
+          field.value=value.slice(0,start)+mapped+value.slice(stop);
+          if(a!==null&&b!==null)try{field.setSelectionRange(a,b,direction||"none");}catch(_){}
+        };
+        const finish=()=>{if(timer!==null){clearTimeout(timer);timer=null;}const pending=commit;commit=null;before=null;apply(pending);};
+        field.addEventListener("compositionstart",()=>{finish();composition=snap();});
+        field.addEventListener("compositionend",()=>{
+          commit=composition;composition=null;before=null;
+          // Some IMEs send final input after compositionend. Give that event a
+          // chance to commit before rewriting the completed substring.
+          if(timer!==null)clearTimeout(timer);
+          timer=setTimeout(finish,0);
+        });
+        field.addEventListener("beforeinput",event=>{
+          if(composition||event.isComposing)return;
+          if(commit&&["insertCompositionText","insertFromComposition","insertText"].includes(event.inputType))return;
+          finish();
+          before=event.inputType==="insertText"?snap():null;
+        });
+        field.addEventListener("input",event=>{
+          if(composition||event.isComposing)return;
+          if(commit){
+            if(["insertCompositionText","insertFromComposition","insertText"].includes(event.inputType)){finish();return;}
+            // A paste/autofill that replaced a pending composition is not
+            // evidence of typed text. Preserve the provided value.
+            if(timer!==null)clearTimeout(timer);timer=null;commit=before=null;return;
+          }
+          const previous=before;before=null;
+          if(event.inputType==="insertText")apply(previous);
+        });
+        toggle.addEventListener("change",()=>{if(!toggle.checked){if(timer!==null)clearTimeout(timer);timer=null;before=commit=null;}});
+        const clear=()=>{if(timer!==null)clearTimeout(timer);timer=null;before=composition=commit=null;};
+        field.addEventListener("blur",()=>{if(!composition)finish();});
+        return {passwordForSubmit:()=>{if(composition)return null;finish();return field.value;},clear};
+      };
+      return {convert,bind};
+    })();
     const apiBase = (() => {
       const production = "https://api.bluewaikiki.top/kakao_talk";
       const loopback = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -581,6 +660,8 @@
     const messageTitle = document.getElementById("message-title");
     const messageDetail = document.getElementById("message-detail");
     const passwordInput = document.getElementById("vnc-password");
+    const passwordKeyboard=viewerPasswordKeyboard.bind(passwordInput,document.getElementById("viewer-password-english"));
+    window.addEventListener("pagehide",passwordKeyboard.clear);
     const viewerLoginButton = document.getElementById("viewer-login-button");
     const installButton = document.getElementById("install-button");
     const installationStatus = document.getElementById("installation-status");
@@ -877,13 +958,16 @@
         clearSession();
         return;
       }
+      const password=passwordKeyboard.passwordForSubmit();
+      if(password===null){status("wait", "입력 조합을 완료한 뒤 연결하세요.");return;}
+      if(password.length>128){status("error", "비밀번호를 128자 이하로 입력하세요.");return;}
       viewerLoginButton.disabled = true;
       status("wait", "로그인 확인 중");
       try {
-        const response = await fetch(apiBase + "/v1/desktop/session", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({password:passwordInput.value}), cache:"no-store"});
+        const response = await fetch(apiBase + "/v1/desktop/session", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({password}), cache:"no-store"});
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.detail?.code || "로그인 실패");
-        passwordInput.value = "";
+        passwordInput.value = "";passwordKeyboard.clear();
         setSession(data.session_token, data.expires_at);
       } catch (error) { status("error", "로그인 실패"); screenMessage("로그인할 수 없습니다.", error.message); }
       finally { viewerLoginButton.disabled = false; }
