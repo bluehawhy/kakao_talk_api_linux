@@ -859,6 +859,47 @@ static std::vector<RECT> diagnostic_lists(const Client &c,IUIAutomationElementAr
     }
     return lists;
 }
+// Read-only Name scope: the element comes from ElementFromHandle(c.hwnd)
+// -> FindAll(TreeScope_Descendants), NOT a desktop/point lookup.  A Wine
+// windowless row may have no PID, HWND or usable hit-test provider.  That
+// does not make its Name unreadable.  Check the exact foreground root and
+// geometry, and reject positive evidence of a foreign HWND or offscreen /
+// password node.  Do not use this for any mouse, keyboard or input action.
+static bool scoped_diagnostic_name_member(const Client &c,IUIAutomationElement *e,const RECT &r) {
+    if(!e || !c.expected_xid || !c.guard() || IsRectEmpty(&r) ||
+       r.left<c.bounds.left || r.top<c.bounds.top ||
+       r.right>c.bounds.right || r.bottom>c.bounds.bottom ||
+       explicit_bool(e,UIA_IsOffscreenPropertyId)==1 ||
+       explicit_bool(e,UIA_IsPasswordPropertyId)==1) return false;
+    UIA_HWND native=nullptr;
+    if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native)
+        return room_owns_hwnd(c,reinterpret_cast<HWND>(native)) && c.guard();
+    // A real foreign provider PID is contradictory. Wine can instead report
+    // its UIA proxy PID (also on this root), or omit the PID altogether.
+    int pid=0,root_pid=0;
+    if(SUCCEEDED(e->get_CurrentProcessId(&pid)) && pid>0 && DWORD(pid)!=c.pid &&
+       !(SUCCEEDED(c.root->get_CurrentProcessId(&root_pid)) && root_pid>0 && root_pid==pid))
+        return false;
+    return c.guard();
+}
+
+// Independent of diagnostic_lists(), which deliberately keeps its Win32
+// point ownership and is still used by diagnostic_target (actual actions).
+static std::vector<RECT> scoped_diagnostic_name_lists(const Client &c,IUIAutomationElementArray *all) {
+    std::vector<RECT> lists;
+    const LONG width=c.bounds.right-c.bounds.left;
+    for(int i=0;i<count(all);++i) {
+        auto item=at(all,i);
+        CONTROLTYPEID type=0; RECT rect{};
+        if(item && SUCCEEDED(item->get_CurrentBoundingRectangle(&rect)) &&
+           rect.left>=c.bounds.left+chat_rail(width) && rect.top>=c.bounds.top+75 &&
+           SUCCEEDED(item->get_CurrentControlType(&type)) &&
+           (type==UIA_ListControlTypeId || type==UIA_DataGridControlTypeId) &&
+           scoped_diagnostic_name_member(c,item.get(),rect))
+            lists.push_back(rect);
+    }
+    return lists;
+}
 static bool diagnostic_list_row(const Client &c,const RECT &r,CONTROLTYPEID type,const std::vector<RECT> &lists) {
     if(type!=UIA_ListItemControlTypeId && type!=UIA_DataItemControlTypeId) return false;
     const LONG width=c.bounds.right-c.bounds.left;
@@ -1851,6 +1892,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     std::vector<RoomEditHit> room_edit_hits;
     std::vector<DiagnosticTarget> choices;
     const auto lists=signed_in?diagnostic_lists(c,controls.get()):std::vector<RECT>{};
+    const auto name_lists=signed_in?scoped_diagnostic_name_lists(c,controls.get()):std::vector<RECT>{};
+    std::vector<int> names_read_only;
     for(int i=0;i<n;i++) {
         auto e=at(controls.get(),i); RECT r{};
         if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
@@ -2068,16 +2111,38 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 }
             } else if(!signed_in) name.state="blocked_scope";
             else {
-                // Require positive element/visibility proof for list contents,
-                // not just the ownership of a point inside the main window.
                 const bool list_row=diagnostic_list_row(c,r,type,lists);
-                if(list_row || diagnostic_public_slot(x,y,w,h,width,type) ||
-                   (type==UIA_EditControlTypeId && y>=58 && y<=125)) {
+                const bool list_type=type==UIA_ListItemControlTypeId || type==UIA_DataItemControlTypeId;
+                if(list_type) {
+                    // Read from the actual root-descendant node, not an
+                    // element fetched at its screen coordinates. List geometry
+                    // only bounds the display scope; it never approves a click.
+                    const bool name_scope=diagnostic_list_row(c,r,type,name_lists) &&
+                        scoped_diagnostic_name_member(c,e.get(),r);
+                    if(name_scope) {
+                        name=diagnostic_name(e.get(),diagnostic_list_name);
+                        // Recheck the same node's role, rect and window after
+                        // provider calls. No Name leaves an inconsistent frame.
+                        RECT current{}; CONTROLTYPEID current_type=0;
+                        if(FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&r) ||
+                           FAILED(e->get_CurrentControlType(&current_type)) || current_type!=type ||
+                           !scoped_diagnostic_name_member(c,e.get(),r)) {
+                            name={"blocked_scope",nullptr,{}};
+                        } else {
+                            // Action eligibility is INDEPENDENT and retains
+                            // every original exact hit, owner and list guard.
+                            if(list_row && name.text && exact_diagnostic_hit(c,e.get(),r))
+                                action=diagnostic_target(c,e.get(),r,type,true,name.text.get());
+                            if(action==NoTarget) names_read_only.push_back(i+1);
+                        }
+                    } else name.state="blocked_scope";
+                } else if(diagnostic_public_slot(x,y,w,h,width,type) ||
+                          (type==UIA_EditControlTypeId && y>=58 && y<=125)) {
                     if(explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=1 &&
-                       (list_row?exact_diagnostic_hit(c,e.get(),r):diagnostic_public_hit(c,e.get(),r))) {
-                        if(list_row || diagnostic_public_slot(x,y,w,h,width,type))
-                            name=diagnostic_name(e.get(),list_row?diagnostic_list_name:public_main_name);
-                        action=diagnostic_target(c,e.get(),r,type,list_row,name.text.get());
+                       diagnostic_public_hit(c,e.get(),r)) {
+                        if(diagnostic_public_slot(x,y,w,h,width,type))
+                            name=diagnostic_name(e.get(),public_main_name);
+                        action=diagnostic_target(c,e.get(),r,type,false,name.text.get());
                     } else name.state="owner_unverified";
                 }
             }
@@ -2185,7 +2250,14 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             if(i) std::putchar(',');
             write_diagnostic_name(rows[i][0],names[i]);
         }
-        std::printf("],\"actionable\":[");
+        std::printf("]");
+        if(!room_names && signed_in && c.expected_xid) {
+            std::printf(",\"list_names_read_only\":[");
+            for(size_t i=0;i<names_read_only.size();++i)
+                std::printf("%s%d",i?",":"",names_read_only[i]);
+            std::putchar(']');
+        }
+        std::printf(",\"actionable\":[");
         bool comma=false;
         for(int i=0;i<emitted;++i) if(choices[i]!=NoTarget) {
             std::printf("%s{\"id\":%d,\"kind\":\"%s\"}",comma?",":"",rows[i][0],target_name(choices[i]));

@@ -364,6 +364,57 @@ class RawNameTests(unittest.TestCase):
             self.assertNotIn("action_ticket",unverified)
             self.assertNotIn("action_notes",unverified)
 
+    def bind_main_read_scope(self):
+        # This receipt models the exact ElementFromHandle-root/X11 binding;
+        # the list rows deliberately have no point hit or actionable UIA flags.
+        active=room_window_ref(hwnd=100,pid=424,rect=tuple(self.data["bounds"]))
+        self.data["context_binding"]={"scope":"main","x11_window":10,"hwnd":100,
+                                      "win32_pid":424,"foreground":True}
+        self.data["main_win32_identity"]={"active":active,"root":active,"root_owner":active,
+            "uia_root":{"role":50032,"native_window":active,"pid_state":"unavailable"}}
+        self.data["list_names_read_only"]=[3,4]
+
+    def test_scoped_read_only_names_preserve_raw_and_empty_without_action(self):
+        # 목적/방법: 정확한 현재 메인 루트의 두 목록 행의 Name(문자/빈 값)은
+        # 소유권/HitRoot 관련 플래그가 0이어도 읽기 전용. 오류 action metadata 무효화.
+        self.bind_main_read_scope()
+        self.data["actionable"]=[{"id":1,"kind":"chats_tab"},{"id":3,"kind":"list_item"}]
+        out=self.parse()
+        self.assertEqual(out["list_names_read_only"],[3,4])
+        self.assertEqual(out["names"][2]["name"],"샘플 방  🧪\n미리보기")
+        self.assertEqual(out["names"][3]["name"],"")
+        self.assertEqual(out["actionable"],[{"id":1,"kind":"chats_tab"}])
+        self.assertEqual(out["rows"][2][7:], [0,0,0,0])
+        # No foreign/same-PID-only concrete HWND contradiction may be promoted.
+        self.data["rows"][2][-1]=1|4
+        with self.assertRaisesRegex(ValueError,"read-only list Name"):
+            self.parse()
+
+    def test_scoped_read_only_metadata_requires_exact_scope_and_list_rows(self):
+        # 목적/방법: 단순 정수 ID, 비목록, 중복, scope 없음/다른 창은 원문 조회 증거가 아니다.
+        self.bind_main_read_scope()
+        self.data["list_names_read_only"]=[1]
+        with self.assertRaisesRegex(ValueError,"read-only list Name"): self.parse()
+        self.data["list_names_read_only"]=[3,3]
+        with self.assertRaisesRegex(ValueError,"read-only list Name"): self.parse()
+        self.data["list_names_read_only"]=[3]
+        self.data["context_binding"]["scope"]="room"
+        with self.assertRaisesRegex(ValueError,"window context binding"): self.parse()
+        del self.data["context_binding"]
+        del self.data["main_win32_identity"]
+        with self.assertRaisesRegex(ValueError,"read-only list Name"): self.parse()
+
+    def test_read_only_hit_uncertainty_does_not_blank_pixels_but_protected_name_does(self):
+        # 목적/방법: 실제 화면과 Name 비교 가능한 픽셀 유지, 명시 차단된 비밀/타범위는 계속 가림.
+        self.bind_main_read_scope()
+        self.data["names"][2]={"id":3,"status":"owner_unverified","source":None,"name":None}
+        self.data["names"][3]={"id":4,"status":"blocked_scope","source":None,"name":None}
+        data=self.parse()
+        data["png"]=base64.b64encode(picture("red")).decode()
+        with Image.open(BytesIO(base64.b64decode(overlay.public_name_preview(data)))) as image:
+            self.assertEqual(image.getpixel((83,115)),(255,0,0))
+            self.assertEqual(image.getpixel((83,191)),(219,228,236))
+
     def test_masked_preview_covered_and_cannot_be_an_action_target(self):
         # 목적/방법: 비공개 처리한 목록 Name의 픽셀도 가리고 허용 목록에서 빠지는지 확인.
         self.data["names"][2]["name"]="가상 샘플 방\n인증코드 545555"

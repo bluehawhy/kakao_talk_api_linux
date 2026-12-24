@@ -45,8 +45,8 @@ test("maps actual image coordinates, toggles rows and highlights without clickin
   assert.equal(f.requests[0],"/v1/desktop/chat-send/accessibility/names?image=true&scope=main");
   assert.equal(f.el("svg").attrs.viewBox,"0 0 400 640");
   assert.equal(f.el("rows").children.length,2);
-  assert.equal(f.el("rows").children[0].children[4].textContent,"“채팅” · UIA CurrentName");
-  assert.equal(f.el("rows").children[1].children[4].textContent,"“시험  <b>합성</b>” · LegacyIAccessible (MSAA)");
+  assert.equal(f.el("rows").children[0].children[4].textContent,"읽음 · “채팅” · UIA CurrentName");
+  assert.equal(f.el("rows").children[1].children[4].textContent,"읽음 · “시험  <b>합성</b>” · LegacyIAccessible (MSAA)");
   assert.equal(f.el("confirm-empty").hidden,true);
   assert.equal(f.el("open").hidden,true);
   f.el("nav").fire("click"); assert.equal(f.el("rows").children.length,1);
@@ -289,4 +289,23 @@ test("activation cannot refresh on success-looking response without valid actual
   f.session("viewer");await f.el("activate").fire("click");
   assert.equal(f.requests.length,1);
   assert.match(f.el("status").textContent,/window_activation_unverified/);
+});
+
+test("read-only list Name is shown independently of unconfirmed hit and server action candidate",async()=>{
+  const f=fixture(()=>({...example,rows:[
+    [1,12,40,30,30,50000,1,1,0,1,48],
+    [2,100,200,200,45,50007,1,0,0,0,0]],
+    names:[{id:1,status:"empty",name:"",source:"uia_current_name"},
+      {id:2,status:"read",name:"가상 이름",source:"uia_current_name"}],
+    action_ticket:"fixture_ticket_123456789",actionable:[{id:1,kind:"chats_tab"}]}));
+  f.session("viewer");await f.el("button").fire("click");
+  const [buttonRow,listRow]=f.el("rows").children;
+  assert.match(buttonRow.children[4].textContent,/읽음 · 빈 이름/);
+  assert.match(buttonRow.children[3].textContent,/서버 동작 후보/);
+  assert.match(listRow.children[4].textContent,/읽음 · “가상 이름”/);
+  assert.match(listRow.children[3].textContent,/동작 후보 아님/);
+  assert.match(listRow.children[5].textContent,/HitRoot 미확인 · HitPID 미확인/);
+  assert.match(f.el("summary").textContent,/Name 읽음 1개 · 동작 후보 1개/);
+  assert.match(f.el("preview-note").textContent,/민감하거나 보호된 부분만 가립니다/);
+  assert.equal(f.requests.length,1);
 });

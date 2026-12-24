@@ -295,7 +295,7 @@
           </div>
           <p id="uia-inspect-status" class="notice" role="status" aria-live="polite"></p>
           <p id="uia-inspect-window-context" class="ocr-summary" aria-live="polite"></p>
-          <p class="ocr-summary">원본 Name에는 개인적인 채팅방 이름과 미리보기가 포함될 수 있어요. 최신 트리의 번호를 입력하면 동작 후보인지, 확인만 가능한지 알 수 있어요.</p>
+          <p class="ocr-summary">원본 Name에는 개인적인 채팅방 이름과 미리보기가 포함될 수 있어요. Name 읽기와 클릭·입력에 필요한 위치·소유권 검증은 별개예요. 최신 트리의 번호를 입력하면 실제 동작 후보인지 확인할 수 있어요.</p>
           <p id="uia-number-eligible" class="ocr-summary">UIA 트리를 먼저 조회하세요.</p>
           <div class="controls">
             <label>동작 (키보드용) · 접근성 번호 <input id="uia-number-keyboard" type="number" min="1" max="256" step="1" inputmode="numeric" aria-describedby="uia-number-keyboard-hint" disabled></label>
@@ -487,7 +487,7 @@
       </section>
       <p class="compare-table-tip">표는 좌우로 밀어 볼 수 있어요. 번호를 누르면 위에서 위치가 강조됩니다.</p>
       <div id="uia-inspect-table-pane" role="region" aria-label="접근성 요소 표" tabindex="0"><table>
-        <thead><tr><th scope="col">번호</th><th scope="col">역할</th><th scope="col">좌표·크기 (정렬 / 창 상대 / 절대)</th><th scope="col">이름 분류·동작</th><th scope="col">Name 원문 · 출처</th><th scope="col">소유권·ID</th></tr></thead>
+        <thead><tr><th scope="col">번호</th><th scope="col">역할</th><th scope="col">좌표·크기 (정렬 / 창 상대 / 절대)</th><th scope="col">분류 · 동작 후보</th><th scope="col">Name 읽기 상태 · 원문 · 출처</th><th scope="col">동작 소유권 · ID</th></tr></thead>
         <tbody id="uia-inspect-rows"></tbody>
       </table></div>
     </dialog>
@@ -1890,6 +1890,8 @@
           if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room"].includes(data.name_scope)) {
             raw.name_scope=data.name_scope;
             raw.names=data.names.map(({id,status,source,name})=>({id,status,source,name}));
+            if(Array.isArray(data.list_names_read_only))
+              raw.list_names_read_only=data.list_names_read_only.filter(id=>Number.isInteger(id)&&data.rows.some(r=>r[0]===id&&[50007,50029].includes(r[5])));
           }
           if(!searchQuery && typeof uiaNumberActions!=="undefined")
             uiaNumberActions.accept(proofVersion,session,data);
@@ -1955,13 +1957,13 @@
       const types={50000:"버튼",50001:"달력",50002:"체크박스",50003:"콤보",50004:"입력",50005:"링크",50006:"이미지",50007:"목록 항목",50008:"목록",50009:"메뉴",50011:"메뉴 항목",50018:"탭",50019:"탭 항목",50020:"텍스트",50021:"도구 모음",50025:"사용자 정의",50026:"그룹",50029:"데이터 항목",50030:"문서",50032:"창",50033:"패널",50034:"헤더",50035:"헤더 항목"};
       const labels=["없음","채팅","검색","기타","본인 방 이름 일치","이름 시각 대조 필요"];
       const nameSources={uia_current_name:"UIA CurrentName",legacy_iaccessible:"LegacyIAccessible (MSAA)"};
-      const nameStatus={empty:"빈 이름",unavailable:"제공 안 됨 / 미지원",blocked_policy:"비공개 요소 또는 민감한 이름",
-        blocked_scope:"현재 조회 범위 밖의 이름",owner_unverified:"요소 위치·소유권 미확인"};
+      const nameStatus={empty:"읽음 · 빈 이름",unavailable:"읽기 미확인 / 공급자 미지원",not_read:"읽지 않음",blocked_policy:"읽기 제한 · 비공개 요소 또는 민감한 이름",
+        blocked_scope:"읽기 제한 · 현재 조회 범위 밖",owner_unverified:"읽기 제한 · 요소 위치·소유권 미확인"};
       const nameText=entry=>{
         if(!entry) return "원문 미조회";
         const {status,source,name}=entry;
         const origin=Object.hasOwn(nameSources,source)?" · "+nameSources[source]:"";
-        if(status==="read"&&typeof name==="string") return "“"+name+"”"+origin;
+        if(status==="read"&&typeof name==="string") return "읽음 · “"+name+"”"+origin;
         return (Object.hasOwn(nameStatus,status)?nameStatus[status]:"미확인")+origin;
       };
       const editStages={position_rejected:"입력칸 예상 위치 불일치",width_rejected:"입력칸 폭 기준 불일치",
@@ -2052,14 +2054,18 @@
           const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
           const editText=editDiagnosticText(snapshot.editDiagnostics.get(id)), hit=snapshot.hits.get(id), coords=snapshot.coordinates.get(id);
           const location="정렬: "+[x,y,w,h].join(", ")+(coords?"\n창 상대: "+coords.window_relative.join(", ")+"\n절대: "+coords.absolute.join(", "):"");
-          for(const value of [types[role]||String(role),location,nav?(labels[label]+" / "+(method||"없음")):"미검사",nameText(snapshot.names.get(id)),(flagsText||"미확인")+(editText?"\n"+editText:"")+
+          const candidate=snapshot.actionable.has(id);
+          const actionState=snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
+            snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
+          const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
+          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,nameText(snapshot.names.get(id)),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
             (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
           }
           body.append(tr);
         }
         const nameSummary=snapshot.nameScope==="signed_in_main" ?
-          " · Name 제공 "+[...snapshot.names.values()].filter(n=>n.status==="read").length+"개" :
+          " · Name 읽음 "+[...snapshot.names.values()].filter(n=>n.status==="read").length+"개 · 동작 후보 "+snapshot.actionable.size+"개 (별도 검증)" :
           snapshot.nameScope==="verified_chat_room" ? " · 현재 대화창 읽기 전용" :
           snapshot.nameScope==="main_unverified" ? " · 메인 화면 미확인으로 Name 비공개" : "";
         const edits=[...snapshot.editDiagnostics.values()];
@@ -2147,7 +2153,7 @@
             previewNote.textContent=view==="capture"?
               "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
               roomScope?"현재 검증된 대화창의 스크린샷과 좌표예요. 입력칸 내용은 가렸으며 번호를 누르면 위치만 강조됩니다.":
-              "같은 화면의 스크린샷과 좌표예요. 표에서 번호를 누르면 해당 위치가 강조됩니다.";
+              "같은 메인 창의 스크린샷과 좌표예요. 민감하거나 보호된 부분만 가립니다. 소유권이 미확인된 일반 목록의 모습은 그대로 표시될 수 있어요. 번호는 위치만 강조합니다.";
           } else {
             previewNote.textContent=data.name_scope==="main_unverified"?
               "카카오톡 메인 화면을 확인하지 못해 스크린샷과 Name 원문은 표시하지 않았어요. 아래는 위치도입니다. 따로 캡처하면 현재 화면에 보이는 정보가 포함될 수 있어요.":
@@ -2169,7 +2175,10 @@
           ].filter(Boolean).join("\n");
           const hits=new Map((identities.room_edit_hits||[]).map(h=>[h.id,h]));
           const coordinates=new Map((identities.coordinate_context?.rows||[]).map(c=>[c.id,c]));
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,editDiagnostics,hits,coordinates,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          const actionable=new Set(withNames&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
+            /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
+            data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.

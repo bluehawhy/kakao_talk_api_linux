@@ -1076,7 +1076,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
             data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,scope=scope)
             keys=("bounds","total","rows","name_scope","names")
             result={key:data[key] for key in keys}
-            for key in ("window_identity","context_binding","window_contexts","coordinate_context"):
+            for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only"):
                 if key in data:
                     result[key]=data[key]
             if scope is not None:
@@ -1123,6 +1123,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
               "invalid UIA Name evidence":"name_schema","UIA Name outside authorized scope":"name_out_of_scope",
               "invalid UIA Name state":"name_state","UIA Name scope unverified":"scope_not_verified",
               "invalid UIA action metadata":"action_metadata","invalid UIA action entry":"action_entry",
+              "invalid scoped read-only list Name":"read_only_list_scope",
               "invalid UIA room scope":"room_scope","invalid UIA room native edit probe":"room_native_edit_probe",
               "invalid UIA room Edit metadata":"room_edit_metadata",
               "unexpected private or action evidence in room":"room_private_evidence",

@@ -242,6 +242,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
     if include_names and not result_titles:
         optional.update(("names","name_scope","actionable","context_binding"))
         optional.add("companion_main" if room else "main_win32_identity")
+        if not room:
+            optional.add("list_names_read_only")
         if room:
             optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
     if result_titles and not room:
@@ -340,6 +342,14 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                 if rail_slot or header_slot or row_slot:
                     eligible.add(idx)
         _parse_names(data["names"],ids,eligible,list_rows=list_rows,redact_unknown=scope=="signed_in_main")
+        read_only=data.get("list_names_read_only",[])
+        if "list_names_read_only" in data and (
+                scope!="signed_in_main" or "context_binding" not in data or
+                not isinstance(read_only,list) or any(type(i) is not int or i not in list_rows for i in read_only)
+                or len(set(read_only))!=len(read_only) or
+                any(row[0] in read_only and row[10]&1 and row[10]&6!=6 for row in rows)):
+            raise ValueError("invalid scoped read-only list Name")
+        read_only=set(read_only)
         if scope=="main_unverified" and any(e["status"]!="blocked_scope" for e in data["names"]):
             raise ValueError("UIA Name scope unverified")
         action_rows=data.get("actionable",[])
@@ -360,7 +370,9 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
             name=evidence[idx]
             if name["status"]=="blocked_policy" and (kind!="search_edit" or name["source"] is not None):
                 continue  # A masked Name never grants a labelled action.
-            if kind=="list_item" and name["status"]!="read":
+            if kind=="list_item" and (name["status"]!="read" or idx in read_only):
+                # A Name read from the verified window subtree without the
+                # independent point/ownership proof is not an action capability.
                 continue
             if kind=="search_edit":
                 valid=role==50004 and x>=rail and 58<=y<=125 and 12<=h<=48 and w>=min(width//8,120)
@@ -479,6 +491,8 @@ def align_snapshot(data, geometry):
         result["names"]=[name for name in result["names"] if name["id"] in retained]
     if "actionable" in result:
         result["actionable"]=[item for item in result["actionable"] if item["id"] in retained]
+    if "list_names_read_only" in result:
+        result["list_names_read_only"]=[i for i in result["list_names_read_only"] if i in retained]
     if "name_evidence" in result:
         result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
     if "result_title_evidence" in result:
@@ -854,8 +868,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
 
 
 def public_name_preview(data):
-    """Do not undo hidden Name evidence by showing the same row in the image."""
-    masked={n["id"] for n in data["names"] if n["status"] in {"blocked_policy","owner_unverified"}}
+    """Keep protected/out-of-scope pixels masked; action hit uncertainty alone is not privacy redaction."""
+    masked={n["id"] for n in data["names"] if n["status"] in {"blocked_policy","blocked_scope"}}
     boxes=[r[1:5] for r in data["rows"] if r[0] in masked and r[5] in {50007,50029}]
     if not boxes:
         return data["png"]
