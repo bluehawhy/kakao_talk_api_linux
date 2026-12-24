@@ -326,6 +326,18 @@
             <button id="uia-hybrid-draft" type="button" disabled>본인 방 메시지 입력 검증</button>
             <button id="uia-hybrid-send" type="button" disabled>본인 방 메시지 전송 검증</button>
           </div>
+          <fieldset class="controls" aria-label="Wine 입력 비교 진단">
+            <legend>Wine 입력 비교 · 메모장 / 카카오톡 검색칸</legend>
+            <label>테스트 <select id="input-compare-case" disabled>
+              <option value="keys">abc · 개별 키</option>
+              <option value="paste_ascii">xyz · 클립보드</option>
+              <option value="paste_korean">ㅁㅅㅋㅋ · 클립보드</option>
+            </select></label>
+            <button id="input-compare-run" type="button" disabled>입력 비교 실행</button>
+            <p class="ocr-summary">카카오톡 채팅 탭의 검색칸을 열고 클릭한 상태에서 실행하세요. 기존 검색어가 바뀔 수 있어요. 임시 메모장과 검색칸을 각각 확인합니다. 실행 중 화면을 조작하지 마세요. 대화창 열기·메시지 전송은 하지 않아요.</p>
+            <p id="input-compare-status" role="status" aria-live="polite" class="ocr-summary"></p>
+            <pre id="input-compare-result" class="ocr-full-text" hidden></pre>
+          </fieldset>
           <template id="legacy-live-search-template">
           <fieldset class="controls" aria-label="채팅 검색 단계별 검수">
             <legend>채팅 검색 검수 · 방은 열지 않습니다</legend>
@@ -1374,6 +1386,44 @@
       chat.addEventListener("click",()=>run("chat_tab"));
       search.addEventListener("click",()=>run("search_button"));
       query.addEventListener("click",()=>run("query_self"));
+      sync();
+    })();
+  </script>
+  <script>
+    (() => {
+      const choice=document.getElementById("input-compare-case");
+      const runButton=document.getElementById("input-compare-run");
+      const status=document.getElementById("input-compare-status");
+      const output=document.getElementById("input-compare-result");
+      let busy=false, generation=0;
+      const sync=()=>{choice.disabled=runButton.disabled=!token||busy;};
+      const reset=()=>{
+        generation++;busy=false;status.textContent="";output.hidden=true;output.textContent="";sync();
+      };
+      for(const event of ["kakao-chat-session","pagehide"])
+        window.addEventListener(event,reset);
+      runButton.addEventListener("click",async()=>{
+        if(!token||busy||!["keys","paste_ascii","paste_korean"].includes(choice.value))return;
+        const session=token,id=++generation;
+        busy=true;sync();output.textContent="";output.hidden=true;
+        status.textContent="같은 Wine에서 실제 입력을 비교하고 있어요…";
+        const current=()=>generation===id&&session===token;
+        try{
+          const result=await tabJob("/v1/desktop/chat-send/accessibility/input-compare",{case:choice.value},
+            current,()=>{if(current())status.textContent="입력 및 실제 포커스/값 확인 중…";});
+          if(!current())return;
+          if(result.state!=="input_comparison_observed")throw new Error("input_compare_unconfirmed");
+          status.textContent="서버 관찰 완료 · 값 1=일치, 0=불일치, -1=미제공. 키 전달만으로 입력 성공 처리하지 않아요.";
+          output.textContent=JSON.stringify(result,null,2);output.hidden=false;
+        }catch(error){
+          if(!current())return;
+          const code=error.code||"input_compare_unconfirmed";
+          status.textContent=code==="search_focus_unverified"?
+            "활성 채팅 검색창을 클릭한 다음 다시 실행하세요. 입력은 시도하지 않았어요.":
+            "비교 결과를 확인하지 못했어요 ("+code+"). 자동 재시도하지 않습니다.";
+          if(/expired|session/i.test(code)) expireSession();
+        }finally{if(current()){busy=false;sync();}}
+      });
       sync();
     })();
   </script>

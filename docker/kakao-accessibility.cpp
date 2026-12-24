@@ -3809,7 +3809,9 @@ static int read_search_value(const Client &c,const wchar_t *query,const wchar_t 
 
 // Fixed diagnostics visible even if a Wine clipboard call never returns.
 // Never print clipboard bytes, query text, a HWND, or a provider value.
+static bool search_clip_quiet=false;
 static void search_clip_step(const char *stage) {
+    if(search_clip_quiet) return;
     std::printf("search_clip_step %s\n",stage);
     std::fflush(stdout);
 }
@@ -4630,8 +4632,310 @@ static int read_visible_bubbles(const Client &c,const wchar_t *encoded) {
     return c.guard()?0:32;
 }
 
+// A deliberately narrow comparison of the same keyboard transport in the
+// Kakao search Edit and a new, untitled Wine Notepad. No provider text, UIA
+// labels, native handles, clipboard contents or process names are returned.
+struct CompareRead {
+    bool foreground=false,win32_focus=false,uia_focus=false,standard_edit=false;
+    int uia_role=0,value=-1,name=-1,text=-1,win32=-1;
+};
+struct CompareInput {
+    CompareRead before{},after{};
+    bool select_sent=false,input_sent=false,clipboard_prepared=false,clipboard_exact=false,
+         clipboard_after_select=false,attempted=false;
+};
+static void emit_compare_read(const CompareRead &r) {
+    const auto b=[](bool x){return x?"true":"false";};
+    std::printf("{\"foreground\":%s,\"win32_focus\":%s,\"uia_focus\":%s,\"uia_role\":%d,"
+                "\"standard_edit\":%s,\"value\":%d,\"name\":%d,\"text\":%d,\"win32\":%d}",
+        b(r.foreground),b(r.win32_focus),b(r.uia_focus),r.uia_role,b(r.standard_edit),
+        r.value,r.name,r.text,r.win32);
+}
+static void emit_compare_input(const CompareInput &d) {
+    const auto b=[](bool x){return x?"true":"false";};
+    std::printf("{\"before\":"); emit_compare_read(d.before);
+    std::printf(",\"after\":"); emit_compare_read(d.after);
+    std::printf(",\"select_sent\":%s,\"input_sent\":%s,\"clipboard_prepared\":%s,"
+                "\"clipboard_exact\":%s,\"clipboard_after_select\":%s,\"attempted\":%s}",
+                b(d.select_sent),b(d.input_sent),b(d.clipboard_prepared),b(d.clipboard_exact),
+                b(d.clipboard_after_select),b(d.attempted));
+}
+static bool compare_standard_edit(HWND root,HWND focus,const RECT &expected) {
+    wchar_t klass[24]{}; RECT rect{};
+    const LONG_PTR style=GetWindowLongPtrW(focus,GWL_STYLE);
+    return root!=focus && IsWindowUnicode(focus) && GetClassNameW(focus,klass,ARRAYSIZE(klass)) &&
+        !_wcsicmp(klass,L"Edit") && (style&WS_CHILD) && !(style&(WS_DISABLED|ES_PASSWORD|ES_READONLY)) &&
+        native_composer_control_safe(focus) && GetWindowRect(focus,&rect) && EqualRect(&rect,&expected);
+}
+
+static int compare_native_edit(HWND focus,const wchar_t *query) {
+    wchar_t text[128]{}; DWORD_PTR length=0,copied=0;
+    const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+    int result=-1;
+    if(SendMessageTimeoutW(focus,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+       length<ARRAYSIZE(text) &&
+       SendMessageTimeoutW(focus,WM_GETTEXT,ARRAYSIZE(text),reinterpret_cast<LPARAM>(text),flags,150,&copied) &&
+       copied==length && copied==wcslen(text)) result=!wcscmp(text,query);
+    SecureZeroMemory(text,sizeof(text));
+    return result;
+}
+
+static Ptr<IUIAutomationElement> compare_search_edit(const Client &c,HWND focus,const RECT &rect) {
+    if(!win32_owned_search_hit(c,focus,rect)) return {};
+    auto tree=all_controls(c);
+    Ptr<IUIAutomationElement> found;
+    for(int i=0;i<count(tree.get());++i) {
+        auto item=at(tree.get(),i);
+        RECT bounds{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&bounds)) || !EqualRect(&bounds,&rect)) continue;
+        if(found) return {};
+        found=std::move(item);
+    }
+    if(!found || composer_hit(c,found.get(),rect) || !writable_composer(found.get()) ||
+        explicit_bool(found.get(),UIA_IsPasswordPropertyId)!=0 ||
+        explicit_bool(found.get(),UIA_IsEnabledPropertyId)!=1) return {};
+    UIA_HWND handle=nullptr;
+    if(SUCCEEDED(found->get_CurrentNativeWindowHandle(&handle)) && handle) {
+        HWND target=reinterpret_cast<HWND>(handle);
+        if(!room_owns_hwnd(c,target) || (target!=focus && !IsChild(target,focus))) return {};
+    }
+    return found;
+}
+
+template<class Guard,class GetEdit>
+static CompareRead observe_compare(IUIAutomation *uia,HWND root,HWND focus,const RECT &r,
+                                   const wchar_t *query,Guard guard,GetEdit get_edit) {
+    CompareRead out{};
+    out.foreground=GetForegroundWindow()==root;
+    if(!out.foreground || !guard()) return out;
+    out.win32_focus=true;
+    auto edit=get_edit();
+    // Only UIA properties of the exact verified target, never a tree or the
+    // focused pane's Name (the focused pane can wrap an entire chat list).
+    IUIAutomationElement *raw=nullptr;
+    if(SUCCEEDED(uia->GetFocusedElement(&raw)) && raw) {
+        Ptr<IUIAutomationElement> active(raw);
+        CONTROLTYPEID role=0;
+        if(SUCCEEDED(active->get_CurrentControlType(&role)) && role>0 && role<=60000)
+            out.uia_role=role;
+        BOOL equal=FALSE;
+        if(edit && SUCCEEDED(uia->CompareElements(edit.get(),active.get(),&equal)) && equal)
+            out.uia_focus=focus_is(active.get());
+    }
+    if(edit && guard()) {
+        auto v=pattern<IUIAutomationValuePattern>(edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+        BSTR b=nullptr;
+        if(v && SUCCEEDED(v->get_CurrentValue(&b)) && b) out.value=same(b,query);
+        if(b) SysFreeString(b);
+        b=nullptr;
+        if(SUCCEEDED(edit->get_CurrentName(&b)) && b) out.name=same(b,query);
+        if(b) SysFreeString(b);
+        auto t=pattern<IUIAutomationTextPattern>(edit.get(),UIA_TextPatternId,IID_IUIAutomationTextPattern);
+        IUIAutomationTextRange *range_raw=nullptr;
+        if(t && SUCCEEDED(t->get_DocumentRange(&range_raw)) && range_raw) {
+            Ptr<IUIAutomationTextRange> range(range_raw); b=nullptr;
+            if(SUCCEEDED(range->GetText(64,&b)) && b) out.text=same(b,query);
+            if(b) SysFreeString(b);
+        }
+    }
+    out.standard_edit=guard() && compare_standard_edit(root,focus,r);
+    if(out.standard_edit) out.win32=compare_native_edit(focus,query);
+    if(!guard()) return CompareRead{};
+    return out;
+}
+
+template<class Guard>
+static bool compare_key_chord(WORD key,Guard guard) {
+    if(!guard() || !physical_modifiers_idle()) return false;
+    INPUT keys[]={search_key(VK_CONTROL),search_key(key),search_key(key,0,KEYEVENTF_KEYUP),
+                  search_key(VK_CONTROL,0,KEYEVENTF_KEYUP)};
+    const UINT n=SendInput(ARRAYSIZE(keys),keys,sizeof(INPUT));
+    if(n && n!=ARRAYSIZE(keys)) {
+        // Release only key state this bounded chord might have introduced.
+        const INPUT release[]={search_key(key,0,KEYEVENTF_KEYUP),search_key(VK_CONTROL,0,KEYEVENTF_KEYUP)};
+        INPUT up[2]={release[0],release[1]};
+        SendInput(ARRAYSIZE(up),up,sizeof(INPUT));
+    }
+    return n==ARRAYSIZE(keys);
+}
+template<class Guard>
+static void compare_transport(CompareInput &out,const wchar_t *query,bool keys,Guard guard) {
+    if(!guard() || !physical_modifiers_idle()) return;
+    if(keys) {
+        out.attempted=true;
+        out.select_sent=compare_key_chord('A',guard);
+        if(!out.select_sent) return;
+        Sleep(60);
+        for(const WORD key:{WORD('A'),WORD('B'),WORD('C')}) {
+            if(!guard() || !physical_modifiers_idle()) return;
+            INPUT letters[]={search_key(key),search_key(key,0,KEYEVENTF_KEYUP)};
+            const UINT n=SendInput(ARRAYSIZE(letters),letters,sizeof(INPUT));
+            if(n!=ARRAYSIZE(letters)) {
+                if(n==1) SendInput(1,&letters[1],sizeof(INPUT));
+                return;
+            }
+            Sleep(40);
+        }
+        out.input_sent=true;
+        Sleep(500);
+        return;
+    }
+    // Exactly one lease and one key chord. No provider calls while the
+    // Wine clipboard is ours, no retry when the delivery is uncertain.
+    SearchClipboard clipboard;
+    out.clipboard_prepared=clipboard.publish(query);
+    if(!out.clipboard_prepared) return;
+    out.clipboard_exact=clipboard.exact(query);
+    if(!out.clipboard_exact || !clipboard.owns() || !guard()) return;
+    out.attempted=true;
+    out.select_sent=compare_key_chord('A',guard);
+    if(!out.select_sent) return;
+    Sleep(60);
+    out.clipboard_after_select=clipboard.exact(query);
+    if(!out.clipboard_after_select || !clipboard.owns() || !guard()) return;
+    out.input_sent=compare_key_chord('V',guard);
+    Sleep(500);
+}
+
+static bool compare_notepad_root(HWND hwnd,DWORD expected_pid) {
+    DWORD pid=0; wchar_t cls[80]{};
+    return hwnd && GetAncestor(hwnd,GA_ROOT)==hwnd &&
+        GetWindowThreadProcessId(hwnd,&pid) && pid==expected_pid &&
+        GetClassNameW(hwnd,cls,ARRAYSIZE(cls)) && !_wcsicmp(cls,L"Notepad");
+}
+
+static HWND compare_notepad_focus(HWND root,DWORD expected_pid,RECT &r) {
+    DWORD pid=0,edit_pid=0;
+    GUITHREADINFO info{}; info.cbSize=sizeof(info);
+    const DWORD thread=GetWindowThreadProcessId(root,&pid);
+    if(!thread || pid!=expected_pid || GetForegroundWindow()!=root ||
+        !compare_notepad_root(root,pid) || !GetGUIThreadInfo(thread,&info) ||
+        info.hwndActive!=root || !info.hwndFocus || GetAncestor(info.hwndFocus,GA_ROOT)!=root ||
+        !GetWindowThreadProcessId(info.hwndFocus,&edit_pid) || edit_pid!=pid ||
+        !GetWindowRect(info.hwndFocus,&r) ||
+        !compare_standard_edit(root,info.hwndFocus,r)) return nullptr;
+    return info.hwndFocus;
+}
+
+// A private kill-on-close job is established before a fresh Notepad starts.
+// No file or path can be supplied, no reuse of an existing process/window;
+// cleanup uses only this process handle, even on a helper timeout.
+static void compare_notepad(const Client &c,const wchar_t *query,bool keys,
+                            CompareInput &out,bool &cleanup,bool &restored) {
+    if(!c.guard()) return;
+    wchar_t file[MAX_PATH]{};
+    UINT length=GetSystemDirectoryW(file,ARRAYSIZE(file));
+    const wchar_t suffix[]=L"\\notepad.exe";
+    if(!length || length+ARRAYSIZE(suffix)>ARRAYSIZE(file)) return;
+    wcscat(file,suffix);
+    wchar_t command[MAX_PATH+3]{};
+    swprintf(command,ARRAYSIZE(command),L"\"%ls\"",file);
+    HANDLE job=CreateJobObjectW(nullptr,nullptr);
+    if(!job) return;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit{};
+    limit.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limit,sizeof(limit))) {
+        CloseHandle(job); return;
+    }
+    STARTUPINFOW start{}; start.cb=sizeof(start);
+    PROCESS_INFORMATION pi{};
+    if(!c.guard() || !CreateProcessW(file,command,nullptr,nullptr,FALSE,CREATE_SUSPENDED,
+                                     nullptr,nullptr,&start,&pi)) {CloseHandle(job); return;}
+    if(!AssignProcessToJobObject(job,pi.hProcess) || ResumeThread(pi.hThread)==DWORD(-1)) {
+        TerminateProcess(pi.hProcess,0);
+        cleanup=WaitForSingleObject(pi.hProcess,1500)==WAIT_OBJECT_0;
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(job);
+        restored=c.guard(); return;
+    }
+    CloseHandle(pi.hThread);
+    HWND root=nullptr,focus=nullptr; RECT rect{};
+    for(int i=0;i<40;++i) {
+        HWND current=GetForegroundWindow();
+        if(current && current!=c.hwnd && !compare_notepad_root(current,pi.dwProcessId)) break;
+        if(compare_notepad_root(current,pi.dwProcessId)) {
+            root=current;
+            focus=compare_notepad_focus(root,pi.dwProcessId,rect);
+            if(focus) break;
+        }
+        if(WaitForSingleObject(pi.hProcess,0)!=WAIT_TIMEOUT) break;
+        Sleep(100);
+    }
+    if(focus && compare_native_edit(focus,L"")==1) {
+        auto guard=[&] {
+            RECT latest{};
+            return WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT &&
+                compare_notepad_focus(root,pi.dwProcessId,latest)==focus && EqualRect(&latest,&rect);
+        };
+        auto edit=[&]() -> Ptr<IUIAutomationElement> {
+            IUIAutomationElement *raw=nullptr;
+            if(!guard() || FAILED(c.uia->ElementFromHandle(focus,&raw)) || !raw) return {};
+            Ptr<IUIAutomationElement> target(raw);
+            // The native Edit is authoritative for Notepad dispatch. UIA
+            // only contributes comparable readback from the exact child.
+            CONTROLTYPEID role=0; RECT b{};
+            if(FAILED(target->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+                FAILED(target->get_CurrentBoundingRectangle(&b)) || !EqualRect(&b,&rect) ||
+                explicit_bool(target.get(),UIA_IsPasswordPropertyId)==1) return {};
+            return target;
+        };
+        out.before=observe_compare(c.uia.get(),root,focus,rect,query,guard,edit);
+        if(out.before.win32_focus && out.before.standard_edit) compare_transport(out,query,keys,guard);
+        out.after=observe_compare(c.uia.get(),root,focus,rect,query,guard,edit);
+    }
+    // Do not steal an unrelated application's foreground. Restoration is
+    // permitted only while the new Notepad is still the active application.
+    if(root && GetForegroundWindow()==root && compare_notepad_root(root,pi.dwProcessId)) {
+        DWORD original_pid=0; RECT original{};
+        if(owner(c.hwnd,original_pid,c.title) && original_pid==c.pid && c.bound() &&
+            GetWindowRect(c.hwnd,&original) && EqualRect(&original,&c.bounds)) SetForegroundWindow(c.hwnd);
+    }
+    // This exact, newly created process was launched without a document and
+    // never receives file/open/save commands.
+    if(WaitForSingleObject(pi.hProcess,0)==WAIT_TIMEOUT) TerminateProcess(pi.hProcess,0);
+    cleanup=WaitForSingleObject(pi.hProcess,1500)==WAIT_OBJECT_0;
+    CloseHandle(pi.hProcess); CloseHandle(job);
+    for(int i=0;i<10 && !c.guard();++i) Sleep(100);
+    restored=c.guard();
+}
+
+static int diagnose_input_compare(const Client &c,const wchar_t *case_name,const wchar_t *encoded) {
+    const bool keys=!wcscmp(case_name,L"keys");
+    const wchar_t *query=keys?L"abc":!wcscmp(case_name,L"paste_ascii")?L"xyz":
+                   !wcscmp(case_name,L"paste_korean")?L"ㅁㅅㅋㅋ":nullptr;
+    RECT rect{}; wchar_t extra=0;
+    if(!query || !c.expected_xid || !c.guard() || !encoded || wcslen(encoded)>63 ||
+        swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4)
+        return 91;
+    const LONG width=c.bounds.right-c.bounds.left,y=rect.top-c.bounds.top;
+    if(rect.left<c.bounds.left+chat_rail(width) || rect.right>c.bounds.right || rect.bottom>c.bounds.bottom ||
+       y<58 || y>125 || rect.bottom-rect.top<12 || rect.bottom-rect.top>48 ||
+       rect.right-rect.left<(width/8<120?width/8:120)) return 91;
+    // The only foreground accepted initially is the exact verified Kakao
+    // main HWND and its one focused editable search field.
+    HWND focus=composer_gui_focus(c);
+    auto guard=[&]{return win32_owned_search_hit(c,focus,rect);};
+    auto edit=[&]{return compare_search_edit(c,focus,rect);};
+    if(!guard() || !edit()) return 92;
+    CompareInput kakao{},notepad{}; bool cleanup=false,restored=false;
+    kakao.before=observe_compare(c.uia.get(),c.hwnd,focus,rect,query,guard,edit);
+    if(kakao.before.win32_focus && guard() && edit()) {
+        compare_transport(kakao,query,keys,guard);
+        kakao.after=observe_compare(c.uia.get(),c.hwnd,focus,rect,query,guard,edit);
+    }
+    if(c.guard()) compare_notepad(c,query,keys,notepad,cleanup,restored);
+    std::printf("{\"kakao\":"); emit_compare_input(kakao);
+    std::printf(",\"notepad\":"); emit_compare_input(notepad);
+    std::printf(",\"restored\":%s,\"cleanup\":%s}\n",restored?"true":"false",cleanup?"true":"false");
+    return 0;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
+    if(!wcscmp(mode,L"diagnose_input_compare")) {
+        search_clip_quiet=true;
+        return diagnose_input_compare(c,name,expected_text);
+    }
     if(!wcscmp(mode,L"probe")) return probe(c);
     if(!wcscmp(mode,L"observe_chat_tab_state")) return observe_chat_tab_state(c);
     if(!wcscmp(mode,L"observe_friends_tab_state")) return observe_chat_tab_state(c,true);
@@ -4903,6 +5207,8 @@ int wmain(int argc,wchar_t **argv) {
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
+    const bool input_compare=!wcscmp(mode,L"diagnose_input_compare");
+    if(input_compare && wcscmp(argv[2],L"keys") && wcscmp(argv[2],L"paste_ascii") && wcscmp(argv[2],L"paste_korean")) return 30;
     const bool public_tab_probe=!wcscmp(mode,L"probe_public_tab_hit");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
@@ -4916,7 +5222,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
-    const bool accepts_extra=diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=input_compare||diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -4925,7 +5231,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=input_compare || visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
     if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
@@ -4939,7 +5245,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
        ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
-    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
@@ -4947,7 +5253,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       (room_bubbles_mode && !c.expected_xid) ||
+       ((room_bubbles_mode || input_compare) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

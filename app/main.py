@@ -58,6 +58,7 @@ from app.desktop.window_switch import WindowSwitch, WindowSwitchError
 from app.handler.hybrid_review import HybridReview
 from app.handler.open_review import OpenReview
 from app.handler.live_search_check import LiveSearchCheck, LiveSearchError
+from app.handler.input_compare import CompareCase, compare_inputs
 from app.handler.hybrid_room import candidate_result_rows
 from app.runtime.settings import InvalidSettings, load_settings, update_desktop
 from app.desktop.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
@@ -1351,6 +1352,41 @@ def run_uia_diagnostic_input(body:UiaDiagnosticInputRequest,authorization:str|No
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,ValueError,OSError):
         return JSONResponse({"detail":{"code":"accessibility_input_unavailable"}},status_code=409,headers=NO_STORE)
+
+
+class InputCompareRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    case:CompareCase
+
+
+@app.post("/v1/desktop/chat-send/accessibility/input-compare")
+def run_input_compare(body:InputCompareRequest,authorization:str|None=Header(default=None),deferred:bool=False):
+    """Diagnostic only: one fixed synthetic input in search and temporary Notepad."""
+    # Require the bounded async job: native UIA/Notepad startup may exceed the
+    # public gateway's 30s timeout. The browser submits one POST; only polls.
+    authorize_viewer_session(authorization)
+    if not deferred:
+        return JSONResponse({"detail":{"code":"input_compare_requires_job"}},status_code=422,headers=NO_STORE)
+    return _defer_tab(authorization,True,lambda guard:_run_input_compare(body,authorization,guard))
+
+
+def _run_input_compare(body,authorization,guard):
+    def authorize():
+        guard()
+        authorize_viewer_session(authorization)
+        guard()
+    authorize()
+    try:
+        result=compare_inputs(body.case,authorize,invalidate=_uia_diagnostics.invalidate_all)
+    except (DesktopError,OSError,ValueError) as exc:
+        code=str(exc) if str(exc) in {"search_focus_unverified","navigation_window_changed",
+                                     "search_field_ambiguous","chat_view_unverified",
+                                     "input_compare_receipt_invalid"} else "input_compare_unconfirmed"
+        # No raw provider output, query or command arguments in diagnostics.
+        print("KAKAO_INPUT_COMPARE",body.case,"rejected",code,flush=True)
+        return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
+    print("KAKAO_INPUT_COMPARE",result,flush=True)
+    return JSONResponse(result,headers=NO_STORE)
 
 
 @app.get("/v1/desktop/screenshot")
