@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from app.uia import search_clipboard
 from app.handler import live_search_check as checks
 from app import main
 from app.handler.closed_room_target import Shell
@@ -1683,15 +1684,15 @@ class LiveSearchTests(TestCase):
         self.native_paste.side_effect=lambda *args,**kw:checks.LiveSearchCheck._native_clipboard(
             self.worker,*args,**kw)
         req=uuid4()
-        proc=checks.subprocess.CompletedProcess([],0,stdout=b"search_clipboard attempted unknown")
-        with patch.object(checks.subprocess,"run",return_value=proc) as command:
+        proc=search_clipboard.subprocess.CompletedProcess([],0,stdout=b"search_clipboard attempted unknown")
+        with patch.object(search_clipboard.subprocess,"run",return_value=proc) as command:
             r=self.query(tab,req,frames=[self.empty]*3)
         self.assertEqual(r.json()["detail"]["code"],"native_search_clipboard_unconfirmed")
         self.assertTrue(r.json()["detail"]["action_attempted"])
         command.assert_called_once_with(
             ["wine","/opt/kakao/kakao-accessibility.exe","staged_search_clipboard","합성검색","122,83,286,102"],
-            stdin=checks.subprocess.DEVNULL,stdout=checks.subprocess.PIPE,
-            stderr=checks.subprocess.DEVNULL,timeout=13.0,check=False,env=ANY)
+            stdin=search_clipboard.subprocess.DEVNULL,stdout=search_clipboard.subprocess.PIPE,
+            stderr=search_clipboard.subprocess.DEVNULL,timeout=13.0,check=False,env=ANY)
         self.assertEqual(command.call_args.kwargs["env"]["KAKAO_EXPECTED_XID"],str(SHELL.id))
         self.assertEqual(self.query(tab,req,frames=[]).json()["detail"]["code"],"search_request_already_used")
         self.desktop.press.assert_not_called()
@@ -1704,8 +1705,8 @@ class LiveSearchTests(TestCase):
             self.worker,*args,**kw)
         raw=(b"search_clip_step publish_open\nsearch_clip_step guard_select_uia_geometry\n"
              b"some-private-data\nsearch_clip_step wrong-tag\nsearch_clip_step guard_select_enabled")
-        exp=checks.subprocess.TimeoutExpired("hidden-command-arg",13,output=raw)
-        with patch.object(checks.subprocess,"run",side_effect=exp) as command:
+        exp=search_clipboard.subprocess.TimeoutExpired("hidden-command-arg",13,output=raw)
+        with patch.object(search_clipboard.subprocess,"run",side_effect=exp) as command:
             r=self.query(tab,frames=[self.empty]*3)
         detail=r.json()["detail"]
         self.assertEqual(detail["code"],"native_search_clipboard_unconfirmed")
@@ -1724,9 +1725,9 @@ class LiveSearchTests(TestCase):
             self.worker,*args,**kw)
         raw=(b"search_clip_step publish_unicode\nsearch_clipboard attempted paste_sent\n"
              b"search_clip_step cleanup_empty\nsearch_clip_step lease_released\n")
-        proc=checks.subprocess.CompletedProcess([],0,stdout=raw)
+        proc=search_clipboard.subprocess.CompletedProcess([],0,stdout=raw)
         unpainted=frame(field=[*EDIT[:-1],48],caret=True)
-        with (patch.object(checks.subprocess,"run",return_value=proc),
+        with (patch.object(search_clipboard.subprocess,"run",return_value=proc),
               patch.object(checks,"_POST_WRITE_REPAINT_START_CUTOFF",0)):
             r=self.query(tab,frames=[self.empty]*3+[unpainted,unpainted])
         self.assertEqual(r.json()["detail"]["code"],"search_input_not_rendered")
@@ -1744,8 +1745,8 @@ class LiveSearchTests(TestCase):
                     b"search_clip_step lease_released\nsearch_clipboard attempted paste_sent\n"):
             with self.subTest(raw=raw):
                 req=uuid4()
-                proc=checks.subprocess.CompletedProcess([],0,stdout=raw)
-                with patch.object(checks.subprocess,"run",return_value=proc) as command:
+                proc=search_clipboard.subprocess.CompletedProcess([],0,stdout=raw)
+                with patch.object(search_clipboard.subprocess,"run",return_value=proc) as command:
                     r=self.query(tab,req,frames=[self.empty]*3)
                 detail=r.json()["detail"]
                 self.assertEqual(detail["code"],"native_search_clipboard_unconfirmed")

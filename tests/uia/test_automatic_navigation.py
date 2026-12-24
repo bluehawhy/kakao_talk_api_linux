@@ -4,7 +4,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
-from app.desktop.desktop_control import DesktopError
+from app.desktop.desktop_control import DesktopCommandError, DesktopError
 from app.handler.closed_room_target import Shell
 from app.uia.automatic_navigation import ActiveMain
 
@@ -205,11 +205,116 @@ class AutomaticNavigationTests(unittest.TestCase):
         room._native_read_search_value.assert_called_once()
         room._native_replace_search.assert_not_called()
 
+    def test_release_tab_motion_from_elsewhere_then_hit_then_one_click(self):
+        # Wine requires GetCursorPos()==target center, including on first click.
+        cursor=[(190,300)]
+        events=[]
+        def mousemove(*args,**kwargs):
+            self.assertEqual(("xdotool","mousemove","34","110"),args)
+            cursor[0]=(34,110)
+            events.append("move")
+        def hit(kind,rect,role,guard,*,expected_xid):
+            self.assertEqual(("chats_tab",(6,82,62,138),50019,123),(kind,rect,role,expected_xid))
+            if cursor[0]!=(34,110):
+                raise DesktopError("tab_target_unverified")
+            events.append("hit")
+        def dispatch(*,guard):
+            guard()
+            events.append("click")
+        self.control.click_positioned.side_effect=dispatch
+        with patch("app.uia.automatic_navigation._run",side_effect=mousemove), \
+             patch("app.uia.automatic_navigation._pointer_path",side_effect=lambda **k:(cursor[0],(1,123))), \
+             patch("app.uia.accessibility_actions.Diagnostics._native_tab_hit",side_effect=hit), \
+             patch.object(self.active,"view",return_value="friends"):
+            self.active.click_tab("chats",{"bounds":self.geo},self.frame(1)["rows"][1])
+        self.assertEqual(["move","hit","click"],events)
+        self.assertTrue(self.active.action_attempted)
+
+    def test_unverified_x11_owner_or_native_hit_never_dispatches(self):
+        for path in [(1,9),(1,123)]:
+            with self.subTest(path=path), \
+                 patch("app.uia.automatic_navigation._pointer_path",return_value=((34,110),path)), \
+                 patch("app.uia.automatic_navigation.ClipRecovery"), \
+                 patch("app.uia.accessibility_actions.Diagnostics._native_tab_hit",side_effect=DesktopError("tab_target_unverified")) as hit, \
+                 patch.object(self.active,"view",return_value="friends"):
+                self.control.click_positioned.side_effect=lambda *,guard:guard()
+                with self.assertRaisesRegex(DesktopError,"tab_target_unverified|navigation_pointer_unverified"):
+                    self.active.click_tab("chats",{"bounds":self.geo},self.frame(1)["rows"][1])
+                self.assertEqual(path==(1,123),hit.called)
+                self.assertFalse(self.active.action_attempted)
+
+    def test_rail_only_capture_and_independent_readback(self):
+        friends=self.frame(1)
+        # observe_main_panel returns no legacy nav flag, label or ownership bits.
+        for row in friends["rows"]: row[6:]=[0]*5
+        friends["rows"][1][5]=50000
+        with self.probe(friends,self.frame(2)) as query, \
+             patch.object(self.active,"click_tab") as click, patch("app.uia.automatic_navigation.time.sleep"):
+            self.assertEqual(1,self.active.ensure_tab("chats"))
+        self.assertEqual(["observe_main_panel","observe_main_panel"],[c.args[2] for c in query.call_args_list])
+        self.assertEqual((4,50000),(click.call_args.args[2][0],click.call_args.args[2][5]))
+
+    def test_already_active_panel_skips_full_tree_hits_and_moves(self):
+        with self.probe(self.frame(2)) as query,patch.object(self.active,"click_tab") as click:
+            self.assertEqual(0,self.active.ensure_tab("chats"))
+        self.assertEqual(1,query.call_count)
+        click.assert_not_called()
+
+    def test_native_probe_error_does_not_leak_native_args_or_hide_stage(self):
+        for outcome,reason in [(DesktopCommandError("private",kind="exit",returncode=32),"navigation_native_probe_failed"),(b"not a json frame","navigation_native_frame_invalid")]:
+            method=({"side_effect":outcome} if isinstance(outcome,Exception) else {"return_value":outcome})
+            with patch("app.uia.automatic_navigation._run",**method),patch("builtins.print") as logged:
+                with self.assertRaisesRegex(DesktopError,reason):
+                    self.active.view()
+                self.assertIn("observe_main_panel",logged.call_args.args)
+                self.assertNotIn("private",str(logged.call_args))
+
+    def test_staged_writer_uncertain_never_attempts_another_transport(self):
+        room=Mock()
+        row=[3,122,83,164,19,50004,0,1,0,0,48]
+        with patch("app.uia.automatic_navigation.paste_search_once") as paste:
+            for result in (True,False,None):
+                room._native_replace_search.return_value=result
+                self.assertIs(result,self.active.write_search_once(room,{"bounds":self.geo},row,"검수"))
+            self.assertTrue(room._native_replace_search.call_args.kwargs["staged"])
+            paste.assert_not_called()
+
+    def test_only_verified_no_write_uses_the_same_current_edit_once(self):
+        data={"bounds":[440,80,400,640]}
+        row=[3,122,83,164,19,50004,0,1,0,0,48]
+        room=Mock()
+        def no_native(*args,prekey_refusal,**kwargs):
+            prekey_refusal("value_pattern_native_edit_class_unverified")
+        room._native_replace_search.side_effect=no_native
+        with patch.object(self.active,"focused_search",return_value=(data,row)) as recheck, \
+             patch("app.uia.automatic_navigation.paste_search_once",return_value=("attempted","paste_sent")) as paste:
+            self.assertIs(False,self.active.write_search_once(room,data,row,"검수"))
+            recheck.assert_called_once_with("검수")
+            paste.assert_called_once_with(123,"562,163,726,182","검수",timeout=9)
+        with patch.object(self.active,"focused_search",return_value=(data,[3,123,*row[2:]])), \
+             patch("app.uia.automatic_navigation.paste_search_once") as paste:
+            with self.assertRaisesRegex(DesktopError,"search_field_changed"):
+                self.active.write_search_once(room,data,row,"검수")
+            paste.assert_not_called()
+
+    def test_explicit_prekey_refusal_or_changed_transport_is_not_a_retry(self):
+        room=Mock()
+        row=[3,122,83,164,19,50004,0,1,0,0,48]
+        data={"bounds":self.geo}
+        for reason,expected in [("distinct_edit",None),("value_pattern_unsupported",None),
+                                ("value_pattern_native_edit_owner_unverified",None),("value_pattern_already_exact",True)]:
+            def prekey(*args,prekey_refusal,**kwargs):
+                prekey_refusal(reason)
+            room._native_replace_search.side_effect=prekey
+            with patch("app.uia.automatic_navigation.paste_search_once") as paste:
+                self.assertIs(expected,self.active.write_search_once(room,data,row,"검수"))
+                paste.assert_not_called()
+
     def test_tab_retry_only_observed_opposite(self):
         frame={"_native_view":"friends"}
         row=[4,6,82,56,56,50019,0,1,1,0,48]
-        with patch.object(self.active,"view",side_effect=["friends","friends","friends","chats"]), \
-             patch.object(self.active,"snapshot",return_value=frame), \
+        with patch.object(self.active,"view",side_effect=["friends","chats"]), \
+             patch.object(self.active,"_frame",return_value=frame), \
              patch.object(self.active,"tab_row",return_value=row), \
              patch.object(self.active,"click_tab") as click, \
              patch("app.uia.automatic_navigation.time.sleep"), \

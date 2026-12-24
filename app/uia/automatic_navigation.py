@@ -4,14 +4,14 @@ from __future__ import annotations
 import time
 
 from app.desktop import window_maximize
-from app.desktop.desktop_control import DesktopError, _run
+from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run
 from app.handler.auto_self_room import _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.handler.closed_room_target import NativeSearch, shell_identity
 from app.uia import tab_retry
 from app.uia.accessibility_overlay import align_snapshot, parse
 from app.uia.ownership_probe import ClipRecovery
+from app.uia.search_clipboard import SearchClipboardError, paste_search_once
 
-_PUBLIC = {"friends": 3, "chats": 1}
 _GOOD = {"uia_value", "msaa_value", "win32_value"}
 
 
@@ -72,9 +72,18 @@ class ActiveMain:
     def _frame(self, mode, argument, *, names=False):
         """Read one tree rooted at the active Kakao HWND, without OCR."""
         self.guard()
-        raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,argument,
-                 timeout=8,expected_xid=self.shell.id)
-        data=parse(raw,include_names=names,include_panel=True)
+        try:
+            raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,argument,
+                     timeout=8,expected_xid=self.shell.id)
+        except DesktopCommandError as exc:
+            # Keep the public mode and exit status, never the argument or output.
+            print("KAKAO_UIA_PANEL_FAILURE",mode,exc.kind,"exit",exc.returncode,flush=True)
+            raise DesktopError("navigation_native_probe_failed") from exc
+        try:
+            data=parse(raw,include_names=names,include_panel=True)
+        except ValueError as exc:
+            print("KAKAO_UIA_PANEL_FAILURE",mode,"invalid_schema",flush=True)
+            raise DesktopError("navigation_native_frame_invalid") from exc
         panel=data.pop("panel")
         if panel["xid"]!=self.shell.id:
             raise DesktopError("navigation_window_changed")
@@ -154,9 +163,11 @@ class ActiveMain:
 
     def tab_row(self, target, data):
         from app.uia import accessibility_navigation as nav
-        width, height, rail, _, _ = nav._layout(data)
-        rows=[r for r in data["rows"] if r[7] and r[5]==50019 and r[8]==_PUBLIC[target]
-              and r[1]<rail and 0<=r[2]<150 and r[3]<=width/3
+        _, _, rail, _, _ = nav._layout(data)
+        # The narrow public projection carries actual Name classes plus roles
+        # and rectangles, not legacy "navigation candidate"/generic label bits.
+        rows=[r for r in data["rows"] if r[5] in (50000,50019)
+              and r[1]<rail and 0<=r[2]<150 and 10<=r[3]<=68 and 10<=r[4]<=72
               and data["_public_rail"].get(r[0])==target]
         if len(rows)>1:
             raise DesktopError("navigation_target_ambiguous")
@@ -177,14 +188,21 @@ class ActiveMain:
             self.guard()
             Diagnostics._native_tab_hit(tab_retry.KINDS[target], rect, row[5], self.guard,
                                         expected_xid=self.shell.id)
-        prove()
-        reason = settle_pointer(point, self.shell.id, move=_run, observe=idle)
+        # Win32's public-tab hit proof requires the pointer already AT its
+        # center. Asking for that proof before mousemove rejects every normal
+        # request starting elsewhere. This move never presses a mouse button.
+        def move(*args, **kwargs):
+            self.guard()
+            idle()
+            _run(*args,**kwargs)
+        self.guard()
+        reason = settle_pointer(point, self.shell.id, move=move, observe=idle)
         if reason == "owner":
             ClipRecovery().attempt(self.shell.id, point, self.guard)
+        if confirm_pointer(point, self.shell.id, observe=idle) is not None:
+            raise DesktopError("navigation_pointer_unverified")
         def dispatch():
-            prove()
-            if confirm_pointer(point, self.shell.id, observe=idle) is not None:
-                raise DesktopError("navigation_pointer_unverified")
+            self.guard()
             if self.view() != tab_retry.OPPOSITE[target]:
                 raise DesktopError("tab_native_state_changed")
             prove()
@@ -197,20 +215,23 @@ class ActiveMain:
     def ensure_tab(self, target):
         attempts = 0
         while True:
-            state = self.read(self.view)
-            if state == target:
-                return attempts
-            if state != tab_retry.OPPOSITE[target]:
-                raise DesktopError("tab_native_state_unverified")
             def select():
-                data = self.snapshot()
-                if data["_native_view"] is None:
+                # Verify the active pane and resolve the public rail target
+                # from ONE cheap same-HWND snapshot, not an all-control scan
+                # with edit values and pattern/hit queries for unrelated rows.
+                data=self._frame("observe_main_panel","가")
+                state=data["_native_view"]
+                if state is None:
                     return None
-                if data["_native_view"] != tab_retry.OPPOSITE[target]:
+                if state==target:
+                    return data,None
+                if state!=tab_retry.OPPOSITE[target]:
                     raise DesktopError("tab_native_state_changed")
-                row = self.tab_row(target,data)
+                row=self.tab_row(target,data)
                 return (data,row) if row is not None else None
-            data,row = self.read(select)
+            data,row=self.read(select)
+            if row is None:
+                return attempts
             self.click_tab(target,data,row)
             attempts += 1
             returned = time.monotonic()
@@ -276,6 +297,10 @@ class ActiveMain:
                 return None
             data,row=observed
             result=self._value(room,data,row,name)
+            # Compare only; never put a query or provider text in the logs.
+            print("KAKAO_SEARCH_VERIFY",result if result in _GOOD|{"mismatch","blocked","unavailable"} else "unknown",
+                  "field_value","present" if row[10]&1024 else "empty" if row[10]&512 else "unavailable",
+                  flush=True)
             if result in _GOOD:
                 return data
             if result != "unavailable":
@@ -303,6 +328,45 @@ class ActiveMain:
             raise DesktopError("search_focus_unverified")
         return data,caret
 
+    def write_search_once(self,room,data,row,name):
+        """Choose a writer before any text is sent; never repeat a dubious write."""
+        reasons=[]
+        receipt=room._native_replace_search(self.shell,data,row,name,self.authorize,
+                                            staged=True,prekey_refusal=reasons.append)
+        if receipt is not None:
+            # False is an attempted but unconfirmed write, never fallback.
+            return receipt
+        if reasons==["value_pattern_already_exact"]:
+            self.query_input_attempted=False
+            return True
+        if reasons!=["value_pattern_native_edit_class_unverified"]:
+            return None
+        # This is the sole pre-key receipt explicitly allowing the existing
+        # Wine-native Ctrl+V transport. A different HWND or field stops here.
+        fresh,edit=self.focused_search(name)
+        if fresh["bounds"]!=data["bounds"] or edit[1:6]!=row[1:6]:
+            raise DesktopError("search_field_changed")
+        if edit[10]&16384 and edit[10]&1024:
+            self.query_input_attempted=False
+            return True
+        x,y,_,_=fresh["bounds"]
+        l,t,w,h=edit[1:5]
+        rect=",".join(map(str,(x+l,y+t,x+l+w,y+t+h)))
+        self.guard()
+        try:
+            phase,reason=paste_search_once(self.shell.id,rect,name,timeout=9)
+        except SearchClipboardError as exc:
+            print("KAKAO_SEARCH_TRANSPORT","clipboard","uncertain",
+                  getattr(exc,"clipboard_progress","unavailable"),flush=True)
+            raise DesktopError("search_text_unverified") from exc
+        print("KAKAO_SEARCH_TRANSPORT","clipboard",phase,reason,flush=True)
+        self.guard()
+        if phase=="prekey":
+            return None
+        if (phase,reason)!=("attempted","paste_sent"):
+            raise DesktopError("search_text_unverified")
+        return False  # Native key delivery isn't the field's content.
+
     def focused_query(self,room,name):
         """One explicitly focused edit write; never activate/refocus/resize."""
         data,row=self.focused_search(name)
@@ -314,7 +378,7 @@ class ActiveMain:
         expected=tuple(row[1:6])
         self.action_attempted=True
         self.query_input_attempted=True
-        receipt=room._native_replace_search(self.shell,data,row,name,self.authorize)
+        receipt=self.write_search_once(room,data,row,name)
         if receipt is None:
             self.action_attempted=False
             self.query_input_attempted=False
@@ -323,7 +387,7 @@ class ActiveMain:
         data,confirmed=self.focused_search(name)
         if tuple(confirmed[1:6])!=expected or self._value(room,data,confirmed,name) not in _GOOD:
             raise DesktopError("search_text_unverified")
-        return True
+        return self.query_input_attempted
 
     def query(self,room,name,*,empty_only=False):
         from app.uia import accessibility_navigation as nav
@@ -372,7 +436,7 @@ class ActiveMain:
         # writes once. Never issue another input on an uncertain result.
         self.action_attempted=True
         self.query_input_attempted=True
-        receipt=room._native_replace_search(self.shell,data,caret,name,self.authorize)
+        receipt=self.write_search_once(room,data,caret,name)
         if receipt is None:
             self.query_input_attempted=False
             raise DesktopError("search_text_unverified")

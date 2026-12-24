@@ -2153,7 +2153,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         bool self_candidate=false, self_badge=false, structural_self=false, full_name=false;
         int direct_shape=0, legacy_shape=0, exact_children=-1;
         bool direct_badge=false, legacy_badge=false, title_child_exact=false;
-        if(self_name && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
+        // Panel query checks the Edit only; room titles are read separately
+        // by inspect_names_panel. Do not call MSAA/FindAll for every preview.
+        if(self_name && !panel && !room && (type==UIA_ListItemControlTypeId||type==UIA_DataItemControlTypeId) &&
            x>=chat_rail(width) && y>=110 && w>=width/3 && h<=110) {
             if(title_key) structural_self=true;
             else {
