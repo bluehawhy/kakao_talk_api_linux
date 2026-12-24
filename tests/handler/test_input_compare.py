@@ -66,7 +66,7 @@ class CompareTests(unittest.TestCase):
                                             return_value=json.dumps(receipt()).encode()))
 
     def test_fixed_all_cases_single_helper_bound_to_main_and_exact_search(self):
-        for case,name in [("keys","abc"),("paste_ascii","xyz"),("paste_korean","ㅁㅅㅋㅋ")]:
+        for case,name in [("keys","abc"),("keys_korean","ㅁㅅㅋㅋ"),("paste_ascii","xyz"),("paste_korean","ㅁㅅㅋㅋ")]:
             self.native.reset_mock();self.active.reset_mock();self.invalidate.reset_mock()
             result=compare_inputs(case,self.authorize,invalidate=self.invalidate)
             self.active.focused_search.assert_called_once_with(name)
@@ -117,17 +117,20 @@ class CompareRouteTests(unittest.TestCase):
             compare.assert_not_called()
 
     def test_poll_receives_same_observation_and_never_dispatches_again(self):
-        result={"state":"input_comparison_observed","case":"keys",**receipt()}
-        with patch.object(main,"compare_inputs",return_value=result) as compare:
-            start=self.client.post(PATH+"?deferred=true",headers=A,json={"case":"keys"})
-            self.assertEqual(start.status_code,202);url="/v1/desktop/chat-send/tab-job/"+start.json()["job_id"]
-            self.assertEqual(self.client.get(url,headers=B).status_code,404)
-            for _ in range(50):
-                r=self.client.get(url,headers=A)
-                if r.status_code!=202:break
-                time.sleep(.02)
-            self.assertEqual(r.status_code,200)
-            self.assertEqual(r.json(),result)
-            self.assertEqual(r.headers["cache-control"],"no-store")
-            self.assertEqual(self.client.get(url,headers=A).json(),result)
-            compare.assert_called_once()
+        for case in ["keys","keys_korean","paste_ascii","paste_korean"]:
+            with self.subTest(case=case):
+                result={"state":"input_comparison_observed","case":case,**receipt()}
+                with patch.object(main,"compare_inputs",return_value=result) as compare:
+                    start=self.client.post(PATH+"?deferred=true",headers=A,json={"case":case})
+                    self.assertEqual(start.status_code,202);url="/v1/desktop/chat-send/tab-job/"+start.json()["job_id"]
+                    self.assertEqual(self.client.get(url,headers=B).status_code,404)
+                    for _ in range(50):
+                        r=self.client.get(url,headers=A)
+                        if r.status_code!=202:break
+                        time.sleep(.02)
+                    self.assertEqual(r.status_code,200)
+                    self.assertEqual(r.json(),result)
+                    self.assertEqual(r.headers["cache-control"],"no-store")
+                    self.assertEqual(self.client.get(url,headers=A).json(),result)
+                    compare.assert_called_once()
+                    self.assertEqual(compare.call_args.args[0],case)

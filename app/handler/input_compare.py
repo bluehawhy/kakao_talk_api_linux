@@ -14,8 +14,8 @@ from app.desktop.desktop_control import DesktopControl, DesktopError, _run, desk
 from app.handler.auto_self_room import _main_shell
 from app.uia.automatic_navigation import ActiveMain
 
-CompareCase = Literal["keys", "paste_ascii", "paste_korean"]
-_CASES = {"keys": "abc", "paste_ascii": "xyz", "paste_korean": "ㅁㅅㅋㅋ"}
+CompareCase = Literal["keys", "keys_korean", "paste_ascii", "paste_korean"]
+_CASES = {"keys": "abc", "keys_korean": "ㅁㅅㅋㅋ", "paste_ascii": "xyz", "paste_korean": "ㅁㅅㅋㅋ"}
 _OBSERVATION_BOOL = frozenset({"foreground", "win32_focus", "uia_focus", "standard_edit"})
 _OBSERVATION_VALUE = frozenset({"value", "name", "text", "win32"})
 _ATTEMPT_BOOL = frozenset({"select_sent", "input_sent", "clipboard_prepared",

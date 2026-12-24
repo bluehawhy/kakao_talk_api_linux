@@ -4759,17 +4759,28 @@ static bool compare_key_chord(WORD key,Guard guard) {
     }
     return n==ARRAYSIZE(keys);
 }
+enum class CompareTransport { AsciiKeys, UnicodeKeys, Clipboard };
+
 template<class Guard>
-static void compare_transport(CompareInput &out,const wchar_t *query,bool keys,Guard guard) {
+static void compare_transport(CompareInput &out,const wchar_t *query,CompareTransport transport,Guard guard) {
     if(!guard() || !physical_modifiers_idle()) return;
-    if(keys) {
+    if(transport!=CompareTransport::Clipboard) {
         out.attempted=true;
         out.select_sent=compare_key_chord('A',guard);
         if(!out.select_sent) return;
         Sleep(60);
-        for(const WORD key:{WORD('A'),WORD('B'),WORD('C')}) {
+        // AsciiKeys uses the physical virtual-key sequence (A/B/C).
+        // UnicodeKeys sends each fixed Hangul compatibility jamo as a
+        // Unicode key down/up. It does not change the keyboard layout,
+        // IME state, use the clipboard or fall back to any other method.
+        for(const wchar_t *p=query;*p;++p) {
             if(!guard() || !physical_modifiers_idle()) return;
-            INPUT letters[]={search_key(key),search_key(key,0,KEYEVENTF_KEYUP)};
+            const bool unicode=transport==CompareTransport::UnicodeKeys;
+            if(!unicode && (*p<L'a' || *p>L'c')) return;
+            const WORD key=unicode?0:WORD(L'A'+(*p-L'a'));
+            const WORD scan=unicode?WORD(*p):0;
+            const DWORD flags=unicode?KEYEVENTF_UNICODE:0;
+            INPUT letters[]={search_key(key,scan,flags),search_key(key,scan,flags|KEYEVENTF_KEYUP)};
             const UINT n=SendInput(ARRAYSIZE(letters),letters,sizeof(INPUT));
             if(n!=ARRAYSIZE(letters)) {
                 if(n==1) SendInput(1,&letters[1],sizeof(INPUT));
@@ -4821,7 +4832,7 @@ static HWND compare_notepad_focus(HWND root,DWORD expected_pid,RECT &r) {
 // A private kill-on-close job is established before a fresh Notepad starts.
 // No file or path can be supplied, no reuse of an existing process/window;
 // cleanup uses only this process handle, even on a helper timeout.
-static void compare_notepad(const Client &c,const wchar_t *query,bool keys,
+static void compare_notepad(const Client &c,const wchar_t *query,CompareTransport transport,
                             CompareInput &out,bool &cleanup,bool &restored) {
     if(!c.guard()) return;
     wchar_t file[MAX_PATH]{};
@@ -4880,7 +4891,7 @@ static void compare_notepad(const Client &c,const wchar_t *query,bool keys,
             return target;
         };
         out.before=observe_compare(c.uia.get(),root,focus,rect,query,guard,edit);
-        if(out.before.win32_focus && out.before.standard_edit) compare_transport(out,query,keys,guard);
+        if(out.before.win32_focus && out.before.standard_edit) compare_transport(out,query,transport,guard);
         out.after=observe_compare(c.uia.get(),root,focus,rect,query,guard,edit);
     }
     // Do not steal an unrelated application's foreground. Restoration is
@@ -4900,9 +4911,12 @@ static void compare_notepad(const Client &c,const wchar_t *query,bool keys,
 }
 
 static int diagnose_input_compare(const Client &c,const wchar_t *case_name,const wchar_t *encoded) {
-    const bool keys=!wcscmp(case_name,L"keys");
-    const wchar_t *query=keys?L"abc":!wcscmp(case_name,L"paste_ascii")?L"xyz":
-                   !wcscmp(case_name,L"paste_korean")?L"ㅁㅅㅋㅋ":nullptr;
+    const bool ascii_keys=!wcscmp(case_name,L"keys");
+    const bool unicode_keys=!wcscmp(case_name,L"keys_korean");
+    const auto transport=ascii_keys?CompareTransport::AsciiKeys:
+                         unicode_keys?CompareTransport::UnicodeKeys:CompareTransport::Clipboard;
+    const wchar_t *query=ascii_keys?L"abc":!wcscmp(case_name,L"paste_ascii")?L"xyz":
+                   (unicode_keys || !wcscmp(case_name,L"paste_korean"))?L"ㅁㅅㅋㅋ":nullptr;
     RECT rect{}; wchar_t extra=0;
     if(!query || !c.expected_xid || !c.guard() || !encoded || wcslen(encoded)>63 ||
         swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4)
@@ -4920,10 +4934,10 @@ static int diagnose_input_compare(const Client &c,const wchar_t *case_name,const
     CompareInput kakao{},notepad{}; bool cleanup=false,restored=false;
     kakao.before=observe_compare(c.uia.get(),c.hwnd,focus,rect,query,guard,edit);
     if(kakao.before.win32_focus && guard() && edit()) {
-        compare_transport(kakao,query,keys,guard);
+        compare_transport(kakao,query,transport,guard);
         kakao.after=observe_compare(c.uia.get(),c.hwnd,focus,rect,query,guard,edit);
     }
-    if(c.guard()) compare_notepad(c,query,keys,notepad,cleanup,restored);
+    if(c.guard()) compare_notepad(c,query,transport,notepad,cleanup,restored);
     std::printf("{\"kakao\":"); emit_compare_input(kakao);
     std::printf(",\"notepad\":"); emit_compare_input(notepad);
     std::printf(",\"restored\":%s,\"cleanup\":%s}\n",restored?"true":"false",cleanup?"true":"false");
@@ -5208,7 +5222,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
     const bool input_compare=!wcscmp(mode,L"diagnose_input_compare");
-    if(input_compare && wcscmp(argv[2],L"keys") && wcscmp(argv[2],L"paste_ascii") && wcscmp(argv[2],L"paste_korean")) return 30;
+    if(input_compare && wcscmp(argv[2],L"keys") && wcscmp(argv[2],L"keys_korean") &&
+       wcscmp(argv[2],L"paste_ascii") && wcscmp(argv[2],L"paste_korean")) return 30;
     const bool public_tab_probe=!wcscmp(mode,L"probe_public_tab_hit");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");

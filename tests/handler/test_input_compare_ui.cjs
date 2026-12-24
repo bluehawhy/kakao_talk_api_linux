@@ -17,14 +17,14 @@ function fixture(handler){
   vm.runInContext(script,world);
   return {world,el,requests,session:t=>{world.token=t;world.window.fire("kakao-chat-session");}};
 }
-test("three fixed synthetic cases only, authenticated control and bounded polling",async()=>{
+test("four fixed synthetic cases only, authenticated control and bounded polling",async()=>{
   const id="a".repeat(32);
   const f=fixture(p=>p.endsWith("?deferred=true")?{job_state:"running",job_id:id}:
     {state:"input_comparison_observed",kakao:{after:{value:0}},notepad:{after:{value:1}}});
   const choice=f.el("input-compare-case"),button=f.el("input-compare-run");
   assert.equal(button.disabled,true);await button.fire("click");assert.equal(f.requests.length,0);
   f.session("owner");assert.equal(button.disabled,false);
-  for(const c of ["keys","paste_ascii","paste_korean"]){
+  for(const c of ["keys","keys_korean","paste_ascii","paste_korean"]){
     const n=f.requests.length;choice.value=c;await button.fire("click");
     assert.deepEqual(JSON.parse(f.requests[n].o.body),{case:c});
     assert.equal(f.requests[n].p,path+"?deferred=true");

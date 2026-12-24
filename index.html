@@ -330,6 +330,7 @@
             <legend>Wine 입력 비교 · 메모장 / 카카오톡 검색칸</legend>
             <label>테스트 <select id="input-compare-case" disabled>
               <option value="keys">abc · 개별 키</option>
+              <option value="keys_korean">ㅁㅅㅋㅋ · 한글 Unicode 직접 키 (IME 변경 없음)</option>
               <option value="paste_ascii">xyz · 클립보드</option>
               <option value="paste_korean">ㅁㅅㅋㅋ · 클립보드</option>
             </select></label>
@@ -1403,7 +1404,7 @@
       for(const event of ["kakao-chat-session","pagehide"])
         window.addEventListener(event,reset);
       runButton.addEventListener("click",async()=>{
-        if(!token||busy||!["keys","paste_ascii","paste_korean"].includes(choice.value))return;
+        if(!token||busy||!["keys","keys_korean","paste_ascii","paste_korean"].includes(choice.value))return;
         const session=token,id=++generation;
         busy=true;sync();output.textContent="";output.hidden=true;
         status.textContent="같은 Wine에서 실제 입력을 비교하고 있어요…";
