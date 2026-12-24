@@ -1414,6 +1414,74 @@ static TitleRead checked_search_title(String text,const RECT &rect) {
     return {title_available,std::move(text),rect};
 }
 
+// Anonymous title evidence from a genuine Text descendant of one
+// current scoped ListItem. Geometry is title-zone evidence only; do not
+// guess a title by splitting the containing ListItem Name or use a hit.
+static bool scoped_title_zone(const RECT &row,const RECT &rect) {
+    const LONG width=row.right-row.left,height=row.bottom-row.top;
+    return rect.left>=row.left+(width/5<45?width/5:45) &&
+           rect.right<=row.right-(width/6<55?width/6:55) &&
+           rect.top>=row.top && rect.bottom<=row.top+height/2 &&
+           rect.right-rect.left>=3 && rect.right-rect.left<=430 &&
+           rect.bottom-rect.top>=6 && rect.bottom-rect.top<=32;
+}
+
+static bool title_badge_or_partial(BSTR value) {
+    if(!value || !SysStringLen(value) || SysStringLen(value)!=wcslen(value)) return true;
+    if(same(value,L"나") || same(value,L"나와의 채팅")) return true;
+    const size_t n=wcslen(value);
+    if(value[n-1]==L'…' || (n>=3 && !wcscmp(value+n-3,L"..."))) return true;
+    bool numeric=true;
+    for(const wchar_t *p=value;*p;++p)
+        if(!((*p>=L'0' && *p<=L'9') || *p==L'+' || *p==L' ' ||
+             *p==L':' || *p==L'.' || *p==L',' || *p==L'(' || *p==L')' ||
+             *p==L'명' || *p==L'개')) { numeric=false; break; }
+    return numeric;
+}
+
+static bool valid_search_query(const wchar_t *query);
+
+static int scoped_title_label(const Client &c,IUIAutomationElement *row,const RECT &rect,
+                              IUIAutomationCondition *condition,const wchar_t *expected) {
+    if(!condition || !row || !expected || !*expected ||
+       !scoped_diagnostic_name_member(c,row,rect)) return 0;
+    IUIAutomationElementArray *raw=nullptr;
+    const HRESULT status=row->FindAll(TreeScope_Descendants,condition,&raw);
+    Ptr<IUIAutomationElementArray> items(raw);
+    if(FAILED(status) || !items) return 0;
+    const int n=count(items.get());
+    if(n<0) return 0;
+    if(n>24) return 3;
+    Ptr<IUIAutomationElement> chosen;
+    RECT actual{};
+    for(int i=0;i<n;++i) {
+        auto node=at(items.get(),i); RECT r{}; CONTROLTYPEID role=0;
+        // Incomplete traversal is not proof of a unique title.
+        if(!node || FAILED(node->get_CurrentControlType(&role)) ||
+           role!=UIA_TextControlTypeId || FAILED(node->get_CurrentBoundingRectangle(&r))) return 0;
+        if(!scoped_title_zone(rect,r)) continue;
+        if(!scoped_diagnostic_name_member(c,node.get(),r)) return 3;
+        if(chosen) return 3;
+        chosen=std::move(node); actual=r;
+    }
+    if(!chosen) return 0;
+    BSTR raw_text=nullptr;
+    const HRESULT read=chosen->get_CurrentName(&raw_text);
+    String text(raw_text);
+    if(FAILED(read) || title_badge_or_partial(text.get()) || !valid_search_query(text.get()) ||
+       iswspace(text.get()[0]) || iswspace(text.get()[SysStringLen(text.get())-1])) return 0;
+    RECT row_after{},child_after{};
+    CONTROLTYPEID row_role=0,child_role=0;
+    if(FAILED(row->get_CurrentControlType(&row_role)) ||
+       (row_role!=UIA_ListItemControlTypeId && row_role!=UIA_DataItemControlTypeId) ||
+       FAILED(row->get_CurrentBoundingRectangle(&row_after)) || !EqualRect(&row_after,&rect) ||
+       FAILED(chosen->get_CurrentControlType(&child_role)) || child_role!=UIA_TextControlTypeId ||
+       FAILED(chosen->get_CurrentBoundingRectangle(&child_after)) || !EqualRect(&child_after,&actual) ||
+       !scoped_diagnostic_name_member(c,row,rect) ||
+       !scoped_diagnostic_name_member(c,chosen.get(),actual)) return 3;
+    return same(text.get(),expected)?1:2;
+}
+
 static TitleRead search_title_uia(const Client &c,IUIAutomationElement *row,const RECT &rect,
                                   IUIAutomationCondition *condition) {
     if(!row || !condition || !c.guard()) return {};
@@ -2190,7 +2258,8 @@ struct RoomBubbleDiagnostics {
 
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
-                   bool include_names=false,bool include_bubbles=false,bool panel=false,bool panel_only=false) {
+                   bool include_names=false,bool include_bubbles=false,bool panel=false,bool panel_only=false,
+                   const wchar_t *requested_title=nullptr) {
     if(panel && (room || !c.expected_xid || !c.guard())) return 32;
     auto controls=all_controls(c);
     const auto title_proof=title_key?result_title_search_scope(c,controls.get()):ResultTitleScope{};
@@ -2233,6 +2302,17 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         if(matched) name_lists.push_back(list);
     }
     std::vector<int> names_read_only;
+    std::vector<std::pair<int,int>> title_labels;
+    bool title_labels_overflow=false;
+    Ptr<IUIAutomationCondition> title_condition;
+    if(requested_title && include_names && panel && semantic_scope.verified() && semantic_scope.kind==2) {
+        VARIANT role; VariantInit(&role); V_VT(&role)=VT_I4; V_I4(&role)=UIA_TextControlTypeId;
+        IUIAutomationCondition *raw=nullptr;
+        if(SUCCEEDED(c.uia->CreatePropertyCondition(UIA_ControlTypePropertyId,role,&raw)))
+            title_condition.reset(raw);
+        else if(raw) raw->Release();
+        VariantClear(&role);
+    }
     // One foreground ElementFromHandle tree. Only fixed public header labels
     // and list node IDs are projected; no row text, pixels or selection state.
     std::vector<std::pair<int,int>> panel_nodes;
@@ -2480,6 +2560,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                         scoped_diagnostic_name_member(c,e.get(),r);
                     if(name_scope) {
                         ++scoped_rows;
+                        if(requested_title && semantic_scope.verified() && semantic_scope.kind==2) {
+                            if(title_labels.size()<12)
+                                title_labels.emplace_back(i+1,scoped_title_label(c,e.get(),r,title_condition.get(),requested_title));
+                            else title_labels_overflow=true;
+                        }
                         name=diagnostic_name(e.get(),diagnostic_list_name);
                         // Recheck the same node's role, rect and window after
                         // provider calls. No Name leaves an inconsistent frame.
@@ -2488,6 +2573,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                            FAILED(e->get_CurrentControlType(&current_type)) || current_type!=type ||
                            !scoped_diagnostic_name_member(c,e.get(),r)) {
                             name={"blocked_scope",nullptr,{}};
+                            if(!title_labels.empty() && title_labels.back().first==i+1)
+                                title_labels.back().second=0;
                         } else {
                             // Action eligibility is INDEPENDENT and retains
                             // every original exact hit, owner and list guard.
@@ -2648,6 +2735,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             std::printf("%s{\"id\":%d,\"kind\":\"%s\"}",comma?",":"",rows[i][0],target_name(choices[i]));
             comma=true;
         }
+        std::putchar(']');
+    }
+    if(requested_title && semantic_scope.verified() && semantic_scope.kind==2) {
+        std::printf(",\"title_labels\":[");
+        if(title_labels_overflow) title_labels.clear();
+        for(size_t i=0;i<title_labels.size();++i)
+            std::printf("%s[%d,%d]",i?",":"",title_labels[i].first,title_labels[i].second);
         std::putchar(']');
     }
     if(title_key) {
@@ -3559,15 +3653,72 @@ static int live_main_control(const Client &c,const wchar_t *encoded,bool chat_ta
         };
         return click_room_native_point(c,point,ready);
     }
-    if(int reason=composer_hit(c,edit.get(),rect)) return reason;
-    if(!exact_search_focus(c,composer_gui_focus(c),rect)) {
-        if(int rc=focus_composer_at_hit(c,edit.get(),rect)) return rc;
+    // A same-root hit can still be a different Kakao control (e.g. the
+    // Add Friend button). Bind focus to the exact current Chats Edit,
+    // never treat the root HWND/PID alone as click permission.
+    if(!c.expected_xid || !c.guard()) return 32;
+    const auto scope=semantic_main_name_scope(c,tree.get());
+    if(!scope.verified() || scope.kind!=2) return 76;
+    const auto scoped_edit=[&]() {
+        return !composer_hit(c,edit.get(),rect) &&
+            scoped_diagnostic_name_member(c,edit.get(),rect) &&
+            explicit_bool(edit.get(),UIA_IsPasswordPropertyId)==0 &&
+            explicit_bool(edit.get(),UIA_IsEnabledPropertyId)==1 && c.guard();
+    };
+    if(!scoped_edit()) return 76;
+    int candidates=0;
+    for(int i=0;i<n;++i) {
+        auto item=at(tree.get(),i);
+        RECT r{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&r))) continue;
+        const LONG ry=r.top-c.bounds.top,rh=r.bottom-r.top,rw=r.right-r.left;
+        if(r.left>=c.bounds.left+chat_rail(width) && r.right<=c.bounds.right &&
+           r.bottom<=c.bounds.bottom && ry>=58 && ry<=125 &&
+           rh>=12 && rh<=48 && rw>=(width/8<120?width/8:120)) ++candidates;
     }
-    for(int i=0;i<5;++i) {
-        if(exact_search_focus(c,composer_gui_focus(c),rect)) return 0;
-        Sleep(35);
+    if(candidates!=1) return 76;
+    if(exact_search_focus(c,composer_gui_focus(c),rect)) return 0;
+    const auto wait_focus=[&]() {
+        for(int i=0;i<5;++i) {
+            if(scoped_edit() && exact_search_focus(c,composer_gui_focus(c),rect)) return true;
+            Sleep(35);
+        }
+        return false;
+    };
+    // An independently scoped UIA SetFocus is an exact semantic action;
+    // only a definitive unsupported result permits an alternate method.
+    if(explicit_bool(edit.get(),UIA_IsKeyboardFocusablePropertyId)==1) {
+        if(!scoped_edit()) return 76;
+        const HRESULT result=edit->SetFocus();
+        if(SUCCEEDED(result)) return wait_focus()?0:78;
+        if(result!=E_NOTIMPL) return 78;
     }
-    return 78;
+    const POINT point{rect.left+w/2,rect.top+h/2};
+    const auto exact_hit=[&]() {
+        if(!scoped_edit()) return false;
+        const HWND hit=WindowFromPoint(point);
+        if(!room_owns_hwnd(c,hit)) return false;
+        // A concrete child Edit with matching geometry is a real native
+        // target; a root/proxy HWND is not. Otherwise require exact UIA hit.
+        UIA_HWND native=nullptr; RECT r{}; wchar_t cls[24]{};
+        if(SUCCEEDED(edit->get_CurrentNativeWindowHandle(&native)) && native) {
+            const HWND hwnd=reinterpret_cast<HWND>(native);
+            if(hwnd!=c.hwnd && room_owns_hwnd(c,hwnd) && native_composer_control_safe(hwnd) &&
+               GetClassNameW(hwnd,cls,ARRAYSIZE(cls)) && !_wcsicmp(cls,L"Edit") &&
+               GetWindowRect(hwnd,&r) && EqualRect(&r,&rect) &&
+               (hit==hwnd || IsChild(hwnd,hit))) return c.guard();
+        }
+        IUIAutomationElement *raw=nullptr;
+        if(FAILED(c.uia->ElementFromPoint(point,&raw)) || !raw) return false;
+        Ptr<IUIAutomationElement> under(raw);
+        BOOL same=FALSE;
+        return SUCCEEDED(c.uia->CompareElements(edit.get(),under.get(),&same)) && same && c.guard();
+    };
+    if(!exact_hit() ||
+       !same_semantic_main_scope(scope,semantic_main_name_scope(c,tree.get()))) return 76;
+    if(int rc=click_room_native_point(c,point,exact_hit)) return rc;
+    return wait_focus()?0:78;
 }
 
 // Match the existing Python align_snapshot rule, not client bounds alone.
@@ -5222,9 +5373,37 @@ static_assert(sizeof(wchar_t)==2 && ARRAYSIZE(L"\U0001FA77")==3 &&
 // Zero means the complete sequence was attempted, not that the UI actually
 // contains the text. 96 means no key was attempted, 97-99 uncertain input.
 template<class Guard>
-static int direct_unicode_keys(const wchar_t *text,bool replace,Guard guard) {
+static int direct_unicode_keys(const wchar_t *text,bool replace,Guard guard,bool search_line=false) {
     if(!guard() || !physical_modifiers_idle()) return 96;
-    if(replace) {
+    if(replace && search_line) {
+        // Ctrl+A is also Kakao's global Add Friend shortcut. Even a
+        // transiently stale virtual caret must never trigger that shortcut.
+        // On the verified one-line search field, Home then Shift+End
+        // selects the existing query without clipboard or Ctrl.
+        std::fprintf(stderr,"KAKAO_SEARCH_KEY_PHASE home\n");
+        INPUT home[]={search_key(VK_HOME,0,KEYEVENTF_EXTENDEDKEY),
+                      search_key(VK_HOME,0,KEYEVENTF_EXTENDEDKEY|KEYEVENTF_KEYUP)};
+        const UINT moved=SendInput(ARRAYSIZE(home),home,sizeof(INPUT));
+        if(moved!=ARRAYSIZE(home)) {
+            if(moved==1) SendInput(1,&home[1],sizeof(INPUT));
+            return 97;
+        }
+        Sleep(40);
+        if(!guard() || !physical_modifiers_idle()) return 98;
+        std::fprintf(stderr,"KAKAO_SEARCH_KEY_PHASE shift_end\n");
+        INPUT select[]={search_key(VK_SHIFT),search_key(VK_END,0,KEYEVENTF_EXTENDEDKEY),
+                        search_key(VK_END,0,KEYEVENTF_EXTENDEDKEY|KEYEVENTF_KEYUP),
+                        search_key(VK_SHIFT,0,KEYEVENTF_KEYUP)};
+        const UINT chosen=SendInput(ARRAYSIZE(select),select,sizeof(INPUT));
+        if(chosen!=ARRAYSIZE(select)) {
+            if(chosen==2) SendInput(1,&select[2],sizeof(INPUT));
+            if(chosen>0) SendInput(1,&select[3],sizeof(INPUT));
+            return 97;
+        }
+        Sleep(60);
+        if(!guard() || !physical_modifiers_idle()) return 98;
+        std::fprintf(stderr,"KAKAO_SEARCH_KEY_PHASE selection_guarded\n");
+    } else if(replace) {
         if(!compare_key_chord('A',guard)) return 97;
         Sleep(60);
     }
@@ -5276,8 +5455,27 @@ static int direct_search_keys(const Client &c,const wchar_t *query,const wchar_t
     // diagnose_input_compare; a missing UIA Value is not a keyboard veto.
     auto edit=compare_search_edit(c,focus,r);
     if(!edit) return prekey();
-    auto guard=[&] { return win32_owned_search_hit(c,focus,r); };
-    const int result=direct_unicode_keys(query,true,guard);
+    auto tree=all_controls(c);
+    const auto scope=semantic_main_name_scope(c,tree.get());
+    if(!scope.verified() || scope.kind!=2) return prekey();
+    int candidates=0;
+    for(int i=0;i<count(tree.get());++i) {
+        auto item=at(tree.get(),i); RECT b{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+           FAILED(item->get_CurrentBoundingRectangle(&b))) continue;
+        const LONG y=b.top-c.bounds.top,h=b.bottom-b.top,wid=b.right-b.left;
+        if(b.left>=c.bounds.left+chat_rail(w) && b.right<=c.bounds.right && b.bottom<=c.bounds.bottom &&
+           y>=58 && y<=125 && h>=12 && h<=48 && wid>=(w/8<120?w/8:120)) ++candidates;
+    }
+    if(candidates!=1) return prekey();
+    auto guard=[&] {
+        return win32_owned_search_hit(c,focus,r) && !composer_hit(c,edit.get(),r) &&
+            explicit_bool(edit.get(),UIA_IsPasswordPropertyId)==0;
+    };
+    if(!guard()) return prekey();
+    std::fprintf(stderr,"KAKAO_SEARCH_KEY_PHASE target_verified\n");
+    const int result=direct_unicode_keys(query,true,guard,true);
+    std::fprintf(stderr,"KAKAO_SEARCH_KEY_PHASE outcome=%d foreground=%d\n",result,int(c.guard()));
     if(result==96) return prekey();
     puts(result==0?"search_keys attempted sent":"search_keys attempted uncertain");
     return 0;
@@ -5468,6 +5666,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_panel")) return inspect(c,nullptr,false,nullptr,nullptr,false,false,true);
     if(!wcscmp(mode,L"inspect_target_panel")) return inspect(c,name,false,nullptr,nullptr,false,false,true);
     if(!wcscmp(mode,L"inspect_names_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true);
+    if(!wcscmp(mode,L"inspect_names_for_title_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true,false,name);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_names")) return inspect(c,nullptr,false,nullptr,nullptr,true);
     if(!wcscmp(mode,L"diagnostic_uia_action")) return diagnostic_uia_action(c,expected_text);
@@ -5730,6 +5929,7 @@ int wmain(int argc,wchar_t **argv) {
                                    search_clipboard_mode || !wcscmp(mode,L"staged_search_motion") ||
                                    !wcscmp(mode,L"staged_search_focus_probe") ||
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
+    const bool names_title_mode=!wcscmp(mode,L"inspect_names_for_title_panel");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
     const bool input_compare=!wcscmp(mode,L"diagnose_input_compare");
@@ -5758,8 +5958,8 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=input_compare || visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
-    if((replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
+    bool generic=names_title_mode || input_compare || visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
+    if((names_title_mode || replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
@@ -5773,7 +5973,7 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
        ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
-    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !names_title_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
@@ -5781,7 +5981,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((room_bubbles_mode || input_compare || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
+       ((room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

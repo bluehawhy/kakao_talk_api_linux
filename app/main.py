@@ -1823,7 +1823,7 @@ def _named_chat_error(exc) -> JSONResponse:
             "navigation_uia_unavailable","navigation_window_changed","navigation_target_unverified",
             "navigation_target_ambiguous","navigation_pointer_unverified","tab_native_context_unverified",
             "tab_native_state_conflict","tab_native_state_changed","tab_native_transition_unconfirmed",
-            "chat_view_unverified","search_field_ambiguous","search_field_changed",
+            "chat_view_unverified","search_field_ambiguous","search_field_changed","search_focus_unverified",
             "search_value_mismatch","search_text_unverified","search_query_changed","search_client_changed",
             "search_result_conflict","room_ambiguous","navigation_native_probe_failed",
             "navigation_native_frame_invalid","render_resize_unconfirmed","render_restore_unconfirmed"}:
@@ -2265,7 +2265,7 @@ def _check_accessibility_navigation(body,authorization,guard=lambda:None):
         print("KAKAO_UIA_NAVIGATION", result, flush=True)
         return JSONResponse(result, headers=NO_STORE)
     except (DesktopError, NamedChatError, ValueError, OSError) as exc:
-        allowed={"navigation_native_probe_failed","navigation_native_frame_invalid","tab_target_unverified","pointer_button_held","tab_retry_attempt_limit","chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held","tab_native_state_conflict","tab_native_context_unverified","tab_native_state_changed","tab_native_transition_unconfirmed","search_value_mismatch","search_text_unverified","search_query_changed","search_client_changed","search_result_conflict","room_ambiguous","search_field_ambiguous","search_field_changed","navigation_uia_unavailable","navigation_target_ambiguous","render_resize_unconfirmed","render_restore_unconfirmed"}
+        allowed={"navigation_native_probe_failed","navigation_native_frame_invalid","tab_target_unverified","pointer_button_held","tab_retry_attempt_limit","chat_view_unverified","navigation_target_unverified","navigation_pointer_unverified","navigation_window_changed","navigation_frame_changed","self_search_not_configured","search_empty_unverified","accessibility_frame_changed","accessibility_geometry_mismatch","accessibility_window_changed","visual_ticket_invalid","neutral_pointer_unavailable","neutral_pointer_changed","neutral_pointer_unverified","neutral_pointer_unstable","pointer_button_held","tab_native_state_conflict","tab_native_context_unverified","tab_native_state_changed","tab_native_transition_unconfirmed","search_value_mismatch","search_text_unverified","search_query_changed","search_client_changed","search_result_conflict","room_ambiguous","search_field_ambiguous","search_field_changed","search_focus_unverified","navigation_uia_unavailable","navigation_target_ambiguous","render_resize_unconfirmed","render_restore_unconfirmed"}
         code=getattr(exc,"code",str(exc)) if getattr(exc,"code",str(exc)) in allowed else "navigation_unavailable"
         print("KAKAO_UIA_NAVIGATION rejected", body.action, code, flush=True)
         return JSONResponse({"detail":{"code":code}}, status_code=409, headers=NO_STORE)

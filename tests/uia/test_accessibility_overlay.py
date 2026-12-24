@@ -375,6 +375,27 @@ class RawNameTests(unittest.TestCase):
             "uia_root":{"role":50032,"native_window":active,"pid_state":"unavailable"}}
         self.data["list_names_read_only"]=[3,4]
 
+    def test_internal_title_labels_require_bound_current_list_and_are_clipped(self):
+        self.bind_main_read_scope()
+        self.data["panel"]={"xid":10,"hwnd":100,"pid":424,"nodes":[[1,5],[2,3]]}
+        self.data["title_labels"]=[[3,1],[4,2]]
+        def read():
+            return overlay.parse(json.dumps(self.data).encode(),include_names=True,include_panel=True)
+        out=read()
+        self.assertEqual(out["title_labels"],[[3,1],[4,2]])
+        self.assertEqual(out["actionable"],[])
+        self.assertEqual(overlay.align_snapshot(out,(10,20,368,640))["title_labels"],[])
+        for bad in ([[5,1]],[[3,1],[3,2]],[[3,4]],[[3,"private"]],[[True,1]]):
+            self.data["title_labels"]=bad
+            with self.assertRaisesRegex(ValueError,"title label"):
+                read()
+        self.data["title_labels"]=[[3,1]]
+        with self.assertRaisesRegex(ValueError,"invalid schema"):
+            overlay.parse(json.dumps(self.data).encode(),include_names=True)
+        self.data["rows"][2][10]=1  # concrete foreign HWND contradiction
+        with self.assertRaisesRegex(ValueError,"title label"):
+            read()
+
     def test_scoped_read_only_names_preserve_raw_and_empty_without_action(self):
         # 목적/방법: 정확한 현재 메인 루트의 두 목록 행의 Name(문자/빈 값)은
         # 소유권/HitRoot 관련 플래그가 0이어도 읽기 전용. 오류 action metadata 무효화.

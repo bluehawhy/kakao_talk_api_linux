@@ -247,6 +247,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         optional.add("companion_main" if room else "main_win32_identity")
         if not room:
             optional.add("list_names_read_only")
+            if include_panel:
+                optional.add("title_labels")
         if room:
             optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
             if allow_bubbles:
@@ -364,6 +366,21 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 if rail_slot or header_slot or row_slot:
                     eligible.add(idx)
         _parse_names(data["names"],ids,eligible,list_rows=list_rows,redact_unknown=scope=="signed_in_main")
+        if "title_labels" in data:
+            # Internal target-relative, read-only comparison: never raw
+            # title text, preview, or a click capability. Same root binding
+            # and actual structural list role are mandatory for every row.
+            labels=data["title_labels"]
+            if (scope!="signed_in_main" or "context_binding" not in data or
+                    not isinstance(labels,list) or len(labels)>min(12,len(list_rows))):
+                raise ValueError("invalid scoped title labels")
+            seen_titles=set();by_id={r[0]:r for r in rows}
+            for label in labels:
+                if (not isinstance(label,list) or len(label)!=2 or any(type(i) is not int for i in label) or
+                        label[0] not in list_rows or label[0] in seen_titles or label[1] not in (0,1,2,3) or
+                        (label[1] in (1,2) and by_id[label[0]][10]&1 and by_id[label[0]][10]&6!=6)):
+                    raise ValueError("invalid scoped title label")
+                seen_titles.add(label[0])
         read_only=data.get("list_names_read_only",[])
         if "list_names_read_only" in data and (
                 scope!="signed_in_main" or "context_binding" not in data or
@@ -522,6 +539,8 @@ def align_snapshot(data, geometry):
         result["actionable"]=[item for item in result["actionable"] if item["id"] in retained]
     if "list_names_read_only" in result:
         result["list_names_read_only"]=[i for i in result["list_names_read_only"] if i in retained]
+    if "title_labels" in result:
+        result["title_labels"]=[label for label in result["title_labels"] if label[0] in retained]
     if "name_evidence" in result:
         result["name_evidence"]=[ev for ev in result["name_evidence"] if ev[0] in retained]
     if "result_title_evidence" in result:

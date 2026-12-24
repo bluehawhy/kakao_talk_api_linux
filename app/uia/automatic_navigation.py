@@ -90,7 +90,7 @@ def _filtered_list_observation(named,name):
     if named["_native_view"]!="chats":
         raise DesktopError("search_client_changed")
     rows=sorted(candidate_result_rows(named),key=lambda r:(r[2],r[1]))
-    states=result_name_states(rows,rows,named["names"],name)
+    states=result_name_states(rows,rows,named["names"],name,title_labels=named.get("title_labels"))
     if states is None:
         print("KAKAO_SEARCH_NAMES ambiguous_structure",len(rows),flush=True)
         return None
@@ -128,6 +128,7 @@ class ActiveMain:
         self.resizes = 0
         self.action_attempted = False
         self.query_input_attempted = False
+        self.search_shortcut_used = False
 
     def guard(self):
         self.authorize()
@@ -149,7 +150,7 @@ class ActiveMain:
         except DesktopCommandError as exc:
             # Keep the public mode and exit status, never the argument or output.
             print("KAKAO_UIA_PANEL_FAILURE",mode,exc.kind,"exit",exc.returncode,flush=True)
-            if mode=="inspect_names_panel" and exc.kind=="exit" and exc.returncode==92:
+            if mode in {"inspect_names_panel","inspect_names_for_title_panel"} and exc.kind=="exit" and exc.returncode==92:
                 self.guard()
                 raise DesktopError("navigation_uia_unavailable") from exc
             raise DesktopError("navigation_native_probe_failed") from exc
@@ -230,9 +231,10 @@ class ActiveMain:
         mode="inspect_target_panel" if name is not None else "inspect_panel"
         return self._bind_frame(self._frame(mode,name if name is not None else "가"))
 
-    def snapshot_names(self):
+    def snapshot_names(self,name=None):
         """Private row Names remain local; header and list are from the SAME capture."""
-        data=self._frame("inspect_names_panel","가",names=True)
+        mode="inspect_names_for_title_panel" if name is not None else "inspect_names_panel"
+        data=self._frame(mode,name if name is not None else "가",names=True)
         if data.get("name_scope")!="signed_in_main":
             print("KAKAO_SEARCH_NAMES scope_unavailable",data.get("_native_view"),flush=True)
             raise DesktopError("navigation_uia_unavailable")
@@ -378,25 +380,54 @@ class ActiveMain:
         if row is None:
             # The confirmed Chats tab has no visible search Edit. One
             # application shortcut reveals it; never replay that shortcut.
-            self.guard()
-            self.action_attempted=True
-            NativeSearch().shortcut(self.shell)
-            time.sleep(.4)
+            self._request_search_focus()
             def read_edit():
                 observed=self._search_observation(name)
                 return observed if observed is not None and observed[1] is not None else None
             return self.read(read_edit)
         return data,row
 
+    def _request_search_focus(self):
+        """Use the public Search shortcut, not stale native cursor geometry.
+
+        Qt/Wine may retain the prior caret's rectangle after a tab transition.
+        A new Ctrl+F request in the verified Chats panel is safer than a
+        mouse click into that stale rectangle. One request per operation.
+        The caller must still positively observe the exact owned Edit/caret.
+        """
+        self.guard()
+        if self.search_shortcut_used or self.view()!="chats":
+            raise DesktopError("search_focus_unverified")
+        self.search_shortcut_used=True
+        self.action_attempted=True
+        print("KAKAO_SEARCH_FOCUS shortcut_requested",flush=True)
+        NativeSearch().shortcut(self.shell)
+        self.guard()
+        time.sleep(.4)
+
+    def _read_focused_search(self,observe):
+        """Bound fresh focus reads; do not resize or replay a key to seek it."""
+        for attempt in range(3):
+            self.guard()
+            result=observe()
+            self.guard()
+            if result is not None:
+                print("KAKAO_SEARCH_FOCUS edit_caret_verified",attempt+1,flush=True)
+                return result
+            if attempt<2:
+                time.sleep(.25)
+        print("KAKAO_SEARCH_FOCUS edit_caret_unconfirmed",flush=True)
+        raise DesktopError("search_focus_unverified")
+
     def _value(self,room,data,row,name):
         if row[10]&1536:
             return "uia_value" if row[10]&16384 else "mismatch"
         return room._native_read_search_value(self.shell,data,row,name,self.authorize)
 
-    def _named_search(self,name):
+    def _named_search(self,name,*,title_labels=True):
         """Read exact ListItem Names and the Edit geometry in one capture."""
         try:
-            data=self.snapshot_names()
+            data=self.snapshot_names(name) if title_labels else self.snapshot_names()
         except DesktopError as exc:
             if str(exc)=="navigation_uia_unavailable":
                 return None
@@ -413,7 +444,7 @@ class ActiveMain:
         data=_without_literal_result_flags(data,name,search_text_for_room(name))
         entries=_filtered_list_observation(data,name)
         # Never forward private Names, previews or developer action receipts.
-        data={k:v for k,v in data.items() if k not in {"names","actionable","action_notes","list_names_read_only"}}
+        data={k:v for k,v in data.items() if k not in {"names","actionable","action_notes","list_names_read_only","title_labels"}}
         return data,row,entries
 
     def existing_result(self,name,observed=None):
@@ -438,7 +469,9 @@ class ActiveMain:
 
     def _baseline(self,data,row,name):
         from app.handler.hybrid_room import candidate_result_rows
-        named=self._named_search(name)
+        # A pre-key baseline needs list structure and known raw Name states,
+        # not an expensive distinct-title scan of every unrelated old row.
+        named=self._named_search(name,title_labels=False)
         entries=named[2] if named is not None else None
         if entries is None:
             # Read-only Name capability may be missing. An exact active root
@@ -599,6 +632,11 @@ class ActiveMain:
             raise DesktopError("search_text_unverified")
         expected=tuple(row[1:6])
         before=self._baseline(data,row,name)
+        # Name inspection is independent of keyboard focus. Do not use a
+        # caret receipt sampled before that potentially slow provider read.
+        data,row=self.focused_search(name)
+        if tuple(row[1:6])!=expected:
+            raise DesktopError("search_field_changed")
         self.action_attempted=True
         self.query_input_attempted=True
         receipt=self.write_search_once(room,data,row,name)
@@ -655,18 +693,13 @@ class ActiveMain:
                     tuple(caret[1:6])==tuple(current[1:6])==tuple(choices[0][1:6])):
                 return data,caret
             return None
-        proof=focused()
-        if proof is None:
-            x,y,_,_=data["bounds"]
-            l,t,w,h=row[1:5]
-            encoded=",".join(map(str,(x+l,y+t,x+l+w,y+t+h)))
-            self.guard()
-            self.action_attempted=True
-            _run("wine","/opt/kakao/kakao-accessibility.exe","focus_main_search","가",encoded,
-                 timeout=8,expected_xid=self.shell.id)
-            self.guard()
-            proof=self.read(focused)
-        data,caret=proof
+        # Reassert search focus even if the provider reports an old caret.
+        # The public Ctrl+F opens or focuses search; never click coordinates
+        # from a stale pre-refresh capture. If search_edit used it to reveal
+        # the field, that was the one request already.
+        if not self.search_shortcut_used:
+            self._request_search_focus()
+        data,caret=self._read_focused_search(focused)
         value=self._value(room,data,caret,search_text)
         if value in _GOOD:
             return data
@@ -675,6 +708,13 @@ class ActiveMain:
         # Native helper independently binds exact editable focus, selects and
         # writes once. Never issue another input on an uncertain result.
         before=self._baseline(data,caret,name)
+        # Refresh the exact caret and owned Edit after the Name snapshot;
+        # an independently lost focus is terminal, not a second shortcut.
+        proof=focused()
+        if proof is None or tuple(proof[1][1:6])!=tuple(caret[1:6]):
+            print("KAKAO_SEARCH_FOCUS prekey_lost",flush=True)
+            raise DesktopError("search_focus_unverified")
+        data,caret=proof
         self.action_attempted=True
         self.query_input_attempted=True
         receipt=self.write_search_once(room,data,caret,search_text)

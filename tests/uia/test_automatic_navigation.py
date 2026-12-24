@@ -175,7 +175,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         exact=[*row[:-1],1024|16384]
         room=Mock()
         room._native_direct_search.return_value=False
-        with patch.object(self.active,"_baseline",return_value=(self.geo,None)), patch.object(self.active,"focused_search",side_effect=[({},row),({},exact)]), \
+        with patch.object(self.active,"_baseline",return_value=(self.geo,None)), patch.object(self.active,"focused_search",side_effect=[({},row),({},row),({},exact)]), \
              patch.object(self.active,"repaint") as repaint, patch("app.uia.automatic_navigation.time.sleep"):
             self.assertTrue(self.active.focused_query(room,"tester"))
         room._native_direct_search.assert_called_once()
@@ -189,7 +189,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         with patch.object(self.active,"_baseline",return_value=(self.geo,None)), patch.object(self.active,"focused_search",return_value=({},row)) as focus:
             with self.assertRaisesRegex(DesktopError,"search_text_unverified"):
                 self.active.focused_query(room,"tester")
-        focus.assert_called_once()
+        self.assertEqual(2,focus.call_count)
         self.assertFalse(self.active.action_attempted)
 
     def test_final_verifier_does_not_resize_or_replay(self):
@@ -298,13 +298,15 @@ class AutomaticNavigationTests(unittest.TestCase):
              patch.object(self.active,"_search_observation",return_value=(data,edit)) as observe, \
              patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
              patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
+             patch.object(self.active,"_request_search_focus") as focus, \
              patch.object(self.active,"_baseline",return_value=before) as baseline, \
              patch.object(self.active,"verify_query",return_value=data) as verify, \
              patch("app.uia.automatic_navigation.time.sleep"):
             room._native_direct_search.return_value=False
             self.assertIs(data,self.active.query(room,name))
             search.assert_called_once_with("내사랑")
-            observe.assert_called_once_with("내사랑")
+            self.assertEqual([("내사랑",),("내사랑",)],[c.args for c in observe.call_args_list])
+            focus.assert_called_once()
             baseline.assert_called_once_with(data,edit,name)
             room._native_direct_search.assert_called_once_with(self.shell,data,edit,"내사랑",self.authorize)
             verify.assert_called_once_with(room,name,before=before)
@@ -484,12 +486,13 @@ class AutomaticNavigationTests(unittest.TestCase):
              patch.object(self.active,"_search_observation",return_value=(data,edit)), \
              patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
              patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
+             patch.object(self.active,"_request_search_focus",side_effect=lambda:events.append("focus")), \
              patch.object(self.active,"_baseline",return_value=before), \
              patch.object(self.active,"_named_search",side_effect=observe), \
              patch.object(self.active,"refresh_query_tabs",side_effect=lambda:events.append("refresh")) as refresh, \
              patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
             result=self.active.query(room,name)
-        self.assertEqual(["keys","name_read","refresh","name_read"],events)
+        self.assertEqual(["focus","keys","name_read","refresh","name_read"],events)
         self.assertEqual(dict(exact),result["_open_result_names"])
         self.assertEqual("내사랑",result["_query_list_proof"].search_text)
         self.assertEqual(name,result["_query_list_proof"].name)
@@ -501,7 +504,6 @@ class AutomaticNavigationTests(unittest.TestCase):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
         key=(82,114,304,70,50007)
         before=(self.geo,((key,"different"),))
-        absent=({},{},None)
         unknown=({},edit,((key,"unknown"),))
         self.active.identity=(12,34)
         room=Mock();room._native_read_search_value.return_value="unavailable"
@@ -514,6 +516,40 @@ class AutomaticNavigationTests(unittest.TestCase):
         refresh.assert_called_once()
         resize.assert_called_once()
         room._native_direct_search.assert_not_called()
+
+    def test_stale_caret_is_refocused_once_and_loss_after_baseline_blocks_keys(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        frame={"bounds":list(self.geo),"rows":[edit]}
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        with patch.object(self.active,"search_edit",return_value=(frame,edit)), \
+             patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"_search_observation",side_effect=[(frame,edit),(frame,None)]), \
+             patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
+             patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
+             patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
+             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch("app.uia.automatic_navigation._run") as coordinate, \
+             patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
+            with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+                self.active.query(room,"검수")
+        native.return_value.shortcut.assert_called_once_with(self.shell)
+        coordinate.assert_not_called();resize.assert_not_called()
+        room._native_direct_search.assert_not_called()
+        self.assertFalse(self.active.query_input_attempted)
+
+    def test_missing_search_focus_only_three_reads_no_second_shortcut_or_resize(self):
+        read=Mock(return_value=None)
+        with patch.object(self.active,"view",return_value="chats"), \
+             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
+            self.active._request_search_focus()
+            with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+                self.active._read_focused_search(read)
+            with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+                self.active._request_search_focus()
+        self.assertEqual(3,read.call_count)
+        native.return_value.shortcut.assert_called_once_with(self.shell)
+        resize.assert_not_called()
 
     def test_postwrite_stale_value_can_refresh_but_blocked_or_duplicate_never_does(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]

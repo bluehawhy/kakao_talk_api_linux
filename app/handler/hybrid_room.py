@@ -817,12 +817,22 @@ class HybridRoom:
         except (DesktopCommandError,OSError):
             print("KAKAO_SEARCH_TRANSPORT direct_keys uncertain",flush=True)
             _reject("search_text_unverified")
-        self._guard_shell(shell,data)
-        authorize()
-        if raw.strip()==b"search_keys prekey rejected":
+        receipt=raw.strip()
+        receipt_kind={b"search_keys prekey rejected":"prekey_rejected",
+                      b"search_keys attempted sent":"sent",
+                      b"search_keys attempted uncertain":"uncertain"}.get(receipt,"invalid")
+        # Log the fixed native outcome even if its post-dispatch focus guard
+        # fails. Otherwise a global-shortcut popup masks the actual stage.
+        try:
+            self._guard_shell(shell,data)
+            authorize()
+        except (DesktopError,NamedChatError):
+            print("KAKAO_SEARCH_TRANSPORT direct_keys result_scope_lost",receipt_kind,flush=True)
+            raise
+        if receipt==b"search_keys prekey rejected":
             print("KAKAO_SEARCH_TRANSPORT direct_keys prekey_rejected",flush=True)
             return None
-        if raw.strip()!=b"search_keys attempted sent":
+        if receipt!=b"search_keys attempted sent":
             print("KAKAO_SEARCH_TRANSPORT direct_keys uncertain",flush=True)
             _reject("search_text_unverified")
         print("KAKAO_SEARCH_TRANSPORT direct_keys sent",flush=True)

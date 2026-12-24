@@ -6,12 +6,28 @@ and unambiguous. It is selection evidence, never permission to click.
 """
 from __future__ import annotations
 
+from datetime import date
 import os
 import re
 
 # Use the observed KakaoTalk time format, not an arbitrary delimiter prefix.
 # Unknown provider formats stay unresolved; UIA-only opening never guesses.
-_TIME = re.compile(r"(?:(?:오전|오후) (?:0?[1-9]|1[0-2])|(?:[01]?\d|2[0-3])):[0-5]\d")
+_TIME = re.compile(r"(?:(?:오전|오후) (?:0?[1-9]|1[0-2])|(?:[01]?[0-9]|2[0-3])):[0-5][0-9]")
+_DATE = re.compile(r"(?:(?P<year>[0-9]{4})\. )?(?P<month>[0-9]{1,2})\. (?P<day>[0-9]{1,2})\.")
+
+
+def _timestamp_kind(value):
+    if _TIME.fullmatch(value):
+        return "time"
+    match=_DATE.fullmatch(value)
+    if match:
+        try:
+            # No displayed year: February 29 is possible in a leap year.
+            date(int(match["year"] or 2000), int(match["month"]), int(match["day"]))
+        except ValueError:
+            return None
+        return "date"
+    return None
 
 
 def _title_text(value):
@@ -23,8 +39,9 @@ def _title_text(value):
 def classify_name(text, expected, *, self_badge=False):
     """Return exact/different/unknown from a full bounded read-only Name.
 
-    Do not guess a title boundary when a title or preview contains additional
-    comma separators, or accept a search term occurring in the message preview.
+    Do not guess a generic title boundary when a title or preview contains
+    additional comma separators, or accept search terms in a message preview.
+    A reserved configured self-chat prefix has a known separate title field.
     Keep exact Unicode comparison; no fuzzy matching or emoji removal here.
     """
     if (not isinstance(text, str) or not text or len(text) > 128 or
@@ -56,18 +73,21 @@ def classify_name(text, expected, *, self_badge=False):
     fields = text.split(", ")
     # Actual self-chat result supplies the reserved self label, user name,
     # preview, and timestamp. Only known self identity authorizes this
-    # four-field variant; never interpret an ordinary fourth field as title.
-    if len(fields)==4 and fields[0]=="나와의 채팅" and _TIME.fullmatch(fields[3]):
-        title,preview=fields[1:3]
+    # reserved variant. Additional preview commas are safe only with the
+    # configured exact self name, not an arbitrary same-prefix group title.
+    if (len(fields)>=4 and fields[0]=="나와의 채팅" and
+            _timestamp_kind(fields[-1])):
+        title=fields[1]
+        preview=", ".join(fields[2:-1])
         if (not _title_text(title) or title.strip()!=title or "," in title
                 or not preview or preview.strip()!=preview):
             return "unknown"
         if self_name and title==self_name:
             return "exact" if title==expected else "different"
-        if self_badge and title==expected:
+        if len(fields)==4 and self_badge and title==expected:
             return "exact"
         return "unknown"
-    if len(fields) == 3 and _TIME.fullmatch(fields[2]):
+    if len(fields) == 3 and _timestamp_kind(fields[2]):
         title, preview, _ = fields
         if (not _title_text(title) or not preview or title.strip() != title or
                 preview.strip() != preview or "," in title or "," in expected):
@@ -80,7 +100,27 @@ def classify_name(text, expected, *, self_badge=False):
     return "unknown"
 
 
-def result_name_states(rows, named_rows, names, expected):
+
+def _unresolved_shape(text, expected):
+    """Bounded structural counters only; never log room/preview text."""
+    if not isinstance(text, str) or not text:
+        return "empty"
+    if len(text)>128 or not all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in text):
+        return "invalid_chars_or_length"
+    if text.strip()!=text:
+        return "outer_whitespace"
+    fields=text.split(", ")
+    if fields[0]=="나와의 채팅":
+        prefix="self_reserved"
+    elif fields[0]==expected:
+        prefix="exact_first_field"
+    else:
+        prefix="other_first_field"
+    count=min(len(fields),7)
+    tail=_timestamp_kind(fields[-1]) or "other_tail"
+    return f"{prefix}_fields{count}_{tail}"
+
+def result_name_states(rows, named_rows, names, expected, *, title_labels=None):
     """Match fresh root-descendant rows by unique geometry, not old IDs.
 
     This function consumes only the Name entries already validated by the
@@ -98,10 +138,19 @@ def result_name_states(rows, named_rows, names, expected):
     by_id = {entry["id"]: entry for entry in names}
     if len(by_id) != len(names):
         return None
+    # Optional same-capture native proof of a unique, complete title Text
+    # descendant. It resolves otherwise ambiguous whole-row delimiters;
+    # the raw Name alone must never pick a group by its first participant.
+    labels=dict(title_labels or ())
+    if len(labels)!=len(title_labels or ()) or any(value not in (0,1,2,3) for value in labels.values()):
+        return None
+    label_counts={"exact":0,"different":0,"unavailable":0,"conflict":0}
     states = {}
     unresolved = {"provider_unread":0,"unsupported_source":0,"ambiguous_format":0}
+    shapes = {}
     for geometry, row in original.items():
-        evidence = by_id.get(by_geometry[geometry][0], {})
+        idx=by_geometry[geometry][0]
+        evidence = by_id.get(idx, {})
         if evidence.get("status") != "read":
             state="unknown"
             unresolved["provider_unread"]+=1
@@ -112,7 +161,27 @@ def result_name_states(rows, named_rows, names, expected):
             state=classify_name(evidence.get("name"),expected,self_badge=bool(row[10]&4096))
             if state=="unknown":
                 unresolved["ambiguous_format"]+=1
+                shape=_unresolved_shape(evidence.get("name"),expected)
+                shapes[shape]=shapes.get(shape,0)+1
+        label=labels.get(idx,0)
+        if label in (1,2):
+            title_state="exact" if label==1 else "different"
+            if state in {"exact","different"} and state!=title_state:
+                # Independent provider disagreement is not permission to
+                # choose either. Preserve the ambiguous result and stop.
+                state="unknown"
+                label_counts["conflict"]+=1
+            else:
+                state=title_state
+                label_counts[title_state]+=1
+        elif label==3:
+            state="unknown"
+            label_counts["conflict"]+=1
+        else:
+            label_counts["unavailable"]+=1
         states[geometry]=state
     if any(unresolved.values()):
-        print("KAKAO_RESULT_NAMES_UNRESOLVED",unresolved,flush=True)
+        print("KAKAO_RESULT_NAMES_UNRESOLVED",unresolved,shapes,flush=True)
+    if title_labels is not None:
+        print("KAKAO_RESULT_TITLE_LABELS",label_counts,flush=True)
     return states

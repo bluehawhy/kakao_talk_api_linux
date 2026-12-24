@@ -1382,7 +1382,7 @@ class LiveSearchCheck:
             if set(keys)!=set(states) or len(set(keys))!=len(keys):
                 raise LiveSearchError("results_unconfirmed")
             return keys,tuple(states[geometry] for geometry in keys)
-        data=active.snapshot_names()
+        data=active.snapshot_names(query)
         if data["_native_view"]!="chats":
             raise LiveSearchError("chat_view_unconfirmed")
         # A value-only proof still binds the current Edit, not an earlier
@@ -1391,7 +1391,7 @@ class LiveSearchCheck:
         if proof is not None and not any(r[5]==50004 and tuple(r[1:6])==proof.edit for r in data["rows"]):
             raise LiveSearchError("search_query_changed")
         rows=sorted(candidate_result_rows(data),key=lambda r:(r[2],r[1]))
-        states=result_name_states(rows,rows,data["names"],query)
+        states=result_name_states(rows,rows,data["names"],query,title_labels=data.get("title_labels"))
         if states is None:
             raise LiveSearchError("results_unconfirmed")
         result=[states[tuple(row[1:6])] for row in rows]
