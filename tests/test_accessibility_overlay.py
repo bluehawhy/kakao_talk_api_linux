@@ -606,6 +606,18 @@ class RoomComparisonTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unexpected private"):
             overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True)
 
+    def test_partial_edit_stays_masked_when_aligned_to_smaller_window(self):
+        rows=self.data["rows"]
+        self.data["rows"][3]=[4,60,600,280,40,50004,1,1,0,0,48|128]
+        self.data["room_edit_hits"][3]=room_edit_hit(self.data["rows"][3],native=room_window_ref("absent"),hit=room_window_ref(),root=room_window_ref(),
+            parent=room_window_ref("foreign_process"),owner=room_window_ref("absent"),root_owner=room_window_ref(),
+            root_same=True,pid_same=True,compare="different")
+        data=overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True)
+        out=overlay.align_snapshot(data,(10,20,400,620))
+        self.assertNotIn(4,[r[0] for r in out["rows"]])
+        self.assertIn([60,600,280,20],out["_room_mask_rects"])
+        self.data["rows"]=rows
+
     def test_http_returns_room_only_to_owner_and_never_issues_ticket(self):
         data=self.inspect()
         client=TestClient(main.app)
@@ -634,6 +646,7 @@ class RoomComparisonTests(unittest.TestCase):
                 self.assertEqual(photo.size,(400,640))
                 self.assertEqual(photo.getpixel((50,475)),(219,228,236))
                 self.assertEqual(photo.getpixel((10,300)),(255,0,0))
+                self.assertEqual(photo.getpixel((10,630)),(219,228,236))
             self.assertNotIn("png",client.post(path,headers=headers).json())
             data["room_frame_stable"]=False
             self.assertNotIn("png",client.post(path+"?image=true",headers=headers).json())
@@ -727,6 +740,105 @@ class SeparateWindowContextTests(unittest.TestCase):
     def explicit(self,scope):
         return overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
                                allow_current_room=True,scope=scope)
+
+    def test_readonly_bubble_in_verified_subtree_unmasks_only_that_edit(self):
+        # A real read-only Edit has no point ownership flags. It is not an
+        # input target. The same room's writable composer remains masked.
+        self.data["rows"][0][2]=180
+        self.data["room_edit_meta"][0]=[1,0,0,1]
+        self.data["room_bubble_boundary"]=416
+        self.data["room_bubble_reads"]=[{"id":1,"proof":"value_readonly",
+             "name":"","value":"합성 말풍선","text":None}]
+        self.add_room_binding()
+        out=overlay.inspect(Mock(),self.control,include_names=True,native_context=True,scope="room",read_bubbles=True)
+        self.assertEqual(out["room_bubble_reads"],self.data["room_bubble_reads"])
+        self.assertEqual(out["actionable"],[])
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"), patch.object(overlay,"inspect",return_value=out):
+            reply=client.post("/v1/desktop/chat-send/accessibility/names?image=true&scope=room",
+                              headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(reply.status_code,200)
+            self.assertEqual(reply.json()["room_bubble_reads"],self.data["room_bubble_reads"])
+            self.assertNotIn("action_ticket",reply.json())
+            self.assertNotIn("_room_mask_rects",reply.json())
+        with Image.open(BytesIO(base64.b64decode(overlay.public_room_preview(out)))) as photo:
+            self.assertEqual(photo.getpixel((25,185)),(255,0,0))
+            self.assertEqual(photo.getpixel((50,475)),(219,228,236))
+            self.assertEqual(photo.getpixel((10,630)),(219,228,236))
+        self.assertEqual(self.run.call_args_list[1].args[2],"inspect_room_bubbles")
+
+    def test_bubble_proof_rejects_composer_password_and_unstable_frame(self):
+        self.data["rows"][0][2]=180
+        self.data["room_edit_meta"][0]=[1,0,0,1]
+        self.data["room_bubble_boundary"]=416
+        good={"id":1,"proof":"text_readonly","name":"합성","value":None,"text":"합성"}
+        for invalid in ({**good,"id":4},{**good,"id":5},{**good,"proof":"unknown"},
+                        {**good,"text":"bad\x00"},{**good,"text":"😀"*1025}):
+            self.data["room_bubble_reads"]=[invalid]
+            with self.assertRaises(ValueError):
+                overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,allow_bubbles=True)
+        self.data["room_bubble_reads"]=[good]
+        self.data["room_edit_meta"][0]=[1,0,1,1]
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,allow_bubbles=True)
+        self.data["room_edit_meta"][0]=[1,0,0,1]
+        self.control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        self.add_room_binding()
+        out=overlay.inspect(Mock(),self.control,include_names=True,native_context=True,scope="room",read_bubbles=True)
+        self.assertFalse(out["room_frame_stable"])
+        self.assertEqual(out["room_bubble_reads"],[])
+        self.assertNotIn("png",out)
+
+
+    def test_missing_scope_or_geometry_only_cannot_request_private_fields(self):
+        self.add_room_binding()
+        self.data["room_bubble_boundary"]=416
+        self.data["room_bubble_reads"]=[]
+        for scope in (None,"room"):
+            self.control.screenshot_png.side_effect=[picture("red"),picture("red")]
+            with self.assertRaisesRegex(ValueError,"invalid schema"):
+                overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                                allow_current_room=True,scope=scope,read_bubbles=False)
+            self.assertEqual(self.run.call_args.args[2],"inspect_room_names")
+        with self.assertRaisesRegex(ValueError,"invalid window scope"):
+            overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
+                            allow_current_room=True,scope=None,read_bubbles=True)
+
+    def test_endpoint_only_explicit_room_reads_bubbles_and_never_logs_field_values(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        self.add_room_binding()
+        self.data["rows"][0][2]=180
+        self.data["room_edit_meta"][0]=[1,0,0,1]
+        private={"id":1,"proof":"value_readonly","name":"synthetic-room-only","value":None,"text":"합성"}
+        self.data.update(room_bubble_boundary=416,room_bubble_reads=[private])
+        client=TestClient(main.app)
+        path="/v1/desktop/chat-send/accessibility/names"
+        log=StringIO()
+        def authorize(auth):
+            if auth!="Bearer synthetic":
+                raise HTTPException(401)
+        with patch.object(overlay,"DesktopControl",return_value=self.control), \
+             patch.object(main,"authorize_viewer_session",side_effect=authorize), \
+             patch.object(main._uia_diagnostics,"issue") as issue,redirect_stdout(log):
+            self.assertEqual(client.post(path+"?scope=room").status_code,401)
+            self.run.assert_not_called()
+            headers={"Authorization":"Bearer synthetic"}
+            r=client.post(path+"?scope=room&image=true",headers=headers)
+            self.assertEqual(r.status_code,200)
+            self.assertEqual(r.json()["room_bubble_reads"],[private])
+            self.assertEqual(r.headers["Cache-Control"],"no-store")
+            self.assertNotIn("action_ticket",r.json())
+            del self.data["room_bubble_reads"], self.data["room_bubble_boundary"]
+            for query in ("","?scope=room&bubbles=false"):
+                self.control.screenshot_png.side_effect=[picture("red"),picture("red")]
+                r=client.post(path+query,headers=headers)
+                self.assertEqual(r.status_code,200)
+                self.assertNotIn("room_bubble_reads",r.json())
+                self.assertEqual(self.run.call_args.args[2],"inspect_room_names")
+            issue.assert_not_called()
+        self.assertNotIn(private["name"],log.getvalue())
+        self.assertNotIn(private["text"],log.getvalue())
 
     def test_same_pid_overlapping_main_and_room_independent(self):
         self.add_room_binding()

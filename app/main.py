@@ -1150,7 +1150,7 @@ _window_switch=WindowSwitch()
 
 
 @app.post("/v1/desktop/chat-send/accessibility/names")
-def inspect_accessibility_names(image: bool = False, scope: Literal["main","room"] | None = None, authorization: str | None = Header(default=None)) -> Response:
+def inspect_accessibility_names(image: bool = False, scope: Literal["main","room"] | None = None, bubbles: bool = True, authorization: str | None = Header(default=None)) -> Response:
     """Read-only snapshot; main-only action references, never input values."""
     def authorize():
         authorize_viewer_session(authorization)
@@ -1160,7 +1160,9 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
         # the same desktop transaction as the activation endpoint.
         with desktop_transaction(timeout=3):
             authorize()
-            data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,scope=scope)
+            read_bubbles=scope=="room" and bubbles
+            data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,
+                                     scope=scope,read_bubbles=read_bubbles)
             keys=("bounds","total","rows","name_scope","names")
             result={key:data[key] for key in keys}
             for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only"):
@@ -1181,6 +1183,8 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                 for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
                             "window_identity","room_edit_hits"):
                     result[key]=data[key]
+                if read_bubbles:
+                    result["room_bubble_reads"]=data.get("room_bubble_reads",[]) if data["room_frame_stable"] else []
                 if image and data["room_frame_stable"] and "png" in data:
                     result["png"]=uia_overlay.public_room_preview(data)
             else:
@@ -1217,6 +1221,9 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
               "invalid scoped read-only list Name":"read_only_list_scope",
               "invalid UIA room scope":"room_scope","invalid UIA room native edit probe":"room_native_edit_probe",
               "invalid UIA room Edit metadata":"room_edit_metadata",
+              "invalid room bubble evidence":"room_bubble_evidence",
+              "invalid room bubble scope":"room_bubble_scope",
+              "invalid room bubble text":"room_bubble_text",
               "unexpected private or action evidence in room":"room_private_evidence",
               "invalid room window reference":"window_reference",
               "room window reference outside verified process":"foreign_window_metadata",

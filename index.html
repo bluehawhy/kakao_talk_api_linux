@@ -524,7 +524,7 @@
     </dialog>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 메인 창 Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 대화창은 본문 대신 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID(window_identity), 각 입력칸의 소유권 경로(room_edit_hits)를 표시합니다. 입력값·이미지·동작 토큰은 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
+        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 메인 창 Name에는 채팅방 이름과 미리보기가 포함될 수 있습니다. 대화창에서는 확인된 읽기 전용 말풍선의 Name·Value·Text(room_bubble_reads), 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID와 소유권 경로를 표시합니다. 작성 중인 입력값·이미지·동작 토큰은 JSON에 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -1861,7 +1861,17 @@
         "Hit Root Owner: "+winText(h.root_owner),
         hitSummary(h)
       ].join("\n");
-      return {decode,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
+      // The raw JSON and comparison table display exactly the same fields.
+      const bubbleReads=data=>{
+        if(data?.name_scope!=="verified_chat_room"||data.context_binding?.scope!=="room"||
+           data.room_frame_stable!==true||!Array.isArray(data.room_bubble_reads))return [];
+        const edits=new Set(data.rows.filter(r=>r[5]===50004).map(r=>r[0]));
+        return data.room_bubble_reads.filter(d=>d&&edits.has(d.id)&&
+          ["value_readonly","text_readonly","legacy_readonly"].includes(d.proof)&&
+          [d.name,d.value,d.text].every(v=>v===null||typeof v==="string"))
+          .map(({id,proof,name,value,text})=>({id,proof,name,value,text}));
+      };
+      return {decode,bubbleReads,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
     })();
   </script>
   <script>
@@ -1902,7 +1912,8 @@
           const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
             chatOnly ? await api("/v1/desktop/chat-send/uia-tree") :
             loginOnly ? await api("/v1/desktop/screenshot?login_fields=true") :
-            await api("/v1/desktop/chat-send/accessibility/names?scope="+scope,{method:"POST"});
+            await api("/v1/desktop/chat-send/accessibility/names?scope="+scope+
+                      (scope==="room"&&normalOnly?"&bubbles=false":""),{method:"POST"});
           const data = searchQuery ? result.tree : result;
           if (run !== generation || session !== token || !dialog.open || (scoped&&scope!==uiaRoomIdentity.selected())) return;
           if(scoped&&!uiaRoomIdentity.scopeCheck(data,scope))throw uiaRoomIdentity.failure(scope);
@@ -1955,6 +1966,8 @@
           if(scoped)Object.assign(raw,uiaRoomIdentity.decode(data));
           if(!searchQuery && data.name_scope==="verified_chat_room") {
             raw.name_scope=data.name_scope;
+            if(!normalOnly && data.room_frame_stable===true && Array.isArray(data.room_bubble_reads))
+              raw.room_bubble_reads=uiaRoomIdentity.bubbleReads(data);
             if(typeof data.room_frame_stable==="boolean")raw.room_frame_stable=data.room_frame_stable;
             if(["missing","ambiguous","unique_geometry"].includes(data.room_native_edit_probe))
               raw.room_native_edit_probe=data.room_native_edit_probe;
@@ -2054,6 +2067,11 @@
         if(status==="read"&&typeof name==="string") return "읽음 · “"+name+"”"+origin;
         return (Object.hasOwn(nameStatus,status)?nameStatus[status]:"미확인")+origin;
       };
+      const bubbleReadText=entry=>{
+        if(!entry)return "";
+        const label=v=>typeof v==="string"?(v===""?"(빈 값)":v):"미제공";
+        return "읽기 전용 말풍선 · "+entry.proof+"\nName: "+label(entry.name)+"\nValue: "+label(entry.value)+"\nText: "+label(entry.text);
+      };
       const editStages={position_rejected:"입력칸 예상 위치 불일치",width_rejected:"입력칸 폭 기준 불일치",
         navigation_rejected:"UIA 후보 미선정",ownership_rejected:"창 소유권 검증 실패",eligible:"입력칸 검증 적격"};
       const editDiagnosticText=d=>{
@@ -2151,13 +2169,13 @@
           td.append(pick);tr.append(td);
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
           const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
-          const editText=editDiagnosticText(snapshot.editDiagnostics.get(id)), hit=snapshot.hits.get(id), coords=snapshot.coordinates.get(id);
+          const editText=snapshot.bubbleReads?.has(id)?"읽기 전용 말풍선 · 입력 동작 불가":editDiagnosticText(snapshot.editDiagnostics.get(id)), hit=snapshot.hits.get(id), coords=snapshot.coordinates.get(id);
           const location="정렬: "+[x,y,w,h].join(", ")+(coords?"\n창 상대: "+coords.window_relative.join(", ")+"\n절대: "+coords.absolute.join(", "):"");
           const candidate=snapshot.actionable.has(id);
           const actionState=snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
             snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
           const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
-          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,nameText(snapshot.names.get(id)),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
+          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,(bubbleReadText(snapshot.bubbleReads?.get(id))||nameText(snapshot.names.get(id))),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
             (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
           }
@@ -2167,11 +2185,13 @@
           " · Name 읽음 "+[...snapshot.names.values()].filter(n=>n.status==="read").length+"개 · 동작 후보 "+snapshot.actionable.size+"개 (별도 검증)" :
           snapshot.nameScope==="verified_chat_room" ? " · 현재 대화창 읽기 전용" :
           snapshot.nameScope==="main_unverified" ? " · 메인 화면 미확인으로 Name 비공개" : "";
-        const edits=[...snapshot.editDiagnostics.values()];
+        const edits=[...snapshot.editDiagnostics.values()].filter(d=>!snapshot.bubbleReads?.has(d.id));
         const nativeEdit={missing:"없음",ambiguous:"복수 후보",unique_geometry:"단일 위치 확인"};
         const nativeSummary=Object.hasOwn(nativeEdit,snapshot.roomNativeEditProbe)?" · Win32 Edit 위치 "+nativeEdit[snapshot.roomNativeEditProbe]:"";
         const editSummary=snapshot.nameScope==="verified_chat_room"?
-          " · 입력칸 "+edits.length+"개 · 적격 "+edits.filter(d=>d.eligible===true).length+"개":"";
+          " · 입력칸 "+edits.length+"개 · 적격 "+edits.filter(d=>d.eligible===true).length+"개"+
+          (snapshot.bubbleReads?.size?" · 읽기 전용 말풍선 "+snapshot.bubbleReads.size+"개 · 원문 제공 "+
+            [...snapshot.bubbleReads.values()].filter(d=>[d.name,d.value,d.text].some(v=>typeof v==="string"&&v.trim())).length+"개":""):"";
         summary.textContent=uiaRoomIdentity.label(snapshot.nameScope==="verified_chat_room"?"room":"main")+" · 전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary;
       };
       openSelf.addEventListener("click",async()=>{
@@ -2251,7 +2271,7 @@
             image.hidden=false;image.src=url;
             previewNote.textContent=view==="capture"?
               "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
-              roomScope?"현재 검증된 대화창의 스크린샷과 좌표예요. 입력칸 내용은 가렸으며 번호를 누르면 위치만 강조됩니다.":
+              roomScope?"현재 검증된 대화창의 스크린샷과 좌표예요. 읽기 전용 말풍선만 펼쳤고 실제 입력칸과 미확인 Edit은 가렸어요. 번호를 누르면 위치만 강조됩니다.":
               "같은 메인 창의 스크린샷과 좌표예요. 민감하거나 보호된 부분만 가립니다. 소유권이 미확인된 일반 목록의 모습은 그대로 표시될 수 있어요. 번호는 위치만 강조합니다.";
           } else {
             previewNote.textContent=data.name_scope==="main_unverified"?
@@ -2263,6 +2283,7 @@
               "현재 대화창은 좌표만 제공되었습니다.")+" 화면이 안정되면 비교 버튼으로 다시 조회할 수 있어요.";
           }
           const names=new Map(withNames && Array.isArray(data.names)?data.names.map(n=>[n.id,n]):[]);
+          const bubbleReads=new Map(roomScope?uiaRoomIdentity.bubbleReads(data).map(d=>[d.id,d]):[]);
           const editDiagnostics=new Map(roomScope&&Array.isArray(data.room_edit_diagnostics)?
             data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&data.rows.some(r=>r[0]===d.id&&r[5]===50004)).map(d=>[d.id,d]):[]);
           const identities=uiaRoomIdentity.decode(data);
@@ -2277,7 +2298,7 @@
           const actionable=new Set(withNames&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
             /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
             data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.

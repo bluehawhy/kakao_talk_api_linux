@@ -1869,9 +1869,208 @@ static void write_context_main(const Client &c) {
         GetForegroundWindow()==scan.result?"true":"false");
 }
 
+// Read-only message nodes are distinct from the writable composer. The exact
+// root-descendant binding remains mandatory; a failed coordinate hit is not
+// a reason to withhold a read-only node. Never inspect a password or draft.
+static const char *room_readonly_source(IUIAutomationElement *e) {
+    if(explicit_bool(e,UIA_IsPasswordPropertyId)!=0) return nullptr;
+    int prop=explicit_bool(e,UIA_ValueIsReadOnlyPropertyId);
+    if(prop==0) return nullptr;
+    auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    BOOL ro=FALSE;
+    const HRESULT value_status=value?value->get_CurrentIsReadOnly(&ro):E_NOTIMPL;
+    if(value_status==S_OK && !ro) return nullptr;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    const bool legacy_state=legacy && SUCCEEDED(legacy->get_CurrentState(&state));
+    if(legacy_state && (state&STATE_SYSTEM_PROTECTED)) return nullptr;
+    auto tp=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+    IUIAutomationTextRange *raw_range=nullptr;
+    int text_ro=-1;
+    if(tp && SUCCEEDED(tp->get_DocumentRange(&raw_range)) && raw_range) {
+        Ptr<IUIAutomationTextRange> range(raw_range);
+        VARIANT attribute; VariantInit(&attribute);
+        if(SUCCEEDED(range->GetAttributeValue(40015 /* UIA_IsReadOnlyAttributeId (SDK) */,&attribute)) && V_VT(&attribute)==VT_BOOL)
+            text_ro=V_BOOL(&attribute)!=VARIANT_FALSE;
+        VariantClear(&attribute);
+    }
+    if(text_ro==0) return nullptr;
+    if(prop==1 || (value_status==S_OK && ro)) return "value_readonly";
+    if(legacy_state && (state&STATE_SYSTEM_READONLY)) return "legacy_readonly";
+    if(text_ro==1) return "text_readonly";
+    return nullptr;
+}
+
+static bool room_bubble_member(const Client &c,IUIAutomationElement *e,const RECT &r,LONG boundary) {
+    CONTROLTYPEID type=0; RECT current{};
+    return scoped_diagnostic_name_member(c,e,r) &&
+        explicit_bool(e,UIA_IsOffscreenPropertyId)==0 &&
+        explicit_bool(e,UIA_IsPasswordPropertyId)==0 &&
+        SUCCEEDED(e->get_CurrentControlType(&type)) && type==UIA_EditControlTypeId &&
+        SUCCEEDED(e->get_CurrentBoundingRectangle(&current)) && EqualRect(&r,&current) &&
+        r.top>=c.bounds.top+76 && r.bottom<=boundary && r.right-r.left>=8 && r.bottom-r.top>=8;
+}
+
+struct RoomBubbleRead {
+    int id;
+    const char *proof;
+    String name,value,text;
+};
+
+static String bounded_bubble_text(BSTR raw) {
+    String result(raw);
+    if(!result || SysStringLen(result.get())>2048 || SysStringLen(result.get())!=wcslen(result.get())) return {};
+    for(UINT i=0;i<SysStringLen(result.get());++i) {
+        const unsigned ch=result.get()[i];
+        if((ch<32 && ch!=9 && ch!=10 && ch!=13) || (ch>=127 && ch<=159)) return {};
+        if(ch>=0xd800 && ch<=0xdbff) {
+            if(++i>=SysStringLen(result.get()) || result.get()[i]<0xdc00 || result.get()[i]>0xdfff) return {};
+        } else if(ch>=0xdc00 && ch<=0xdfff) return {};
+    }
+    return result;
+}
+
+// TextPattern's document range can refer to a larger editor. Read it only
+// when every returned text rectangle is contained in the verified bubble.
+static bool range_within_bubble(IUIAutomationTextRange *range,const RECT &r) {
+    SAFEARRAY *boxes=nullptr;
+    if(FAILED(range->GetBoundingRectangles(&boxes)) || !boxes) return false;
+    LONG lo=0,hi=-1;
+    VARTYPE vt=VT_EMPTY;
+    bool valid=SafeArrayGetDim(boxes)==1 && SUCCEEDED(SafeArrayGetVartype(boxes,&vt)) && vt==VT_R8 &&
+        SUCCEEDED(SafeArrayGetLBound(boxes,1,&lo)) && SUCCEEDED(SafeArrayGetUBound(boxes,1,&hi)) &&
+        hi>=lo && (hi-lo+1)%4==0 && hi-lo+1<=256;
+    double *coords=nullptr;
+    if(valid && SUCCEEDED(SafeArrayAccessData(boxes,reinterpret_cast<void **>(&coords))) && coords) {
+        for(LONG i=0;i<hi-lo+1;i+=4) {
+            const double x=coords[i],y=coords[i+1],w=coords[i+2],h=coords[i+3];
+            if(!(w>0 && h>0 && x>=r.left-2 && y>=r.top-2 &&
+                 x+w<=r.right+2 && y+h<=r.bottom+2)) { valid=false; break; }
+        }
+        SafeArrayUnaccessData(boxes);
+    } else valid=false;
+    SafeArrayDestroy(boxes);
+    return valid;
+}
+
+// GetBoundingRectangles reports visible rectangles only, not whether a
+// DocumentRange contains offscreen text. Read the visible bubble range itself.
+static String visible_bubble_text(const Client &c,IUIAutomationElement *e,const RECT &r) {
+    auto tp=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+    IUIAutomationTextRangeArray *raw_ranges=nullptr;
+    if(!tp || tp->GetVisibleRanges(&raw_ranges)!=S_OK || !raw_ranges) return {};
+    Ptr<IUIAutomationTextRangeArray> ranges(raw_ranges);
+    int n=0;
+    if(ranges->get_Length(&n)!=S_OK || n!=1) return {};
+    IUIAutomationTextRange *raw_range=nullptr;
+    if(ranges->GetElement(0,&raw_range)!=S_OK || !raw_range) return {};
+    Ptr<IUIAutomationTextRange> range(raw_range);
+    IUIAutomationElement *raw_enclosing=nullptr;
+    if(range->GetEnclosingElement(&raw_enclosing)!=S_OK || !raw_enclosing) return {};
+    Ptr<IUIAutomationElement> enclosing(raw_enclosing);
+    BOOL same_element=FALSE;
+    if(c.uia->CompareElements(e,enclosing.get(),&same_element)!=S_OK || !same_element ||
+       !range_within_bubble(range.get(),r)) return {};
+    BSTR value=nullptr;
+    if(range->GetText(2049,&value)==S_OK) return bounded_bubble_text(value);
+    SysFreeString(value);
+    return {};
+}
+
+static RoomBubbleRead read_room_bubble(const Client &c,int id,IUIAutomationElement *e,const RECT &r,const char *proof) {
+    RoomBubbleRead out{id,proof,{},{},{}};
+    BSTR raw=nullptr;
+    if(e->get_CurrentName(&raw)==S_OK) out.name=bounded_bubble_text(raw);
+    else SysFreeString(raw);
+    raw=nullptr;
+    VARIANT property; VariantInit(&property);
+    if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&property)) &&
+       V_VT(&property)==VT_BSTR && V_BSTR(&property))
+        out.value=bounded_bubble_text(SysAllocStringLen(V_BSTR(&property),SysStringLen(V_BSTR(&property))));
+    VariantClear(&property);
+    auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    BOOL ro=FALSE;
+    if(!out.value && value && value->get_CurrentIsReadOnly(&ro)==S_OK && ro) {
+        if(value->get_CurrentValue(&raw)==S_OK) out.value=bounded_bubble_text(raw);
+        else SysFreeString(raw);
+    }
+    if(!out.value) {
+        raw=nullptr;
+        auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+        DWORD state=0;
+        if(legacy && SUCCEEDED(legacy->get_CurrentState(&state)) &&
+           (state&STATE_SYSTEM_READONLY) && !(state&STATE_SYSTEM_PROTECTED)) {
+            if(legacy->get_CurrentValue(&raw)==S_OK) out.value=bounded_bubble_text(raw);
+            else SysFreeString(raw);
+        }
+    }
+    out.text=visible_bubble_text(c,e,r);
+    return out;
+}
+
+static void write_bubble_string(const String &s) {
+    if(!s) { std::printf("null"); return; }
+    std::putchar('"');
+    for(UINT i=0;i<SysStringLen(s.get());++i) std::printf("\\u%04x",unsigned(s.get()[i]));
+    std::putchar('"');
+}
+
+
+static LONG room_bubble_boundary(const Client &c,IUIAutomationElementArray *controls) {
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    const LONG fallback=c.bounds.top+height*65/100;
+    LONG candidate=0;
+    int candidates=0;
+    const int n=count(controls);
+    for(int i=0;i<n;++i) {
+        auto e=at(controls,i); RECT r{}; CONTROLTYPEID type=0;
+        if(!e || FAILED(e->get_CurrentControlType(&type)) || type!=UIA_EditControlTypeId ||
+           FAILED(e->get_CurrentBoundingRectangle(&r)) || !scoped_diagnostic_name_member(c,e.get(),r) ||
+           r.top<fallback || r.bottom<c.bounds.top+height*80/100 || r.right-r.left<width/3 ||
+           explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=0 ||
+           explicit_bool(e.get(),UIA_ValueIsReadOnlyPropertyId)!=0) continue;
+        candidate=r.top; ++candidates;
+    }
+    return candidates==1?candidate:fallback;
+}
+
+struct RoomBubbleDiagnostics {
+    LONG boundary=0;
+    std::vector<RoomBubbleRead> items;
+    size_t text_units=0;
+
+    bool collect(const Client &c,int id,IUIAutomationElement *e,const RECT &r) {
+        if(items.size()>=24 || !room_bubble_member(c,e,r,boundary)) return true;
+        const char *proof=room_readonly_source(e);
+        if(!proof) return true;
+        auto read=read_room_bubble(c,id,e,r,proof);
+        if(!room_bubble_member(c,e,r,boundary) || !room_readonly_source(e)) return false;
+        for(String *value:{&read.name,&read.value,&read.text}) {
+            if(!*value) continue;
+            const auto length=SysStringLen(value->get());
+            if(text_units+length>8192) value->reset();
+            else text_units+=length;
+        }
+        items.push_back(std::move(read));
+        return true;
+    }
+
+    void write(LONG origin) const {
+        std::printf(",\"room_bubble_boundary\":%ld,\"room_bubble_reads\":[",boundary-origin);
+        for(size_t i=0;i<items.size();++i) {
+            const auto &read=items[i];
+            std::printf("%s{\"id\":%d,\"proof\":\"%s\",\"name\":",i?",":"",read.id,read.proof);
+            write_bubble_string(read.name);
+            std::printf(",\"value\":"); write_bubble_string(read.value);
+            std::printf(",\"text\":"); write_bubble_string(read.text); std::putchar('}');
+        }
+        std::putchar(']');
+    }
+};
+
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
-                   bool include_names=false) {
+                   bool include_names=false,bool include_bubbles=false) {
     auto controls=all_controls(c);
     const auto title_proof=title_key?result_title_search_scope(c,controls.get()):ResultTitleScope{};
     const bool title_scope=title_proof.verified;
@@ -1888,6 +2087,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     const bool signed_in=include_names && !room &&
         (named_signed_in_rail(c,controls.get()) || chat_view(c,&chat_proof));
     std::vector<DiagnosticName> names;
+    RoomBubbleDiagnostics bubbles;
+    if(include_bubbles) bubbles.boundary=room_bubble_boundary(c,controls.get());
     std::vector<std::array<int,4>> room_edit_meta;
     std::vector<RoomEditHit> room_edit_hits;
     std::vector<DiagnosticTarget> choices;
@@ -1912,6 +2113,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             // value without changing the sender's historic row predicate.
             room_edit_meta.push_back({i+1,explicit_bool(e.get(),UIA_IsOffscreenPropertyId),
                 explicit_bool(e.get(),UIA_IsPasswordPropertyId),explicit_bool(e.get(),UIA_IsEnabledPropertyId)});
+            if(include_bubbles && !bubbles.collect(c,i+1,e.get(),r)) return 32;
         }
         // Inspect labels/actions only on small public navigation candidates.
         bool top_edit=type==UIA_EditControlTypeId &&
@@ -2236,6 +2438,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         }
         std::putchar(']');
         const char *native_probe=scan.ambiguous?"ambiguous":scan.found?"unique_geometry":"missing";
+        if(include_bubbles) bubbles.write(c.bounds.top);
         std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
         for(size_t i=0;i<room_edit_meta.size();++i) {
             const auto &r=room_edit_meta[i];
@@ -4405,6 +4608,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_owner") || !wcscmp(mode,L"inspect_target")) return inspect(c,name);
     if(!wcscmp(mode,L"inspect_result_titles")) return inspect(c,name,false,nullptr,expected_text);
     if(!wcscmp(mode,L"inspect_room")) return inspect(c,nullptr,true);
+    if(!wcscmp(mode,L"inspect_room_bubbles")) return inspect(c,nullptr,true,nullptr,nullptr,true,true);
     if(!wcscmp(mode,L"inspect_room_names")) return inspect(c,nullptr,true,nullptr,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"read_visible_bubbles")) return read_visible_bubbles(c,expected_text);
@@ -4663,7 +4867,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind");
-    const bool room_names_mode=!wcscmp(mode,L"inspect_room_names");
+    const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles");
+    const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
     const bool edit_focus_mode=!wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
@@ -4698,6 +4903,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
+       (room_bubbles_mode && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

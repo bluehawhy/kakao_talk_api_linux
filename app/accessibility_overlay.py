@@ -18,6 +18,7 @@ from app.auto_self_room import _geometry, _main_shell
 from app.closed_room_target import NativeSearch, Shell, shell_identity
 from app.internal_draft import current_focus
 from app.internal_room_target import assert_unique_room
+from app.room_bubble_diagnostics import validate_room_bubbles, clipped_edit_masks
 from app.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
@@ -233,7 +234,7 @@ def _room_identity_evidence(data):
             raise ValueError("unexpected room Edit hit probe")
 
 
-def parse(raw, *, room=False, result_titles=False, include_names=False):
+def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False):
     # The room-only ancestry report is bounded by the 256-row cap.
     if len(raw) > (524288 if room and include_names else 65536):
         raise ValueError("oversized")
@@ -246,6 +247,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
             optional.add("list_names_read_only")
         if room:
             optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
+            if allow_bubbles:
+                optional.update(("room_bubble_boundary","room_bubble_reads"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -309,8 +312,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                 {r[0] for r in meta}!=edits):
             raise ValueError("invalid UIA room Edit metadata")
         _room_identity_evidence(data)
-        # This mode does not read values, synthetic composer rows or message
-        # Name samples. All flags for those former proofs must remain absent.
+        # Read-only evidence cannot supply a synthetic composer or action proof.
         if data.get("name_evidence") or any(r[10]&(512|1024|2048|4096|8192|16384|32768|65536|131072|262144|524288)
                                           or r[8] or r[9] for r in rows):
             raise ValueError("unexpected private or action evidence in room")
@@ -320,6 +322,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False):
                   (role==50004 and y>=height*65//100 and w>=width//3 and password.get(idx)==0) or
                   (role==50000 and (y<=76 or y>=height*65//100) and 10<=w<=width*2//3 and 10<=h<=80)}
         _parse_names(data["names"],ids,eligible,room=True,redact_unknown=True)
+        if allow_bubbles:
+            validate_room_bubbles(data,rows,meta)
         data["actionable"]=[]
     elif include_names:
         scope=data["name_scope"]
@@ -487,6 +491,13 @@ def align_snapshot(data, geometry):
         if ax>=left and ay>=top and ax+caret[3]<=right and ay+caret[4]<=bottom:
             result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
     retained={row[0] for row in rows}
+    if "room_bubble_reads" in result:
+        result["room_bubble_reads"]=[item for item in result["room_bubble_reads"] if item["id"] in retained]
+    if data.get("name_scope")=="verified_chat_room":
+        # Mask any partial Edit too. Clipping cannot reveal an unverified draft.
+        approved={item["id"] for item in result.get("room_bubble_reads",[])}
+        masks=clipped_edit_masks(data,(x,y),result["bounds"],approved)
+        result["_room_mask_rects"]=masks
     if "names" in result:
         result["names"]=[name for name in result["names"] if name["id"] in retained]
     if "actionable" in result:
@@ -658,8 +669,10 @@ def room_edit_diagnostics(data):
 
 
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
-            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None):
+            native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None, read_bubbles=False):
     control = control or DesktopControl()
+    if read_bubbles and (scope!="room" or not include_names):
+        raise ValueError("invalid window scope")
     if scope not in (None,"main","room") or (scope is not None and
             (not include_names or not native_context or tab_target is not None)):
         raise ValueError("invalid window scope")
@@ -747,7 +760,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if include_names:
             if target_name is not None or result_title_key is not None:
                 raise ValueError("invalid UIA Name query")
-            args=("inspect_room_names",focus.title) if focus is not None else ("inspect_names","가")
+            args=(("inspect_room_bubbles" if read_bubbles else "inspect_room_names",focus.title)
+                  if focus is not None else ("inspect_names","가"))
         if result_title_key is not None:
             if not native_context or target_name is None or not re.fullmatch("[0-9a-f]{32}",result_title_key):
                 raise ValueError("invalid result title probe")
@@ -756,7 +770,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         if companion is not None:
             binding_options["main_xid"]=companion[0].id
         data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
-                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None)
+                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,allow_bubbles=read_bubbles)
         binding=data.get("context_binding")
         if ((scope is not None and binding is None) or
                 (binding is not None and binding["x11_window"]!=xid)):
@@ -837,6 +851,9 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             # frame repaints. Never overlay it on a different image, never
             # issue a ticket, and tell the user why only geometry is shown.
             data["room_frame_stable"]=whole_frame
+            if read_bubbles and not whole_frame:
+                # Never pair raw content with a changed frame.
+                data["room_bubble_reads"]=[]
             print("KAKAO_UIA_ROOM comparison",{"rows":len(data["rows"]),
                   "total":data["total"],"frame_stable":whole_frame,
                   "native_edit_probe":data["room_native_edit_probe"],
@@ -893,10 +910,12 @@ def public_room_preview(data):
     """Only the stable current room crop; obscure Edit contents in comparison."""
     image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
     draw=ImageDraw.Draw(image)
-    for row in data["rows"]:
-        if row[5]==50004:
-            x,y,w,h=row[1:5]
-            draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
+    # Allow exceptions only from the validated, aligned mask.
+    masks=data.get("_room_mask_rects")
+    if masks is None:
+        masks=clipped_edit_masks(data,data["bounds"][:2],data["bounds"],set())
+    for x,y,w,h in masks:
+        draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
     stream=BytesIO()
     image.save(stream,format="PNG")
     return base64.b64encode(stream.getvalue()).decode("ascii")

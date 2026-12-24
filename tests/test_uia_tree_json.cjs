@@ -237,8 +237,23 @@ test("both raw tree buttons read selected room scope after mobile input",async()
   f.session("viewer");f.scope("room","input");
   for(const btn of ["normal","button"]){
     await f.el(btn).fire("click");
-    assert.match(f.requests.at(-1),/scope=room$/);
+    assert.match(f.requests.at(-1),btn==="normal"?/scope=room&bubbles=false$/:/scope=room$/);
     assert.match(f.el("status").textContent,/열린 대화창/);
     f.el("dialog").close();
   }
+});
+
+test("room original JSON retains each readonly bubble provider separately; geometry JSON does not",async()=>{
+  const f=fixture(()=>({...tree,name_scope:"verified_chat_room",room_frame_stable:true,
+    rows:[[1,10,100,120,24,50004,1,0,0,0,0]],total:1,
+    names:[{id:1,status:"blocked_policy",source:null,name:null}],
+    room_bubble_reads:[{id:1,proof:"value_readonly",name:"",value:"합성",text:null,secret:"ignored"}]}));
+  f.scope("room");f.session("viewer");
+  await f.el("button").fire("click");
+  const raw=JSON.parse(f.el("json").value);
+  assert.deepEqual(raw.room_bubble_reads,[{id:1,proof:"value_readonly",name:"",value:"합성",text:null}]);
+  f.el("dialog").close();
+  await f.el("normal").fire("click");
+  assert.equal(JSON.parse(f.el("json").value).room_bubble_reads,undefined);
+  assert.match(f.requests.at(-1),/scope=room&bubbles=false$/);
 });

@@ -348,3 +348,23 @@ test("explicit mismatched requested_scope is rejected on result and error",async
     assert.notEqual(f.el("dialog").open,true);
   }
 });
+
+test("verified readonly bubble exposes three provider fields as text, never an action",async()=>{
+  const f=fixture(()=>({...room,room_bubble_reads:[{id:2,proof:"value_readonly",name:"",
+    value:"합성 <b>본문</b>",text:null}]}));f.scope("room");
+  f.session("viewer");await f.el("button").fire("click");
+  const cell=f.el("rows").children[1].children[4].textContent;
+  assert.match(cell,/읽기 전용 말풍선/);
+  assert.match(cell,/Name: \(빈 값\)/);
+  assert.match(cell,/Value: 합성 <b>본문<\/b>/);
+  assert.match(cell,/Text: 미제공/);
+  assert.equal(f.el("confirm-empty").hidden,true);
+  assert.equal(f.el("open").hidden,true);
+});
+
+test("unstable room frame never displays even a stray bubble text receipt",async()=>{
+  const f=fixture(()=>({...room,room_frame_stable:false,room_bubble_reads:[{id:2,proof:"value_readonly",
+    name:"불안정",value:"불안정",text:"불안정"}]}));f.scope("room");
+  f.session("viewer");await f.el("button").fire("click");
+  assert.doesNotMatch(f.el("rows").children[1].children[4].textContent,/불안정/);
+});
