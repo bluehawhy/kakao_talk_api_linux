@@ -227,3 +227,110 @@ class CaretReviewTests(TestCase):
             receipt["rows"].insert(1,[14,63,159,169,150,50026,0,0,0,0,0])
             receipt["names"][0]["name"]="Other"
             self.assertFalse(self.service._media_append(before,target,self.auth))
+
+    def reconcile_observation(self):
+        return (self.sample.target,("stable",),(),b"same"),{
+            "text":c.TEST_TEXT,"direction":"outgoing","timestamp":"오전 3:05","unread_count":1}
+
+    def test_reconcile_only_existing_unique_attempt_and_no_native_action(self):
+        self.as_heart()
+        observation=self.reconcile_observation()
+        self.ledger.reviewed_attempt.return_value=("prior","dispatch_unknown")
+        with patch.object(self.service,"_reconcile_observe",return_value=observation) as observe:
+            preview=self.service.preview_reconcile("viewer",self.auth)
+            self.assertEqual(preview["state"],"reconcile_preview")
+            self.assertEqual(preview["readback"]["unread_count"],1)
+            with self.assertRaisesRegex(DesktopError,"self_review_confirmation"):
+                self.service.reconcile("viewer",preview["ticket"],self.auth)
+            self.native.assert_not_called()
+            result=self.service.reconcile("viewer",preview["ticket"],self.auth,identity_confirmed=True)
+            self.assertEqual(result["state"],"outgoing_reconciled")
+            self.assertTrue(result["outgoing_verified"])
+            self.assertFalse(result["delivery_verified"])
+            self.ledger.reconcile_reviewed.assert_called_once_with(self.service._fingerprint("send"),"prior","dispatch_unknown")
+            self.assertEqual(observe.call_count,3)
+            with self.assertRaisesRegex(DesktopError,"self_review_ticket"):
+                self.service.reconcile("viewer",preview["ticket"],self.auth,identity_confirmed=True)
+        self.native.assert_not_called()
+
+    def test_reconcile_changed_current_observation_or_existing_final(self):
+        observation=self.reconcile_observation()
+        self.ledger.reviewed_attempt.return_value=("prior","dispatched_unconfirmed")
+        with patch.object(self.service,"_reconcile_observe",side_effect=[observation,observation,((),{})]):
+            preview=self.service.preview_reconcile("viewer",self.auth)
+            with self.assertRaisesRegex(DesktopError,"self_review_changed"):
+                self.service.reconcile("viewer",preview["ticket"],self.auth)
+        self.ledger.reconcile_reviewed.assert_not_called()
+        self.ledger.reviewed_attempt.return_value=("prior","outgoing_bubble_verified")
+        with patch.object(self.service,"_reconcile_observe",return_value=observation):
+            self.assertEqual(self.service.preview_reconcile("viewer",self.auth)["state"],"already_verified")
+        self.native.assert_not_called()
+
+    def test_reconciliation_observation_rejects_later_unknown_parent(self):
+        target=self.sample.target
+        receipt={"_native_room_focus":target.focus,
+                 "context_binding":{"x11_window":target.focus.window},
+                 "window_identity":{"x11":{"rect":target.rect}},
+                 "bounds":(0,0,400,600),"rows":[
+                     [20,0,340,390,55,50020,0,0,0,0,0]],
+                 "names":[{"id":20,"name":c.TEST_TEXT+", 읽지 않음 1, 오전 3:05","status":"read"}],
+                 "raw_name_scope":[20]}
+        entry=((0,340,390,395),"outgoing",c.TEST_TEXT,"uia","read",(250,350,380,390))
+        with patch.object(c,"inspect",return_value=receipt), patch.object(
+            c,"_parent_entries",side_effect=lambda view,metadata: (metadata.update({entry[0]:{"timestamp":"오전 3:05","unread_count":1}}) or [((0,50,390,100),None,None,None,"provider_unavailable",None),entry])), patch.object(c,"_photo_entries",return_value=[]), patch.object(
+            self.service,"_target",return_value=target):
+            _,latest=self.service._reconcile_observe(self.auth)
+            self.assertEqual(latest["unread_count"],1)
+            self.assertEqual(latest["timestamp"],"오전 3:05")
+            receipt["rows"].append([30,0,400,390,30,50020,0,0,0,0,0])
+            with self.assertRaisesRegex(DesktopError,"self_review_history"):
+                self.service._reconcile_observe(self.auth)
+        self.native.assert_not_called()
+
+    def test_durable_final_fingerprint_blocks_new_draft(self):
+        self.ledger.reviewed_fingerprint_exists.return_value=True
+        with self.assertRaisesRegex(DesktopError,"self_review_prior_attempt"):
+            self.service.preview("viewer","draft",self.auth)
+        self.native.assert_not_called()
+
+
+class ReviewedLedgerTests(TestCase):
+    def test_only_unique_existing_attempt_reconciles_and_disposition_persists(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        import sqlite3
+        with TemporaryDirectory() as d:
+            path=Path(d)/"ledger.sqlite"
+            ledger=c.Ledger(path)
+            with self.assertRaisesRegex(c.NamedChatError,"self_review_reconcile_record"):
+                ledger.reviewed_attempt("fp")
+            ledger.begin("a","fp")
+            ledger.change("a","prepared","dispatching")
+            with self.assertRaisesRegex(c.NamedChatError,"self_review_reconcile_record"):
+                ledger.reviewed_attempt("fp")
+            ledger.change("a","dispatching","dispatch_unknown")
+            self.assertEqual(ledger.reviewed_attempt("fp"),("a","dispatch_unknown"))
+            with self.assertRaisesRegex(c.NamedChatError,"self_review_reconcile_record"):
+                ledger.reconcile_reviewed("other","a","dispatch_unknown")
+            ledger.reconcile_reviewed("fp","a","dispatch_unknown")
+            self.assertEqual(ledger.reviewed_attempt("fp"),("a","outgoing_bubble_verified"))
+            self.assertTrue(ledger.reviewed_fingerprint_exists("fp"))
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT disposition FROM reviewed_reconciliations").fetchone()[0],
+                    "existing_outgoing_operator_confirmed_prior_send")
+            with self.assertRaisesRegex(c.NamedChatError,"self_review_reconcile_record"):
+                ledger.reconcile_reviewed("fp","a","dispatch_unknown")
+
+    def test_multiple_attempts_never_reconciled(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as d:
+            ledger=c.Ledger(Path(d)/"ledger.sqlite")
+            for i in ["a","b"]:
+                ledger.begin(i,"fp")
+                ledger.change(i,"prepared","dispatching")
+                ledger.change(i,"dispatching","dispatched_unconfirmed")
+            with self.assertRaisesRegex(c.NamedChatError,"self_review_reconcile_record"):
+                ledger.reviewed_attempt("fp")
+            with self.assertRaisesRegex(c.NamedChatError,"self_review_reconcile_record"):
+                ledger.reconcile_reviewed("fp","a","dispatched_unconfirmed")

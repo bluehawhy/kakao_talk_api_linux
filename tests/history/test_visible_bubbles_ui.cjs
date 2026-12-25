@@ -80,3 +80,12 @@ test("media count from malformed result is not displayed as evidence",async()=>{
   const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,items:[],media_count});f.session("fixture");await f.el("read").fire("click");assert.doesNotMatch(f.el("status").textContent,/사진 항목/);
  }
 });
+test("parsed timestamp and outgoing unread count display as separate metadata, not message body",async()=>{
+ const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,items:[
+   {direction:"outgoing",source:"uia",status:"read",text:"fixed",timestamp:"오후 3:21",unread_count:1},
+   {direction:"incoming",source:"uia",status:"read",text:"incoming",timestamp:"08:00",unread_count:5},
+   {direction:"outgoing",source:"uia",status:"read",text:"other",timestamp:"<script>",unread_count:"7"}]});
+ f.session("fixture");await f.el("read").fire("click");const rows=f.el("items").children;
+ assert.equal(rows[0].children[1].textContent,"fixed");assert.match(rows[0].children[2].textContent,/오후 3:21/);assert.match(rows[0].children[2].textContent,/1/);
+ assert.equal(rows[1].children[2].textContent,"시간: 08:00");assert.equal(rows[2].children.length,2);
+});

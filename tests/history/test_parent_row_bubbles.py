@@ -123,3 +123,59 @@ class MediaParentRowsTests(TestCase):
         self.assertEqual(result["state"],"partial")
         self.assertEqual(result["media_count"],1)
         self.assertEqual([r["text"] for r in result["items"]],["hello"])
+
+class UnreadBadgeTests(TestCase):
+    def snapshot(self, body="테스트 전달"):
+        rows=[[29,0,653,1274,46,50020,0,0,0,0,0],
+              [30,1182,659,86,34,50004,0,0,0,0,0],
+              [31,1172,661,6,16,50020,0,0,0,0,0],
+              [32,1135,677,43,16,50020,0,0,0,0,0]]
+        names=[{"id":i,"status":"read","source":"uia_current_name","name":n} for i,n in
+               [(29,body+", 읽지 않음 1, 오전 3:05"),(31,"1"),(32,"오전 3:05")]]
+        return {"bounds":list(GEO),"rows":rows,"names":names,"raw_name_scope":[29,31,32],
+                "_native_room_focus":FOCUS,"context_binding":{"x11_window":17},
+                "window_identity":{"x11":{"rect":list(GEO)}}}
+    def test_actual_outgoing_badge_geometry_and_body_preserved(self):
+        d=self.snapshot("테스트, 전달\n다음 줄")
+        with patch.object(service.accessibility_overlay,"inspect",return_value=d):
+            result=service.capture_parent_rows(Mock(),FOCUS,Mock(),GEO,service.time.monotonic()+10)
+        item=result["items"][0]
+        self.assertEqual(item["text"],"테스트, 전달\n다음 줄")
+        self.assertEqual(item["unread_count"],1)
+        self.assertEqual(item["timestamp"],"오전 3:05")
+        self.assertEqual(len(service._parent_entries(d)[0]),6)
+
+    def test_literal_suffix_without_badge_is_not_stripped(self):
+        d=self.snapshot();d["rows"]=d["rows"][:2]
+        meta={}
+        entry=service._parent_entries(d,metadata=meta)[0]
+        self.assertEqual(entry[2],"테스트 전달, 읽지 않음 1")
+        self.assertNotIn("unread_count",meta[entry[0]])
+        # The full literal child value positively corroborates the original.
+        d["room_bubble_reads"]=[{"id":30,"name":"","value":"테스트 전달, 읽지 않음 1","text":None}]
+        self.assertEqual(service._parent_entries(d)[0][2],"테스트 전달, 읽지 않음 1")
+
+    def test_child_value_independently_corroborates_exact_strip(self):
+        d=self.snapshot();d["rows"]=d["rows"][:2]
+        d["room_bubble_reads"]=[{"id":30,"name":"","value":"테스트 전달","text":None}]
+        meta={};e=service._parent_entries(d,metadata=meta)[0]
+        self.assertEqual(e[2],"테스트 전달")
+        self.assertEqual(meta[e[0]]["unread_count"],1)
+
+    def test_incoming_suffix_is_ordinary_body(self):
+        d=self.snapshot();d["rows"][1][1]=25
+        entry=service._parent_entries(d)[0]
+        self.assertEqual((entry[1],entry[2]),("incoming","테스트 전달, 읽지 않음 1"))
+
+    def test_different_digits_and_duplicate_badge_conflict(self):
+        d=self.snapshot();d["names"][1]["name"]="2"
+        self.assertEqual(service._parent_entries(d)[0][4],"provider_conflict")
+        d=self.snapshot();d["rows"].append([33,1164,661,6,16,50020,0,0,0,0,0])
+        d["names"].append({"id":33,"status":"read","source":"uia_current_name","name":"1"})
+        d["raw_name_scope"].append(33)
+        self.assertEqual(service._parent_entries(d)[0][4],"provider_conflict")
+
+    def test_badge_without_matching_timestamp_preserves_literal(self):
+        d=self.snapshot();d["names"][2]["name"]="오전 3:06"
+        e=service._parent_entries(d)[0]
+        self.assertEqual(e[2],"테스트 전달, 읽지 않음 1")

@@ -335,6 +335,8 @@
             <button id="self-caret-send" type="button" disabled>본인 방 테스트 전달 · 전송 검수</button>
             <button id="self-caret-heart-draft" type="button" disabled>내사랑🩷 테스트 전달 · 빈 입력칸 검수</button>
             <button id="self-caret-heart-send" type="button" disabled>내사랑🩷 테스트 전달 · 전송 검수</button>
+            <button id="self-caret-reconcile" type="button" disabled>본인 방 · 읽기 전용 기존 전송 기록 대조</button>
+            <button id="self-caret-heart-reconcile" type="button" disabled>내사랑🩷 · 읽기 전용 기존 전송 기록 대조</button>
             <span id="self-caret-status" role="status" aria-live="polite"></span>
           </div>
           <fieldset class="controls" aria-label="Wine 입력 비교 진단">
@@ -2811,21 +2813,23 @@
       const draft=el("draft"),send=el("send"),dialog=el("dialog"),image=el("image"),confirm=el("confirm"),agree=el("agree"),
         prompt=el("prompt"),agreeText=el("agree-text"),facts=el("facts"),result=el("result"),status=el("status");
       const heartDraft=el("heart-draft"),heartSend=el("heart-send"),identity=el("identity"),history=el("history"),identityRow=el("identity-row"),historyRow=el("history-row"),title=el("title");
+      const reconcile=el("reconcile"),heartReconcile=el("heart-reconcile");
       let proof=null,stage=null,target=null,url=null,busy=false,sequence=0,seenImage=false,visualHistory=false;
       const attempted={self:{draft:false,send:false},heart:{draft:false,send:false}};
-      const ready=()=>!!proof&&!busy&&seenImage&&agree.checked&&(target!=="heart"||identity.checked&&(!visualHistory||history.checked));
+      const ready=()=>!!proof&&!busy&&(stage==="reconcile"||seenImage)&&agree.checked&&(target!=="heart"||identity.checked&&(!visualHistory||history.checked));
       const sync=()=>{
         draft.disabled=!token||busy||attempted.self.draft;
         send.disabled=!token||busy||attempted.self.send;
         heartDraft.disabled=!token||busy||attempted.heart.draft;
         heartSend.disabled=!token||busy||attempted.heart.send;
-        agree.disabled=!proof||busy||!seenImage;
+        reconcile.disabled=heartReconcile.disabled=!token||busy;
+        agree.disabled=!proof||busy||(stage!=="reconcile"&&!seenImage);
         identity.disabled=agree.disabled||target!=="heart";
         history.disabled=agree.disabled||!visualHistory;
         confirm.disabled=!ready();
       };
       const releaseImage=()=>{if(url)URL.revokeObjectURL(url);url=null;seenImage=false;image.removeAttribute("src");};
-      const clear=()=>{sequence++;proof=null;stage=null;target=null;visualHistory=false;busy=false;agree.checked=identity.checked=history.checked=false;identityRow.hidden=historyRow.hidden=true;facts.textContent="";prompt.textContent="";agreeText.textContent="";result.textContent="";releaseImage();sync();};
+      const clear=()=>{sequence++;proof=null;stage=null;target=null;visualHistory=false;busy=false;agree.checked=identity.checked=history.checked=false;identityRow.hidden=historyRow.hidden=true;facts.textContent="";prompt.textContent="";agreeText.textContent="";result.textContent="";releaseImage();image.hidden=false;sync();};
       const invalidate=()=>{if(dialog.open)dialog.close();clear();};
       const call=body=>api("/v1/desktop/chat-send/self-caret-review",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const failureText=error=>{
@@ -2840,6 +2844,7 @@
           self_review_confirmation:"명시적인 화면 확인이 필요해요.",
           self_review_prior_attempt:"이전 테스트 동작 기록이 있어 다시 실행하지 않아요.",
           self_review_history:"최근 보낸 말풍선을 확인하지 못했어요.",
+          self_review_reconcile_record:"기존 전송 요청을 유일하게 확인하지 못했어요.",
           self_review_invalid:"검수 요청이 올바르지 않아요."
         })[code]||"검수 결과를 확인하지 못했어요.";
         return reason+" ("+code+")";
@@ -2852,7 +2857,7 @@
       for(const event of ["kakao-chat-session","kakao-uia-foreground","kakao-uia-switch-start","kakao-chat-window-changed","kakao-chat-window-closed","pagehide"])window.addEventListener(event,invalidate);
       dialog.addEventListener("close",clear);
       const preview=async (kind,requested="self")=>{
-        if(!token||busy||attempted[requested][kind])return;
+        if(!token||busy||(kind!=="reconcile"&&attempted[requested][kind]))return;
         clear();busy=true;sync();
         const id=sequence,session=token;
         const releaseRead=uiaRoomIdentity.beginRead();
@@ -2860,6 +2865,27 @@
           const data=await call({action:"preview_"+kind,...(requested==="heart"?{target:"heart"}:{})});
           if(id!==sequence||session!==token)return;
           if((requested==="heart"&&data.target!=="heart")||(requested==="self"&&data.target&&data.target!=="self"))throw Error("invalid_review");
+          if(kind==="reconcile"){
+            if(!["reconcile_preview","already_verified"].includes(data.state)||typeof data.room_name!=="string"||!data.room_name||
+               (requested==="heart"&&data.room_name!=="내사랑🩷")||data.test_text!=="테스트 전달"||data.observed_latest_outgoing!==true||
+               data.readback?.direction!=="outgoing"||data.readback?.text!=="테스트 전달")throw Error("invalid_review");
+            if(data.state==="already_verified"){
+              if(data.outgoing_verified!==true||data.delivery_verified!==false)throw Error("invalid_review");
+              attempted[requested].draft=attempted[requested].send=true;
+              status.textContent="기존 전송 기록과 실제 보낸 말풍선은 이미 대조됐어요. 새 메시지를 입력하거나 보내지 않았으며, 상대방 수신 확인은 아닙니다.";return;
+            }
+            if(typeof data.ticket!=="string"||!data.ticket)throw Error("invalid_review");
+            proof=data.ticket;stage=kind;target=requested;image.hidden=true;
+            identityRow.hidden=requested!=="heart";historyRow.hidden=true;
+            title.textContent=data.room_name+" · 읽기 전용 기존 전송 기록 대조";
+            prompt.textContent="현재 확인된 마지막 보낸 말풍선: 테스트 전달 · 대상: "+data.room_name;
+            const observed={direction:"보낸 말",text:"테스트 전달"};
+            if(typeof data.readback.timestamp==="string"&&/^(?:(?:오전|오후) (?:[1-9]|1[0-2])|(?:[01]?\d|2[0-3])):[0-5]\d$/.test(data.readback.timestamp))observed.timestamp=data.readback.timestamp;
+            if(Number.isSafeInteger(data.readback.unread_count)&&data.readback.unread_count>=0&&data.readback.unread_count<=9999)observed.unread_count=data.readback.unread_count;
+            showFacts(observed);
+            agreeText.textContent="이미 1회 전송했고 그 뒤 실제 최신 보낸 말풍선을 확인했습니다. 이 동작은 기존 기록 대조만 하며 새로운 메시지를 입력하거나 보내지 않습니다.";
+            confirm.textContent="기존 전송 기록만 대조";dialog.showModal();return;
+          }
           if(data.state==="already_present"){status.textContent="마지막 보낸 말이 이미 ‘테스트 전달’입니다. 다시 보내지 않았어요.";attempted[requested].send=true;return;}
           if(data.state!=="preview"||data.stage!==kind||data.test_text!=="테스트 전달"||typeof data.room_name!=="string"||typeof data.ticket!=="string"||!data.png)throw Error("invalid_review");
           if(requested==="heart"&&(data.room_name!=="내사랑🩷"||!["one_to_one","unknown"].includes(data.room_kind)||
@@ -2878,10 +2904,11 @@
       };
       draft.addEventListener("click",()=>preview("draft"));send.addEventListener("click",()=>preview("send"));
       heartDraft.addEventListener("click",()=>preview("draft","heart"));heartSend.addEventListener("click",()=>preview("send","heart"));
+      reconcile.addEventListener("click",()=>preview("reconcile"));heartReconcile.addEventListener("click",()=>preview("reconcile","heart"));
       confirm.addEventListener("click",async()=>{
-        if(!token||!ready()||attempted[target][stage])return;
+        if(!token||!ready()||(stage!=="reconcile"&&attempted[target][stage]))return;
         const kind=stage,ticket=proof,id=sequence,session=token,requested=target,historyConfirmed=visualHistory&&history.checked;
-        proof=null;attempted[requested][kind]=true;agree.checked=identity.checked=history.checked=false;busy=true;sync();
+        proof=null;if(kind!=="reconcile")attempted[requested][kind]=true;agree.checked=identity.checked=history.checked=false;busy=true;sync();
         const body={action:kind,ticket,confirmed:true,...(requested==="heart"?{target:"heart"}:{})};
         if(requested==="heart")body.identity_confirmed=true;
         if(requested==="heart"&&kind==="send"&&historyConfirmed)body.history_confirmed=true;
@@ -2891,6 +2918,12 @@
           const data=await call(body);
           if(id!==sequence||session!==token)return;
           if((requested==="heart"&&data.target!=="heart")||(requested==="self"&&data.target&&data.target!=="self"))throw Error("invalid_review");
+          if(kind==="reconcile"){
+            if(!["outgoing_reconciled","already_verified"].includes(data.state)||data.outgoing_verified!==true||data.delivery_verified!==false)throw Error("invalid_review");
+            attempted[requested].draft=attempted[requested].send=true;
+            result.textContent="기존 전송 기록과 실제 보낸 말풍선 대조 완료. 새 메시지를 입력하거나 보내지 않았어요. 상대방 수신 확인은 아닙니다.";
+            status.textContent=result.textContent;return;
+          }
           if(data.facts)showFacts(data.facts);
           if(data.png)showImage(data.png);
           if((kind==="draft"&&data.state==="draft_blocked")||(kind==="send"&&data.state==="not_dispatched")){
@@ -2911,7 +2944,7 @@
             dispatch_unknown:"전송 여부 미확인. 다시 보내지 마세요."
           })[data.state]||"결과를 확인하지 못했습니다. 다시 동작하지 마세요. ("+String(data.state||"unknown")+")";
           status.textContent=result.textContent;
-        }catch(error){if(id===sequence){result.textContent="동작 결과 미확인. 다시 시도하지 마세요. "+failureText(error);status.textContent=result.textContent;}}
+        }catch(error){if(id===sequence){result.textContent=(kind==="reconcile"?"기존 기록 대조를 확인하지 못했어요. 새 전송 요청은 하지 않았습니다. ":"동작 결과 미확인. 다시 시도하지 마세요. ")+failureText(error);status.textContent=result.textContent;}}
         finally{releaseRead();if(id===sequence){busy=false;sync();}}
       });
       clear();
@@ -3599,7 +3632,14 @@
               time_budget:"시간 내에 확인하지 못했어요."
             })[row.status]||"내용을 확인하지 못했어요.";
             if(seen)readCount++;
-            li.append(label,text);fragment.append(li);
+            li.append(label,text);
+            if(seen){
+              const detail=[];
+              if(typeof row.timestamp==="string"&&/^(?:(?:오전|오후) (?:[1-9]|1[0-2])|(?:[01]?\d|2[0-3])):[0-5]\d$/.test(row.timestamp))detail.push("시간: "+row.timestamp);
+              if(row.direction==="outgoing"&&Number.isSafeInteger(row.unread_count)&&row.unread_count>=0&&row.unread_count<=9999)detail.push("접근성 미확인 인원 표시: "+row.unread_count);
+              if(detail.length){const meta=document.createElement("small");meta.textContent=detail.join(" · ");li.append(meta);}
+            }
+            fragment.append(li);
           }
           items.replaceChildren(fragment);
           const mediaCount=Number.isSafeInteger(data.media_count)&&data.media_count>0&&data.media_count<=24?data.media_count:0;

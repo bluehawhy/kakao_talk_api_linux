@@ -389,7 +389,66 @@ _PARENT_TIME = re.compile(r", (?:오전|오후) (?:[1-9]|1[0-2]):[0-5][0-9]\Z")
 _DATE_SEPARATOR = re.compile(r"^날짜(?:\s|$)")
 
 
-def _parent_entries(snapshot):
+_UNREAD_SUFFIX = re.compile(r", 읽지 않음 ([1-9][0-9]{0,3})\Z")
+_UNREAD_LABEL = re.compile(r"(?:읽지 않음 )?([1-9][0-9]{0,3})\Z")
+
+
+def _unread_metadata(snapshot,parent,child,body,stamp,direction,observed):
+    """Separate a provider unread suffix only with independent evidence.
+
+    The same words can be part of the sender's body. The actual Kakao badge
+    is a distinct small Text node beside the outgoing Edit, with a separate
+    timestamp in the same parent row. Never strip arbitrary comma fields.
+    """
+    match=_UNREAD_SUFFIX.search(body) if isinstance(body,str) else None
+    if match is None or direction!="outgoing":
+        return body,None,False
+    stripped=body[:match.start()]
+    if not _text_valid(stripped):
+        return body,None,False
+    expected=int(match.group(1))
+    names={r["id"]:r for r in snapshot.get("names",[])}
+    diagnostics={r["id"]:r.get("sources",{}) for r in snapshot.get("room_provider_diagnostics",[])}
+    raw_scope=set(snapshot.get("raw_name_scope",[]))
+    protected=set(snapshot.get("password_ids",[]))
+    px,py,pw,ph=parent[1:5]
+    cx,cy,cw,ch=child[1:5]
+    badges=[];times=[]
+    for r in snapshot.get("rows",[]):
+        idx,x,y,w,h,role,*_=r
+        if (idx in {parent[0],child[0]} or idx in protected or role!=50020 or
+            not (px<=x<x+w<=px+pw and py<=y<y+h<=py+ph)):
+            continue
+        name=names.get(idx,{})
+        label=name.get("name")
+        if (name.get("status")!="read" or not isinstance(label,str) or
+            name.get("source") not in {"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"} or
+            ("raw_name_scope" in snapshot and idx not in raw_scope) or
+            any(v.get("status")=="conflict" for v in diagnostics.get(idx,{}).values())):
+            continue
+        badge=_UNREAD_LABEL.fullmatch(label)
+        # At the observed normal/maximized scale the unread count sits just
+        # left of the Edit and shares its upper vertical band.
+        if (badge and 0<=cx-(x+w)<=24 and 1<=w<=64 and 6<=h<=36 and
+            abs(y-cy)<=max(8,ch//3) and min(y+h,cy+ch)>max(y,cy)):
+            badges.append((idx,int(badge.group(1))))
+        if (label==stamp and 0<=cx-(x+w)<=128 and 10<=w<=110 and 6<=h<=44 and
+            cy-ch//2<=y<cy+ch and y+h>=cy+ch//2):
+            times.append(idx)
+    if len(badges)>1 or len(times)>1 or (badges and badges[0][1]!=expected):
+        return body,None,True
+    proven_badge=(len(badges)==1 and len(times)==1 and badges[0][0]!=times[0])
+    # A complete independent child body can also corroborate exactly one
+    # removal, even if a provider does not publish separate metadata nodes.
+    proven_body=observed=={stripped}
+    if proven_badge or proven_body:
+        if observed and observed!={stripped}:
+            return body,None,True
+        return stripped,expected,False
+    return body,None,False
+
+
+def _parent_entries(snapshot,metadata=None):
     """Read independently scoped full-width message rows and contained Edits.
 
     Return no guessed sender/direction. A wide row with two child candidates,
@@ -414,6 +473,7 @@ def _parent_entries(snapshot):
     # The history row is wide; a message Edit is substantially narrower and
     # lies below the room title/header, not in the lower composer region.
     parents=[]
+    row_metadata={}
     for p in rows:
         i,x,y,w,h,role,*_=p
         if role!=50020 or w<width*.80 or y<64 or h>height*.55 or i in protected:
@@ -442,7 +502,9 @@ def _parent_entries(snapshot):
                           for v in diagnostics.get(idx,{}).values())
         observed={child_reads.get(child[0],{}).get(k) for k in ("name","value","text")}
         observed={v for v in observed if _text_valid(v)}
-        if direction is None or contradictory or (body is not None and observed and observed!={body}):
+        stamp=text[match.start()+2:] if match else None
+        body,unread,metadata_conflict=_unread_metadata(snapshot,p,child,body,stamp,direction,observed)
+        if direction is None or contradictory or metadata_conflict or (body is not None and observed and observed!={body}):
             status="provider_conflict"
         elif (not _text_valid(body) or source not in
             {"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"}
@@ -450,6 +512,10 @@ def _parent_entries(snapshot):
             status="provider_unavailable"
         else:
             status="read"
+        if status=="read":
+            row_metadata[rectangle(p)]={"timestamp":stamp}
+            if unread is not None:
+                row_metadata[rectangle(p)]["unread_count"]=unread
         parents.append((p,children,direction,body if status=="read" else None,
                         ("msaa" if source in {"legacy_iaccessible","msaa_name"} else "uia") if status=="read" else None,status))
     result=[]
@@ -461,7 +527,10 @@ def _parent_entries(snapshot):
             # an incoming/outgoing item without inventing its identity.
             result.append((rectangle(p),None,None,None,"provider_conflict",None))
         else:
-            result.append((rectangle(p),direction,body,source,status,rectangle(children[0])))
+            key=rectangle(p)
+            result.append((key,direction,body,source,status,rectangle(children[0])))
+            if metadata is not None and status=="read":
+                metadata[key]=row_metadata[key]
     return sorted(result,key=lambda e:(e[0][1],e[0][0],e[0][3]))
 
 
@@ -555,17 +624,18 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
         raise BubbleReadError("visible_bubbles_window_changed")
     media=_photo_entries(snapshot)
     media_regions={p for p,_,_ in media}
-    entries=[entry for entry in _parent_entries(snapshot) if entry[0] not in media_regions]
+    metadata={}
+    entries=[entry for entry in _parent_entries(snapshot,metadata=metadata) if entry[0] not in media_regions]
     if not media and (not entries or not any(e[4]=="read" for e in entries)):
         return None
     items=[]
     conflict=False
-    for _,direction,text,source,status,_ in entries:
+    for region,direction,text,source,status,_ in entries:
         if direction is None:
             conflict=True
             continue
         items.append({"direction":direction,"source":source,"status":status,"text":text,
-                      "ocr_score":None,"ocr_profile":None})
+                      "ocr_score":None,"ocr_profile":None,**metadata.get(region,{})})
     limited=len(items)>MAX_ROWS
     items=items[-MAX_ROWS:]
     read_count=sum(i["status"]=="read" for i in items)

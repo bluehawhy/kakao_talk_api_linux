@@ -94,3 +94,38 @@ class SelfCaretReviewApiTests(TestCase):
         self.heart.send.assert_not_called()
         self.service.draft.assert_not_called()
         self.service.send.assert_not_called()
+
+    def test_reconciliation_has_separate_read_only_dispatch_and_confirmation(self):
+        for target,service in (({},self.service),({"target":"heart"},self.heart)):
+            service.preview_reconcile.return_value={"state":"reconcile_preview"}
+            service.reconcile.return_value={"state":"outgoing_reconciled","outgoing_verified":True,"delivery_verified":False}
+            response=self.post({"action":"preview_reconcile",**target})
+            self.assertEqual(response.json()["state"],"reconcile_preview")
+            self.assertEqual(response.headers["cache-control"],"no-store")
+            service.preview_reconcile.assert_called_once()
+            confirmed={"identity_confirmed":True} if target else {}
+            response=self.post({"action":"reconcile","ticket":TOKEN,"confirmed":True,**target,**confirmed})
+            self.assertEqual(response.json()["state"],"outgoing_reconciled")
+            self.assertFalse(response.json()["delivery_verified"])
+            service.reconcile.assert_called_once()
+            self.assertEqual(service.reconcile.call_args.kwargs,{"confirmed":True,**confirmed})
+            service.draft.assert_not_called()
+            service.send.assert_not_called()
+
+    def test_reconciliation_rejects_arbitrary_actions_and_missing_confirmation(self):
+        for body in (
+            {"action":"preview_reconcile","ticket":TOKEN},
+            {"action":"preview_reconcile","confirmed":True},
+            {"action":"reconcile","ticket":TOKEN},
+            {"action":"reconcile","ticket":TOKEN,"confirmed":False},
+            {"action":"reconcile","ticket":TOKEN,"confirmed":True,"request_id":RID},
+            {"action":"reconcile","ticket":TOKEN,"confirmed":True,"target":"heart"},
+            {"action":"reconcile","ticket":TOKEN,"confirmed":True,"target":"heart","identity_confirmed":True,"history_confirmed":True},
+            {"action":"reconcile","ticket":TOKEN,"confirmed":True,"text":"anything"},
+        ):
+            self.assertEqual(self.post(body).status_code,422,body)
+        for service in (self.service,self.heart):
+            service.preview_reconcile.assert_not_called()
+            service.reconcile.assert_not_called()
+            service.draft.assert_not_called()
+            service.send.assert_not_called()

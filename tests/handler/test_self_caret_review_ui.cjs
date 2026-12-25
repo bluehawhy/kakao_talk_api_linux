@@ -94,3 +94,28 @@ test("heart send with complete native history does not send a visual history att
  await f.el("heart-send").fire("click");f.el("image").fire("load");f.el("agree").checked=f.el("identity").checked=true;f.el("agree").fire("change");assert.equal(f.el("history-row").hidden,true);await f.el("confirm").fire("click");
  assert.deepEqual(f.requests[1],{action:"send",ticket:"opaque",confirmed:true,target:"heart",identity_confirmed:true,request_id:"uuid"});
 });
+const reconcPreview=(who="self",extra={})=>({state:"reconcile_preview",room_name:who==="heart"?"내사랑🩷":"self",...(who==="heart"?{target:"heart"}:{}),ticket:"reconcile-opaque",test_text:"테스트 전달",observed_latest_outgoing:true,readback:{direction:"outgoing",text:"테스트 전달",timestamp:"오후 3:21",unread_count:1},...extra});
+test("existing self record comparison never requests draft, send or a send UUID",async()=>{
+ const f=fixture(b=>b.action==="preview_reconcile"?reconcPreview():{state:"outgoing_reconciled",outgoing_verified:true,delivery_verified:false});
+ await f.el("reconcile").fire("click");assert.equal(f.el("dialog").open,true);assert.equal(f.el("image").hidden,true);assert.equal(f.el("confirm").disabled,true);
+ assert.match(f.el("facts").textContent,/오후 3:21/);f.el("agree").checked=true;f.el("agree").fire("change");await f.el("confirm").fire("click");await f.el("confirm").fire("click");
+ assert.deepEqual(f.requests,[{action:"preview_reconcile"},{action:"reconcile",ticket:"reconcile-opaque",confirmed:true}]);assert.match(f.el("status").textContent,/새 메시지를 입력하거나 보내지 않았어요/);assert.match(f.el("status").textContent,/수신 확인은 아닙니다/);assert.equal(f.el("draft").disabled,true);assert.equal(f.el("send").disabled,true);assert.equal(f.el("reconcile").disabled,false);
+});
+test("heart reconciliation requires explicit identity and no stale current-window ticket",async()=>{
+ const f=fixture(b=>b.action==="preview_reconcile"?reconcPreview("heart"):{state:"already_verified",target:"heart",outgoing_verified:true,delivery_verified:false});
+ await f.el("heart-reconcile").fire("click");f.el("agree").checked=true;f.el("agree").fire("change");assert.equal(f.el("confirm").disabled,true);
+ f.el("identity").checked=true;f.el("identity").fire("change");f.window.fire("kakao-uia-foreground");await f.el("confirm").fire("click");assert.equal(f.requests.length,1);
+ await f.el("heart-reconcile").fire("click");f.el("agree").checked=f.el("identity").checked=true;f.el("agree").fire("change");await f.el("confirm").fire("click");
+ assert.deepEqual(f.requests,[{action:"preview_reconcile",target:"heart"},{action:"preview_reconcile",target:"heart"},{action:"reconcile",ticket:"reconcile-opaque",confirmed:true,target:"heart",identity_confirmed:true}]);
+});
+test("reconciliation rejects wrong room, text, direction or not-latest evidence",async()=>{
+ for(const extra of [{room_name:"other"},{test_text:"other"},{observed_latest_outgoing:false},{readback:{direction:"incoming",text:"테스트 전달"}},{readback:{direction:"outgoing",text:"other"}}]){
+  const f=fixture(()=>reconcPreview("heart",extra));await f.el("heart-reconcile").fire("click");assert.equal(f.el("dialog").open,false);assert.equal(f.el("confirm").disabled,true);
+ }
+});
+
+test("already verified preview is read-only terminal success without a ticket or confirmation request",async()=>{
+ const f=fixture(()=>{const data=reconcPreview("heart",{state:"already_verified",outgoing_verified:true,delivery_verified:false});delete data.ticket;return data;});
+ await f.el("heart-reconcile").fire("click");assert.equal(f.el("dialog").open,false);assert.equal(f.el("confirm").disabled,true);assert.equal(f.el("heart-draft").disabled,true);assert.equal(f.el("heart-send").disabled,true);assert.equal(f.el("heart-reconcile").disabled,false);assert.equal(f.el("draft").disabled,false);
+ await f.el("confirm").fire("click");assert.deepEqual(f.requests,[{action:"preview_reconcile",target:"heart"}]);assert.match(f.el("status").textContent,/이미 대조/);
+});

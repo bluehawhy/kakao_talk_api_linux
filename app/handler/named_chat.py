@@ -81,6 +81,58 @@ class Ledger:
         except sqlite3.Error:
             raise NamedChatError("request_store_unavailable",503) from None
 
+    def reviewed_fingerprint_exists(self, fingerprint: str):
+        """Never allow a diagnostic input or send to restart an attempted test."""
+        try:
+            with closing(self._connect()) as c:
+                return c.execute(
+                    "SELECT 1 FROM requests WHERE fingerprint = ? AND state IN "
+                    "('dispatching','dispatch_unknown','dispatched_unconfirmed','outgoing_bubble_verified') LIMIT 1",
+                    (fingerprint,)).fetchone() is not None
+        except sqlite3.Error:
+            raise NamedChatError("request_store_unavailable",503) from None
+
+    def reviewed_attempt(self, fingerprint: str):
+        """Only one actual prior attempted reviewed send can be reconciled."""
+        try:
+            with closing(self._connect()) as c:
+                rows=c.execute(
+                    "SELECT id,state FROM requests WHERE fingerprint = ? AND state IN "
+                    "('dispatching','dispatch_unknown','dispatched_unconfirmed','outgoing_bubble_verified')",
+                    (fingerprint,)).fetchall()
+                if len(rows)!=1 or rows[0][1]=="dispatching":
+                    raise NamedChatError("self_review_reconcile_record")
+                return tuple(rows[0])
+        except sqlite3.Error:
+            raise NamedChatError("request_store_unavailable",503) from None
+
+    def reconcile_reviewed(self, fingerprint: str, request_id: str, expected: str):
+        """CAS an existing attempted send; record the evidence disposition only."""
+        if expected not in {"dispatch_unknown","dispatched_unconfirmed"}:
+            raise NamedChatError("self_review_reconcile_record")
+        try:
+            with closing(self._connect()) as c:
+                c.execute("BEGIN IMMEDIATE")
+                rows=c.execute(
+                    "SELECT id,state FROM requests WHERE fingerprint = ? AND state IN "
+                    "('dispatching','dispatch_unknown','dispatched_unconfirmed','outgoing_bubble_verified')",
+                    (fingerprint,)).fetchall()
+                if rows!=[(request_id,expected)]:
+                    c.rollback()
+                    raise NamedChatError("self_review_reconcile_record")
+                c.execute("CREATE TABLE IF NOT EXISTS reviewed_reconciliations ("
+                          "id TEXT PRIMARY KEY, disposition TEXT NOT NULL, observed_at INTEGER NOT NULL)")
+                c.execute("INSERT INTO reviewed_reconciliations VALUES (?, ?, ?)",
+                          (request_id,"existing_outgoing_operator_confirmed_prior_send",int(time.time())))
+                if c.execute("UPDATE requests SET state = 'outgoing_bubble_verified' "
+                             "WHERE id = ? AND fingerprint = ? AND state = ?",
+                             (request_id,fingerprint,expected)).rowcount!=1:
+                    c.rollback()
+                    raise NamedChatError("self_review_reconcile_record")
+                c.commit()
+        except sqlite3.Error:
+            raise NamedChatError("request_store_unavailable",503) from None
+
     def begin(self, request_id: str, fingerprint: str):
         try:
             with closing(self._connect()) as c:

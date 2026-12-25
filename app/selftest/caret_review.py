@@ -21,7 +21,7 @@ from app.handler.internal_draft import current_focus, composer_rect
 from app.handler.named_chat import Ledger, NamedChatError
 from app.desktop.window_maximize import Window, alternate_verified_mode
 from app.handler.strict_send_proof import TailProof
-from app.history.visible_bubbles import capture_parent_rows, _parent_entries
+from app.history.visible_bubbles import capture_parent_rows, _parent_entries, _photo_entries
 from app.uia.accessibility_overlay import align_snapshot, parse, _crop, inspect
 
 
@@ -124,6 +124,7 @@ class ReviewedSelfCaret:
         self.hybrid=current.hybrid
         self.ledger=ledger if ledger is not None else Ledger(Path("/data/wine/.kakao-self-caret-review-v1.sqlite3"))
         self.tickets={}
+        self.reconcile_tickets={}
         self.attempt=None
 
     def _owner(self):
@@ -147,6 +148,117 @@ class ReviewedSelfCaret:
         if target.focus!=focus or not target.native.foreground:
             _fail("self_review_target")
         return target
+
+    def _reconcile_observe(self,authorize):
+        """One read-only native current-root observation; never focus the Edit."""
+        target=self._target(authorize)
+        view=inspect(authorize,self.hybrid.desktop,scope="room",include_names=True,
+                     native_context=True,read_bubbles=True,allow_unpainted_read=True,
+                     provider_diagnostics=True,native_timeout=3)
+        self._check_target(target,authorize)
+        if (view.get("_native_room_focus")!=target.focus or
+            view.get("context_binding",{}).get("x11_window")!=target.focus.window or
+            tuple(view.get("window_identity",{}).get("x11",{}).get("rect",()))!=target.rect):
+            _fail("self_review_changed")
+        w,h=view.get("bounds",(0,0,0,0))[2:]
+        if w<=0 or h<=0:
+            _fail("self_review_history")
+        photos=_photo_entries(view)
+        media={p for p,_,_ in photos}
+        metadata={}
+        entries=[e for e in _parent_entries(view,metadata=metadata) if e[0] not in media]
+        # For reconciliation (not a send), an earlier clipped or unavailable
+        # message is not evidence of the terminal row. Require every earlier
+        # candidate to be wholly above the verified final outgoing row.
+        if not entries:
+            _fail("self_review_history")
+        latest=entries[-1]
+        rect=latest[0]
+        if (latest[4]!="read" or latest[3] not in {"uia","msaa"} or
+            latest[1]!="outgoing" or latest[2]!=TEST_TEXT or
+            not (0<=rect[0]<rect[2]<=w and 64<=rect[1]<rect[3]<=h) or
+            any(e[0][3]>rect[1] for e in entries[:-1]) or
+            any(p[3]>rect[1] for p in media)):
+            _fail("self_review_history")
+        rows=view.get("rows",[])
+        names={n["id"]:n for n in view.get("names",[])}
+        raw=set(view.get("raw_name_scope",[]))
+        protected=set(view.get("password_ids",[]))
+        # Require exact final row Name from the scoped tree, and reject other
+        # wide rows later in the viewport (media, text, or unknown).
+        matches=[]
+        for r in rows:
+            i,x,y,rw,rh,role,*_=r
+            if role!=50020 or rw<w*.8 or y<64:
+                continue
+            rr=(x,y,x+rw,y+rh)
+            if rr==rect:
+                n=names.get(i,{})
+                if (i in raw and i not in protected and n.get("status")=="read" and
+                    isinstance(n.get("name"),str)):
+                    matches.append(n["name"])
+            elif y>=rect[1]:
+                _fail("self_review_history")
+        if len(matches)!=1:
+            _fail("self_review_history")
+        # No raw conversation text is persisted. Stable hashes of observed
+        # row names and bodies bind the two observations to the same viewport.
+        seq=tuple((e[0],e[1],e[4],hashlib.sha256(e[2].encode()).digest() if isinstance(e[2],str) else None) for e in entries)
+        photo_seq=tuple(photos)
+        name_digest=hashlib.sha256(matches[0].encode()).digest()
+        latest_public={"text":TEST_TEXT,"direction":"outgoing","source":latest[3]}
+        final_metadata=metadata.get(rect,{})
+        stamp=final_metadata.get("timestamp")
+        unread=final_metadata.get("unread_count")
+        if isinstance(stamp,str) and re.fullmatch(r"(?:오전|오후) (?:[1-9]|1[0-2]):[0-5][0-9]",stamp):
+            latest_public["timestamp"]=stamp
+        if type(unread) is int and unread>0:
+            latest_public["unread_count"]=unread
+        return (target,seq,photo_seq,name_digest),latest_public
+
+    def _reconcile_public(self,latest,*,evidence="existing_outgoing_observed"):
+        return {"target":self.target,"room_name":self._owner(),"test_text":TEST_TEXT,
+                "readback":latest,"observed_latest_outgoing":True,"evidence":evidence,
+                "delivery_verified":False}
+
+    def preview_reconcile(self,session,authorize):
+        with desktop_transaction(timeout=5):
+            authorize()
+            session_hash=_session(session)
+            fp=self._fingerprint("send")
+            attempt=self.ledger.reviewed_attempt(fp)
+            before,latest=self._reconcile_observe(authorize)
+            after,again=self._reconcile_observe(authorize)
+            if before!=after or latest!=again or self.ledger.reviewed_attempt(fp)!=attempt:
+                _fail("self_review_changed")
+            public=self._reconcile_public(latest)
+            if attempt[1]=="outgoing_bubble_verified":
+                return {"state":"already_verified","outgoing_verified":True,**self._reconcile_public(latest,evidence="existing_verified_record_and_current_outgoing")}
+            self.reconcile_tickets.clear()
+            ticket=secrets.token_urlsafe(24)
+            self.reconcile_tickets[ticket]=(time.monotonic()+60,session_hash,attempt,before,latest)
+            print("KAKAO_REVIEWED_CARET",self.target,"reconcile_preview","latest_outgoing_read",flush=True)
+            return {"state":"reconcile_preview","stage":"reconcile","ticket":ticket,**public}
+
+    def reconcile(self,session,ticket,authorize,confirmed=True,identity_confirmed=False):
+        with desktop_transaction(timeout=5):
+            authorize()
+            if confirmed is not True or (self.target=="heart" and identity_confirmed is not True):
+                _fail("self_review_confirmation")
+            proof=self.reconcile_tickets.pop(ticket,None)
+            if not proof or proof[0]<=time.monotonic() or proof[1]!=_session(session):
+                _fail("self_review_ticket")
+            _,_,attempt,before,latest=proof
+            observed,latest_now=self._reconcile_observe(authorize)
+            if observed!=before or latest_now!=latest:
+                _fail("self_review_changed")
+            fp=self._fingerprint("send")
+            self.ledger.reconcile_reviewed(fp,*attempt)
+            # Reconciliation is observation and operator confirmation, never
+            # a native dispatch or proof of recipient delivery.
+            self.attempt=None
+            print("KAKAO_REVIEWED_CARET",self.target,"reconcile","existing_outgoing_verified",flush=True)
+            return {"state":"outgoing_reconciled","outgoing_verified":True,**self._reconcile_public(latest,evidence="existing_outgoing_operator_confirmed_prior_send")}
 
     def _native(self,mode,target,rect,timeout=8):
         return _run("wine","/opt/kakao/kakao-accessibility.exe",mode,target.focus.title,
@@ -265,7 +377,8 @@ class ReviewedSelfCaret:
             sample=self._snapshot(authorize)
             self._stage(sample,stage)
             if stage=="draft":
-                if self.attempt is not None or self.ledger.unresolved_fingerprint(self._fingerprint("draft")):
+                if (self.attempt is not None or self.ledger.unresolved_fingerprint(self._fingerprint("draft")) or
+                    self.ledger.reviewed_fingerprint_exists(self._fingerprint("send")) is True):
                     _fail("self_review_prior_attempt")
             else:
                 self._prior(session,sample.target)
@@ -313,7 +426,8 @@ class ReviewedSelfCaret:
                 _fail("self_review_confirmation")
             sample,_=self._consume(session,ticket,"draft",authorize,confirmed)
             fp=self._fingerprint("draft")
-            if self.attempt is not None or self.ledger.unresolved_fingerprint(fp):
+            if (self.attempt is not None or self.ledger.unresolved_fingerprint(fp) or
+                self.ledger.reviewed_fingerprint_exists(self._fingerprint("send")) is True):
                 _fail("self_review_prior_attempt")
             draft_id=str(uuid4())
             self._check_target(sample.target,authorize)

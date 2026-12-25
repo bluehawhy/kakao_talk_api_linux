@@ -2540,7 +2540,7 @@ _heart_caret_review=ReviewedSelfCaret(_current_chat,target="heart")
 
 class SelfCaretReviewRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
-    action: Literal["preview_draft","draft","preview_send","send"]
+    action: Literal["preview_draft","draft","preview_send","send","preview_reconcile","reconcile"]
     ticket: StrictStr | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
     confirmed: StrictBool | None=None
     request_id: UUID4 | None=None
@@ -2562,7 +2562,10 @@ def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=He
         if body.action.startswith("preview_"):
             if body.model_fields_set!={"action"} | target_fields:
                 return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
-            result=service.preview(authorization,body.action.removeprefix("preview_"),auth)
+            if body.action=="preview_reconcile":
+                result=service.preview_reconcile(authorization,auth)
+            else:
+                result=service.preview(authorization,body.action.removeprefix("preview_"),auth)
         else:
             expected={"action","ticket","confirmed"} | target_fields | ({"request_id"} if body.action=="send" else set())
             kwargs={"confirmed":True}
@@ -2581,6 +2584,8 @@ def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=He
                 return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
             if body.action=="draft":
                 result=service.draft(authorization,body.ticket,auth,**kwargs)
+            elif body.action=="reconcile":
+                result=service.reconcile(authorization,body.ticket,auth,**kwargs)
             else:
                 result=service.send(authorization,body.ticket,str(body.request_id),auth,**kwargs)
         return JSONResponse({**result,"target":"heart"} if heart else result,headers=NO_STORE)
@@ -2596,6 +2601,8 @@ def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=He
             "self_review_changed","self_review_ticket","self_review_confirmation",
             "self_review_prior_attempt","self_review_history","self_review_invalid",
             "self_review_identity","self_review_room_kind","self_review_history_confirmation",
+            "self_review_reconcile_unavailable","self_review_reconcile_changed","self_review_reconcile_missing",
+            "self_review_reconcile_ambiguous","self_review_reconcile_history","self_review_reconcile_record",
         }
         return JSONResponse({"detail":{"code":code if code in allowed else "self_review_unavailable"}},status_code=409,headers=NO_STORE)
 
