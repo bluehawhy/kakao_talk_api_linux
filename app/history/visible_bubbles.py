@@ -409,6 +409,13 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history
                         "accessibility_context_binding_unverified","accessibility_room_context_unverified"}:
             raise BubbleReadError("visible_bubbles_window_changed") from None
         return {},set()
+    except ValueError:
+        if not history_only:
+            raise  # preserve strict send-proof error behavior
+        # Malformed or contradictory native diagnostic data is neither provider
+        # absence nor success. Preserve the explicit schema error and never
+        # proceed to another source using this failed room snapshot.
+        raise BubbleReadError("visible_bubbles_native_invalid") from None
     hybrid._guard_room(focus,authorize)
     if (snapshot.get("_native_room_focus")!=focus or
             snapshot.get("context_binding",{}).get("x11_window")!=focus.window or

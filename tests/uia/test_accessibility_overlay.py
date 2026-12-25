@@ -423,6 +423,10 @@ class RawNameTests(unittest.TestCase):
         sources["uia_current_name"]={"status":"read","hr":0,"type":8,"length":len(private)}
         self.data["main_text_reads"]=[{"id":5,"proof":"static_text","name":private,"value":None,"text":None}]
         self.data["main_provider_diagnostics"]=[{"id":5,"sources":sources}]
+        self.data["main_provider_scope"]=[{"id":5,"role":50020,"offscreen":0,"password":0,
+            "offscreen_hr":-2147467263,"password_hr":-2147467263,
+            "offscreen_getter":-1,"password_getter":-1}]
+        self.data["rows"][4][6]=0
         with self.assertRaises(ValueError):self.parse()
         shell=Shell(10,15,"4","카카오톡",400,640)
         control=Mock();control.screenshot_png.side_effect=[picture("red"),picture("blue")]
@@ -445,6 +449,7 @@ class RawNameTests(unittest.TestCase):
             self.assertEqual(response.status_code,200)
             self.assertTrue(inspect.call_args.kwargs["provider_diagnostics"])
             self.assertEqual(response.json()["main_provider_diagnostics"],self.data["main_provider_diagnostics"])
+            self.assertEqual(response.json()["main_provider_scope"],self.data["main_provider_scope"])
             self.assertEqual(response.json()["main_text_reads"],self.data["main_text_reads"])
             self.assertNotIn("action_ticket",response.json())
 
@@ -906,7 +911,11 @@ class SeparateWindowContextTests(unittest.TestCase):
                                    "length":len(private.encode("utf-16-le"))//2}
         self.data.update(room_bubble_boundary=416,room_bubble_reads=[],
             room_text_reads=[{"id":5,"proof":"static_text","name":private,"value":None,"text":None}],
-            room_provider_diagnostics=[{"id":5,"sources":source}])
+            room_provider_diagnostics=[{"id":5,"sources":source}],
+            room_provider_scope=[{"id":5,"role":50020,"offscreen":0,"password":0,
+                "offscreen_hr":-2147467263,"password_hr":-2147467263,
+                "offscreen_getter":-1,"password_getter":-1}])
+        self.data["rows"][4][6]=0
         # Strict-send and old room reader cannot accept extended metadata.
         with self.assertRaises(ValueError):
             overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,allow_bubbles=True)
@@ -926,6 +935,7 @@ class SeparateWindowContextTests(unittest.TestCase):
             self.assertEqual(response.status_code,200)
             self.assertEqual(response.json()["room_text_reads"],self.data["room_text_reads"])
             self.assertEqual(response.json()["room_provider_diagnostics"],self.data["room_provider_diagnostics"])
+            self.assertEqual(response.json()["room_provider_scope"],self.data["room_provider_scope"])
             self.assertNotIn("action_ticket",response.json())
             self.assertTrue(inspect.call_args.kwargs["provider_diagnostics"])
 

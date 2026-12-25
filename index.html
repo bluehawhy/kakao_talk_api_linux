@@ -1996,9 +1996,37 @@
            scopeCheck(data,"room")&&Array.isArray(data.rows)&&
            (nativeOnly||data.room_frame_stable===true&&data.frame_stable!==false);
       };
+      // New receipts attest explicit property checks independently from the
+      // old visibility getter. They are reading evidence only, never tickets.
+      const providerScope=data=>{
+        const main=data?.name_scope==="signed_in_main", field=main?"main_provider_scope":"room_provider_scope";
+        if(!(main?mainReadAllowed(data):roomReadAllowed(data))||!Array.isArray(data[field]))return [];
+        const diagnostics=main?data.main_provider_diagnostics:data.room_provider_diagnostics;
+        if(!Array.isArray(diagnostics)||data[field].length!==diagnostics.length)return [];
+        const ids=new Set(diagnostics.map(d=>d?.id));
+        if(ids.size!==diagnostics.length||!Array.from(ids).every(Number.isInteger))return [];
+        const roles=main?[50020,50034,50035]:[50004,50020,50034,50035],result=[],seen=new Set();
+        const validHr=hr=>Number.isInteger(hr)&&hr>=-2147483648&&hr<=2147483647;
+        for(const p of data[field]){
+          if(!p||!Number.isInteger(p.id)||seen.has(p.id)||!ids.has(p.id)||!roles.includes(p.role)||p.offscreen!==0||p.password!==0||
+             !validHr(p.offscreen_hr)||!validHr(p.password_hr)||p.offscreen_getter!==(p.offscreen_hr===0?0:-1)||
+             p.password_getter!==(p.password_hr===0?0:-1))return [];
+          const rows=data.rows.filter(r=>r[0]===p.id);
+          if(rows.length!==1||rows[0][5]!==p.role||![0,1].includes(rows[0][6])||rows[0][3]<8||rows[0][4]<8)return [];
+          seen.add(p.id);result.push({id:p.id,role:p.role,offscreen:0,password:0,offscreen_hr:p.offscreen_hr,password_hr:p.password_hr,
+            offscreen_getter:p.offscreen_getter,password_getter:p.password_getter});
+        }
+        return result;
+      };
+      const providerIds=(data,roles)=>{
+        const main=data?.name_scope==="signed_in_main", field=main?"main_provider_scope":"room_provider_scope";
+        if(Object.hasOwn(data,field))return new Set(providerScope(data).filter(p=>roles.includes(p.role)).map(p=>p.id));
+        // Compatibility with pre-receipt deployments: only visible old rows.
+        return new Set(data.rows.filter(r=>roles.includes(r[5])&&r[6]===1&&r[3]>=8&&r[4]>=8).map(r=>r[0]));
+      };
       const bubbleReads=data=>{
         if(!roomReadAllowed(data)||!Array.isArray(data.room_bubble_reads))return [];
-        const edits=new Set(data.rows.filter(r=>r[5]===50004).map(r=>r[0]));
+        const edits=providerIds(data,[50004]);
         return data.room_bubble_reads.filter(d=>d&&edits.has(d.id)&&
           ["value_readonly","text_readonly","legacy_readonly"].includes(d.proof)&&
           [d.name,d.value,d.text].every(v=>v===null||typeof v==="string"))
@@ -2010,7 +2038,7 @@
         const main=data?.name_scope==="signed_in_main", reads=main?data.main_text_reads:data?.room_text_reads;
         if(!(main?mainReadAllowed(data):roomReadAllowed(data))||!Array.isArray(reads))return [];
         const roles=[50020,50034,50035];
-        const ids=new Set(data.rows.filter(r=>roles.includes(r[5])&&r[6]===1&&r[3]>=8&&r[4]>=8).map(r=>r[0]));
+        const ids=providerIds(data,roles);
         return reads.filter(d=>d&&ids.has(d.id)&&d.proof==="static_text"&&
           reads.filter(x=>x?.id===d.id).length===1&&
           [d.name,d.value,d.text].every(v=>v===null||typeof v==="string"))
@@ -2025,7 +2053,7 @@
         const main=data?.name_scope==="signed_in_main", diagnostics=main?data.main_provider_diagnostics:data?.room_provider_diagnostics;
         if(!(main?mainReadAllowed(data):roomReadAllowed(data))||!Array.isArray(diagnostics))return [];
         const roles=main?[50020,50034,50035]:[50004,50020,50034,50035];
-        const ids=new Set(data.rows.filter(r=>roles.includes(r[5])&&r[6]===1&&r[3]>=8&&r[4]>=8).map(r=>r[0]));
+        const ids=providerIds(data,roles);
         const result=[];
         for(const d of diagnostics){
           if(!d||!ids.has(d.id)||diagnostics.filter(x=>x?.id===d.id).length!==1||!d.sources)continue;
@@ -2053,7 +2081,7 @@
         return providerPaths[key]+": "+state+" · "+hr+
           (value.type>=0?" · 형식 "+value.type:"")+(value.length>=0?" · 길이 "+value.length:"");
       }).join("\n"):"";
-      return {decode,bubbleReads,textReads,providerDiagnostics,providerText,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
+      return {decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
     })();
   </script>
   <script>
@@ -2155,6 +2183,7 @@
               raw.room_bubble_reads=uiaRoomIdentity.bubbleReads(data);
             if(!normalOnly&&Array.isArray(data.room_text_reads))raw.room_text_reads=uiaRoomIdentity.textReads(data);
             if(!normalOnly&&Array.isArray(data.room_provider_diagnostics))raw.room_provider_diagnostics=uiaRoomIdentity.providerDiagnostics(data);
+            if(!normalOnly&&Array.isArray(data.room_provider_scope))raw.room_provider_scope=uiaRoomIdentity.providerScope(data);
             if(typeof data.room_frame_stable==="boolean")raw.room_frame_stable=data.room_frame_stable;
             if(["missing","ambiguous","unique_geometry"].includes(data.room_native_edit_probe))
               raw.room_native_edit_probe=data.room_native_edit_probe;
@@ -2174,6 +2203,7 @@
           if(scoped&&!normalOnly&&data.name_scope==="signed_in_main"){
             if(Array.isArray(data.main_text_reads))raw.main_text_reads=uiaRoomIdentity.textReads(data);
             if(Array.isArray(data.main_provider_diagnostics))raw.main_provider_diagnostics=uiaRoomIdentity.providerDiagnostics(data);
+            if(Array.isArray(data.main_provider_scope))raw.main_provider_scope=uiaRoomIdentity.providerScope(data);
           }
           if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room"].includes(data.name_scope)) {
             raw.name_scope=data.name_scope;
@@ -2294,8 +2324,14 @@
         previewButton.hidden=shownView!=="names"||snapshot.nameScope==="verified_chat_room";
       });
       const clearAll = () => { if(dialog.open) dialog.close(); clean(true); };
-      for(const event of ["kakao-chat-session","pagehide","kakao-uia-foreground","kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,clearAll);
-      screenRefreshButton.addEventListener("click",clearAll);
+      const invalidateComparison=()=>{
+        const hadComparison=busy||snapshot||!!status.textContent;
+        clearAll();
+        if(hadComparison)status.textContent=token?"활성 창 또는 연결 상태가 바뀌어 이전 접근성 비교를 지웠어요. 다시 조회하세요.":"연결이 종료되어 이전 접근성 비교를 지웠어요. 다시 연결하세요.";
+      };
+      for(const event of ["kakao-chat-session","kakao-uia-foreground","kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,invalidateComparison);
+      window.addEventListener("pagehide",clearAll);
+      screenRefreshButton.addEventListener("click",invalidateComparison);
       dialog.addEventListener("close",()=>{if(!dialog.open) clean();});
       const drawBoxes = rows => {
         svg.replaceChildren();
@@ -2351,7 +2387,8 @@
             snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
           const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
           for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
-            (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")]) {
+            (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")+
+            (snapshot.providerScope?.has(id)?"\n읽기 범위 확인 · 화면 내 · 비밀번호 아님"+(snapshot.providerScope.get(id).offscreen_getter===-1?" · 기존 표시 getter 미지원":visible===0?" · 별도 속성·getter 확인 (기존 표시값 미확인)":"")+(snapshot.providerScope.get(id).password_getter===-1?" · 기존 비밀번호 getter 미지원":""):"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
           }
           body.append(tr);
@@ -2424,7 +2461,8 @@
         try {
           const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true&scope=auto",{method:"POST"}):
             await api("/v1/desktop/screenshot?accessibility_overlay=true");
-          if(id!==seq||session!==token||scope!==uiaRoomIdentity.selected()) return;
+          if(id!==seq||session!==token)return;
+          if(scope!==uiaRoomIdentity.selected()){invalidateComparison();return;}
           if(withNames&&!uiaRoomIdentity.scopeCheck(data,scope))throw uiaRoomIdentity.failure(scope);
           if(withNames)uiaRoomIdentity.showContext(data,scope);
           if(!data||!Array.isArray(data.rows)||!Array.isArray(data.bounds)||data.bounds.length!==4||
@@ -2465,6 +2503,7 @@
           const bubbleReads=new Map(roomScope?uiaRoomIdentity.bubbleReads(data).map(d=>[d.id,d]):[]);
           const textReads=new Map(withNames?uiaRoomIdentity.textReads(data).map(d=>[d.id,d]):[]);
           const providerDiagnostics=new Map(withNames?uiaRoomIdentity.providerDiagnostics(data).map(d=>[d.id,d]):[]);
+          const providerScope=new Map(withNames?uiaRoomIdentity.providerScope(data).map(d=>[d.id,d]):[]);
           const editDiagnostics=new Map(roomScope&&Array.isArray(data.room_edit_diagnostics)?
             data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&data.rows.some(r=>r[0]===d.id&&r[5]===50004)).map(d=>[d.id,d]):[]);
           const identities=uiaRoomIdentity.decode(data);
@@ -2479,7 +2518,7 @@
           const actionable=new Set(withNames&&data.frame_stable!==false&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
             /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
             data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,providerScope,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.
@@ -2494,13 +2533,15 @@
             (data.room_frame_stable===false?"현재 대화창의 화면 내용이 변해 좌표와 진단만 표시합니다. ":"현재 대화창 접근성 비교를 열었습니다. ")+"읽기 전용이며 클릭이나 전송은 실행하지 않았습니다.":
             "접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
         } catch(error) {
-          if(id!==seq||session!==token||scope!==uiaRoomIdentity.selected()) return;
+          if(id!==seq||session!==token)return;
+          if(scope!==uiaRoomIdentity.selected()){invalidateComparison();return;}
           const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다.",
             search_client_changed:"현재 카카오톡 창을 확인하지 못했습니다.",accessibility_room_scope_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",accessibility_room_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",...uiaRoomIdentity.scopeErrors};
           const code=withNames&&error.detail?.requested_scope!==undefined&&![scope,"auto"].includes(error.detail.requested_scope)?
             "accessibility_scope_mismatch":typeof error.code==="string"&&/^[a-z0-9_]{1,80}$/.test(error.code)?error.code:"accessibility_snapshot_unavailable";
           const reason=typeof error.detail?.reason==="string"&&/^[a-z0-9_]{1,80}$/.test(error.detail.reason)&&error.detail.reason!==code?" · "+error.detail.reason:"";
 
+          if(!keepMap)clean();
           status.textContent=ocrNotice.textContent=uiaRoomIdentity.label(scope)+" · "+(reasons[code]||"접근성 화면을 확인하지 못했어요.")+
             " ("+code+reason+") 현재 카카오톡 창이 활성화되고 화면이 안정된 뒤 다시 시도하세요.";
           if(keepMap) {

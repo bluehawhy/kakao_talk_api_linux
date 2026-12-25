@@ -308,3 +308,18 @@ test("main provider JSON is confined to a verified main and visible ordinary tex
     f.el("dialog").close();await f.el("normal").fire("click");assert.equal(JSON.parse(f.el("json").value).main_text_reads,undefined);
   }
 });
+
+test("auto-scoped raw JSON retains independent scope receipt, strips extras and suppresses unverified getters",async()=>{
+  const meta={status:"empty",hr:0,type:8,length:0};
+  const sources=Object.fromEntries(["uia_name_property","uia_current_name","uia_value_property","uia_value_pattern","legacy_name","legacy_value","uia_text","msaa_name","msaa_value"].map(k=>[k,meta]));
+  const receipt={id:1,role:50020,offscreen:0,password:0,offscreen_hr:-2147467263,password_hr:-2147467263,offscreen_getter:-1,password_getter:-1};
+  for(const scope of ["main","room"]){
+    const f=fixture(()=>({...tree,name_scope:scope==="main"?"signed_in_main":"verified_chat_room",requested_scope:"auto",room_frame_stable:true,
+      rows:[[1,10,100,120,24,50020,0,0,0,0,0]],total:1,[scope+"_text_reads"]:[{id:1,proof:"static_text",name:"합성",value:null,text:null}],
+      [scope+"_provider_diagnostics"]:[{id:1,sources}],[scope+"_provider_scope"]:[{...receipt,secret:"ignored"}]}));
+    f.scope(scope);f.session("viewer");await f.el("button").fire("click");const raw=JSON.parse(f.el("json").value);
+    assert.deepEqual(raw[scope+"_provider_scope"],[receipt]);assert.equal(raw[scope+"_text_reads"][0].name,"합성");
+    assert.doesNotMatch(f.el("json").value,/ignored/);
+    f.el("dialog").close();await f.el("normal").fire("click");assert.equal(JSON.parse(f.el("json").value)[scope+"_provider_scope"],undefined);
+  }
+});

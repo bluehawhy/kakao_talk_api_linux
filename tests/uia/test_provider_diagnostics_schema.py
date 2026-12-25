@@ -12,6 +12,12 @@ def receipt(id):
     return item
 
 
+def scope_receipt(id,role=50020,hr=-2147467263):
+    return {"id":id,"role":role,"offscreen":0,"password":0,
+            "offscreen_hr":hr,"password_hr":hr,
+            "offscreen_getter":0 if hr==0 else -1,"password_getter":0 if hr==0 else -1}
+
+
 def read(id,proof="static_text",name="합성"):
     return {"id":id,"proof":proof,"name":name,"value":None,"text":None}
 
@@ -26,7 +32,8 @@ class ProviderDiagnosticsTests(unittest.TestCase):
         self.meta=[[2,0,0,1],[3,0,1,1]]
         self.room={"bounds":[0,0,400,640],"context_binding":{"scope":"room"},
                    "room_bubble_boundary":416,"room_bubble_reads":[read(2,"value_readonly")],
-                   "room_text_reads":[read(1)],"room_provider_diagnostics":[receipt(1),receipt(2)]}
+                   "room_text_reads":[read(1)],"room_provider_diagnostics":[receipt(1),receipt(2)],
+                   "room_provider_scope":[scope_receipt(1),scope_receipt(2,50004)]}
 
     def validate(self,data):
         validate_room_bubbles(data,self.rows,self.meta)
@@ -68,7 +75,7 @@ class ProviderDiagnosticsTests(unittest.TestCase):
         with self.assertRaises(ValueError):self.validate(data)
 
     def test_no_context_no_diagnostics_missing_fields(self):
-        for k in ("context_binding","room_provider_diagnostics","room_text_reads"):
+        for k in ("context_binding","room_provider_diagnostics","room_text_reads","room_provider_scope"):
             data=deepcopy(self.room);data.pop(k)
             with self.assertRaises(ValueError):self.validate(data)
         data=deepcopy(self.room)
@@ -89,9 +96,26 @@ class ProviderDiagnosticsTests(unittest.TestCase):
         data["room_text_reads"][0]["value"]="x"
         with self.assertRaises(ValueError):self.validate(data)
 
+    def test_explicit_visibility_receipt_allows_legacy_bit_zero_only_with_matching_scope(self):
+        self.rows[0][6]=0
+        self.meta[0]=[2,-1,-1,1]
+        self.validate(self.room)
+        # The old row can have been sampled before a successful later
+        # convenience getter; the exact explicit receipt is authoritative.
+        known=deepcopy(self.room)
+        known["room_provider_scope"][0]=scope_receipt(1,hr=0)
+        self.validate(known)
+        for patch in ({"offscreen":1},{"password":1},{"offscreen_getter":1},
+                      {"offscreen_getter":0},{"password_hr":0},{"role":50004},{"id":99}):
+            data=deepcopy(self.room);data["room_provider_scope"][0].update(patch)
+            with self.assertRaises(ValueError):self.validate(data)
+        self.meta[0]=[2,1,0,1]
+        with self.assertRaises(ValueError):self.validate(self.room)
+
     def test_main_requires_signed_in_visible_static_role(self):
         main={"name_scope":"signed_in_main","context_binding":{"scope":"main"},
-              "main_text_reads":[read(1)],"main_provider_diagnostics":[receipt(1)]}
+              "main_text_reads":[read(1)],"main_provider_diagnostics":[receipt(1)],
+              "main_provider_scope":[scope_receipt(1)]}
         validate_main_provider(main,self.rows)
         for bad in (2,3,4,5):
             data=deepcopy(main)
@@ -100,5 +124,5 @@ class ProviderDiagnosticsTests(unittest.TestCase):
             with self.assertRaises(ValueError):validate_main_provider(data,self.rows)
         main["name_scope"]="main_unverified"
         with self.assertRaises(ValueError):validate_main_provider(main,self.rows)
-        main["main_text_reads"]=[];main["main_provider_diagnostics"]=[]
+        main["main_text_reads"]=[];main["main_provider_diagnostics"]=[];main["main_provider_scope"]=[]
         validate_main_provider(main,self.rows)

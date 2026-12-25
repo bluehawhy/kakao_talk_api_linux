@@ -18,7 +18,7 @@ from app.handler.auto_self_room import _geometry, _main_shell
 from app.handler.closed_room_target import NativeSearch, Shell, shell_identity
 from app.handler.internal_draft import current_focus
 from app.handler.internal_room_target import assert_unique_room
-from app.uia.room_bubble_diagnostics import validate_room_bubbles, validate_main_provider, clipped_edit_masks
+from app.uia.room_bubble_diagnostics import validate_room_bubbles, validate_main_provider, clipped_edit_masks, ProviderValidationError
 from app.desktop.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
@@ -249,7 +249,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         if not room:
             optional.add("list_names_read_only")
             if allow_provider_diagnostics:
-                optional.update(("main_text_reads","main_provider_diagnostics"))
+                optional.update(("main_text_reads","main_provider_diagnostics","main_provider_scope"))
             if include_panel:
                 optional.add("title_labels")
         if room:
@@ -257,7 +257,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
             if allow_bubbles:
                 optional.update(("room_bubble_boundary","room_bubble_reads"))
                 if allow_provider_diagnostics:
-                    optional.update(("room_text_reads","room_provider_diagnostics"))
+                    optional.update(("room_text_reads","room_provider_diagnostics","room_provider_scope"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -533,7 +533,7 @@ def align_snapshot(data, geometry):
             result["search_caret"]=[caret[0],ax-left,ay-top,*caret[3:]]
     retained={row[0] for row in rows}
     for field in ("room_bubble_reads","room_text_reads","room_provider_diagnostics",
-                  "main_text_reads","main_provider_diagnostics"):
+                  "main_text_reads","main_provider_diagnostics","main_provider_scope","room_provider_scope"):
         if field in result:
             result[field]=[item for item in result[field] if item["id"] in retained]
     if data.get("name_scope")=="verified_chat_room":
@@ -848,9 +848,13 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         binding_options={"expected_xid":xid}
         if companion is not None:
             binding_options["main_xid"]=companion[0].id
-        data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
-                   result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,
-                   allow_bubbles=read_bubbles,allow_provider_diagnostics=provider_diagnostics)
+        try:
+            data=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,timeout=native_timeout,**binding_options),
+                       result_titles=result_title_key is not None,include_names=include_names,room=focus is not None,
+                       allow_bubbles=read_bubbles,allow_provider_diagnostics=provider_diagnostics)
+        except ProviderValidationError as exc:
+            print("KAKAO_UIA_PROVIDER_VALIDATION",exc.reason,"id",exc.idx,"field",exc.field,flush=True)
+            raise
         if not provider_diagnostics and ({"room_text_reads","room_provider_diagnostics",
                                           "main_text_reads","main_provider_diagnostics"}&data.keys()):
             raise ValueError("unexpected provider diagnostics")

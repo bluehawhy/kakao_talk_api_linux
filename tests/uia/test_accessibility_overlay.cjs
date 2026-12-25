@@ -272,7 +272,7 @@ test("mobile input event immediately clears main inactive error and room query u
   f.session("viewer");await f.el("button").fire("click");
   assert.match(f.el("status").textContent,/카카오톡 메인 창.*accessibility_main_not_active/);
   f.scope("room","input");
-  assert.equal(f.el("status").textContent,"");
+  assert.match(f.el("status").textContent,/이전 접근성 비교를 지웠어요/);
   assert.doesNotMatch(f.el("status").textContent,/accessibility_main_not_active/);
   f.scope("room","change");
   await f.el("button").fire("click");
@@ -284,7 +284,7 @@ test("late main failure cannot replace room selection notice",async()=>{
   const f=fixture(()=>new Promise((_,r)=>reject=r));
   f.session("viewer");const pending=f.el("button").fire("click");
   f.scope("room","input");reject(Object.assign(Error(),{code:"accessibility_main_not_active"}));await pending;
-  assert.equal(f.el("status").textContent,"");
+  assert.match(f.el("status").textContent,/이전 접근성 비교를 지웠어요/);
   assert.doesNotMatch(f.el("status").textContent,/accessibility_main_not_active/);
 });
 
@@ -377,4 +377,28 @@ test("signed-in main displays ordinary static/header providers but never writabl
   assert.doesNotMatch(f.el("rows").children[3].children[4].textContent,/숨은 원문|공급자별 읽기 진단/);
   assert.match(f.el("summary").textContent,/일반 텍스트 2개 · 공급자 진단 2개/);
   assert.match(f.el("rows").children[1].children[3].textContent,/동작 후보 아님/);
+});
+
+test("explicit provider scope reads static text with old visibility getter unavailable but never confers actions",async()=>{
+  const meta={status:"read",hr:0,type:8,length:4};
+  const sources=Object.fromEntries(["uia_name_property","uia_current_name","uia_value_property","uia_value_pattern","legacy_name","legacy_value","uia_text","msaa_name","msaa_value"].map(k=>[k,meta]));
+  const receipt={id:9,role:50020,offscreen:0,password:0,offscreen_hr:-2147467263,password_hr:0,offscreen_getter:-1,password_getter:0};
+  for(const scope of ["main","room"]){
+    for(const mode of ["good","good-getter","wrong-role","contradiction","duplicate","foreign","missing"]){
+      const row=[9,12,160,120,24,50020,0,0,0,0,0],read={id:9,proof:"static_text",name:"확인 텍스트",value:null,text:null};
+      const receipts=mode==="good-getter"?[{...receipt,offscreen_hr:0,offscreen_getter:0}]:mode==="wrong-role"?[{...receipt,role:50034}]:mode==="contradiction"?[{...receipt,offscreen_getter:1,offscreen_hr:0}]:mode==="duplicate"?[receipt,receipt]:[receipt];
+      const data={...(scope==="main"?example:room),requested_scope:"auto",rows:[row],total:1,names:[],
+        [scope+"_text_reads"]:[read],[scope+"_provider_diagnostics"]:[{id:9,sources}],
+        ...(mode==="missing"?{}:{[scope+"_provider_scope"]:receipts})};
+      if(mode==="foreign")data.context_binding={scope:scope==="main"?"room":"main",foreground:true,x11_window:101,hwnd:201,win32_pid:301};
+      const f=fixture(()=>data);f.scope(scope);f.session("viewer");await f.el("button").fire("click");
+      const cell=f.el("rows").children[0]?.children[4]?.textContent||"";
+      if(mode.startsWith("good")){
+        assert.match(cell,/확인 텍스트/);
+        assert.match(cell,/공급자별 읽기 진단/);
+        assert.match(f.el("rows").children[0].children[5].textContent,mode==="good"?/기존 표시 getter 미지원/:/별도 속성·getter 확인/);
+        assert.match(f.el("summary").textContent,/일반 텍스트 1개 · 공급자 진단 1개/);
+      }else assert.doesNotMatch(cell,/확인 텍스트|공급자별 읽기 진단/);
+    }
+  }
 });

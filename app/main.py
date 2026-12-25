@@ -1298,12 +1298,13 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                     result["room_bubble_reads"]=data.get("room_bubble_reads",[]) if publish_values else []
                     if "room_text_reads" in data:
                         result["room_text_reads"]=data["room_text_reads"] if publish_values else []
-                    if "room_provider_diagnostics" in data:
-                        result["room_provider_diagnostics"]=data["room_provider_diagnostics"]
+                    for key in ("room_provider_diagnostics","room_provider_scope"):
+                        if key in data:
+                            result[key]=data[key]
                 if image and data["room_frame_stable"] and data.get("frame_stable",True) and "png" in data:
                     result["png"]=uia_overlay.public_room_preview(data)
             else:
-                for key in ("main_text_reads","main_provider_diagnostics"):
+                for key in ("main_text_reads","main_provider_diagnostics","main_provider_scope"):
                     if key in data:
                         result[key]=data[key]
                 # A native-only sample is not an action observation, even

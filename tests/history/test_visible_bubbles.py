@@ -227,6 +227,14 @@ class SnapshotTests(TestCase):
             self.assertEqual(service._scoped_edit_text(Mock(),focus,Mock(),geo,(0,80),[box],
                 service.time.monotonic()+5,history_only=True),({}, {0}))
 
+    def test_malformed_readonly_diagnostic_reports_native_schema_failure(self):
+        focus=Focus(17,17,TITLE,51,"start")
+        box=service.chat_ocr.Bubble("left",(15,18,55,42))
+        with patch.object(service.accessibility_overlay,"inspect",side_effect=ValueError("invalid room provider diagnostics")):
+            with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_native_invalid"):
+                service._scoped_edit_text(Mock(),focus,Mock(),(0,0,1280,800),(0,80),[box],
+                                           service.time.monotonic()+5,history_only=True)
+
     def test_explicit_history_native_probe_does_not_replace_strict_send_probe(self):
         box=service.chat_ocr.Bubble("left",(8,5,81,27))
         reply=json.dumps({"rows":[],"ambiguous":[]}).encode()

@@ -2235,9 +2235,9 @@ static constexpr const char *bubble_provider_keys[]={
     "legacy_name","legacy_value","uia_text","msaa_name","msaa_value"
 };
 static void provider_bstr(BubbleProvider &p,HRESULT hr,BSTR raw) {
-    p.hr=hr; p.type=raw?VT_BSTR:VT_EMPTY;
-    p.length=raw?static_cast<int>(SysStringLen(raw)):-1;
+    p=BubbleProvider{}; p.hr=hr;
     if(hr!=S_OK || !raw) { SysFreeString(raw); return; }
+    p.type=VT_BSTR; p.length=static_cast<int>(SysStringLen(raw));
     p.data=bounded_bubble_text(raw);
     p.status=!p.data?"rejected":p.length?"read":"empty";
 }
@@ -2255,15 +2255,29 @@ static void provider_property(BubbleProvider &p,IUIAutomationElement *e,PROPERTY
     }
     VariantClear(&v);
 }
-static bool diagnostic_history_member(const Client &c,IUIAutomationElement *e,const RECT &r,LONG boundary,bool &edit,bool main=false) {
+struct ProviderScope {
+    CONTROLTYPEID role=0;
+    int offscreen=-1,password=-1,offscreen_getter=-1,password_getter=-1;
+    HRESULT offscreen_hr=E_NOTIMPL,password_hr=E_NOTIMPL;
+};
+static bool diagnostic_history_member(const Client &c,IUIAutomationElement *e,const RECT &r,LONG boundary,bool &edit,bool main=false,ProviderScope *scope=nullptr) {
     CONTROLTYPEID role=0; RECT now{};
-    if(!scoped_diagnostic_name_member(c,e,r) || explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 ||
-        explicit_bool(e,UIA_IsPasswordPropertyId)!=0 ||
+    ProviderScope result;
+    BOOL off=TRUE,password=TRUE;
+    result.offscreen=explicit_bool(e,UIA_IsOffscreenPropertyId);
+    result.password=explicit_bool(e,UIA_IsPasswordPropertyId);
+    result.offscreen_hr=e->get_CurrentIsOffscreen(&off);
+    result.password_hr=e->get_CurrentIsPassword(&password);
+    if(result.offscreen_hr==S_OK) result.offscreen_getter=off?1:0;
+    if(result.password_hr==S_OK) result.password_getter=password?1:0;
+    if(!scoped_diagnostic_name_member(c,e,r) || result.offscreen!=0 || result.password!=0 ||
+        result.offscreen_getter==1 || result.password_getter==1 ||
         FAILED(e->get_CurrentControlType(&role)) ||
         (role!=UIA_EditControlTypeId && role!=UIA_TextControlTypeId && role!=UIA_HeaderControlTypeId && role!=UIA_HeaderItemControlTypeId) ||
         FAILED(e->get_CurrentBoundingRectangle(&now)) || !EqualRect(&r,&now) ||
         r.top<c.bounds.top || r.bottom>boundary || r.right-r.left<8 || r.bottom-r.top<8)
         return false;
+    result.role=role; if(scope) *scope=result;
     edit=role==UIA_EditControlTypeId;
     if(edit) return !main && r.top>=c.bounds.top+76 && room_readonly_source(e)!=nullptr;
     // Static Text role is independent of Edit's writable composer. Explicit
@@ -2419,8 +2433,8 @@ struct MsaaHistoryIndex {
         const bool need_value=std::strcmp(value.status,"read") && std::strcmp(value.status,"empty");
         if(!need_name && !need_value) return;
         if(!complete) {
-            if(need_name) {name.status="unsafe";name.hr=status;}
-            if(need_value) {value.status="unsafe";value.hr=status;}
+            if(need_name) {name=BubbleProvider{};name.status="unsafe";name.hr=status;}
+            if(need_value) {value=BubbleProvider{};value.status="unsafe";value.hr=status;}
             return;
         }
         MsaaHistoryCandidate *target=nullptr;
@@ -2458,14 +2472,15 @@ struct ProviderRead {
     RoomBubbleRead read;
     bool edit;
     std::array<BubbleProvider,9> channels{};
+    ProviderScope scope{};
 };
 static ProviderRead diagnose_room_text(const Client &c,int id,IUIAutomationElement *e,const RECT &r,const char *proof,bool edit,MsaaHistoryIndex &msaa) {
-    ProviderRead out{{id,proof,{},{},{}},edit,{}};
+    ProviderRead out{{id,proof,{},{},{}},edit,{}, {}};
     auto &p=out.channels;
     provider_property(p[0],e,UIA_NamePropertyId);
     BSTR raw=nullptr; HRESULT hr=e->get_CurrentName(&raw);
     provider_bstr(p[1],hr,raw);
-    if(p[0].type==VT_UNKNOWN && p[1].length==0) p[1].status="unavailable";
+    if(p[0].type==VT_UNKNOWN && p[1].length==0) {p[1].data.reset();p[1].length=-1;p[1].status="unavailable";}
     provider_property(p[2],e,UIA_ValueValuePropertyId);
     auto val=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
     BOOL ro=FALSE;
@@ -2571,13 +2586,14 @@ struct RoomProviderDiagnostics {
     bool main=false;
 
     bool collect(const Client &c,int id,IUIAutomationElement *e,const RECT &r) {
-        bool edit=false;
-        if(items.size()>=24 || !diagnostic_history_member(c,e,r,boundary,edit,main)) return true;
+        bool edit=false; ProviderScope initial;
+        if(items.size()>=24 || !diagnostic_history_member(c,e,r,boundary,edit,main,&initial)) return true;
         const char *proof=edit?room_readonly_source(e):"static_text";
         if(!proof) return true;
         auto item=diagnose_room_text(c,id,e,r,proof,edit,msaa);
         bool confirmed_edit=false;
-        if(!diagnostic_history_member(c,e,r,boundary,confirmed_edit,main) || confirmed_edit!=edit) return false;
+        if(!diagnostic_history_member(c,e,r,boundary,confirmed_edit,main,&item.scope) || confirmed_edit!=edit ||
+           item.scope.role!=initial.role) return false;
         for(String *value:{&item.read.name,&item.read.value,&item.read.text}) {
             if(!*value) continue;
             const auto length=SysStringLen(value->get());
@@ -2605,6 +2621,18 @@ struct RoomProviderDiagnostics {
             }
             std::putchar(']');
         }
+        std::printf(",\"%s\":[",main?"main_provider_scope":"room_provider_scope");
+        bool scope_comma=false;
+        for(const auto &item:items) {
+            const auto &p=item.scope;
+            std::printf("%s{\"id\":%d,\"role\":%d,\"offscreen\":%d,\"password\":%d,"
+                        "\"offscreen_hr\":%ld,\"password_hr\":%ld,\"offscreen_getter\":%d,\"password_getter\":%d}",
+                        scope_comma?",":"",item.read.id,p.role,p.offscreen,p.password,
+                        static_cast<long>(p.offscreen_hr),static_cast<long>(p.password_hr),
+                        p.offscreen_getter,p.password_getter);
+            scope_comma=true;
+        }
+        std::putchar(']');
         std::printf(",\"%s\":[",main?"main_provider_diagnostics":"room_provider_diagnostics");
         bool comma=false;
         for(const auto &item:items) {
@@ -2727,7 +2755,10 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         CONTROLTYPEID type=0;
         e->get_CurrentControlType(&type);
         BOOL off=TRUE;
-        e->get_CurrentIsOffscreen(&off);
+        const HRESULT row_offscreen_status=e->get_CurrentIsOffscreen(&off);
+        // Preserve the legacy visibility bit for actions; a successful true
+        // getter is contradictory to a later read-only visible receipt.
+        bool provider_conflict=row_offscreen_status==S_OK && off;
         if(panel) {
             const int kind=scoped_panel_kind(c,e.get(),r,type);
             if(kind) panel_nodes.emplace_back(i+1,kind);
@@ -2751,9 +2782,12 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             // value without changing the sender's historic row predicate.
             room_edit_meta.push_back({i+1,explicit_bool(e.get(),UIA_IsOffscreenPropertyId),
                 explicit_bool(e.get(),UIA_IsPasswordPropertyId),explicit_bool(e.get(),UIA_IsEnabledPropertyId)});
+            const auto &meta=room_edit_meta.back();
+            provider_conflict=provider_conflict || meta[1]==1 || meta[2]==1;
             if(include_bubbles && !provider_diag && !bubbles.collect(c,i+1,e.get(),r)) return 32;
         }
-        if((provider_diag || (main_diag && semantic_scope.verified())) && !providers.collect(c,i+1,e.get(),r)) return 32;
+        if(!provider_conflict && (provider_diag || (main_diag && semantic_scope.verified())) &&
+            !providers.collect(c,i+1,e.get(),r)) return 32;
         // Inspect labels/actions only on small public navigation candidates.
         bool top_edit=type==UIA_EditControlTypeId &&
             ((!room && y>=25 && y<=108 && h<=100) ||
@@ -6466,7 +6500,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((!wcscmp(mode,L"read_visible_bubbles_readonly") || main_diag_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode) && !c.expected_xid) ||
+       ((room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);
