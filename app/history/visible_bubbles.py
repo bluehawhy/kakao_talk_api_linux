@@ -465,6 +465,64 @@ def _parent_entries(snapshot):
     return sorted(result,key=lambda e:(e[0][1],e[0][0],e[0][3]))
 
 
+def _photo_entries(snapshot):
+    """Media-only metadata: proven photo label plus one contained Image.
+
+    The provider may expose an image/GIF as "사진". Count the provider's
+    media row, not the file format or message text, and never return its Name.
+    """
+    bounds=snapshot.get("bounds")
+    if not bounds or len(bounds)!=4:
+        return []
+    _,_,width,height=bounds
+    rows=snapshot.get("rows",[])
+    names={n["id"]:n for n in snapshot.get("names",[])}
+    protected=set(snapshot.get("password_ids",[]))
+    raw_scope=set(snapshot.get("raw_name_scope",[]))
+    diagnostics={r["id"]:r.get("sources",{}) for r in snapshot.get("room_provider_diagnostics",[])}
+    def rect(r):
+        x,y,w,h=r[1:5]
+        return x,y,x+w,y+h
+    def contains(a,b):
+        return a[0]<=b[0]<b[2]<=a[2] and a[1]<=b[1]<b[3]<=a[3]
+    candidates=[]
+    for p in rows:
+        ident,x,y,w,h,role,*_=p
+        if role!=50020 or w<width*.80 or y<64 or y+h>height or ident in protected:
+            continue
+        name=names.get(ident,{})
+        label=name.get("name")
+        if (name.get("status")!="read" or not _text_valid(label) or
+            name.get("source") not in {"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"} or
+            ("raw_name_scope" in snapshot and ident not in raw_scope)):
+            continue
+        stamp=_PARENT_TIME.search(label)
+        if stamp is None:
+            continue
+        body=label[:stamp.start()]
+        if body!="사진" and not (body.endswith(", 사진") and _text_valid(body[:-4])):
+            continue
+        region=rect(p)
+        children=[r for r in rows if r[5]==50026 and r[0] not in protected and
+                  32<=r[3]<=width*.75 and r[4]>=32 and contains(region,rect(r))]
+        # A real text Edit in this row makes the media-only association
+        # ambiguous; do not interpret a photo mention as a media message.
+        if len(children)!=1 or any(r[5]==50004 and contains(region,rect(r)) for r in rows):
+            continue
+        child=children[0]
+        if any(v.get("status")=="conflict" for idx in (ident,child[0])
+               for v in diagnostics.get(idx,{}).values()):
+            continue
+        left,_,right,_=rect(child)
+        center=(left+right)/2
+        direction=("incoming" if center<width*.45 and left<width*.25 else
+                   "outgoing" if center>width*.55 and right>width*.75 else None)
+        if direction is not None:
+            candidates.append((region,rect(child),direction,child[0]))
+    return sorted((p,c,d) for p,c,d,i in candidates
+                  if sum(other[3]==i for other in candidates)==1)
+
+
 def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
     """One exact native parent-row observation, without OCR or scrolling.
 
@@ -495,8 +553,10 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
         snapshot.get("context_binding",{}).get("x11_window")!=focus.window or
         tuple(snapshot.get("window_identity",{}).get("x11",{}).get("rect",()))!=geo):
         raise BubbleReadError("visible_bubbles_window_changed")
-    entries=_parent_entries(snapshot)
-    if not entries or not any(e[4]=="read" for e in entries):
+    media=_photo_entries(snapshot)
+    media_regions={p for p,_,_ in media}
+    entries=[entry for entry in _parent_entries(snapshot) if entry[0] not in media_regions]
+    if not media and (not entries or not any(e[4]=="read" for e in entries)):
         return None
     items=[]
     conflict=False
@@ -514,11 +574,17 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
     authorize()
     hybrid._guard_room(focus,authorize)
     print("KAKAO_VISIBLE_BUBBLES parent_rows count",len(items),"read",read_count,
-          "ambiguous",conflict,"limited",limited,flush=True)
-    return {"room_name":focus.title,
-            "state":"read" if read_count==len(items) and not conflict and not limited else "partial",
-            "items":items,"clipped":conflict,"limited":limited,"surface":"uia_parent_rows",
+          "media",len(media),"ambiguous",conflict,"limited",limited,flush=True)
+    known_media_only=bool(media) and not entries
+    result={"room_name":focus.title,
+            "state":("no_detected_text" if known_media_only else
+                      "read" if read_count==len(items) and not conflict and not limited and not media else "partial"),
+            "items":items,"clipped":conflict,"limited":limited,
+            "surface":"uia_media_rows" if known_media_only else "uia_parent_rows",
             "clipped_or_limited":conflict or limited}
+    if media:
+        result["media_count"]=len(media)
+    return result
 
 
 def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False,parent_rows=False):
@@ -701,7 +767,9 @@ def capture(hybrid, expected_room, authorize):
                 if str(exc)!="visible_bubbles_boundary_unverified" or attempt==2:
                     raise
                 result=None
-            unavailable=(result is None or result["state"]=="no_detected_text" or
+            known_media_only=(result is not None and result.get("surface")=="uia_media_rows" and
+                              result.get("media_count",0)>0)
+            unavailable=(result is None or (result["state"]=="no_detected_text" and not known_media_only) or
                          any(item["status"]=="provider_unavailable" for item in result["items"]))
             if not unavailable or attempt==2 or deadline-time.monotonic()<4:
                 if result is None:

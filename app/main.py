@@ -2535,6 +2535,7 @@ def hybrid_self_test(body: HybridSelfRequest, authorization: str | None = Header
 from app.selftest.caret_review import ReviewedSelfCaret
 
 _self_caret_review=ReviewedSelfCaret(_current_chat)
+_heart_caret_review=ReviewedSelfCaret(_current_chat,target="heart")
 
 
 class SelfCaretReviewRequest(BaseModel):
@@ -2543,28 +2544,46 @@ class SelfCaretReviewRequest(BaseModel):
     ticket: StrictStr | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
     confirmed: StrictBool | None=None
     request_id: UUID4 | None=None
+    target: Literal["heart"] | None=None
+    identity_confirmed: StrictBool | None=None
+    history_confirmed: StrictBool | None=None
 
 
 @app.post("/v1/desktop/chat-send/self-caret-review")
 def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=Header(default=None)):
-    """Explicitly reviewed, fixed-message, configured self-room test only."""
+    """Explicit review for the configured self room or the fixed heart test only."""
     def auth():
         authorize_viewer_session(authorization)
     auth()
     try:
+        heart=body.target=="heart"
+        service=_heart_caret_review if heart else _self_caret_review
+        target_fields={"target"} if heart else set()
         if body.action.startswith("preview_"):
-            if body.model_fields_set!={"action"}:
+            if body.model_fields_set!={"action"} | target_fields:
                 return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
-            result=_self_caret_review.preview(authorization,body.action.removeprefix("preview_"),auth)
+            result=service.preview(authorization,body.action.removeprefix("preview_"),auth)
         else:
-            expected={"action","ticket","confirmed"} | ({"request_id"} if body.action=="send" else set())
+            expected={"action","ticket","confirmed"} | target_fields | ({"request_id"} if body.action=="send" else set())
+            kwargs={"confirmed":True}
+            if heart:
+                expected.add("identity_confirmed")
+                if body.identity_confirmed is not True:
+                    return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
+                kwargs["identity_confirmed"]=True
+                if body.action=="send":
+                    if "history_confirmed" in body.model_fields_set:
+                        expected.add("history_confirmed")
+                        if body.history_confirmed is not True:
+                            return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
+                    kwargs["history_confirmed"]=body.history_confirmed is True
             if body.model_fields_set!=expected or not body.ticket or body.confirmed is not True or (body.action=="send" and body.request_id is None):
                 return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
             if body.action=="draft":
-                result=_self_caret_review.draft(authorization,body.ticket,auth,confirmed=True)
+                result=service.draft(authorization,body.ticket,auth,**kwargs)
             else:
-                result=_self_caret_review.send(authorization,body.ticket,str(body.request_id),auth,confirmed=True)
-        return JSONResponse(result,headers=NO_STORE)
+                result=service.send(authorization,body.ticket,str(body.request_id),auth,**kwargs)
+        return JSONResponse({**result,"target":"heart"} if heart else result,headers=NO_STORE)
     except (DesktopError,NamedChatError,ValueError,OSError) as exc:
         code=str(exc)
         allowed={
@@ -2576,6 +2595,7 @@ def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=He
             "self_review_target","self_review_composer","self_review_value","self_review_button",
             "self_review_changed","self_review_ticket","self_review_confirmation",
             "self_review_prior_attempt","self_review_history","self_review_invalid",
+            "self_review_identity","self_review_room_kind","self_review_history_confirmation",
         }
         return JSONResponse({"detail":{"code":code if code in allowed else "self_review_unavailable"}},status_code=409,headers=NO_STORE)
 

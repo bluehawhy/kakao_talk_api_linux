@@ -64,3 +64,19 @@ test("changed room and logout suppress in-flight private result",async()=>{
   assert.equal(f.el("items").children.length,0);
   f.session("");assert.equal(f.el("read").disabled,true);
 });
+
+test("UIA media-only and mixed results preserve known photo count without inventing text",async()=>{
+ for(const items of [[],[{direction:"outgoing",source:"uia",status:"read",text:"fixed"}]]){
+  const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,items,media_count:2,surface:"uia_media_rows"});
+  f.session("fixture");await f.el("read").fire("click");assert.match(f.el("status").textContent,/사진 항목 2개/);
+  assert.match(f.el("status").textContent,/사진 내용은 읽지 않습니다/);
+  if(items.length===0){assert.match(f.el("status").textContent,/대화가 없다는 뜻은 아니에요/);assert.equal(f.el("clear").hidden,false);}
+  else assert.match(f.el("status").textContent,/1개 중 1개/);
+  assert.equal(f.el("items").children.length,items.length);
+ }
+});
+test("media count from malformed result is not displayed as evidence",async()=>{
+ for(const media_count of ["2",-1,25,1.5]){
+  const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,items:[],media_count});f.session("fixture");await f.el("read").fire("click");assert.doesNotMatch(f.el("status").textContent,/사진 항목/);
+ }
+});

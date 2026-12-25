@@ -333,6 +333,8 @@
             <button id="uia-hybrid-send" type="button" disabled>본인 방 메시지 전송 검증</button>
             <button id="self-caret-draft" type="button" disabled>본인 방 테스트 전달 · 빈 입력칸 검수</button>
             <button id="self-caret-send" type="button" disabled>본인 방 테스트 전달 · 전송 검수</button>
+            <button id="self-caret-heart-draft" type="button" disabled>내사랑🩷 테스트 전달 · 빈 입력칸 검수</button>
+            <button id="self-caret-heart-send" type="button" disabled>내사랑🩷 테스트 전달 · 전송 검수</button>
             <span id="self-caret-status" role="status" aria-live="polite"></span>
           </div>
           <fieldset class="controls" aria-label="Wine 입력 비교 진단">
@@ -531,12 +533,14 @@
       <button id="uia-hybrid-confirm" type="button" disabled>확인</button>
       <p id="uia-hybrid-result" role="status"></p>
     </dialog>
-    <dialog id="self-caret-dialog" class="capture-dialog" aria-label="본인 방 테스트 전달 검수">
-      <form method="dialog"><strong>본인 방 테스트 전달 · 실제 화면 검수</strong><button type="submit">닫기</button></form>
+    <dialog id="self-caret-dialog" class="capture-dialog" aria-label="지정된 방 테스트 전달 검수">
+      <form method="dialog"><strong id="self-caret-title">테스트 전달 · 실제 화면 검수</strong><button type="submit">닫기</button></form>
       <p id="self-caret-prompt"></p>
-      <img id="self-caret-image" alt="현재 본인 방 메시지 입력칸" style="width:100%;max-width:100%;display:block;margin:auto">
+      <img id="self-caret-image" alt="현재 검수할 대화창 화면" style="width:100%;max-width:100%;display:block;margin:auto">
       <pre id="self-caret-facts" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
       <label><input id="self-caret-agree" type="checkbox" disabled> <span id="self-caret-agree-text"></span></label>
+      <label id="self-caret-identity-row" hidden><input id="self-caret-identity" type="checkbox" disabled> 화면에서 제목이 내사랑🩷인 정확한 1:1 대화창임을 직접 확인했습니다. 알 수 없거나 그룹방이면 선택하지 않습니다.</label>
+      <label id="self-caret-history-row" hidden><input id="self-caret-history" type="checkbox" disabled> 최근 대화의 맨 아래까지 정상적으로 표시되며 실제 마지막 보낸 항목(사진 또는 문구)을 확인했고, 보이는 최근 보낸 메시지 중 ‘테스트 전달’이 없습니다. 내용이 가려져 있거나 맨 아래가 보이지 않거나 판단이 어려우면 선택하지 않습니다.</label>
       <button id="self-caret-confirm" type="button" disabled>확인</button>
       <p id="self-caret-result" role="status"></p>
     </dialog>
@@ -2806,23 +2810,29 @@
       const el=n=>document.getElementById("self-caret-"+n);
       const draft=el("draft"),send=el("send"),dialog=el("dialog"),image=el("image"),confirm=el("confirm"),agree=el("agree"),
         prompt=el("prompt"),agreeText=el("agree-text"),facts=el("facts"),result=el("result"),status=el("status");
-      let proof=null,stage=null,url=null,busy=false,sequence=0,seenImage=false;
-      const attempted={draft:false,send:false};
+      const heartDraft=el("heart-draft"),heartSend=el("heart-send"),identity=el("identity"),history=el("history"),identityRow=el("identity-row"),historyRow=el("history-row"),title=el("title");
+      let proof=null,stage=null,target=null,url=null,busy=false,sequence=0,seenImage=false,visualHistory=false;
+      const attempted={self:{draft:false,send:false},heart:{draft:false,send:false}};
+      const ready=()=>!!proof&&!busy&&seenImage&&agree.checked&&(target!=="heart"||identity.checked&&(!visualHistory||history.checked));
       const sync=()=>{
-        draft.disabled=!token||busy||attempted.draft;
-        send.disabled=!token||busy||attempted.send;
+        draft.disabled=!token||busy||attempted.self.draft;
+        send.disabled=!token||busy||attempted.self.send;
+        heartDraft.disabled=!token||busy||attempted.heart.draft;
+        heartSend.disabled=!token||busy||attempted.heart.send;
         agree.disabled=!proof||busy||!seenImage;
-        confirm.disabled=!proof||busy||!seenImage||!agree.checked;
+        identity.disabled=agree.disabled||target!=="heart";
+        history.disabled=agree.disabled||!visualHistory;
+        confirm.disabled=!ready();
       };
       const releaseImage=()=>{if(url)URL.revokeObjectURL(url);url=null;seenImage=false;image.removeAttribute("src");};
-      const clear=()=>{sequence++;proof=null;stage=null;busy=false;agree.checked=false;facts.textContent="";prompt.textContent="";agreeText.textContent="";result.textContent="";releaseImage();sync();};
+      const clear=()=>{sequence++;proof=null;stage=null;target=null;visualHistory=false;busy=false;agree.checked=identity.checked=history.checked=false;identityRow.hidden=historyRow.hidden=true;facts.textContent="";prompt.textContent="";agreeText.textContent="";result.textContent="";releaseImage();sync();};
       const invalidate=()=>{if(dialog.open)dialog.close();clear();};
       const call=body=>api("/v1/desktop/chat-send/self-caret-review",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
       const failureText=error=>{
         const code=error.code||"self_review_unavailable";
         const reason=({
-          self_review_target:"설정된 본인 방이 정확히 활성화되지 않았어요.",
-          self_review_composer:"현재 입력칸과 포커스를 확인하지 못했어요. 본인 방 입력칸에 커서를 두고 창 크기를 확인하세요.",
+          self_review_target:"지정된 대화창이 정확히 활성화되지 않았어요.",
+          self_review_composer:"현재 입력칸과 포커스를 확인하지 못했어요. 지정된 방 입력칸에 커서를 두고 창 크기를 확인하세요.",
           self_review_value:"입력칸 값이 검수할 상태와 다르거나 서로 충돌해요.",
           self_review_button:"실제 전송 버튼을 확인하지 못했어요.",
           self_review_changed:"검수 중 창이나 화면이 바뀌었어요.",
@@ -2838,43 +2848,53 @@
       const showImage=png=>{releaseImage();if(typeof png!=="string"||!png)return;url=URL.createObjectURL(new Blob([Uint8Array.from(atob(png),c=>c.charCodeAt(0))],{type:"image/png"}));image.src=url;};
       image.addEventListener("load",()=>{seenImage=!!url;sync();});
       image.addEventListener("error",()=>{seenImage=false;proof=null;status.textContent="검수 화면 표시 실패. 동작하지 않았어요.";sync();});
-      agree.addEventListener("change",sync);
+      for(const item of [agree,identity,history])item.addEventListener("change",sync);
       for(const event of ["kakao-chat-session","kakao-uia-foreground","kakao-uia-switch-start","kakao-chat-window-changed","kakao-chat-window-closed","pagehide"])window.addEventListener(event,invalidate);
       dialog.addEventListener("close",clear);
-      const preview=async kind=>{
-        if(!token||busy||attempted[kind])return;
+      const preview=async (kind,requested="self")=>{
+        if(!token||busy||attempted[requested][kind])return;
         clear();busy=true;sync();
         const id=sequence,session=token;
         const releaseRead=uiaRoomIdentity.beginRead();
         try{
-          const data=await call({action:"preview_"+kind});
+          const data=await call({action:"preview_"+kind,...(requested==="heart"?{target:"heart"}:{})});
           if(id!==sequence||session!==token)return;
-          if(data.state==="already_present"){status.textContent="마지막 보낸 말이 이미 ‘테스트 전달’입니다. 다시 보내지 않았어요.";attempted.send=true;return;}
+          if((requested==="heart"&&data.target!=="heart")||(requested==="self"&&data.target&&data.target!=="self"))throw Error("invalid_review");
+          if(data.state==="already_present"){status.textContent="마지막 보낸 말이 이미 ‘테스트 전달’입니다. 다시 보내지 않았어요.";attempted[requested].send=true;return;}
           if(data.state!=="preview"||data.stage!==kind||data.test_text!=="테스트 전달"||typeof data.room_name!=="string"||typeof data.ticket!=="string"||!data.png)throw Error("invalid_review");
+          if(requested==="heart"&&(data.room_name!=="내사랑🩷"||!["one_to_one","unknown"].includes(data.room_kind)||
+             (kind==="send"&&!["complete","visual_review"].includes(data.history_state))))throw Error("invalid_review");
           showImage(data.png);showFacts(data.facts);
-          proof=data.ticket;stage=kind;
-          prompt.textContent="대상: "+data.room_name+" (설정된 본인 방) · 지정 문구: 테스트 전달";
-          agreeText.textContent=kind==="draft"?"본인 방의 실제 입력칸과 하단 입력 영역이 정상적으로 그려져 있으며 입력칸이 완전히 비어 있음을 확인했습니다. 흰 화면이나 미표시 화면은 확인하지 않습니다.":"본인 방의 실제 입력칸과 하단 입력 영역이 정상적으로 그려져 있으며 입력칸에 ‘테스트 전달’만 정확히 있음을 확인했습니다.";
+          proof=data.ticket;stage=kind;target=requested;
+          visualHistory=requested==="heart"&&kind==="send"&&data.history_state==="visual_review";
+          identityRow.hidden=requested!=="heart";historyRow.hidden=!visualHistory;
+          title.textContent=data.room_name+" · 테스트 전달 실제 화면 검수";
+          prompt.textContent="대상: "+data.room_name+(requested==="self"?" (설정된 본인 방)":" (지정된 1:1 대화창)")+" · 지정 문구: 테스트 전달";
+          agreeText.textContent=kind==="draft"?"현재 대화창의 실제 입력칸과 하단 입력 영역이 정상적으로 그려져 있으며 입력칸이 완전히 비어 있음을 확인했습니다. 흰 화면이나 미표시 화면은 확인하지 않습니다.":"현재 대화창의 실제 입력칸과 하단 입력 영역이 정상적으로 그려져 있으며 입력칸에 ‘테스트 전달’만 정확히 있음을 확인했습니다.";
           confirm.textContent=kind==="draft"?"빈 입력칸 확인 후 1회 입력":"정확한 문구 확인 후 1회 전송";
           dialog.showModal();
         }catch(error){if(id===sequence)status.textContent=failureText(error);}
         finally{releaseRead();if(id===sequence){busy=false;sync();}}
       };
       draft.addEventListener("click",()=>preview("draft"));send.addEventListener("click",()=>preview("send"));
+      heartDraft.addEventListener("click",()=>preview("draft","heart"));heartSend.addEventListener("click",()=>preview("send","heart"));
       confirm.addEventListener("click",async()=>{
-        if(!token||!proof||busy||!seenImage||!agree.checked||attempted[stage])return;
-        const kind=stage,ticket=proof,id=sequence,session=token;
-        proof=null;attempted[kind]=true;agree.checked=false;busy=true;sync();
-        const body={action:kind,ticket,confirmed:true};
+        if(!token||!ready()||attempted[target][stage])return;
+        const kind=stage,ticket=proof,id=sequence,session=token,requested=target,historyConfirmed=visualHistory&&history.checked;
+        proof=null;attempted[requested][kind]=true;agree.checked=identity.checked=history.checked=false;busy=true;sync();
+        const body={action:kind,ticket,confirmed:true,...(requested==="heart"?{target:"heart"}:{})};
+        if(requested==="heart")body.identity_confirmed=true;
+        if(requested==="heart"&&kind==="send"&&historyConfirmed)body.history_confirmed=true;
         if(kind==="send")body.request_id=crypto.randomUUID();
         const releaseRead=uiaRoomIdentity.beginRead();
         try{
           const data=await call(body);
           if(id!==sequence||session!==token)return;
+          if((requested==="heart"&&data.target!=="heart")||(requested==="self"&&data.target&&data.target!=="self"))throw Error("invalid_review");
           if(data.facts)showFacts(data.facts);
           if(data.png)showImage(data.png);
           if((kind==="draft"&&data.state==="draft_blocked")||(kind==="send"&&data.state==="not_dispatched")){
-            attempted[kind]=false;
+            attempted[requested][kind]=false;
             result.textContent=(kind==="draft"?"입력 전 차단됐어요.":"전송 전 차단됐어요.")+" 화면을 다시 검수할 수 있습니다. "+failureText({code:data.reason});
             status.textContent=result.textContent;return;
           }
@@ -3582,14 +3602,17 @@
             li.append(label,text);fragment.append(li);
           }
           items.replaceChildren(fragment);
-          items.hidden=clear.hidden=data.items.length===0;
+          const mediaCount=Number.isSafeInteger(data.media_count)&&data.media_count>0&&data.media_count<=24?data.media_count:0;
+          const mediaNote=mediaCount?"현재 화면에 접근성에서 확인된 사진 항목 "+mediaCount+"개가 있습니다. 사진 내용은 읽지 않습니다. ":"";
+          items.hidden=data.items.length===0;clear.hidden=items.hidden&&!mediaCount;
           message.textContent=data.items.length===0?
-            (data.surface==="flat_blue"?
+            (mediaCount?mediaNote+"텍스트 말풍선은 확인되지 않았어요. 대화가 없다는 뜻은 아니에요.":data.surface==="flat_blue"?
               "대화 영역에 파란 배경만 보여요. 창 크기를 한 번 변경한 뒤 다시 확인해 주세요.":
               "현재 화면에서 텍스트 말풍선을 찾지 못했어요. 대화가 없다는 뜻은 아니에요."):
             "보이는 말풍선 "+data.items.length+"개 중 "+readCount+"개 읽었어요."
               +(data.clipped?" 화면 가장자리에서 잘린 말풍선은 제외했어요.":"")
-              +(data.limited?" 보이는 말풍선 중 아래쪽 최대 24개만 표시해요.":"");
+              +(data.limited?" 보이는 말풍선 중 아래쪽 최대 24개만 표시해요.":"")
+              +(mediaCount?" "+mediaNote.trim():"");
         }catch(error){
           if(!current())return;
           if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}

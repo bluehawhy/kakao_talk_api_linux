@@ -4128,14 +4128,18 @@ static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,boo
     return semantic_room_type(description.get());
 }
 
-static int inspect_room_kind(const Client &c) {
+struct RoomKindEvidence {
+    RoomKind kind=RoomKind::unknown;
+    bool conflict=false;
+};
+static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr) {
     // Only read metadata controls that are visible in the already-proven
     // foreground room header. Never inspect chat-history items or click.
     const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
     auto controls=all_controls(c);
     const int total=count(controls.get());
     if(!c.guard()) return 32;
-    if(total<0) { puts("unknown"); return 0; }
+    if(total<0) { if(evidence) *evidence={}; else puts("unknown"); return 0; }
     const LONG band=height/6<105?height/6:105;
     RoomKind type=RoomKind::unknown;
     bool conflict=false,has_uia_type=false;
@@ -4213,7 +4217,14 @@ static int inspect_room_kind(const Client &c) {
         }
     }
     if(!c.guard()) return 32;
-    if(conflict || (members>=3 && (type==RoomKind::direct || type==RoomKind::self)))
+    const bool contradictory=conflict || (members>=3 && (type==RoomKind::direct || type==RoomKind::self));
+    if(evidence) {
+        evidence->conflict=contradictory;
+        evidence->kind=contradictory?RoomKind::unknown:
+            (type==RoomKind::unknown && members>=3?RoomKind::group:type);
+        return 0;
+    }
+    if(contradictory)
         puts("unknown");
     else if(type==RoomKind::direct) puts(has_uia_type?"one_to_one uia_type":"one_to_one msaa_type");
     else if(type==RoomKind::self) puts(has_uia_type?"self uia_type":"self msaa_type");
@@ -6455,15 +6466,34 @@ static int read_room_draft(const Client &c,const wchar_t *encoded) {
     return 0;
 }
 
-// A separately reviewed, fixed self-test. These modes never serve generic
+// A separately reviewed, fixed test for the configured self or exact heart room.
+// These modes never serve generic
 // input or sending. The authenticated caller binds a fresh human-reviewed
 // frame; the native receiver still independently proves exact keyboard focus.
 static constexpr wchar_t reviewed_self_text[]=L"테스트 전달";
+static constexpr wchar_t reviewed_heart_title[]=L"내사랑🩷";
+static bool reviewed_heart_target(const Client &c) {
+    return c.title && !wcscmp(c.title,reviewed_heart_title);
+}
 static bool reviewed_self_owner(const Client &c) {
+    if(!c.title || !c.expected_xid || !c.guard()) return false;
+    if(reviewed_heart_target(c)) return true;
     wchar_t configured[128]{};
     const DWORD length=GetEnvironmentVariableW(L"KAKAO_WEB_AUTO_SELF_CHAT_NAME",configured,ARRAYSIZE(configured));
-    return length>0 && length<ARRAYSIZE(configured) && c.title &&
-        !wcscmp(c.title,configured) && c.expected_xid && c.guard();
+    return length>0 && length<ARRAYSIZE(configured) && !wcscmp(c.title,configured);
+}
+static bool reviewed_room_kind_allowed(const Client &c,const RoomKindEvidence &evidence) {
+    if(!reviewed_heart_target(c)) return true; // Existing configured-self behavior unchanged.
+    return !evidence.conflict && evidence.kind!=RoomKind::group && evidence.kind!=RoomKind::self;
+}
+static const char *reviewed_room_kind_label(const RoomKindEvidence &evidence) {
+    if(evidence.conflict) return "conflict";
+    switch(evidence.kind) {
+        case RoomKind::direct:return "one_to_one";
+        case RoomKind::group:return "group";
+        case RoomKind::self:return "self";
+        default:return "unknown";
+    }
 }
 static constexpr const char *review_source_names[]={
     "uia_current_name","uia_name_property","uia_value_property","uia_value_pattern",
@@ -6580,6 +6610,9 @@ struct ReviewedComposer {
 
 static int self_review_operation(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
     if(!reviewed_self_owner(c)) return 90;
+    RoomKindEvidence room_kind;
+    if(reviewed_heart_target(c) && inspect_room_kind(c,&room_kind)) return 92;
+    if(wcscmp(mode,L"inspect_self_review_composer") && !reviewed_room_kind_allowed(c,room_kind)) return 90;
     ReviewedComposer review(c);
     if(!review.collect(encoded) || !review.editor.guard()) return 92;
     const char *state=review.value_state();
@@ -6587,8 +6620,8 @@ static int self_review_operation(const Client &c,const wchar_t *mode,const wchar
         const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
         const int proof=review.editor.focus_proof();
         if(!proof || !review.editor.guard()) return 92;
-        printf("{\"candidate_count\":%d,\"eligible\":true,\"focus_proof\":\"%s\",\"pointer\":\"%s\",\"value_state\":\"%s\",\"sources\":[",
-            review.editor.candidate_count,proof_names[proof],review.editor.pointer(),state);
+        printf("{\"candidate_count\":%d,\"eligible\":true,\"focus_proof\":\"%s\",\"pointer\":\"%s\",\"value_state\":\"%s\",\"room_kind\":\"%s\",\"sources\":[",
+            review.editor.candidate_count,proof_names[proof],review.editor.pointer(),state,reviewed_room_kind_label(room_kind));
         for(size_t i=0;i<review.sources.size();++i) {
             const auto &p=review.sources[i];
             const char *status=!strcmp(p.status,"type_mismatch")?"rejected":p.status;
@@ -6601,6 +6634,8 @@ static int self_review_operation(const Client &c,const wchar_t *mode,const wchar
     }
     if(!wcscmp(mode,L"self_review_keys")) {
         if(strcmp(state,"empty") && strcmp(state,"unavailable")) return 95;
+        if(reviewed_heart_target(c) &&
+           (inspect_room_kind(c,&room_kind) || !reviewed_room_kind_allowed(c,room_kind))) return 90;
         const int rc=direct_unicode_keys(reviewed_self_text,false,[&] {return reviewed_self_owner(c) && review.editor.guard();});
         if(!rc) puts("keys_attempted");
         return rc;
@@ -6612,6 +6647,8 @@ static int self_review_operation(const Client &c,const wchar_t *mode,const wchar
     if(review.enabled!=1) return 82;
     if(!review.send_guard() || !reviewed_self_owner(c)) return 83;
     auto invoke_pattern=pattern<IUIAutomationInvokePattern>(review.button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+    if(reviewed_heart_target(c) &&
+       (inspect_room_kind(c,&room_kind) || !reviewed_room_kind_allowed(c,room_kind))) return 90;
     if(!review.send_guard() || !reviewed_self_owner(c)) return 83;
     if(invoke_pattern) {
         if(FAILED(invoke_pattern->Invoke())) return 84;

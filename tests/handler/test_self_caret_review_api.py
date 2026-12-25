@@ -15,6 +15,7 @@ class SelfCaretReviewApiTests(TestCase):
         self.client=TestClient(main.app)
         self.auth=self.enterContext(patch.object(main,"authorize_viewer_session"))
         self.service=self.enterContext(patch.object(main,"_self_caret_review"))
+        self.heart=self.enterContext(patch.object(main,"_heart_caret_review"))
 
     def post(self,body):
         return self.client.post(PATH,json=body,headers={"Authorization":"Bearer viewer"})
@@ -61,3 +62,35 @@ class SelfCaretReviewApiTests(TestCase):
         response=self.post({"action":"preview_draft"})
         self.assertEqual(response.status_code,409)
         self.assertEqual(response.json(),{"detail":{"code":"self_review_unavailable"}})
+
+    def test_heart_explicit_identity_and_separate_service(self):
+        self.heart.preview.return_value={"state":"preview","target":"heart"}
+        self.heart.draft.return_value={"state":"draft_attempted"}
+        self.heart.send.return_value={"state":"dispatch_unknown"}
+        self.assertEqual(self.post({"action":"preview_draft","target":"heart"}).status_code,200)
+        self.heart.preview.assert_called_once()
+        self.assertEqual(self.post({"action":"draft","ticket":TOKEN,"confirmed":True,"target":"heart","identity_confirmed":True}).status_code,200)
+        self.assertEqual(self.heart.draft.call_args.kwargs,{"confirmed":True,"identity_confirmed":True})
+        self.assertEqual(self.post({"action":"send","ticket":TOKEN,"confirmed":True,"target":"heart","identity_confirmed":True,"history_confirmed":True,"request_id":RID}).status_code,200)
+        self.assertEqual(self.heart.send.call_args.kwargs,{"confirmed":True,"identity_confirmed":True,"history_confirmed":True})
+        self.service.preview.assert_not_called()
+        self.service.draft.assert_not_called()
+        self.service.send.assert_not_called()
+
+    def test_heart_wrong_or_unconfirmed_target_never_dispatches(self):
+        base={"action":"draft","ticket":TOKEN,"confirmed":True}
+        for extra in (
+            {"target":"other","identity_confirmed":True},
+            {"target":None},
+            {"target":"heart"},
+            {"target":"heart","identity_confirmed":False},
+            {"target":"heart","identity_confirmed":"true"},
+            {"target":"heart","identity_confirmed":True,"history_confirmed":True},
+            {"identity_confirmed":True},
+        ):
+            self.assertEqual(self.post({**base,**extra}).status_code,422,extra)
+        self.assertEqual(self.post({**base,"action":"send","request_id":RID,"target":"heart","identity_confirmed":True,"history_confirmed":False}).status_code,422)
+        self.heart.draft.assert_not_called()
+        self.heart.send.assert_not_called()
+        self.service.draft.assert_not_called()
+        self.service.send.assert_not_called()

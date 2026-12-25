@@ -65,3 +65,61 @@ class ParentRowsTests(TestCase):
             result=service.capture(hybrid,FOCUS.title,Mock())
         self.assertEqual(len(result["items"]),8)
         capture.assert_not_called();resize.assert_not_called()
+
+class MediaParentRowsTests(TestCase):
+    GEO=(213,100,853,600)
+
+    def snapshot(self):
+        return {"bounds":list(self.GEO),
+                "rows":[[11,0,130,839,335,50020,0,0,0,0,0],
+                        [14,63,159,169,300,50026,0,0,0,0,0]],
+                "names":[{"id":11,"status":"read","source":"uia_current_name",
+                          "name":"합성발신자, 사진, 오후 4:06"}],
+                "raw_name_scope":[11],"_native_room_focus":FOCUS,
+                "context_binding":{"x11_window":17},
+                "window_identity":{"x11":{"rect":list(self.GEO)}}}
+
+    def test_actual_shape_media_only_no_resize_or_pixel_read(self):
+        from contextlib import nullcontext
+        d=self.snapshot()
+        self.assertEqual(service._photo_entries(d),
+                         [((0,130,839,465),(63,159,232,459),"incoming")])
+        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"current_focus",return_value=FOCUS), \
+             patch.object(service,"_owned_geometry",return_value=(Mock(),self.GEO)), \
+             patch.object(service.accessibility_overlay,"inspect",return_value=d), \
+             patch.object(service,"_owned_frame") as pixels, \
+             patch.object(service.window_maximize,"display_mode") as resize:
+            result=service.capture(Mock(),FOCUS.title,Mock())
+        self.assertEqual(result["state"],"no_detected_text")
+        self.assertEqual(result["surface"],"uia_media_rows")
+        self.assertEqual(result["media_count"],1)
+        self.assertEqual(result["items"],[])
+        self.assertNotIn("합성발신자",str(result))
+        pixels.assert_not_called();resize.assert_not_called()
+
+    def test_no_proof_from_label_alone_or_conflicting_association(self):
+        d=self.snapshot();d["rows"].pop()
+        self.assertEqual(service._photo_entries(d),[])
+        d=self.snapshot();d["rows"].append([15,64,159,169,300,50026,0,0,0,0,0])
+        self.assertEqual(service._photo_entries(d),[])
+        d=self.snapshot();d["names"][0]["name"]="사진 이야기를 했어, 오후 4:06"
+        self.assertEqual(service._photo_entries(d),[])
+        d=self.snapshot();d["room_provider_diagnostics"]=[{"id":11,"sources":{"uia_current_name":{"status":"conflict"}}}]
+        self.assertEqual(service._photo_entries(d),[])
+        d=self.snapshot();d["context_binding"]["x11_window"]=18
+        with patch.object(service.accessibility_overlay,"inspect",return_value=d):
+            with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
+                service.capture_parent_rows(Mock(),FOCUS,Mock(),self.GEO,service.time.monotonic()+10)
+
+    def test_mixed_media_text_retains_text_but_not_complete_tail(self):
+        d=self.snapshot()
+        d["rows"].extend([[21,0,470,839,46,50020,0,0,0,0,0],
+                          [22,650,474,180,38,50004,0,0,0,0,0]])
+        d["names"].append({"id":21,"status":"read","source":"uia_current_name","name":"hello, 오후 4:07"})
+        d["raw_name_scope"].append(21)
+        with patch.object(service.accessibility_overlay,"inspect",return_value=d):
+            result=service.capture_parent_rows(Mock(),FOCUS,Mock(),self.GEO,service.time.monotonic()+10)
+        self.assertEqual(result["state"],"partial")
+        self.assertEqual(result["media_count"],1)
+        self.assertEqual([r["text"] for r in result["items"]],["hello"])

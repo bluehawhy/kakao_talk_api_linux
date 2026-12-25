@@ -65,3 +65,32 @@ test("unconfirmed network error never unlocks attempted draft",async()=>{
   await f.el("draft").fire("click");f.el("image").fire("load");f.el("agree").checked=true;f.el("agree").fire("change");
   await f.el("confirm").fire("click");assert.equal(f.el("draft").disabled,true);assert.match(f.el("status").textContent,/결과 미확인/);
 });
+
+const heartPreview=(stage,extra={})=>({...preview(stage),target:"heart",room_name:"내사랑🩷",room_kind:"unknown",history_state:"complete",...extra});
+test("heart target needs independent visual identity confirmation and cannot consume self review",async()=>{
+ const f=fixture(b=>b.action==="preview_draft"?(b.target==="heart"?heartPreview("draft"):preview("draft")):{state:"draft_attempted",...(b.target?{target:b.target}:{})});
+ await f.el("draft").fire("click");f.el("image").fire("load");f.el("agree").checked=true;f.el("agree").fire("change");await f.el("confirm").fire("click");f.el("dialog").close();
+ assert.equal(f.el("draft").disabled,true);assert.equal(f.el("heart-draft").disabled,false);
+ await f.el("heart-draft").fire("click");f.el("image").fire("load");f.el("agree").checked=true;f.el("agree").fire("change");assert.equal(f.el("confirm").disabled,true);
+ f.el("identity").checked=true;f.el("identity").fire("change");assert.equal(f.el("confirm").disabled,false);await f.el("confirm").fire("click");
+ assert.deepEqual(f.requests,[{action:"preview_draft"},{action:"draft",ticket:"opaque",confirmed:true},{action:"preview_draft",target:"heart"},{action:"draft",ticket:"opaque",confirmed:true,target:"heart",identity_confirmed:true}]);
+ assert.equal(f.el("heart-draft").disabled,true);
+});
+test("heart preview rejects wrong title, target, known group and invalid image",async()=>{
+ for(const bad of [{room_name:"내사랑"},{target:"self"},{room_kind:"group"},{png:""}]){
+  const f=fixture(()=>heartPreview("draft",bad));await f.el("heart-draft").fire("click");assert.equal(f.el("dialog").open,false);assert.equal(f.el("confirm").disabled,true);
+ }
+ const f=fixture(()=>heartPreview("draft"));await f.el("heart-draft").fire("click");f.el("image").fire("error");f.el("agree").checked=f.el("identity").checked=true;f.el("agree").fire("change");await f.el("confirm").fire("click");assert.equal(f.requests.length,1);
+});
+test("heart send requires explicit visible history attestation when provider cannot prove history",async()=>{
+ const f=fixture(b=>b.action==="preview_send"?heartPreview("send",{history_state:"visual_review"}):{state:"dispatch_unknown",target:"heart"});
+ await f.el("heart-send").fire("click");f.el("image").fire("load");f.el("agree").checked=f.el("identity").checked=true;f.el("agree").fire("change");assert.equal(f.el("confirm").disabled,true);
+ await f.el("confirm").fire("click");assert.equal(f.requests.length,1);f.el("history").checked=true;f.el("history").fire("change");await f.el("confirm").fire("click");
+ assert.deepEqual(f.requests,[{action:"preview_send",target:"heart"},{action:"send",ticket:"opaque",confirmed:true,target:"heart",identity_confirmed:true,history_confirmed:true,request_id:"uuid"}]);
+ assert.equal(f.el("heart-send").disabled,true);assert.equal(f.el("send").disabled,false);
+});
+test("heart send with complete native history does not send a visual history attestation",async()=>{
+ const f=fixture(b=>b.action==="preview_send"?heartPreview("send"):{state:"outgoing_bubble_verified",target:"heart"});
+ await f.el("heart-send").fire("click");f.el("image").fire("load");f.el("agree").checked=f.el("identity").checked=true;f.el("agree").fire("change");assert.equal(f.el("history-row").hidden,true);await f.el("confirm").fire("click");
+ assert.deepEqual(f.requests[1],{action:"send",ticket:"opaque",confirmed:true,target:"heart",identity_confirmed:true,request_id:"uuid"});
+});
