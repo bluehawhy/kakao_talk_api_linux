@@ -2383,9 +2383,77 @@ class HybridRoom:
             print("KAKAO_HYBRID composer_pointer_changed",reason,flush=True)
             _reject("hybrid_composer_unverified")
 
+    def _composer_focus_facts(self,focus,data,row,authorize):
+        """Read only the exact structural Edit and live keyboard receiver."""
+        self._guard_composer_geometry(focus,data,authorize)
+        try:
+            facts=json.loads(_run("wine","/opt/kakao/kakao-accessibility.exe",
+                "probe_room_composer_focus_facts",focus.title,
+                ",".join(map(str,composer_rect(data,row))),timeout=4,expected_xid=focus.window))
+        except (DesktopError,OSError,ValueError):
+            print("KAKAO_COMPOSER_FACTS unavailable",flush=True)
+            _reject("hybrid_composer_unverified")
+        self._guard_composer_geometry(focus,data,authorize)
+        if (not isinstance(facts,dict) or set(facts)!={"candidate_count","eligible","focus_proof","pointer","value"} or
+                type(facts["candidate_count"]) is not int or type(facts["eligible"]) is not bool or
+                facts["focus_proof"] not in ("uia","msaa","caret","win32","unavailable") or
+                facts["pointer"] not in ("same_root","same_pid_background","foreign","unavailable") or
+                facts["value"] not in ("empty","nonempty","unavailable")):
+            _reject("hybrid_composer_unverified")
+        print("KAKAO_COMPOSER_FACTS",facts,flush=True)
+        if (facts["candidate_count"]!=1 or not facts["eligible"] or
+                facts["pointer"] not in ("same_root","same_pid_background")):
+            _reject("hybrid_composer_unverified")
+        return facts
+
+    def _keyboard_composer_value(self,focus,data,row,authorize,*,allow_focus_recovery=False):
+        # The Win32 pointer can report the background main HWND for a virtual
+        # Edit. Only a fresh same-root native probe and actual keyboard focus
+        # can establish an alternative to the pointer-owned row.
+        if row[10]&1 and row[10]&6!=6:
+            _reject("hybrid_composer_unverified")
+        facts=self._composer_focus_facts(focus,data,row,authorize)
+        if facts["focus_proof"]=="unavailable" and allow_focus_recovery:
+            point=self._composer_point(data,row)
+            self._guard_composer_geometry(focus,data,authorize)
+            if settle_pointer(point,focus.window,move=_run,observe=_pointer_path) is not None:
+                _reject("hybrid_composer_unverified")
+            def guard():
+                self._guard_composer_geometry(focus,data,authorize)
+                self._composer_focus_facts(focus,data,row,authorize)
+                self._guard_composer_pointer(focus,data,row)
+            try:
+                self.desktop.click_positioned(guard=guard,count=1)
+            except (DesktopError,OSError,ValueError):
+                _reject("hybrid_draft_unverified")
+            print("KAKAO_COMPOSER_FACTS focus_click_attempted",flush=True)
+            time.sleep(.1)
+            facts=self._composer_focus_facts(focus,data,row,authorize)
+        if facts["focus_proof"]=="unavailable" or facts["value"]=="unavailable":
+            _reject("hybrid_composer_unverified")
+        try:
+            actual=read_native_draft(focus,rect=composer_rect(data,row))
+        except DraftRejected:
+            _reject("hybrid_composer_unverified")
+        self._guard_composer_geometry(focus,data,authorize)
+        if (actual=="")!=(facts["value"]=="empty"):
+            _reject("hybrid_composer_unverified")
+        data["keyboard_composer_proof"]=True
+        data["exact_focused_composer"]=True
+        data["composer_read_source"]="native_focused_value"
+        return actual
+
     def _native_composer_focus(self,focus,data,row,authorize,*,set_focus=False,native_timeout=8):
         # Only a fresh, owned UIA Edit can be handed to the native bridge.
         # Never focus a replayed geometry, a visual guess, or another HWND.
+        if data.get("keyboard_composer_proof"):
+            if (set_focus or data.get("prior_geometry") or row not in data.get("rows",()) or
+                    row[5]!=50004 or not row[7]):
+                _reject("hybrid_composer_unverified")
+            facts=self._composer_focus_facts(focus,data,row,authorize)
+            if facts["focus_proof"]=="unavailable":
+                _reject("hybrid_composer_unverified")
+            return
         if (data.get("prior_geometry") or row not in data.get("rows",()) or
                 row[5]!=50004 or not row[7] or not nav._hit(row)):
             _reject("hybrid_composer_unverified")
@@ -2473,7 +2541,7 @@ class HybridRoom:
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
 
-    def _snapshot_native_composer(self,focus,authorize,expected_text=None,*,require="known",max_attempts=3):
+    def _snapshot_native_composer(self,focus,authorize,expected_text=None,*,require="known",max_attempts=3,allow_focus_recovery=False):
         """Exact active native Edit; no image sampling/OCR. Retry only absent evidence."""
         if require not in {"known","empty","exact"} or max_attempts not in {1,2,3}:
             raise ValueError("invalid native composer proof")
@@ -2508,10 +2576,18 @@ class HybridRoom:
                                               and r[2]+r[4]/2>=rect[3]*.72-1))
                     and r[3]>=rect[2]/3]
                 # Presence, wrong value or ambiguous ownership is not absence.
-                if candidates and (len(candidates)!=1 or not nav._hit(candidates[0])):
+                if len(candidates)>1:
                     _reject("hybrid_composer_unverified")
                 if candidates:
                     row=candidates[0]
+                    if not nav._hit(row):
+                        actual=self._keyboard_composer_value(focus,data,row,authorize,
+                            allow_focus_recovery=allow_focus_recovery)
+                        row[10]&=~(512|1024|16384|131072)
+                        row[10]|=512 if actual=="" else 1024
+                        if expected_text is not None and actual and actual==expected_text:
+                            row[10]|=16384
+                        del actual
                     empty,nonempty,exact=map(bool,(row[10]&512,row[10]&1024,row[10]&16384))
                     # Some Wine providers expose the Edit/caret but omit Value
                     # from enumeration. Read only that exact focused native
@@ -2574,7 +2650,7 @@ class HybridRoom:
     def paste_accessibility(self,focus,text,*,authorize,allow_native_focus=True):
         # The historical allow_native_focus option is accepted for compatibility;
         # automated input now always requires the exact native Edit and focus.
-        data,row,_=self._snapshot_native_composer(focus,authorize,require="empty")
+        data,row,_=self._snapshot_native_composer(focus,authorize,require="empty",allow_focus_recovery=allow_native_focus)
         self._focus_native_composer(focus,data,row,authorize)
         def guard_keys():
             fresh,edit,_=self._snapshot_native_composer(focus,authorize,require="empty",max_attempts=1)

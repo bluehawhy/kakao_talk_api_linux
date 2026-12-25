@@ -166,7 +166,7 @@ def capture_tail(hybrid,focus,expected_title,expected_text,authorize,*,
             raise SendProofError("send_history_changed")
         sequence,box=_frame_signature(b,deadline=deadline)
         origin=(rect[0],rect[1])
-        answers,conflicts=_scoped_edit_text(hybrid,focus,authorize,geo,origin,[box],deadline)
+        answers,conflicts=_scoped_edit_text(hybrid,focus,authorize,geo,origin,[box],deadline,parent_rows=True)
         if not answers and not conflicts:
             answers,conflicts,_=_native_text(focus.title,(geo[0],geo[1],geo[0]+geo[2],geo[1]+geo[3]),origin,[box],deadline,expected_xid=focus.window)
         if conflicts or 0 not in answers:

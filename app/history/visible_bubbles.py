@@ -382,7 +382,146 @@ def redraw_after_open(hybrid,focus,authorize):
             return finish("render_window_changed" if receipt["resize_confirmed"] else "render_resize_unconfirmed")
 
 
-def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False):
+# Qt exposes the *row* Name even when the individual bubble's Edit has
+# no Value/TextPattern. Strip only the terminal provider timestamp delimiter;
+# the message's other commas, spaces and line breaks are original content.
+_PARENT_TIME = re.compile(r", (?:오전|오후) (?:[1-9]|1[0-2]):[0-5][0-9]\Z")
+_DATE_SEPARATOR = re.compile(r"^날짜(?:\s|$)")
+
+
+def _parent_entries(snapshot):
+    """Read independently scoped full-width message rows and contained Edits.
+
+    Return no guessed sender/direction. A wide row with two child candidates,
+    or two parents that claim one bubble, is a conflict, not duplicate text.
+    All coordinates are from a single verified active-root tree.
+    """
+    bounds=snapshot.get("bounds")
+    if not bounds or len(bounds)!=4:
+        return []
+    _,_,width,height=bounds
+    rows=snapshot.get("rows",[])
+    names={n["id"]:n for n in snapshot.get("names",[])}
+    protected=set(snapshot.get("password_ids",[]))
+    raw_scope=set(snapshot.get("raw_name_scope",[]))
+    diagnostics={r["id"]:r.get("sources",{}) for r in snapshot.get("room_provider_diagnostics",[])}
+    child_reads={r["id"]:r for r in snapshot.get("room_bubble_reads",[])}
+    def rectangle(r):
+        x,y,w,h=r[1:5]
+        return x,y,x+w,y+h
+    def contains(a,b):
+        return a[0]<=b[0]<b[2]<=a[2] and a[1]<=b[1]<b[3]<=a[3]
+    # The history row is wide; a message Edit is substantially narrower and
+    # lies below the room title/header, not in the lower composer region.
+    parents=[]
+    for p in rows:
+        i,x,y,w,h,role,*_=p
+        if role!=50020 or w<width*.80 or y<64 or h>height*.55 or i in protected:
+            continue
+        entry=names.get(i,{})
+        text=entry.get("name") if entry.get("status")=="read" else None
+        if isinstance(text,str) and _DATE_SEPARATOR.match(text) and not _PARENT_TIME.search(text):
+            continue
+        # No wide composer (or static timestamp) can serve as a bubble child.
+        children=[r for r in rows if r[5]==50004 and r[0] not in protected and
+                  8<=r[3]<=width*.75 and 8<=r[4] and r[2]>=64 and
+                  contains(rectangle(p),rectangle(r))]
+        if not children and not (isinstance(text,str) and _PARENT_TIME.search(text)):
+            continue
+        if len(children)!=1:
+            parents.append((p,children,None,None,None,"provider_conflict"))
+            continue
+        child=children[0];left,_,right,_=rectangle(child)
+        center=(left+right)/2
+        direction=("incoming" if center<width*.45 and left<width*.25 else
+                   "outgoing" if center>width*.55 and right>width*.75 else None)
+        match=_PARENT_TIME.search(text) if isinstance(text,str) else None
+        body=text[:match.start()] if match else None
+        source=entry.get("source")
+        contradictory=any(v.get("status")=="conflict" for idx in (i,child[0])
+                          for v in diagnostics.get(idx,{}).values())
+        observed={child_reads.get(child[0],{}).get(k) for k in ("name","value","text")}
+        observed={v for v in observed if _text_valid(v)}
+        if direction is None or contradictory or (body is not None and observed and observed!={body}):
+            status="provider_conflict"
+        elif (not _text_valid(body) or source not in
+            {"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"}
+            or ("raw_name_scope" in snapshot and i not in raw_scope)):
+            status="provider_unavailable"
+        else:
+            status="read"
+        parents.append((p,children,direction,body if status=="read" else None,
+                        ("msaa" if source in {"legacy_iaccessible","msaa_name"} else "uia") if status=="read" else None,status))
+    result=[]
+    for p,children,direction,body,source,status in parents:
+        if len(children)!=1 or any(other[0]!=p[0] and
+           {r[0] for r in children}&{r[0] for r in others}
+           for other,others,*_ in parents):
+            # An ambiguous structural association cannot be represented as
+            # an incoming/outgoing item without inventing its identity.
+            result.append((rectangle(p),None,None,None,"provider_conflict",None))
+        else:
+            result.append((rectangle(p),direction,body,source,status,rectangle(children[0])))
+    return sorted(result,key=lambda e:(e[0][1],e[0][0],e[0][3]))
+
+
+def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
+    """One exact native parent-row observation, without OCR or scrolling.
+
+    This is a visible viewport receipt only. It cannot, by itself, prove
+    that the scrollbar is at the newest message for sending.
+    """
+    if time.monotonic()>=deadline-2:
+        return None
+    try:
+        snapshot=accessibility_overlay.inspect(authorize,hybrid.desktop,
+          include_names=True,native_context=True,scope="room",read_bubbles=True,
+          allow_unpainted_read=True,provider_diagnostics=True,
+          native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
+    except DesktopCommandError as exc:
+        if exc.returncode in (32,39):
+            raise BubbleReadError("visible_bubbles_window_changed") from None
+        return None
+    except DesktopError as exc:
+        if str(exc) in {"accessibility_window_changed","accessibility_room_not_active",
+                        "accessibility_context_binding_unverified","accessibility_room_context_unverified"}:
+            raise BubbleReadError("visible_bubbles_window_changed") from None
+        return None
+    except ValueError:
+        # The legacy reader remains an independent, exact-window source.
+        return None
+    hybrid._guard_room(focus,authorize)
+    if (snapshot.get("_native_room_focus")!=focus or
+        snapshot.get("context_binding",{}).get("x11_window")!=focus.window or
+        tuple(snapshot.get("window_identity",{}).get("x11",{}).get("rect",()))!=geo):
+        raise BubbleReadError("visible_bubbles_window_changed")
+    entries=_parent_entries(snapshot)
+    if not entries or not any(e[4]=="read" for e in entries):
+        return None
+    items=[]
+    conflict=False
+    for _,direction,text,source,status,_ in entries:
+        if direction is None:
+            conflict=True
+            continue
+        items.append({"direction":direction,"source":source,"status":status,"text":text,
+                      "ocr_score":None,"ocr_profile":None})
+    limited=len(items)>MAX_ROWS
+    items=items[-MAX_ROWS:]
+    read_count=sum(i["status"]=="read" for i in items)
+    # There may be clipped messages elsewhere on the viewport; the receipt
+    # never asserts every conversation message has been read.
+    authorize()
+    hybrid._guard_room(focus,authorize)
+    print("KAKAO_VISIBLE_BUBBLES parent_rows count",len(items),"read",read_count,
+          "ambiguous",conflict,"limited",limited,flush=True)
+    return {"room_name":focus.title,
+            "state":"read" if read_count==len(items) and not conflict and not limited else "partial",
+            "items":items,"clipped":conflict,"limited":limited,"surface":"uia_parent_rows",
+            "clipped_or_limited":conflict or limited}
+
+
+def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False,parent_rows=False):
     """Match independently proved visible read-only Edit values to one box.
 
     Active-window probe is read-only. A rectangle and direction come only
@@ -398,7 +537,7 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history
             # and after this read. A repaint elsewhere (e.g. caret/header)
             # must not discard independently bound read-only Edit values.
             allow_unpainted_read=True,
-            **({"provider_diagnostics":True} if history_only else {}),
+            **({"provider_diagnostics":True} if history_only or parent_rows else {}),
             native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
     except DesktopCommandError as exc:
         if exc.returncode in (32,39):
@@ -454,6 +593,23 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history
                        for key,item in sources.items()):
                     source="msaa"
             matched[i]=(source,values.pop())
+    # The same exact-root parent row can provide the text for a previously
+    # proven bubble box even when its individual Edit has no getter.
+    for _,direction,text,source,status,child in _parent_entries(snapshot):
+        if child is None:
+            continue
+        l,t,r,b=(child[0]+bounds[0]-ox,child[1]+bounds[1]-oy,
+                 child[2]+bounds[0]-ox,child[3]+bounds[1]-oy)
+        hits=[i for i,box in enumerate(boxes) if box.rect[0]<=l<r<=box.rect[2] and
+              box.rect[1]<=t<b<=box.rect[3] and
+              direction==("incoming" if box.side=="left" else "outgoing")]
+        if len(hits)!=1:
+            continue
+        i=hits[0]
+        if status=="provider_conflict" or (status=="read" and i in matched and matched[i][1]!=text):
+            conflicts.add(i);matched.pop(i,None)
+        elif status=="read" and i not in matched and i not in conflicts:
+            matched[i]=(source,text)
     return matched,conflicts
 
 
@@ -464,6 +620,9 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
     shell,geo=_owned_geometry(hybrid,focus,authorize) if binding is None else binding
     x,y,w,h=geo
     bounds=(x,y,x+w,y+h)
+    native_rows=capture_parent_rows(hybrid,focus,authorize,geo,deadline)
+    if native_rows is not None:
+        return native_rows
 
     def frame():
         if time.monotonic() >= deadline:

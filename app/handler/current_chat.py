@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hmac
+import os
 import re
 import time
 
@@ -253,6 +254,28 @@ class CurrentChat:
             self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
             return {"state":"draft_verified"}
 
+    def _parent_duplicate(self,focus,data,text,authorize):
+        """Compare the last visible outgoing UIA parent row, without OCR."""
+        try:
+            receipt=visible_bubbles.capture_parent_rows(
+                self.hybrid,focus,authorize,tuple(data["native_geometry"]),time.monotonic()+7)
+        except (DesktopError,NamedChatError,ValueError,OSError):
+            receipt=None
+        self.hybrid._guard_composer_geometry(focus,data,authorize)
+        if (not isinstance(receipt,dict) or receipt.get("room_name")!=focus.title or
+                receipt.get("state")!="read" or receipt.get("clipped_or_limited") or
+                not isinstance(receipt.get("items"),list)):
+            print("KAKAO_CURRENT_SEND parent_duplicate unavailable",flush=True)
+            raise NamedChatError("send_history_text_unverified")
+        last=next((item for item in reversed(receipt["items"]) if item.get("direction")=="outgoing"),None)
+        if (last is None or last.get("status")!="read" or
+                last.get("source") not in {"uia","msaa"} or not isinstance(last.get("text"),str)):
+            print("KAKAO_CURRENT_SEND parent_duplicate no_outgoing",flush=True)
+            raise NamedChatError("send_history_text_unverified")
+        equal=last["text"]==text
+        print("KAKAO_CURRENT_SEND parent_duplicate","same_visible" if equal else "different_visible",flush=True)
+        return equal
+
     def send(self, request_id, authorize, *, viewer=None, ticket_binding=None):
         """Dispatch an exact native composer once; no visual or OCR fallback."""
         h=self.hybrid
@@ -295,8 +318,25 @@ class CurrentChat:
             if (edit[1:6]!=row[1:6] or verified["bounds"]!=data["bounds"] or
                     verified["native_geometry"]!=data["native_geometry"]):
                 raise NamedChatError("current_draft_unverified")
+            # The new actual-keyboard recovery and the configured self-room
+            # staged workflow use the independently visible parent Name for
+            # duplicate checks. A missing/partial last outgoing is not proof
+            # of different content. Strict-direct retains its additional
+            # independent bottom-of-history and direct-room proof.
+            parent_guard=(ticket_binding is None and isinstance(proof,NativeDraft) and
+                          (verified.get("exact_focused_composer") is True or
+                           focus.title==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")))
+            if parent_guard:
+                fingerprint=self.service._fingerprint("\0parent-row-current:"+focus.title,observed)
+                if self._parent_duplicate(focus,verified,observed,authorize):
+                    ledger.begin(request_id,fingerprint)
+                    ledger.change(request_id,"prepared","blocked")
+                    return {"state":"already_present","delivery_verified":False}
+                if ledger.unresolved_fingerprint(fingerprint):
+                    raise NamedChatError("strict_direct_previous_send_unknown")
+            else:
+                fingerprint=bound_fingerprint or self.service._fingerprint(focus.title,"current-composer:"+request_id)
             plan=self.send_button.plan(focus,verified,edit,authorize,uia_only=True)
-            fingerprint=bound_fingerprint or self.service._fingerprint(focus.title,"current-composer:"+request_id)
             ledger.begin(request_id,fingerprint)
             ledger.change(request_id,"prepared","dispatching")
             self._drafts[focus]=None

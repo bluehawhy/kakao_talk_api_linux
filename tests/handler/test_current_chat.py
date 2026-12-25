@@ -70,6 +70,46 @@ class CurrentChatTests(TestCase):
         paste.assert_not_called()
         self.assertIs(self.current._drafts[self.focus],prior)
 
+    def _parent_result(self,text):
+        return {"room_name":self.focus.title,"state":"read","clipped_or_limited":False,
+                "items":[{"direction":"outgoing","source":"uia","status":"read","text":text},
+                         {"direction":"incoming","source":"uia","status":"read","text":"합성 응답"}]}
+
+    def test_recovered_staged_send_suppresses_exact_last_visible_parent(self):
+        self.current.draft("synthetic",self.auth,viewer="viewer")
+        self.data["exact_focused_composer"]=True
+        with patch("app.history.visible_bubbles.capture_parent_rows",return_value=self._parent_result("synthetic")):
+            result=self.current.send("id",self.auth,viewer="viewer")
+        self.assertEqual(result,{"state":"already_present","delivery_verified":False})
+        self.current.send_button.plan.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.change.assert_called_once_with("id","prepared","blocked")
+
+    def test_recovered_staged_send_refuses_unknown_parent_and_old_unresolved_fingerprint(self):
+        self.current.draft("synthetic",self.auth,viewer="viewer")
+        self.data["exact_focused_composer"]=True
+        with patch("app.history.visible_bubbles.capture_parent_rows",return_value=None):
+            with self.assertRaisesRegex(NamedChatError,"send_history_text_unverified"):
+                self.current.send("id",self.auth,viewer="viewer")
+        self.service.ledger.unresolved_fingerprint.return_value=True
+        with patch("app.history.visible_bubbles.capture_parent_rows",return_value=self._parent_result("different")):
+            with self.assertRaisesRegex(NamedChatError,"strict_direct_previous_send_unknown"):
+                self.current.send("id2",self.auth,viewer="viewer")
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_recovered_different_visible_parent_does_not_waive_button_or_draft_verification(self):
+        self.current.draft("synthetic",self.auth,viewer="viewer")
+        self.data["exact_focused_composer"]=True
+        self.service.ledger.unresolved_fingerprint.return_value=False
+        self.current.send_button.plan.side_effect=NamedChatError("current_send_button_unverified")
+        with patch("app.history.visible_bubbles.capture_parent_rows",return_value=self._parent_result("different")):
+            with self.assertRaisesRegex(NamedChatError,"current_send_button_unverified"):
+                self.current.send("id",self.auth,viewer="viewer")
+        self.service._fingerprint.assert_called_once_with("\0parent-row-current:"+self.focus.title,"synthetic")
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
     def test_send_without_prior_web_draft_does_not_paste_or_replay(self):
         # 목적/방법: 네이티브 초안을 단독 전송하고 같은 요청 ID면 키를 다시 누르지 않는다.
         self.assertEqual(self.current.send("id", self.auth)["state"], "dispatched_unconfirmed")

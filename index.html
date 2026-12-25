@@ -3590,9 +3590,10 @@
         }
       }
       function confirmation(data){
-        if(["dispatched_unconfirmed","blocked","not_dispatched"].includes(data.state))remember(null);
+        if(["dispatched_unconfirmed","blocked","not_dispatched","already_present"].includes(data.state))remember(null);
         line.textContent=({
           dispatched_unconfirmed:"현재 입력칸의 전송 동작을 한 번 실행했어요. 수신 여부는 카카오톡에서 확인해 주세요.",
+          already_present:"화면에서 마지막으로 보낸 말풍선이 같은 내용이라 다시 보내지 않았어요.",
           blocked:"확인할 수 없어 보내지 않았어요.",
           dispatch_unknown:"전송 여부가 불확실해요. 카카오톡에서 먼저 확인하고, 반복 전송하지 마세요.",
           not_dispatched:"전송이 실행되지 않았어요."
@@ -3675,6 +3676,8 @@
             hybrid_window_unverified:"앞에 있는 카카오톡 채팅창을 확인하지 못했어요.",
             not_a_chat_window:"카카오톡에 열린 대화창이 없어요.",
             current_draft_unverified:"현재 대화창 입력칸의 메시지를 확인하지 못했어요. 보내지 않았어요.",
+            send_history_text_unverified:"화면에서 마지막으로 보낸 말풍선의 원문을 확인할 수 없어요. 중복 전송을 막기 위해 보내지 않았어요.",
+            strict_direct_previous_send_unknown:"이전 동일 메시지의 전송 결과를 확인할 수 없어요. 다시 보내지 않았어요.",
             hybrid_composer_unverified:"현재 대화창의 입력칸을 확인하지 못했어요. 팝업이 가리고 있는지 확인해 주세요.",
             hybrid_control_unverified:"검색할 화면의 버튼을 확인하지 못했어요. 팝업을 확인해 주세요.",
             neutral_pointer_unavailable:"이전 탭에서 안전하게 벗어날 빈 영역을 확인하지 못했어요.",

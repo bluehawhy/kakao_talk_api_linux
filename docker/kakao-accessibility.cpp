@@ -388,7 +388,7 @@ static bool is_focused_wrapper(const Client &c,IUIAutomationElement *candidate,I
     return false;
 }
 
-static bool caret_in_composer(const Client &c,const GUITHREADINFO &info,const RECT &rect) {
+static bool caret_in_composer(const Client &c,const GUITHREADINFO &info,const RECT &rect,bool keyboard_only=false) {
     if(!room_owns_hwnd(c,info.hwndCaret) ||
        (info.hwndCaret!=info.hwndFocus && !IsChild(info.hwndFocus,info.hwndCaret)) ||
        !native_composer_control_safe(info.hwndCaret)) return false;
@@ -397,7 +397,7 @@ static bool caret_in_composer(const Client &c,const GUITHREADINFO &info,const RE
     POINT point{info.rcCaret.left,info.rcCaret.top};
     if(!ClientToScreen(info.hwndCaret,&point) || point.x<rect.left || point.y<rect.top ||
        point.x+ (w?w:1)>rect.right || point.y+h>rect.bottom) return false;
-    if(!room_owns_hwnd(c,WindowFromPoint(point))) return false;
+    if(!keyboard_only && !room_owns_hwnd(c,WindowFromPoint(point))) return false;
     GUITHREADINFO next{};
     return composer_gui_focus(c,&next)==info.hwndFocus && next.hwndCaret==info.hwndCaret &&
         EqualRect(&next.rcCaret,&info.rcCaret) && c.guard();
@@ -405,7 +405,7 @@ static bool caret_in_composer(const Client &c,const GUITHREADINFO &info,const RE
 
 // 1=exact UIA, 2=exact MSAA Edit, 3=exact-Edit-contained Win32 caret.
 // Every alternative corroborates the guarded room's native GUI focus.
-static int composer_focused(const Client &c,IUIAutomationElement *candidate,const RECT &rect) {
+static int composer_focused(const Client &c,IUIAutomationElement *candidate,const RECT &rect,bool keyboard_only=false) {
     GUITHREADINFO info{};
     HWND hwnd=composer_gui_focus(c,&info);
     if(!hwnd) return 0;
@@ -424,7 +424,7 @@ static int composer_focused(const Client &c,IUIAutomationElement *candidate,cons
         }
     }
     if(focused_by_msaa(c,hwnd,rect) && composer_gui_focus(c)==hwnd) return 2;
-    return caret_in_composer(c,info,rect)?3:0;
+    return caret_in_composer(c,info,rect,keyboard_only)?3:0;
 }
 
 // Send the click messages only to the target under the exact Edit midpoint;
@@ -6268,28 +6268,50 @@ struct DirectRoomEdit {
     RECT rect{};
     Ptr<IUIAutomationElement> uia_edit;
     HWND focus=nullptr,native_edit=nullptr;
+    int candidate_count=0;
+    bool eligible=false;
     explicit DirectRoomEdit(const Client &client):c(client) {}
 
-    bool guard() const {
-        GUITHREADINFO info{};
-        if(!focus || composer_gui_focus(c,&info)!=focus) return false;
+    // Mouse hit belongs to a distinct observation. A stale same-process Hit
+    // on the background main window cannot veto a positive keyboard receipt.
+    // A foreign or missing hit is never a keyboard recipient proof.
+    const char *pointer() const {
         const POINT center{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
-        const HWND hit=WindowFromPoint(center);
-        if(!room_owns_hwnd(c,hit) || !native_composer_control_safe(hit)) return false;
+        HWND hit=WindowFromPoint(center);
+        DWORD pid=0;
+        if(!hit || !GetWindowThreadProcessId(hit,&pid)) return "unavailable";
+        if(room_owns_hwnd(c,hit)) return "same_root";
+        return pid==c.pid?"same_pid_background":"foreign";
+    }
+    bool safe_pointer() const {
+        const char *p=pointer();
+        return !strcmp(p,"same_root") || !strcmp(p,"same_pid_background");
+    }
+    bool scoped_edit() const {
+        RECT fresh{};
+        CONTROLTYPEID role=0;
+        return uia_edit && scoped_diagnostic_name_member(c,uia_edit.get(),rect) &&
+            uia_edit->get_CurrentBoundingRectangle(&fresh)==S_OK && EqualRect(&fresh,&rect) &&
+            uia_edit->get_CurrentControlType(&role)==S_OK && role==UIA_EditControlTypeId &&
+            login_password_kind(uia_edit.get())==0 && writable_composer(uia_edit.get()) && c.guard();
+    }
+    int focus_proof() const {
+        if(!eligible || !focus || composer_gui_focus(c)!=focus || !safe_pointer()) return 0;
         if(native_edit) {
             RECT fresh{};
-            return room_owns_hwnd(c,native_edit) && native_composer_control_safe(native_edit) &&
-                   (focus==native_edit || IsChild(native_edit,focus)) &&
-                   (hit==native_edit || IsChild(native_edit,hit)) &&
-                   GetWindowRect(native_edit,&fresh) && EqualRect(&fresh,&rect) && c.guard();
+            if(!room_owns_hwnd(c,native_edit) || !native_composer_control_safe(native_edit) ||
+               (focus!=native_edit && !IsChild(native_edit,focus)) ||
+               !GetWindowRect(native_edit,&fresh) || !EqualRect(&fresh,&rect)) return 0;
         }
-        // Qt can use a root-level native focus for all virtual controls.
-        // Keep proving the exact composer via its owned caret or provider.
-        return uia_edit && !composer_hit(c,uia_edit.get(),rect) &&
-               (caret_in_composer(c,info,rect) || composer_focused(c,uia_edit.get(),rect)) && c.guard();
+        if(uia_edit) {
+            if(!scoped_edit()) return 0;
+            return composer_focused(c,uia_edit.get(),rect,true);
+        }
+        return native_edit && c.guard()?4:0;
     }
+    bool guard() const { return focus_proof()!=0 && c.guard(); }
 
-    bool find(const wchar_t *encoded) {
+    bool find(const wchar_t *encoded,bool require_focus=true) {
         wchar_t trailing=0;
         if(!c.expected_xid || !c.guard() || !encoded || wcslen(encoded)>63 ||
            swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&trailing)!=4)
@@ -6299,37 +6321,73 @@ struct DirectRoomEdit {
            rect.bottom>c.bounds.bottom || rect.right-rect.left<w/3 || rect.bottom-rect.top<17 ||
            (rect.top<c.bounds.top+h*65/100 && rect.top-c.bounds.top+(rect.bottom-rect.top)/2<h*72/100)) return false;
         focus=composer_gui_focus(c);
-        if(!focus) return false;
         auto tree=all_controls(c);
-        if(count(tree.get())<0) return false;
-        for(int i=0;i<count(tree.get());++i) {
+        const int n=count(tree.get());
+        if(n<0) return false;
+        bool exact_ineligible=false;
+        for(int i=0;i<n;++i) {
             auto item=at(tree.get(),i); RECT r{}; CONTROLTYPEID role=0;
-            if(!item || FAILED(item->get_CurrentBoundingRectangle(&r)) || !EqualRect(&r,&rect) ||
+            if(!item || FAILED(item->get_CurrentBoundingRectangle(&r)) ||
                FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId) continue;
-            if(uia_edit) return false;
-            uia_edit=std::move(item);
+            if(r.left<c.bounds.left || r.right>c.bounds.right ||
+               r.top<c.bounds.top+h*65/100 || r.bottom>c.bounds.bottom ||
+               r.right-r.left<w/3 || r.bottom-r.top<17 ||
+               !scoped_diagnostic_name_member(c,item.get(),r) || login_password_kind(item.get())!=0 ||
+               !writable_composer(item.get())) {
+                if(EqualRect(&r,&rect)) exact_ineligible=true;
+                continue;
+            }
+            ++candidate_count;
+            if(EqualRect(&r,&rect)) uia_edit=std::move(item);
         }
-        if(uia_edit) {
-            if(rect.top<c.bounds.top+h*65/100 || composer_hit(c,uia_edit.get(),rect) ||
-               login_password_kind(uia_edit.get())!=0 || !composer_focused(c,uia_edit.get(),rect)) return false;
-        }
-        // The same native fallback used for a synthetic composer row in
-        // inspect_room. Also use a matching real Edit/RichEdit if it can
-        // independently corroborate the provider of an actual UIA Edit.
+        if(exact_ineligible || (candidate_count && (candidate_count!=1 || !scoped_edit()))) return false;
         ComposerScan scan{c};
         EnumChildWindows(c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&scan));
         if(scan.found && !scan.ambiguous && EqualRect(&scan.rect,&rect) &&
-           (focus==scan.found || IsChild(scan.found,focus))) native_edit=scan.found;
+           room_owns_hwnd(c,scan.found) && native_composer_control_safe(scan.found))
+            native_edit=scan.found;
         if(!uia_edit && !native_edit) return false;
-        return guard();
+        eligible=c.guard();
+        return eligible && (!require_focus || guard());
     }
 
     String value() const {
         if(!guard()) return {};
         String out;
         if(uia_edit) {
-            out=accessible_value(uia_edit.get());
-            if(!out) out=msaa_read_at(c,rect,false);
+            VARIANT value; VariantInit(&value);
+            if(uia_edit->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&value)==S_OK &&
+               V_VT(&value)==VT_BSTR && V_BSTR(&value))
+                out.reset(SysAllocStringLen(V_BSTR(&value),SysStringLen(V_BSTR(&value))));
+            VariantClear(&value);
+            if(!out) {
+                auto pattern_value=pattern<IUIAutomationValuePattern>(uia_edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+                BSTR raw=nullptr;
+                if(pattern_value && pattern_value->get_CurrentValue(&raw)==S_OK && raw) out.reset(raw);
+                else SysFreeString(raw);
+            }
+            if(!out) {
+                BSTR raw=nullptr;
+                if(focused_by_msaa(c,focus,rect,&raw) && raw) out.reset(raw);
+                else SysFreeString(raw);
+            }
+            if(!out) {
+                auto tp=pattern<IUIAutomationTextPattern>(uia_edit.get(),UIA_TextPatternId,IID_IUIAutomationTextPattern);
+                IUIAutomationTextRange *raw_range=nullptr;
+                if(tp && tp->get_DocumentRange(&raw_range)==S_OK && raw_range) {
+                    Ptr<IUIAutomationTextRange> range(raw_range);
+                    IUIAutomationElement *raw_owner=nullptr;
+                    if(range->GetEnclosingElement(&raw_owner)==S_OK && raw_owner) {
+                        Ptr<IUIAutomationElement> owner_element(raw_owner);
+                        BOOL equal=FALSE;
+                        BSTR raw=nullptr;
+                        if(c.uia->CompareElements(owner_element.get(),uia_edit.get(),&equal)==S_OK && equal &&
+                           range->GetText(2049,&raw)==S_OK && raw && SysStringLen(raw)<2049 &&
+                           (!SysStringLen(raw) || range_within_bubble(range.get(),rect))) out.reset(raw);
+                        else SysFreeString(raw);
+                    }
+                }
+            }
         }
         if(native_edit) {
             wchar_t buffer[2049]{};
@@ -6342,7 +6400,6 @@ struct DirectRoomEdit {
                                    flags,150,&copied) && copied==length && copied==wcslen(buffer))
                 actual.reset(SysAllocStringLen(buffer,UINT(copied)));
             SecureZeroMemory(buffer,sizeof(buffer));
-            // A positive conflicting native value defeats a UIA claim.
             if(actual && out && !same(out.get(),actual.get())) return {};
             if(actual && !out) out=std::move(actual);
         }
@@ -6350,6 +6407,30 @@ struct DirectRoomEdit {
         return out;
     }
 };
+
+static int probe_room_composer_focus_facts(const Client &c,const wchar_t *encoded) {
+    DirectRoomEdit editor{c};
+    if(!c.expected_xid || !c.guard()) return 32;
+    editor.find(encoded,false);
+    const int proof=editor.focus_proof();
+    const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
+    auto value=proof?editor.value():String{};
+    if(!c.guard()) return 32;
+    printf("{\"candidate_count\":%d,\"eligible\":%s,\"focus_proof\":\"%s\",\"pointer\":\"%s\",\"value\":\"%s\"}\n",
+           editor.candidate_count,editor.eligible?"true":"false",proof_names[proof],
+           editor.pointer(),value?(SysStringLen(value.get())?"nonempty":"empty"):"unavailable");
+    return 0;
+}
+
+static int check_room_keyboard_focus(const Client &c,const wchar_t *encoded) {
+    DirectRoomEdit editor{c};
+    if(!editor.find(encoded)) return 66;
+    const char *names[]={"","focused_exact_uia","focused_exact_msaa","focused_exact_caret","focused_exact_win32"};
+    const int proof=editor.focus_proof();
+    if(!proof || !editor.guard()) return 66;
+    puts(names[proof]);
+    return 0;
+}
 
 static int direct_room_keys(const Client &c,const wchar_t *encoded) {
     DirectTextPipe payload;
@@ -6756,7 +6837,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
         return live_main_control(c,expected_text,!wcscmp(mode,L"click_main_chat_tab"));
     if(!wcscmp(mode,L"inspect_message")) return inspect(c,nullptr,true,expected_text);
     if(!wcscmp(mode,L"focus_room_composer")) return composer_focus(c,expected_text,true);
-    if(!wcscmp(mode,L"check_room_composer_focus")) return composer_focus(c,expected_text,false);
+    if(!wcscmp(mode,L"check_room_composer_focus")) return check_room_keyboard_focus(c,expected_text);
+    if(!wcscmp(mode,L"probe_room_composer_focus_facts")) return probe_room_composer_focus_facts(c,expected_text);
     if(!wcscmp(mode,L"probe_room_send_button") || !wcscmp(mode,L"invoke_room_send_button") ||
        !wcscmp(mode,L"click_room_send_button")) return room_send_button(c,mode,expected_text);
     if(!wcscmp(mode,L"tab")) {
@@ -7004,7 +7086,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles") || !wcscmp(mode,L"inspect_room_bubbles_diagnostics");
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
     const bool direct_room_mode=!wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
-    const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
+    const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
     const bool accepts_extra=input_compare||diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||

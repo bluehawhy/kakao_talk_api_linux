@@ -52,6 +52,7 @@ class SnapshotTests(TestCase):
              patch.object(service,"current_focus",return_value=Focus(17,17,TITLE,51,"start")), \
              patch.object(service,"_geometry",return_value=(10,20,w,h)), \
              patch.object(service,"_native_text",return_value=native or ({},set(),"unavailable")) as run, \
+             patch.object(service,"capture_parent_rows",return_value=None), \
              patch.object(service,"_scoped_edit_text",return_value=({},set())), \
              patch.object(service.window_maximize,"display_mode",return_value={"state":"unavailable"}), \
              patch.object(service,"_ocr_text",return_value=ocr or ("beta","read",92.0,"bilingual")) as read, \
@@ -147,6 +148,7 @@ class SnapshotTests(TestCase):
         with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
              patch.object(service,"current_focus",return_value=focus), \
              patch.object(service,"_geometry",side_effect=lambda shell:active[0]), \
+             patch.object(service,"capture_parent_rows",return_value=None), \
              patch.object(service,"_scoped_edit_text",return_value=({},set())), \
              patch.object(service,"_native_text",return_value=({},set(),"no_scoped_text")) as native, \
              patch.object(service.window_maximize,"display_mode",side_effect=mode), \
