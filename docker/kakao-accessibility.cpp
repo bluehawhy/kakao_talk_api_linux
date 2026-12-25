@@ -6455,6 +6455,178 @@ static int read_room_draft(const Client &c,const wchar_t *encoded) {
     return 0;
 }
 
+// A separately reviewed, fixed self-test. These modes never serve generic
+// input or sending. The authenticated caller binds a fresh human-reviewed
+// frame; the native receiver still independently proves exact keyboard focus.
+static constexpr wchar_t reviewed_self_text[]=L"테스트 전달";
+static bool reviewed_self_owner(const Client &c) {
+    wchar_t configured[128]{};
+    const DWORD length=GetEnvironmentVariableW(L"KAKAO_WEB_AUTO_SELF_CHAT_NAME",configured,ARRAYSIZE(configured));
+    return length>0 && length<ARRAYSIZE(configured) && c.title &&
+        !wcscmp(c.title,configured) && c.expected_xid && c.guard();
+}
+static constexpr const char *review_source_names[]={
+    "uia_current_name","uia_name_property","uia_value_property","uia_value_pattern",
+    "uia_text","legacy_name","legacy_value","msaa_value","win32_value","child_name"
+};
+struct ReviewedComposer {
+    DirectRoomEdit editor;
+    std::array<BubbleProvider,10> sources{};
+    Ptr<IUIAutomationElement> button;
+    RECT button_rect{};
+    int button_count=0,enabled=-1;
+    explicit ReviewedComposer(const Client &c):editor(c) {}
+    void property(BubbleProvider &p,IUIAutomationElement *e,PROPERTYID prop) {
+        VARIANT v; VariantInit(&v);
+        const HRESULT hr=e->GetCurrentPropertyValueEx(prop,TRUE,&v);
+        if(hr==S_OK && V_VT(&v)==VT_BSTR && V_BSTR(&v))
+            provider_name_bstr(p,hr,SysAllocStringLen(V_BSTR(&v),SysStringLen(V_BSTR(&v))));
+        else if(hr==S_OK && V_VT(&v)!=VT_UNKNOWN && V_VT(&v)!=VT_EMPTY && V_VT(&v)!=VT_NULL)
+            p.status="rejected";
+        VariantClear(&v);
+    }
+    bool collect(const wchar_t *encoded) {
+        if(!editor.find(encoded)) return false;
+        const Client &c=editor.c;
+        auto *e=editor.uia_edit.get();
+        if(e) {
+            BSTR raw=nullptr;
+            auto hr=e->get_CurrentName(&raw); provider_name_bstr(sources[0],hr,raw);
+            property(sources[1],e,UIA_NamePropertyId);
+            property(sources[2],e,UIA_ValueValuePropertyId);
+            auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+            if(value) { raw=nullptr; hr=value->get_CurrentValue(&raw); provider_name_bstr(sources[3],hr,raw); }
+            auto tp=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+            IUIAutomationTextRange *range_raw=nullptr;
+            if(tp && tp->get_DocumentRange(&range_raw)==S_OK && range_raw) {
+                Ptr<IUIAutomationTextRange> range(range_raw);
+                IUIAutomationElement *owner_raw=nullptr;
+                if(range->GetEnclosingElement(&owner_raw)==S_OK && owner_raw) {
+                    Ptr<IUIAutomationElement> owner_element(owner_raw);
+                    BOOL equal=FALSE;
+                    if(c.uia->CompareElements(owner_element.get(),e,&equal)==S_OK && equal) {
+                        raw=nullptr; hr=range->GetText(2049,&raw);
+                        if(hr==S_OK && raw && SysStringLen(raw) && !range_within_bubble(range.get(),editor.rect)) {
+                            SysFreeString(raw); sources[4].status="rejected";
+                        } else provider_name_bstr(sources[4],hr,raw);
+                    }
+                }
+            }
+            auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+            DWORD state=0;
+            if(legacy && legacy->get_CurrentState(&state)==S_OK && !(state&STATE_SYSTEM_PROTECTED)) {
+                raw=nullptr; hr=legacy->get_CurrentName(&raw); provider_name_bstr(sources[5],hr,raw);
+                raw=nullptr; hr=legacy->get_CurrentValue(&raw); provider_name_bstr(sources[6],hr,raw);
+            }
+            raw=nullptr;
+            if(focused_by_msaa(c,editor.focus,editor.rect,&raw)) provider_name_bstr(sources[7],S_OK,raw);
+            else SysFreeString(raw);
+        }
+        if(editor.native_edit) {
+            wchar_t buffer[2049]{};
+            DWORD_PTR length=0,copied=0;
+            const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+            if(SendMessageTimeoutW(editor.native_edit,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+               length<ARRAYSIZE(buffer) &&
+               SendMessageTimeoutW(editor.native_edit,WM_GETTEXT,ARRAYSIZE(buffer),reinterpret_cast<LPARAM>(buffer),flags,150,&copied) &&
+               copied==length && copied==wcslen(buffer))
+                provider_name_bstr(sources[8],S_OK,SysAllocStringLen(buffer,UINT(copied)));
+            SecureZeroMemory(buffer,sizeof(buffer));
+        }
+        auto tree=all_controls(c);
+        const int n=count(tree.get());
+        if(n<0) return false;
+        int children=0;
+        for(int i=0;i<n;++i) {
+            auto item=at(tree.get(),i); RECT r{}; CONTROLTYPEID role=0;
+            if(!item || item->get_CurrentBoundingRectangle(&r)!=S_OK || item->get_CurrentControlType(&role)!=S_OK ||
+               !scoped_diagnostic_name_member(c,item.get(),r)) continue;
+            if(role==UIA_ButtonControlTypeId && room_send_zone(c,editor.rect,r) && exact_send_name(item.get())) {
+                ++button_count; enabled=explicit_bool(item.get(),UIA_IsEnabledPropertyId);
+                button_rect=r; button=std::move(item);
+            } else if(role==UIA_TextControlTypeId && r.left>=editor.rect.left && r.top>=editor.rect.top &&
+                      r.right<=editor.rect.right && r.bottom<=editor.rect.bottom &&
+                      explicit_bool(item.get(),UIA_IsPasswordPropertyId)!=1) {
+                ++children;
+                if(children==1) provider_name_property(sources[9],item.get());
+            }
+        }
+        if(children!=1) sources[9]=BubbleProvider{};
+        if(button_count!=1) {button.reset(); enabled=-1;}
+        return editor.guard();
+    }
+    const char *value_state() const {
+        BSTR prior=nullptr;
+        // Names and static labels are observations, not actual draft values.
+        for(int i:{2,3,4,6,7,8}) {
+            const auto &p=sources[i];
+            if(!strcmp(p.status,"rejected") || !strcmp(p.status,"conflict")) return "conflict";
+            if(!p.data) continue;
+            if(prior && !identical_name_bstr(prior,p.data.get())) return "conflict";
+            prior=p.data.get();
+        }
+        return !prior?"unavailable":!SysStringLen(prior)?"empty":same(prior,reviewed_self_text)?"exact":"different";
+    }
+    bool send_guard() const {
+        RECT now{}; CONTROLTYPEID role=0;
+        return editor.guard() && button_count==1 && button && enabled==1 &&
+            button->get_CurrentBoundingRectangle(&now)==S_OK && EqualRect(&now,&button_rect) &&
+            scoped_diagnostic_name_member(editor.c,button.get(),now) &&
+            button->get_CurrentControlType(&role)==S_OK && role==UIA_ButtonControlTypeId &&
+            exact_send_name(button.get()) && explicit_bool(button.get(),UIA_IsEnabledPropertyId)==1 &&
+            physical_modifiers_idle();
+    }
+};
+
+static int self_review_operation(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
+    if(!reviewed_self_owner(c)) return 90;
+    ReviewedComposer review(c);
+    if(!review.collect(encoded) || !review.editor.guard()) return 92;
+    const char *state=review.value_state();
+    if(!wcscmp(mode,L"inspect_self_review_composer")) {
+        const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
+        const int proof=review.editor.focus_proof();
+        if(!proof || !review.editor.guard()) return 92;
+        printf("{\"candidate_count\":%d,\"eligible\":true,\"focus_proof\":\"%s\",\"pointer\":\"%s\",\"value_state\":\"%s\",\"sources\":[",
+            review.editor.candidate_count,proof_names[proof],review.editor.pointer(),state);
+        for(size_t i=0;i<review.sources.size();++i) {
+            const auto &p=review.sources[i];
+            const char *status=!strcmp(p.status,"type_mismatch")?"rejected":p.status;
+            printf("%s{\"source\":\"%s\",\"status\":\"%s\",\"length\":%d,\"text\":",i?",":"",review_source_names[i],status,p.length);
+            write_bubble_string(p.data); putchar('}');
+        }
+        printf("],\"send_button_count\":%d,\"send_enabled\":%s}\n",review.button_count,
+            review.enabled==1?"true":review.enabled==0?"false":"null");
+        return c.guard()?0:32;
+    }
+    if(!wcscmp(mode,L"self_review_keys")) {
+        if(strcmp(state,"empty") && strcmp(state,"unavailable")) return 95;
+        const int rc=direct_unicode_keys(reviewed_self_text,false,[&] {return reviewed_self_owner(c) && review.editor.guard();});
+        if(!rc) puts("keys_attempted");
+        return rc;
+    }
+    if(wcscmp(mode,L"self_review_send")) return 90;
+    if(strcmp(state,"exact") && strcmp(state,"unavailable")) return 95;
+    if(!review.button_count) return 80;
+    if(review.button_count!=1) return 81;
+    if(review.enabled!=1) return 82;
+    if(!review.send_guard() || !reviewed_self_owner(c)) return 83;
+    auto invoke_pattern=pattern<IUIAutomationInvokePattern>(review.button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+    if(!review.send_guard() || !reviewed_self_owner(c)) return 83;
+    if(invoke_pattern) {
+        if(FAILED(invoke_pattern->Invoke())) return 84;
+    } else {
+        INPUT keys[]={search_key(VK_RETURN),search_key(VK_RETURN,0,KEYEVENTF_KEYUP)};
+        const UINT done=SendInput(ARRAYSIZE(keys),keys,sizeof(INPUT));
+        if(done!=ARRAYSIZE(keys)) {
+            if(done==1) SendInput(1,&keys[1],sizeof(INPUT));
+            return 84;
+        }
+    }
+    puts("send_attempted");
+    return 0;
+}
+
 static int direct_login_keys(const Client &c,bool password) {
     DirectTextPipe payload;
     if(!payload.read(password?256:254)) return 90;
@@ -6819,6 +6991,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
     if(!wcscmp(mode,L"read_search_value")) return read_search_value(c,name,expected_text);
     if(!wcscmp(mode,L"direct_search_keys")) return direct_search_keys(c,name,expected_text);
+    if(!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send"))
+        return self_review_operation(c,mode,expected_text);
     if(!wcscmp(mode,L"direct_room_keys")) return direct_room_keys(c,expected_text);
     if(!wcscmp(mode,L"read_room_draft")) return read_room_draft(c,expected_text);
     if(!wcscmp(mode,L"direct_login_account") || !wcscmp(mode,L"direct_login_password"))
@@ -7085,7 +7259,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;
     const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles") || !wcscmp(mode,L"inspect_room_bubbles_diagnostics");
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
-    const bool direct_room_mode=!wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
+    const bool self_review_mode=!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send");
+    const bool direct_room_mode=self_review_mode || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");

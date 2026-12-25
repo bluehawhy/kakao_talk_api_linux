@@ -2532,6 +2532,54 @@ def hybrid_self_test(body: HybridSelfRequest, authorization: str | None = Header
         return JSONResponse({"detail":{"code":code}},status_code=409,headers=NO_STORE)
 
 
+from app.selftest.caret_review import ReviewedSelfCaret
+
+_self_caret_review=ReviewedSelfCaret(_current_chat)
+
+
+class SelfCaretReviewRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    action: Literal["preview_draft","draft","preview_send","send"]
+    ticket: StrictStr | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    confirmed: StrictBool | None=None
+    request_id: UUID4 | None=None
+
+
+@app.post("/v1/desktop/chat-send/self-caret-review")
+def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=Header(default=None)):
+    """Explicitly reviewed, fixed-message, configured self-room test only."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        if body.action.startswith("preview_"):
+            if body.model_fields_set!={"action"}:
+                return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
+            result=_self_caret_review.preview(authorization,body.action.removeprefix("preview_"),auth)
+        else:
+            expected={"action","ticket","confirmed"} | ({"request_id"} if body.action=="send" else set())
+            if body.model_fields_set!=expected or not body.ticket or body.confirmed is not True or (body.action=="send" and body.request_id is None):
+                return JSONResponse({"detail":{"code":"invalid_self_review_stage"}},status_code=422,headers=NO_STORE)
+            if body.action=="draft":
+                result=_self_caret_review.draft(authorization,body.ticket,auth,confirmed=True)
+            else:
+                result=_self_caret_review.send(authorization,body.ticket,str(body.request_id),auth,confirmed=True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (DesktopError,NamedChatError,ValueError,OSError) as exc:
+        code=str(exc)
+        allowed={
+            "self_not_configured","self_window_unverified","self_composer_unverified",
+            "self_composer_changed","self_composer_not_empty","self_composer_empty",
+            "self_ticket_invalid","self_draft_already_attempted","self_draft_proof_required",
+            "send_history_text_unverified","strict_direct_previous_send_unknown",
+            "current_send_button_unverified","invalid_self_review_stage",
+            "self_review_target","self_review_composer","self_review_value","self_review_button",
+            "self_review_changed","self_review_ticket","self_review_confirmation",
+            "self_review_prior_attempt","self_review_history","self_review_invalid",
+        }
+        return JSONResponse({"detail":{"code":code if code in allowed else "self_review_unavailable"}},status_code=409,headers=NO_STORE)
+
+
 _hybrid_review=HybridReview(_web_chat_send)
 
 

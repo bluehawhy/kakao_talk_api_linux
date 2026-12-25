@@ -1,0 +1,63 @@
+"""Review endpoint stages never accept a recipient, text or an unconfirmed action."""
+from unittest import TestCase
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from app import main
+from app.desktop.desktop_control import DesktopError
+
+PATH="/v1/desktop/chat-send/self-caret-review"
+TOKEN="x"*32
+RID="a7ce1884-351b-45ba-a884-d28668e7542f"
+
+
+class SelfCaretReviewApiTests(TestCase):
+    def setUp(self):
+        self.client=TestClient(main.app)
+        self.auth=self.enterContext(patch.object(main,"authorize_viewer_session"))
+        self.service=self.enterContext(patch.object(main,"_self_caret_review"))
+
+    def post(self,body):
+        return self.client.post(PATH,json=body,headers={"Authorization":"Bearer viewer"})
+
+    def test_preview_never_dispatches(self):
+        self.service.preview.return_value={"state":"preview"}
+        response=self.post({"action":"preview_draft"})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.headers["cache-control"],"no-store")
+        self.service.preview.assert_called_once()
+        self.assertEqual(self.service.preview.call_args.args[:2],("Bearer viewer","draft"))
+        self.service.draft.assert_not_called()
+        self.service.send.assert_not_called()
+
+    def test_stage_and_confirmation_are_disjoint(self):
+        for body in (
+            {"action":"preview_draft","ticket":TOKEN},
+            {"action":"preview_send","confirmed":False},
+            {"action":"draft","ticket":TOKEN},
+            {"action":"draft","ticket":TOKEN,"confirmed":False},
+            {"action":"draft","ticket":TOKEN,"confirmed":"true"},
+            {"action":"draft","ticket":TOKEN,"confirmed":True,"request_id":RID},
+            {"action":"send","ticket":TOKEN,"confirmed":True},
+            {"action":"send","ticket":TOKEN,"confirmed":True,"request_id":RID,"text":"anything"},
+            {"action":"send","ticket":TOKEN,"confirmed":True,"request_id":RID,"room":"other"},
+        ):
+            self.assertEqual(self.post(body).status_code,422,body)
+        self.service.preview.assert_not_called()
+        self.service.draft.assert_not_called()
+        self.service.send.assert_not_called()
+
+    def test_confirmed_stages_pass_only_opaque_ticket_and_id(self):
+        self.service.draft.return_value={"state":"draft_attempted"}
+        self.service.send.return_value={"state":"dispatch_unknown"}
+        self.assertEqual(self.post({"action":"draft","ticket":TOKEN,"confirmed":True}).json()["state"],"draft_attempted")
+        self.assertEqual(self.service.draft.call_args.args[:2],("Bearer viewer",TOKEN))
+        self.assertEqual(self.service.draft.call_args.kwargs,{"confirmed":True})
+        self.assertEqual(self.post({"action":"send","ticket":TOKEN,"confirmed":True,"request_id":RID}).json()["state"],"dispatch_unknown")
+        self.assertEqual(self.service.send.call_args.args[:3],("Bearer viewer",TOKEN,RID))
+        self.assertEqual(self.service.send.call_args.kwargs,{"confirmed":True})
+
+    def test_unknown_errors_never_echo_native_content(self):
+        self.service.preview.side_effect=DesktopError("private raw diagnostic")
+        response=self.post({"action":"preview_draft"})
+        self.assertEqual(response.status_code,409)
+        self.assertEqual(response.json(),{"detail":{"code":"self_review_unavailable"}})
