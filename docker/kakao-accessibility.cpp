@@ -6485,6 +6485,218 @@ static int probe_room_structure(const Client &c) {
     return reply(history && button && c.guard());
 }
 
+// A verified foreground Kakao window can be inspected without first
+// proving a room/chat structure. This mode publishes observations only.
+struct ActiveNameRow {
+    int id=0;
+    RECT rect{};
+    CONTROLTYPEID role=0;
+    bool visible=false;
+    bool password=false;
+    Ptr<IUIAutomationElement> element;
+};
+struct ActivePasswordScan {
+    const Client &c;
+    std::vector<RECT> rects;
+    bool complete=true;
+    bool positive_unlocated=false;
+    unsigned count=0;
+};
+static BOOL CALLBACK active_password_child(HWND hwnd,LPARAM param) {
+    auto &scan=*reinterpret_cast<ActivePasswordScan*>(param);
+    if(++scan.count>256 || !scan.c.guard()) {scan.complete=false;return FALSE;}
+    wchar_t cls[80]{};
+    if(!room_owns_hwnd(scan.c,hwnd) || !IsWindowVisible(hwnd)) return TRUE;
+    if(GetClassNameW(hwnd,cls,ARRAYSIZE(cls)) &&
+       (!_wcsicmp(cls,L"Edit") || !_wcsnicmp(cls,L"RichEdit",8)) &&
+       (GetWindowLongPtrW(hwnd,GWL_STYLE)&ES_PASSWORD)) {
+        RECT r{};
+        if(!GetWindowRect(hwnd,&r) || IsRectEmpty(&r)) {
+            scan.complete=false;scan.positive_unlocated=true;
+        } else scan.rects.push_back(r);
+    }
+    return TRUE;
+}
+static DiagnosticName active_ordinary_name(IUIAutomationElement *e) {
+    BSTR raw=nullptr;
+    const HRESULT hr=e->get_CurrentName(&raw);
+    BubbleProvider current, property, legacy;
+    provider_name_bstr(current,hr,raw);
+    const auto result=[](BubbleProvider &p,const char *source)->DiagnosticName {
+        if(!std::strcmp(p.status,"read")) return {"read",source,std::move(p.data)};
+        if(!std::strcmp(p.status,"empty")) return {"empty",source,{}};
+        return {"blocked_policy",source,{}};
+    };
+    if(!std::strcmp(current.status,"read") || !std::strcmp(current.status,"rejected"))
+        return result(current,"uia_current_name");
+    provider_name_property(property,e);
+    if(!std::strcmp(property.status,"read") || !std::strcmp(property.status,"rejected"))
+        return result(property,"uia_name_property");
+    auto l=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(l && l->get_CurrentState(&state)==S_OK && !(state&STATE_SYSTEM_PROTECTED)) {
+        raw=nullptr;
+        const HRESULT lh=l->get_CurrentName(&raw);
+        provider_name_bstr(legacy,lh,raw);
+        if(!std::strcmp(legacy.status,"read") || !std::strcmp(legacy.status,"rejected"))
+            return result(legacy,"legacy_iaccessible");
+    }
+    if(!std::strcmp(property.status,"empty")) return result(property,"uia_name_property");
+    if(!std::strcmp(legacy.status,"empty")) return result(legacy,"legacy_iaccessible");
+    return {"unavailable",nullptr,{}};
+}
+
+static int inspect_active_window_names(const Client &c) {
+    if(!c.expected_xid || !c.guard() || reserved_room_title(c.title)) return 32;
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    if(width<1 || height<1 || width>4096 || height>4096) return 32;
+    auto tree=all_controls(c);
+    const int n=count(tree.get());
+    if(n<0) return 31;
+    ActivePasswordScan scan{c,{},true,false,0};
+    EnumChildWindows(c.hwnd,active_password_child,reinterpret_cast<LPARAM>(&scan));
+    std::vector<ActiveNameRow> rows;
+    std::vector<RECT> protected_rects=scan.rects;
+    bool password_geometry_complete=scan.complete;
+    bool unlocated_password=scan.positive_unlocated;
+    const auto in_bounds=[&](const RECT &r) {
+        return !IsRectEmpty(&r) && r.left>=c.bounds.left && r.top>=c.bounds.top &&
+               r.right<=c.bounds.right && r.bottom<=c.bounds.bottom;
+    };
+    for(int i=0;i<n;++i) {
+        auto e=at(tree.get(),i);
+        if(!e) {password_geometry_complete=false;continue;}
+        RECT r{}; CONTROLTYPEID role=0;
+        const bool has_rect=e->get_CurrentBoundingRectangle(&r)==S_OK;
+        const bool has_role=e->get_CurrentControlType(&role)==S_OK;
+        BOOL pw=FALSE;
+        auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e.get(),
+            UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+        DWORD legacy_state=0;
+        const bool password=explicit_bool(e.get(),UIA_IsPasswordPropertyId)==1 ||
+            (e->get_CurrentIsPassword(&pw)==S_OK && pw) ||
+            (legacy && legacy->get_CurrentState(&legacy_state)==S_OK &&
+                (legacy_state&STATE_SYSTEM_PROTECTED)) ||
+            (has_rect && has_role && role==UIA_EditControlTypeId && positive_secure_edit(c,e.get(),r));
+        if(password) {
+            if(!has_rect || !in_bounds(r)) {
+                password_geometry_complete=false;unlocated_password=true;
+            } else protected_rects.push_back(r);
+        }
+        if(!has_rect || !in_bounds(r) || !has_role || role<0) continue;
+        const bool visible=scoped_diagnostic_name_member(c,e.get(),r);
+        rows.push_back({i+1,r,role,visible,password,std::move(e)});
+    }
+    // A native secure rectangle not represented by an actual UIA row cannot
+    // be safely masked by an ID-based screenshot projection.
+    for(const RECT &p:protected_rects) {
+        if(!in_bounds(p) || std::none_of(rows.begin(),rows.end(),[&](const ActiveNameRow &row){
+            return EqualRect(&row.rect,&p);
+        })) password_geometry_complete=false;
+    }
+    std::vector<DiagnosticName> names;
+    std::vector<int> password_ids;
+    int visible_count=0,header_count=0,edit_count=0;
+    RECT composer{},header{};
+    std::vector<RECT> histories,buttons;
+    size_t units=0;
+    for(auto &row:rows) {
+        auto &e=row.element;
+        const RECT &r=row.rect;
+        const LONG w=r.right-r.left,h=r.bottom-r.top,y=r.top-c.bounds.top;
+        bool direct_password=row.password;
+        bool overlap_password=false;
+        for(const RECT &p:protected_rects) {
+            if(EqualRect(&p,&r)) direct_password=true;
+            RECT intersect{};
+            if(IntersectRect(&intersect,&r,&p)) overlap_password=true;
+        }
+        if(direct_password) password_ids.push_back(row.id);
+        if(row.visible) ++visible_count;
+        DiagnosticName name{"blocked_scope",nullptr,{}};
+        if(direct_password || overlap_password || unlocated_password)
+            name={"blocked_policy",nullptr,{}};
+        else if(row.visible) name=active_ordinary_name(e.get());
+        // Do not publish a Name from an element that moved or became secure.
+        RECT now{};
+        BOOL pw=FALSE;
+        const bool moved=e->get_CurrentBoundingRectangle(&now)!=S_OK || !EqualRect(&r,&now);
+        const bool now_password=explicit_bool(e.get(),UIA_IsPasswordPropertyId)==1 ||
+            (e->get_CurrentIsPassword(&pw)==S_OK && pw);
+        if((direct_password && moved) || (now_password && !direct_password)) {
+            password_geometry_complete=false;unlocated_password=true;
+        }
+        if(moved || now_password)
+            name={direct_password?"blocked_policy":"blocked_scope",nullptr,{}};
+        if(name.text && units+SysStringLen(name.text.get())>32768)
+            name={"blocked_policy",name.source,{}};
+        if(name.text) units+=SysStringLen(name.text.get());
+        if(row.visible && !direct_password && !overlap_password) {
+            if(row.role==UIA_EditControlTypeId && y>=height*60/100 &&
+               r.bottom>=c.bounds.top+height*78/100 && w>=width/3 && h>=16 &&
+               explicit_bool(e.get(),UIA_IsEnabledPropertyId)!=0 &&
+               explicit_bool(e.get(),UIA_IsPasswordPropertyId)==0 &&
+               explicit_bool(e.get(),UIA_ValueIsReadOnlyPropertyId)!=1 &&
+               writable_composer(e.get())) {composer=r;++edit_count;}
+            if((row.role==UIA_ListControlTypeId || row.role==UIA_DocumentControlTypeId) &&
+               y>=24 && y<=height/3 && w>=width*2/3 && h>=height/4)
+                histories.push_back(r);
+            if(y>=8 && r.bottom<=c.bounds.top+(height/4<120?height/4:120) &&
+               h>=5 && h<=48 && w>=5 && w<=width*9/10) {
+                if((row.role==UIA_TextControlTypeId || row.role==UIA_HeaderControlTypeId ||
+                    row.role==UIA_HeaderItemControlTypeId) && name.text && same(name.text.get(),c.title) &&
+                   (!header_count || !EqualRect(&header,&r))) {header=r;++header_count;}
+                if(row.role==UIA_ButtonControlTypeId && y>=20 && w<=80) buttons.push_back(r);
+            }
+        }
+        names.push_back(std::move(name));
+    }
+    if(unlocated_password) {
+        // A positive protected field without stable geometry may overlap an otherwise ordinary
+        // Name. Preserve geometry only, never a possible password string.
+        for(auto &name:names) name={"blocked_policy",nullptr,{}};
+    }
+    int history_count=0,button_count=0;
+    for(const RECT &r:histories)
+        if(r.top>=header.bottom && r.bottom<=composer.top+2 &&
+           r.bottom>=composer.top-height/5) ++history_count;
+    for(const RECT &r:buttons)
+        if(r.top<header.bottom && r.bottom>header.top &&
+           (r.left>=header.right || r.right<=header.left)) ++button_count;
+    const bool structure=width>=180 && height>=200 && edit_count==1 && header_count==1 &&
+                         history_count>0 && button_count>0;
+    ComposerScan composer_scan{c};
+    EnumChildWindows(c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&composer_scan));
+    const char *native_edit=composer_scan.ambiguous?"ambiguous":
+        composer_scan.found?"unique_geometry":"missing";
+    if(!c.guard()) return 32;
+    std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,\"rows\":[",
+                c.bounds.left,c.bounds.top,width,height,n);
+    for(size_t i=0;i<rows.size();++i) {
+        const auto &r=rows[i];
+        std::printf("%s[%d,%ld,%ld,%ld,%ld,%d,%d,0,0,0,0]",i?",":"",r.id,
+                    r.rect.left-c.bounds.left,r.rect.top-c.bounds.top,
+                    r.rect.right-r.rect.left,r.rect.bottom-r.rect.top,int(r.role),int(r.visible));
+    }
+    std::printf("],\"names\":[");
+    for(size_t i=0;i<rows.size();++i) {
+        if(i) std::putchar(',');
+        write_diagnostic_name(rows[i].id,names[i]);
+    }
+    std::printf("],\"password_ids\":[");
+    for(size_t i=0;i<password_ids.size();++i)
+        std::printf("%s%d",i?",":"",password_ids[i]);
+    std::printf("],\"context_binding\":{\"scope\":\"window\",\"x11_window\":%llu,\"hwnd\":%llu,\"win32_pid\":%lu,\"foreground\":true},"
+                "\"operation_facts\":{\"provider_available\":true,\"element_count\":%d,\"visible_count\":%d,"
+                "\"header_count\":%d,\"edit_count\":%d,\"history_count\":%d,\"button_count\":%d,"
+                "\"room_structure_verified\":%s,\"native_edit_probe\":\"%s\",\"password_geometry_complete\":%s}}\n",
+                c.expected_xid,static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.hwnd)),
+                static_cast<unsigned long>(c.pid),n,visible_count,header_count,edit_count,
+                static_cast<int>(histories.size()),static_cast<int>(buttons.size()),structure?"true":"false",native_edit,
+                password_geometry_complete?"true":"false");
+    return c.guard()?0:32;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
     if(!wcscmp(mode,L"diagnose_input_compare")) {
@@ -6518,6 +6730,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_room_names")) return inspect(c,nullptr,true,nullptr,nullptr,true);
     if(!wcscmp(mode,L"inspect_room_kind")) return inspect_room_kind(c);
     if(!wcscmp(mode,L"probe_room_structure")) return probe_room_structure(c);
+    if(!wcscmp(mode,L"inspect_active_window_names")) return inspect_active_window_names(c);
     if(!wcscmp(mode,L"read_visible_bubbles")) return read_visible_bubbles(c,expected_text);
     if(!wcscmp(mode,L"read_visible_bubbles_readonly")) return read_visible_bubbles(c,expected_text,true);
     if(!wcscmp(mode,L"probe_history_bottom")) return probe_history_bottom(c,expected_text);
@@ -6786,6 +6999,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles") || !wcscmp(mode,L"read_visible_bubbles_readonly");
     const bool history_bottom_mode=!wcscmp(mode,L"probe_history_bottom");
     const bool room_structure_mode=!wcscmp(mode,L"probe_room_structure");
+    const bool active_name_mode=!wcscmp(mode,L"inspect_active_window_names");
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;
     const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles") || !wcscmp(mode,L"inspect_room_bubbles_diagnostics");
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
@@ -6802,14 +7016,14 @@ int wmain(int argc,wchar_t **argv) {
         !wcscmp(mode,L"window_restore") ||
         !wcscmp(mode,L"window_close");
     // The Python caller supplies the exact, already-verified foreground title.
-    bool generic=names_title_mode || input_compare || visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool generic=active_name_mode || names_title_mode || input_compare || visible_bubbles_mode || history_bottom_mode || clip_room || chat_tree_mode || replace_search_mode || result_title_mode || native_window || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"inspect_target") || !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"inspect_room") || message_mode;
     if((names_title_mode || replace_search_mode || result_title_mode) ? !valid_search_query(argv[2]) : wcslen(argv[2])>(generic?120:32)) return 30;
     for(const wchar_t *p=argv[2]; *p;p++) {
         if(generic) {
             if(*p<32 || (*p>=127 && *p<=159)) return 30;
         } else if(!((*p>=0x3131 && *p<=0x318e)||(*p>=0xac00 && *p<=0xd7a3))) return 30;
     }
-    bool composer=visible_bubbles_mode || history_bottom_mode || chat_tree_mode || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
+    bool composer=active_name_mode || visible_bubbles_mode || history_bottom_mode || chat_tree_mode || room_kind_mode || room_names_mode || edit_focus_mode || send_button_mode || !wcscmp(mode,L"composer") || !wcscmp(mode,L"draft") || !wcscmp(mode,L"inspect_room") || message_mode;
     const bool direct_login_mode=!wcscmp(mode,L"direct_login_account") || !wcscmp(mode,L"direct_login_password");
     const bool login_mode=direct_login_mode || !wcscmp(mode,L"login_form") || !wcscmp(mode,L"login_fields") || !wcscmp(mode,L"login_account") ||
         !wcscmp(mode,L"login_check_account") || !wcscmp(mode,L"login_password") ||
@@ -6825,7 +7039,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
+       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

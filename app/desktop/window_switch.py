@@ -334,6 +334,27 @@ class WindowSwitch:
                 self._observe_foreground(None,invalidate)
                 return None
 
+    def recheck_read_only_target(self,target,authorize):
+        """Rebind a read-only snapshot to the *actual* Kakao foreground.
+
+        Classification is independent of observation: a popup/unknown client
+        can have a valid UIA root even if its room structure is incomplete.
+        No room pin, title uniqueness or structural heuristic is substituted
+        for the fresh exact XID/HWND/PID/start/geometry/keyboard focus sample.
+        This is not an action or recipient authorization.
+        """
+        authorize()
+        if target.scope=="main":
+            fresh=_measure("main",None,self.desktop)
+        elif target.scope in {"room","popup_or_unverified"}:
+            fresh=_measure_focus(target.focus,self.desktop)
+        else:
+            raise WindowSwitchError("accessibility_window_changed")
+        if (not fresh.native.foreground or fresh.focus!=target.focus or
+                fresh.native!=target.native or fresh.rect!=target.rect):
+            raise WindowSwitchError("accessibility_window_changed")
+        authorize()
+
     def recheck_read_only_room(self,target,authorize):
         authorize()
         if target.scope!="room" or _measure_focus(target.focus,self.desktop)!=target:
@@ -347,6 +368,10 @@ class WindowSwitch:
         if remember is not None:
             remember(target)
         return {"state":"verified" if target is not None and target.scope in {"main","room"} else "unverified",
+                # Native owner/XID/HWND/foreground are already verified by
+                # active_target. A room type is not necessary for read-only
+                # diagnostics, but this flag never authorizes native actions.
+                "readable":target is not None and target.native.foreground,
                 "active_window":target.public() if target is not None else None,
                 "switch_room_title":self.room_title(authorization)}
 

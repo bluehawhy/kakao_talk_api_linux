@@ -86,11 +86,16 @@ class ActiveScopeTests(TestCase):
             self.assertEqual(client.post(path,headers={"Authorization":"Bearer test"}).status_code,409)
             target.return_value=replace(ROOM,scope="popup_or_unverified")
             inspect.reset_mock()
+            with patch.object(main.active_window_read,"inspect",return_value={"name_scope":"verified_kakao_window"}) as generic:
+                response=client.post(path,headers={"Authorization":"Bearer test"})
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(response.json()["name_scope"],"verified_kakao_window")
+                self.assertEqual(generic.call_args.args[0],target.return_value)
+            inspect.assert_not_called()
+            target.return_value=None
             response=client.post(path,headers={"Authorization":"Bearer test"})
             self.assertEqual(response.status_code,409)
             self.assertEqual(response.json()["detail"]["code"],"accessibility_active_scope_unverified")
-            self.assertEqual(response.json()["detail"]["requested_scope"],"auto")
-            inspect.assert_not_called()
 
     def test_foreground_change_invalidates_only_on_identity_transition(self):
         invalidate=Mock()

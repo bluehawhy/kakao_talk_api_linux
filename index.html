@@ -1834,10 +1834,10 @@
           rect:visible?rect(value.rect):null,is_active:visible?bool(value.is_active):null};
       };
       const selected=()=>document.getElementById("uia-diagnostic-scope").value||null;
-      const label=scope=>scope==="room"?"열린 대화창":scope==="main"?"카카오톡 메인 창":scope==="popup_or_unverified"?"팝업 또는 미확인 창":"활성 창 미확인";
+      const label=scope=>scope==="room"?"열린 대화창":scope==="main"?"카카오톡 메인 창":scope==="window"?"창 종류 미확인 · 읽기 전용":scope==="popup_or_unverified"?"팝업 또는 미확인 창":"활성 창 미확인";
       const contextBinding=data=>{
         const b=data?.context_binding;
-        if(!b||!["main","room"].includes(b.scope)||b.foreground!==true||
+        if(!b||!["main","room","window"].includes(b.scope)||b.foreground!==true||
            !identifier(b.x11_window)||!identifier(b.hwnd)||!identifier(b.win32_pid))return null;
         const binding={scope:b.scope,x11_window:b.x11_window,hwnd:b.hwnd,win32_pid:b.win32_pid,foreground:true};
         if(identifier(b.wine_xid))binding.wine_xid=b.wine_xid;
@@ -1852,11 +1852,11 @@
       const showContext=(data,scope)=>{
         const field=document.getElementById("uia-diagnostic-scope");
         const actual=activeWindow(data), current=field._uiaActiveWindow;
-        if(current&&(!actual||actual.scope!==scope||actual.title!==current.title||actual.x11_window!==current.x11_window||actual.hwnd!==current.hwnd))throw failure(scope);
+        if((scope==="window"&&!current)||current&&(!actual||actual.scope!==(scope==="window"?"popup_or_unverified":scope)||actual.title!==current.title||actual.x11_window!==current.x11_window||actual.hwnd!==current.hwnd))throw failure(scope);
       };
       const drawContext=()=>{
         const field=document.getElementById("uia-diagnostic-scope"), a=field._uiaActiveWindow;
-        field.textContent=a?"실제 활성 창: "+(a.scope==="popup_or_unverified"?"팝업 또는 미확인 창":label(a.scope))+" · "+a.title+" · X11 XID "+windowLabel(a.x11_window)+" · HWND "+windowLabel(a.hwnd):"실제 활성 창: 미확인";
+        field.textContent=a?"실제 활성 창: "+(a.scope==="popup_or_unverified"?label(field.value==="window"?"window":a.scope):label(a.scope))+" · "+a.title+" · X11 XID "+windowLabel(a.x11_window)+" · HWND "+windowLabel(a.hwnd):"실제 활성 창: 미확인";
       };
       const coordinateContext=data=>{
         const c=data?.coordinate_context;
@@ -1875,16 +1875,16 @@
         return {x11_origin:x11,aligned_origin:aligned,rows};
       };
       const scopeCheck=(data,scope)=>{
-        const expected=scope==="room"?["verified_chat_room"]:["signed_in_main","main_unverified"];
+        const expected=scope==="window"?["verified_kakao_window"]:scope==="room"?["verified_chat_room"]:["signed_in_main","main_unverified"];
         if(!expected.includes(data?.name_scope)||
            (data.requested_scope!==undefined&&data.requested_scope!==scope&&data.requested_scope!=="auto"))return false;
         const binding=contextBinding(data);
         // Explicitly scoped results must have a matching current-window binding.
         // This proof identifies only the diagnostic response, never an action target.
         if(!binding||binding.scope!==scope)return false;
-        if(data.active_window!==undefined){
+        if(scope==="window"||data.active_window!==undefined){
           const a=activeWindow(data);
-          if(!a||a.scope!==scope||a.x11_window!==binding.x11_window||a.hwnd!==binding.hwnd)return false;
+          if(!a||a.scope!==(scope==="window"?"popup_or_unverified":scope)||a.x11_window!==binding.x11_window||a.hwnd!==binding.hwnd)return false;
         }
         if(data.coordinate_context!==undefined&&!coordinateContext(data))return false;
         const wi=data.window_identity;
@@ -1895,6 +1895,7 @@
       };
       const failure=scope=>Object.assign(new Error("accessibility_scope_mismatch"),{code:"accessibility_scope_mismatch",requestedScope:scope});
       const scopeErrors={
+        accessibility_provider_unavailable:"현재 활성 창에서 UIA 공급자 또는 트리를 제공하지 않았어요.",
         accessibility_main_not_active:"메인 창이 활성화되지 않았어요. 카카오톡 메인 창으로 전환한 후 다시 조회하세요.",
         accessibility_room_not_active:"열린 대화창이 활성화되지 않았어요. 대화창에 포커스를 두고 다시 조회하세요.",
         accessibility_scope_mismatch:"요청한 창과 응답 창이 일치하지 않아 표시하지 않았어요.",
@@ -1911,7 +1912,7 @@
         }).filter(Boolean).join("\n");
       };
       const decode=data=>{
-        if(!["verified_chat_room","signed_in_main","main_unverified"].includes(data?.name_scope))return {};
+        if(!["verified_chat_room","signed_in_main","main_unverified","verified_kakao_window"].includes(data?.name_scope))return {};
         const room=data.name_scope==="verified_chat_room";
         const result={}, wi=data.window_identity, binding=contextBinding(data);
         if(binding)result.context_binding=binding;
@@ -2104,7 +2105,37 @@
         }
         return result;
       };
+      const operationFacts=data=>{
+        const f=data?.operation_facts;
+        if(data?.name_scope!=="verified_kakao_window"||!scopeCheck(data,"window")||!f||
+           f.provider_available!==true||typeof f.password_geometry_complete!=="boolean"||typeof f.room_structure_verified!=="boolean"||
+           !["missing","ambiguous","unique_geometry"].includes(f.native_edit_probe))return null;
+        const fields=["element_count","visible_count","header_count","edit_count","history_count","button_count"];
+        if(!fields.every(k=>Number.isInteger(f[k])&&f[k]>=0&&f[k]<=f.element_count)||f.element_count>256)return null;
+        return Object.fromEntries([["provider_available",true],...fields.map(k=>[k,f[k]]),
+          ["room_structure_verified",f.room_structure_verified],["native_edit_probe",f.native_edit_probe],["password_geometry_complete",f.password_geometry_complete]]);
+      };
+      const factsText=f=>f?"UIA 공급자 제공 · 전체 "+f.element_count+" · 표시 "+f.visible_count+
+        " · 제목 "+f.header_count+" · 입력 "+f.edit_count+" · 대화 목록 "+f.history_count+" · 버튼 "+f.button_count+
+        " · 대화창 구조 "+(f.room_structure_verified?"확인":"미확인")+" · 네이티브 Edit "+({missing:"미제공",ambiguous:"복수",unique_geometry:"위치 확인"}[f.native_edit_probe])+(f.password_geometry_complete?"":" · 비밀번호 위치 미확인 (이미지 미표시)"):"";
+      const passwordIds=data=>{
+        const ids=data?.password_ids;
+        if(!Array.isArray(ids)||!Array.isArray(data.rows)||ids.some(id=>!Number.isInteger(id)||!data.rows.some(r=>r[0]===id))||new Set(ids).size!==ids.length)return null;
+        return ids;
+      };
       const namesForDisplay=data=>{
+        if(data.name_scope==="verified_kakao_window"){
+          const masks=passwordIds(data);
+          if(!masks||!scopeCheck(data,"window"))return [];
+          const rows=new Set(data.rows.map(r=>r[0]));
+          return (Array.isArray(data.names)?data.names:[]).filter(n=>n&&rows.has(n.id)&&data.names.filter(v=>v?.id===n.id).length===1).map(n=>{
+            if(masks.includes(n.id))return {id:n.id,status:"blocked_policy",source:null,name:null};
+            const status=["read","empty","unavailable","blocked_scope","blocked_policy","owner_unverified"].includes(n.status)?n.status:"blocked_scope";
+            const source=["uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"].includes(n.source)?n.source:null;
+            const name=status==="read"&&source&&typeof n.name==="string"&&n.name.length>0&&n.name.length<=2048?n.name:status==="empty"&&source&&n.name===""?"":null;
+            return {id:n.id,status:name!==null?status:status==="read"||status==="empty"?"blocked_scope":status,source:name!==null?source:null,name};
+          });
+        }
         const providers=new Map(listNameProviders(data).map(d=>[d.id,d]));
         return (Array.isArray(data.names)?data.names:[]).map(({id,status,source,name})=>{
           if(["uia_name_property","msaa_name"].includes(source)){
@@ -2128,7 +2159,7 @@
         return providerPaths[key]+": "+state+" · "+hr+
           (value.type>=0?" · 형식 "+value.type:"")+(value.length>=0?" · 길이 "+value.length:"");
       }).join("\n"):"";
-      return {decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,listNameProviders,listNameProviderText,namesForDisplay,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow,beginRead,readPending,readEpoch,clearReads};
+      return {operationFacts,factsText,passwordIds,decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,listNameProviders,listNameProviderText,namesForDisplay,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow,beginRead,readPending,readEpoch,clearReads};
     })();
   </script>
   <script>
@@ -2141,7 +2172,7 @@
       // Never retain a previous session's diagnostics, including a late response.
       const reset = () => {
         generation++; busy = false; output.value = ""; copy.disabled = true;
-        state.textContent = ""; normal.disabled = button.disabled = !token||!["main","room"].includes(uiaRoomIdentity.selected()); search.disabled=query.disabled=!token;
+        state.textContent = ""; normal.disabled = button.disabled = !token||!["main","room","window"].includes(uiaRoomIdentity.selected()); search.disabled=query.disabled=!token;
         if (loginFields) loginFields.disabled = !token;
         if (chat) chat.disabled = !token;
       };
@@ -2151,12 +2182,12 @@
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,close);
       window.addEventListener("kakao-uia-foreground",close);
       window.addEventListener("kakao-uia-switch-start",()=>{close();normal.disabled=button.disabled=true;});
-      window.addEventListener("kakao-uia-switch-end",()=>{normal.disabled=button.disabled=!token||!["main","room"].includes(uiaRoomIdentity.selected());});
+      window.addEventListener("kakao-uia-switch-end",()=>{normal.disabled=button.disabled=!token||!["main","room","window"].includes(uiaRoomIdentity.selected());});
       screenRefreshButton.addEventListener("click", close);
       dialog.addEventListener("close", () => { if (!dialog.open) reset(); });
       const inspect = async (searchQuery, loginOnly = false, chatOnly = false, normalOnly = false) => {
         if (!token || busy || scopeSelect._uiaSwitchPending) return;
-        if(!searchQuery&&!loginOnly&&!chatOnly&&!["main","room"].includes(uiaRoomIdentity.selected()))return;
+        if(!searchQuery&&!loginOnly&&!chatOnly&&!["main","room","window"].includes(uiaRoomIdentity.selected()))return;
         reset();
         const run = generation, session = token, scope=uiaRoomIdentity.selected();
         const scoped=!searchQuery&&!loginOnly&&!chatOnly;
@@ -2221,9 +2252,13 @@
           // Keep every numeric row and its ordering intact; do not export screenshots
           // or the one-use action tickets attached by the existing overlay API.
           const raw={bounds:data.bounds,total:data.total,rows:data.rows};
-          if(Array.isArray(data.name_evidence)) raw.name_evidence=data.name_evidence;
+          if(scope!=="window"&&Array.isArray(data.name_evidence)) raw.name_evidence=data.name_evidence;
           if(scoped)Object.assign(raw,uiaRoomIdentity.decode(data));
           if(scoped&&typeof data.frame_stable==="boolean")raw.frame_stable=data.frame_stable;
+          if(scoped&&scope==="window"){
+            raw.name_scope=data.name_scope;raw.operation_facts=uiaRoomIdentity.operationFacts(data);
+            raw.password_ids=uiaRoomIdentity.passwordIds(data)||[];
+          }
           if(!searchQuery && data.name_scope==="verified_chat_room") {
             raw.name_scope=data.name_scope;
             if(!normalOnly && Array.isArray(data.room_bubble_reads) &&
@@ -2253,7 +2288,7 @@
             if(Array.isArray(data.main_provider_diagnostics))raw.main_provider_diagnostics=uiaRoomIdentity.providerDiagnostics(data);
             if(Array.isArray(data.main_provider_scope))raw.main_provider_scope=uiaRoomIdentity.providerScope(data);
           }
-          if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room"].includes(data.name_scope)) {
+          if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room","verified_kakao_window"].includes(data.name_scope)) {
             raw.name_scope=data.name_scope;
             raw.names=uiaRoomIdentity.namesForDisplay(data);
             if(Array.isArray(data.list_name_provider))raw.list_name_provider=uiaRoomIdentity.listNameProviders(data);
@@ -2274,6 +2309,7 @@
               (raw.name_scope==="verified_chat_room" ? " · 현재 대화창 읽기 전용 · 입력칸 "+(raw.room_edit_diagnostics?.length||0)+"개 · 적격 "+(raw.room_edit_diagnostics?.filter(d=>d.eligible===true).length||0)+"개" :
                 raw.name_scope==="main_unverified" ? " · 카카오톡 메인 화면 미확인으로 Name 비공개" :
                 Array.isArray(raw.names) ? " · Name 제공 " + raw.names.filter(n=>n.status==="read").length+"개" : "")+
+              (raw.operation_facts?" · "+uiaRoomIdentity.factsText(raw.operation_facts):"")+
               (raw.frame_stable===false?" · 화면과 결합하지 않은 UIA 조회 시점의 읽기 전용 데이터 · 동작 불가":"");
         } catch (error) {
           if (run !== generation || session !== token || !dialog.open || (scoped&&scope!==uiaRoomIdentity.selected())) return;
@@ -2286,7 +2322,7 @@
         } finally {
           releaseRead();
           if (run === generation) {
-            busy = false; normal.disabled = button.disabled = !token||!["main","room"].includes(uiaRoomIdentity.selected()); search.disabled = !token;
+            busy = false; normal.disabled = button.disabled = !token||!["main","room","window"].includes(uiaRoomIdentity.selected()); search.disabled = !token;
             if (loginFields) loginFields.disabled = !token;
             if (chat) chat.disabled = !token;
           }
@@ -2365,13 +2401,13 @@
         if(clearStatus)status.textContent="";
         releaseImage();frame.hidden=true;previewButton.hidden=true;previewNote.textContent=selection.textContent="";
         svg.replaceChildren();body.replaceChildren();summary.textContent="";
-        button.disabled=!token||!!scopeSelect._uiaSwitchPending||!["main","room"].includes(uiaRoomIdentity.selected());
+        button.disabled=!token||!!scopeSelect._uiaSwitchPending||!["main","room","window"].includes(uiaRoomIdentity.selected());
       };
       image.addEventListener("error",()=>{
         if(!url||!snapshot)return;
         releaseImage();frame.setAttribute("data-preview","geometry");
         previewNote.textContent="스크린샷을 표시하지 못했어요. 아래 표와 위치도는 같은 조회 결과예요.";
-        previewButton.hidden=shownView!=="names"||snapshot.nameScope==="verified_chat_room";
+        previewButton.hidden=shownView!=="names"||["verified_chat_room","verified_kakao_window"].includes(snapshot.nameScope);
       });
       const clearAll = () => { if(dialog.open) dialog.close(); clean(true); };
       const invalidateComparison=()=>{
@@ -2433,7 +2469,7 @@
           const editText=snapshot.bubbleReads?.has(id)?"읽기 전용 말풍선 · 입력 동작 불가":editDiagnosticText(snapshot.editDiagnostics.get(id)), hit=snapshot.hits.get(id), coords=snapshot.coordinates.get(id);
           const location="정렬: "+[x,y,w,h].join(", ")+(coords?"\n창 상대: "+coords.window_relative.join(", ")+"\n절대: "+coords.absolute.join(", "):"");
           const candidate=snapshot.actionable.has(id);
-          const actionState=snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
+          const actionState=snapshot.nameScope==="verified_kakao_window"?"창 종류 미확인 · 읽기 전용":snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
             snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
           const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
           for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")+(snapshot.listNameProviders?.has(id)?"\n\n"+uiaRoomIdentity.listNameProviderText(snapshot.listNameProviders.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
@@ -2456,7 +2492,7 @@
             [...snapshot.bubbleReads.values()].filter(d=>[d.name,d.value,d.text].some(v=>typeof v==="string"&&v.trim())).length+"개":""):"";
         const providerSummary=(snapshot.textReads?.size?" · 일반 텍스트 "+snapshot.textReads.size+"개":"")+
           (snapshot.providerDiagnostics?.size?" · 공급자 진단 "+snapshot.providerDiagnostics.size+"개":"");
-        summary.textContent=uiaRoomIdentity.label(snapshot.nameScope==="verified_chat_room"?"room":"main")+" · 전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary+providerSummary;
+        summary.textContent=uiaRoomIdentity.label(snapshot.nameScope==="verified_kakao_window"?"window":snapshot.nameScope==="verified_chat_room"?"room":"main")+" · 전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary+providerSummary+(snapshot.operationFacts?" · "+uiaRoomIdentity.factsText(snapshot.operationFacts):"");
       };
       openSelf.addEventListener("click",async()=>{
         if(!token||!openTicket||busy) return;
@@ -2495,7 +2531,7 @@
       el("all").addEventListener("click",()=>{navOnly=false;selected=null;draw();});
       el("nav").addEventListener("click",()=>{navOnly=true;selected=null;draw();});
       const loadOverlay=async(view)=>{
-        if(!token||busy||scopeSelect._uiaSwitchPending||!["main","room"].includes(uiaRoomIdentity.selected())) return;
+        if(!token||busy||scopeSelect._uiaSwitchPending||!["main","room","window"].includes(uiaRoomIdentity.selected())) return;
         const withNames=view==="names", legacy=view==="legacy", scope=uiaRoomIdentity.selected();
         if(!withNames&&scope!=="main")return;
         title.textContent="접근성 요소 비교 (읽기 전용) · "+uiaRoomIdentity.label(scope);
@@ -2526,24 +2562,24 @@
           frame.hidden=false;
           frame.setAttribute("data-preview","geometry");
           shownView=view;
-          const roomScope=data.name_scope==="verified_chat_room";
-          mode.hidden=roomScope;
+          const roomScope=data.name_scope==="verified_chat_room", windowScope=data.name_scope==="verified_kakao_window";
+          mode.hidden=roomScope||windowScope;
           mode.textContent=withNames?"기존 판정·동작 보기":"Name 원문 보기";
-          if(typeof data.png==="string"&&data.frame_stable!==false&&(!roomScope||data.room_frame_stable===true)&&
-             (!withNames||["signed_in_main","verified_chat_room"].includes(data.name_scope))) {
+          if(typeof data.png==="string"&&data.frame_stable!==false&&(!windowScope||uiaRoomIdentity.passwordIds(data)!==null&&uiaRoomIdentity.operationFacts(data)?.password_geometry_complete===true)&&(!roomScope||data.room_frame_stable===true)&&
+             (!withNames||["signed_in_main","verified_chat_room","verified_kakao_window"].includes(data.name_scope))) {
             const bytes=Uint8Array.from(atob(data.png),c=>c.charCodeAt(0));
             url=URL.createObjectURL(new Blob([bytes],{type:"image/png"}));
             frame.setAttribute("data-preview","screenshot");
             image.hidden=false;image.src=url;
             previewNote.textContent=view==="capture"?
               "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
-              roomScope?"현재 검증된 대화창의 실제 화면과 좌표예요. 일반 말풍선과 입력칸 화면은 그대로 표시하고 비밀번호 입력칸만 가립니다. 번호를 누르면 위치만 강조됩니다.":
+              windowScope?"창 종류 미확인 · 동일 활성 창 화면과 위치를 읽기 전용 표시합니다. 확인되지 않은 화면 가장자리는 제외됩니다.":roomScope?"현재 검증된 대화창의 실제 화면과 좌표예요. 일반 말풍선과 입력칸 화면은 그대로 표시하고 비밀번호 입력칸만 가립니다. 번호를 누르면 위치만 강조됩니다.":
               "같은 메인 창의 실제 화면과 좌표예요. 일반 목록은 Name 미제공이어도 가리지 않습니다. 비밀번호 입력칸만 가립니다. 번호는 위치만 강조합니다.";
           } else {
             previewNote.textContent=data.name_scope==="main_unverified"?
               "카카오톡 메인 화면을 확인하지 못해 스크린샷과 Name 원문은 표시하지 않았어요. 아래는 위치도입니다. 따로 캡처하면 현재 화면에 보이는 정보가 포함될 수 있어요.":
               "스크린샷이 제공되지 않아 위치도만 표시합니다. 현재 화면을 따로 캡처할 수 있어요.";
-            previewButton.hidden=roomScope || data.frame_stable===false;
+            previewButton.hidden=roomScope || windowScope || data.frame_stable===false;
             if(data.frame_stable===false)previewNote.textContent=
               "화면이 변경되었거나 캡처할 수 없어 스크린샷을 표시하지 않았어요. 같은 활성 창에서 조회한 UIA 원문과 조회 시점의 위치도만 표시합니다. 동작은 제공하지 않습니다.";
             else if(roomScope)previewNote.textContent=(data.room_frame_stable===false?
@@ -2570,7 +2606,7 @@
           const actionable=new Set(withNames&&data.frame_stable!==false&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
             /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
             data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,providerScope,listNameProviders,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,providerScope,listNameProviders,editDiagnostics,hits,coordinates,actionable,operationFacts:windowScope?uiaRoomIdentity.operationFacts(data):null,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.
@@ -2601,12 +2637,12 @@
             previewNote.textContent="현재 화면을 캡처하지 못해 이전 조회의 위치도를 그대로 표시합니다. "+(reasons[error.code]||"화면이 안정되면 다시 시도하세요.");
           } else summary.textContent=ocrNotice.textContent;
           if(/expired|session/i.test(error.code||error.message)) expireSession();
-        } finally {releaseRead();if(id===seq){busy=false;button.disabled=mode.disabled=previewButton.disabled=!token||!["main","room"].includes(uiaRoomIdentity.selected());}}
+        } finally {releaseRead();if(id===seq){busy=false;button.disabled=mode.disabled=previewButton.disabled=!token||!["main","room","window"].includes(uiaRoomIdentity.selected());}}
       };
       button.addEventListener("click",()=>loadOverlay("names"));
-      previewButton.addEventListener("click",()=>{if(snapshot?.nameScope!=="verified_chat_room")return loadOverlay("capture");});
-      mode.addEventListener("click",()=>{if(snapshot?.nameScope!=="verified_chat_room")return loadOverlay(shownView==="names"?"legacy":"names");});
-      button.disabled=!token||!["main","room"].includes(uiaRoomIdentity.selected());
+      previewButton.addEventListener("click",()=>{if(!["verified_chat_room","verified_kakao_window"].includes(snapshot?.nameScope))return loadOverlay("capture");});
+      mode.addEventListener("click",()=>{if(!["verified_chat_room","verified_kakao_window"].includes(snapshot?.nameScope))return loadOverlay(shownView==="names"?"legacy":"names");});
+      button.disabled=!token||!["main","room","window"].includes(uiaRoomIdentity.selected());
     })();
   </script>
   <script>
@@ -2620,10 +2656,11 @@
       let generation=0,timer=null,flight=false,windows=new Map(),activating=false,lastInventory=0;
       const connected=()=>!!token&&panel.open&&viewer.dataset.kind==="ready";
       const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-      const display=actual=>{
-        const changed=!same(field._uiaActiveWindow||null,actual||null)||field.value!== (actual&&["main","room"].includes(actual.scope)?actual.scope:null);
+      const display=(actual,readable=false)=>{
+        const scope=actual&&["main","room"].includes(actual.scope)?actual.scope:actual?.scope==="popup_or_unverified"&&readable?"window":null;
+        const changed=!same(field._uiaActiveWindow||null,actual||null)||field.value!==scope;
         field._uiaActiveWindow=actual||null;
-        field.value=actual&&["main","room"].includes(actual.scope)?actual.scope:null;
+        field.value=scope;
         uiaRoomIdentity.drawContext();
         if(changed)window.dispatchEvent(new Event("kakao-uia-foreground"));
       };
@@ -2667,7 +2704,7 @@
           if(!current())return;
           if(result?.state==="busy"){deferBusy();return;}
           const actual=uiaRoomIdentity.activeWindow(result), prior=field._uiaActiveWindow;
-          display(actual);
+          display(actual,result.readable===true);
           if(!same(prior||null,actual||null)||Date.now()-lastInventory>=12000||!lastInventory){
             try{
               const inventory=await api("/v1/desktop/chat-send/accessibility/windows");

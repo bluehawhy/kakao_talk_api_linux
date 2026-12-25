@@ -21,7 +21,7 @@ function fixture(response,clipboard=async value=>{}) {
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
     api:async (path,options)=>{requests.push(path);const data=await response(options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
   get("uia-diagnostic-scope").value="main";vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {requests,copied,el:n=>get("uia-tree-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {requests,copied,el:n=>get("uia-tree-"+n),scope:(v,event="change",active=null)=>{get("uia-diagnostic-scope").value=v;if(active)get("uia-diagnostic-scope")._uiaActiveWindow=active;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
 test("authenticated viewer copies exact UIA Name snapshots and numeric rows but no tickets or images",async()=>{
@@ -322,4 +322,20 @@ test("auto-scoped raw JSON retains independent scope receipt, strips extras and 
     assert.doesNotMatch(f.el("json").value,/ignored/);
     f.el("dialog").close();await f.el("normal").fire("click");assert.equal(JSON.parse(f.el("json").value)[scope+"_provider_scope"],undefined);
   }
+});
+
+test("unknown active window raw JSON retains facts and suppresses protected values and actions",async()=>{
+  const active={scope:"popup_or_unverified",title:"합성 창",x11_window:101,hwnd:201};
+  const data={...tree,name_scope:"verified_kakao_window",context_binding:{scope:"window",x11_window:101,hwnd:201,win32_pid:301,foreground:true},
+    active_window:active,requested_scope:"auto",password_ids:[1],operation_facts:{provider_available:true,element_count:3,visible_count:2,
+      header_count:0,edit_count:1,history_count:0,button_count:0,room_structure_verified:false,native_edit_probe:"missing",password_geometry_complete:true},
+    names:[{id:1,status:"read",source:"uia_current_name",name:"sensitive fixture"},{id:3,status:"read",source:"uia_current_name",name:"ordinary"}],
+    action_ticket:"ignored",png:"ignored"};
+  const f=fixture(()=>data);f.scope("window","change",active);f.session("token");
+  await f.el("button").fire("click");let raw=JSON.parse(f.el("json").value);
+  assert.equal(raw.name_scope,"verified_kakao_window");assert.deepEqual(raw.operation_facts,data.operation_facts);
+  assert.equal(raw.names[0].name,null);assert.equal(raw.names[1].name,"ordinary");
+  assert.equal(raw.action_ticket,undefined);assert.equal(raw.png,undefined);
+  await f.el("normal").fire("click");raw=JSON.parse(f.el("json").value);
+  assert.equal(raw.names,undefined);assert.equal(raw.operation_facts.element_count,3);
 });

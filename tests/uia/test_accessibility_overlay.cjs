@@ -26,7 +26,7 @@ function fixture(api){
     api:async (path,options)=>{requests.push(path);requestOptions.push(options);const data=await api(path,options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{}};
   world.window.matchMedia=()=>({matches:true});
   get("uia-diagnostic-scope").value="main";vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
-  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:(v,event="change")=>{get("uia-diagnostic-scope").value=v;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
+  return {world,requests,requestOptions,revoked,el:n=>get("uia-inspect-"+n),scope:(v,event="change",active=null)=>{get("uia-diagnostic-scope").value=v;if(active)get("uia-diagnostic-scope")._uiaActiveWindow=active;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const example={total:2,bounds:[0,0,400,640],png:"AA==",name_scope:"signed_in_main",names:[
   {id:1,status:"read",source:"uia_current_name",name:"채팅"},
@@ -435,4 +435,34 @@ test('read-only list names without coordinate ownership show complete provider e
   assert.equal(f.el('open').hidden,true);
   data.list_name_provider=[];await f.el('button').fire('click');
   assert.ok(!f.el('rows').children[0].children[4].textContent.includes(name));
+});
+
+test("verified exact unknown window displays facts and names read-only without action or unmasked image",async()=>{
+  const active={scope:"popup_or_unverified",title:"합성 창",x11_window:101,hwnd:201};
+  const facts={provider_available:true,element_count:2,visible_count:2,header_count:0,edit_count:1,history_count:0,button_count:0,
+    room_structure_verified:false,native_edit_probe:"missing",password_geometry_complete:true};
+  const data={...example,name_scope:"verified_kakao_window",context_binding:{scope:"window",x11_window:101,hwnd:201,win32_pid:301,foreground:true},
+    active_window:active,requested_scope:"auto",password_ids:[1],operation_facts:facts,frame_stable:true};
+  const f=fixture(()=>data);f.scope("window","change",active);f.session("short");
+  assert.equal(f.el("button").disabled,false);
+  await f.el("button").fire("click");
+  assert.equal(f.el("dialog").open,true);assert.match(f.el("summary").textContent,/창 종류 미확인 · 읽기 전용/);
+  assert.match(f.el("summary").textContent,/대화창 구조 미확인/);
+  assert.equal(f.el("mode").hidden,true);assert.equal(f.el("open").hidden,true);assert.equal(f.el("confirm-empty").hidden,true);
+  assert.doesNotMatch(f.el("rows").children[0].children[4].textContent,/채팅/);
+  assert.match(f.el("rows").children[1].children[4].textContent,/합성/);
+  facts.password_geometry_complete=false;await f.el("button").fire("click");
+  assert.equal(f.el("frame").attrs["data-preview"],"geometry");assert.equal(f.el("preview-button").hidden,true);
+  data.active_window={...active,hwnd:999};await f.el("button").fire("click");
+  assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
+});
+
+test("unknown exact window provider unavailable reports failure without guessing dialog type",async()=>{
+  const active={scope:"popup_or_unverified",title:"합성 창",x11_window:101,hwnd:201};
+  const f=fixture(()=>{throw Object.assign(Error("provider"),{code:"accessibility_provider_unavailable"})});
+  f.scope("window","change",active);f.session("short");
+  await f.el("button").fire("click");
+  assert.match(f.el("status").textContent,/공급자 또는 트리를 제공하지 않았어요/);
+  assert.equal(f.el("dialog").open,undefined);
+  assert.equal(f.requests.length,1);
 });

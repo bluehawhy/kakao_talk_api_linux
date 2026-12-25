@@ -108,3 +108,17 @@ test('foreground polls overlapping a fresh read cannot clear its scope; subseque
   assert.deepEqual(f.events,['main','room']);assert.equal(f.el('uia-diagnostic-scope').value,'room');
   assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,0);
 });
+
+test('only an explicitly readable exact unknown Kakao foreground enables read-only window scope',async()=>{
+  const popup={scope:'popup_or_unverified',title:'합성 대화창',x11_window:15,hwnd:23};
+  let result={state:'unverified',active_window:popup,readable:true};
+  const f=fixture(path=>path.endsWith('/active')?result:list);
+  f.ready();await f.poll();
+  assert.equal(f.el('uia-diagnostic-scope').value,'window');
+  assert.match(f.el('uia-diagnostic-scope').textContent,/창 종류 미확인 · 읽기 전용/);
+  result={state:'unverified',active_window:popup,readable:false};await f.poll();
+  assert.equal(f.el('uia-diagnostic-scope').value,null);
+  result={state:'unverified',active_window:{...popup,hwnd:0},readable:true};await f.poll();
+  assert.equal(f.el('uia-diagnostic-scope').value,null);
+  assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,0);
+});

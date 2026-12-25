@@ -150,3 +150,19 @@ test("changing main to room invalidates numbered action token without a new look
   assert.equal(input.value,"");assert.equal(button.disabled,true);
   await button.fire("click");assert.equal(f.requests.length,1);
 });
+
+test("unknown exact foreground permits diagnostic only and cannot dispatch number actions or input",async()=>{
+  const active={scope:"popup_or_unverified",title:"합성 창",x11_window:101,hwnd:201};
+  const f=fixture(()=>({...snapshot,name_scope:"verified_kakao_window",active_window:active,
+    context_binding:{scope:"window",x11_window:101,hwnd:201,win32_pid:301,foreground:true},password_ids:[]}));
+  f.session("viewer");
+  const scope=f.el("uia-diagnostic-scope");scope.value="window";scope._uiaActiveWindow=active;f.world.window.fire("kakao-uia-foreground");
+  await f.el("uia-tree-button").fire("click");
+  assert.match(f.el("uia-tree-json").value,/verified_kakao_window/);
+  const input=f.el("uia-number-keyboard"),click=f.el("uia-number-keyboard-click");
+  input.value="2";input.fire("input");assert.equal(click.disabled,true);await click.fire("click");
+  const text=f.el("uia-number-text"),send=f.el("uia-number-input");
+  text.value="must not dispatch";text.fire("input");
+  assert.equal(text.disabled,true);assert.equal(send.disabled,true);await send.fire("click");
+  assert.equal(f.requests.length,1);
+});

@@ -27,6 +27,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app.uia import accessibility_overlay as uia_overlay
+from app.uia import active_window_read
 from app.uia.accessibility_actions import Diagnostics as AccessibilityDiagnostics, number_notes
 from app.uia import accessibility_navigation as uia_navigation
 from app.selftest.accessibility_self_hybrid import HybridSelf
@@ -1259,8 +1260,11 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                 auto_target=_window_switch.active_target(authorization,authorize,
                     verified_open=_current_chat.verified_open_focus(),
                     invalidate=_uia_diagnostics.invalidate_all)
-                if auto_target is None or auto_target.scope not in {"main","room"}:
+                if auto_target is None or auto_target.scope not in {"main","room","popup_or_unverified"}:
                     raise DesktopError("accessibility_active_scope_unverified")
+                if auto_target.scope=="popup_or_unverified":
+                    result=active_window_read.inspect(auto_target,authorize,_window_switch.recheck_read_only_target,image=image)
+                    return JSONResponse(result,headers=NO_STORE)
                 scope=auto_target.scope
                 _window_inventory.remember_active(authorization,auto_target)
             read_bubbles=scope=="room" and bubbles
@@ -1331,7 +1335,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                "search_client_changed","accessibility_room_scope_unverified","accessibility_main_not_active",
                "accessibility_room_not_active","accessibility_room_context_unverified",
                "accessibility_main_context_unverified","accessibility_context_binding_unverified",
-               "accessibility_active_scope_unverified"}
+               "accessibility_active_scope_unverified","accessibility_provider_unavailable"}
         code=str(exc) if str(exc) in fixed else "accessibility_snapshot_unavailable"
         # These are fixed receipts. Never log the exception payload, native
         # stdout, Name strings, credentials, screenshot or bearer token.
