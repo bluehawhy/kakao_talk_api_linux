@@ -114,9 +114,15 @@ class ScopedOpenNamesTests(unittest.TestCase):
         self.names["names"][1]["name"]="합성(친구), 다른 합성 내용, 오전 7:05"
         with self.assertRaisesRegex(h.NamedChatError,"room_ambiguous"):
             h._row(self.evidence(),"합성(친구)")
+        # A comma-rich group composite now matches the same first literal
+        # field too. It is a duplicate, not permission to choose one row.
         self.names["names"][1]["name"]="합성(친구), 다른 참가자, 내용, 오전 7:05"
+        with self.assertRaisesRegex(h.NamedChatError,"room_ambiguous"):
+            h._row(self.evidence(),"합성(친구)")
+        self.names["names"][1].update(status="unavailable",source=None,name=None)
         with self.assertRaisesRegex(h.NamedChatError,"hybrid_result_unverified"):
             h._row(self.evidence(),"합성(친구)")
+        self.room.desktop.click_positioned.assert_not_called()
 
     def test_foreign_window_or_changed_rows_never_supply_name_evidence(self):
         self.names["context_binding"]["x11_window"]=99

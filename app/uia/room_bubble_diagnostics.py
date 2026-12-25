@@ -205,7 +205,7 @@ def validate_main_provider(data,rows):
     _validate_provider_metadata(data["main_provider_diagnostics"],projections,scoped)
 
 
-def clipped_edit_masks(data,origin,crop,approved):
+def clipped_edit_masks(data,origin,crop,approved,*,ordinary_preview=False):
     x,y=origin
     left,top,width,height=crop
     right,bottom=left+width,top+height
@@ -218,6 +218,8 @@ def clipped_edit_masks(data,origin,crop,approved):
         r,b=min(ax+row[3],right),min(ay+row[4],bottom)
         if l<r and t<b:
             masks.append([l-left,t-top,r-l,b-t])
+    if ordinary_preview:
+        return masks
     # A missing writable UIA node must not uncover a draft in the screenshot.
     # Legacy/geometry-only providers have no boundary: use the conservative
     # native cutoff rather than assuming an unlisted composer is absent.

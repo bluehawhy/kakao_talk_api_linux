@@ -292,11 +292,11 @@ class RawNameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"outside authorized scope"):
             self.parse()
 
-    def test_list_credentials_hidden_while_other_rows_survive(self):
-        # 목적/방법: Name이 합성되더라도 인증번호를 포함한 행만 숨기고 비밀 길이·값을 제공하지 않는다.
+    def test_ordinary_list_preview_words_and_numbers_are_not_password_fields(self):
+        # 일반 목록의 메시지 단어/숫자는 비밀번호 입력 UI가 아니다.
         self.data["names"][2]["name"]="샘플 방\n인증 번호 432109"
         out=self.parse()
-        self.assertEqual(out["names"][2],{"id":3,"status":"blocked_policy","source":"legacy_iaccessible","name":None})
+        self.assertEqual(out["names"][2],{"id":3,"status":"read","source":"legacy_iaccessible","name":"샘플 방\n인증 번호 432109"})
         self.assertEqual(out["names"][0]["name"],"채팅 (1)")
         self.data["names"][3].update(status="unavailable",source=None,name=None)
         self.assertIsNone(self.parse()["names"][3]["name"])
@@ -542,7 +542,7 @@ class RawNameTests(unittest.TestCase):
         del self.data["main_win32_identity"]
         with self.assertRaisesRegex(ValueError,"read-only list Name"): self.parse()
 
-    def test_read_only_hit_uncertainty_does_not_blank_pixels_but_protected_name_does(self):
+    def test_unavailable_or_blocked_list_name_does_not_blank_pixels(self):
         # 목적/방법: 실제 화면과 Name 비교 가능한 픽셀 유지, 명시 차단된 비밀/타범위는 계속 가림.
         self.bind_main_read_scope()
         self.data["names"][2]={"id":3,"status":"owner_unverified","source":None,"name":None}
@@ -551,9 +551,9 @@ class RawNameTests(unittest.TestCase):
         data["png"]=base64.b64encode(picture("red")).decode()
         with Image.open(BytesIO(base64.b64decode(overlay.public_name_preview(data)))) as image:
             self.assertEqual(image.getpixel((83,115)),(255,0,0))
-            self.assertEqual(image.getpixel((83,191)),(219,228,236))
+            self.assertEqual(image.getpixel((83,191)),(255,0,0))
 
-    def test_masked_preview_covered_and_cannot_be_an_action_target(self):
+    def test_literal_preview_keeps_pixels_without_granting_new_action(self):
         # 목적/방법: 비공개 처리한 목록 Name의 픽셀도 가리고 허용 목록에서 빠지는지 확인.
         self.data["names"][2]["name"]="가상 샘플 방\n인증코드 545555"
         self.data["actionable"]=[{"id":1,"kind":"chats_tab"},{"id":3,"kind":"list_item"}]
@@ -561,8 +561,41 @@ class RawNameTests(unittest.TestCase):
         self.assertEqual(out["actionable"],[{"id":1,"kind":"chats_tab"}])
         out["png"]=base64.b64encode(picture("red")).decode()
         with Image.open(BytesIO(base64.b64decode(overlay.public_name_preview(out)))) as image:
-            self.assertEqual(image.getpixel((83,115)),(219,228,236))
+            self.assertEqual(image.getpixel((83,115)),(255,0,0))
             self.assertEqual(image.getpixel((8,85)),(255,0,0))
+
+    def test_extended_name_scope_and_password_mask_are_independent(self):
+        self.bind_main_read_scope()
+        self.data["rows"][4][5:7]=[50020,1]
+        self.data["names"][4].update(status="read",source="uia_current_name",name="일반 텍스트 password 123456")
+        self.data["raw_name_scope"]=[5]
+        self.data["main_password_meta"]=[]
+        self.data["names"][2]["name"]="긴 목록 이름 "+"한"*1500
+        out=overlay.parse(json.dumps(self.data).encode(),include_names=True,allow_provider_diagnostics=True)
+        self.assertEqual(out["names"][4]["name"],"일반 텍스트 password 123456")
+        self.assertEqual(out["names"][2]["name"],self.data["names"][2]["name"])
+        self.assertEqual(out["actionable"],[])
+        self.data["raw_name_scope"]=[2] # invalid List parent
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(self.data).encode(),include_names=True,allow_provider_diagnostics=True)
+        self.data["raw_name_scope"]=[5]
+        self.data["rows"][4][-1]=1 # concrete foreign native ownership
+        with self.assertRaises(ValueError):
+            overlay.parse(json.dumps(self.data).encode(),include_names=True,allow_provider_diagnostics=True)
+        # Image preview masks only actual/unknown password Edit, not names.
+        sample={"bounds":[0,0,100,100],"rows":[[1,0,0,20,20,50004,1,0,0,0,0],
+                [2,25,0,20,20,50004,1,0,0,0,0],[3,50,0,20,20,50004,1,0,0,0,0],
+                [4,75,0,20,20,50004,1,0,0,0,0]],
+                "main_password_meta":[[1,1,1,1],[2,-1,-1,-1],[3,0,-1,0],[4,-1,-1,1]],
+                "png":base64.b64encode(picture("red")).decode()}
+        with Image.open(BytesIO(base64.b64decode(overlay.public_name_preview(sample)))) as image:
+            self.assertEqual(image.getpixel((10,10)),(219,228,236))
+            self.assertEqual(image.getpixel((30,10)),(255,0,0))
+            self.assertEqual(image.getpixel((55,10)),(255,0,0))
+            self.assertEqual(image.getpixel((80,10)),(219,228,236))
+        sample["main_password_meta"][3][3]=2
+        with self.assertRaises(ValueError):
+            overlay.public_name_preview(sample)
 
     def test_unknown_provider_value_masks_only_row_and_fixed_log_never_echoes_secret(self):
         # 목적/방법: 보이지 않는 외부 Name/지원 오류 원문을 빼고 나머지 행을 살린다.
@@ -782,9 +815,9 @@ class RoomComparisonTests(unittest.TestCase):
             self.assertTrue(inspect.call_args.kwargs["allow_current_room"])
             with Image.open(BytesIO(base64.b64decode(result["png"]))) as photo:
                 self.assertEqual(photo.size,(400,640))
-                self.assertEqual(photo.getpixel((50,475)),(219,228,236))
+                self.assertEqual(photo.getpixel((50,475)),(255,0,0))
                 self.assertEqual(photo.getpixel((10,300)),(255,0,0))
-                self.assertEqual(photo.getpixel((10,630)),(219,228,236))
+                self.assertEqual(photo.getpixel((10,630)),(255,0,0))
             self.assertNotIn("png",client.post(path,headers=headers).json())
             data["room_frame_stable"]=False
             self.assertNotIn("png",client.post(path+"?image=true",headers=headers).json())
@@ -961,9 +994,29 @@ class SeparateWindowContextTests(unittest.TestCase):
             self.assertNotIn("_room_mask_rects",reply.json())
         with Image.open(BytesIO(base64.b64decode(overlay.public_room_preview(out)))) as photo:
             self.assertEqual(photo.getpixel((25,185)),(255,0,0))
-            self.assertEqual(photo.getpixel((50,475)),(219,228,236))
-            self.assertEqual(photo.getpixel((10,630)),(219,228,236))
+            self.assertEqual(photo.getpixel((50,475)),(255,0,0))
+            self.assertEqual(photo.getpixel((10,630)),(255,0,0))
         self.assertEqual(self.run.call_args_list[1].args[2],"inspect_room_bubbles")
+
+    def test_developer_room_preview_unmasks_known_ordinary_edit_not_password(self):
+        self.add_room_binding()
+        self.data["room_password_meta"]=[[1,-1,-1,-1],[2,1,1,1],[3,0,-1,-1],[4,0,0,0]]
+        self.data["room_bubble_boundary"]=416
+        self.data["room_bubble_reads"]=[]
+        self.data["room_text_reads"]=[]
+        self.data["room_provider_diagnostics"]=[]
+        self.data["room_provider_scope"]=[]
+        self.data["raw_name_scope"]=[]
+        out=overlay.inspect(Mock(),self.control,include_names=True,native_context=True,scope="room",
+                            allow_current_room=True,read_bubbles=True,allow_unpainted_read=True,
+                            provider_diagnostics=True)
+        with Image.open(BytesIO(base64.b64decode(overlay.public_room_preview(out)))) as image:
+            self.assertEqual(image.getpixel((25,55)),(255,0,0))
+            self.assertEqual(image.getpixel((20,510)),(219,228,236))
+            self.assertEqual(image.getpixel((50,475)),(255,0,0))
+            self.assertEqual(image.getpixel((100,525)),(255,0,0))
+            self.assertEqual(image.getpixel((10,630)),(255,0,0))
+        self.assertEqual(out["actionable"],[])
 
     def test_bubble_proof_rejects_composer_password_and_unstable_frame(self):
         self.data["rows"][0][2]=180

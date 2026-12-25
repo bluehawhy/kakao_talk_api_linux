@@ -608,9 +608,9 @@ static bool diagnostic_room_slot(LONG y,LONG w,LONG h,LONG width,LONG height,CON
            w>=10 && w<=width*2/3 && h>=10 && h<=80;
 }
 
-static bool diagnostic_list_name(BSTR value) {
+static bool bounded_ordinary_name(BSTR value) {
     const UINT n=SysStringLen(value);
-    if(!value || !n || n>128 || n!=wcslen(value)) return false;
+    if(!value || !n || n>2048 || n!=wcslen(value)) return false;
     for(UINT i=0;i<n;i++) {
         const unsigned ch=value[i];
         if((ch<32 && ch!=9 && ch!=10 && ch!=13) || (ch>=127 && ch<=159)) return false;
@@ -621,6 +621,11 @@ static bool diagnostic_list_name(BSTR value) {
     return true;
 }
 
+// Keep the existing action-label length/filter independent from broad read.
+static bool diagnostic_list_name(BSTR value) {
+    return value && SysStringLen(value)<=128 && bounded_ordinary_name(value);
+}
+
 static bool public_login_field_name(BSTR value) {
     return same(value,L"카카오계정")||same(value,L"카카오 계정")||
         same(value,L"카카오계정 (이메일 또는 전화번호)")||same(value,L"카카오계정(이메일 또는 전화번호)")||
@@ -628,12 +633,12 @@ static bool public_login_field_name(BSTR value) {
         same(value,L"Kakao Account")||same(value,L"Email or phone number")||same(value,L"Password");
 }
 
-static DiagnosticName diagnostic_name(IUIAutomationElement *e,NameFilter allowed) {
+static DiagnosticName diagnostic_name(IUIAutomationElement *e,NameFilter allowed,UINT limit=128) {
     BSTR raw=nullptr;
     const HRESULT name_status=e->get_CurrentName(&raw);
     String name(raw);
     const auto disclose=[&](String str,const char *source) -> DiagnosticName {
-        if(SysStringLen(str.get())>128 || !allowed(str.get())) return {"blocked_policy",source,{}};
+        if(SysStringLen(str.get())>limit || !allowed(str.get())) return {"blocked_policy",source,{}};
         return {"read",source,std::move(str)};
     };
     if(name_status==S_OK && name && SysStringLen(name.get())) return disclose(std::move(name),"uia_current_name");
@@ -886,6 +891,98 @@ static bool scoped_diagnostic_name_member(const Client &c,IUIAutomationElement *
        !(SUCCEEDED(c.root->get_CurrentProcessId(&root_pid)) && root_pid>0 && root_pid==pid))
         return false;
     return c.guard();
+}
+
+// Read-only Name can use independently scoped root membership even where
+// Wine cannot produce a hit or actionable provider. Never query Edit Value.
+static bool ordinary_name_member(const Client &c,IUIAutomationElement *e,const RECT &r,
+                                 CONTROLTYPEID role,bool list_proven=false) {
+    const bool ordinary=role==UIA_ButtonControlTypeId || role==UIA_TabItemControlTypeId ||
+        role==UIA_TextControlTypeId || role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId;
+    const bool list=list_proven && (role==UIA_ListItemControlTypeId || role==UIA_DataItemControlTypeId);
+    RECT current{}; CONTROLTYPEID actual=0;
+    if(!(ordinary || list) || !scoped_diagnostic_name_member(c,e,r) ||
+       FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&r) ||
+       FAILED(e->get_CurrentControlType(&actual)) || actual!=role) return false;
+    BOOL off=TRUE,password=TRUE;
+    const HRESULT off_hr=e->get_CurrentIsOffscreen(&off);
+    const HRESULT pwd_hr=e->get_CurrentIsPassword(&password);
+    if((off_hr==S_OK && off) || (pwd_hr==S_OK && password)) return false;
+    // List descendants were already scoped to the current visible list.
+    // For a generic static label require positive display/nonpassword
+    // evidence, not merely absence of a real provider property.
+    if(!list && ((explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 && off_hr!=S_OK) ||
+                (explicit_bool(e,UIA_IsPasswordPropertyId)!=0 && pwd_hr!=S_OK))) return false;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && legacy->get_CurrentState(&state)==S_OK &&
+       state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN)) return false;
+    // This is a noneditable role's Name, not its Value or Text. A disabled
+    // label or unsupported/writable Value property does not make its name
+    // private. Password/hidden/foreign checks above remain mandatory.
+    return c.guard();
+}
+
+// General signed-in labels are not filtered by textual words or numbers.
+// Authentication context is gated independently; actual password inputs
+// are not sampled for a raw Name.
+static bool ordinary_nonsecret_name(BSTR text) {
+    return bounded_ordinary_name(text);
+}
+
+// Positive native secure-field evidence, without reading any input value.
+// Only an actual same-root Edit/RichEdit child with exact rectangle and
+// ES_PASSWORD, or a same-root protected Legacy IAccessible child qualifies.
+static bool password_native_edit(const Client &c,HWND hwnd,const RECT &r) {
+    wchar_t cls[80]{}; RECT actual{};
+    return hwnd && hwnd!=c.hwnd && room_owns_hwnd(c,hwnd) &&
+        GetClassNameW(hwnd,cls,ARRAYSIZE(cls)) &&
+        (!_wcsicmp(cls,L"Edit") || !_wcsnicmp(cls,L"RichEdit",8)) &&
+        (GetWindowLongPtrW(hwnd,GWL_STYLE)&ES_PASSWORD) &&
+        GetWindowRect(hwnd,&actual) && EqualRect(&r,&actual) && c.guard();
+}
+struct PasswordEditScan {
+    const Client &c;
+    const RECT &rect;
+    bool found=false;
+    unsigned scanned=0;
+};
+static BOOL CALLBACK scan_password_edit(HWND hwnd,LPARAM param) {
+    auto &scan=*reinterpret_cast<PasswordEditScan *>(param);
+    if(++scan.scanned>256 || !scan.c.guard()) return FALSE;
+    if(password_native_edit(scan.c,hwnd,scan.rect)) {
+        scan.found=true; return FALSE;
+    }
+    return TRUE;
+}
+static bool positive_secure_edit(const Client &c,IUIAutomationElement *e,const RECT &r) {
+    if(!c.expected_xid || !c.guard()) return false;
+    UIA_HWND handle=nullptr;
+    if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&handle)) && handle &&
+       password_native_edit(c,reinterpret_cast<HWND>(handle),r)) return true;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && legacy->get_CurrentState(&state)==S_OK && (state&STATE_SYSTEM_PROTECTED)) {
+        IAccessible *raw=nullptr; int child_id=-1;
+        const HRESULT hr=legacy->GetIAccessible(&raw);
+        Ptr<IAccessible> acc(raw);
+        HWND owner=nullptr;
+        if(hr==S_OK && acc && legacy->get_CurrentChildId(&child_id)==S_OK && child_id>=0 &&
+           WindowFromAccessibleObject(acc.get(),&owner)==S_OK && room_owns_hwnd(c,owner)) {
+            VARIANT child,actual_state; VariantInit(&child); VariantInit(&actual_state);
+            V_VT(&child)=VT_I4; V_I4(&child)=child_id;
+            LONG x=0,y=0,w=0,h=0;
+            const bool protected_child=acc->get_accState(child,&actual_state)==S_OK &&
+                V_VT(&actual_state)==VT_I4 && (V_I4(&actual_state)&STATE_SYSTEM_PROTECTED) &&
+                acc->accLocation(&x,&y,&w,&h,child)==S_OK &&
+                x==r.left && y==r.top && w==r.right-r.left && h==r.bottom-r.top && c.guard();
+            VariantClear(&child); VariantClear(&actual_state);
+            if(protected_child) return true;
+        }
+    }
+    PasswordEditScan scan{c,r};
+    EnumChildWindows(c.hwnd,scan_password_edit,reinterpret_cast<LPARAM>(&scan));
+    return scan.found && c.guard();
 }
 
 // Project only fixed public labels and list roles from this exact root.
@@ -2587,13 +2684,14 @@ struct RoomProviderDiagnostics {
 
     bool collect(const Client &c,int id,IUIAutomationElement *e,const RECT &r) {
         bool edit=false; ProviderScope initial;
-        if(items.size()>=24 || !diagnostic_history_member(c,e,r,boundary,edit,main,&initial)) return true;
+        if(items.size()>=24 || !diagnostic_history_member(c,e,r,boundary,edit,main,&initial) ||
+           positive_secure_edit(c,e,r)) return true;
         const char *proof=edit?room_readonly_source(e):"static_text";
         if(!proof) return true;
         auto item=diagnose_room_text(c,id,e,r,proof,edit,msaa);
         bool confirmed_edit=false;
         if(!diagnostic_history_member(c,e,r,boundary,confirmed_edit,main,&item.scope) || confirmed_edit!=edit ||
-           item.scope.role!=initial.role) return false;
+           item.scope.role!=initial.role || positive_secure_edit(c,e,r)) return false;
         for(String *value:{&item.read.name,&item.read.value,&item.read.text}) {
             if(!*value) continue;
             const auto length=SysStringLen(value->get());
@@ -2732,7 +2830,9 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                list.right<=pane.right && list.bottom<=pane.bottom) { matched=true; break; }
         if(matched) name_lists.push_back(list);
     }
-    std::vector<int> names_read_only;
+    std::vector<int> names_read_only,raw_name_scope;
+    std::vector<std::array<int,4>> password_meta;
+    size_t raw_name_units=0;
     std::vector<std::pair<int,int>> title_labels;
     bool title_labels_overflow=false;
     Ptr<IUIAutomationCondition> title_condition;
@@ -2772,6 +2872,26 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 }
                 continue;
             }
+        }
+        if((main_diag || provider_diag) && type==UIA_EditControlTypeId) {
+            int explicit_password=-1,getter_password=-1;
+            if(scoped_diagnostic_name_member(c,e.get(),r)) {
+                explicit_password=explicit_bool(e.get(),UIA_IsPasswordPropertyId);
+                BOOL password=TRUE;
+                if(e->get_CurrentIsPassword(&password)==S_OK) getter_password=password?1:0;
+            } else {
+                // A positive password result is recorded for masking. A
+                // normal signed-in unknown remains visible; foreign/unverified
+                // roots never authorize the public preview itself.
+                if(explicit_bool(e.get(),UIA_IsPasswordPropertyId)==1) explicit_password=1;
+                BOOL password=FALSE;
+                if(e->get_CurrentIsPassword(&password)==S_OK && password) getter_password=1;
+            }
+            // A positive secure native child overrides UIA uncertainty or
+            // a contradictory false property; ordinary unknown stays unknown.
+            const int native_protected=positive_secure_edit(c,e.get(),r)?1:-1;
+            provider_conflict=provider_conflict || explicit_password==1 || getter_password==1 || native_protected==1;
+            password_meta.push_back({i+1,explicit_password,getter_password,native_protected});
         }
         RoomEditHit *edit_hit=nullptr;
         if(room_names && type==UIA_EditControlTypeId) {
@@ -2995,7 +3115,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                     // element fetched at its screen coordinates. List geometry
                     // only bounds the display scope; it never approves a click.
                     const bool name_scope=scoped_diagnostic_name_row(c,r,type,name_lists) &&
-                        scoped_diagnostic_name_member(c,e.get(),r);
+                        ordinary_name_member(c,e.get(),r,type,true);
                     if(name_scope) {
                         ++scoped_rows;
                         if(requested_title && semantic_scope.verified() && semantic_scope.kind==2) {
@@ -3003,13 +3123,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                                 title_labels.emplace_back(i+1,scoped_title_label(c,e.get(),r,title_condition.get(),requested_title));
                             else title_labels_overflow=true;
                         }
-                        name=diagnostic_name(e.get(),diagnostic_list_name);
+                        name=diagnostic_name(e.get(),bounded_ordinary_name,2048);
                         // Recheck the same node's role, rect and window after
                         // provider calls. No Name leaves an inconsistent frame.
                         RECT current{}; CONTROLTYPEID current_type=0;
                         if(FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&r) ||
                            FAILED(e->get_CurrentControlType(&current_type)) || current_type!=type ||
-                           !scoped_diagnostic_name_member(c,e.get(),r)) {
+                           !ordinary_name_member(c,e.get(),r,type,true)) {
                             name={"blocked_scope",nullptr,{}};
                             if(!title_labels.empty() && title_labels.back().first==i+1)
                                 title_labels.back().second=0;
@@ -3039,6 +3159,27 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                     } else name.state="owner_unverified";
                 }
             }
+            bool expanded=false;
+            // Preserve all original public and list action decisions. Only
+            // the separately authorized developer display may reveal another
+            // ordinary Name, and a broad-only row cannot grant click eligibility.
+            if((provider_diag || (main_diag && semantic_scope.verified())) &&
+               !provider_conflict && action==NoTarget && !name.text && std::strcmp(name.state,"empty") &&
+               ordinary_name_member(c,e.get(),r,type) && !positive_secure_edit(c,e.get(),r)) {
+                auto broad=diagnostic_name(e.get(),ordinary_nonsecret_name,2048);
+                if((broad.text || !std::strcmp(broad.state,"empty")) &&
+                   ordinary_name_member(c,e.get(),r,type)) {
+                    name=std::move(broad); expanded=true;
+                }
+            }
+            // Whole Names only; never truncate to a potentially ambiguous title.
+            if(name.text) {
+                const auto length=SysStringLen(name.text.get());
+                if(raw_name_units+length>16384) {
+                    name={"blocked_policy",name.source,{}}; action=NoTarget; expanded=false;
+                } else raw_name_units+=length;
+            }
+            if(expanded) raw_name_scope.push_back(i+1);
             choices.push_back(action);
             names.push_back(std::move(name));
         }
@@ -3154,6 +3295,17 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         std::putchar(']');
     }
     if(main_diag) providers.write(c.bounds.top);
+    if(main_diag || provider_diag) {
+        std::printf(",\"raw_name_scope\":[");
+        for(size_t i=0;i<raw_name_scope.size();++i)
+            std::printf("%s%d",i?",":"",raw_name_scope[i]);
+        std::printf("],\"%s\":[",room?"room_password_meta":"main_password_meta");
+        for(size_t i=0;i<password_meta.size();++i) {
+            const auto &r=password_meta[i];
+            std::printf("%s[%d,%d,%d,%d]",i?",":"",r[0],r[1],r[2],r[3]);
+        }
+        std::putchar(']');
+    }
     if(include_names) {
         std::printf(",\"name_scope\":\"%s\",\"names\":[",
                     room_names?"verified_chat_room":signed_in?"signed_in_main":"main_unverified");

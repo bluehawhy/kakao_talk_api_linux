@@ -50,7 +50,7 @@ PUBLIC_LOGIN_NAMES=frozenset({
 NAME_SOURCES=frozenset({"uia_current_name","legacy_iaccessible"})
 NAME_STATES=frozenset({"read","empty","unavailable","blocked_policy","blocked_scope","owner_unverified"})
 PUBLIC_NAME_ROLES=frozenset({50000,50004,50019,50020,50034,50035})
-SENSITIVE_LIST_NAMES=re.compile(
+LEGACY_LIST_ACTION_BLOCK=re.compile(
     r"비밀\s*번호|인증\s*(?:번호|코드)|일회용\s*(?:번호|코드)|보안\s*(?:번호|코드)|"
     r"(?:access|refresh|session|bearer|api)[ _-]*(?:token|key)|"
     r"password|passcode|verification[ _-]*code|(?<![a-z])otp(?![a-z])|(?<![0-9])[0-9]{6,8}(?![0-9])|"
@@ -58,16 +58,69 @@ SENSITIVE_LIST_NAMES=re.compile(
 )
 
 
-def _valid_list_name(name):
-    return (len(name.encode("utf-16-le",errors="surrogatepass"))<=256 and
+def _valid_list_name(name, *, limit=2048):
+    return (type(name) is str and bool(name) and
+            len(name.encode("utf-16-le",errors="surrogatepass"))//2<=limit and
             all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in name))
 
 
-def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=frozenset(), redact_unknown=False):
+def _raw_name_ids(data,rows,*,room,list_rows=frozenset()):
+    """Read-only native ordinary Name scope. Never an action capability."""
+    if "raw_name_scope" not in data:
+        return set()
+    raw=data["raw_name_scope"]
+    if (not isinstance(raw,list) or any(type(idx) is not int for idx in raw) or
+            len(raw)!=len(set(raw)) or "context_binding" not in data):
+        raise ValueError("invalid ordinary Name scope")
+    if data["name_scope"] not in {"signed_in_main","verified_chat_room"}:
+        if raw:
+            raise ValueError("invalid ordinary Name scope")
+        return set()
+    by_id={r[0]:r for r in rows}
+    if not isinstance(data["names"],list):
+        raise ValueError("invalid UIA Name metadata")
+    states={n["id"]:n.get("status") for n in data["names"]
+            if isinstance(n,dict) and type(n.get("id")) is int}
+    for idx in raw:
+        row=by_id.get(idx)
+        if (row is None or states.get(idx) not in {"read","empty"} or
+                (row[5] not in {50000,50019,50020,50034,50035} and
+                 (room or idx not in list_rows or row[5] not in {50007,50029})) or
+                (row[10]&1 and row[10]&6!=6)):
+            raise ValueError("invalid ordinary Name scope")
+    return set(raw)
+
+
+def _password_preview_scope(data,rows,key):
+    """Validate all Edit password/protected evidence, return positively protected IDs."""
+    if key not in data:
+        return None
+    values=data[key]
+    edits={r[0] for r in rows if r[5]==50004}
+    if (not isinstance(values,list) or len(values)!=len(edits) or
+            any(not isinstance(v,list) or len(v)!=4 or any(type(x) is not int for x in v) or
+                v[0] not in edits or any(n not in {-1,0,1} for n in v[1:]) for v in values)
+            or {v[0] for v in values}!=edits):
+        raise ValueError("invalid preview password metadata")
+    return {v[0] for v in values if 1 in v[1:]}
+
+
+def _ordinary_preview_masks(data,origin,crop,key):
+    """Only actual password/protected fields in verified signed-in screenshots."""
+    protected=_password_preview_scope(data,data["rows"],key) or set()
+    if key=="room_password_meta":
+        protected.update(r[0] for r in data.get("room_edit_meta",[]) if r[2]==1)
+    allowed={r[0] for r in data["rows"] if r[5]==50004 and r[0] not in protected}
+    return clipped_edit_masks(data,origin,crop,allowed,ordinary_preview=True)
+
+
+def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=frozenset(),
+                 redact_unknown=False, ordinary=frozenset()):
     """Reject unexpected text as well as claims outside the reported scope."""
     if not isinstance(entries,list) or len(entries)!=len(ids):
         raise ValueError("invalid UIA Name metadata")
     seen=set()
+    total_units=0
     allowed=PUBLIC_LOGIN_NAMES if login else PUBLIC_ROOM_NAMES if room else PUBLIC_MAIN_NAMES
     for e in entries:
         if (not isinstance(e,dict) or set(e)!={"id","status","source","name"} or
@@ -83,22 +136,23 @@ def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=f
             seen.add(idx)
             continue
         if status=="read":
-            if (type(name) is not str or not 1<=len(name)<=128 or not source or
-                    not (name in allowed or (not login and not room and
-                         re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name)) or
-                         (idx in list_rows and _valid_list_name(name)))):
+            ordinary_read=(idx in list_rows or idx in ordinary) and _valid_list_name(name)
+            public_label=(type(name) is str and 1<=len(name)<=128 and
+                          (name in allowed or (not login and not room and
+                           re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name))))
+            if not source or not (ordinary_read or public_label):
                 if not redact_unknown:
                     raise ValueError("invalid scoped UIA Name")
                 e.update(status="blocked_policy",source=source,name=None)
-            if idx in list_rows and type(name) is str and SENSITIVE_LIST_NAMES.search(name):
-                # A provider can combine a title and preview. A secret label
-                # is enough to withhold that entire Name, not just its digits.
-                e.update(status="blocked_policy",name=None)
         elif status=="empty":
             if name!="" or not source:
                 raise ValueError("unproved empty UIA Name")
         elif name is not None or (status!="blocked_policy" and source):
             raise ValueError("invalid UIA Name state")
+        if e["status"]=="read":
+            total_units+=len(e["name"].encode("utf-16-le"))
+            if total_units>16384:
+                raise ValueError("invalid UIA Name metadata")
         seen.add(idx)
     return entries
 
@@ -237,7 +291,8 @@ def _room_identity_evidence(data):
 def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bubbles=False,
           include_panel=False, allow_provider_diagnostics=False):
     # The room-only ancestry report is bounded by the 256-row cap.
-    if len(raw) > (524288 if include_names and (room or allow_provider_diagnostics) else 65536):
+    if len(raw) > (524288 if include_names and (room or allow_provider_diagnostics) else
+                   262144 if include_names else 65536):
         raise ValueError("oversized")
     data = json.loads(raw)
     optional={"name_evidence","client_bounds","search_caret"}
@@ -249,7 +304,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         if not room:
             optional.add("list_names_read_only")
             if allow_provider_diagnostics:
-                optional.update(("main_text_reads","main_provider_diagnostics","main_provider_scope"))
+                optional.update(("main_text_reads","main_provider_diagnostics","main_provider_scope",
+                                 "raw_name_scope","main_password_meta"))
             if include_panel:
                 optional.add("title_labels")
         if room:
@@ -257,7 +313,8 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
             if allow_bubbles:
                 optional.update(("room_bubble_boundary","room_bubble_reads"))
                 if allow_provider_diagnostics:
-                    optional.update(("room_text_reads","room_provider_diagnostics","room_provider_scope"))
+                    optional.update(("room_text_reads","room_provider_diagnostics","room_provider_scope",
+                                     "raw_name_scope","room_password_meta"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -346,7 +403,11 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         eligible={idx for idx,x,y,w,h,role,*_ in rows if
                   (role==50004 and y>=height*65//100 and w>=width//3 and password.get(idx)==0) or
                   (role==50000 and (y<=76 or y>=height*65//100) and 10<=w<=width*2//3 and 10<=h<=80)}
-        _parse_names(data["names"],ids,eligible,room=True,redact_unknown=True)
+        ordinary=_raw_name_ids(data,rows,room=True)
+        _password_preview_scope(data,rows,"room_password_meta")
+        _parse_names(data["names"],ids,eligible|ordinary,room=True,redact_unknown=True,ordinary=ordinary)
+        if "raw_name_scope" in data:
+            data["raw_name_scope"]=[n["id"] for n in data["names"] if n["id"] in ordinary and n["status"] in {"read","empty"}]
         if allow_bubbles:
             validate_room_bubbles(data,rows,meta)
         data["actionable"]=[]
@@ -370,7 +431,12 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                     list_rows.add(idx)
                 if rail_slot or header_slot or row_slot:
                     eligible.add(idx)
-        _parse_names(data["names"],ids,eligible,list_rows=list_rows,redact_unknown=scope=="signed_in_main")
+        ordinary=_raw_name_ids(data,rows,room=False,list_rows=list_rows)
+        _password_preview_scope(data,rows,"main_password_meta")
+        _parse_names(data["names"],ids,eligible|ordinary,list_rows=list_rows,
+                     redact_unknown=scope=="signed_in_main",ordinary=ordinary)
+        if "raw_name_scope" in data:
+            data["raw_name_scope"]=[n["id"] for n in data["names"] if n["id"] in ordinary and n["status"] in {"read","empty"}]
         validate_main_provider(data,rows)
         if "title_labels" in data:
             # Internal target-relative, read-only comparison: never raw
@@ -413,9 +479,13 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
             seen.add(idx)
             _,x,y,w,h,role,*_=by_id[idx]
             name=evidence[idx]
+            if idx in ordinary:
+                continue  # Newly disclosed ordinary Name never grants an action.
             if name["status"]=="blocked_policy" and (kind!="search_edit" or name["source"] is not None):
                 continue  # A masked Name never grants a labelled action.
-            if kind=="list_item" and (name["status"]!="read" or idx in read_only):
+            if kind=="list_item" and (name["status"]!="read" or idx in read_only or
+                    not _valid_list_name(name["name"],limit=128) or
+                    LEGACY_LIST_ACTION_BLOCK.search(name["name"])):
                 # A Name read from the verified window subtree without the
                 # independent point/ownership proof is not an action capability.
                 continue
@@ -427,7 +497,12 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 valid=role==50000 and x>=rail and y<=76 and 12<=w<=72 and 12<=h<=64
             else:
                 valid=role in {50000,50019} and x<rail and y<150 and 10<=w<=68 and 10<=h<=72
-            if valid and (kind=="search_edit" or name["status"]=="read"):
+            # Broad ordinary Name is not permission to dispatch a new
+            # label: preserve the old public Name grammar for controls.
+            public_action=name["status"]=="read" and type(name["name"]) is str and (
+                name["name"] in PUBLIC_MAIN_NAMES or
+                re.fullmatch(r"채팅(?=[ 0-9()▼▾]*[0-9▼▾])[ 0-9()▼▾]+",name["name"]))
+            if valid and (kind in {"search_edit","list_item"} or public_action):
                 checked.append(item)
             # An invalid optional capability is discarded. No action can be
             # authorised by this row, but other read-only Names remain useful.
@@ -537,10 +612,23 @@ def align_snapshot(data, geometry):
         if field in result:
             result[field]=[item for item in result[field] if item["id"] in retained]
     if data.get("name_scope")=="verified_chat_room":
-        # Mask any partial Edit too. Clipping cannot reveal an unverified draft.
-        approved={item["id"] for item in result.get("room_bubble_reads",[])}
-        masks=clipped_edit_masks(data,(x,y),result["bounds"],approved)
-        result["_room_mask_rects"]=masks
+        # User-facing verified crop: only positive protected evidence masks.
+        result["_room_preview_password_rects"]=_ordinary_preview_masks(
+            data,(x,y),result["bounds"],"room_password_meta")
+        if "room_password_meta" in data:
+            result["_room_mask_rects"]=result["_room_preview_password_rects"]
+        else:
+            # Keep conservative legacy masks for internal consumers; the
+            # authenticated comparison image uses password-only evidence.
+            approved={item["id"] for item in result.get("room_bubble_reads",[])}
+            result["_room_mask_rects"]=clipped_edit_masks(data,(x,y),result["bounds"],approved)
+    elif data.get("name_scope")=="signed_in_main":
+        result["_main_mask_rects"]=_ordinary_preview_masks(data,(x,y),result["bounds"],"main_password_meta")
+    if "raw_name_scope" in result:
+        result["raw_name_scope"]=[idx for idx in result["raw_name_scope"] if idx in retained]
+    for field in ("main_password_meta","room_password_meta"):
+        if field in result:
+            result[field]=[item for item in result[field] if item[0] in retained]
     if "names" in result:
         result["names"]=[name for name in result["names"] if name["id"] in retained]
     if "actionable" in result:
@@ -1009,14 +1097,15 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
 
 
 def public_name_preview(data):
-    """Keep protected/out-of-scope pixels masked; action hit uncertainty alone is not privacy redaction."""
-    masked={n["id"] for n in data["names"] if n["status"] in {"blocked_policy","blocked_scope"}}
-    boxes=[r[1:5] for r in data["rows"] if r[0] in masked and r[5] in {50007,50029}]
-    if not boxes:
+    """Actual verified main pixels; mask only positively protected password Edit."""
+    masks=data.get("_main_mask_rects")
+    if masks is None:
+        masks=_ordinary_preview_masks(data,data["bounds"][:2],data["bounds"],"main_password_meta")
+    if not masks:
         return data["png"]
     image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
     draw=ImageDraw.Draw(image)
-    for x,y,w,h in boxes:
+    for x,y,w,h in masks:
         draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
     stream=BytesIO()
     image.save(stream,format="PNG")
@@ -1024,13 +1113,12 @@ def public_name_preview(data):
 
 
 def public_room_preview(data):
-    """Only the stable current room crop; obscure Edit contents in comparison."""
+    """Stable room crop; preserve ordinary pixels, mask positively protected password Edit."""
     image=_crop(base64.b64decode(data["png"]),[0,0,*data["bounds"][2:]])
     draw=ImageDraw.Draw(image)
-    # Allow exceptions only from the validated, aligned mask.
-    masks=data.get("_room_mask_rects")
+    masks=data.get("_room_preview_password_rects")
     if masks is None:
-        masks=clipped_edit_masks(data,data["bounds"][:2],data["bounds"],set())
+        masks=_ordinary_preview_masks(data,data["bounds"][:2],data["bounds"],"room_password_meta")
     for x,y,w,h in masks:
         draw.rectangle((x,y,x+w-1,y+h-1),fill="#dbe4ec")
     stream=BytesIO()

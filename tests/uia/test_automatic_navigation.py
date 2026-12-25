@@ -366,7 +366,7 @@ class AutomaticNavigationTests(unittest.TestCase):
                 self.active.query(room,name,allow_existing_result=True)
         room._native_direct_search.assert_not_called()
 
-    def test_explicit_open_can_choose_one_exact_among_readable_unresolved_composites_only(self):
+    def test_explicit_open_rejects_duplicate_literal_first_fields(self):
         from app.handler.hybrid_room import _uia_result_choice
         name="합성 친구"
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
@@ -378,28 +378,30 @@ class AutomaticNavigationTests(unittest.TestCase):
             {"id":21,"status":"read","source":"uia_current_name","name":f"{name}, 다른 참가자, 미리보기, 26. 12. 21."}]}
         unresolved=set()
         entries=_filtered_list_observation(named,name,unresolved_composites=unresolved)
-        self.assertEqual(("exact","unknown"),tuple(s for _,s in entries))
-        self.assertEqual({tuple(other[1:6])},unresolved)
-        frame["_readable_unresolved_composites"]=tuple(sorted(unresolved))
+        self.assertEqual(("exact","exact"),tuple(s for _,s in entries))
+        self.assertEqual(set(),unresolved)
         self.active.identity=(12,34)
         room=Mock()
         with patch.object(self.active,"_named_search",return_value=(frame,edit,entries)):
-            self.assertIsNone(self.active.existing_result(name))
+            for open_only in (False,True):
+                with self.assertRaisesRegex(DesktopError,"room_ambiguous"):
+                    self.active.existing_result(name,open_only=open_only)
+            room._native_direct_search.assert_not_called()
+        # A conflicting independently read title also blocks the candidate.
+        named["title_labels"]=[[20,1],[21,2]]
+        conflict=_filtered_list_observation(named,name)
+        self.assertEqual(("exact","unknown"),tuple(state for _,state in conflict))
+        self.assertIsNone(self.active.existing_result(name,(frame,edit,conflict),open_only=True))
+        # A different full first field containing the target only in preview
+        # cannot become a candidate. Revalidation still binds the exact result.
+        named.pop("title_labels")
+        named["names"][1]["name"]=f"다른 방, {name}, 어제"
+        distinct=_filtered_list_observation(named,name)
+        with patch.object(self.active,"_named_search",return_value=(frame,edit,distinct)):
             selected=self.active.existing_result(name,open_only=True)
-            proof=selected["_query_list_proof"]
-            self.assertTrue(proof.existing)
-            self.assertEqual(tuple(sorted(unresolved)),proof.unresolved_composites)
             self.assertEqual(target,_uia_result_choice(selected))
             self.assertEqual(target,_uia_result_choice(self.active.verify_query(
-                room,name,recover=False,list_proof=proof)))
-            self.assertFalse(self.active.query_input_attempted)
-            room._native_direct_search.assert_not_called()
-        # A fresh provider conflict/empty Name is still a hard block.
-        changed={**frame,"_readable_unresolved_composites":()}
-        with patch.object(self.active,"_named_search",return_value=(changed,edit,entries)):
-            self.assertIsNone(self.active.existing_result(name,open_only=True))
-            with self.assertRaisesRegex(DesktopError,"search_query_changed"):
-                self.active.verify_query(room,name,recover=False,list_proof=proof)
+                room,name,recover=False,list_proof=selected["_query_list_proof"])))
 
     def test_fresh_filter_is_not_an_ack_and_cannot_be_manufactured_by_resize(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
@@ -552,7 +554,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         resize.assert_called_once()
         room._native_direct_search.assert_not_called()
 
-    def test_observed_four_row_family_search_can_open_exact_unread_title_only(self):
+    def test_observed_four_row_family_search_has_ambiguous_literal_matches(self):
         from app.handler.hybrid_room import _uia_result_choice
         name="합성 가족"
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
@@ -566,18 +568,12 @@ class AutomaticNavigationTests(unittest.TestCase):
                                                    for r,n in zip(rows,texts)]}
         unresolved=set()
         entries=_filtered_list_observation(named,name,unresolved_composites=unresolved)
-        self.assertEqual(("exact","unknown","unknown","unknown"),tuple(state for _,state in entries))
-        frame["_readable_unresolved_composites"]=tuple(sorted(unresolved))
+        self.assertEqual(("exact",)*4,tuple(state for _,state in entries))
+        self.assertEqual(unresolved,set())
         self.active.identity=(12,34)
         with patch.object(self.active,"_named_search",return_value=(frame,edit,entries)):
-            self.assertIsNone(self.active.existing_result(name))
-            selected=self.active.existing_result(name,open_only=True)
-            self.assertEqual(rows[0],_uia_result_choice(selected))
-        # If a second row claims an exact title, no standalone open.
-        named["names"][1]["name"]=f"{name}, 미리보기, 오전 7:55"
-        duplicate=_filtered_list_observation(named,name)
-        with self.assertRaisesRegex(DesktopError,"room_ambiguous"):
-            self.active.existing_result(name,(frame,edit,duplicate),open_only=True)
+            with self.assertRaisesRegex(DesktopError,"room_ambiguous"):
+                self.active.existing_result(name,open_only=True)
 
     def test_stale_caret_is_refocused_once_and_loss_after_baseline_blocks_keys(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]

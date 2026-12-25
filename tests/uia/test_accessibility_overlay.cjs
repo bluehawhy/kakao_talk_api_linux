@@ -262,7 +262,7 @@ test("read-only list Name is shown independently of unconfirmed hit and server a
   assert.match(listRow.children[3].textContent,/동작 후보 아님/);
   assert.match(listRow.children[5].textContent,/HitRoot 미확인 · HitPID 미확인/);
   assert.match(f.el("summary").textContent,/Name 읽음 1개 · 동작 후보 1개/);
-  assert.match(f.el("preview-note").textContent,/민감하거나 보호된 부분만 가립니다/);
+  assert.match(f.el("preview-note").textContent,/일반 목록은 Name 미제공이어도 가리지 않습니다/);
   assert.equal(f.requests.length,1);
 });
 
