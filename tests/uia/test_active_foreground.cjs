@@ -73,3 +73,38 @@ test('duplicate title windows use separate opaque IDs and popup only shows obser
   assert.match(f.el('uia-diagnostic-scope').textContent,/합성 팝업/);
   assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,0);
 });
+
+test('a busy desktop lock retains the observed scope instead of emitting a false window change',async()=>{
+  let actual={state:'verified',active_window:main}, inv=list;
+  const f=fixture(path=>path.endsWith('/active')?actual:inv);
+  f.ready();await f.poll();const renders=f.el('uia-window-list').replacements;
+  actual={state:'busy',active_window:null};await f.poll();
+  assert.equal(f.el('uia-diagnostic-scope').value,'main');
+  assert.match(f.el('uia-diagnostic-scope').textContent,/다른 작업 중/);
+  assert.equal(f.el('uia-window-list').disabled,true);
+  assert.equal(f.el('uia-window-list').replacements,renders);
+  assert.deepEqual(f.events,['main']);
+  actual={state:'verified',active_window:room};inv={state:'busy',windows:[]};
+  await f.poll();assert.equal(f.el('uia-diagnostic-scope').value,'room');
+  assert.deepEqual(f.events,['main','room']);
+  assert.equal(f.el('uia-window-list').replacements,renders);
+  assert.equal(f.el('uia-window-list').disabled,true);
+  inv=list;await f.poll();assert.deepEqual(f.events,['main','room']);
+  assert.equal(f.el('uia-window-list').disabled,false);
+});
+
+test('foreground polls overlapping a fresh read cannot clear its scope; subsequent actual changes still invalidate',async()=>{
+  let actual={state:'verified',active_window:main};
+  const f=fixture(path=>path.endsWith('/active')?actual:list);f.ready();await f.poll();
+  let resolve;actual=new Promise(r=>resolve=r);const pending=f.poll();
+  const release=vm.runInContext('uiaRoomIdentity.beginRead()',f.world);
+  assert.equal(vm.runInContext('uiaRoomIdentity.readPending()',f.world),true);
+  resolve({state:'unverified',active_window:null});await pending;
+  const count=f.requests.length;await f.poll();
+  assert.equal(f.requests.length,count);
+  assert.equal(f.el('uia-diagnostic-scope').value,'main');assert.deepEqual(f.events,['main']);
+  release();release();assert.equal(vm.runInContext('uiaRoomIdentity.readPending()',f.world),false);
+  actual={state:'verified',active_window:room};await f.poll();
+  assert.deepEqual(f.events,['main','room']);assert.equal(f.el('uia-diagnostic-scope').value,'room');
+  assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,0);
+});

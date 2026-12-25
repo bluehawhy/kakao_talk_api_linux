@@ -375,6 +375,91 @@ class RawNameTests(unittest.TestCase):
             "uia_root":{"role":50032,"native_window":active,"pid_state":"unavailable"}}
         self.data["list_names_read_only"]=[3,4]
 
+    def test_list_explicit_name_property_fallback_requires_verified_receipt_no_action(self):
+        self.bind_main_read_scope()
+        self.data["names"][2].update(source="uia_name_property",status="read",name="합성 이름 🩷")
+        sources={k:{"status":"unavailable","hr":-2147467263,"type":0,"length":-1}
+                 for k in overlay.LIST_NAME_SOURCES}
+        sources["uia_name_property"]={"status":"read","hr":0,"type":8,
+                      "length":len(self.data["names"][2]["name"].encode("utf-16-le"))//2}
+        self.data["list_name_provider"]=[{"id":3,"scope":"verified","sources":sources}]
+        self.data["list_names_read_only"]=[4]
+        self.data["actionable"]=[{"id":3,"kind":"list_item"}]
+        out=self.parse()
+        self.assertEqual(out["names"][2]["name"],self.data["names"][2]["name"])
+        self.assertEqual(out["actionable"],[])
+        self.assertEqual(out["list_name_provider"],self.data["list_name_provider"])
+        self.assertEqual(overlay.align_snapshot(out,(10,20,368,640))["list_name_provider"],[])
+        for changes in ({"length":1},{"status":"conflict"},{"type":3}):
+            saved=dict(sources["uia_name_property"])
+            sources["uia_name_property"].update(changes)
+            with self.assertRaises(ValueError):self.parse()
+            sources["uia_name_property"]=saved
+        self.data["list_name_provider"][0]["scope"]="blocked"
+        with self.assertRaises(ValueError):self.parse()
+        self.data["list_name_provider"][0]["scope"]="verified"
+        self.data["rows"][2][-1]=1 # foreign concrete NativeWindowHandle
+        with self.assertRaises(ValueError):self.parse()
+        self.data["rows"][2][-1]=0
+        del self.data["list_name_provider"]
+        with self.assertRaises(ValueError):self.parse()
+
+    def test_actual_shaped_list_name_with_format_spacing_and_embedded_nul(self):
+        self.bind_main_read_scope()
+        self.data["rows"][3][5]=50007 # adjacent same-role list items
+        private="합성 방, 미리보기\u00a0\u200b\x00\x85 🩷"
+        self.data["names"][3].update(status="read",source="uia_current_name",name=private)
+        source={key:{"status":"unavailable","hr":-2147467263,"type":0,"length":-1}
+                for key in overlay.LIST_NAME_SOURCES}
+        source["uia_current_name"]={"status":"read","hr":0,"type":8,
+                                    "length":len(private.encode("utf-16-le"))//2}
+        self.data["list_name_provider"]=[{"id":4,"scope":"verified","sources":source}]
+        self.data["list_names_read_only"]=[3]
+        self.data["actionable"]=[{"id":4,"kind":"list_item"}]
+        result=self.parse()
+        self.assertEqual(result["names"][3]["status"],"read")
+        self.assertEqual(result["names"][3]["name"],private)
+        self.assertEqual(result["actionable"],[])
+        self.assertEqual(result["list_name_provider"],self.data["list_name_provider"])
+        # No surrogate code unit can escape, even if the metadata length agrees.
+        self.data["names"][3]["name"]="broken\ud800"
+        source["uia_current_name"]["length"]=7
+        result=self.parse()
+        self.assertEqual(result["names"][3]["status"],"blocked_policy")
+        self.assertIsNone(result["names"][3]["name"])
+        self.assertEqual(result["actionable"],[])
+
+    def test_list_provider_metadata_only_logs_and_api_receipt(self):
+        from io import StringIO
+        from contextlib import redirect_stdout
+        self.bind_main_read_scope()
+        private="합성 private list name"
+        self.data["names"][2].update(status="read",source="msaa_name",name=private)
+        sources={k:{"status":"unavailable","hr":-2147467263,"type":0,"length":-1}
+                 for k in overlay.LIST_NAME_SOURCES}
+        sources["msaa_name"]={"status":"read","hr":0,"type":8,"length":len(private)}
+        self.data["list_name_provider"]=[{"id":3,"scope":"verified","sources":sources}]
+        shell=Shell(10,15,"4","카카오톡",400,640)
+        control=Mock();control.screenshot_png.side_effect=[picture("red"),picture("blue")]
+        log=StringIO()
+        with patch.object(overlay,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(overlay,"shell_identity",return_value=shell), \
+             patch.object(overlay,"_main_shell",return_value=shell), \
+             patch.object(overlay,"_geometry",return_value=(10,20,400,640)), \
+             patch.object(overlay,"_run",side_effect=lambda *a,**k:
+                          json.dumps(self.data).encode() if a[0]=="wine" else b"10"), \
+             redirect_stdout(log):
+            result=overlay.inspect(Mock(),control,include_names=True,native_context=True,
+                                   scope="main",allow_unpainted_read=True,provider_diagnostics=True)
+        self.assertNotIn(private,log.getvalue())
+        self.assertIn("KAKAO_UIA_LIST_NAME_PROVIDER",log.getvalue())
+        with patch.object(main,"authorize_viewer_session"),patch.object(overlay,"inspect",return_value=result):
+            response=TestClient(main.app).post("/v1/desktop/chat-send/accessibility/names?scope=main",
+                                              headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json()["list_name_provider"],self.data["list_name_provider"])
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+
     def test_internal_title_labels_require_bound_current_list_and_are_clipped(self):
         self.bind_main_read_scope()
         self.data["panel"]={"xid":10,"hwnd":100,"pid":424,"nodes":[[1,5],[2,3]]}
@@ -597,12 +682,12 @@ class RawNameTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             overlay.public_name_preview(sample)
 
-    def test_unknown_provider_value_masks_only_row_and_fixed_log_never_echoes_secret(self):
-        # 목적/방법: 보이지 않는 외부 Name/지원 오류 원문을 빼고 나머지 행을 살린다.
+    def test_literal_format_name_is_readable_but_never_actionable_and_logs_stay_private(self):
+        # Ordinary list Name retains valid Unicode controls, never action capability.
         self.data["names"][2]["name"]="샘플\u200b이름"
         self.data["actionable"]=[{"id":1,"kind":"chats_tab"},{"id":3,"kind":"list_item"}]
         snapshot=self.parse()
-        self.assertIsNone(snapshot["names"][2]["name"])
+        self.assertEqual(snapshot["names"][2]["name"],"샘플\u200b이름")
         self.assertEqual(snapshot["actionable"],[{"id":1,"kind":"chats_tab"}])
         client=TestClient(main.app)
         with patch.object(main,"authorize_viewer_session"), \

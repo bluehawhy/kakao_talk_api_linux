@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app import main
 from app.desktop import window_switch as s
 from app.handler.internal_draft import Focus
-from app.desktop.desktop_control import DesktopError
+from app.desktop.desktop_control import DesktopError, DesktopLockTimeout
 
 MAIN=s.Target("main",Focus(10,10,"카카오톡",69,"123"),
     s.Native(101,32,"123456",(0,0,400,640),True),(0,0,400,640))
@@ -134,6 +134,33 @@ class ActiveScopeTests(TestCase):
             self.assertEqual(client.get(path,headers=headers).status_code,401)
             self.assertEqual(client.post(path+"/activate",headers=headers,json={"window_id":ident}).status_code,401)
             inventory.assert_not_called();activate.assert_not_called()
+
+    def test_busy_poll_not_actual_foreground_observation_or_invalidation(self):
+        invalidate=Mock()
+        self.active.return_value=10
+        self.measure.side_effect=None;self.measure.return_value=MAIN
+        self.service.active_status("Bearer synthetic",self.auth,invalidate=invalidate)
+        invalidate.assert_called_once()
+        self.active.reset_mock()
+        with patch.object(s,"desktop_transaction",side_effect=DesktopLockTimeout("desktop is busy")), \
+             patch.object(main,"_window_switch",self.service), \
+             patch.object(main,"authorize_viewer_session"), \
+             patch.object(main._uia_diagnostics,"invalidate_all") as endpoint_invalidate, \
+             patch.object(main._window_inventory,"remember_active") as remember:
+            response=TestClient(main.app).get("/v1/desktop/chat-send/accessibility/active",
+                                              headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+            self.assertEqual(response.json(),{"state":"busy","active_window":None,"switch_room_title":None})
+            self.active.assert_not_called();endpoint_invalidate.assert_not_called();remember.assert_not_called()
+        self.service.active_status("Bearer synthetic",self.auth,invalidate=invalidate)
+        invalidate.assert_called_once()  # unchanged actual foreground
+        with patch.object(main,"authorize_viewer_session"), \
+             patch.object(main._window_inventory,"inventory",side_effect=DesktopLockTimeout("busy")):
+            response=TestClient(main.app).get("/v1/desktop/chat-send/accessibility/windows",
+                                              headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json()["state"],"busy")
 
     def test_status_authenticated_before_probe(self):
         with patch.object(main,"authorize_viewer_session",side_effect=HTTPException(401)), \

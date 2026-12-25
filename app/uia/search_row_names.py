@@ -11,6 +11,29 @@ import os
 
 _DELIMITER = ", "
 _SELF_LABEL = "나와의 채팅"
+_NAME_SOURCES = frozenset({"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"})
+_NAME_STATES = frozenset({"read","empty","unavailable","blocked_scope","blocked_policy","owner_unverified"})
+
+
+def _provider_unread(evidence,row,label,provider):
+    """Only a genuinely unread scoped Name, never a contradictory read."""
+    status,source,name=(evidence.get(k) for k in ("status","source","name"))
+    if (row[5] not in {50007,50029} or label!=0 or row[10]&65536 or
+            (row[10]&1 and row[10]&6!=6)):
+        return False
+    if not (status=="unavailable" and source is None and name is None or
+            status=="empty" and source in _NAME_SOURCES and name==""):
+        return False
+    if provider is not None:
+        if provider.get("scope")!="verified" or set(provider.get("sources",{}))!=_NAME_SOURCES:
+            return False
+        states=tuple(item.get("status") for item in provider["sources"].values())
+        # An unsafe fallback (e.g. MSAA point identity unavailable) cannot
+        # certify absence on its own. Other positively read or conflicting
+        # provider evidence cannot be waived by the Open-only path.
+        if not any(s in {"empty","unavailable"} for s in states) or any(s not in {"empty","unavailable","unsafe"} for s in states):
+            return False
+    return True
 
 
 def _title_text(value):
@@ -19,11 +42,12 @@ def _title_text(value):
 
 
 def _bounded_name(text):
-    if (not isinstance(text,str) or not text or len(text)>2048 or
-            not all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in text)):
+    if not isinstance(text,str) or not text or len(text)>2048:
         return False
     # Match the native bound in UTF-16 code units, not Python code points.
-    # Invalid surrogates cannot enter a literal comparison.
+    # Preview controls/format/spacing are irrelevant to the literal first
+    # field. Only invalid surrogates or incomplete/overlong Name are refused
+    # here; the actual title separately requires valid title text.
     try:
         return len(text.encode("utf-16-le"))//2<=2048
     except UnicodeEncodeError:
@@ -81,7 +105,7 @@ def _unresolved_shape(text, expected):
 
 
 def result_name_states(rows, named_rows, names, expected, *, title_labels=None,
-                       unresolved_composites=None):
+                       unresolved_composites=None,unread_candidates=None,list_name_provider=None):
     """Match fresh root-descendant rows by unique geometry, not old IDs.
 
     This function consumes only the Name entries already validated by the
@@ -105,17 +129,30 @@ def result_name_states(rows, named_rows, names, expected, *, title_labels=None,
     labels=dict(title_labels or ())
     if len(labels)!=len(title_labels or ()) or any(value not in (0,1,2,3) for value in labels.values()):
         return None
+    if list_name_provider is not None and (not isinstance(list_name_provider,list) or
+            any(not isinstance(entry,dict) or type(entry.get("id")) is not int or
+                not isinstance(entry.get("sources"),dict) or
+                any(not isinstance(value,dict) for value in entry["sources"].values())
+                for entry in list_name_provider)):
+        return None
+    providers={entry["id"]:entry for entry in list_name_provider or ()}
+    if len(providers)!=len(list_name_provider or ()):
+        return None
     label_counts={"exact":0,"different":0,"unavailable":0,"conflict":0}
+    provider_counts={state:0 for state in _NAME_STATES}
+    provider_counts.update(missing=0,invalid=0)
     states = {}
     unresolved = {"provider_unread":0,"unsupported_source":0,"ambiguous_format":0}
     shapes = {}
     for geometry, row in original.items():
         idx=by_geometry[geometry][0]
         evidence = by_id.get(idx, {})
-        if evidence.get("status") != "read":
+        status=evidence.get("status")
+        provider_counts[status if status in _NAME_STATES else "missing" if not evidence else "invalid"]+=1
+        if status != "read":
             state="unknown"
             unresolved["provider_unread"]+=1
-        elif evidence.get("source") not in {"uia_current_name","legacy_iaccessible"}:
+        elif evidence.get("source") not in _NAME_SOURCES:
             state="unknown"
             unresolved["unsupported_source"]+=1
         else:
@@ -140,12 +177,18 @@ def result_name_states(rows, named_rows, names, expected, *, title_labels=None,
             label_counts["conflict"]+=1
         else:
             label_counts["unavailable"]+=1
-        # No readable unknown row is waived for literal matching. The
-        # optional legacy unresolved_composites set remains empty so both
-        # strict send and standalone Open retain unknown/duplicate blockers.
+        # The legacy unresolved-composite waiver remains empty. Only a
+        # separate open-only receipt can cover a genuinely absent Name;
+        # it binds both the row geometry and observed Name state/source.
+        provider=providers.get(idx)
+        if (unread_candidates is not None and state=="unknown" and
+                (list_name_provider is None or provider is not None) and
+                _provider_unread(evidence,row,label,provider)):
+            provider_states=tuple(sorted((key,value.get("status")) for key,value in provider["sources"].items())) if provider is not None else ()
+            unread_candidates.add((geometry,status,evidence.get("source"),provider_states))
         states[geometry]=state
     if any(unresolved.values()):
-        print("KAKAO_RESULT_NAMES_UNRESOLVED",unresolved,shapes,flush=True)
+        print("KAKAO_RESULT_NAMES_UNRESOLVED",unresolved,shapes,provider_counts,flush=True)
     if title_labels is not None:
         print("KAKAO_RESULT_TITLE_LABELS",label_counts,flush=True)
     return states

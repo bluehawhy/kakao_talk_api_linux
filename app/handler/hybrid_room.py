@@ -117,7 +117,7 @@ def _result_hit(row):
 
 
 def _uia_result_choice(data):
-    """One exact title; only a standalone Open receipt may tolerate readable composites."""
+    """One exact title; only a standalone Open receipt may tolerate provider-unread rows."""
     rows=candidate_result_rows(data)
     if len(rows)>12:
         _reject("room_ambiguous")
@@ -131,9 +131,11 @@ def _uia_result_choice(data):
     unknown=[]
     proof=data.get("_query_list_proof")
     # Only the explicit non-ticketed Open route can issue such a receipt.
-    open_only_keys=getattr(proof,"unresolved_composites",())
+    open_only_keys=tuple(entry[0] for entry in getattr(proof,"unread_candidates",())) if getattr(proof,"existing",False) else ()
     for row,key in zip(rows,geometries):
         state=names.get(key,"unknown")
+        if key in open_only_keys and row[10]&1 and row[10]&6!=6:
+            _reject("hybrid_control_unverified")
         if row[10]&65536:
             if state=="different":
                 _reject("hybrid_result_unverified")

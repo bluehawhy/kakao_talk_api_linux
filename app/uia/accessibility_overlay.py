@@ -48,6 +48,8 @@ PUBLIC_LOGIN_NAMES=frozenset({
     "이메일 또는 전화번호","아이디","비밀번호","Kakao Account","Email or phone number","Password",
 })
 NAME_SOURCES=frozenset({"uia_current_name","legacy_iaccessible"})
+LIST_NAME_SOURCES=NAME_SOURCES|frozenset({"uia_name_property","msaa_name"})
+LIST_PROVIDER_STATES=frozenset({"read","empty","unavailable","type_mismatch","rejected","unsafe","conflict"})
 NAME_STATES=frozenset({"read","empty","unavailable","blocked_policy","blocked_scope","owner_unverified"})
 PUBLIC_NAME_ROLES=frozenset({50000,50004,50019,50020,50034,50035})
 LEGACY_LIST_ACTION_BLOCK=re.compile(
@@ -59,9 +61,83 @@ LEGACY_LIST_ACTION_BLOCK=re.compile(
 
 
 def _valid_list_name(name, *, limit=2048):
-    return (type(name) is str and bool(name) and
-            len(name.encode("utf-16-le",errors="surrogatepass"))//2<=limit and
-            all(ch.isprintable() or ch in "\r\n\t\u200d" for ch in name))
+    """Complete ordinary read-only BSTR text, never normalized or truncated.
+
+    UIA Names can contain NBSP, format characters, or even embedded NUL.
+    Preserve valid Unicode scalars exactly; JSON serialization escapes
+    control text and the authenticated viewer renders literal textContent.
+    """
+    if type(name) is not str or not name:
+        return False
+    try:
+        return len(name.encode("utf-16-le"))//2<=limit
+    except UnicodeEncodeError:
+        return False
+
+
+def _valid_action_list_name(name):
+    """Keep the preexisting conservative numbered-action label conditions."""
+    return _valid_list_name(name,limit=128) and all(
+        ch.isprintable() or ch in "\r\n\t\u200d" for ch in name)
+
+
+def _list_provider_receipts(data,rows,list_rows):
+    """Fixed Name provider outcomes for scoped list rows, no text in metadata."""
+    if "list_name_provider" not in data:
+        return {}
+    values=data["list_name_provider"]
+    if not isinstance(values,list) or len(values)>256 or "context_binding" not in data:
+        raise ValueError("invalid list Name provider")
+    by_id={r[0]:r for r in rows}
+    result={}
+    for item in values:
+        if (not isinstance(item,dict) or set(item)!={"id","scope","sources"} or
+                type(item["id"]) is not int or item["id"] in result or
+                type(item["scope"]) is not str or item["scope"] not in {"verified","blocked"} or
+                not isinstance(item["sources"],dict) or set(item["sources"])!=LIST_NAME_SOURCES):
+            raise ValueError("invalid list Name provider")
+        idx=item["id"];row=by_id.get(idx)
+        if row is None or row[5] not in {50007,50029}:
+            raise ValueError("invalid list Name provider")
+        verified=item["scope"]=="verified"
+        if verified and (data.get("name_scope")!="signed_in_main" or idx not in list_rows or
+                         (row[10]&1 and row[10]&6!=6)):
+            raise ValueError("invalid list Name provider scope")
+        for source in item["sources"].values():
+            if (not isinstance(source,dict) or set(source)!={"status","hr","type","length"} or
+                    type(source["status"]) is not str or source["status"] not in LIST_PROVIDER_STATES or
+                    any(type(source[k]) is not int for k in ("hr","type","length")) or
+                    not -(2**31)<=source["hr"]<2**31 or not -1<=source["type"]<=65535 or
+                    not -1<=source["length"]<2**31 or
+                    (not verified and (source["status"]!="unsafe" or source["length"]!=-1)) or
+                    (source["status"]=="unsafe" and source["length"]!=-1) or
+                    (source["status"]=="read" and (not 1<=source["length"]<=2048 or source["hr"]!=0 or source["type"]!=8)) or
+                    (source["status"]=="empty" and (source["length"]!=0 or source["hr"]!=0 or source["type"]!=8))):
+                raise ValueError("invalid list Name provider")
+        result[idx]=item
+    return result
+
+
+def _verify_list_name_projection(entry,receipt):
+    """New source must be same verified structural list row, not a capability."""
+    status=entry["status"];source=entry["source"]
+    if receipt is None:
+        if source not in NAME_SOURCES and source is not None:
+            raise ValueError("invalid scoped list Name source")
+        return
+    if receipt["scope"]!="verified":
+        if status in {"read","empty"} or source is not None:
+            raise ValueError("invalid list Name provider scope")
+        return
+    if status not in {"read","empty"}:
+        return
+    if source not in LIST_NAME_SOURCES or type(entry["name"]) is not str:
+        raise ValueError("invalid scoped list Name source")
+    info=receipt["sources"][source]
+    length=len(entry["name"].encode("utf-16-le",errors="surrogatepass"))//2
+    if (info["status"]!=status or info["length"]!=length or
+            any(value["status"]=="conflict" for value in receipt["sources"].values())):
+        raise ValueError("invalid list Name provider projection")
 
 
 def _raw_name_ids(data,rows,*,room,list_rows=frozenset()):
@@ -115,20 +191,22 @@ def _ordinary_preview_masks(data,origin,crop,key):
 
 
 def _parse_names(entries, ids, eligible, *, login=False, room=False, list_rows=frozenset(),
-                 redact_unknown=False, ordinary=frozenset()):
+                 redact_unknown=False, ordinary=frozenset(), list_provider=None):
     """Reject unexpected text as well as claims outside the reported scope."""
     if not isinstance(entries,list) or len(entries)!=len(ids):
         raise ValueError("invalid UIA Name metadata")
     seen=set()
     total_units=0
+    list_provider=list_provider or {}
     allowed=PUBLIC_LOGIN_NAMES if login else PUBLIC_ROOM_NAMES if room else PUBLIC_MAIN_NAMES
     for e in entries:
         if (not isinstance(e,dict) or set(e)!={"id","status","source","name"} or
                 type(e["id"]) is not int or e["id"] not in ids or e["id"] in seen or
                 type(e["status"]) is not str or e["status"] not in NAME_STATES or
-                (e["source"] is not None and (type(e["source"]) is not str or e["source"] not in NAME_SOURCES))):
+                (e["source"] is not None and (type(e["source"]) is not str or e["source"] not in LIST_NAME_SOURCES))):
             raise ValueError("invalid UIA Name evidence")
         idx,status,source,name=(e[k] for k in ("id","status","source","name"))
+        _verify_list_name_projection(e,list_provider.get(idx))
         if idx not in eligible and (status not in {"blocked_scope","blocked_policy","owner_unverified"} or source):
             if not redact_unknown:
                 raise ValueError("UIA Name outside authorized scope")
@@ -302,7 +380,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         optional.update(("names","name_scope","actionable","context_binding"))
         optional.add("companion_main" if room else "main_win32_identity")
         if not room:
-            optional.add("list_names_read_only")
+            optional.update(("list_names_read_only","list_name_provider"))
             if allow_provider_diagnostics:
                 optional.update(("main_text_reads","main_provider_diagnostics","main_provider_scope",
                                  "raw_name_scope","main_password_meta"))
@@ -432,9 +510,10 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 if rail_slot or header_slot or row_slot:
                     eligible.add(idx)
         ordinary=_raw_name_ids(data,rows,room=False,list_rows=list_rows)
+        list_provider=_list_provider_receipts(data,rows,list_rows)
         _password_preview_scope(data,rows,"main_password_meta")
         _parse_names(data["names"],ids,eligible|ordinary,list_rows=list_rows,
-                     redact_unknown=scope=="signed_in_main",ordinary=ordinary)
+                     redact_unknown=scope=="signed_in_main",ordinary=ordinary,list_provider=list_provider)
         if "raw_name_scope" in data:
             data["raw_name_scope"]=[n["id"] for n in data["names"] if n["id"] in ordinary and n["status"] in {"read","empty"}]
         validate_main_provider(data,rows)
@@ -479,12 +558,12 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
             seen.add(idx)
             _,x,y,w,h,role,*_=by_id[idx]
             name=evidence[idx]
-            if idx in ordinary:
-                continue  # Newly disclosed ordinary Name never grants an action.
+            if idx in ordinary or name["source"] in LIST_NAME_SOURCES-NAME_SOURCES:
+                continue  # Newly disclosed or fallback Name never grants an action.
             if name["status"]=="blocked_policy" and (kind!="search_edit" or name["source"] is not None):
                 continue  # A masked Name never grants a labelled action.
             if kind=="list_item" and (name["status"]!="read" or idx in read_only or
-                    not _valid_list_name(name["name"],limit=128) or
+                    not _valid_action_list_name(name["name"]) or
                     LEGACY_LIST_ACTION_BLOCK.search(name["name"])):
                 # A Name read from the verified window subtree without the
                 # independent point/ownership proof is not an action capability.
@@ -635,6 +714,8 @@ def align_snapshot(data, geometry):
         result["actionable"]=[item for item in result["actionable"] if item["id"] in retained]
     if "list_names_read_only" in result:
         result["list_names_read_only"]=[i for i in result["list_names_read_only"] if i in retained]
+    if "list_name_provider" in result:
+        result["list_name_provider"]=[item for item in result["list_name_provider"] if item["id"] in retained]
     if "title_labels" in result:
         result["title_labels"]=[label for label in result["title_labels"] if label[0] in retained]
     if "name_evidence" in result:
@@ -1039,6 +1120,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 data["window_identity"]={"x11":selected["x11"],"win32":data.pop("main_win32_identity")}
         if provider_diagnostics and "main_provider_diagnostics" in data:
             print("KAKAO_UIA_MAIN_PROVIDER",{"rows":data["main_provider_diagnostics"]},flush=True)
+        if provider_diagnostics and "list_name_provider" in data:
+            print("KAKAO_UIA_LIST_NAME_PROVIDER",{"rows":data["list_name_provider"]},flush=True)
         if focus is not None:
             data["room_edit_diagnostics"]=room_edit_diagnostics(data)
             data.pop("room_edit_meta")

@@ -402,3 +402,37 @@ test("explicit provider scope reads static text with old visibility getter unava
     }
   }
 });
+
+test('comparison holds read scope until completion or logout',async()=>{
+  let resolve;
+  const f=fixture(()=>new Promise(r=>resolve=r));f.session('viewer');
+  const pending=f.el('button').fire('click');
+  assert.equal(vm.runInContext('uiaRoomIdentity.readPending()',f.world),true);
+  resolve(example);await pending;
+  assert.equal(vm.runInContext('uiaRoomIdentity.readPending()',f.world),false);
+  assert.equal(f.el('dialog').open,true);
+  const next=f.el('button').fire('click');f.session('');
+  resolve(example);await next;
+  assert.equal(vm.runInContext('uiaRoomIdentity.readPending()',f.world),false);
+});
+
+test('read-only list names without coordinate ownership show complete provider evidence',async()=>{
+  const name='합성 방, 줄바꿈\n미리보기\u200b, 어제';
+  const unavailable={status:'unavailable',hr:-2147467263,type:-1,length:-1};
+  const read={status:'read',hr:0,type:8,length:name.length};
+  const unsafe={status:'unsafe',hr:-2147467259,type:-1,length:-1};
+  const sources={uia_current_name:unavailable,uia_name_property:read,legacy_iaccessible:unavailable,msaa_name:unavailable};
+  const blocked={uia_current_name:unsafe,uia_name_property:unsafe,legacy_iaccessible:unsafe,msaa_name:unsafe};
+  const data={...example,total:2,rows:[[20,82,114,304,70,50007,0,0,0,0,0],[21,82,184,304,70,50007,0,0,0,0,0]],
+    names:[{id:20,status:'read',source:'uia_name_property',name},{id:21,status:'blocked_policy',source:'uia_current_name',name:null}],
+    list_name_provider:[{id:20,scope:'verified',sources},{id:21,scope:'blocked',sources:blocked}]};
+  const f=fixture(()=>data);f.session('viewer');await f.el('button').fire('click');
+  let cell=f.el('rows').children[0].children[4].textContent;
+  assert.ok(cell.includes(name));assert.match(cell,/목록 Name 공급자 · 읽기 범위 확인/);
+  assert.match(cell,/UIA Name 속성 \(명시\): 읽음 · 0x00000000/);
+  cell=f.el('rows').children[1].children[4].textContent;
+  assert.match(cell,/읽기 범위 차단/);assert.match(cell,/보호된 입력값/);
+  assert.equal(f.el('open').hidden,true);
+  data.list_name_provider=[];await f.el('button').fire('click');
+  assert.ok(!f.el('rows').children[0].children[4].textContent.includes(name));
+});

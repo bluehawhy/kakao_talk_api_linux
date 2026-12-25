@@ -63,7 +63,7 @@ from app.handler.live_search_check import LiveSearchCheck, LiveSearchError
 from app.handler.input_compare import CompareCase, compare_inputs
 from app.handler.hybrid_room import candidate_result_rows
 from app.runtime.settings import InvalidSettings, load_settings, update_desktop
-from app.desktop.desktop_control import DesktopCommandError, DesktopControl, DesktopError, _run, desktop_transaction
+from app.desktop.desktop_control import DesktopCommandError, DesktopControl, DesktopError, DesktopLockTimeout, _run, desktop_transaction
 from app.install.installer_diagnostics import installer_log
 from app.runtime.ocr_policy import automated_uia_only, ocr_disabled, require_legacy_ocr, OcrDisabled
 from app.install.installer_flow import (
@@ -1187,6 +1187,9 @@ def list_accessibility_windows(authorization: str | None = Header(default=None))
         return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except DesktopLockTimeout:
+        return JSONResponse({"state":"busy","windows":[],"complete":False,"active_window_id":None},
+                            headers=NO_STORE)
     except (DesktopError,ValueError,OSError):
         return JSONResponse({"state":"unverified","windows":[],"complete":False,"active_window_id":None},
                             headers=NO_STORE)
@@ -1229,6 +1232,11 @@ def active_accessibility_scope(authorization: str | None = Header(default=None))
         return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
+    except DesktopLockTimeout:
+        # No foreground was observed. Keep the viewer's last comparison and
+        # numbered ticket until a fresh actual identity proves a change.
+        return JSONResponse({"state":"busy","active_window":None,"switch_room_title":None},
+                            headers=NO_STORE)
     except (DesktopError,ValueError,OSError):
         return JSONResponse({"state":"unverified","active_window":None,"switch_room_title":None},
                             headers=NO_STORE)
@@ -1264,7 +1272,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                                         if auto_target is not None and scope=="room" else {}))
             keys=("bounds","total","rows","name_scope","names")
             result={key:data[key] for key in keys}
-            for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only","frame_stable","raw_name_scope"):
+            for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only","frame_stable","raw_name_scope","list_name_provider"):
                 if key in data:
                     result[key]=data[key]
             if scope is not None:
@@ -1340,6 +1348,10 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
               "invalid UIA Name scope":"name_scope","invalid UIA Name metadata":"name_count",
               "invalid UIA Name evidence":"name_schema",
               "invalid ordinary Name scope":"ordinary_name_scope",
+              "invalid list Name provider":"list_name_provider",
+              "invalid list Name provider scope":"list_name_provider_scope",
+              "invalid scoped list Name source":"list_name_source",
+              "invalid list Name provider projection":"list_name_provider_projection",
               "invalid preview password metadata":"preview_password_metadata","UIA Name outside authorized scope":"name_out_of_scope",
               "invalid UIA Name state":"name_state","UIA Name scope unverified":"scope_not_verified",
               "invalid UIA action metadata":"action_metadata","invalid UIA action entry":"action_entry",

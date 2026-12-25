@@ -610,10 +610,12 @@ static bool diagnostic_room_slot(LONG y,LONG w,LONG h,LONG width,LONG height,CON
 
 static bool bounded_ordinary_name(BSTR value) {
     const UINT n=SysStringLen(value);
-    if(!value || !n || n>2048 || n!=wcslen(value)) return false;
+    if(!value || !n || n>2048) return false;
+    // Name is a length-delimited BSTR, not an action string. Ordinary format
+    // marks, spaces and controls (including embedded NUL) are serialized as
+    // literal JSON escapes. Only malformed UTF-16 or excessive length fails.
     for(UINT i=0;i<n;i++) {
         const unsigned ch=value[i];
-        if((ch<32 && ch!=9 && ch!=10 && ch!=13) || (ch>=127 && ch<=159)) return false;
         if(ch>=0xd800 && ch<=0xdbff) {
             if(++i>=n || value[i]<0xdc00 || value[i]>0xdfff) return false;
         } else if(ch>=0xdc00 && ch<=0xdfff) return false;
@@ -621,9 +623,16 @@ static bool bounded_ordinary_name(BSTR value) {
     return true;
 }
 
-// Keep the existing action-label length/filter independent from broad read.
+// The old action-label restriction remains exact: no NUL, C0/C1 controls
+// apart from tab/newline/CR, no malformed UTF-16 or overlength.
 static bool diagnostic_list_name(BSTR value) {
-    return value && SysStringLen(value)<=128 && bounded_ordinary_name(value);
+    if(!value || SysStringLen(value)>128 || !bounded_ordinary_name(value) ||
+       SysStringLen(value)!=wcslen(value)) return false;
+    for(UINT i=0;i<SysStringLen(value);++i) {
+        unsigned ch=value[i];
+        if((ch<32 && ch!=9 && ch!=10 && ch!=13) || (ch>=127 && ch<=159)) return false;
+    }
+    return true;
 }
 
 static bool public_login_field_name(BSTR value) {
@@ -2357,6 +2366,164 @@ struct ProviderScope {
     int offscreen=-1,password=-1,offscreen_getter=-1,password_getter=-1;
     HRESULT offscreen_hr=E_NOTIMPL,password_hr=E_NOTIMPL;
 };
+// List Name providers are read independently. The source metadata contains
+// no text; only the final coherent Name can be returned to the authorized
+// caller. A fallback-only source never authorizes a mouse/keyboard action.
+// List Name diagnostics deliberately do not reuse bubble-body content
+// filters. Preserve the full provider BSTR and compare its explicit length.
+static void provider_name_bstr(BubbleProvider &p,HRESULT hr,BSTR raw) {
+    p=BubbleProvider{}; p.hr=hr;
+    if(hr!=S_OK || !raw) {SysFreeString(raw); return;}
+    p.type=VT_BSTR; p.length=static_cast<int>(SysStringLen(raw));
+    if(p.length==0 || bounded_ordinary_name(raw)) {
+        p.status=p.length?"read":"empty";
+        p.data.reset(raw);
+    } else {
+        // Rejected + length distinguishes an oversized Name (>2048) from
+        // malformed bounded UTF-16; no content or length-truncated string.
+        p.status="rejected"; SysFreeString(raw);
+    }
+}
+static void provider_name_property(BubbleProvider &p,IUIAutomationElement *e) {
+    VARIANT v; VariantInit(&v);
+    const HRESULT hr=e->GetCurrentPropertyValueEx(UIA_NamePropertyId,TRUE,&v);
+    if(hr==S_OK && V_VT(&v)==VT_BSTR && V_BSTR(&v))
+        provider_name_bstr(p,hr,SysAllocStringLen(V_BSTR(&v),SysStringLen(V_BSTR(&v))));
+    else {
+        p.hr=hr; p.type=V_VT(&v);
+        if(hr==S_OK && V_VT(&v)!=VT_UNKNOWN && V_VT(&v)!=VT_EMPTY && V_VT(&v)!=VT_NULL)
+            p.status="type_mismatch";
+    }
+    VariantClear(&v);
+}
+static bool identical_name_bstr(BSTR a,BSTR b) {
+    return a && b && SysStringLen(a)==SysStringLen(b) &&
+        wmemcmp(a,b,SysStringLen(a))==0;
+}
+
+static constexpr const char *list_name_provider_keys[]={
+    "uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"
+};
+struct ListNameProviderReceipt {
+    int id=0;
+    bool verified=false;
+    std::array<BubbleProvider,4> sources{};
+    void block() {
+        verified=false;
+        for(auto &source:sources) {
+            source=BubbleProvider{};
+            source.status="unsafe";
+        }
+    }
+};
+static void read_list_msaa_name(const Client &c,IUIAutomationLegacyIAccessiblePattern *legacy,
+                                const RECT &rect,BubbleProvider &out) {
+    if(!legacy) return;
+    out.status="unsafe";
+    IAccessible *raw=nullptr;
+    const HRESULT access_hr=legacy->GetIAccessible(&raw);
+    Ptr<IAccessible> acc(raw);
+    out.hr=access_hr;
+    int child_id=-1;
+    HWND owner_window=nullptr;
+    if(access_hr!=S_OK || !acc || legacy->get_CurrentChildId(&child_id)!=S_OK || child_id<0 ||
+       WindowFromAccessibleObject(acc.get(),&owner_window)!=S_OK || !room_owns_hwnd(c,owner_window)) return;
+    VARIANT child,role,state; VariantInit(&child); VariantInit(&role); VariantInit(&state);
+    V_VT(&child)=VT_I4; V_I4(&child)=child_id;
+    const auto prove=[&] {
+        LONG x=0,y=0,w=0,h=0;
+        VariantClear(&role); VariantClear(&state);
+        return c.guard() && WindowFromAccessibleObject(acc.get(),&owner_window)==S_OK &&
+            room_owns_hwnd(c,owner_window) &&
+            acc->get_accRole(child,&role)==S_OK && V_VT(&role)==VT_I4 &&
+            (V_I4(&role)==ROLE_SYSTEM_LISTITEM || V_I4(&role)==ROLE_SYSTEM_ROW) &&
+            acc->get_accState(child,&state)==S_OK && V_VT(&state)==VT_I4 &&
+            !(V_I4(&state)&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN)) &&
+            acc->accLocation(&x,&y,&w,&h,child)==S_OK &&
+            x==rect.left && y==rect.top && w==rect.right-rect.left && h==rect.bottom-rect.top;
+    };
+    if(prove()) {
+        BSTR text=nullptr;
+        const HRESULT hr=acc->get_accName(child,&text);
+        if(prove()) provider_name_bstr(out,hr,text);
+        else SysFreeString(text);
+    }
+    VariantClear(&child); VariantClear(&role); VariantClear(&state);
+}
+
+static DiagnosticName read_scoped_list_name(const Client &c,IUIAutomationElement *e,const RECT &r,
+                                           ListNameProviderReceipt &receipt,bool &old_action_label) {
+    receipt.verified=true;
+    auto &p=receipt.sources;
+    old_action_label=false;
+    BSTR raw=nullptr;
+    HRESULT hr=e->get_CurrentName(&raw);
+    provider_name_bstr(p[0],hr,raw);
+    provider_name_property(p[1],e);
+    // CurrentName can manufacture a default empty value. Count it as a
+    // meaningful provider empty only if the explicit property agrees.
+    if(p[0].length==0 && std::strcmp(p[1].status,"empty")) {
+        p[0].data.reset(); p[0].length=-1; p[0].status="unavailable";
+    }
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    if(legacy) {
+        DWORD state=0;
+        const HRESULT status=legacy->get_CurrentState(&state);
+        if(status==S_OK && !(state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN))) {
+            raw=nullptr; hr=legacy->get_CurrentName(&raw);
+            provider_name_bstr(p[2],hr,raw);
+            read_list_msaa_name(c,legacy.get(),r,p[3]);
+        } else if(status!=S_OK) {
+            // A missing legacy state cannot prove protection; unlike the
+            // CurrentName/explicit UIA path, do not retrieve legacy content.
+            p[2].status=p[3].status="unsafe";p[2].hr=p[3].hr=status;
+        } else {
+            receipt.block();
+            return {"blocked_scope",nullptr,{}};
+        }
+    }
+    if(!c.guard()) {receipt.block();return {"blocked_scope",nullptr,{}};}
+    BubbleProvider *first=nullptr;
+    bool conflict=false;
+    for(auto &item:p) {
+        if(!std::strcmp(item.status,"rejected") && item.length>0) conflict=true;
+        if(std::strcmp(item.status,"read") || !item.data) continue;
+        if(!first) first=&item;
+        else if(!identical_name_bstr(item.data.get(),first->data.get())) conflict=true;
+    }
+    if(conflict) {
+        for(auto &item:p) if(!std::strcmp(item.status,"read")) item.status="conflict";
+        return {"blocked_policy",nullptr,{}};
+    }
+    // Retain former source preference IF independently corroborated by the
+    // old source. Explicit Name / native MSAA are new read-only fallback.
+    for(size_t index:{size_t(0),size_t(2),size_t(1),size_t(3)}) {
+        auto &item=p[index];
+        if(std::strcmp(item.status,"read") || !item.data) continue;
+        old_action_label=(index==0 || index==2) && diagnostic_list_name(item.data.get());
+        return {"read",list_name_provider_keys[index],String(SysAllocStringLen(item.data.get(),SysStringLen(item.data.get())))};
+    }
+    for(size_t index:{size_t(0),size_t(2),size_t(1),size_t(3)}) {
+        if(!std::strcmp(p[index].status,"empty")) return {"empty",list_name_provider_keys[index],{}};
+    }
+    return {"unavailable",nullptr,{}};
+}
+
+static void write_list_name_provider(const std::vector<ListNameProviderReceipt> &receipts) {
+    std::printf(",\"list_name_provider\":[");
+    bool comma=false;
+    for(const auto &receipt:receipts) {
+        std::printf("%s{\"id\":%d,\"scope\":\"%s\",\"sources\":{",
+                    comma?",":"",receipt.id,receipt.verified?"verified":"blocked");
+        for(size_t i=0;i<receipt.sources.size();++i) {
+            const auto &v=receipt.sources[i];
+            std::printf("%s\"%s\":{\"status\":\"%s\",\"hr\":%ld,\"type\":%d,\"length\":%d}",
+                i?",":"",list_name_provider_keys[i],v.status,static_cast<long>(v.hr),v.type,v.length);
+        }
+        std::printf("}}");comma=true;
+    }
+    std::putchar(']');
+}
 static bool diagnostic_history_member(const Client &c,IUIAutomationElement *e,const RECT &r,LONG boundary,bool &edit,bool main=false,ProviderScope *scope=nullptr) {
     CONTROLTYPEID role=0; RECT now{};
     ProviderScope result;
@@ -2831,6 +2998,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         if(matched) name_lists.push_back(list);
     }
     std::vector<int> names_read_only,raw_name_scope;
+    std::vector<ListNameProviderReceipt> list_name_receipts;
     std::vector<std::array<int,4>> password_meta;
     size_t raw_name_units=0;
     std::vector<std::pair<int,int>> title_labels;
@@ -3111,6 +3279,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 const bool list_row=diagnostic_list_row(c,r,type,lists);
                 const bool list_type=type==UIA_ListItemControlTypeId || type==UIA_DataItemControlTypeId;
                 if(list_type) {
+                    ListNameProviderReceipt receipt; receipt.id=i+1; receipt.block();
                     // Read from the actual root-descendant node, not an
                     // element fetched at its screen coordinates. List geometry
                     // only bounds the display scope; it never approves a click.
@@ -3123,26 +3292,29 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                                 title_labels.emplace_back(i+1,scoped_title_label(c,e.get(),r,title_condition.get(),requested_title));
                             else title_labels_overflow=true;
                         }
-                        name=diagnostic_name(e.get(),bounded_ordinary_name,2048);
+                        bool old_action_label=false;
+                        receipt=ListNameProviderReceipt{}; receipt.id=i+1;
+                        name=read_scoped_list_name(c,e.get(),r,receipt,old_action_label);
                         // Recheck the same node's role, rect and window after
                         // provider calls. No Name leaves an inconsistent frame.
                         RECT current{}; CONTROLTYPEID current_type=0;
                         if(FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&r) ||
                            FAILED(e->get_CurrentControlType(&current_type)) || current_type!=type ||
                            !ordinary_name_member(c,e.get(),r,type,true)) {
-                            name={"blocked_scope",nullptr,{}};
+                            name={"blocked_scope",nullptr,{}}; receipt.block();
                             if(!title_labels.empty() && title_labels.back().first==i+1)
                                 title_labels.back().second=0;
                         } else {
                             // Action eligibility is INDEPENDENT and retains
                             // every original exact hit, owner and list guard.
-                            if(action_signed_in && list_row && name.text && exact_diagnostic_hit(c,e.get(),r))
+                            if(action_signed_in && list_row && old_action_label && name.text && exact_diagnostic_hit(c,e.get(),r))
                                 action=diagnostic_target(c,e.get(),r,type,true,name.text.get());
                             if(action==NoTarget) names_read_only.push_back(i+1);
                         }
                         if(name.text) ++readable_rows;
                         else ++blocked_rows;
                     } else { name.state="blocked_scope"; ++blocked_rows; }
+                    list_name_receipts.push_back(std::move(receipt));
                 } else if(diagnostic_public_slot(x,y,w,h,width,type) ||
                           (type==UIA_EditControlTypeId && y>=58 && y<=125)) {
                     if(explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=1 &&
@@ -3319,6 +3491,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             for(size_t i=0;i<names_read_only.size();++i)
                 std::printf("%s%d",i?",":"",names_read_only[i]);
             std::putchar(']');
+            write_list_name_provider(list_name_receipts);
         }
         std::printf(",\"actionable\":[");
         bool comma=false;

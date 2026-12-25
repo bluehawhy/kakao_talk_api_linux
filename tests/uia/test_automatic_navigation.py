@@ -403,6 +403,45 @@ class AutomaticNavigationTests(unittest.TestCase):
             self.assertEqual(target,_uia_result_choice(self.active.verify_query(
                 room,name,recover=False,list_proof=selected["_query_list_proof"])))
 
+    def test_open_only_exact_with_genuinely_unread_second_result_revalidates(self):
+        from app.handler.hybrid_room import _uia_result_choice
+        name="합성 친구"
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        target=[20,82,114,304,70,50007,0,1,0,0,0]
+        other=[21,82,184,304,70,50007,0,1,0,0,0]
+        frame={"bounds":list(self.geo),"rows":[edit,target,other]}
+        named={**frame,"_native_view":"chats","names":[
+            {"id":20,"status":"read","source":"uia_name_property","name":f"{name}, 미리보기, 어제"},
+            {"id":21,"status":"unavailable","source":None,"name":None}]}
+        unread=set()
+        entries=_filtered_list_observation(named,name,unread_candidates=unread)
+        self.assertEqual(("exact","unknown"),tuple(s for _,s in entries))
+        self.assertEqual(len(unread),1)
+        frame["_provider_unread_candidates"]=tuple(sorted(unread))
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        before=(self.geo,tuple(((82,114+70*i,304,70,50007),"different" if i<7 else "unknown") for i in range(9)))
+        with patch.object(self.active,"_named_search",return_value=(frame,edit,entries)):
+            self.assertIsNone(self.active.existing_result(name))
+            self.assertFalse(_fresh_filtered_list(before[1],entries))
+            selected=self.active.verify_query(room,name,recover=False,before=before,allow_existing_result=True,open_only=True)
+            proof=selected["_query_list_proof"]
+            self.assertTrue(proof.existing)
+            self.assertEqual(proof.unread_candidates,tuple(sorted(unread)))
+            self.assertEqual(target,_uia_result_choice(selected))
+            self.assertEqual(target,_uia_result_choice(self.active.verify_query(room,name,recover=False,list_proof=proof)))
+            room._native_direct_search.assert_not_called()
+        # Same list geometry but changed provider state does not keep the receipt.
+        changed={**frame,"_provider_unread_candidates":((tuple(other[1:6]),"empty","uia_current_name",()),)}
+        with patch.object(self.active,"_named_search",return_value=(changed,edit,entries)):
+            with self.assertRaisesRegex(DesktopError,"search_query_changed"):
+                self.active.verify_query(room,name,recover=False,list_proof=proof)
+        # The originally unread row later revealing the same exact title blocks.
+        duplicate=((tuple(target[1:6]),"exact"),(tuple(other[1:6]),"exact"))
+        with patch.object(self.active,"_named_search",return_value=(frame,edit,duplicate)):
+            with self.assertRaisesRegex(DesktopError,"search_query_changed"):
+                self.active.verify_query(room,name,recover=False,list_proof=proof)
+
     def test_fresh_filter_is_not_an_ack_and_cannot_be_manufactured_by_resize(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
         target=[20,82,114,304,70,50007,0,1,0,0,0]

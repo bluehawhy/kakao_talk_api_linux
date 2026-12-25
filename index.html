@@ -1801,6 +1801,15 @@
     // Share one allowlist between on-screen identity diagnostics and copied JSON.
     // Handles are evidence ONLY and cannot generate or be passed as action tickets.
     const uiaRoomIdentity=(()=>{
+      const readField=()=>document.getElementById("uia-diagnostic-scope");
+      const readEpoch=()=>readField()._uiaReadEpoch||0;
+      const readPending=()=>Boolean(readField()._uiaPendingReads?.size);
+      const beginRead=()=>{
+        const field=readField();field._uiaReadEpoch=readEpoch()+1;
+        const pending=field._uiaPendingReads??=new Set(),ticket={};pending.add(ticket);
+        return ()=>pending.delete(ticket);
+      };
+      const clearReads=()=>{const field=readField();field._uiaReadEpoch=readEpoch()+1;field._uiaPendingReads=new Set();};
       const enums=(value,allowed,fallback)=>allowed.includes(value)?value:fallback;
       const integer=value=>Number.isSafeInteger(value)?value:null;
       const identifier=value=>Number.isSafeInteger(value)&&value>0?value:null;
@@ -2071,6 +2080,44 @@
         }
         return result;
       };
+      const listNamePaths={uia_current_name:"UIA CurrentName",uia_name_property:"UIA Name 속성 (명시)",
+        legacy_iaccessible:"Legacy Name",msaa_name:"MSAA Name"};
+      const listNameProviders=data=>{
+        if(!mainReadAllowed(data)||!Array.isArray(data.list_name_provider))return [];
+        const result=[];
+        for(const d of data.list_name_provider){
+          if(!d||!Number.isInteger(d.id)||data.list_name_provider.filter(x=>x?.id===d.id).length!==1||
+             !["verified","blocked"].includes(d.scope)||!d.sources)continue;
+          const row=data.rows.find(r=>r[0]===d.id&&[50007,50029].includes(r[5]));
+          if(!row||d.scope==="verified"&&(row[10]&1)&&(row[10]&6)!==6)continue;
+          const sources={};
+          for(const key of Object.keys(listNamePaths)){
+            const v=d.sources[key];
+            if(!v||!Object.hasOwn(providerStates,v.status)||!Number.isInteger(v.hr)||v.hr< -2147483648||v.hr>2147483647||
+               !Number.isInteger(v.type)||v.type< -1||v.type>65535||!Number.isInteger(v.length)||v.length< -1||v.length>2147483647||
+               (v.status==="read"&&(v.hr!==0||v.type!==8||v.length<1||v.length>2048))||
+               (v.status==="empty"&&(v.hr!==0||v.type!==8||v.length!==0))||
+               (v.status==="unsafe"&&v.length!==-1)||(d.scope==="blocked"&&v.status!=="unsafe"))continue;
+            sources[key]={status:v.status,hr:v.hr,type:v.type,length:v.length};
+          }
+          if(Object.keys(sources).length===Object.keys(listNamePaths).length)result.push({id:d.id,scope:d.scope,sources});
+        }
+        return result;
+      };
+      const namesForDisplay=data=>{
+        const providers=new Map(listNameProviders(data).map(d=>[d.id,d]));
+        return (Array.isArray(data.names)?data.names:[]).map(({id,status,source,name})=>{
+          if(["uia_name_property","msaa_name"].includes(source)){
+            const receipt=providers.get(id),v=receipt?.sources?.[source];
+            if(receipt?.scope!=="verified"||!v||v.status!==status||typeof name!=="string"||v.length!==name.length||
+               Object.values(receipt.sources).some(x=>x.status==="conflict"))return {id,status:"blocked_scope",source:null,name:null};
+          }
+          return {id,status,source,name};
+        });
+      };
+      const listNameProviderText=d=>d?("목록 Name 공급자 · "+(d.scope==="verified"?"읽기 범위 확인":"읽기 범위 차단")+"\n"+
+        Object.entries(d.sources).map(([key,value])=>listNamePaths[key]+": "+providerStates[value.status]+" · 0x"+
+          (value.hr>>>0).toString(16).toUpperCase().padStart(8,"0")+(value.length>=0?" · 길이 "+value.length:"" )).join("\n")):"";
       const providerText=d=>d?"공급자별 읽기 진단 (읽기 전용)\n"+Object.entries(d.sources).map(([key,value])=>{
         const hr="0x"+(value.hr>>>0).toString(16).toUpperCase().padStart(8,"0");
         let state=providerStates[value.status];
@@ -2081,7 +2128,7 @@
         return providerPaths[key]+": "+state+" · "+hr+
           (value.type>=0?" · 형식 "+value.type:"")+(value.length>=0?" · 길이 "+value.length:"");
       }).join("\n"):"";
-      return {decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow};
+      return {decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,listNameProviders,listNameProviderText,namesForDisplay,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow,beginRead,readPending,readEpoch,clearReads};
     })();
   </script>
   <script>
@@ -2119,6 +2166,7 @@
         if (loginFields) loginFields.disabled = true;
         if (chat) chat.disabled = true;
         dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : (scoped?uiaRoomIdentity.label(scope)+" · ":"")+"현재 UIA 트리를 읽는 중…";
+        const releaseRead=uiaRoomIdentity.beginRead();
         try {
           const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
             chatOnly ? await api("/v1/desktop/chat-send/uia-tree") :
@@ -2207,7 +2255,8 @@
           }
           if(!searchQuery && !normalOnly && Array.isArray(data.names) && ["signed_in_main","main_unverified","verified_chat_room"].includes(data.name_scope)) {
             raw.name_scope=data.name_scope;
-            raw.names=data.names.map(({id,status,source,name})=>({id,status,source,name}));
+            raw.names=uiaRoomIdentity.namesForDisplay(data);
+            if(Array.isArray(data.list_name_provider))raw.list_name_provider=uiaRoomIdentity.listNameProviders(data);
             if(Array.isArray(data.list_names_read_only))
               raw.list_names_read_only=data.list_names_read_only.filter(id=>Number.isInteger(id)&&data.rows.some(r=>r[0]===id&&[50007,50029].includes(r[5])));
           }
@@ -2235,6 +2284,7 @@
             state.textContent = (scoped?uiaRoomIdentity.label(scope)+" · ":"")+(Object.hasOwn(uiaRoomIdentity.scopeErrors,code)?uiaRoomIdentity.scopeErrors[code]+" ":"UIA 트리를 읽지 못했습니다: ") + code;
           }
         } finally {
+          releaseRead();
           if (run === generation) {
             busy = false; normal.disabled = button.disabled = !token||!["main","room"].includes(uiaRoomIdentity.selected()); search.disabled = !token;
             if (loginFields) loginFields.disabled = !token;
@@ -2278,7 +2328,7 @@
       };
       const types={50000:"버튼",50001:"달력",50002:"체크박스",50003:"콤보",50004:"입력",50005:"링크",50006:"이미지",50007:"목록 항목",50008:"목록",50009:"메뉴",50011:"메뉴 항목",50018:"탭",50019:"탭 항목",50020:"텍스트",50021:"도구 모음",50025:"사용자 정의",50026:"그룹",50029:"데이터 항목",50030:"문서",50032:"창",50033:"패널",50034:"헤더",50035:"헤더 항목"};
       const labels=["없음","채팅","검색","기타","본인 방 이름 일치","이름 시각 대조 필요"];
-      const nameSources={uia_current_name:"UIA CurrentName",legacy_iaccessible:"LegacyIAccessible (MSAA)"};
+      const nameSources={uia_current_name:"UIA CurrentName",uia_name_property:"UIA Name 속성 (명시)",legacy_iaccessible:"LegacyIAccessible (MSAA)",msaa_name:"MSAA Name"};
       const nameStatus={empty:"읽음 · 빈 이름",unavailable:"읽기 미확인 / 공급자 미지원",not_read:"읽지 않음",blocked_policy:"원문 미제공 · 보호된 요소 또는 지원하지 않는 형식",
         blocked_scope:"읽기 제한 · 현재 조회 범위 밖",owner_unverified:"읽기 제한 · 요소 위치·소유권 미확인"};
       const nameText=entry=>{
@@ -2386,7 +2436,7 @@
           const actionState=snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
             snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
           const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
-          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
+          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")+(snapshot.listNameProviders?.has(id)?"\n\n"+uiaRoomIdentity.listNameProviderText(snapshot.listNameProviders.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
             (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")+
             (snapshot.providerScope?.has(id)?"\n읽기 범위 확인 · 화면 내 · 비밀번호 아님"+(snapshot.providerScope.get(id).offscreen_getter===-1?" · 기존 표시 getter 미지원":visible===0?" · 별도 속성·getter 확인 (기존 표시값 미확인)":"")+(snapshot.providerScope.get(id).password_getter===-1?" · 기존 비밀번호 getter 미지원":""):"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
@@ -2458,6 +2508,7 @@
         busy=true; button.disabled=mode.disabled=previewButton.disabled=true;
         status.textContent=ocrNotice.textContent=uiaRoomIdentity.label(scope)+" · 접근성 정보를 실제 화면과 비교하고 있습니다…";
         summary.textContent=ocrNotice.textContent;
+        const releaseRead=uiaRoomIdentity.beginRead();
         try {
           const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true&scope=auto",{method:"POST"}):
             await api("/v1/desktop/screenshot?accessibility_overlay=true");
@@ -2499,7 +2550,8 @@
               "검사 중 대화창의 화면 내용이 변해 스크린샷을 표시하지 않았어요. 같은 대화창에서 조회한 검증된 읽기 전용 정보와 좌표를 표시합니다.":
               "현재 대화창은 스크린샷 없이 조회된 좌표와 읽기 전용 정보를 제공합니다.")+" 화면이 안정되면 비교 버튼으로 다시 조회할 수 있어요.";
           }
-          const names=new Map(withNames && Array.isArray(data.names)?data.names.map(n=>[n.id,n]):[]);
+          const names=new Map(withNames?uiaRoomIdentity.namesForDisplay(data).map(n=>[n.id,n]):[]);
+          const listNameProviders=new Map(withNames?uiaRoomIdentity.listNameProviders(data).map(n=>[n.id,n]):[]);
           const bubbleReads=new Map(roomScope?uiaRoomIdentity.bubbleReads(data).map(d=>[d.id,d]):[]);
           const textReads=new Map(withNames?uiaRoomIdentity.textReads(data).map(d=>[d.id,d]):[]);
           const providerDiagnostics=new Map(withNames?uiaRoomIdentity.providerDiagnostics(data).map(d=>[d.id,d]):[]);
@@ -2518,7 +2570,7 @@
           const actionable=new Set(withNames&&data.frame_stable!==false&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
             /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
             data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
-          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,providerScope,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
+          snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,providerScope,listNameProviders,editDiagnostics,hits,coordinates,actionable,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
           navOnly=legacy;
           // Read-only capture does not combine mismatched frames or enable
           // any legacy verification action, even if that response has tickets.
@@ -2549,7 +2601,7 @@
             previewNote.textContent="현재 화면을 캡처하지 못해 이전 조회의 위치도를 그대로 표시합니다. "+(reasons[error.code]||"화면이 안정되면 다시 시도하세요.");
           } else summary.textContent=ocrNotice.textContent;
           if(/expired|session/i.test(error.code||error.message)) expireSession();
-        } finally {if(id===seq){busy=false;button.disabled=mode.disabled=previewButton.disabled=!token||!["main","room"].includes(uiaRoomIdentity.selected());}}
+        } finally {releaseRead();if(id===seq){busy=false;button.disabled=mode.disabled=previewButton.disabled=!token||!["main","room"].includes(uiaRoomIdentity.selected());}}
       };
       button.addEventListener("click",()=>loadOverlay("names"));
       previewButton.addEventListener("click",()=>{if(snapshot?.nameScope!=="verified_chat_room")return loadOverlay("capture");});
@@ -2599,25 +2651,38 @@
       const schedule=()=>{clearTimeout(timer);if(connected()&&!activating)timer=setTimeout(poll,3000);};
       const poll=async()=>{
         if(!connected()||activating||flight)return;
-        flight=true;const id=generation,session=token;
+        if(uiaRoomIdentity.readPending()){schedule();return;}
+        flight=true;const id=generation,session=token,epoch=uiaRoomIdentity.readEpoch();
+        const current=()=>id===generation&&session===token&&connected()&&epoch===uiaRoomIdentity.readEpoch();
+        const deferBusy=()=>{
+          // A busy lock means no foreground observation was made. Keep the
+          // last verified scope, but do not authorize stale numbered actions.
+          uiaRoomIdentity.drawContext();field.textContent+=" · 다른 작업 중, 다시 확인 예정";
+          uiaNumberActions.invalidate?.();combo.disabled=true;
+        };
         try{
           const result=await api("/v1/desktop/chat-send/accessibility/active");
-          if(id!==generation||session!==token||!connected())return;
+          // A poll started before a fresh comparison cannot invalidate or
+          // replace that comparison with an earlier/null observation.
+          if(!current())return;
+          if(result?.state==="busy"){deferBusy();return;}
           const actual=uiaRoomIdentity.activeWindow(result), prior=field._uiaActiveWindow;
           display(actual);
           if(!same(prior||null,actual||null)||Date.now()-lastInventory>=12000||!lastInventory){
             try{
               const inventory=await api("/v1/desktop/chat-send/accessibility/windows");
-              if(id!==generation||session!==token||!connected())return;
+              if(!current())return;
+              if(inventory?.state==="busy"){combo.disabled=true;lastInventory=0;return;}
               renderInventory(inventory.windows);lastInventory=Date.now();
             }catch(error){
-              if(id!==generation||session!==token||!connected())return;
+              if(!current())return;
               renderInventory([]);lastInventory=Date.now();
               if(/expired|session/i.test(error.code||error.message))expireSession();
             }
-          }
+          } else combo.disabled=!connected()||activating||!windows.size;
         }catch(error){
-          if(id!==generation||session!==token||!connected())return;
+          if(!current())return;
+          if(error.code==="desktop_busy"){deferBusy();return;}
           display(null);renderInventory([]);
           if(/expired|session/i.test(error.code||error.message))expireSession();
         }finally{flight=false;schedule();}
@@ -2625,14 +2690,14 @@
       const update=()=>{if(!connected()){clear();notice.textContent="";}else if(timer===null)void poll();};
       panel.addEventListener("toggle",update);
       window.addEventListener("kakao-viewer-state-changed",update);
-      window.addEventListener("kakao-chat-session",()=>{clear();notice.textContent="";});
+      window.addEventListener("kakao-chat-session",()=>{uiaRoomIdentity.clearReads();clear();notice.textContent="";});
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,()=>{clear();notice.textContent="";update();});
       window.addEventListener("pagehide",()=>{clear();notice.textContent="";});
       combo.addEventListener("change",async()=>{
         const id=combo.value;
-        if(!connected()||activating||!windows.has(id)||uiaNumberActions.isBusy()){
+        if(!connected()||activating||!windows.has(id)||uiaNumberActions.isBusy()||uiaRoomIdentity.readPending()){
           combo.value="";
-          if(connected())notice.textContent=uiaNumberActions.isBusy()?"현재 동작이 진행 중이에요. 완료 후 창을 다시 선택하세요.":"창 목록을 다시 확인한 뒤 선택하세요.";
+          if(connected())notice.textContent=uiaNumberActions.isBusy()||uiaRoomIdentity.readPending()?"현재 검사 또는 동작이 진행 중이에요. 완료 후 창을 다시 선택하세요.":"창 목록을 다시 확인한 뒤 선택하세요.";
           return;
         }
         const session=token;activating=true;clear();field._uiaSwitchPending=true;combo.disabled=true;

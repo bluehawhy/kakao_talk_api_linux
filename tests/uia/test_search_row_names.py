@@ -41,6 +41,13 @@ class SearchRowNameTests(unittest.TestCase):
         self.assertEqual(classify_name("합성(친구)🩷, 내용, 어제",name),"different")
         self.assertEqual(classify_name("합성(친구)🩷, 내용, 어제",name+"🩷"),"exact")
 
+    def test_preview_scalar_controls_do_not_poison_exact_first_title(self):
+        suffix="미리보기\u00a0\u200b\u0000, 어제"
+        self.assertEqual(classify_name("합성, "+suffix,"합성"),"exact")
+        self.assertEqual(classify_name("다른방, 합성, "+suffix,"합성"),"different")
+        self.assertEqual(classify_name("합성\u0000, "+suffix,"합성"),"unknown")
+        self.assertEqual(classify_name("합성\u200b, "+suffix,"합성"),"unknown")
+
     def test_long_preview_and_complete_native_utf16_limit(self):
         name="합성"
         self.assertEqual(classify_name(name+", "+"내용"*500+", 어제",name),"exact")
@@ -156,3 +163,37 @@ class SearchRowNameTests(unittest.TestCase):
                         expected,title_labels=[[20,label]],unresolved_composites=unknown)
             self.assertEqual(states[key],state)
             self.assertEqual(unknown,set())
+
+    def test_provider_unread_receipt_requires_scoped_explicit_absence(self):
+        row=[20,82,114,304,70,50007,0,1,0,0,0]
+        key=tuple(row[1:6])
+        sources={k:{"status":"unavailable"} for k in ("uia_current_name","uia_name_property","legacy_iaccessible","msaa_name")}
+        scoped=[{"id":20,"scope":"verified","sources":sources}]
+        cases=[("unavailable",None,None,0,0,None,True),
+               ("empty","uia_name_property","",0,0,scoped,True),
+               ("unavailable",None,None,0,0,scoped,True),
+               ("blocked_scope",None,None,0,0,None,False),
+               ("blocked_policy",None,None,0,0,None,False),
+               ("owner_unverified",None,None,0,0,None,False),
+               ("unavailable",None,None,3,0,scoped,False),
+               ("unavailable",None,None,0,1,scoped,False),
+               ("unavailable",None,None,0,65536,scoped,False),
+               ("empty","unrecognized","",0,0,None,False),
+               ("unavailable",None,None,0,0,[{**scoped[0],"scope":"blocked"}],False),
+               ("unavailable",None,None,0,0,[{**scoped[0],"sources":{**sources,"msaa_name":{"status":"conflict"}}}],False),
+               ("read","uia_current_name","합성 3",0,0,scoped,False)]
+        for status,source,name,label,flags,metadata,accepted in cases:
+            row[10]=flags
+            receipt=set()
+            states=result_name_states([row],[row],[{"id":20,"status":status,"source":source,"name":name}],"합성",
+                title_labels=[[20,label]],unread_candidates=receipt,list_name_provider=metadata)
+            self.assertEqual(states[key],"unknown")
+            self.assertEqual(bool(receipt),accepted,(status,label,flags,metadata))
+        receipt=set();result_name_states([row],[row],[],"합성",unread_candidates=receipt)
+        self.assertFalse(receipt)  # Missing metadata row is not proof of absence.
+
+    def test_explicit_property_and_msaa_name_are_exact_sources(self):
+        row=[20,82,114,304,70,50007,0,1,0,0,0]
+        for source in ("uia_name_property","msaa_name"):
+            states=result_name_states([row],[row],[{"id":20,"status":"read","source":source,"name":"합성, 내용, 어제"}],"합성")
+            self.assertEqual(states[tuple(row[1:6])],"exact")

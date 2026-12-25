@@ -57,9 +57,9 @@ class FilteredListProof:
     edit: tuple
     entries: tuple
     existing: bool=False
-    # Explicit Open only. These remaining composite Names were readable
-    # but not parseable as full titles. Never use this as search/send proof.
-    unresolved_composites: tuple=()
+    # Explicit Open only: actual unavailable/empty scoped Name evidence.
+    # Never use this as verified search or send proof.
+    unread_candidates: tuple=()
 
 
 def search_text_for_room(name):
@@ -86,7 +86,7 @@ def _without_literal_result_flags(data,name,search_text):
     return {**data,"rows":rows}
 
 
-def _filtered_list_observation(named,name,*,unresolved_composites=None):
+def _filtered_list_observation(named,name,*,unresolved_composites=None,unread_candidates=None):
     """Classify raw Names from one exact-root list capture, not two trees."""
     from app.handler.hybrid_room import candidate_result_rows
     from app.uia.search_row_names import result_name_states
@@ -94,7 +94,8 @@ def _filtered_list_observation(named,name,*,unresolved_composites=None):
         raise DesktopError("search_client_changed")
     rows=sorted(candidate_result_rows(named),key=lambda r:(r[2],r[1]))
     states=result_name_states(rows,rows,named["names"],name,title_labels=named.get("title_labels"),
-                              unresolved_composites=unresolved_composites)
+                              unresolved_composites=unresolved_composites,unread_candidates=unread_candidates,
+                              list_name_provider=named.get("list_name_provider"))
     if states is None:
         print("KAKAO_SEARCH_NAMES ambiguous_structure",len(rows),flush=True)
         return None
@@ -460,12 +461,12 @@ class ActiveMain:
             print("KAKAO_SEARCH_NAMES edit_structure_missing",flush=True)
             return None
         data=_without_literal_result_flags(data,name,search_text_for_room(name))
-        unresolved=set()
-        entries=_filtered_list_observation(data,name,unresolved_composites=unresolved)
+        unread=set()
+        entries=_filtered_list_observation(data,name,unread_candidates=unread)
         # Never forward private Names, previews or developer action receipts.
-        data={k:v for k,v in data.items() if k not in {"names","actionable","action_notes","list_names_read_only","title_labels"}}
-        if unresolved:
-            data["_readable_unresolved_composites"]=tuple(sorted(unresolved))
+        data={k:v for k,v in data.items() if k not in {"names","actionable","action_notes","list_names_read_only","title_labels","list_name_provider"}}
+        if unread:
+            data["_provider_unread_candidates"]=tuple(sorted(unread))
         return data,row,entries
 
     def existing_result(self,name,observed=None,*,open_only=False):
@@ -481,19 +482,19 @@ class ActiveMain:
         if self.identity is None or not 0<len(states)<=12 or states.count("exact")!=1:
             return None
         unknown=tuple(sorted(key for key,state in entries if state=="unknown"))
+        unread=()
         if unknown:
-            # Explicit window opening has a narrow fallback: a single
-            # positive exact full-title row, surrounded only by readable
-            # unparsed composites. This is not proof that ambiguities have
-            # been eliminated, nor a verified new query or send receipt.
-            # Never choose an ambiguous row itself or an unread/conflicted list.
-            if not open_only or unknown!=data.get("_readable_unresolved_composites"):
+            # One exact positive row plus only genuinely absent Names is
+            # selectable for explicit Open. It is NOT a verified query or
+            # send receipt. No unread or conflicting row itself is chosen.
+            unread=data.get("_provider_unread_candidates",())
+            if not open_only or unknown!=tuple(entry[0] for entry in unread):
                 return None
             print("KAKAO_SEARCH_VERIFY open_only_exact_candidate",len(entries),
-                  "unresolved_composites",len(unknown),flush=True)
+                  "provider_unread",len(unknown),flush=True)
         data["_query_list_proof"]=FilteredListProof(
             self.shell,self.identity,self.geometry,name,search_text_for_room(name),
-            tuple(row[1:6]),entries,existing=True,unresolved_composites=unknown)
+            tuple(row[1:6]),entries,existing=True,unread_candidates=unread)
         data["_open_result_names"]=dict(entries)
         print("KAKAO_SEARCH_VERIFY existing_result_selected",len(entries),flush=True)
         return data
@@ -567,8 +568,8 @@ class ActiveMain:
                 raise DesktopError("search_value_mismatch" if result=="mismatch" else "search_text_unverified")
             if list_proof is not None:
                 if (tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries or
-                        (list_proof.unresolved_composites and
-                         data.get("_readable_unresolved_composites")!=list_proof.unresolved_composites)):
+                        (list_proof.unread_candidates and
+                         data.get("_provider_unread_candidates")!=list_proof.unread_candidates)):
                     raise DesktopError("search_query_changed")
                 proof=list_proof
             elif before is not None and entries is not None:
