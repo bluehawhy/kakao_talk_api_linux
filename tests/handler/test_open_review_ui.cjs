@@ -161,3 +161,14 @@ test("read-current distinguishes no visible rows, no match and unavailable names
     assert.match(f.el("status").textContent,pattern);
   }
 });
+
+test("UIA exact filter and render evidence are separate even on successful counts",async()=>{
+  for(const [state,pattern] of [
+    ["unchanged",/이전 검색어 잔상 가능/],["blank",/검색칸 화면이 비어 있음/],
+    ["pixels_changed",/화면 글자 일치는 미검증/],["geometry_changed",/픽셀 비교 불가/]]){
+    const f=fixture(()=>({...searchReceipt,query_evidence:"fresh_uia_filtered_results",query_render_state:state,query_render_text_verified:false}));
+    f.room.value="합성방";await f.room.fire("input");await f.el("retry-input").fire("click");
+    assert.match(f.el("status").textContent,/UIA 검색 확인.*새 목록 이름.*일치하는 항목 1개/);
+    assert.match(f.el("status").textContent,pattern);
+  }
+});

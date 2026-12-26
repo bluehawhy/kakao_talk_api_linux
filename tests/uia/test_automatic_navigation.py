@@ -1,12 +1,14 @@
 """UIA-only automation never falls back to rendered text or stale input."""
 import json
 import unittest
+from io import BytesIO
+from PIL import Image, ImageDraw
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from app.desktop.desktop_control import DesktopCommandError, DesktopError
 from app.handler.closed_room_target import Shell
-from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, _fresh_filtered_list, search_text_for_room, _without_literal_result_flags
+from app.uia.automatic_navigation import ActiveMain, EditPaint, compare_edit_paint, _filtered_list_observation, _fresh_filtered_list, search_text_for_room, _without_literal_result_flags
 
 
 class AutomaticNavigationTests(unittest.TestCase):
@@ -724,3 +726,106 @@ class AutomaticNavigationTests(unittest.TestCase):
             self.assertEqual(2,self.active.ensure_tab("chats"))
         self.assertEqual(2,click.call_count)
         self.assertEqual("friends",wait.call_args.args[3])
+
+    def test_same_edit_paint_discriminates_text_band_change_from_caret_and_resize(self):
+        # 픽셀 차이는 이전 그림과의 차이일 뿐 텍스트의 의미·정확성을 제공하지 않는다.
+        old=Image.new("RGB",(164,24),"white")
+        ImageDraw.Draw(old).rectangle((6,7,24,14),fill=(0,0,0))
+        before=EditPaint((122,83,164,24),old,None)
+        caret=old.copy()
+        ImageDraw.Draw(caret).rectangle((26,6,27,18),fill=(0,0,0))
+        self.assertEqual(compare_edit_paint(before,EditPaint(before.rect,caret,(26,6,28,19))),"unchanged")
+        moved=old.copy()
+        ImageDraw.Draw(moved).rectangle((36,7,57,14),fill=(0,0,0))
+        self.assertEqual(compare_edit_paint(before,EditPaint(before.rect,moved,None)),"pixels_changed")
+        self.assertEqual(compare_edit_paint(before,EditPaint((30,83,164,24),moved,None)),"geometry_changed")
+        self.assertEqual(compare_edit_paint(before,EditPaint(before.rect,Image.new("RGB",old.size,"white"),None)),"blank")
+        self.assertEqual(compare_edit_paint(before,None),"capture_unavailable")
+
+    def test_search_paint_crop_uses_fresh_scoped_same_window_coordinates(self):
+        row=[3,122,83,164,24,50004,0,1,0,0,48]
+        data={"_native_shell":self.shell,"_native_identity":(12,34),"_native_geometry":self.geo,
+              "_native_view":"chats","bounds":self.geo,"rows":[row],"_native_search_caret":[3,124,89,2,16]}
+        self.active.identity=(12,34)
+        im=Image.new("RGB",self.geo[2:],"white")
+        ImageDraw.Draw(im).rectangle((128,90,150,98),fill=(0,0,0))
+        stream=BytesIO();im.save(stream,format="PNG")
+        self.control.screenshot_png.return_value=stream.getvalue()
+        capture=self.active._edit_paint(data,row)
+        self.assertEqual(capture.rect,(122,83,164,24))
+        self.assertEqual(capture.caret,(2,6,4,22))
+        self.assertEqual(capture.image.getpixel((6,7)),(0,0,0))
+        self.control.screenshot_png.assert_called_once_with(timeout=3)
+        self.assertIsNone(self.active._edit_paint({**data,"_native_identity":(12,99)},row))
+        self.control.screenshot_png.assert_called_once()
+
+    def test_actual_search_only_rechecks_semantic_proof_after_stale_paint_and_never_retypes(self):
+        edit=[3,122,83,164,24,50004,0,1,0,0,48]
+        key=(82,114,304,70,50007)
+        before=(self.geo,((key,"different"),))
+        after=((key,"exact"),)
+        data={"bounds":self.geo,"rows":[edit]}
+        old=Image.new("RGB",(164,24),"white")
+        ImageDraw.Draw(old).rectangle((6,5,20,14),fill="black")
+        new=old.copy();ImageDraw.Draw(new).rectangle((32,5,45,15),fill="black")
+        previous=EditPaint((122,83,164,24),old,None)
+        painted=EditPaint(previous.rect,new,None)
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        room._native_direct_search.return_value=True
+        # The first fresh filtered list is already exact; only the same
+        # search Edit screenshot still describes the prior search.
+        first={**data,"sample":1}
+        second={**data,"sample":2}
+        events=[]
+        with patch.object(self.active,"search_edit",return_value=(data,edit)), \
+             patch.object(self.active,"_search_observation",return_value=(data,edit)), \
+             patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
+             patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
+             patch.object(self.active,"_request_search_focus"),patch.object(self.active,"_baseline",return_value=before), \
+             patch.object(self.active,"_named_search",side_effect=[(first,edit,after),(second,edit,after)]) as name_read, \
+             patch.object(self.active,"_edit_paint",side_effect=[previous,previous,painted]) as captures, \
+             patch.object(self.active,"refresh_query_tabs",side_effect=lambda:events.append("tab")) as refresh, \
+             patch.object(self.active,"repaint") as resize,patch("app.uia.automatic_navigation.time.sleep"):
+            result=self.active.query(room,"검수",observe_render=True)
+        self.assertEqual(result["sample"],2)
+        self.assertEqual(result["_search_render_state"],"pixels_changed")
+        self.assertEqual(result["_open_result_names"],dict(after))
+        self.assertEqual(name_read.call_count,2)
+        self.assertEqual(captures.call_count,3)
+        refresh.assert_called_once();resize.assert_not_called()
+        room._native_direct_search.assert_called_once()
+
+    def test_render_recovery_that_changes_query_cannot_reuse_old_semantic_receipt(self):
+        edit=[3,122,83,164,24,50004,0,1,0,0,48]
+        key=(82,114,304,70,50007)
+        before=(self.geo,((key,"different"),))
+        frame={"bounds":self.geo,"rows":[edit]}
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.side_effect=["unavailable","mismatch"]
+        with patch.object(self.active,"_named_search",side_effect=[(frame,edit,((key,"exact"),)),(frame,edit,before[1])]) as reads, \
+             patch.object(self.active,"_paint_evidence",return_value="unchanged"), \
+             patch.object(self.active,"refresh_query_tabs") as refresh,patch.object(self.active,"repaint") as resize, \
+             patch("app.uia.automatic_navigation.time.sleep"):
+            with self.assertRaisesRegex(DesktopError,"search_value_mismatch"):
+                self.active.verify_query(room,"검수",before=before,render_before=object())
+        self.assertEqual(reads.call_count,2)
+        refresh.assert_called_once();resize.assert_not_called()
+        room._native_direct_search.assert_not_called()
+
+    def test_stale_paint_is_bounded_three_reads_and_reports_third_current_tree(self):
+        edit=[3,122,83,164,24,50004,0,1,0,0,48]
+        key=(82,114,304,70,50007)
+        before=(self.geo,((key,"different"),))
+        self.active.identity=(12,34)
+        room=Mock();room._native_read_search_value.return_value="unavailable"
+        frames=[({"sample":i},edit,((key,"exact"),)) for i in range(3)]
+        with patch.object(self.active,"_named_search",side_effect=frames) as reads, \
+             patch.object(self.active,"_paint_evidence",return_value="unchanged") as paint, \
+             patch.object(self.active,"refresh_query_tabs") as refresh,patch.object(self.active,"repaint") as resize, \
+             patch("app.uia.automatic_navigation.time.sleep"):
+            result=self.active.verify_query(room,"검수",before=before,render_before=object())
+        self.assertEqual((result["sample"],result["_search_render_state"]),(2,"unchanged"))
+        self.assertEqual((reads.call_count,paint.call_count),(3,3))
+        refresh.assert_called_once();resize.assert_called_once()
+        room._native_direct_search.assert_not_called()

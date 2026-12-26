@@ -847,6 +847,23 @@
       }
       throw stopped();
     }
+    function searchRenderReceipt(data) {
+      if(data.query_render_state==="not_rechecked")return "";
+      const detail={
+        pixels_changed:"검색칸 픽셀 변화 확인 · 화면 글자 일치는 미검증",
+        unchanged:"검색칸 화면이 바뀌지 않음 · 이전 검색어 잔상 가능",
+        blank:"검색칸 화면이 비어 있음 · 렌더링 미확인",
+        geometry_changed:"창 크기 변경 후 같은 검색칸 픽셀 비교 불가",
+        capture_unavailable:"검색칸 화면 변화 미확인",
+        existing_value_unobserved:"이미 입력된 검색어 · 화면 갱신 미검수"
+      }[data.query_render_state]||"검색칸 화면 갱신 미검수";
+      return " · "+detail;
+    }
+    function searchQueryReceipt(data) {
+      if(!data.query_uia_verified)return "검색어 미확인";
+      return data.query_evidence==="fresh_uia_filtered_results"?"UIA 검색 확인 (새 목록 이름)":
+        "UIA 검색 확인 (검색어 값)";
+    }
     function tabAttemptReceipt(data) {
       const count=data?.attempt_count??data?.tab_trace?.attempt_count??data?.tab_attempt_count;
       return Number.isInteger(count)&&count>=0&&count<=3?" · "+(data?.tab_attempt_count!==undefined&&data?.attempt_count===undefined&&data?.tab_trace?.attempt_count===undefined?"탭 전환 요청 ":"동작 요청 ")+count+"회":"";
@@ -2390,7 +2407,7 @@
           copy.disabled = false;
           state.textContent = searchQuery ?
             "접근성 검증된 검색 결과 행 " + result.count + "개 (전체 후보 " + result.candidate_rows + "개) · " +
-            (result.query_evidence==="fresh_uia_filtered_results"?"새 UIA 목록 이름 일치":result.query_uia_verified?"검색어 UIA 일치":"검색어 UIA 값 미확인") +
+            searchQueryReceipt(result) + searchRenderReceipt(result) +
             (Array.isArray(result.full_match_ids) ? " · 이름 100% 일치 " + result.full_match_ids.length + "개" +
               (result.full_match_ids.length ? " (ID " + result.full_match_ids.join(", ") + ")" : "") +
               " · 후보 일치만 " + (result.candidate_only_ids || []).length + "개" : "") +
@@ -4366,7 +4383,8 @@
             names_unavailable:"UIA에서 결과 이름을 읽지 못했어요. 일치 항목이 0개라는 뜻은 아니에요."
           };
           if(!Object.hasOwn(resultText,result))throw Error("invalid_receipt");
-          state.textContent=(observeOnly?"현재 목록 · ":data.query_uia_verified?"검색 확인 · ":"검색어 미확인 · ")+resultText[result];
+          state.textContent=(observeOnly?"현재 목록 · ":searchQueryReceipt(data)+" · ")+resultText[result]+
+            (observeOnly?"":searchRenderReceipt(data));
         }catch(error){
           if(!current())return;
           if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}

@@ -734,7 +734,7 @@ class HybridRoom:
         return point
 
     def prepare_search_uia(self,name,*,authorize,before_search=None,expected_shell=None,
-                           allow_existing_result=False,open_only=False):
+                           allow_existing_result=False,open_only=False,observe_render=False):
         """Automated search, using only active-window accessibility/Win32 proof."""
         from app.uia.automatic_navigation import ActiveMain
         authorize()
@@ -749,7 +749,8 @@ class HybridRoom:
         active=ActiveMain(shell,authorize,self.desktop)
         active.ensure_tab("chats")
         data=active.query(self,name,allow_existing_result=allow_existing_result,
-                          **({"open_only":True} if open_only else {}))
+                          **({"open_only":True} if open_only else {}),
+                          **({"observe_render":True} if observe_render else {}))
         return active.shell,data,True
 
     def observe_search_uia(self,name,*,authorize):

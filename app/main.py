@@ -2544,12 +2544,16 @@ def _check_uia_search_count(body,authorization,guard=lambda:None,*,summary_only=
                 data=hybrid.observe_search_uia(body.query,authorize=auth)
                 query_verified=False
                 query_evidence="not_rechecked"
+                render_state="not_rechecked"
             else:
                 stage="query"
-                shell,data,query_verified=hybrid.prepare_search_uia(body.query,authorize=auth)
+                shell,data,query_verified=hybrid.prepare_search_uia(body.query,authorize=auth,observe_render=True)
                 query_evidence=("fresh_uia_filtered_results" if data.get("_query_list_proof") is not None else
                                 "active_window_uia_or_native_value" if query_verified else "unconfirmed")
                 stage="result_read"
+                # A subsequent Name read may replace the UIA data dict. Keep
+                # the earlier same-Edit render receipt independent of that read.
+                render_state=data.get("_search_render_state","capture_unavailable")
                 if "_open_result_names" not in data:
                     data=hybrid._read_open_result_names(shell,data,body.query,auth,native_only=True)
             # An absent provider result is not a complete list containing zero matches.
@@ -2575,11 +2579,12 @@ def _check_uia_search_count(body,authorization,guard=lambda:None,*,summary_only=
             auth()
             result={"count":count,"candidate_rows":count,"query_uia_verified":query_verified,"query_evidence":query_evidence,
                     "full_match_ids":full_match_ids,"candidate_only_ids":prefix_only_ids,"unknown_name_count":unknown,
-                    "result_state":state}
+                    "result_state":state,"query_render_state":render_state,
+                    "query_render_text_verified":False}
             if not (body.observe_only or summary_only):
                 result["tree"]={k:data[k] for k in ("bounds","total","rows","name_evidence") if k in data}
             print("KAKAO_UIA_SEARCH_COUNT",mode,stage,state,"rows",count,"exact",len(full_match_ids),
-                  "unknown",unknown,"query_evidence",query_evidence,flush=True)
+                  "unknown",unknown,"query_evidence",query_evidence,"query_render_state",render_state,flush=True)
             return JSONResponse(result,headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
         response=_named_chat_error(exc)

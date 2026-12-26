@@ -4,12 +4,14 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
+from PIL import ImageChops, ImageDraw
+
 from app.desktop import window_maximize
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run
 from app.handler.auto_self_room import _geometry, _pointer_path, confirm_pointer, settle_pointer
 from app.handler.closed_room_target import NativeSearch, shell_identity
 from app.uia import tab_retry
-from app.uia.accessibility_overlay import align_snapshot, parse
+from app.uia.accessibility_overlay import align_snapshot, parse, _crop
 from app.uia.ownership_probe import ClipRecovery
 
 _GOOD = {"uia_value", "msaa_value", "win32_value"}
@@ -60,6 +62,35 @@ class FilteredListProof:
     # Explicit Open only: actual unavailable/empty scoped Name evidence.
     # Never use this as verified search or send proof.
     unread_candidates: tuple=()
+
+
+@dataclass(frozen=True)
+class EditPaint:
+    """Transient, same-scope non-OCR pixel witness; never text or dispatch proof."""
+    rect: tuple
+    image: object
+    caret: tuple | None
+
+
+def compare_edit_paint(before,after):
+    if not before or not after:
+        return "capture_unavailable"
+    if max(hi-lo for lo,hi in after.image.getextrema())<12:
+        return "blank"
+    if before.rect!=after.rect or before.image.size!=after.image.size:
+        # Different crop/scale after resize cannot prove a glyph changed.
+        return "geometry_changed"
+    delta=ImageChops.difference(before.image,after.image)
+    draw=ImageDraw.Draw(delta)
+    for frame in (before,after):
+        if frame.caret is not None:
+            l,t,r,b=frame.caret
+            draw.rectangle((l,t,r-1,b-1),fill=(0,0,0))
+    changed=delta.getbbox()
+    if changed is None or (changed[2]-changed[0]<=3 and changed[3]-changed[1]<=32):
+        # Be conservative even if the provider missed the blinking caret.
+        return "unchanged"
+    return "pixels_changed"  # Not proof the painted text is correct.
 
 
 def search_text_for_room(name):
@@ -443,6 +474,38 @@ class ActiveMain:
             return "uia_value" if row[10]&16384 else "mismatch"
         return room._native_read_search_value(self.shell,data,row,name,self.authorize)
 
+    def _edit_paint(self,data,row):
+        self.guard()
+        if (data.get("_native_geometry")!=self.geometry or data.get("_native_identity")!=self.identity or
+                data.get("_native_shell")!=self.shell or data.get("_native_view")!="chats" or
+                row is None or row not in data.get("rows",()) or row[5]!=50004):
+            return None
+        ox,oy,_,_=data["bounds"]
+        x,y,w,h=row[1:5]
+        rect=(ox+x,oy+y,w,h)
+        gx,gy,gw,gh=self.geometry
+        if not (gx<=rect[0]<rect[0]+w<=gx+gw and gy<=rect[1]<rect[1]+h<=gy+gh):
+            return None
+        caret=None
+        c=data.get("_native_search_caret")
+        if c and c[0]==row[0]:
+            _,cx,cy,cw,ch=c
+            if 1<=cw<=3 and 6<=ch<=32 and x<=cx<cx+cw<=x+w and y<=cy<cy+ch<=y+h:
+                caret=(cx-x,cy-y,cx-x+cw,cy-y+ch)
+        try:
+            image=_crop(self.control.screenshot_png(timeout=3),rect)
+        except (DesktopError,OSError,ValueError):
+            self.guard()
+            return None
+        self.guard()
+        return EditPaint(rect,image,caret)
+
+    def _paint_evidence(self,before,data):
+        if before is False:
+            return "capture_unavailable"
+        row=self._structural_search_edit(data)
+        return compare_edit_paint(before,self._edit_paint(data,row))
+
     def _named_search(self,name,*,title_labels=True):
         """Read exact ListItem Names and the Edit geometry in one capture."""
         try:
@@ -515,7 +578,7 @@ class ActiveMain:
               "unknown",sum(state=="unknown" for _,state in entries or ()),flush=True)
         return self.geometry,entries
 
-    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None,allow_existing_result=False,open_only=False):
+    def verify_query(self,room,name,*,recover=True,list_proof=None,before=None,allow_existing_result=False,open_only=False,render_before=None):
         """Verify one query, without repeating input or joining different list trees."""
         search_text=search_text_for_room(name)
         if list_proof is not None:
@@ -615,9 +678,25 @@ class ActiveMain:
                 result=verify(defer_stale=before is not None and attempt==0)
                 self.guard()
                 if result is not None:
-                    if before is not None:
-                        print("KAKAO_SEARCH_REFRESH verified_read",attempt+1,flush=True)
-                    return result
+                    if render_before is not None:
+                        # A correct semantic list/Value can coexist with the
+                        # previous search Edit painting. Check its same-position
+                        # pixels within the ORIGINAL three-observation budget.
+                        paint=self._paint_evidence(render_before,result)
+                        result["_search_render_state"]=paint
+                        print("KAKAO_SEARCH_PAINT",attempt+1,paint,flush=True)
+                        if paint in {"unchanged","blank"} and attempt<2 and (attempt==0 or self.resizes<2):
+                            # The next loop iteration must freshly prove the
+                            # query/list after tab refresh or resize. Never
+                            # return this old snapshot or type another query.
+                            missing[0]=True
+                            reason[0]="paint_"+paint
+                        else:
+                            return result
+                    else:
+                        if before is not None:
+                            print("KAKAO_SEARCH_REFRESH verified_read",attempt+1,flush=True)
+                        return result
                 if before is not None:
                     print("KAKAO_SEARCH_REFRESH read_unconfirmed",attempt+1,reason[0],flush=True)
                 if attempt==2:
@@ -690,7 +769,7 @@ class ActiveMain:
                 raise DesktopError("search_text_unverified")
         return self.query_input_attempted
 
-    def query(self,room,name,*,empty_only=False,allow_existing_result=False,open_only=False):
+    def query(self,room,name,*,empty_only=False,allow_existing_result=False,open_only=False,observe_render=False):
         from app.uia import accessibility_navigation as nav
         search_text=search_text_for_room(name)
         data,row=self.search_edit(search_text)
@@ -706,6 +785,8 @@ class ActiveMain:
         # Current exact value is enough. Do not focus, type, redraw or copy.
         initial=self._value(room,data,row,search_text)
         if initial in _GOOD:
+            if observe_render:
+                data["_search_render_state"]="existing_value_unobserved"
             return data
         if initial=="blocked":
             raise DesktopError("search_text_unverified")
@@ -753,6 +834,8 @@ class ActiveMain:
         data,caret=self._read_focused_search(focused,recover=recover_focus)
         value=self._value(room,data,caret,search_text)
         if value in _GOOD:
+            if observe_render:
+                data["_search_render_state"]="existing_value_unobserved"
             return data
         if value=="blocked":
             raise DesktopError("search_text_unverified")
@@ -771,6 +854,9 @@ class ActiveMain:
             print("KAKAO_SEARCH_FOCUS prekey_changed",flush=True)
             raise DesktopError("search_focus_unverified")
         data,caret=proof
+        # Preserve a same-Edit screenshot before the only direct key action.
+        # False is a requested but unavailable capture; None = not requested.
+        render_before=(self._edit_paint(data,caret) or False) if observe_render else None
         self.action_attempted=True
         self.query_input_attempted=True
         receipt=self.write_search_once(room,data,caret,search_text)
@@ -780,4 +866,5 @@ class ActiveMain:
         time.sleep(.5)
         return self.verify_query(room,name,before=before,
                                  **({"allow_existing_result":True} if allow_existing_result else {}),
-                                 **({"open_only":True} if open_only else {}))
+                                 **({"open_only":True} if open_only else {}),
+                                 **({"render_before":render_before} if observe_render else {}))

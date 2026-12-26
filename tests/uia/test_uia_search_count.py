@@ -21,8 +21,9 @@ class UiaSearchCountTests(unittest.TestCase):
             hybrid._read_open_result_names.return_value=data
             res=TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이"})
             self.assertEqual(res.status_code,200)
-            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"query_evidence":"active_window_uia_or_native_value","full_match_ids":[1],"candidate_only_ids":[2],"unknown_name_count":2,"result_state":"incomplete_names","tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
+            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"query_evidence":"active_window_uia_or_native_value","full_match_ids":[1],"candidate_only_ids":[2],"unknown_name_count":2,"result_state":"incomplete_names","query_render_state":"capture_unavailable","query_render_text_verified":False,"tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
             hybrid.prepare_search_uia.assert_called_once()
+            self.assertTrue(hybrid.prepare_search_uia.call_args.kwargs["observe_render"])
             hybrid.prepare_search.assert_not_called()
             self.assertTrue(hybrid._read_open_result_names.call_args.kwargs["native_only"])
             hybrid.select_open.assert_not_called()
@@ -117,3 +118,18 @@ class UiaSearchCountTests(unittest.TestCase):
             self.assertNotIn("tree",polled.json())
             hybrid.prepare_search_uia.assert_called_once()
             self.assertEqual(client.post("/v1/desktop/chat-send/search-count?deferred=true",json={"query":"합성방","observe_only":True},headers=headers).status_code,422)
+
+    def test_query_pixel_change_cannot_be_reported_as_exact_text_and_survives_name_read(self):
+        frame={"bounds":[0,0,400,640],"total":0,"rows":[]}
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            hybrid.prepare_search_uia.return_value=(None,{**frame,"_search_render_state":"unchanged"},True)
+            hybrid._read_open_result_names.return_value={**frame,"_open_result_names":{}}
+            result=client.post("/v1/desktop/chat-send/search-count",json={"query":"합성방"}).json()
+            self.assertTrue(result["query_uia_verified"])
+            self.assertEqual(result["query_render_state"],"unchanged")
+            self.assertFalse(result["query_render_text_verified"])
+            hybrid.prepare_search_uia.return_value=(None,{**frame,"_search_render_state":"pixels_changed"},True)
+            result=client.post("/v1/desktop/chat-send/search-count",json={"query":"합성방"}).json()
+            self.assertEqual(result["query_render_state"],"pixels_changed")
+            self.assertFalse(result["query_render_text_verified"])

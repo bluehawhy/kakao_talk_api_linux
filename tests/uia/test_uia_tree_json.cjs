@@ -20,7 +20,7 @@ function fixture(response,clipboard=async value=>{}) {
   const world={window:new Node(),screenRefreshButton:new Node(),token:"",
     document:{getElementById:get},navigator:{clipboard:{writeText:async value=>{await clipboard(value);copied.push(value)}}},
     api:async (path,options)=>{requests.push(path);const data=await response(options);return path.includes("/names?")?withBinding(data):data},expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
-  get("uia-diagnostic-scope").value="main";vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
+  get("uia-diagnostic-scope").value="main";vm.runInNewContext(html.slice(html.indexOf("    function searchRenderReceipt"),html.indexOf("    function tabAttemptReceipt")),world);vm.runInNewContext(identityScript,world);vm.runInNewContext(script,world);
   return {requests,copied,el:n=>get("uia-tree-"+n),scope:(v,event="change",active=null)=>{get("uia-diagnostic-scope").value=v;if(active)get("uia-diagnostic-scope")._uiaActiveWindow=active;world.window.fire("kakao-uia-foreground")},session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 const tree={bounds:[1,2,400,600],total:3,name_evidence:[[3,6,0,0,0,0,0]],rows:[[1,10,20,30,40,50004,1,1,0,0,512],[3,0,0,400,600,50007,1,0,0,0,256]]};
@@ -74,7 +74,7 @@ test("search diagnostics sends only the query and displays count and raw tree",a
   assert.deepEqual(f.requests,["/v1/desktop/chat-send/search-count"]);
   assert.deepEqual(JSON.parse(f.el("json").value),tree);
   assert.match(f.el("status").textContent,/검색 결과 행 1개/);
-  assert.match(f.el("status").textContent,/검색어 UIA 값 미확인/);
+  assert.match(f.el("status").textContent,/검색어 미확인/);
   assert.match(f.el("status").textContent,/이름 100% 일치 1개 \(ID 1\)/);
 });
 
