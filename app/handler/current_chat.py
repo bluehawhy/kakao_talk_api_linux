@@ -16,7 +16,7 @@ from app.selftest.internal_self_test import read_focused_draft
 from app.handler.internal_room_target import RoomTargetError, open_registered_room
 from app.handler.named_chat import NamedChatError
 from app.handler.room_send_button import RoomSendButton
-from app.handler.web_steps import ChatSteps
+from app.handler import chat_actions
 from app.handler.visual_composer import _digest
 from app.desktop.window_render import recover_room, room_render_evidence
 
@@ -130,16 +130,11 @@ class CurrentChat:
 
     def open_named(self, name, authorize):
         """Search/open one exact room name only for the explicit Open action."""
-        if not name or len(name) > 120 or name.strip() != name or not name.isprintable():
-            raise NamedChatError("invalid_chat_request", 422)
+        chat_actions.validate_room_name(name)
         with desktop_transaction(timeout=5):
             authorize()
-            try:
-                focus = open_registered_room(name)
-            except RoomTargetError as exc:
-                if exc.code != "room_not_found":
-                    raise
-                focus = self.hybrid.open_uia(name, authorize=authorize, open_only=True)
+            focus = chat_actions.open_room(self.hybrid, name, authorize,
+                                           open_existing=open_registered_room, open_only=True)
             return self._finish_open(focus, authorize)
 
     def open_selected(self, authorize):
@@ -177,7 +172,7 @@ class CurrentChat:
             raise NamedChatError("selected_chat_open_unconfirmed")
 
     def draft(self, text, authorize, *, viewer=None, expected_focus=None):
-        ChatSteps.valid_text(text)
+        chat_actions.validate_text(text)
         with desktop_transaction(timeout=5):
             focus=self.focus(authorize)
             if expected_focus is not None and focus!=expected_focus:
@@ -201,7 +196,7 @@ class CurrentChat:
 
     def draft_focused(self,text,authorize,*,viewer,expected_focus):
         """Developer input only: never move focus, resize, select or send."""
-        ChatSteps.valid_text(text)
+        chat_actions.validate_text(text)
         with desktop_transaction(timeout=5):
             focus=self.focus(authorize)
             if focus!=expected_focus:
@@ -310,14 +305,13 @@ class CurrentChat:
                 # Read only the exact focused composer via native UIA/Win32.
                 # A fresh exact UIA/MSAA value still independently matches it.
                 observed=read_focused_draft(focus,rect=composer_rect(data,row))
-                ChatSteps.valid_text(observed)
+                chat_actions.validate_text(observed)
                 if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
                     raise NamedChatError("current_draft_unverified")
                 verified,edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
             except (DesktopError,NamedChatError):
                 raise NamedChatError("current_draft_unverified") from None
-            if (edit[1:6]!=row[1:6] or verified["bounds"]!=data["bounds"] or
-                    verified["native_geometry"]!=data["native_geometry"]):
+            if not h._same_native_composer(data, row, verified, edit):
                 raise NamedChatError("current_draft_unverified")
             # The new actual-keyboard recovery and the configured self-room
             # staged workflow use the independently visible parent Name for
@@ -348,8 +342,7 @@ class CurrentChat:
                 # The current exact native value must still match immediately
                 # before the one allowed Invoke. No unknown text or repeat Send.
                 final,final_edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
-                if (final_edit[1:6]!=edit[1:6] or final["bounds"]!=verified["bounds"] or
-                        final["native_geometry"]!=verified["native_geometry"]):
+                if not h._same_native_composer(verified, edit, final, final_edit):
                     raise NamedChatError("hybrid_frame_changed")
                 h._native_composer_focus(focus,final,final_edit,authorize)
                 action_attempted=True
