@@ -2306,6 +2306,31 @@
               new Set(rows.map(x=>x.source)).size===expected.length&&rows.every(x=>expected.includes(x.source)&&statuses.includes(x.status)&&Number.isInteger(x.length)&&
                 (["read","empty"].includes(x.status)?typeof x.text==="string"&&x.text.length===x.length&&x.length<=2048&&((x.status==="empty")===(x.length===0)):x.text===null&&x.length>=-1&&x.length<=maxLength));
             const safeSources=rows=>rows.map(({source,status,length,text})=>({source,status,length,text}));
+            const valueLabels={empty:"빈 문자열 확인",nonempty:"작성값 확인",unavailable:"작성값 미제공",conflict:"작성값 확인 결과 불일치"};
+            const hintLabels={none:"",placeholder:"안내 문구 감지",likely_empty:"안내 문구 감지 · 전송 비활성 · 빈 칸으로 추정",
+              send_enabled:"전송 활성 · 작성 내용 미확인",contradictory:"안내 문구와 전송 상태 불일치"};
+            const readDetails=sample=>{
+              const result={};
+              if(sample.draft_hint!==undefined){
+                if(typeof sample.draft_hint!=="string"||!Object.hasOwn(hintLabels,sample.draft_hint)||
+                   (sample.value_state!=="unavailable"&&sample.draft_hint!=="none"))throw composerError("composer_diagnostic_invalid");
+                result.draft_hint=sample.draft_hint;
+              }
+              if(sample.value_sources!==undefined){
+                const direct=["uia_value_property","uia_value_pattern","uia_text","legacy_value","msaa_value","win32_value"];
+                const ids=sample.sources.filter(x=>direct.includes(x.source)&&["read","empty"].includes(x.status)).map(x=>x.source);
+                if(!Array.isArray(sample.value_sources)||ids.length!==sample.value_sources.length||
+                   ids.some((v,i)=>v!==sample.value_sources[i]))throw composerError("composer_diagnostic_invalid");
+                result.value_sources=ids;
+              }
+              const paths=sample.read_paths;
+              if(paths&&Object.keys(paths).length){
+                if(!["focus","no_focus","root","incomplete","no_match","ambiguous"].includes(paths.msaa)||
+                   !["native","no_handle","exact_rect","ambiguous"].includes(paths.win32))throw composerError("composer_diagnostic_invalid");
+                result.read_paths={msaa:paths.msaa,win32:paths.win32};
+              }
+              return result;
+            };
             const providerSample=sample=>{
               const {rect,value_state,sources,containers}=sample;
               if(!rectOk(rect)||!["empty","nonempty","unavailable","conflict"].includes(value_state)||!sourceSet(sources,allowed))
@@ -2315,7 +2340,7 @@
                    (x.state==="read"?Number.isInteger(x.row_id)&&x.row_id>0&&x.relation==="geometry_contains_edit"&&rectOk(x.rect)&&
                     x.rect[0]<=rect[0]&&x.rect[1]<=rect[1]&&x.rect[2]>=rect[2]&&x.rect[3]>=rect[3]&&sourceSet(x.sources,containerSources,2147483647):
                     x.row_id===null&&x.relation===null&&x.rect===null&&Array.isArray(x.sources)&&x.sources.length===0)))throw composerError("composer_container_diagnostic_invalid");
-              return {value_state,
+              return {value_state,...readDetails(sample),
                 focus_proof:["uia","msaa","caret","win32","unavailable"].includes(sample.focus_proof)?sample.focus_proof:null,
                 pointer:["same_root","same_pid_background","foreign","unavailable"].includes(sample.pointer)?sample.pointer:null,
                 send_button_count:Number.isInteger(sample.send_button_count)?sample.send_button_count:null,
@@ -2389,7 +2414,9 @@
               report.edit_geometry=rowGeometry(data.edit_geometry,data.bounds,data.aligned_bounds);
             }
             output.value=JSON.stringify(report,null,2);copy.disabled=false;
-            state.textContent=active.title+" · 작성란 #"+data.row_id+" · 공급자 "+sample.sources.length+"개 · 값 상태: "+data.value_state+
+            const hint=hintLabels[sample.draft_hint]||"";
+            state.textContent=active.title+" · 작성란 #"+data.row_id+" · "+valueLabels[sample.value_state]+
+              (hint?" · "+hint:"")+(sample.value_sources?.length?" · "+sample.value_sources.join(", "):"")+
               " · 상위 영역 "+sample.containers.filter(n=>n.state==="read").length+"/2 · 읽기 전용";
             return;
           }

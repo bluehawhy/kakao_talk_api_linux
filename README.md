@@ -34,6 +34,14 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 
 **작성란 UIA 진단:** 개발자 도구의 `작성란 UIA 진단`은 이미 활성화된 실제 채팅창에서 `GET /v1/desktop/chat-send/accessibility/composer`로 작성란을 한 번 조회합니다. 기존 UIA 트리 원본의 대화 기록 조회와 별개입니다. 공급자별 CurrentName, Name 속성, Value 속성/패턴, TextPattern, Legacy Name/Value, MSAA Value, Win32 Value, 자식 Name의 상태·길이·원문을 제공합니다. `unavailable`은 값 없음(`empty`)과 다릅니다. 입력값을 읽을 수 없는 경우에도 작성란의 존재, 포커스 및 전송 버튼 관측 결과는 별개입니다. 실제 비밀번호 입력칸은 조회하지 않으며 일반 작성값을 로그·DB에 남기지 않습니다. `containers`에는 작성란을 포함하는 Pane·Group 후보의 ID·좌표·Name/Value/Text/Legacy 공급자별 진단도 표시합니다. 정확한 부모 관계를 제공하지 않는 Wine에서는 `geometry_contains_edit`로 표시하며 추정하지 않습니다. 클릭·입력·전송·창 전환·크기 변경은 하지 않습니다. 작성란 후보가 사라지거나 중복되면 오류로 끝내지 않고 `state: candidates`에 모든 Edit 좌표·동일 좌표의 행 ID 묶음·하단 후보 여부를 표시합니다. 정확히 확인된 Win32 창 전체의 좌표를 사용하고 X11 교집합 포함 여부(`in_aligned_view`)를 함께 제공합니다. 서로 다른 하단 좌표 최대 3곳을 각 1회 읽기 전용 조회하여 공급자 상태를 보이되 보호 여부 미확인·중복 실 요소·공급자 실패는 원문을 제공하지 않습니다. 어느 후보가 실제 작성란인지 단정하거나 입력 권한을 부여하지 않습니다.
 
+### 작성란 값과 화면 단서 구분
+
+작성란 진단은 UIA 패턴을 직접 열 수 없으면 같은 Edit에서 `GetCurrentPattern`과 `QueryInterface`로 재조회합니다. Wine에서 포인터가 다른 창을 가리킬 때도 같은 루트·PID와 원래 절대 좌표가 일치하는 유일한 Win32 Edit를 조회할 수 있습니다. 직접 값이 모두 미제공이면 활성 창의 MSAA 트리에서 정확히 같은 위치의 쓰기 가능한 Edit 하나를 찾습니다. 이 추가 경로는 명시적인 읽기 전용 진단에만 적용합니다.
+
+- `value_state`는 직접 읽은 문자열에 따라 `empty`, `nonempty`, `unavailable`, `conflict`를 구분합니다. `value_sources`는 문자열을 반환한 공급자 목록입니다. 원문은 각각의 `sources`에서 확인합니다.
+- `read_paths`는 MSAA 포커스 또는 창 트리 조회 결과와 Win32 핸들 확인 경로를 표시합니다. 예를 들어 `msaa=incomplete`는 트리 탐색 미완료, `win32=no_handle`은 일치하는 네이티브 편집 컨트롤 미확인입니다.
+- `draft_hint`는 값이 미제공일 때만 해석합니다. `placeholder`는 안내 문구 감지, `likely_empty`는 안내 문구와 전송 버튼 비활성 동시 관측, `send_enabled`는 전송 버튼 활성, `contradictory`는 안내 문구와 활성 버튼 동시 관측입니다. 단서가 없으면 `none`입니다. 이 정보로 작성값을 만들거나 입력·전송을 승인하지 않습니다.
+
 ### 최대화된 대화창의 UIA 좌표
 
 대화창의 숫자 트리, Name 원본, 요소 비교는 같은 화면 영역을 사용합니다. `rows`는 캡처 기준 좌표입니다. 화면 경계에 걸친 요소는 보이는 부분만 표시하며 `coordinate_context.rows`에서 `clipped=true`와 자르기 전의 `native_absolute`를 확인할 수 있습니다. 절대 좌표는 [왼쪽, 위, 폭, 높이] 순서입니다. 예를 들어 원래 작성란이 [14, 719, 1274, 64]이고 화면 오른쪽 끝이 1280이면 폭 1266만 표시합니다.
