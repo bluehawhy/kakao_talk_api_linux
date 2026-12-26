@@ -488,6 +488,13 @@ class ReviewedSelfCaret:
                 return {"state":"draft_unknown"}
             self.ledger.change(draft_id,"dispatching","dispatched_unconfirmed")
             print("KAKAO_REVIEWED_CARET",self.target,"draft","keys_attempted",flush=True)
+            if self.target=="current":
+                # The native command has completed and the attempt is durable.
+                # A full room/media snapshot is costly. When the reviewed Edit
+                # already provided no Value, do not repeatedly capture and
+                # resize after writing. The send preview will obtain its own
+                # fresh full proof independently before any dispatch.
+                return self._current_draft_readback(sample,authorize)
             latest=None
             target=sample.target
             for index in range(3):
@@ -506,6 +513,31 @@ class ReviewedSelfCaret:
                     break
                 latest=None
             return {"state":"draft_attempted",**(self._public(latest) if latest else {})}
+
+    def _current_draft_readback(self,before,authorize):
+        """Report completed key dispatch separately from any verified draft."""
+        started=time.monotonic()
+        receipt={"state":"draft_attempted","input_dispatch":"keys_attempted",
+                 "value_verification":"provider_unavailable_before_input","send_dispatched":False}
+        if before.facts["value_state"]!="unavailable":
+            # At most one read-only verification. No redraw or second write.
+            # A changed or unavailable frame never establishes exact text.
+            try:
+                after=self._snapshot(authorize)
+                if after.target.identity()!=before.target.identity() or after.rect!=before.rect:
+                    receipt["value_verification"]="target_changed"
+                else:
+                    value=after.facts["value_state"]
+                    receipt["value_verification"]=value
+                    if value=="exact":
+                        receipt["state"]="draft_verified"
+                        receipt.update(self._public(after))
+            except (DesktopError,OSError,ValueError,NamedChatError):
+                receipt["value_verification"]="readback_unavailable"
+        print("KAKAO_REVIEWED_CARET",self.target,"draft_receipt",receipt["input_dispatch"],
+              "value",receipt["value_verification"],"elapsed_ms",
+              round((time.monotonic()-started)*1000),flush=True)
+        return receipt
 
     def _redraw(self,target,authorize):
         """One exact-identity size transition, no repeat input or send."""

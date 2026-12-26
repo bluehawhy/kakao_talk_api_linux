@@ -1,4 +1,4 @@
-"""Bounded in-memory jobs for explicitly permitted tab/open actions.
+"""Bounded in-memory jobs for explicitly permitted desktop actions.
 
 No persisted queue, replay or arbitrary callable exposed to clients. A running
 job remains the active job even after its deadline until the worker unwinds.

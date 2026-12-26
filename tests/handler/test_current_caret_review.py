@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from app import main
-from app.desktop.desktop_control import DesktopError
+from app.desktop.desktop_control import DesktopCommandError, DesktopError
 from app.desktop.window_switch import Native, Target
 from app.handler.current_caret_review import CurrentCaretReview
 from app.handler.internal_draft import Focus
@@ -54,6 +54,56 @@ class GeneralReviewTests(TestCase):
         self.assertEqual(kw["input_bytes"],TEXT.encode())
         self.assertTrue(kw["capture_with_input"])
         self.ledger.read.side_effect=lambda rid: ("draft", "dispatched_unconfirmed") if rid!=RID else None
+
+    def test_unavailable_provider_returns_durable_key_receipt_without_post_snapshot_or_redraw(self):
+        p=self.service.preview("viewer","draft",self.auth)
+        # Only the mandatory fresh pre-dispatch snapshot is allowed. A second
+        # full snapshot here reproduces the old slow post-write path.
+        self.snapshot.side_effect=[self.sample,DesktopCommandError("fixture",kind="timeout")]
+        out=self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)
+        self.assertEqual(out,{"state":"draft_attempted","input_dispatch":"keys_attempted",
+                              "value_verification":"provider_unavailable_before_input","send_dispatched":False})
+        self.assertEqual(self.snapshot.call_count,2)  # preview, consumed ticket
+        self.service._redraw.assert_not_called()
+        self.ledger.change.assert_called_with(self.ledger.begin.call_args.args[0],"dispatching","dispatched_unconfirmed")
+        self.native.assert_called_once()
+        self.assertIsNone(self.current._drafts[self.focus]) # cannot be used as exact native send proof
+        with self.assertRaisesRegex(DesktopError,"self_review_ticket"):
+            self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)
+        self.native.assert_called_once()
+
+    def test_readable_empty_provider_gets_one_separate_readback_after_keys(self):
+        empty=replace(self.sample,facts={**self.sample.facts,"value_state":"empty"})
+        self.snapshot.return_value=empty
+        p=self.service.preview("viewer","draft",self.auth)
+        self.snapshot.side_effect=[empty,replace(empty,facts={**empty.facts,"value_state":"exact"})]
+        out=self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)
+        self.assertEqual((out["state"],out["input_dispatch"],out["value_verification"],out["send_dispatched"]),
+                         ("draft_verified","keys_attempted","exact",False))
+        self.assertEqual(self.snapshot.call_count,3)
+        self.service._redraw.assert_not_called()
+        self.native.assert_called_once()
+        self.assertIsNone(self.current._drafts[self.focus])
+
+    def test_post_key_readback_timeout_is_not_a_dispatch_failure_and_no_repeat(self):
+        empty=replace(self.sample,facts={**self.sample.facts,"value_state":"empty"})
+        self.snapshot.return_value=empty
+        p=self.service.preview("viewer","draft",self.auth)
+        self.snapshot.side_effect=[empty,DesktopCommandError("fixture",kind="timeout")]
+        out=self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)
+        self.assertEqual((out["state"],out["input_dispatch"],out["value_verification"],out["send_dispatched"]),
+                         ("draft_attempted","keys_attempted","readback_unavailable",False))
+        self.assertEqual(self.snapshot.call_count,3)
+        self.service._redraw.assert_not_called()
+        self.native.assert_called_once()
+        self.ledger.read.return_value=("draft","dispatched_unconfirmed")
+        # A later send still obtains its own fresh verified frame: no exact
+        # receipt was manufactured by the draft job's successful completion.
+        self.snapshot.side_effect=None
+        self.snapshot.return_value=replace(empty,facts={**empty.facts,"value_state":"different"})
+        with self.assertRaisesRegex(DesktopError,"self_review_value"):
+            self.service.preview("viewer","send",self.auth)
+        self.native.assert_called_once()
 
     def test_variable_message_requires_confirmed_input_then_one_send_and_verifies_append(self):
         self.prepare()
@@ -126,3 +176,49 @@ class GeneralReviewApiTests(TestCase):
             self.assertEqual(response.status_code,200)
             self.assertEqual(response.headers["cache-control"],"no-store")
             self.assertEqual(service.run.call_args.kwargs["text"],TEXT)
+
+    def test_deferred_input_confirm_returns_polling_job_before_slow_preflight_and_executes_once(self):
+        from threading import Event
+        import time
+        entered,release=Event(),Event()
+        path="/v1/desktop/chat-send/current-caret-review"
+        headers={"Authorization":"Bearer fixture"}
+        draft={"action":"draft","ticket":"x"*30,"confirmed":True,"identity_confirmed":True}
+        expected={"state":"draft_attempted","input_dispatch":"keys_attempted","value_verification":"readback_unavailable","send_dispatched":False}
+        def slow(*args,**kwargs):
+            entered.set()
+            try:
+                if not release.wait(2):
+                    raise RuntimeError("fixture timeout")
+                args[2]()
+                return expected
+            finally:
+                release.set()
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"_tab_jobs",main.TabJobs()),patch.object(main,"_current_caret_review") as service:
+            service.run.side_effect=slow
+            client=TestClient(main.app)
+            for body in (
+                {"action":"preview_draft","text":TEXT},
+                {"action":"preview_send"},
+                {"action":"send","ticket":"x"*30,"confirmed":True,"identity_confirmed":True,"request_id":RID},
+                {**draft,"identity_confirmed":False},
+            ):
+                self.assertEqual(client.post(path+"?deferred=true",headers=headers,json=body).status_code,422)
+            service.run.assert_not_called()
+            start=client.post(path+"?deferred=true",headers=headers,json=draft)
+            try:
+                self.assertEqual(start.status_code,202,start.text)
+                self.assertTrue(entered.wait(1))
+                poll="/v1/desktop/chat-send/tab-job/"+start.json()["job_id"]
+                self.assertEqual(client.get(poll,headers=headers).status_code,202)
+                self.assertEqual(client.get(poll,headers={"Authorization":"Bearer other"}).status_code,404)
+            finally:
+                release.set()
+            for _ in range(30):
+                result=client.get(poll,headers=headers)
+                if result.status_code!=202:break
+                time.sleep(.01)
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json(),expected)
+            self.assertEqual(client.get(poll,headers=headers).json(),expected)
+            service.run.assert_called_once()

@@ -5,7 +5,7 @@ or UIA operation. A room must have been compared in this viewer session.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass,field,replace
 import hashlib
 import json
 import re
@@ -45,6 +45,8 @@ class Target:
     focus: Focus
     native: Native
     rect: tuple[int,int,int,int]
+    # Diagnostic read routing, never a pin or action/recipient authorization.
+    room_evidence: str|None=field(default=None,compare=False)
 
     def identity(self):
         # The Linux and Windows PID namespaces are independent. Same PID or
@@ -53,7 +55,8 @@ class Target:
 
     def public(self):
         return {"scope":self.scope,"title":self.focus.title,
-                "x11_window":self.focus.window,"hwnd":self.native.hwnd}
+                "x11_window":self.focus.window,"hwnd":self.native.hwnd,
+                **({"room_evidence":self.room_evidence} if self.room_evidence else {})}
 
 
 @dataclass(frozen=True)
@@ -292,12 +295,14 @@ class WindowSwitch:
             self._observed_foreground=identity
 
     def active_target(self,authorization,authorize,*,verified_open=None,invalidate=None,
-                      lock_timeout=3):
+                      lock_timeout=3,previous_room=None):
         """Read the exact current X11+Win32 foreground; never switch or raise.
 
         A non-main Kakao HWND isn't automatically a chat: a notification or
         other popup can have its own title. Only a previously proven opened
         room or the session's exact room pin can authorize auto room scope.
+        A previously confirmed exact root may be a *read-only* room reader
+        candidate when the provider temporarily omits structural properties.
         """
         with desktop_transaction(timeout=lock_timeout):
             authorize()
@@ -323,7 +328,13 @@ class WindowSwitch:
                          not (pin is not None and pin.focus==focus and pin.identity()!=target.identity()))
                     )
                     if not known and not self._structural_room(target,authorize):
-                        target=Target("popup_or_unverified",target.focus,target.native,target.rect)
+                        # An expired/foreign/replaced root or contradictory
+                        # native pin cannot inherit historic room evidence.
+                        conflict=pin is not None and pin.focus==focus and pin.identity()!=target.identity()
+                        if not conflict and previous_room is not None and previous_room(target):
+                            target=replace(target,room_evidence="previously_verified_exact")
+                        else:
+                            target=Target("popup_or_unverified",target.focus,target.native,target.rect)
                 if _x11_foreground()!=target.focus.window:
                     raise WindowSwitchError("window_switch_source_unverified")
                 authorize()
@@ -362,12 +373,13 @@ class WindowSwitch:
         authorize()
 
     def active_status(self,authorization,authorize,*,verified_open=None,invalidate=None,
-                      remember=None):
+                      remember=None,previous_room=None):
         target=self.active_target(authorization,authorize,verified_open=verified_open,
-                                  invalidate=invalidate,lock_timeout=.25)
+                                  invalidate=invalidate,lock_timeout=.25,previous_room=previous_room)
         if remember is not None:
             remember(target)
-        return {"state":"verified" if target is not None and target.scope in {"main","room"} else "unverified",
+        return {"state":"verified" if target is not None and target.scope in {"main","room"} and
+                target.room_evidence!="previously_verified_exact" else "unverified",
                 # Native owner/XID/HWND/foreground are already verified by
                 # active_target. A room type is not necessary for read-only
                 # diagnostics, but this flag never authorizes native actions.

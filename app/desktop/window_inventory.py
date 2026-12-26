@@ -130,6 +130,10 @@ class WindowInventory:
         with self._lock:
             self._known=OrderedDict((k,v) for k,v in self._known.items() if v>now)
             pair=(key,ident)
+            conflict=room_pin is not None and getattr(room_pin,"focus",None)==item.focus and not pinned
+            if conflict:
+                self._known.pop(pair,None)
+                return "popup_or_unverified"
             if pinned or (isinstance(verified_open,Focus) and verified_open==item.focus and item.native.foreground):
                 self._known[pair]=now+_TTL
                 self._known.move_to_end(pair)
@@ -149,7 +153,8 @@ class WindowInventory:
 
     def remember_active(self,authorization,target):
         """Carry a previously verified exact room identity into this viewer's list."""
-        if target is None or target.scope!="room" or not target.native.foreground:
+        if (target is None or target.scope!="room" or not target.native.foreground or
+                target.room_evidence=="previously_verified_exact"):
             return
         key=_hash(authorization)
         item=Observed(target.focus,target.native,target.rect)
@@ -159,6 +164,22 @@ class WindowInventory:
             self._known.move_to_end(pair)
             while len(self._known)>64:
                 self._known.popitem(last=False)
+
+    def previous_room(self,authorization,target):
+        """Session-scoped historic hint for an already rebound read-only root.
+
+        Both process lifetimes and handles are included; neither a title nor
+        an inventory opaque ID suffices. Reading a hint never extends its TTL.
+        """
+        if target.scope!="room" or not target.native.foreground:
+            return False
+        key=_hash(authorization)
+        item=Observed(target.focus,target.native,target.rect)
+        pair=(key,item.identity())
+        with self._lock:
+            now=self.clock()
+            self._known=OrderedDict((k,v) for k,v in self._known.items() if v>now)
+            return pair in self._known
 
     def inventory(self,authorization,authorize,*,verified_open=None,room_pin=None):
         key=_hash(authorization)

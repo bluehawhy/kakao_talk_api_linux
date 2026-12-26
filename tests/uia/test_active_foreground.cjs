@@ -161,3 +161,15 @@ test("completion refresh keeps the already observed room and rejects pre-complet
   assert.deepEqual(f.events,['room','main']);
   f.world.window.fire('kakao-chat-window-closed');assert.equal(f.el('uia-diagnostic-scope').value,null);
 });
+
+test("historic exact room is available to read with an unverified structure only when the response explicitly says readable",async()=>{
+  const previous={...room,room_evidence:"previously_verified_exact"};
+  let result={state:"unverified",active_window:previous,readable:true};
+  const f=fixture(path=>path.endsWith("/active")?result:list);
+  f.ready();await f.poll();
+  assert.equal(f.el("uia-diagnostic-scope").value,"room");
+  assert.match(f.el("uia-diagnostic-scope").textContent,/이전 동일 창 확인 · 읽기 전용/);
+  result={...result,readable:false};await f.poll();
+  assert.equal(f.el("uia-diagnostic-scope").value,null);
+  assert.equal(f.requests.filter(r=>r.options?.method==="POST").length,0);
+});

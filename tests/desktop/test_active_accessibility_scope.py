@@ -174,3 +174,78 @@ class ActiveScopeTests(TestCase):
             self.assertEqual(response.status_code,401)
             self.assertEqual(response.headers["Cache-Control"],"no-store")
             status.assert_not_called()
+
+    def test_earlier_exact_room_is_consistently_readable_after_new_room_and_missing_structure(self):
+        from app.desktop.window_inventory import WindowInventory,Observed
+        now=[100.]
+        inventory=WindowInventory(desktop=Mock(),clock=lambda:now[0])
+        viewer="Bearer synthetic"
+        inventory.remember_active(viewer,ROOM)
+        other=replace(ROOM,focus=replace(ROOM.focus,window=21,keyboard_window=21),native=replace(ROOM.native,hwnd=203))
+        # The latest Open records another room; the old header/composer probe
+        # can temporarily report unverified when Wine has not repainted it.
+        self.assertEqual(inventory._scope(s._hash(viewer),Observed(ROOM.focus,ROOM.native,ROOM.rect),other.focus,None),"room")
+        status=self.service.active_status(viewer,self.auth,verified_open=other.focus,
+             previous_room=lambda t:inventory.previous_room(viewer,t),
+             remember=lambda t:inventory.remember_active(viewer,t))
+        self.assertEqual(status["active_window"]["scope"],"room")
+        self.assertEqual(status["active_window"]["room_evidence"],"previously_verified_exact")
+        self.assertEqual(status["state"],"unverified")  # historical hint, not current structural proof
+        self.assertTrue(status["readable"])
+        self.assertEqual(self.run.call_count,1)
+        self.assertIsNone(self.service._pin(viewer))
+        # Cache-only reads do not become fresh verified observations.
+        now[0]=100.+3601.
+        status=self.service.active_status(viewer,self.auth,verified_open=other.focus,
+             previous_room=lambda t:inventory.previous_room(viewer,t))
+        self.assertEqual(status["active_window"]["scope"],"popup_or_unverified")
+        self.service.desktop.raise_active_window.assert_not_called()
+
+    def test_previous_room_receipt_cannot_override_conflicting_native_pin(self):
+        viewer="Bearer synthetic"
+        old=replace(ROOM,native=replace(ROOM.native,hwnd=99))
+        self.service._rooms[s._hash(viewer)]=s.RoomPin(old,200.)
+        previous=Mock(return_value=True)
+        self.assertEqual(self.service.active_status(viewer,self.auth,
+            verified_open=ROOM.focus,previous_room=previous)["active_window"]["scope"],"popup_or_unverified")
+        previous.assert_not_called()
+
+    def test_previous_room_still_runs_fresh_room_reader_and_never_promotes_pin_or_actions(self):
+        client=TestClient(main.app);path="/v1/desktop/chat-send/accessibility/names?scope=auto"
+        target=replace(ROOM,room_evidence="previously_verified_exact")
+        bubble={"id":1,"proof":"value_readonly","name":"","value":"합성 본문","text":None}
+        data={"bounds":list(ROOM.rect),"total":1,"rows":[],"names":[],"name_scope":"verified_chat_room",
+            "context_binding":{"scope":"room","x11_window":ROOM.focus.window,"hwnd":ROOM.native.hwnd,"win32_pid":ROOM.native.pid},
+            "window_identity":{"x11":{"rect":list(ROOM.rect)}},"_native_scope_title":ROOM.focus.title,
+            "actionable":[],"room_frame_stable":True,"room_edit_diagnostics":[],"room_native_edit_probe":"missing",
+            "room_edit_hits":[],"room_bubble_reads":[bubble]}
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),              patch.object(main._window_switch,"active_target",return_value=target),              patch.object(main._window_switch,"remember_snapshot") as pin,              patch.object(main._window_switch,"recheck_read_only_room") as recheck,              patch.object(main._uia_diagnostics,"issue") as issue,              patch.object(main.uia_overlay,"inspect",return_value=data) as inspect:
+            response=client.post(path,headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            body=response.json();self.assertEqual(body["room_bubble_reads"],[bubble])
+            self.assertTrue(inspect.call_args.kwargs["read_bubbles"])
+            self.assertEqual(inspect.call_args.kwargs["expected_room_focus"],ROOM.focus)
+            self.assertEqual(body["active_window"]["room_evidence"],"previously_verified_exact")
+            self.assertNotIn("action_ticket",body);issue.assert_not_called();pin.assert_not_called()
+            recheck.assert_called_once()
+
+    def test_previous_room_provider_failure_uses_new_same_root_generic_read_only(self):
+        client=TestClient(main.app);path="/v1/desktop/chat-send/accessibility/names?scope=auto"
+        target=replace(ROOM,room_evidence="previously_verified_exact")
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),              patch.object(main._window_switch,"active_target",return_value=target),              patch.object(main._window_switch,"recheck_read_only_room") as guard,              patch.object(main._window_switch,"remember_snapshot") as pin,              patch.object(main._uia_diagnostics,"issue") as issue,              patch.object(main.uia_overlay,"inspect",side_effect=DesktopError("accessibility_provider_unavailable")) as inspect,              patch.object(main.active_window_read,"inspect",return_value={"name_scope":"verified_kakao_window"}) as generic:
+            response=client.post(path,headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json()["room_read_fallback"],"room_provider_unavailable")
+            self.assertEqual(response.json()["active_window"],target.public())
+            self.assertEqual(generic.call_args.args[0].scope,"popup_or_unverified")
+            self.assertEqual(generic.call_args.args[0].native,target.native)
+            self.assertNotIn("room_bubble_reads",response.json())
+            self.assertNotIn("action_ticket",response.json())
+            guard.assert_called_once();issue.assert_not_called();pin.assert_not_called()
+            generic.reset_mock();guard.side_effect=DesktopError("accessibility_window_changed")
+            response=client.post(path,headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,409);generic.assert_not_called()
+            guard.reset_mock();guard.side_effect=None
+            inspect.side_effect=DesktopError("accessibility_window_changed")
+            response=client.post(path,headers={"Authorization":"Bearer synthetic"})
+            self.assertEqual(response.status_code,409);generic.assert_not_called();guard.assert_not_called()

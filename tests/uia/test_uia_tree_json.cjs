@@ -354,3 +354,18 @@ test("explicit composer diagnosis exposes provider text only in an active room, 
   assert.deepEqual(JSON.parse(f.el("json").value),report);
   f.session("");assert.equal(f.el("json").value,"");assert.equal(f.el("composer").disabled,true);
 });
+
+test("previously confirmed same room can use generic raw tree when room provider unavailable",async()=>{
+  const active={scope:"room",title:"합성 방",x11_window:101,hwnd:201,room_evidence:"previously_verified_exact"};
+  const data={...tree,name_scope:"verified_kakao_window",requested_scope:"auto",active_window:active,
+    context_binding:{scope:"window",x11_window:101,hwnd:201,win32_pid:301,foreground:true},
+    room_read_fallback:"room_provider_unavailable",password_ids:[],
+    names:[{id:1,status:"empty",source:"uia_current_name",name:""},{id:3,status:"read",source:"uia_current_name",name:"합성"}],
+    operation_facts:{provider_available:true,element_count:3,visible_count:2,header_count:1,edit_count:0,history_count:0,button_count:0,room_structure_verified:false,native_edit_probe:"missing",password_geometry_complete:true}};
+  const f=fixture(()=>data);f.session("viewer");f.scope("room","observe",active);await f.el("button").fire("click");
+  const raw=JSON.parse(f.el("json").value);
+  assert.equal(raw.room_read_fallback,"room_provider_unavailable");
+  assert.equal(raw.active_window.scope,"room");assert.equal(raw.context_binding.scope,"window");
+  assert.equal(raw.names.length,2);assert.equal(raw.room_bubble_reads,undefined);
+  assert.match(f.el("status").textContent,/전용 공급자 미제공/);
+});

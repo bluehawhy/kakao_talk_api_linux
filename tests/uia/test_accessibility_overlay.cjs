@@ -534,3 +534,22 @@ test("same-handle room classification in auto response can mature within the ser
   assert.equal(f.el("dialog").open,true);assert.match(f.el("title").textContent,/열린 대화창/);
   assert.equal(f.el("frame").attrs["data-preview"],"screenshot");assert.equal(f.requests.length,1);
 });
+
+test("previously confirmed exact room shows generic capture with honest provider-unavailable label and zero action rights",async()=>{
+  const active={...observedRoom,room_evidence:"previously_verified_exact"};
+  const data={...example,name_scope:"verified_kakao_window",
+    context_binding:{scope:"window",x11_window:active.x11_window,hwnd:active.hwnd,win32_pid:301,foreground:true},
+    active_window:active,requested_scope:"auto",room_read_fallback:"room_provider_unavailable",
+    operation_facts:{provider_available:true,element_count:2,visible_count:2,header_count:1,edit_count:0,history_count:0,button_count:0,
+      room_structure_verified:false,native_edit_probe:"missing",password_geometry_complete:true},
+    password_ids:[],frame_stable:true,action_ticket:"a".repeat(32),actionable:[{id:1,kind:"chat_tab"}]};
+  const f=fixture(()=>data);let accept=0;f.world.uiaNumberActions={begin:()=>1,accept:()=>accept++};
+  f.session("viewer");f.scope("room","observe",active);
+  await f.el("button").fire("click");
+  assert.equal(f.el("dialog").open,true);assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
+  assert.match(f.el("title").textContent,/열린 대화창 · 전용 공급자 미제공/);
+  assert.match(f.el("status").textContent,/말풍선 진단 미제공/);assert.equal(accept,0);
+  assert.match(f.el("summary").textContent,/room_provider_unavailable/);
+  data.active_window={...active,hwnd:202};await f.el("button").fire("click");
+  assert.match(f.el("status").textContent,/accessibility_scope_mismatch/);
+});

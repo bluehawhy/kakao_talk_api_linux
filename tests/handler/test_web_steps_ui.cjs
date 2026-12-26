@@ -146,7 +146,7 @@ test("ordinary draft offers a one-use current-room review when Value is absent",
   let drafts=0;
   const f=fixture(s.slice(a),b=>{
     if(b.action==="draft"&&drafts++===0)return preview("draft");
-    if(b.action==="draft")return {state:"draft_attempted"};
+    if(b.action==="draft")return {state:"draft_attempted",input_dispatch:"keys_attempted",value_verification:"provider_unavailable_before_input",send_dispatched:false};
     if(b.action==="preview_send")return preview("send");
     if(b.action==="send")return {state:"outgoing_bubble_verified"};
   });
@@ -161,6 +161,11 @@ test("ordinary draft offers a one-use current-room review when Value is absent",
   await f.get("current-caret-confirm").fire("click");
   assert.equal(f.requests.length,2);
   assert.deepEqual(f.requests[1].body,{action:"draft",ticket:"draft-proof",confirmed:true,identity_confirmed:true});
+  assert.equal(f.requests[1].path,"/v1/desktop/chat-send/current-caret-review?deferred=true");
+  assert.match(f.get("web-chat-send-status").textContent,/키 입력을 한 번 실행.*아직 보내지.*UIA가 작성란 값을 제공하지 않아/);
+  assert.doesNotMatch(f.get("web-chat-send-status").textContent,/정확한 메시지가 입력됐/);
+  await f.get("current-caret-confirm").fire("click");
+  assert.equal(f.requests.length,2);
   await f.get("web-chat-send-button").fire("click");
   assert.deepEqual(f.requests[2].body,{action:"preview_send"});
   assert.equal(f.get("current-caret-confirm").disabled,true);
@@ -169,6 +174,28 @@ test("ordinary draft offers a one-use current-room review when Value is absent",
   f.get("current-caret-agree").fire("change");
   await f.get("current-caret-confirm").fire("click");
   assert.equal(f.requests.length,4);
+  assert.equal(f.requests[3].path,"/v1/desktop/chat-send/current-caret-review");
   assert.deepEqual(f.requests[3].body,{action:"send",ticket:"send-proof",confirmed:true,identity_confirmed:true,request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"});
   assert.match(f.get("web-chat-send-status").textContent,/새로 보낸 말풍선/);
+});
+
+test("lost reviewed-draft job response never repeats native input or implies send",async()=>{
+  const script=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=script.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  let first=true;
+  const f=fixture(script.slice(a),b=>{
+    if(first){first=false;return {state:"preview",stage:"draft",target:"current",room_name:"합성방",
+      test_text:"합성 문구",ticket:"one-use-fixture",png:"aGVsbG8="};}
+    throw Object.assign(Error("response lost"),{code:"service_unavailable"});
+  });
+  f.get("web-chat-send-text").value="합성 문구";
+  await f.get("web-chat-send-draft").fire("click");
+  f.get("current-caret-image").fire("load");
+  f.get("current-caret-agree").checked=true;
+  f.get("current-caret-agree").fire("change");
+  await f.get("current-caret-confirm").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/입력 응답을 확인하지 못했어요.*작성란부터 확인.*전송하지는 않았어요.*다시 입력하지/);
+  await f.get("current-caret-confirm").fire("click");
+  assert.equal(f.requests.length,2);
+  assert.equal(f.requests[1].path,"/v1/desktop/chat-send/current-caret-review?deferred=true");
 });

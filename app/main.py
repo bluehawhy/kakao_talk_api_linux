@@ -1,6 +1,7 @@
 """HTTP surface for the container; unsupported Kakao operations fail closed."""
 
 from __future__ import annotations
+from dataclasses import replace
 
 import asyncio
 import base64
@@ -1229,7 +1230,8 @@ def active_accessibility_scope(authorization: str | None = Header(default=None))
         result=_window_switch.active_status(authorization,authorize,
             verified_open=_current_chat.verified_open_focus(),
             invalidate=_uia_diagnostics.invalidate_all,
-            remember=lambda target:_window_inventory.remember_active(authorization,target))
+            remember=lambda target:_window_inventory.remember_active(authorization,target),
+            previous_room=lambda target:_window_inventory.previous_room(authorization,target))
         return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)
@@ -1253,7 +1255,8 @@ def inspect_accessibility_composer(authorization: str | None = Header(default=No
             authorize()
             target = _window_switch.active_target(authorization, authorize,
                 verified_open=_current_chat.verified_open_focus(),
-                invalidate=_uia_diagnostics.invalidate_all)
+                invalidate=_uia_diagnostics.invalidate_all,
+                previous_room=lambda target:_window_inventory.previous_room(authorization,target))
             result = composer_sources.inspect(target, authorize, _window_switch.recheck_read_only_room)
             return JSONResponse(result, headers=NO_STORE)
     except HTTPException as exc:
@@ -1284,7 +1287,8 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
             if scope=="auto":
                 auto_target=_window_switch.active_target(authorization,authorize,
                     verified_open=_current_chat.verified_open_focus(),
-                    invalidate=_uia_diagnostics.invalidate_all)
+                    invalidate=_uia_diagnostics.invalidate_all,
+                    previous_room=lambda target:_window_inventory.previous_room(authorization,target))
                 if auto_target is None or auto_target.scope not in {"main","room","popup_or_unverified"}:
                     raise DesktopError("accessibility_active_scope_unverified")
                 if auto_target.scope=="popup_or_unverified":
@@ -1293,13 +1297,27 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                 scope=auto_target.scope
                 _window_inventory.remember_active(authorization,auto_target)
             read_bubbles=scope=="room" and bubbles
-            data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,
+            try:
+                data=uia_overlay.inspect(authorize,include_names=True,native_context=True,allow_current_room=True,
                                      scope=scope,read_bubbles=read_bubbles,
                                      allow_unpainted_read=scope is not None,
                                      provider_diagnostics=scope=="main" or read_bubbles,
                                      diagnostic_preview=image and scope is not None,
                                      **({"expected_room_focus":auto_target.focus}
                                         if auto_target is not None and scope=="room" else {}))
+            except (DesktopError,ValueError,OSError) as exc:
+                if (auto_target is None or auto_target.room_evidence!="previously_verified_exact" or
+                        str(exc) in {"accessibility_window_changed","accessibility_geometry_mismatch",
+                                     "accessibility_context_binding_unverified","accessibility_room_not_active"}):
+                    raise
+                # No room values or tickets from a partial attempt. Recheck
+                # the exact root before making a separate generic read.
+                _window_switch.recheck_read_only_room(auto_target,authorize)
+                fallback=replace(auto_target,scope="popup_or_unverified")
+                result=active_window_read.inspect(fallback,authorize,_window_switch.recheck_read_only_target,image=image)
+                result["active_window"]=auto_target.public()
+                result["room_read_fallback"]="room_provider_unavailable"
+                return JSONResponse(result,headers=NO_STORE)
             keys=("bounds","total","rows","name_scope","names")
             result={key:data[key] for key in keys}
             for key in ("window_identity","context_binding","window_contexts","coordinate_context","list_names_read_only","frame_stable","raw_name_scope","list_name_provider"):
@@ -1322,8 +1340,12 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                 result["requested_scope"]=requested_scope
                 result["active_window"]={"scope":scope,"title":data["_native_scope_title"],
                                         "x11_window":binding["x11_window"],"hwnd":binding["hwnd"]}
+                if auto_target is not None and auto_target.room_evidence=="previously_verified_exact":
+                    result["active_window"]["room_evidence"]=auto_target.room_evidence
                 result["switch_room_title"]=(_window_switch.remember_snapshot(data,authorization,authorize,verified_open=_current_chat.verified_open_focus())
-                                             if scope=="room" and data.get("frame_stable",True) else _window_switch.room_title(authorization))
+                                             if scope=="room" and data.get("frame_stable",True) and
+                                             not (auto_target and auto_target.room_evidence=="previously_verified_exact")
+                                             else _window_switch.room_title(authorization))
             if data["name_scope"]=="verified_chat_room":
                 for key in ("room_edit_diagnostics","room_native_edit_probe","room_frame_stable",
                             "window_identity","room_edit_hits"):
@@ -2697,15 +2719,14 @@ class CurrentCaretReviewRequest(BaseModel):
 
 
 @app.post("/v1/desktop/chat-send/current-caret-review")
-def current_caret_review(body: CurrentCaretReviewRequest, authorization: str | None=Header(default=None)):
+def current_caret_review(body: CurrentCaretReviewRequest, authorization: str | None=Header(default=None),
+                         deferred: bool=False):
     """Use the same reviewed caret path for arbitrary user-entered text.
 
     Preview is read-only. An opaque, single-use ticket binds text and active
     room to the confirmed screenshot; neither action accepts replacement text.
     """
-    def auth():
-        authorize_viewer_session(authorization)
-    auth()
+    authorize_viewer_session(authorization)
     fields=body.model_fields_set
     expected={
         "preview_draft":{"action","text"},
@@ -2719,6 +2740,21 @@ def current_caret_review(body: CurrentCaretReviewRequest, authorization: str | N
         body.action in {"draft","send"} and (body.confirmed is not True or body.identity_confirmed is not True)
     ):
         return JSONResponse({"detail":{"code":"invalid_chat_request"}},status_code=422,headers=NO_STORE)
+    # Confirming one draft may need more than the gateway's 30s request
+    # budget even before any keys. Poll a single session-bound job; do not
+    # permit send or preview to be queued through this new route.
+    if deferred:
+        return _defer_tab(authorization,body.action=="draft",
+                          lambda guard:_run_current_caret_review(body,authorization,guard))
+    return _run_current_caret_review(body,authorization)
+
+
+def _run_current_caret_review(body,authorization,guard=lambda:None):
+    def auth():
+        guard()
+        authorize_viewer_session(authorization)
+        guard()
+    auth()
     try:
         result=_current_caret_review.run(authorization,body.action,auth,text=body.text,
             ticket=body.ticket,request_id=str(body.request_id) if body.request_id else None,

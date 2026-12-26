@@ -166,3 +166,16 @@ test("unknown exact foreground permits diagnostic only and cannot dispatch numbe
   assert.equal(text.disabled,true);assert.equal(send.disabled,true);await send.fire("click");
   assert.equal(f.requests.length,1);
 });
+
+test("previously confirmed room hint cannot enable a write or numbered action",async()=>{
+  const active={scope:"room",title:"합성 방",x11_window:101,hwnd:201,room_evidence:"previously_verified_exact"};
+  const f=fixture(()=>({...snapshot,name_scope:"verified_chat_room",active_window:active,
+    context_binding:{scope:"room",x11_window:101,hwnd:201,win32_pid:301,foreground:true}}));
+  f.session("viewer");const scope=f.el("uia-diagnostic-scope");
+  scope.value="room";scope._uiaActiveWindow=active;f.world.window.fire("kakao-uia-foreground");
+  await f.el("uia-tree-button").fire("click");f.el("uia-tree-dialog").close();
+  const text=f.el("uia-number-text"),send=f.el("uia-number-input");
+  text.value="read only";text.fire("input");
+  assert.equal(text.disabled,true);assert.equal(send.disabled,true);await send.fire("click");
+  assert.equal(f.requests.length,1);
+});

@@ -88,3 +88,19 @@ class WindowInventoryTests(TestCase):
         self.measure.side_effect=sample
         windows=self.inventory.inventory(self.viewer,self.auth)["windows"]
         self.assertEqual([w["x11_window"] for w in windows],[1,2,3])
+
+    def test_historic_read_hint_requires_both_process_lifetimes_and_exact_window(self):
+        original=replace(ROOM,scope="room",native=replace(ROOM.native,foreground=True))
+        self.inventory.remember_active(self.viewer,original)
+        self.assertTrue(self.inventory.previous_room(self.viewer,original))
+        self.assertFalse(self.inventory.previous_room("Bearer other",original))
+        for field in ("hwnd","pid","process_start"):
+            value=getattr(original.native,field)
+            changed=replace(original,native=replace(original.native,**{field:value+1 if isinstance(value,int) else value+"1"}))
+            self.assertFalse(self.inventory.previous_room(self.viewer,changed))
+        for field in ("window","pid","process_start","title"):
+            value=getattr(original.focus,field)
+            changed=replace(original,focus=replace(original.focus,**{field:value+1 if isinstance(value,int) else value+"1"}))
+            self.assertFalse(self.inventory.previous_room(self.viewer,changed))
+        self.assertFalse(self.inventory.previous_room(self.viewer,replace(original,scope="popup_or_unverified")))
+        self.assertFalse(self.inventory.previous_room(self.viewer,replace(original,native=replace(original.native,foreground=False))))
