@@ -10,7 +10,8 @@ from app.handler.named_chat import NamedChatError
 from app.uia.native_history_bottom import probe_history_bottom, viewport_spec
 from app.handler.strict_send_proof import SendProofError, capture_tail, prove_append, require_same_presend
 from app.handler.visual_composer import _digest
-from app.handler.web_steps import ChatSteps, StageSlot
+from app.handler import chat_actions
+from app.handler.web_steps import StageSlot
 
 
 class StrictDirectSend:
@@ -65,8 +66,7 @@ class StrictDirectSend:
 
     def diagnose_room(self,name,authorize):
         """Read provider evidence separately, without reading outgoing text."""
-        if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
-            raise NamedChatError("invalid_chat_request",422)
+        chat_actions.validate_room_name(name)
         current=self.current
         with desktop_transaction(timeout=4):
             focus=current.focus(authorize)
@@ -92,9 +92,8 @@ class StrictDirectSend:
                     "history_bottom":"verified" if bottom is True else ("not_at_bottom" if bottom is False else "unavailable")}
 
     def run(self,stage,session,name,text,request_id,authorize,*,ticket=None):
-        ChatSteps.valid_text(text)
-        if not isinstance(name,str) or not name or name.strip()!=name or len(name)>120 or not name.isprintable():
-            raise NamedChatError("invalid_chat_request",422)
+        chat_actions.validate_text(text)
+        chat_actions.validate_room_name(name)
         ledger=self.current.service.ledger
         fingerprint=self.current.service._fingerprint("\0strict-direct:"+name,text)
         expected_digest=self.slot.digest(text)

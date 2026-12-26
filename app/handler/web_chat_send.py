@@ -11,8 +11,8 @@ from app.handler.closed_room_target import ClosedRoomError
 from app.handler.hybrid_room import HybridRoom
 from app.desktop.desktop_control import DesktopError, desktop_transaction
 from app.handler.internal_room_target import RoomTargetError, assert_unique_room
-from app.selftest.internal_self_test import SendUnconfirmed
-from app.handler.named_chat import Ledger, NamedChatError
+from app.handler import chat_actions
+from app.handler.named_chat import Ledger, NamedChatError, PreparedDispatch
 from app.runtime.operation_log import Event, Outcome, Phase, Reason, Step, conclude, emit, phase, traced
 
 
@@ -46,11 +46,12 @@ class WebChatSend:
     @traced(Step.SEND)
     def run(self,request_id,name,text,authorize,*,uia_only=False):
         with phase(Phase.VALIDATE):
-            if (not name or name.strip()!=name or len(name)>120 or not name.isprintable()
-                    or not text.strip() or len(text)>512 or len(text.encode())>2048
-                    or not all(c.isprintable() or c=="\u200d" for c in text)):
+            try:
+                chat_actions.validate_room_name(name)
+                chat_actions.validate_text(text)
+            except NamedChatError:
                 emit(Step.SEND, Event.INVALID_INPUT)
-                raise NamedChatError("invalid_chat_request",422)
+                raise
         with desktop_transaction(timeout=5):
             with phase(Phase.AUTHORIZE):
                 authorize()
@@ -72,44 +73,32 @@ class WebChatSend:
                     conclude(Outcome.REJECTED)
                 return state
             self.ledger.begin(request_id,fingerprint)
-            reserved = False
+            dispatch = PreparedDispatch(self.ledger, request_id)
             failure = Reason.SEND_TARGET
 
             def guard_send():
-                # Reserve before emitting the input event. If anything fails
-                # afterwards, callers must check delivery rather than resend.
-                nonlocal reserved
                 authorize()
                 assert_unique_room(name,focus)
-                self.ledger.change(request_id,"prepared","dispatching")
-                reserved = True
+                dispatch.reserve()
                 emit(Step.SEND, Event.DISPATCH_RESERVED)
 
             try:
                 with phase(Phase.FIND_TARGET):
                     emit(Step.SEND, Event.TARGET_SEARCH)
                     emit(Step.SEND, Event.AUTO_SEARCH)
-                    focus=self.hybrid.open_uia(name,authorize=authorize)
+                    focus = chat_actions.open_room(self.hybrid, name, authorize)
                 failure = Reason.SEND_FOCUS
                 with phase(Phase.VERIFY_TARGET):
                     authorize()
                     assert_unique_room(name,focus)
                     emit(Step.SEND, Event.TARGET_VERIFIED)
                 failure = Reason.SEND_DRAFT
-                with phase(Phase.ENTER_DRAFT):
-                    emit(Step.SEND, Event.DRAFT_INPUT_REQUESTED)
-                    self.hybrid.paste_accessibility(focus,text,authorize=authorize)
-                with phase(Phase.VERIFY_DRAFT):
-                    self.hybrid.verify_accessibility(focus,text,authorize=authorize)
-                    emit(Step.SEND, Event.DRAFT_VERIFIED)
+                chat_actions.enter_verified_draft(self.hybrid, focus, text, authorize)
                 failure = Reason.SEND_GATE
                 with phase(Phase.DISPATCH):
                     self.hybrid.send_accessibility(focus,text,authorize=authorize,before_dispatch=guard_send)
             except (DesktopError,OSError,ValueError,NamedChatError) as exc:
-                uncertain=reserved or isinstance(exc,SendUnconfirmed)
-                self.ledger.change(request_id,"dispatching" if reserved else "prepared",
-                                   "dispatch_unknown" if uncertain else "blocked")
-                if uncertain:
+                if dispatch.fail(exc):
                     conclude(Outcome.DISPATCH_UNKNOWN)
                     emit(Step.SEND, Event.DISPATCH_UNKNOWN)
                     return "dispatch_unknown"
@@ -118,7 +107,7 @@ class WebChatSend:
                 if isinstance(exc,(ClosedRoomError,RoomTargetError,NamedChatError)):
                     raise
                 raise NamedChatError("send_blocked") from None
-            self.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            dispatch.finish()
             conclude(Outcome.DISPATCH_UNCONFIRMED)
             emit(Step.SEND, Event.DISPATCHED_UNCONFIRMED)
             return "dispatched_unconfirmed"

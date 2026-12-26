@@ -153,6 +153,28 @@ class Ledger:
             raise NamedChatError("request_store_unavailable", 503) from None
 
 
+@dataclass
+class PreparedDispatch:
+    """Record one prepared request across the UIA dispatch boundary."""
+    ledger: Ledger
+    request_id: str
+    reserved: bool = False
+
+    def reserve(self):
+        # Commit the transition before the single native event can be issued.
+        self.ledger.change(self.request_id, "prepared", "dispatching")
+        self.reserved = True
+
+    def fail(self, exc):
+        uncertain = self.reserved or isinstance(exc, SendUnconfirmed)
+        self.ledger.change(self.request_id, "dispatching" if self.reserved else "prepared",
+                           "dispatch_unknown" if uncertain else "blocked")
+        return uncertain
+
+    def finish(self):
+        self.ledger.change(self.request_id, "dispatching", "dispatched_unconfirmed")
+
+
 @dataclass(frozen=True)
 class Stage:
     id: str

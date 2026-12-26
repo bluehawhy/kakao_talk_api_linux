@@ -1303,6 +1303,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                                      allow_unpainted_read=scope is not None,
                                      provider_diagnostics=scope=="main" or read_bubbles,
                                      diagnostic_preview=image and scope is not None,
+                                     room_comparison=scope == "room",
                                      **({"expected_room_focus":auto_target.focus}
                                         if auto_target is not None and scope=="room" else {}))
             except (DesktopError,ValueError,OSError) as exc:

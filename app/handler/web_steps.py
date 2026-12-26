@@ -9,8 +9,8 @@ from fastapi import HTTPException
 from app.desktop.desktop_control import DesktopError, desktop_transaction
 from app.handler.internal_draft import DraftRejected, current_focus
 from app.handler.internal_room_target import RoomTargetError, open_registered_room
-from app.selftest.internal_self_test import SendUnconfirmed
-from app.handler.named_chat import NamedChatError
+from app.handler import chat_actions
+from app.handler.named_chat import NamedChatError, PreparedDispatch
 from app.desktop.window_render import resize_unavailable_login_form
 
 
@@ -179,17 +179,11 @@ class ChatSteps:
         self.open_existing = open_existing
 
     def open(self, session, name, uia_only, authorize):
-        if not name or len(name)>120 or name.strip()!=name or not name.isprintable():
-            raise NamedChatError("invalid_chat_request",422)
+        chat_actions.validate_room_name(name)
         with desktop_transaction(timeout=5):
             authorize()
             self.slot.current = None
-            try:
-                focus = self.open_existing(name)
-            except RoomTargetError as exc:
-                if exc.code!="room_not_found":
-                    raise
-                focus = self.hybrid.open_uia(name,authorize=authorize)
+            focus = chat_actions.open_room(self.hybrid, name, authorize, open_existing=self.open_existing)
             self.hybrid._guard_room(focus,authorize)
             return self._opened(session,name,focus,uia_only)
 
@@ -217,11 +211,7 @@ class ChatSteps:
             self.hybrid._guard_room(focus,authorize)
             return name,focus
 
-    @staticmethod
-    def valid_text(text):
-        if (not text or not text.strip() or len(text)>512 or len(text.encode())>2048 or
-                not all(c.isprintable() or c=="\u200d" for c in text)):
-            raise NamedChatError("invalid_chat_request",422)
+    valid_text = staticmethod(chat_actions.validate_text)
 
     def draft(self,session,ticket,request_id,text,authorize):
         self.valid_text(text)
@@ -232,8 +222,7 @@ class ChatSteps:
             fingerprint=self.service._fingerprint(name,text)
             self.service.ledger.begin(request_id,fingerprint)
             try:
-                self.hybrid.paste_accessibility(focus,text,authorize=authorize)
-                self.hybrid.verify_accessibility(focus,text,authorize=authorize)
+                chat_actions.enter_verified_draft(self.hybrid, focus, text, authorize)
                 authorize()
                 return {"state":"draft_verified","request_id":request_id,
                         "ticket":self.slot.issue(session,"draft",name,focus,strict,request_id,fingerprint)}
@@ -249,22 +238,20 @@ class ChatSteps:
             if pending_id!=request_id or not hmac.compare_digest(fingerprint,self.service._fingerprint(name,text)):
                 self.service.ledger.change(pending_id,"prepared","blocked")
                 raise NamedChatError("stage_expired_or_changed")
-            reserved=False
+            dispatch = PreparedDispatch(self.service.ledger, request_id)
+
             def reserve():
-                nonlocal reserved
                 self.hybrid._guard_room(focus,authorize)
-                self.service.ledger.change(request_id,"prepared","dispatching")
-                reserved=True
+                dispatch.reserve()
+
             try:
                 self.hybrid._guard_room(focus,authorize)
                 self.hybrid.send_accessibility(focus,text,authorize=authorize,before_dispatch=reserve)
             except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
-                if reserved or isinstance(exc,SendUnconfirmed):
-                    self.service.ledger.change(request_id,"dispatching" if reserved else "prepared","dispatch_unknown")
+                if dispatch.fail(exc):
                     return {"state":"dispatch_unknown","delivery_verified":False}
-                self.service.ledger.change(request_id,"prepared","blocked")
                 raise
-            self.service.ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            dispatch.finish()
             result={"state":"dispatched_unconfirmed","delivery_verified":False}
             # A confirmed dispatch is not confirmation of delivery. Offer a
             # fresh room ticket only if the same foreground window still matches.

@@ -205,6 +205,32 @@ def validate_main_provider(data,rows):
     _validate_provider_metadata(data["main_provider_diagnostics"],projections,scoped)
 
 
+def containing_text_ids(data):
+    """Link empty Edits to one enclosing Text by native bounds, without copying text."""
+    scope = set(data.get("raw_name_scope", ()))
+    if not scope:
+        return {}
+    names = {n["id"] for n in data["names"] if n["status"] == "read" and n["name"].strip()}
+    populated = {item["id"] for item in data.get("room_bubble_reads", ())
+                 if any((item[k] or "").strip() for k in ("name", "value", "text"))}
+    conflicts = {d["id"] for d in data.get("room_provider_diagnostics", ())
+                 if any(v["status"] == "conflict" for v in d["sources"].values())}
+    edits = {idx for idx, off, password, _ in data["room_edit_meta"] if off != 1 and password == 0}
+    edits.difference_update(r[0] for r in data.get("room_password_meta", ()) if 1 in r[1:])
+    readable = (scope & names) - conflicts
+    parents = [r for r in data["rows"] if r[5] == 50020 and r[0] in readable]
+    links = {}
+    for idx, x, y, w, h, role, *_ in data["rows"]:
+        if role != 50004 or idx not in edits or idx in populated or idx in names or idx in conflicts:
+            continue
+        matches = [pid for pid, px, py, pw, ph, *_ in parents
+                   if px <= x and py <= y and x + w <= px + pw and y + h <= py + ph
+                   and (pw > w or ph > h)]
+        if len(matches) == 1:
+            links[idx] = matches[0]
+    return links
+
+
 def clipped_edit_masks(data,origin,crop,approved,*,ordinary_preview=False):
     x,y=origin
     left,top,width,height=crop

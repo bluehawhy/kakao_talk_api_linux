@@ -1917,6 +1917,14 @@
         const field=document.getElementById("uia-diagnostic-scope"), a=field._uiaActiveWindow;
         field.textContent=a?"실제 활성 창: "+(a.scope==="popup_or_unverified"?label(field.value==="window"?"window":a.scope):a.room_evidence==="previously_verified_exact"?"열린 대화창 · 이전 동일 창 확인 · 읽기 전용":label(a.scope))+" · "+a.title+" · X11 XID "+windowLabel(a.x11_window)+" · HWND "+windowLabel(a.hwnd):"실제 활성 창: 미확인";
       };
+      // All comparison rectangles use absolute [x, y, width, height] before
+      // projection. A clipped rectangle is never a click or input target.
+      const visibleRect=(native,bounds)=>{
+        const left=Math.max(native[0],bounds[0]),top=Math.max(native[1],bounds[1]);
+        const right=Math.min(native[0]+native[2],bounds[0]+bounds[2]);
+        const bottom=Math.min(native[1]+native[3],bounds[1]+bounds[3]);
+        return left<right&&top<bottom?[left,top,right-left,bottom-top]:null;
+      };
       const coordinateContext=data=>{
         const c=data?.coordinate_context;
         if(!c||!Array.isArray(data.rows)||!Array.isArray(c.rows)||c.rows.length!==data.rows.length)return null;
@@ -1929,7 +1937,21 @@
           if(!Array.isArray(r)||!e||!Number.isSafeInteger(r[0])||e.id!==r[0]||seen.has(e.id)||!rel||!abs||
              abs[0]!==aligned[0]+r[1]||abs[1]!==aligned[1]+r[2]||abs[2]!==r[3]||abs[3]!==r[4]||
              rel[0]!==abs[0]-x11[0]||rel[1]!==abs[1]-x11[1]||rel[2]!==abs[2]||rel[3]!==abs[3])return null;
-          seen.add(e.id);rows.push({id:e.id,window_relative:rel,absolute:abs});
+          const entry={id:e.id,window_relative:rel,absolute:abs};
+          if(e.clipped!==undefined||e.native_absolute!==undefined){
+            const native=rect(e.native_absolute),bounds=rect(data.bounds),win=rect(data.window_identity?.win32?.active?.rect);
+            if(data.name_scope!=="verified_chat_room"||e.clipped!==true||!native||!bounds||!win)return null;
+            const within=visibleRect(native,win),visible=visibleRect(native,bounds);
+            if(!native.every((v,j)=>within?.[j]===v)||native.every((v,j)=>v===abs[j])||
+               !abs.every((v,j)=>visible?.[j]===v))return null;
+            entry.clipped=true;entry.native_absolute=native;
+          }
+          if(e.source==="win32_edit_geometry"){
+            if(data.name_scope!=="verified_chat_room"||data.room_native_edit_probe!=="unique_geometry"||
+               r[5]!==50004||r[7]!==0||r[9]!==0||r[10]!==0||r[0]!==data.total)return null;
+            entry.source=e.source;
+          }
+          seen.add(e.id);rows.push(entry);
         }
         return {x11_origin:x11,aligned_origin:aligned,rows};
       };
@@ -2076,12 +2098,14 @@
         if(ids.size!==diagnostics.length||!Array.from(ids).every(Number.isInteger))return [];
         const roles=main?[50020,50034,50035]:[50004,50020,50034,50035],result=[],seen=new Set();
         const validHr=hr=>Number.isInteger(hr)&&hr>=-2147483648&&hr<=2147483647;
+        const original=new Map((coordinateContext(data)?.rows||[]).filter(r=>r.clipped).map(r=>[r.id,r.native_absolute]));
         for(const p of data[field]){
           if(!p||!Number.isInteger(p.id)||seen.has(p.id)||!ids.has(p.id)||!roles.includes(p.role)||p.offscreen!==0||p.password!==0||
              !validHr(p.offscreen_hr)||!validHr(p.password_hr)||p.offscreen_getter!==(p.offscreen_hr===0?0:-1)||
              p.password_getter!==(p.password_hr===0?0:-1))return [];
           const rows=data.rows.filter(r=>r[0]===p.id);
-          if(rows.length!==1||rows[0][5]!==p.role||![0,1].includes(rows[0][6])||rows[0][3]<8||rows[0][4]<8)return [];
+          const size=original.get(p.id)||rows[0]?.slice(1,5);
+          if(rows.length!==1||rows[0][5]!==p.role||![0,1].includes(rows[0][6])||size[2]<8||size[3]<8)return [];
           seen.add(p.id);result.push({id:p.id,role:p.role,offscreen:0,password:0,offscreen_hr:p.offscreen_hr,password_hr:p.password_hr,
             offscreen_getter:p.offscreen_getter,password_getter:p.password_getter});
         }
@@ -2218,7 +2242,7 @@
         return providerPaths[key]+": "+state+" · "+hr+
           (value.type>=0?" · 형식 "+value.type:"")+(value.length>=0?" · 길이 "+value.length:"");
       }).join("\n"):"";
-      return {roomFallback,responseScope,diagnosticLabel,operationFacts,factsText,passwordIds,decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,listNameProviders,listNameProviderText,namesForDisplay,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow,beginRead,readPending,readEpoch,clearReads};
+      return {visibleRect,roomFallback,responseScope,diagnosticLabel,operationFacts,factsText,passwordIds,decode,bubbleReads,textReads,providerDiagnostics,providerScope,providerText,listNameProviders,listNameProviderText,namesForDisplay,identityText,hitSummary,hitText,selected,label,scopeCheck,failure,scopeErrors,contextSummary,showContext,drawContext,activeWindow,beginRead,readPending,readEpoch,clearReads};
     })();
   </script>
   <script>
@@ -2316,7 +2340,13 @@
                 const {rect,row_ids,footer_geometry,state,in_aligned_view}=row;
                 if(aligned&&in_aligned_view!==(rect[0]>=aligned[0]&&rect[1]>=aligned[1]&&
                    rect[2]<=aligned[0]+aligned[2]&&rect[3]<=aligned[1]+aligned[3]))throw composerError("composer_diagnostic_invalid");
-                return {rect,row_ids,footer_geometry,state,...(typeof in_aligned_view==="boolean"?{in_aligned_view}:{})};
+                const item={rect,row_ids,footer_geometry,state,...(typeof in_aligned_view==="boolean"?{in_aligned_view}:{})};
+                if(aligned&&!in_aligned_view){
+                  const visible=uiaRoomIdentity.visibleRect([rect[0],rect[1],rect[2]-rect[0],rect[3]-rect[1]],aligned);
+                  item.visible_absolute=visible;
+                  item.clipped=visible!==null;
+                }
+                return item;
               });
             };
             if(data.state==="candidates"){
@@ -2437,10 +2467,13 @@
             if(Array.isArray(data.room_edit_diagnostics)){
               // Allowlist diagnostics separately, never copying arbitrary values or handles.
               const fields=["position_ok","width_ok","navigation","visible","native_hwnd","native_root","native_pid","uia_pid","hit_root","hit_pid","uia_same","uia_owned","eligible","password","enabled"];
-              const stages=["position_rejected","width_rejected","navigation_rejected","ownership_rejected","eligible"];
+              const stages=["native_geometry_only","clipped_read_only","position_rejected","width_rejected","navigation_rejected","ownership_rejected","eligible"];
               raw.room_edit_diagnostics=data.room_edit_diagnostics.filter(d=>d&&Number.isInteger(d.id)&&
                 data.rows.some(r=>r[0]===d.id&&r[5]===50004)&&stages.includes(d.stage)).map(d=>{
                 const report={id:d.id,stage:d.stage};
+                if(!normalOnly&&Number.isInteger(d.containing_text_id)&&
+                   data.rows.some(r=>r[0]===d.containing_text_id&&r[5]===50020))
+                  report.containing_text_id=d.containing_text_id;
                 if(["visible","offscreen","unavailable","offscreen_or_unavailable"].includes(d.visibility_state))report.visibility_state=d.visibility_state;
                 for(const field of fields)report[field]=typeof d[field]==="boolean"?d[field]:null;
                 return report;
@@ -2553,7 +2586,8 @@
         const label=v=>typeof v==="string"?(v===""?"(빈 값)":v):"미제공";
         return (entry.proof==="static_text"?"읽기 전용 일반 텍스트":"읽기 전용 말풍선")+" · "+entry.proof+"\nName: "+label(entry.name)+"\nValue: "+label(entry.value)+"\nText: "+label(entry.text);
       };
-      const editStages={position_rejected:"입력칸 예상 위치 불일치",width_rejected:"입력칸 폭 기준 불일치",
+      const editStages={native_geometry_only:"Win32 작성란 위치만 확인 · 동작 불가",clipped_read_only:"일부만 보이는 입력칸 · 동작 불가",
+        position_rejected:"입력칸 예상 위치 불일치",width_rejected:"입력칸 폭 기준 불일치",
         navigation_rejected:"UIA 후보 미선정",ownership_rejected:"창 소유권 검증 실패",eligible:"입력칸 검증 적격"};
       const editDiagnosticText=d=>{
         if(!d)return "";
@@ -2618,7 +2652,7 @@
         for(const r of [...rows].sort((a,b)=>b[3]*b[4]-a[3]*a[4])) {
           const [id,x,y,w,h,role,visible,nav,label,action,flags]=r;
           if(selected!==null && selected!==id) continue;
-          const color=selected===id?"#7ce5ff":flags&128?"#16c784":nav?"#ff9c35":"#7bc8ff";
+          const color=selected===id?"#7ce5ff":snapshot.coordinates.get(id)?.clipped?"#e18aff":flags&128?"#16c784":nav?"#ff9c35":"#7bc8ff";
           svg.append(node("rect",{x,y,width:w,height:h,fill:"none",stroke:color,"vector-effect":"non-scaling-stroke","stroke-width":selected===id?2.5:1,"stroke-dasharray":visible?"none":"4 3"}));
           svg.append(node("rect",{x,y,width:Math.min(w,24),height:Math.min(h,14),fill:color,opacity:.92}));
           svg.append(node("text",{x:x+1,y:y+Math.min(h-1,11),fill:"#101820","font-size":10,"font-weight":"bold"},String(id)));
@@ -2651,12 +2685,17 @@
           const method=[action&1?"Invoke":"",action&2?"Select":"",action&4?"MSAA":""].filter(Boolean).join("/");
           const flagsText=[flags&1?"HWND":"",flags&2?"Root":"",flags&4?"WinPID":"",flags&8?"UIAPID":"",flags&16?"HitRoot":"",flags&32?"HitPID":"",flags&64?"Same":"",flags&128?"확인":"",flags&256?"ID 있음":"",flags&512?"빈 값":flags&1024?"입력값 있음":"",flags&2048?"이름 후보":"",flags&4096?"나 표식":"",flags&8192?"목록 구조 확인":"",flags&65536?"이름 100% 일치":""].filter(Boolean).join("/");
           const editText=snapshot.bubbleReads?.has(id)?"읽기 전용 말풍선 · 입력 동작 불가":editDiagnosticText(snapshot.editDiagnostics.get(id)), hit=snapshot.hits.get(id), coords=snapshot.coordinates.get(id);
-          const location="정렬: "+[x,y,w,h].join(", ")+(coords?"\n창 상대: "+coords.window_relative.join(", ")+"\n절대: "+coords.absolute.join(", "):"");
+          const location="정렬: "+[x,y,w,h].join(", ")+(coords?"\n창 상대: "+coords.window_relative.join(", ")+"\n절대: "+coords.absolute.join(", ")+
+            (coords.clipped?"\n일부 표시 · 원래 절대 좌표: "+coords.native_absolute.join(", "):"")+
+            (coords.source==="win32_edit_geometry"?"\nWin32 작성란 · 위치만 제공":""):"");
+          const enclosingId=snapshot.editDiagnostics.get(id)?.containing_text_id;
+          const reference=Number.isInteger(enclosingId)&&snapshot.names.get(enclosingId)?.status==="read"?
+            "\n이 영역을 포함하는 텍스트 #"+enclosingId+"에서 Name 확인":"";
           const candidate=snapshot.actionable.has(id);
           const actionState=snapshot.roomFallback?"일반 UIA · 대화창 읽기 전용":snapshot.nameScope==="verified_kakao_window"?"창 종류 미확인 · 읽기 전용":snapshot.nameScope==="verified_chat_room"?"대화창 읽기 전용":
             snapshot.nameScope==="signed_in_main"?(candidate?"서버 동작 후보 (실행 전 재검증)":"동작 후보 아님"):"동작 검증 미조회";
           const hitOwnership="HitRoot "+(flags&16?"확인":"미확인")+" · HitPID "+(flags&32?"확인":"미확인");
-          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")+(snapshot.listNameProviders?.has(id)?"\n\n"+uiaRoomIdentity.listNameProviderText(snapshot.listNameProviders.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
+          for(const value of [types[role]||String(role),location,(nav?(labels[label]+" / "+(method||"없음")):"미검사")+"\n"+actionState,((bubbleReadText(snapshot.bubbleReads?.get(id)||snapshot.textReads?.get(id))||nameText(snapshot.names.get(id)))+reference+(snapshot.providerDiagnostics?.has(id)?"\n\n"+uiaRoomIdentity.providerText(snapshot.providerDiagnostics.get(id)):"")+(snapshot.listNameProviders?.has(id)?"\n\n"+uiaRoomIdentity.listNameProviderText(snapshot.listNameProviders.get(id)):"")),hitOwnership+"\n"+(flagsText||"미확인")+(editText?"\n"+editText:"")+
             (hit?"\n"+uiaRoomIdentity.hitSummary(hit)+"\n번호를 눌러 창 관계 상세 보기":"")+
             (snapshot.providerScope?.has(id)?"\n읽기 범위 확인 · 화면 내 · 비밀번호 아님"+(snapshot.providerScope.get(id).offscreen_getter===-1?" · 기존 표시 getter 미지원":visible===0?" · 별도 속성·getter 확인 (기존 표시값 미확인)":"")+(snapshot.providerScope.get(id).password_getter===-1?" · 기존 비밀번호 getter 미지원":""):"")]) {
             const cell=document.createElement("td");cell.textContent=value;cell.style.whiteSpace="pre-wrap";tr.append(cell);
@@ -2674,7 +2713,8 @@
           " · 입력칸 "+edits.length+"개 · 적격 "+edits.filter(d=>d.eligible===true).length+"개"+
           (snapshot.bubbleReads?.size?" · 읽기 전용 말풍선 "+snapshot.bubbleReads.size+"개 · 원문 제공 "+
             [...snapshot.bubbleReads.values()].filter(d=>[d.name,d.value,d.text].some(v=>typeof v==="string"&&v.trim())).length+"개":""):"";
-        const providerSummary=(snapshot.textReads?.size?" · 일반 텍스트 "+snapshot.textReads.size+"개":"")+
+        const clippedCount=[...snapshot.coordinates.values()].filter(row=>row.clipped).length;
+        const providerSummary=(clippedCount?" · 일부 표시 "+clippedCount+"개":"")+(snapshot.textReads?.size?" · 일반 텍스트 "+snapshot.textReads.size+"개":"")+
           (snapshot.providerDiagnostics?.size?" · 공급자 진단 "+snapshot.providerDiagnostics.size+"개":"");
         summary.textContent=(snapshot.presentationLabel||uiaRoomIdentity.label(snapshot.nameScope==="verified_kakao_window"?"window":snapshot.nameScope==="verified_chat_room"?"room":"main"))+" · 전체 "+snapshot.total+"개 · 화면 내 "+snapshot.rows.length+"개 · 후보 "+snapshot.rows.filter(r=>r[7]).length+"개 · 소유권 확인 "+snapshot.rows.filter(r=>r[10]&128).length+"개"+nameSummary+editSummary+nativeSummary+providerSummary+(snapshot.operationFacts?" · "+uiaRoomIdentity.factsText(snapshot.operationFacts):"");
       };
