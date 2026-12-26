@@ -89,3 +89,15 @@ test("parsed timestamp and outgoing unread count display as separate metadata, n
  assert.equal(rows[0].children[1].textContent,"fixed");assert.match(rows[0].children[2].textContent,/오후 3:21/);assert.match(rows[0].children[2].textContent,/1/);
  assert.equal(rows[1].children[2].textContent,"시간: 08:00");assert.equal(rows[2].children.length,2);
 });
+
+test("unclassified parent is counted but no text, sender or clipping is invented",async()=>{
+ const f=harness(path=>path.endsWith("current-room")?room:{
+  room_name:room.room_name,items:[{direction:null,source:null,status:"provider_conflict",text:null}],
+  state:"partial",unclassified_count:1,clipped:true});
+ f.session("fixture");await f.el("read").fire("click");
+ assert.match(f.el("status").textContent,/1개 중 0개.*미분류/);
+ assert.doesNotMatch(f.el("status").textContent,/말풍선을 찾지 못했어요|화면 가장자리/);
+ const row=f.el("items").children[0];
+ assert.match(row.children[0].textContent,/방향 미확인/);
+ assert.match(row.children[1].textContent,/서로 달라/);
+});

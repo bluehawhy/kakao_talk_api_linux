@@ -369,3 +369,51 @@ test("previously confirmed same room can use generic raw tree when room provider
   assert.equal(raw.names.length,2);assert.equal(raw.room_bubble_reads,undefined);
   assert.match(f.el("status").textContent,/전용 공급자 미제공/);
 });
+
+test("composer ambiguity returns every geometry and the separately validated readable providers",async()=>{
+  const active={scope:"room",title:"합성 방",x11_window:101,hwnd:201};
+  const allowed=["uia_current_name","uia_name_property","uia_value_property","uia_value_pattern","uia_text","legacy_name","legacy_value","msaa_value","win32_value","child_name"];
+  const sources=allowed.map(source=>({source,status:"unavailable",length:-1,text:null}));
+  const containers=[50033,50026].map(role=>({role,state:"missing",rect:null,row_id:null,relation:null,sources:[]}));
+  const receipt={state:"candidates",active_window:active,bounds:[0,0,800,600],reason:"multiple_or_duplicate_geometry",
+    footer_candidate_count:2,native_probe_count:2,candidates:[
+    {rect:[20,160,200,190],row_ids:[1],footer_geometry:false,state:"outside_footer_geometry",sources:[]},
+    {rect:[10,485,790,549],row_ids:[2,3],footer_geometry:true,state:"read",native_candidate_count:2,
+      sources,containers,value_state:"unavailable",focus_proof:"unavailable",pointer:"unavailable",send_button_count:1,send_enabled:true},
+    {rect:[15,490,780,542],row_ids:[4],footer_geometry:true,state:"native_candidate_rejected",sources:[]}],action_ticket:"discard"};
+  const f=fixture(()=>receipt);f.session("viewer");f.scope("room","observe",active);
+  await f.el("composer").fire("click");
+  const report=JSON.parse(f.el("json").value);
+  assert.equal(report.state,"candidates");assert.equal(report.candidates.length,3);
+  assert.deepEqual(report.candidates[1].row_ids,[2,3]);assert.equal(report.candidates[1].sources.length,10);
+  assert.equal(report.candidates[2].sources.length,0);assert.equal(report.row_id,undefined);
+  assert.equal(report.action_ticket,undefined);assert.match(f.el("status").textContent,/단일 판정 미확인/);
+  receipt.candidates[2].sources=[{source:"uia_value_property",status:"read",length:6,text:"hidden"}];
+  await f.el("composer").fire("click");
+  assert.doesNotMatch(f.el("json").value,/hidden/);assert.match(f.el("status").textContent,/composer_diagnostic_invalid/);
+});
+test("composer zero-footer response lists visible geometry without a native probe",async()=>{
+  const active={scope:"room",title:"합성 방",x11_window:101,hwnd:201};
+  const data={state:"candidates",active_window:active,bounds:[0,0,1280,800],reason:"no_footer_geometry",
+    footer_candidate_count:0,native_probe_count:0,candidates:[{rect:[90,340,180,357],row_ids:[8],
+      footer_geometry:false,state:"outside_footer_geometry",sources:[]}]};
+  const f=fixture(()=>data);f.session("viewer");f.scope("room","observe",active);
+  await f.el("composer").fire("click");
+  assert.deepEqual(JSON.parse(f.el("json").value),data);
+  assert.match(f.el("status").textContent,/하단 후보 0곳/);
+});
+
+test("native Edit outside the aligned window border is shown as a read-only geometry observation",async()=>{
+  const active={scope:"room",title:"합성 방",x11_window:101,hwnd:201};
+  const sources=["uia_current_name","uia_name_property","uia_value_property","uia_value_pattern","uia_text","legacy_name","legacy_value","msaa_value","win32_value","child_name"].map(source=>({source,status:"unavailable",length:-1,text:null}));
+  const containers=[50033,50026].map(role=>({role,state:"missing",rect:null,row_id:null,relation:null,sources:[]}));
+  const data={state:"read",active_window:active,row_id:2,rect:[0,700,1280,784],value_state:"unavailable",
+    focus_proof:"unavailable",pointer:"unavailable",send_button_count:1,send_enabled:true,sources,containers,
+    bounds:[0,0,1280,800],aligned_bounds:[8,0,1264,800],
+    edit_geometry:[{row_ids:[2],rect:[0,700,1280,784],footer_geometry:true,in_aligned_view:false,state:"read"}]};
+  const f=fixture(()=>data);f.session("viewer");f.scope("room","observe",active);
+  await f.el("composer").fire("click");
+  const report=JSON.parse(f.el("json").value);
+  assert.deepEqual(report.aligned_bounds,data.aligned_bounds);assert.equal(report.edit_geometry[0].in_aligned_view,false);
+  assert.equal(report.sources.length,10);
+});

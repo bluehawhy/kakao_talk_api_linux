@@ -179,3 +179,120 @@ class UnreadBadgeTests(TestCase):
         d=self.snapshot();d["names"][2]["name"]="오전 3:06"
         e=service._parent_entries(d)[0]
         self.assertEqual(e[2],"테스트 전달, 읽지 않음 1")
+
+class ReadOnlyCompositeParentTests(TestCase):
+    GEO=(213,100,853,600)
+
+    def snapshot(self):
+        # Observed shape: full-width 358px tall row (over old 55% cap),
+        # one Group and two contained, blank-Name Edits; footer at y=485.
+        rows=[[11,0,107,839,358,50020,0,0,0,0,0],
+              [12,620,113,210,346,50026,0,0,0,0,0],
+              [13,630,333,190,17,50004,0,0,0,0,0],
+              [14,630,356,190,17,50004,0,0,0,0,0],
+              [25,14,485,839,64,50004,0,0,0,0,0]]
+        label="합성 본문, 쉼표\n두 줄, 오후 4:06"
+        return {"bounds":list(self.GEO),"rows":rows,"raw_name_scope":[11],"room_bubble_boundary":390,
+                "names":[{"id":11,"status":"read","source":"uia_current_name","name":label}],
+                "room_text_reads":[{"id":11,"proof":"static_text","name":label,"value":None,"text":None}],
+                "room_bubble_reads":[{"id":i,"proof":"value_readonly","name":"","value":None,"text":None} for i in (13,14)],
+                "_native_room_focus":FOCUS,"context_binding":{"x11_window":17},
+                "window_identity":{"x11":{"rect":list(self.GEO)}},"frame_stable":False}
+
+    def test_actual_tall_one_group_two_edits_is_single_provider_row_only_for_explicit_read(self):
+        from contextlib import nullcontext
+        d=self.snapshot()
+        with patch.object(service.accessibility_overlay,"inspect",return_value=d), \
+             patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"current_focus",return_value=FOCUS), \
+             patch.object(service,"_owned_geometry",return_value=(Mock(),self.GEO)), \
+             patch.object(service,"_owned_frame") as pixels, \
+             patch.object(service,"_ocr_text") as ocr, \
+             patch.object(service.window_maximize,"display_mode") as resize:
+            # Strict caller and explicit read endpoint use different evidence.
+            self.assertIsNone(service.capture_parent_rows(Mock(),FOCUS,Mock(),self.GEO,service.time.monotonic()+10))
+            result=service.capture(Mock(),FOCUS.title,Mock())
+        self.assertEqual(result["state"],"read")
+        self.assertEqual(result["unclassified_count"],0)
+        self.assertEqual(len(result["items"]),1)
+        row=result["items"][0]
+        self.assertEqual((row["text"],row["timestamp"],row["direction"],row["source"]),
+                         ("합성 본문, 쉼표\n두 줄","오후 4:06","outgoing","uia"))
+        pixels.assert_not_called();ocr.assert_not_called();resize.assert_not_called()
+
+    def test_read_only_two_rows_keep_same_text_as_distinct_bubbles(self):
+        d=self.snapshot()
+        d["bounds"]=[0,0,1280,800]
+        d["room_bubble_boundary"]=700
+        d["rows"]=[[11,0,90,1274,280,50020,0,0,0,0,0],[12,40,96,220,268,50026,0,0,0,0,0],
+                   [13,48,302,192,18,50004,0,0,0,0,0],[14,48,325,192,18,50004,0,0,0,0,0],
+                   [31,0,380,1274,280,50020,0,0,0,0,0],[32,1020,386,220,268,50026,0,0,0,0,0],
+                   [33,1025,592,192,18,50004,0,0,0,0,0],[34,1025,615,192,18,50004,0,0,0,0,0],
+                   [55,14,700,1252,64,50004,0,0,0,0,0]]
+        d["raw_name_scope"]=[11,31];d["names"].append({**d["names"][0],"id":31})
+        metadata={}
+        entries,added=service.read_current_visible_bubbles(d,metadata)
+        self.assertEqual(added,2)
+        self.assertEqual([e[4] for e in entries],["read","read"])
+        self.assertEqual([e[1] for e in entries],["incoming","outgoing"])
+        self.assertEqual(entries[0][2],entries[1][2])
+        self.assertEqual(len(metadata),2)
+
+    def test_mixed_media_multiple_groups_or_child_provider_disagreement_remains_one_unclassified_row(self):
+        for kind in ("mixed","groups","child","static","protected","other_parent"):
+            with self.subTest(kind=kind):
+                d=self.snapshot()
+                if kind=="mixed":
+                    d["names"][0]["name"]="사진, 설명, 오후 4:06"
+                    d["room_text_reads"][0]["name"]=d["names"][0]["name"]
+                elif kind=="groups":
+                    d["rows"].append([16,621,114,209,344,50026,0,0,0,0,0])
+                elif kind=="child":
+                    d["room_bubble_reads"][0]["value"]="다른 본문"
+                elif kind=="static":
+                    d["room_text_reads"][0]["name"]="다른 전체 행, 오후 4:06"
+                elif kind=="protected":
+                    d["password_ids"]=[13]
+                else:
+                    d["rows"].append([17,0,106,839,360,50020,0,0,0,0,0])
+                    d["raw_name_scope"].append(17)
+                    d["names"].append({**d["names"][0],"id":17})
+                with patch.object(service.accessibility_overlay,"inspect",return_value=d):
+                    result=service.capture_parent_rows(Mock(),FOCUS,Mock(),self.GEO,
+                        service.time.monotonic()+10,read_only_composites=True)
+                self.assertEqual(result["state"],"partial")
+                self.assertGreaterEqual(result["unclassified_count"],1)
+                self.assertTrue(all(r["text"] is None and r["source"] is None and r["direction"] is None for r in result["items"]))
+
+    def test_scope_missing_or_footer_overlap_cannot_promote_composite(self):
+        for kind in ("scope","overlap"):
+            d=self.snapshot()
+            if kind=="scope":
+                d["raw_name_scope"]=[]
+            else:
+                d["rows"][0][4]=410  # extends below actual footer top
+            with patch.object(service.accessibility_overlay,"inspect",return_value=d):
+                self.assertIsNone(service.capture_parent_rows(Mock(),FOCUS,Mock(),self.GEO,
+                    service.time.monotonic()+10,read_only_composites=True))
+
+    def test_actual_public_read_endpoint_returns_composite_not_empty_result(self):
+        from contextlib import nullcontext
+        from fastapi.testclient import TestClient
+        from app import main
+        with patch.object(main,"authorize_viewer_session"),patch.object(main._web_chat_send,"hybrid") as hybrid, \
+             patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"current_focus",return_value=FOCUS), \
+             patch.object(service,"_owned_geometry",return_value=(Mock(),self.GEO)), \
+             patch.object(service.accessibility_overlay,"inspect",return_value=self.snapshot()), \
+             patch.object(service,"_owned_frame") as pixels,patch.object(service,"_ocr_text") as ocr:
+            response=TestClient(main.app).post("/v1/desktop/chat-send/visible-bubbles",
+                headers={"Authorization":"Bearer fixture"},json={"room_name":FOCUS.title})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.headers["cache-control"],"no-store")
+        result=response.json()
+        self.assertEqual(result["state"],"read")
+        self.assertEqual(len(result["items"]),1)
+        self.assertEqual(result["items"][0]["timestamp"],"오후 4:06")
+        self.assertNotIn("room_text_reads",result)
+        pixels.assert_not_called();ocr.assert_not_called()
+        hybrid.send_accessibility.assert_not_called()

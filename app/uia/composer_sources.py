@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 
-from app.desktop.desktop_control import DesktopError, _run
+from app.desktop.desktop_control import DesktopError, DesktopCommandError, _run
 from app.handler.internal_draft import composer_rect, _rect_spec
 from app.selftest.caret_review import _parse_facts
 from app.uia.accessibility_overlay import align_snapshot, parse
@@ -72,55 +72,121 @@ def _container_reads(raw, data, edit_rect):
     return result
 
 
-def inspect(target, authorize, recheck):
-    if target is None or target.scope != "room" or not target.native.foreground:
-        raise DesktopError("composer_diagnostic_room_required")
-    authorize()
+
+MAX_PROBES = 3
+
+
+def _probe(target, authorize, recheck, data, rect):
+    """Read a new exact geometry candidate. A rejected provider supplies no value."""
     recheck(target, authorize)
-    window = target.focus.window
-    title = target.focus.title
-    raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "inspect_room", title,
-               expected_xid=window, timeout=8)
-    data = align_snapshot(parse(raw, room=True), target.rect)
-    _, _, width, height = data["bounds"]
-    # Reading does not require the old UIA navigation/point-ownership flag.
-    # The second native call independently checks exact root, unique writable
-    # Edit, positive non-password state, and unchanged rectangle.
-    rows = [row for row in data["rows"] if row[5] == 50004 and
-            row[2] >= height * .65 and row[3] >= width / 3 and row[4] >= 17]
-    if len(rows) != 1:
-        raise DesktopError("composer_diagnostic_candidate_ambiguous")
-    row = rows[0]
-    rect = composer_rect(data, row)
+    try:
+        native = _run("wine", "/opt/kakao/kakao-accessibility.exe",
+                      "inspect_room_composer_sources", target.focus.title, _rect_spec(rect),
+                      expected_xid=target.focus.window, timeout=18)
+    except DesktopCommandError as exc:
+        # No native stdout or exception messages leave this path.
+        state = ("native_timeout" if exc.kind == "timeout" else
+                 "native_candidate_rejected" if exc.kind == "exit" and exc.returncode == 92 else
+                 "native_unavailable")
+        recheck(target, authorize)
+        return {"state":state,"sources":[]}
+    except (DesktopError,ValueError,OSError):
+        recheck(target, authorize)
+        return {"state":"native_unavailable","sources":[]}
+    try:
+        if len(native) > 262144:
+            raise ValueError
+        payload = json.loads(native)
+        if not isinstance(payload, dict):
+            raise ValueError
+        containers = _container_reads(payload.pop("containers", None), data, rect)
+        facts = _parse_facts(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        if not facts["eligible"]:
+            raise ValueError
+    except (DesktopError,ValueError,TypeError,KeyError,UnicodeError):
+        recheck(target, authorize)
+        return {"state":"native_receipt_invalid","sources":[]}
     recheck(target, authorize)
-    native = _run("wine", "/opt/kakao/kakao-accessibility.exe",
-                  "inspect_room_composer_sources", title, _rect_spec(rect),
-                  expected_xid=window, timeout=18)
-    if len(native) > 262144:
-        raise DesktopError("composer_diagnostic_unavailable")
-    payload = json.loads(native)
-    if not isinstance(payload, dict):
-        raise DesktopError("composer_diagnostic_unavailable")
-    containers = _container_reads(payload.pop("containers", None), data, rect)
-    facts = _parse_facts(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    if not facts["eligible"] or facts["candidate_count"] not in (0, 1):
-        raise DesktopError("composer_diagnostic_candidate_ambiguous")
-    recheck(target, authorize)
-    # Native diagnostic compares to the empty string only to distinguish a
-    # known nonempty provider from an unavailable one; not a send verdict.
+    # Distinct, individually rebound rectangles may have several safe Edit
+    # candidates. This is a provider observation, not a write authorization.
     state = facts["value_state"]
     if state == "different":
         state = "nonempty"
     elif state == "exact":
         state = "empty"
-    result = {"state": "read", "active_window": target.public(), "row_id": row[0],
-              "rect": list(rect), "value_state": state,
-              "sources": facts["sources"], "focus_proof": facts["focus_proof"],
-              "pointer": facts["pointer"], "send_button_count": facts["send_button_count"],
-              "send_enabled": facts["send_enabled"], "containers": containers}
-    # Only receipt statuses, not any draft, name, text or credentials.
+    result = {"state":"read","native_candidate_count":facts["candidate_count"],"value_state":state,
+              "sources":facts["sources"],"focus_proof":facts["focus_proof"],"pointer":facts["pointer"],
+              "send_button_count":facts["send_button_count"],"send_enabled":facts["send_enabled"],
+              "containers":containers}
     print("KAKAO_COMPOSER_DIAGNOSTIC", state, "sources",
           {item["source"]: item["status"] for item in facts["sources"]},
           "containers", {node["role"]: {"state": node["state"],
               "sources": {item["source"]: item["status"] for item in node["sources"]}} for node in containers}, flush=True)
     return result
+
+
+def inspect(target, authorize, recheck):
+    if target is None or target.scope != "room" or not target.native.foreground:
+        raise DesktopError("composer_diagnostic_room_required")
+    authorize()
+    recheck(target, authorize)
+    raw = _run("wine", "/opt/kakao/kakao-accessibility.exe", "inspect_room", target.focus.title,
+               expected_xid=target.focus.window, timeout=8)
+    data = parse(raw, room=True)
+    # UIA/Win32 may include a decoration strip beyond the X11 maximum-size
+    # client. Verify the original exact native bounds and the independently
+    # aligned bounds, but do not discard a readable full-width Edit merely
+    # because its border lies outside the aligned screenshot intersection.
+    if tuple(data["bounds"])!=target.native.rect:
+        raise DesktopError("accessibility_window_changed")
+    aligned=align_snapshot(data,target.rect)
+    aligned_ids={row[0] for row in aligned["rows"]}
+    _, _, width, height = data["bounds"]
+    # Show all Edit geometry, not just the heuristic candidates. A synthetic
+    # native row and UIA row can occupy exactly the same rectangle; group
+    # them without choosing a row ID or treating either as definitely writable.
+    groups = {}
+    for row in data["rows"]:
+        if row[5] != 50004:
+            continue
+        rect = composer_rect(data,row)
+        candidate = (row[2] >= height * .60 and row[3] >= width / 3 and row[4] >= 17 and
+                     (row[2] >= height * .65 or row[2]+row[4]/2 >= height * .72))
+        group = groups.setdefault(rect,{"rect":list(rect),"row_ids":[],"footer_geometry":candidate,
+                                        "in_aligned_view":row[0] in aligned_ids,
+                                        "state":"outside_footer_geometry","sources":[]})
+        group["row_ids"].append(row[0])
+    possible=[(rect,g) for rect,g in groups.items() if g["footer_geometry"]]
+    # The order is provider order, not an arbitrary assertion of the actual
+    # composer. Each eligible rectangle gets at most one diagnostic read.
+    probes=0
+    for rect,g in possible:
+        if probes>=MAX_PROBES:
+            g["state"]="probe_limit";continue
+        probes+=1
+        g.update(_probe(target,authorize,recheck,data,rect))
+    if not probes:
+        recheck(target,authorize)
+    candidates=list(groups.values())
+    print("KAKAO_COMPOSER_CANDIDATES","edit_rows",sum(len(g["row_ids"]) for g in candidates),
+          "rectangles",len(candidates),"footer",len(possible),"probes",probes,
+          "states",[g["state"] for g in candidates],flush=True)
+    if len(possible)==1:
+        rect,candidate=possible[0]
+        # Extended geometry is a diagnostic observation, not an assertion
+        # that the tall Edit is the unique current composer.
+        if (rect[1]-data["bounds"][1]>=height*.65 and len(candidate["row_ids"])==1 and candidate["state"]=="read" and
+                candidate["native_candidate_count"] in (0,1)):
+            # Preserve the original unique provider response for callers.
+            return {"active_window":target.public(),"row_id":candidate["row_ids"][0],
+                    **{k:v for k,v in candidate.items() if k not in {"row_ids","footer_geometry","in_aligned_view","native_candidate_count"}},
+                    "bounds":data["bounds"],"aligned_bounds":aligned["bounds"],
+                    "edit_geometry":[{k:g[k] for k in ("rect","row_ids","footer_geometry","in_aligned_view","state")} for g in candidates]}
+    # Incomplete or multiple results are observations rather than exceptions.
+    # No aggregate draft value is asserted, no candidate auto-selected.
+    return {"state":"candidates","active_window":target.public(),"bounds":data["bounds"],
+            "aligned_bounds":aligned["bounds"],"footer_candidate_count":len(possible),"native_probe_count":probes,"candidates":candidates,
+            "reason":"no_footer_geometry" if not possible else
+                     "multiple_or_duplicate_geometry" if len(possible)>1 or len(possible[0][1]["row_ids"])>1 else
+                     "extended_footer_geometry" if possible[0][0][1]-data["bounds"][1]<height*.65 else
+                     "provider_unavailable_or_multiple"}

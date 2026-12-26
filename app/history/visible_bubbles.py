@@ -534,6 +534,133 @@ def _parent_entries(snapshot,metadata=None):
     return sorted(result,key=lambda e:(e[0][1],e[0][0],e[0][3]))
 
 
+_PARENT_SOURCES={"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"}
+_MEDIA_FIELDS={"사진","동영상","파일","이모티콘","스티커","링크","카드"}
+
+
+def read_current_visible_bubbles(snapshot,metadata):
+    """Read a single visible provider row once, including a tall grouped row.
+
+    This is ONLY a display projection. The strict parent reader used by send
+    guards retains its single-Edit rule and original geometry/metadata tests.
+    No descendant text is joined, and no image/card label is promoted to a
+    message body solely because it has a time suffix.
+    """
+    entries=_parent_entries(snapshot,metadata=metadata)
+    bounds=snapshot.get("bounds")
+    if not bounds or len(bounds)!=4:
+        return entries,0
+    _,_,width,height=bounds
+    rows=snapshot.get("rows",[])
+    names={n["id"]:n for n in snapshot.get("names",[])}
+    raw=set(snapshot.get("raw_name_scope",[]))
+    protected=set(snapshot.get("password_ids",[]))
+    diagnostic={r["id"]:r.get("sources",{}) for r in snapshot.get("room_provider_diagnostics",[])}
+    scoped_text={r["id"]:r for r in snapshot.get("room_text_reads",[]) if r.get("proof")=="static_text"}
+    scoped_edits={r["id"]:r for r in snapshot.get("room_bubble_reads",[])}
+    def rect(row):
+        x,y,w,h=row[1:5]
+        return x,y,x+w,y+h
+    def contains(outer,inner):
+        return outer[0]<=inner[0]<inner[2]<=outer[2] and outer[1]<=inner[1]<inner[3]<=outer[3]
+    def overlaps(a,b):
+        return max(a[0],b[0])<min(a[2],b[2]) and max(a[1],b[1])<min(a[3],b[3])
+    def direction_of(row):
+        left,_,right,_=rect(row)
+        center=(left+right)/2
+        return ("incoming" if center<width*.45 and left<width*.25 else
+                "outgoing" if center>width*.55 and right>width*.75 else None)
+    def values(rec):
+        return {rec.get(k) for k in ("name","value","text") if _text_valid(rec.get(k))}
+    def provider_conflict(ids):
+        return any(v.get("status")=="conflict" for i in ids for v in diagnostic.get(i,{}).values())
+
+    # The extended native history probe can conservatively return its 65%
+    # fallback if writable Edit Value properties are absent. In that case
+    # the unique wide footer Edit geometry provides a separate display-only
+    # lower bound. Never expose data in or overlapping the footer itself.
+    footer=[r for r in rows if r[5]==50004 and r[0] not in protected and
+            r[3]>=width*.80 and r[2]>=height*.65 and r[2]+r[4]>=height*.80]
+    boundary=snapshot.get("room_bubble_boundary")
+    if len(footer)==1:
+        footer_top=footer[0][2]
+        boundary=(footer_top if boundary in (None,height*65//100) else min(boundary,footer_top))
+    if type(boundary) is not int or not height*.60<=boundary<=height:
+        return entries,0
+    table={e[0]:e for e in entries}
+    candidates=[]
+    for p in rows:
+        i,x,y,w,h,role,*_=p
+        item=names.get(i,{})
+        label=item.get("name") if item.get("status")=="read" else None
+        match=_PARENT_TIME.search(label) if isinstance(label,str) else None
+        if (role!=50020 or w<width*.80 or y<64 or i in protected or i not in raw or match is None or
+                item.get("source") not in _PARENT_SOURCES):
+            continue
+        candidates.append((p,item,label,match))
+    added=0
+    for p,item,label,match in candidates:
+        key=rect(p);i=p[0]
+        old=table.get(key)
+        if old and old[4]=="read":
+            continue
+        # All coordinates and text must come from this one verified root.
+        # A partially visible row or row reused by another parent is not
+        # evidence of a readable complete message.
+        if not (0<=key[0]<key[2]<=width and 64<=key[1]<key[3]<=boundary):
+            continue
+        children=[r for r in rows if r[5]==50004 and r[0]!=i and contains(key,rect(r))]
+        if len(children)==1 and p[4]<=height*.55:
+            continue  # Preserve the original simple-row decisions.
+        groups=[r for r in rows if r[5]==50026 and contains(key,rect(r))]
+        if not children:
+            continue  # Media-only rows retain the separate media projection.
+        if len(children)==1 and not groups:
+            witness=children[0]
+        else:
+            witness=groups[0] if len(groups)==1 and all(contains(rect(groups[0]),rect(c)) for c in children) else None
+        # One parent, one directional content group. Do not assemble several
+        # distinct cards, images or different descendant texts into one body.
+        ids={i,*[r[0] for r in children],*[r[0] for r in groups]}
+        regions_unique=(len([q for q,*_ in candidates if overlaps(key,rect(q))])==1 and
+                        all(other_key==key or not overlaps(key,other_key) for other_key in table))
+        source=item.get("source")
+        body=label[:match.start()]
+        stamp=label[match.start()+2:]
+        direction=direction_of(witness) if witness is not None else None
+        child_values={v for c in children for v in values(scoped_edits.get(c[0],{}))}
+        parent_values=values(scoped_text.get(i,{}))
+        # A provider unread suffix can be kept literally unless an independent
+        # badge/time or child observation proves precisely that suffix.
+        unread=None
+        contradiction=False
+        if witness is not None:
+            body,unread,contradiction=_unread_metadata(snapshot,p,witness,body,stamp,direction,child_values)
+        mixed=(any(field.strip() in _MEDIA_FIELDS for field in body.split(", ")) or
+               any(r[5]==50006 and contains(key,rect(r)) for r in rows))
+        valid_children=(all(c[0] not in protected and 8<=c[3]<=width*.75 and c[4]>=8 and
+                            direction_of(c)==direction for c in children) and
+                        all(g[0] not in protected and 8<=g[3]<=width*.75 for g in groups))
+        proven=(witness is not None and direction is not None and len(groups)<=1 and valid_children and
+                not (ids&protected) and regions_unique and not mixed and not provider_conflict(ids) and
+                not contradiction and _text_valid(body) and
+                (not child_values or child_values=={body}) and parent_values<={label,body})
+        if proven:
+            table[key]=(key,direction,body,"msaa" if source in {"legacy_iaccessible","msaa_name"} else "uia",
+                        "read",rect(witness))
+            metadata[key]={"timestamp":stamp}
+            if unread is not None:
+                metadata[key]["unread_count"]=unread
+        else:
+            # An exact timestamp-bearing provider parent exists, but its
+            # direction/body association is unresolved. Do not hide it as
+            # an empty conversation or reuse it for dispatch proof.
+            table[key]=(key,None,None,None,"provider_conflict",None)
+            metadata.pop(key,None)
+        added+=1
+    return sorted(table.values(),key=lambda e:(e[0][1],e[0][0],e[0][3])),added
+
+
 def _photo_entries(snapshot):
     """Media-only metadata: proven photo label plus one contained Image.
 
@@ -592,7 +719,7 @@ def _photo_entries(snapshot):
                   if sum(other[3]==i for other in candidates)==1)
 
 
-def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
+def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False):
     """One exact native parent-row observation, without OCR or scrolling.
 
     This is a visible viewport receipt only. It cannot, by itself, prove
@@ -604,18 +731,24 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
         snapshot=accessibility_overlay.inspect(authorize,hybrid.desktop,
           include_names=True,native_context=True,scope="room",read_bubbles=True,
           allow_unpainted_read=True,provider_diagnostics=True,
-          native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
+          native_timeout=min(5 if read_only_composites else 3,max(.1,deadline-time.monotonic()-1)))
     except DesktopCommandError as exc:
         if exc.returncode in (32,39):
             raise BubbleReadError("visible_bubbles_window_changed") from None
+        if read_only_composites:
+            print("KAKAO_VISIBLE_BUBBLES parent_read_unavailable",exc.kind,flush=True)
         return None
     except DesktopError as exc:
         if str(exc) in {"accessibility_window_changed","accessibility_room_not_active",
                         "accessibility_context_binding_unverified","accessibility_room_context_unverified"}:
             raise BubbleReadError("visible_bubbles_window_changed") from None
+        if read_only_composites:
+            print("KAKAO_VISIBLE_BUBBLES parent_read_unavailable scoped_provider",flush=True)
         return None
     except ValueError:
         # The legacy reader remains an independent, exact-window source.
+        if read_only_composites:
+            print("KAKAO_VISIBLE_BUBBLES parent_read_unavailable invalid_tree_schema",flush=True)
         return None
     hybrid._guard_room(focus,authorize)
     if (snapshot.get("_native_room_focus")!=focus or
@@ -625,15 +758,20 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
     media=_photo_entries(snapshot)
     media_regions={p for p,_,_ in media}
     metadata={}
-    entries=[entry for entry in _parent_entries(snapshot,metadata=metadata) if entry[0] not in media_regions]
-    if not media and (not entries or not any(e[4]=="read" for e in entries)):
+    if read_only_composites:
+        entries,composite_count=read_current_visible_bubbles(snapshot,metadata)
+    else:
+        entries,composite_count=_parent_entries(snapshot,metadata=metadata),0
+    entries=[entry for entry in entries if entry[0] not in media_regions]
+    if not media and not composite_count and (not entries or not any(e[4]=="read" for e in entries)):
         return None
     items=[]
     conflict=False
     for region,direction,text,source,status,_ in entries:
         if direction is None:
             conflict=True
-            continue
+            if not read_only_composites:
+                continue
         items.append({"direction":direction,"source":source,"status":status,"text":text,
                       "ocr_score":None,"ocr_profile":None,**metadata.get(region,{})})
     limited=len(items)>MAX_ROWS
@@ -644,7 +782,8 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
     authorize()
     hybrid._guard_room(focus,authorize)
     print("KAKAO_VISIBLE_BUBBLES parent_rows count",len(items),"read",read_count,
-          "media",len(media),"ambiguous",conflict,"limited",limited,flush=True)
+          "media",len(media),"ambiguous",conflict,"limited",limited,
+          "composite_candidates",composite_count,"frame_stable",snapshot.get("frame_stable"),flush=True)
     known_media_only=bool(media) and not entries
     result={"room_name":focus.title,
             "state":("no_detected_text" if known_media_only else
@@ -654,6 +793,8 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline):
             "clipped_or_limited":conflict or limited}
     if media:
         result["media_count"]=len(media)
+    if read_only_composites:
+        result["unclassified_count"]=sum(i["direction"] is None for i in items)
     return result
 
 
@@ -756,7 +897,7 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
     shell,geo=_owned_geometry(hybrid,focus,authorize) if binding is None else binding
     x,y,w,h=geo
     bounds=(x,y,x+w,y+h)
-    native_rows=capture_parent_rows(hybrid,focus,authorize,geo,deadline)
+    native_rows=capture_parent_rows(hybrid,focus,authorize,geo,deadline,read_only_composites=True)
     if native_rows is not None:
         return native_rows
 

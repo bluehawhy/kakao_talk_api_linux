@@ -6333,7 +6333,7 @@ struct DirectRoomEdit {
         return c.guard();
     }
 
-    bool find(const wchar_t *encoded,bool require_focus=true) {
+    bool find(const wchar_t *encoded,bool require_focus=true,bool read_candidate=false) {
         wchar_t trailing=0;
         if(!c.expected_xid || !c.guard() || !encoded || wcslen(encoded)>63 ||
            swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&trailing)!=4)
@@ -6347,22 +6347,32 @@ struct DirectRoomEdit {
         const int n=count(tree.get());
         if(n<0) return false;
         bool exact_ineligible=false;
+        int exact_candidates=0;
         for(int i=0;i<n;++i) {
             auto item=at(tree.get(),i); RECT r{}; CONTROLTYPEID role=0;
             if(!item || FAILED(item->get_CurrentBoundingRectangle(&r)) ||
                FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId) continue;
+            const LONG y=r.top-c.bounds.top;
+            const bool extended=read_candidate && !require_focus;
             if(r.left<c.bounds.left || r.right>c.bounds.right ||
-               r.top<c.bounds.top+h*65/100 || r.bottom>c.bounds.bottom ||
+               y<h*(extended?60:65)/100 || r.bottom>c.bounds.bottom ||
                r.right-r.left<w/3 || r.bottom-r.top<17 ||
+               (extended && y<h*65/100 && y+(r.bottom-r.top)/2<h*72/100) ||
                !scoped_diagnostic_name_member(c,item.get(),r) || login_password_kind(item.get())!=0 ||
                !writable_composer(item.get())) {
                 if(EqualRect(&r,&rect)) exact_ineligible=true;
                 continue;
             }
             ++candidate_count;
-            if(EqualRect(&r,&rect)) uia_edit=std::move(item);
+            if(EqualRect(&r,&rect)) { ++exact_candidates; uia_edit=std::move(item); }
         }
-        if(exact_ineligible || (candidate_count && (candidate_count!=1 || !scoped_edit()))) return false;
+        if(exact_ineligible) return false;
+        if(read_candidate && !require_focus) {
+            // An explicitly read-only diagnostic may enumerate distinct
+            // footer rectangles. Never choose between duplicate UIA
+            // elements of the exact same rectangle, or relax write focus.
+            if(exact_candidates>1 || (uia_edit && !scoped_edit())) return false;
+        } else if(candidate_count && (candidate_count!=1 || !scoped_edit())) return false;
         ComposerScan scan{c};
         EnumChildWindows(c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&scan));
         if(scan.found && !scan.ambiguous && EqualRect(&scan.rect,&rect) &&
@@ -6527,7 +6537,7 @@ struct ReviewedComposer {
         VariantClear(&v);
     }
     bool collect(const wchar_t *encoded,bool read_only=false) {
-        if(!editor.find(encoded,!read_only) || (read_only && !editor.observation_guard())) return false;
+        if(!editor.find(encoded,!read_only,read_only) || (read_only && !editor.observation_guard())) return false;
         const Client &c=editor.c;
         auto *e=editor.uia_edit.get();
         if(e) {
@@ -6578,10 +6588,17 @@ struct ReviewedComposer {
         const int n=count(tree.get());
         if(n<0) return false;
         int children=0;
+        Ptr<IUIAutomationElement> read_child;
+        RECT read_child_rect{};
+        bool read_child_safe=true;
         for(int i=0;i<n;++i) {
             auto item=at(tree.get(),i); RECT r{}; CONTROLTYPEID role=0;
             if(!item || item->get_CurrentBoundingRectangle(&r)!=S_OK || item->get_CurrentControlType(&role)!=S_OK ||
                !scoped_diagnostic_name_member(c,item.get(),r)) continue;
+            RECT overlap{};
+            if(read_only && role==UIA_EditControlTypeId && IntersectRect(&overlap,&r,&editor.rect) &&
+               (login_password_kind(item.get())!=0 || positive_secure_edit(c,item.get(),r)))
+                read_child_safe=false;
             if(role==UIA_ButtonControlTypeId && room_send_zone(c,editor.rect,r) && exact_send_name(item.get())) {
                 ++button_count; enabled=explicit_bool(item.get(),UIA_IsEnabledPropertyId);
                 button_rect=r; button=std::move(item);
@@ -6589,8 +6606,18 @@ struct ReviewedComposer {
                       r.right<=editor.rect.right && r.bottom<=editor.rect.bottom &&
                       explicit_bool(item.get(),UIA_IsPasswordPropertyId)!=1) {
                 ++children;
-                if(children==1) provider_name_property(sources[9],item.get());
+                if(children==1) {
+                    if(read_only) {read_child=std::move(item); read_child_rect=r;}
+                    else provider_name_property(sources[9],item.get());
+                }
             }
+        }
+        if(read_only && children==1 && read_child_safe && read_child &&
+           login_password_kind(read_child.get())==0 && !positive_secure_edit(c,read_child.get(),read_child_rect) &&
+           editor.observation_guard()) {
+            RECT fresh{};
+            if(read_child->get_CurrentBoundingRectangle(&fresh)==S_OK && EqualRect(&fresh,&read_child_rect))
+                provider_name_property(sources[9],read_child.get());
         }
         if(children!=1) sources[9]=BubbleProvider{};
         if(button_count!=1) {button.reset(); enabled=-1;}
@@ -6659,8 +6686,9 @@ static ComposerContainerRead inspect_composer_container(ReviewedComposer &review
         // Edit. Only a verified chat's normal footer is eligible.
         for(int i=0;i<n;++i) {
             auto item=at(tree.get(),i); RECT child{}; CONTROLTYPEID role=0;
+            RECT overlap{};
             if(item && item->get_CurrentControlType(&role)==S_OK && role==UIA_EditControlTypeId &&
-               item->get_CurrentBoundingRectangle(&child)==S_OK && contains_composer_rect(r,child) &&
+               item->get_CurrentBoundingRectangle(&child)==S_OK && IntersectRect(&overlap,&r,&child) &&
                (login_password_kind(item.get())!=0 || positive_secure_edit(c,item.get(),child))) return false;
         }
         return review.editor.observation_guard();
