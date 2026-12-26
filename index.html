@@ -2328,6 +2328,7 @@
           if(scope!=="window"&&Array.isArray(data.name_evidence)) raw.name_evidence=data.name_evidence;
           if(scoped)Object.assign(raw,uiaRoomIdentity.decode(data));
           if(scoped&&typeof data.frame_stable==="boolean")raw.frame_stable=data.frame_stable;
+          if(scoped&&typeof data.diagnostic_preview_reason==="string")raw.diagnostic_preview_reason=data.diagnostic_preview_reason;
           if(scoped&&scope==="window"){
             raw.name_scope=data.name_scope;raw.operation_facts=uiaRoomIdentity.operationFacts(data);
             raw.password_ids=uiaRoomIdentity.passwordIds(data)||[];
@@ -2640,13 +2641,24 @@
           const roomScope=data.name_scope==="verified_chat_room", windowScope=data.name_scope==="verified_kakao_window";
           mode.hidden=roomScope||windowScope;
           mode.textContent=withNames?"기존 판정·동작 보기":"Name 원문 보기";
-          if(typeof data.png==="string"&&data.frame_stable!==false&&(!windowScope||uiaRoomIdentity.passwordIds(data)!==null&&uiaRoomIdentity.operationFacts(data)?.password_geometry_complete===true)&&(!roomScope||data.room_frame_stable===true)&&
-             (!withNames||["signed_in_main","verified_chat_room","verified_kakao_window"].includes(data.name_scope))) {
-            const bytes=Uint8Array.from(atob(data.png),c=>c.charCodeAt(0));
+          const diagnosticReasons={pixels_changed:"조회 전후 화면 내용이 달라짐",before_unavailable:"조회 전 캡처 실패",
+            after_unavailable:"조회 후 캡처 실패",capture_unavailable:"캡처 없음",capture_geometry_unavailable:"캡처 범위 확인 실패",
+            password_geometry_unverified:"비밀번호 위치 확인 실패",password_mask_unavailable:"비밀번호 마스킹 실패"};
+          const previewReason=diagnosticReasons[data.diagnostic_preview_reason]||"화면 일치 여부 미확인";
+          const stableImage=typeof data.png==="string"&&data.frame_stable!==false&&(!windowScope||uiaRoomIdentity.passwordIds(data)!==null&&uiaRoomIdentity.operationFacts(data)?.password_geometry_complete===true)&&(!roomScope||data.room_frame_stable===true)&&
+             (!withNames||["signed_in_main","verified_chat_room","verified_kakao_window"].includes(data.name_scope));
+          // A diagnostic PNG is not a proof PNG. Keep the UIA sample and show
+          // the image with a warning; never enable a click/input ticket.
+          const diagnosticImage=withNames&&data.frame_stable===false&&typeof data.diagnostic_png==="string"&&
+             ["signed_in_main","verified_chat_room","verified_kakao_window"].includes(data.name_scope)&&
+             (!windowScope||uiaRoomIdentity.passwordIds(data)!==null&&uiaRoomIdentity.operationFacts(data)?.password_geometry_complete===true);
+          if(stableImage||diagnosticImage) {
+            const bytes=Uint8Array.from(atob(diagnosticImage?data.diagnostic_png:data.png),c=>c.charCodeAt(0));
             url=URL.createObjectURL(new Blob([bytes],{type:"image/png"}));
             frame.setAttribute("data-preview","screenshot");
             image.hidden=false;image.src=url;
-            previewNote.textContent=view==="capture"?
+            previewNote.textContent=diagnosticImage?
+              "진단용 실제 화면 · "+previewReason+" · UIA 조회 시점과 화면이 다를 수 있습니다. 좌표는 참고용이며 동작은 제공하지 않습니다.":view==="capture"?
               "방금 캡처한 화면과 그 화면의 좌표예요. 접근성 Name 원문은 조회하지 않으며, 번호는 강조만 해요.":
               windowScope?"창 종류 미확인 · 동일 활성 창 화면과 위치를 읽기 전용 표시합니다. 확인되지 않은 화면 가장자리는 제외됩니다.":roomScope?"현재 검증된 대화창의 실제 화면과 좌표예요. 일반 말풍선과 입력칸 화면은 그대로 표시하고 비밀번호 입력칸만 가립니다. 번호를 누르면 위치만 강조됩니다.":
               "같은 메인 창의 실제 화면과 좌표예요. 일반 목록은 Name 미제공이어도 가리지 않습니다. 비밀번호 입력칸만 가립니다. 번호는 위치만 강조합니다.";
@@ -2656,7 +2668,7 @@
               "스크린샷이 제공되지 않아 위치도만 표시합니다. 현재 화면을 따로 캡처할 수 있어요.";
             previewButton.hidden=roomScope || windowScope || data.frame_stable===false;
             if(data.frame_stable===false)previewNote.textContent=
-              "화면이 변경되었거나 캡처할 수 없어 스크린샷을 표시하지 않았어요. 같은 활성 창에서 조회한 UIA 원문과 조회 시점의 위치도만 표시합니다. 동작은 제공하지 않습니다.";
+              "캡처 미제공: "+previewReason+". 같은 활성 창에서 조회한 UIA 원문과 조회 시점의 위치도만 표시합니다. 동작은 제공하지 않습니다.";
             else if(roomScope)previewNote.textContent=(data.room_frame_stable===false?
               "검사 중 대화창의 화면 내용이 변해 스크린샷을 표시하지 않았어요. 같은 대화창에서 조회한 검증된 읽기 전용 정보와 좌표를 표시합니다.":
               "현재 대화창은 스크린샷 없이 조회된 좌표와 읽기 전용 정보를 제공합니다.")+" 화면이 안정되면 비교 버튼으로 다시 조회할 수 있어요.";
@@ -2692,7 +2704,7 @@
           if(withNames && typeof uiaNumberActions!=="undefined")uiaNumberActions.accept(proofVersion,session,data);
           draw(); if(!dialog.open) dialog.showModal();
           status.textContent=ocrNotice.textContent=data.frame_stable===false?
-            "같은 활성 창의 UIA 조회만 표시합니다. 화면 미결합 · 읽기 전용 · 동작 불가. 클릭이나 전송은 실행하지 않았습니다.":roomScope?
+            (diagnosticImage?"같은 활성 창의 UIA 조회와 진단용 캡처를 표시합니다. 화면 일치 미확인 · 읽기 전용 · 동작 불가.":"같은 활성 창의 UIA 조회만 표시합니다. 화면 미결합 · 읽기 전용 · 동작 불가.")+" 클릭이나 전송은 실행하지 않았습니다.":roomScope?
             (data.room_frame_stable===false?"현재 대화창의 화면 내용이 변해 좌표와 진단만 표시합니다. ":"현재 대화창 접근성 비교를 열었습니다. ")+"읽기 전용이며 클릭이나 전송은 실행하지 않았습니다.":
             "접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
         } catch(error) {

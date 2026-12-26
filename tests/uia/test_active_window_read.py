@@ -61,15 +61,29 @@ class ActiveWindowReadTests(TestCase):
             self.assertEqual(img.getpixel((20,30)),(219,228,236))
             self.assertEqual(img.getpixel((99,79)),(219,228,236))
 
-    def test_missing_geometry_or_changed_frame_keeps_data_without_png(self):
-        for complete, colors in ((False,("red","red")),(True,("red","blue"))):
-            with self.subTest(complete=complete):
+    def test_diagnostic_preview_survives_repaint_and_one_failed_capture(self):
+        for complete,frames,reason in (
+                (False,[png("red"),png("red")],"password_geometry_unverified"),
+                (True,[png("red"),png("blue")],"pixels_changed"),
+                (True,[DesktopError("capture_unavailable"),png("blue")],"before_unavailable"),
+                (True,[png("blue"),DesktopError("capture_unavailable")],"after_unavailable"),
+                (True,[DesktopError("capture_unavailable"),DesktopError("capture_unavailable")],"capture_unavailable")):
+            with self.subTest(complete=complete,reason=reason):
                 data=fixture();data["operation_facts"]["password_geometry_complete"]=complete
-                control=Mock();control.screenshot_png.side_effect=[png(c) for c in colors]
+                control=Mock();control.screenshot_png.side_effect=frames
                 with patch.object(active,"_run",return_value=json.dumps(data).encode()):
                     result=active.inspect(TARGET,Mock(),Mock(),image=True,control=control)
                 self.assertNotIn("png",result);self.assertFalse(result["frame_stable"])
+                self.assertNotIn("actionable",result)
+                self.assertEqual(result["diagnostic_preview_reason"],reason)
                 self.assertEqual(result["names"][0]["name"],"일반 원문\u200b")
+                if complete and reason!="capture_unavailable":
+                    with Image.open(BytesIO(base64.b64decode(result["diagnostic_png"]))) as img:
+                        self.assertEqual(img.getpixel((0,0)),(0,0,255))
+                        self.assertEqual(img.getpixel((20,30)),(219,228,236))
+                        self.assertEqual(img.getpixel((99,79)),(219,228,236))
+                else:
+                    self.assertNotIn("diagnostic_png",result)
 
     def test_foreign_or_changed_receipt_and_action_bits_rejected(self):
         for field in ("hwnd","x11_window","win32_pid"):

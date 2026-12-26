@@ -1297,6 +1297,7 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                                      scope=scope,read_bubbles=read_bubbles,
                                      allow_unpainted_read=scope is not None,
                                      provider_diagnostics=scope=="main" or read_bubbles,
+                                     diagnostic_preview=image and scope is not None,
                                      **({"expected_room_focus":auto_target.focus}
                                         if auto_target is not None and scope=="room" else {}))
             keys=("bounds","total","rows","name_scope","names")
@@ -1352,6 +1353,10 @@ def inspect_accessibility_names(image: bool = False, scope: Literal["main","room
                     result.update(action_ticket=ticket,actionable=data.get("actionable",[]),action_notes=number_notes(data))
                 if image and data["name_scope"]=="signed_in_main" and data.get("frame_stable",True) and "png" in data:
                     result["png"]=uia_overlay.public_name_preview(data)
+            if image and "diagnostic_preview_reason" in data:
+                result["diagnostic_preview_reason"]=data["diagnostic_preview_reason"]
+                if "diagnostic_png" in data and data.get("frame_stable") is False:
+                    result["diagnostic_png"]=data["diagnostic_png"]
             return JSONResponse(result,headers=NO_STORE)
     except HTTPException as exc:
         return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers=NO_STORE)

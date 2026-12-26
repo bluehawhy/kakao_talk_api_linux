@@ -104,34 +104,51 @@ def inspect(target, authorize, recheck, *, image=False, control=None):
     verify()
     data.update(name_scope="verified_kakao_window", requested_scope="auto",
                 active_window=target.public(), frame_stable=False)
-    # Coordinates stay unscaled relative to the native window for numeric reads.
-    # A screenshot is exposed only for the common pixel rectangle, without
-    # dropping native tree entries or cropping their geometry silently.
-    if before is not None and after is not None and data["operation_facts"]["password_geometry_complete"]:
+    # Only pair stable pixels with the numeric tree as a normal preview.
+    # Repainted pixels are still useful diagnostics, clearly separated from
+    # proof, and the exact same HWND/XID/geometry is verified above.
+    if not image:
+        return data
+    reason="capture_unavailable"
+    if not data["operation_facts"]["password_geometry_complete"]:
+        reason="password_geometry_unverified"
+    else:
         try:
-            rect = data["bounds"]
-            x,y,w,h=rect
+            x,y,w,h=data["bounds"]
             gx,gy,gw,gh=target.rect
             left,top=max(0,x,gx),max(0,y,gy)
             right,bottom=min(x+w,gx+gw),min(y+h,gy+gh)
-            if left<right and top<bottom:
+            if left>=right or top>=bottom:
+                reason="capture_geometry_unavailable"
+            else:
                 common=[left,top,right-left,bottom-top]
-                first, last = _crop(before, common), _crop(after, common)
-                if ImageChops.difference(first,last).getbbox() is None:
-                    # Wine's native frame can extend beyond the X11 client.
-                    # Never expose neighbouring pixels; only pad the portion
-                    # outside the shared bounds. Numeric coordinates stay exact.
-                    second=Image.new("RGB",(w,h),"#dbe4ec")
-                    second.paste(last,(left-x,top-y))
-                    draw=ImageDraw.Draw(second)
+                def crop(frame):
+                    try:
+                        return _crop(frame,common) if frame is not None else None
+                    except (ValueError,OSError):
+                        return None
+                first,last=crop(before),crop(after)
+                sample=last if last is not None else first
+                stable=(first is not None and last is not None and
+                        ImageChops.difference(first,last).getbbox() is None)
+                if sample is not None:
+                    preview=Image.new("RGB",(w,h),"#dbe4ec")
+                    preview.paste(sample,(left-x,top-y))
+                    draw=ImageDraw.Draw(preview)
                     for idx,px,py,width,height,*_ in data["rows"]:
                         if idx in data["password_ids"]:
                             draw.rectangle((px,py,px+width-1,py+height-1),fill="#dbe4ec")
                     stream=BytesIO()
-                    second.save(stream,format="PNG")
-                    data["frame_stable"]=True
+                    preview.save(stream,format="PNG")
+                    data["frame_stable"]=stable
                     data["image_observed_rect"]=[left-x,top-y,right-left,bottom-top]
-                    data["png"]=base64.b64encode(stream.getvalue()).decode("ascii")
+                    data["png" if stable else "diagnostic_png"]=base64.b64encode(stream.getvalue()).decode("ascii")
+                    reason=("stable" if stable else "pixels_changed" if first is not None and last is not None
+                            else "before_unavailable" if last is not None else "after_unavailable")
         except (ValueError,OSError):
-            pass
+            reason="capture_geometry_unavailable"
+    if not data["frame_stable"]:
+        data["diagnostic_preview_reason"]=reason
+    print("KAKAO_UIA_DIAGNOSTIC_PREVIEW",reason,
+          "image_present", "png" in data or "diagnostic_png" in data,flush=True)
     return data

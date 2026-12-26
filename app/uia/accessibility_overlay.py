@@ -885,8 +885,10 @@ def room_edit_diagnostics(data):
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
             native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None,
             read_bubbles=False, allow_unpainted_read=False, expected_room_focus=None,
-            provider_diagnostics=False):
+            provider_diagnostics=False, diagnostic_preview=False):
     control = control or DesktopControl()
+    if diagnostic_preview and not (allow_unpainted_read and include_names and scope in {"main","room"}):
+        raise ValueError("invalid diagnostic preview scope")
     # Actions and implicit probes retain all original frame guards. Only an
     # explicitly bound current-window Name or internal main target query
     # may omit the painted frame. No room target strings or title digests.
@@ -1039,15 +1041,17 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             raise DesktopError("accessibility_window_changed")
         data = align_snapshot(data,g1)
         rect = data["bounds"]
-        first=second=None
-        try:
-            after=screenshot()
-            if before is not None and after is not None:
-                first=_crop(before,rect)
-                second=_crop(after,rect)
-        except (DesktopError, ValueError, OSError):
-            if not allow_unpainted_read:
-                raise
+        def try_crop(frame):
+            if frame is None:
+                return None
+            try:
+                return _crop(frame,rect)
+            except (DesktopError, ValueError, OSError):
+                if not allow_unpainted_read:
+                    raise
+                return None
+        first=try_crop(before)
+        second=try_crop(screenshot())
         has_frames=first is not None and second is not None
         whole_frame=has_frames and (ImageChops.difference(first,second).getbbox() is None if focus is not None else
                                     same_frame(first,second,data))
@@ -1157,6 +1161,27 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
             stream = BytesIO()
             second.save(stream, format="PNG")
             data["png"] = base64.b64encode(stream.getvalue()).decode("ascii")
+        if diagnostic_preview and not whole_frame:
+            # Separate diagnostic pixels from stable action-proof PNG. The
+            # exact active window and geometry have already been rechecked.
+            # A repaint or one missing sample is a warning, not a visibility gate.
+            sample=second if second is not None else first
+            reason=("pixels_changed" if has_frames else
+                    "before_unavailable" if second is not None else
+                    "after_unavailable" if first is not None else "capture_unavailable")
+            data["diagnostic_preview_reason"]=reason
+            if sample is not None and data.get("name_scope") in {"signed_in_main","verified_chat_room"}:
+                stream=BytesIO()
+                sample.save(stream,format="PNG")
+                raw=dict(data,png=base64.b64encode(stream.getvalue()).decode("ascii"))
+                try:
+                    data["diagnostic_png"]=(public_room_preview(raw) if focus is not None else public_name_preview(raw))
+                except (DesktopError,ValueError,OSError):
+                    data["diagnostic_preview_reason"]="password_mask_unavailable"
+            elif sample is not None:
+                data["diagnostic_preview_reason"]="password_geometry_unverified"
+            print("KAKAO_UIA_DIAGNOSTIC_PREVIEW",data["diagnostic_preview_reason"],
+                  "image_present", "diagnostic_png" in data,flush=True)
         caret=data.pop("search_caret",None)
         titles=data.pop("result_title_evidence",None)
         title_scope=data.pop("result_title_scope",None)

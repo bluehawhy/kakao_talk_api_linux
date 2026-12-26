@@ -34,6 +34,8 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 
 **작성란 UIA 진단:** 개발자 도구의 `작성란 UIA 진단`은 이미 활성화된 실제 채팅창에서 `GET /v1/desktop/chat-send/accessibility/composer`로 작성란을 한 번 조회합니다. 기존 UIA 트리 원본의 대화 기록 조회와 별개입니다. 공급자별 CurrentName, Name 속성, Value 속성/패턴, TextPattern, Legacy Name/Value, MSAA Value, Win32 Value, 자식 Name의 상태·길이·원문을 제공합니다. `unavailable`은 값 없음(`empty`)과 다릅니다. 입력값을 읽을 수 없는 경우에도 작성란의 존재, 포커스 및 전송 버튼 관측 결과는 별개입니다. 실제 비밀번호 입력칸은 조회하지 않으며 일반 작성값을 로그·DB에 남기지 않습니다. `containers`에는 작성란을 포함하는 Pane·Group 후보의 ID·좌표·Name/Value/Text/Legacy 공급자별 진단도 표시합니다. 정확한 부모 관계를 제공하지 않는 Wine에서는 `geometry_contains_edit`로 표시하며 추정하지 않습니다. 클릭·입력·전송·창 전환·크기 변경은 하지 않습니다.
 
+**개발자 UIA 비교 캡처:** UIA 조회 전후 이미지가 달라도 동일 활성 창과 좌표 범위를 확인한 실제 캡처를 `diagnostic_png`로 함께 표시합니다. `frame_stable=false`와 `diagnostic_preview_reason`(화면 변경, 전/후 캡처 실패, 캡처 범위 실패 등)은 숨김 조건이 아닌 진단 정보입니다. 이 경우 좌표는 참고용이며 클릭·입력·전송 티켓을 발급하지 않습니다. 창 종류 미확인에서도 동일 창을 조회하며 비밀번호 입력칸만 마스킹합니다. 캡처 자체가 없거나 비밀번호 범위를 확인할 수 없을 때만 위치도와 구체적인 원인을 표시합니다. 내용은 로그·DB에 저장하지 않습니다.
+
 **화면 연결과 API 세션:** VNC 화면 스트림이 끊겨도 유효한 API 인증으로 활성 창·창 목록·UIA 조회 및 기존 검증된 API 동작을 계속 사용할 수 있습니다. 화면은 별도 새로고침으로 재연결합니다. 실제 세션 만료·로그아웃 또는 현재 인증 요청의 HTTP 401은 세션을 종료합니다.
 
 ## 소스 및 테스트 폴더 구조

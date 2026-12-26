@@ -552,11 +552,14 @@ class RawNameTests(unittest.TestCase):
              patch.object(overlay,"_run",side_effect=lambda *a,**k:
                       json.dumps(self.data).encode() if a[0]=="wine" else b"10"):
             out=overlay.inspect(auth,control,include_names=True,native_context=True,
-                                scope="main",allow_unpainted_read=True)
+                                scope="main",allow_unpainted_read=True,diagnostic_preview=True)
             self.assertFalse(out["frame_stable"])
             self.assertEqual(out["names"][2]["name"],self.data["names"][2]["name"])
             self.assertEqual(out["actionable"],[])
             self.assertNotIn("png",out)
+            self.assertEqual(out["diagnostic_preview_reason"],"pixels_changed")
+            with Image.open(BytesIO(base64.b64decode(out["diagnostic_png"]))) as photo:
+                self.assertEqual(photo.getpixel((10,10)),(0,0,255))
             # Ordinary action observers cannot adopt the read-only exception.
             control.screenshot_png.side_effect=[picture("red"),picture("blue")]
             with self.assertRaisesRegex(DesktopError,"accessibility_frame_changed"):
@@ -576,6 +579,8 @@ class RawNameTests(unittest.TestCase):
             self.assertFalse(result["frame_stable"])
             self.assertEqual(result["names"][2]["name"],self.data["names"][2]["name"])
             self.assertNotIn("png",result)
+            self.assertEqual(result["diagnostic_preview_reason"],"pixels_changed")
+            self.assertEqual(result["diagnostic_png"],out["diagnostic_png"])
             self.assertNotIn("action_ticket",result)
             self.assertNotIn("actionable",result)
             issue.assert_not_called()
@@ -1136,12 +1141,15 @@ class SeparateWindowContextTests(unittest.TestCase):
                        [DesktopError("capture_unavailable"),picture("blue")]):
             self.control.screenshot_png.side_effect=frames
             out=overlay.inspect(Mock(),self.control,include_names=True,native_context=True,
-                                scope="room",read_bubbles=True,allow_unpainted_read=True)
+                                scope="room",read_bubbles=True,allow_unpainted_read=True,diagnostic_preview=True)
             self.assertFalse(out["frame_stable"])
             self.assertFalse(out["room_frame_stable"])
             self.assertEqual(out["room_bubble_reads"],[private])
             self.assertEqual(out["actionable"],[])
             self.assertNotIn("png",out)
+            self.assertIn(out["diagnostic_preview_reason"],{"pixels_changed","before_unavailable"})
+            with Image.open(BytesIO(base64.b64decode(out["diagnostic_png"]))) as photo:
+                self.assertEqual(photo.getpixel((10,10)),(0,0,255))
         client=TestClient(main.app)
         with patch.object(main,"authorize_viewer_session"), \
              patch.object(overlay,"inspect",return_value=out) as inspect, \
@@ -1153,6 +1161,8 @@ class SeparateWindowContextTests(unittest.TestCase):
             self.assertTrue(inspect.call_args.kwargs["allow_unpainted_read"])
             self.assertEqual(reply.json()["room_bubble_reads"],[private])
             self.assertNotIn("png",reply.json())
+            self.assertEqual(reply.json()["diagnostic_png"],out["diagnostic_png"])
+            self.assertEqual(reply.json()["diagnostic_preview_reason"],"before_unavailable")
             self.assertNotIn("action_ticket",reply.json())
             issue.assert_not_called()
             pin.assert_not_called()

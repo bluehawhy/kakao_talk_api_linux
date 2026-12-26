@@ -161,6 +161,20 @@ test("changed verified room frame shows geometry only and explicitly says why",a
   assert.match(f.el("status").textContent,/화면 내용이 변해 좌표와 진단만/);
   assert.equal(f.el("preview-button").hidden,true);
 });
+test("unstable room diagnostic image remains visible without action proof",async()=>{
+  const {png,...nativeRoom}=room;
+  const f=fixture(()=>({...nativeRoom,requested_scope:"room",frame_stable:false,room_frame_stable:false,
+    diagnostic_png:"AA==",diagnostic_preview_reason:"pixels_changed",
+    action_ticket:"must-not-be-used-123456",visual_ticket:"ignored",self_open_ticket:"ignored",
+    room_bubble_reads:[{id:2,proof:"value_readonly",name:"",value:"합성 본문",text:null}]}));
+  f.scope("room");f.session("viewer");await f.el("button").fire("click");
+  assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
+  assert.match(f.el("preview-note").textContent,/조회 전후 화면 내용이 달라짐.*좌표는 참고용/);
+  assert.match(f.el("rows").children[1].children[4].textContent,/Value: 합성 본문/);
+  assert.match(f.el("status").textContent,/화면 일치 미확인 · 읽기 전용 · 동작 불가/);
+  assert.equal(f.el("open").hidden,true);assert.equal(f.el("confirm-empty").hidden,true);
+});
+
 test("comparison API failure is visible immediately below the button, even without an opened dialog",async()=>{
   const f=fixture(()=>{throw Object.assign(Error(),{code:"accessibility_snapshot_unavailable",detail:{reason:"native_timeout"}})});
   f.session("viewer");await f.el("button").fire("click");
@@ -451,6 +465,10 @@ test("verified exact unknown window displays facts and names read-only without a
   assert.equal(f.el("mode").hidden,true);assert.equal(f.el("open").hidden,true);assert.equal(f.el("confirm-empty").hidden,true);
   assert.doesNotMatch(f.el("rows").children[0].children[4].textContent,/채팅/);
   assert.match(f.el("rows").children[1].children[4].textContent,/합성/);
+  delete data.png;data.frame_stable=false;data.diagnostic_png="AA==";data.diagnostic_preview_reason="pixels_changed";
+  await f.el("button").fire("click");
+  assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
+  assert.match(f.el("preview-note").textContent,/좌표는 참고용/);
   facts.password_geometry_complete=false;await f.el("button").fire("click");
   assert.equal(f.el("frame").attrs["data-preview"],"geometry");assert.equal(f.el("preview-button").hidden,true);
   data.active_window={...active,hwnd:999};await f.el("button").fire("click");
