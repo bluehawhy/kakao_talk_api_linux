@@ -345,7 +345,8 @@ test("explicit composer diagnosis exposes provider text only in an active room, 
   const names=["uia_current_name","uia_name_property","uia_value_property","uia_value_pattern","uia_text","legacy_name","legacy_value","msaa_value","win32_value","child_name"];
   const text="새 문구?? 🩷";
   const sources=names.map(source=>source==="uia_value_property"?{source,status:"read",length:text.length,text}:{source,status:"unavailable",length:-1,text:null});
-  const report={state:"read",active_window:active,row_id:45,rect:[10,450,400,510],value_state:"nonempty",focus_proof:"unavailable",pointer:"same_pid_background",send_button_count:1,send_enabled:true,sources};
+  const containers=[{role:50033,state:"read",rect:[0,440,410,600],row_id:43,relation:"geometry_contains_edit",sources:sources.slice(0,7)}, {role:50026,state:"read",rect:[10,450,400,510],row_id:44,relation:"geometry_contains_edit",sources:sources.slice(0,7)}];
+  const report={state:"read",active_window:active,row_id:45,rect:[10,450,400,510],value_state:"nonempty",focus_proof:"unavailable",pointer:"same_pid_background",send_button_count:1,send_enabled:true,sources,containers};
   const f=fixture(async()=>({...report,action_ticket:"discard",sources:sources.map(x=>({...x,token:"discard"}))}));
   f.session("token");assert.equal(f.el("composer").disabled,true);await f.el("composer").fire("click");assert.equal(f.requests.length,0);
   f.scope("room","change",active);assert.equal(f.el("composer").disabled,false);

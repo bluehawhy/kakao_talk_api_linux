@@ -22,7 +22,7 @@ function fixture(handler){
   return {world,el,requests,events,poll:()=>vm.runInContext('uiaForeground.poll()',world),ready:()=>{
     el('diagnostics-panel').open=true;el('status').dataset.kind='ready';}};
 }
-test('poll only connected expanded authenticated fold, observe actual status, no automatic activation',async()=>{
+test('poll only expanded authenticated fold, observe actual status independently of VNC, no automatic activation',async()=>{
   let current=main;const f=fixture(path=>path.endsWith('/active')?{state:'verified',active_window:current}:list);
   await f.poll();assert.equal(f.requests.length,0);f.ready();await f.poll();
   assert.equal(f.requests.length,2);assert.equal(f.el('uia-diagnostic-scope').value,'main');
@@ -34,7 +34,12 @@ test('poll only connected expanded authenticated fold, observe actual status, no
   assert.deepEqual(f.events,['main','room']);assert.equal(f.el('uia-window-list').replacements,renders);
   assert.ok(f.requests.every(r=>!r.options||r.options.method!=='POST'));
   f.el('status').dataset.kind='error';f.world.window.fire('kakao-viewer-state-changed');
+  assert.equal(f.el('uia-diagnostic-scope').value,'room');assert.equal(f.el('uia-window-list').disabled,false);
+  current=main;await f.poll();
+  assert.equal(f.el('uia-diagnostic-scope').value,'main');assert.equal(f.el('uia-window-list').disabled,false);
+  f.world.token='';f.world.window.fire('kakao-chat-session');
   assert.equal(f.el('uia-diagnostic-scope').value,null);assert.equal(f.el('uia-window-list').disabled,true);
+  const afterLogout=f.requests.length;await f.poll();assert.equal(f.requests.length,afterLogout);
 });
 test('explicit selection submits one opaque ID and never derives diagnostic scope from selected room',async()=>{
   let current=main,resolve;
@@ -48,7 +53,7 @@ test('explicit selection submits one opaque ID and never derives diagnostic scop
   assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,1);
   assert.match(f.el('uia-window-status').textContent,/다른 카카오톡 창보다 위에 있음/);
 });
-test('late foreground response after disconnect or logout cannot restore a window',async()=>{
+test('late foreground response after logout cannot restore a window',async()=>{
   let resolve;const f=fixture(()=>new Promise(r=>resolve=r));f.ready();const pending=f.poll();
   f.world.token='';f.world.window.fire('kakao-chat-session');resolve({state:'verified',active_window:room});await pending;
   assert.equal(f.el('uia-diagnostic-scope').value,null);assert.equal(f.el('uia-window-list').disabled,true);
@@ -121,4 +126,25 @@ test('only an explicitly readable exact unknown Kakao foreground enables read-on
   result={state:'unverified',active_window:{...popup,hwnd:0},readable:true};await f.poll();
   assert.equal(f.el('uia-diagnostic-scope').value,null);
   assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,0);
+});
+
+test('disconnected VNC still allows foreground and explicit window activation; expired API session clears them',async()=>{
+  let current=main;
+  const f=fixture((path,options)=>{
+    if(path.endsWith('/activate')){
+      current=room;return {state:'activated',active_window_id:B,active_window:room};
+    }
+    if(path.endsWith('/windows'))return list;
+    return {state:'verified',active_window:current};
+  });
+  f.el('diagnostics-panel').open=true;f.el('status').dataset.kind='error';
+  await f.poll();assert.equal(f.el('uia-diagnostic-scope').value,'main');
+  const combo=f.el('uia-window-list');assert.equal(combo.disabled,false);combo.value=B;
+  await combo.fire('change');await new Promise(r=>setImmediate(r));
+  assert.equal(f.el('uia-diagnostic-scope').value,'room');
+  assert.equal(f.requests.filter(r=>r.options?.method==='POST').length,1);
+  f.world.token='';f.world.window.fire('kakao-chat-session');
+  assert.equal(combo.disabled,true);assert.equal(f.el('uia-diagnostic-scope').value,null);
+  const count=f.requests.length;combo.value=B;await combo.fire('change');await f.poll();
+  assert.equal(f.requests.length,count);
 });

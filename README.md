@@ -32,7 +32,9 @@ Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소�
 
 번호는 해당 조회에서만 유효합니다. 서버가 확인한 탭·검색 UI·보이는 목록 행만 번호로 각각 시험할 수 있고, 같은 조회의 승인 토큰은 한 번만 씁니다. 마우스는 한 번 클릭하며, 키보드 방식은 탭에 Space를 사용하고 다른 요소는 지원되는 표준 접근성 동작(활성화, 선택, 포커스)만 수행합니다. 입력의 전송 버튼은 검증된 검색칸 또는 열려 있는 대화창 입력란에 넣기만 합니다. 메시지는 보내지 않습니다.
 
-**작성란 UIA 진단:** 개발자 도구의 `작성란 UIA 진단`은 이미 활성화된 실제 채팅창에서 `GET /v1/desktop/chat-send/accessibility/composer`로 작성란을 한 번 조회합니다. 기존 UIA 트리 원본의 대화 기록 조회와 별개입니다. 공급자별 CurrentName, Name 속성, Value 속성/패턴, TextPattern, Legacy Name/Value, MSAA Value, Win32 Value, 자식 Name의 상태·길이·원문을 제공합니다. `unavailable`은 값 없음(`empty`)과 다릅니다. 입력값을 읽을 수 없는 경우에도 작성란의 존재, 포커스 및 전송 버튼 관측 결과는 별개입니다. 실제 비밀번호 입력칸은 조회하지 않으며 일반 작성값을 로그·DB에 남기지 않습니다. 클릭·입력·전송·창 전환·크기 변경은 하지 않습니다.
+**작성란 UIA 진단:** 개발자 도구의 `작성란 UIA 진단`은 이미 활성화된 실제 채팅창에서 `GET /v1/desktop/chat-send/accessibility/composer`로 작성란을 한 번 조회합니다. 기존 UIA 트리 원본의 대화 기록 조회와 별개입니다. 공급자별 CurrentName, Name 속성, Value 속성/패턴, TextPattern, Legacy Name/Value, MSAA Value, Win32 Value, 자식 Name의 상태·길이·원문을 제공합니다. `unavailable`은 값 없음(`empty`)과 다릅니다. 입력값을 읽을 수 없는 경우에도 작성란의 존재, 포커스 및 전송 버튼 관측 결과는 별개입니다. 실제 비밀번호 입력칸은 조회하지 않으며 일반 작성값을 로그·DB에 남기지 않습니다. `containers`에는 작성란을 포함하는 Pane·Group 후보의 ID·좌표·Name/Value/Text/Legacy 공급자별 진단도 표시합니다. 정확한 부모 관계를 제공하지 않는 Wine에서는 `geometry_contains_edit`로 표시하며 추정하지 않습니다. 클릭·입력·전송·창 전환·크기 변경은 하지 않습니다.
+
+**화면 연결과 API 세션:** VNC 화면 스트림이 끊겨도 유효한 API 인증으로 활성 창·창 목록·UIA 조회 및 기존 검증된 API 동작을 계속 사용할 수 있습니다. 화면은 별도 새로고침으로 재연결합니다. 실제 세션 만료·로그아웃 또는 현재 인증 요청의 HTTP 401은 세션을 종료합니다.
 
 ## 소스 및 테스트 폴더 구조
 

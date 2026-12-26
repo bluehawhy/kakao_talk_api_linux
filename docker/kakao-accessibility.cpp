@@ -6619,6 +6619,95 @@ struct ReviewedComposer {
     }
 };
 
+// Read only the unique footer Pane/Group overlapping the exact composer.
+// Wine may not implement TreeWalker; these are independently bound root
+// descendants and geometry candidates, not assumed parent links or actions.
+struct ComposerContainerRead {
+    CONTROLTYPEID role=0;
+    RECT rect{};
+    const char *state="missing";
+    std::array<BubbleProvider,7> sources{};
+};
+static bool contains_composer_rect(const RECT &outer,const RECT &inner) {
+    return outer.left<=inner.left && outer.top<=inner.top &&
+        outer.right>=inner.right && outer.bottom>=inner.bottom;
+}
+static ComposerContainerRead inspect_composer_container(ReviewedComposer &review,CONTROLTYPEID wanted) {
+    ComposerContainerRead result; result.role=wanted;
+    const Client &c=review.editor.c; const RECT edit=review.editor.rect;
+    auto tree=all_controls(c); const int n=count(tree.get());
+    if(n<0 || !review.editor.observation_guard()) {result.state="unavailable"; return result;}
+    Ptr<IUIAutomationElement> selected; int matched=0;
+    const LONG h=c.bounds.bottom-c.bounds.top;
+    for(int i=0;i<n;++i) {
+        auto item=at(tree.get(),i); RECT r{}; CONTROLTYPEID role=0;
+        if(!item || item->get_CurrentControlType(&role)!=S_OK || role!=wanted ||
+           item->get_CurrentBoundingRectangle(&r)!=S_OK || !contains_composer_rect(r,edit) ||
+           r.top<c.bounds.top+h*60/100 || r.bottom>c.bounds.bottom ||
+           !scoped_diagnostic_name_member(c,item.get(),r)) continue;
+        ++matched; result.rect=r; selected=std::move(item);
+    }
+    if(matched!=1) {result.state=matched?"ambiguous":"missing"; return result;}
+    auto *e=selected.get(); const RECT r=result.rect;
+    const auto safe=[&] {
+        RECT fresh{}; CONTROLTYPEID actual=0;
+        if(!review.editor.observation_guard() || !scoped_diagnostic_name_member(c,e,r) ||
+           e->get_CurrentBoundingRectangle(&fresh)!=S_OK || !EqualRect(&fresh,&r) ||
+           e->get_CurrentControlType(&actual)!=S_OK || actual!=wanted ||
+           explicit_bool(e,UIA_IsPasswordPropertyId)==1 || positive_secure_edit(c,e,r)) return false;
+        // Never query a container that also includes an unknown or protected
+        // Edit. Only a verified chat's normal footer is eligible.
+        for(int i=0;i<n;++i) {
+            auto item=at(tree.get(),i); RECT child{}; CONTROLTYPEID role=0;
+            if(item && item->get_CurrentControlType(&role)==S_OK && role==UIA_EditControlTypeId &&
+               item->get_CurrentBoundingRectangle(&child)==S_OK && contains_composer_rect(r,child) &&
+               (login_password_kind(item.get())!=0 || positive_secure_edit(c,item.get(),child))) return false;
+        }
+        return review.editor.observation_guard();
+    };
+    if(!safe()) {result.state="protected_or_changed"; return result;}
+    BSTR raw=nullptr;
+    auto hr=e->get_CurrentName(&raw); provider_name_bstr(result.sources[0],hr,raw);
+    review.property(result.sources[1],e,UIA_NamePropertyId);
+    review.property(result.sources[2],e,UIA_ValueValuePropertyId);
+    auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    if(value) {raw=nullptr; hr=value->get_CurrentValue(&raw); provider_name_bstr(result.sources[3],hr,raw);}
+    auto tp=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+    IUIAutomationTextRange *range_raw=nullptr;
+    if(tp && tp->get_DocumentRange(&range_raw)==S_OK && range_raw) {
+        Ptr<IUIAutomationTextRange> range(range_raw); IUIAutomationElement *owner_raw=nullptr;
+        if(range->GetEnclosingElement(&owner_raw)==S_OK && owner_raw) {
+            Ptr<IUIAutomationElement> enclosing(owner_raw); BOOL equal=FALSE;
+            if(c.uia->CompareElements(enclosing.get(),e,&equal)==S_OK && equal) {
+                raw=nullptr; hr=range->GetText(2049,&raw);
+                if(hr==S_OK && raw && SysStringLen(raw) && !range_within_bubble(range.get(),r)) {
+                    SysFreeString(raw); result.sources[4].status="rejected";
+                } else provider_name_bstr(result.sources[4],hr,raw);
+            }
+        }
+    }
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && legacy->get_CurrentState(&state)==S_OK && !(state&STATE_SYSTEM_PROTECTED)) {
+        raw=nullptr; hr=legacy->get_CurrentName(&raw); provider_name_bstr(result.sources[5],hr,raw);
+        raw=nullptr; hr=legacy->get_CurrentValue(&raw); provider_name_bstr(result.sources[6],hr,raw);
+    }
+    if(!safe()) {result.sources={};result.state="protected_or_changed";return result;}
+    result.state="read"; return result;
+}
+static void write_composer_container(const ComposerContainerRead &read) {
+    printf("{\"role\":%ld,\"state\":\"%s\",\"rect\":",static_cast<long>(read.role),read.state);
+    if(!strcmp(read.state,"read")) printf("[%ld,%ld,%ld,%ld]",read.rect.left,read.rect.top,read.rect.right,read.rect.bottom);
+    else printf("null");
+    printf(",\"sources\":[");
+    if(!strcmp(read.state,"read")) for(size_t i=0;i<read.sources.size();++i) {
+        const auto &p=read.sources[i]; const char *status=!strcmp(p.status,"type_mismatch")?"rejected":p.status;
+        printf("%s{\"source\":\"%s\",\"status\":\"%s\",\"length\":%d,\"text\":",i?",":"",review_source_names[i],status,p.length);
+        write_bubble_string(p.data); putchar('}');
+    }
+    printf("]}");
+}
+
 // Called only by the explicitly authenticated UIA composer diagnosis; no
 // key, click, focus, clipboard, resize or send operation is possible here.
 static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded) {
@@ -6627,6 +6716,8 @@ static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded)
     const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
     const int proof=review.editor.focus_proof();
     const char *state=review.value_state(L""); // different = a nonempty value, not a failed comparison
+    const auto pane=inspect_composer_container(review,UIA_PaneControlTypeId);
+    const auto group=inspect_composer_container(review,UIA_GroupControlTypeId);
     if(!review.editor.observation_guard()) return 92;
     printf("{\"candidate_count\":%d,\"eligible\":true,\"focus_proof\":\"%s\",\"pointer\":\"%s\",\"value_state\":\"%s\",\"room_kind\":\"unknown\",\"sources\":[",
            review.editor.candidate_count,proof_names[proof],review.editor.pointer(),state);
@@ -6636,8 +6727,9 @@ static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded)
         printf("%s{\"source\":\"%s\",\"status\":\"%s\",\"length\":%d,\"text\":",i?",":"",review_source_names[i],status,p.length);
         write_bubble_string(p.data); putchar('}');
     }
-    printf("],\"send_button_count\":%d,\"send_enabled\":%s}\n",review.button_count,
+    printf("],\"send_button_count\":%d,\"send_enabled\":%s,\"containers\":[",review.button_count,
            review.enabled==1?"true":review.enabled==0?"false":"null");
+    write_composer_container(pane);putchar(',');write_composer_container(group);printf("]}\n");
     return review.editor.observation_guard()?0:92;
 }
 

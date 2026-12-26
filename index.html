@@ -809,9 +809,13 @@
       status("wait", refresh ? "화면 다시 연결 중" : "로그인됨 · 화면 연결 중");
     }
     async function api(path, options = {}) {
-      const response = await fetch(apiBase + path, {...options, cache:"no-store", headers:{...(options.headers || {}), Authorization:"Bearer " + token}});
+      const requestToken = token;
+      if (!requestToken) throw Object.assign(new Error("viewer_session_required"),{code:"viewer_session_required"});
+      const response = await fetch(apiBase + path, {...options, cache:"no-store", headers:{...(options.headers || {}), Authorization:"Bearer " + requestToken}});
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
+        // Authentication is authoritative at the API, even with no VNC frame.
+        if (response.status === 401 && requestToken === token) expireSession();
         const error = new Error(data.detail?.message || data.detail?.code || "API " + response.status);
         error.code = data.detail?.code;
         error.detail = data.detail || {};
@@ -1429,16 +1433,16 @@
         case "authenticating":
         case "connecting": status("wait", "화면 연결 중"); return;
         case "expired": expireSession(); return;
-        case "disconnected": status("error", "화면 연결 끊김 · 새로고침 가능"); return;
-        case "security_failed": status("error", "화면 연결 인증 실패 · 다시 로그인"); return;
-        case "viewer_unavailable": status("error", "가상 화면 연결 실패 · 새로고침 가능"); return;
+        case "disconnected": status("error", "화면 연결 끊김 · API 세션 유지 · 새로고침 가능"); return;
+        case "security_failed": status("error", "화면 연결 인증 실패 · API 세션 유지 · 새로고침 가능"); return;
+        case "viewer_unavailable": status("error", "가상 화면 연결 실패 · API 세션 유지 · 새로고침 가능"); return;
       }
       // During rolling deployment the old frame can still send legacy text.
       // Entering a password is not evidence that the connection succeeded.
       if (typeof info.text !== "string") return;
       if (info.text.includes("연결 완료")) status("ready", "화면 연결됨 · 1시간 세션");
       else if (info.text.includes("만료")) expireSession();
-      else if (info.text.includes("실패")) status("error", "가상 화면 연결 실패 · 새로고침 가능");
+      else if (info.text.includes("실패")) status("error", "가상 화면 연결 실패 · API 세션 유지 · 새로고침 가능");
     });
     async function restoreSession() {
       try {
@@ -2250,14 +2254,29 @@
                  (["read","empty"].includes(x.status)?typeof x.text==="string"&&x.text.length===x.length&&x.length<=2048&&((x.status==="empty")===(x.length===0)):x.text===null&&x.length>=-1&&x.length<=2049))||
                !Number.isInteger(data.row_id)||data.row_id<1||!Array.isArray(data.rect)||data.rect.length!==4||!data.rect.every(Number.isInteger)||
                !["empty","nonempty","unavailable","conflict"].includes(data.value_state))throw new Error("composer_diagnostic_invalid");
+            const containerRoles=[50033,50026], containers=data.containers;
+            const containerSources=allowed.slice(0,7);
+            const containerStates=["read","missing","ambiguous","unavailable","protected_or_changed"];
+            if(!Array.isArray(containers)||containers.length!==2||new Set(containers.map(x=>x.role)).size!==2||
+               !containers.every(x=>containerRoles.includes(x.role)&&containerStates.includes(x.state)&&
+                 (x.state==="read"?Number.isInteger(x.row_id)&&x.row_id>0&&x.relation==="geometry_contains_edit"&&
+                    Array.isArray(x.rect)&&x.rect.length===4&&x.rect.every(Number.isInteger)&&
+                    x.rect[0]<=data.rect[0]&&x.rect[1]<=data.rect[1]&&x.rect[2]>=data.rect[2]&&x.rect[3]>=data.rect[3]&&
+                    Array.isArray(x.sources)&&x.sources.length===7&&new Set(x.sources.map(v=>v.source)).size===7&&
+                    x.sources.every(v=>containerSources.includes(v.source)&&statuses.includes(v.status)&&Number.isInteger(v.length)&&
+                       (["read","empty"].includes(v.status)?typeof v.text==="string"&&v.text.length===v.length&&v.length<=2048&&((v.status==="empty")===(v.length===0)):v.text===null&&v.length>=-1&&v.length<=2147483647)):
+                    x.row_id===null&&x.relation===null&&x.rect===null&&Array.isArray(x.sources)&&x.sources.length===0)))throw new Error("composer_container_diagnostic_invalid");
             const report={state:"read",active_window:active,row_id:data.row_id,rect:data.rect,value_state:data.value_state,
               focus_proof:["uia","msaa","caret","win32","unavailable"].includes(data.focus_proof)?data.focus_proof:null,
               pointer:["same_root","same_pid_background","foreign","unavailable"].includes(data.pointer)?data.pointer:null,
               send_button_count:Number.isInteger(data.send_button_count)?data.send_button_count:null,
               send_enabled:typeof data.send_enabled==="boolean"?data.send_enabled:null,
-              sources:sourceRows.map(({source,status,length,text})=>({source,status,length,text}))};
+              sources:sourceRows.map(({source,status,length,text})=>({source,status,length,text})),
+              containers:containers.map(({role,state,rect,row_id,relation,sources})=>({role,state,rect,row_id,relation,
+                sources:sources.map(({source,status,length,text})=>({source,status,length,text}))}))};
             output.value=JSON.stringify(report,null,2);copy.disabled=false;
-            state.textContent=active.title+" · 작성란 #"+data.row_id+" · 공급자 "+sourceRows.length+"개 · 값 상태: "+data.value_state+" · 읽기 전용";
+            state.textContent=active.title+" · 작성란 #"+data.row_id+" · 공급자 "+sourceRows.length+"개 · 값 상태: "+data.value_state+
+              " · 상위 영역 "+containers.filter(n=>n.state==="read").length+"/2 · 읽기 전용";
             return;
           }
           if(scoped&&!uiaRoomIdentity.scopeCheck(data,scope))throw uiaRoomIdentity.failure(scope);
@@ -2702,15 +2721,16 @@
     })();
   </script>
   <script>
-    // Observe only while the developer fold is open and the viewer is connected.
+    // Observe while the developer fold is open and the API session is valid.
+    // VNC video/keyboard transport is independent of authenticated API calls.
     // A listed window is never a diagnostic scope; only a fresh foreground
     // observation (or the same foreground bound snapshot) can certify it.
     const uiaForeground=(()=>{
-      const panel=document.getElementById("diagnostics-panel"), viewer=document.getElementById("status"),
+      const panel=document.getElementById("diagnostics-panel"),
         field=document.getElementById("uia-diagnostic-scope"), combo=document.getElementById("uia-window-list"),
         notice=document.getElementById("uia-window-status");
       let generation=0,timer=null,flight=false,windows=new Map(),activating=false,lastInventory=0;
-      const connected=()=>!!token&&panel.open&&viewer.dataset.kind==="ready";
+      const connected=()=>!!token&&panel.open;
       const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
       const display=(actual,readable=false)=>{
         const scope=actual&&["main","room"].includes(actual.scope)?actual.scope:actual?.scope==="popup_or_unverified"&&readable?"window":null;
@@ -2782,8 +2802,7 @@
       };
       const update=()=>{if(!connected()){clear();notice.textContent="";}else if(timer===null)void poll();};
       panel.addEventListener("toggle",update);
-      window.addEventListener("kakao-viewer-state-changed",update);
-      window.addEventListener("kakao-chat-session",()=>{uiaRoomIdentity.clearReads();clear();notice.textContent="";});
+      window.addEventListener("kakao-chat-session",()=>{uiaRoomIdentity.clearReads();clear();notice.textContent="";update();});
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,()=>{clear();notice.textContent="";update();});
       window.addEventListener("pagehide",()=>{clear();notice.textContent="";});
       combo.addEventListener("change",async()=>{
