@@ -3458,6 +3458,17 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         }
         std::putchar(']');
         const char *native_probe=scan.ambiguous?"ambiguous":scan.found?"unique_geometry":"missing";
+        // Keep the owned geometry even when Wine omitted the UIA Edit. Never
+        // invoke native_composer_row here: that path reads the draft value.
+        if(scan.found && !scan.ambiguous && c.expected_xid) {
+            RECT current{};
+            if(GetWindowRect(scan.found,&current) && EqualRect(&current,&scan.rect) &&
+               room_owns_hwnd(c,scan.found) && native_composer_control_safe(scan.found)) {
+                std::printf(",\"room_native_edit_rect\":[%ld,%ld,%ld,%ld]",current.left,current.top,
+                            current.right-current.left,current.bottom-current.top);
+            }
+            if(!c.guard()) return 32;
+        }
         if(include_bubbles) { if(provider_diag) providers.write(c.bounds.top); else bubbles.write(c.bounds.top); }
         std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
         for(size_t i=0;i<room_edit_meta.size();++i) {

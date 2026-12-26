@@ -18,7 +18,11 @@ from app.handler.auto_self_room import _geometry, _main_shell
 from app.handler.closed_room_target import NativeSearch, Shell, shell_identity
 from app.handler.internal_draft import current_focus
 from app.handler.internal_room_target import assert_unique_room
-from app.uia.room_bubble_diagnostics import validate_room_bubbles, validate_main_provider, clipped_edit_masks, ProviderValidationError
+from app.uia import snapshot_geometry
+from app.uia.room_bubble_diagnostics import (
+    ProviderValidationError, clipped_edit_masks, containing_text_ids,
+    validate_main_provider, validate_room_bubbles,
+)
 from app.desktop.desktop_control import DesktopError, DesktopControl, _run, desktop_transaction
 
 
@@ -387,7 +391,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
             if include_panel:
                 optional.add("title_labels")
         if room:
-            optional.update(("room_edit_meta","room_native_edit_probe","room_win32_identity","room_edit_hits"))
+            optional.update(("room_edit_meta","room_native_edit_probe","room_native_edit_rect","room_win32_identity","room_edit_hits"))
             if allow_bubbles:
                 optional.update(("room_bubble_boundary","room_bubble_reads"))
                 if allow_provider_diagnostics:
@@ -463,6 +467,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         if (type(data.get("room_native_edit_probe")) is not str or
                 data["room_native_edit_probe"] not in {"missing","ambiguous","unique_geometry"}):
             raise ValueError("invalid UIA room native edit probe")
+        snapshot_geometry.validate_native_edit(data)
         meta=data.get("room_edit_meta")
         edits={r[0] for r in rows if r[5]==50004}
         if (not isinstance(meta,list) or len(meta)!=len(edits) or
@@ -654,32 +659,19 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
     return data
 
 
-def align_snapshot(data, geometry):
-    """Intersect agreeing Win32/X11 rectangles without rescaling UIA points."""
-    x,y,w,h=data["bounds"]
-    gx,gy,gw,gh=geometry
-    bounds=(x,y,x+w,y+h)
-    native=(gx,gy,gx+gw,gy+gh)
-    delta=max(abs(a-b) for a,b in zip(bounds,native))
-    client=data.get("client_bounds")
-    client_agrees=(client is not None and
-                   all(abs(a-b)<=16 for a,b in zip(client,geometry)))
-    if delta>48 and not (client_agrees and delta<=96):
-        print("KAKAO_UIA bounds_mismatch",tuple(data["bounds"]),tuple(geometry),
-              tuple(client) if client else None,flush=True)
-        raise DesktopError("accessibility_geometry_mismatch")
-    left,top=max(0,x,gx),max(0,y,gy)
-    right,bottom=min(x+w,gx+gw),min(y+h,gy+gh)
-    if left>=right or top>=bottom:
-        raise DesktopError("accessibility_geometry_mismatch")
-    result={k:v for k,v in data.items() if k!="client_bounds"}
-    result["bounds"]=[left,top,right-left,bottom-top]
-    rows=[]
-    for row in data["rows"]:
-        ax,ay=x+row[1],y+row[2]
-        if ax>=left and ay>=top and ax+row[3]<=right and ay+row[4]<=bottom:
-            rows.append([row[0],ax-left,ay-top,*row[3:]])
-    result["rows"]=rows
+def align_snapshot(data, geometry, *, room_comparison=False):
+    """Preserve strict geometry everywhere except the bound read-only room view."""
+    if room_comparison and (data.get("name_scope") != "verified_chat_room" or
+                            data.get("context_binding", {}).get("scope") != "room" or
+                            data.get("actionable") != []):
+        raise ValueError("invalid UIA room scope")
+    x, y = data["bounds"][:2]
+    result = {k: v for k, v in data.items() if k not in {"client_bounds", "room_native_edit_rect"}}
+    viewport = result["bounds"] = snapshot_geometry.aligned_bounds(data, geometry)
+    left, top, width, height = viewport
+    right, bottom = left + width, top + height
+    rows, clipped = snapshot_geometry.project_rows(data, viewport, room_comparison=room_comparison)
+    result["rows"] = rows
     caret=result.pop("search_caret",None)
     if caret is not None and any(r[0]==caret[0] for r in rows):
         ax,ay=x+caret[1],y+caret[2]
@@ -710,6 +702,13 @@ def align_snapshot(data, geometry):
             result[field]=[item for item in result[field] if item[0] in retained]
     if "names" in result:
         result["names"]=[name for name in result["names"] if name["id"] in retained]
+    if room_comparison:
+        result["_clipped_rows"] = clipped
+        result["_containing_text"] = {idx: parent for idx, parent in containing_text_ids(data).items()
+                                      if idx in retained and parent in retained}
+        result["room_edit_meta"] = [item for item in data["room_edit_meta"] if item[0] in retained]
+        result["room_edit_hits"] = [item for item in data["room_edit_hits"] if item["id"] in retained]
+        snapshot_geometry.include_native_edit(result, data.get("room_native_edit_rect"))
     if "actionable" in result:
         result["actionable"]=[item for item in result["actionable"] if item["id"] in retained]
     if "list_names_read_only" in result:
@@ -865,10 +864,13 @@ def room_edit_diagnostics(data):
         position=y>=height*.65
         wide=w>=width/3
         owned=(flags&48)==48 and (not flags&1 or (flags&6)==6)
-        stage=("navigation_rejected" if not nav else "position_rejected" if not position else
+        stage=("native_geometry_only" if idx == data.get("_native_edit_id") else
+               "clipped_read_only" if idx in data.get("_clipped_rows", {}) else
+               "navigation_rejected" if not nav else "position_rejected" if not position else
                "width_rejected" if not wide else "ownership_rejected" if not owned else "eligible")
         out.append({
             "id":idx,"stage":stage,"position_ok":position,"width_ok":wide,
+            **({"containing_text_id":data["_containing_text"][idx]} if idx in data.get("_containing_text", {}) else {}),
             "navigation":bool(nav),"visible":bool(visible),
             "visibility_state":{-1:"unavailable",0:"visible",1:"offscreen"}[off],
             "password":None if password<0 else bool(password),
@@ -885,7 +887,9 @@ def room_edit_diagnostics(data):
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
             native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None,
             read_bubbles=False, allow_unpainted_read=False, expected_room_focus=None,
-            provider_diagnostics=False, diagnostic_preview=False):
+            provider_diagnostics=False, diagnostic_preview=False, room_comparison=False):
+    if room_comparison and not (scope == "room" and allow_current_room and allow_unpainted_read):
+        raise ValueError("invalid room comparison request")
     control = control or DesktopControl()
     if diagnostic_preview and not (allow_unpainted_read and include_names and scope in {"main","room"}):
         raise ValueError("invalid diagnostic preview scope")
@@ -1039,7 +1043,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         g2 = _geometry(shell)
         if not unchanged() or g1 != g2:
             raise DesktopError("accessibility_window_changed")
-        data = align_snapshot(data,g1)
+        data = align_snapshot(data, g1, room_comparison=room_comparison)
         rect = data["bounds"]
         def try_crop(frame):
             if frame is None:
@@ -1103,17 +1107,7 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                 except (DesktopError,ValueError,OSError):
                     pass
             data["window_contexts"]=scopes
-            # Keep the original aligned row geometry for the overlay. These
-            # are separate, explicit per-window and screen coordinate views,
-            # recomputed from the current verified X11 origin (never scaled).
-            origin_x,origin_y,_,_=g1
-            aligned_x,aligned_y,_,_=data["bounds"]
-            data["coordinate_context"]={"x11_origin":[origin_x,origin_y],
-                "aligned_origin":[aligned_x,aligned_y],
-                "rows":[{"id":row[0],
-                         "window_relative":[aligned_x+row[1]-origin_x,aligned_y+row[2]-origin_y,row[3],row[4]],
-                         "absolute":[aligned_x+row[1],aligned_y+row[2],row[3],row[4]]}
-                        for row in data["rows"]]}
+            data["coordinate_context"] = snapshot_geometry.coordinate_context(data, g1)
             # Private internal title/identity proof, published only in the
             # explicitly authorized scope response; no names in logs.
             data["_native_scope_title"]=shell.title
