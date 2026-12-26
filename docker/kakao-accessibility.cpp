@@ -6322,6 +6322,17 @@ struct DirectRoomEdit {
     }
     bool guard() const { return focus_proof()!=0 && c.guard(); }
 
+    // The diagnostic observes the exact foreground root and candidate's own
+    // geometry, not the pointer/focus authorization required for a key action.
+    bool observation_guard() const {
+        if(!eligible || !c.guard() || (!uia_edit && !native_edit)) return false;
+        if(uia_edit && (!scoped_edit() || positive_secure_edit(c,uia_edit.get(),rect))) return false;
+        RECT fresh{};
+        if(native_edit && (!room_owns_hwnd(c,native_edit) || !native_composer_control_safe(native_edit) ||
+            !GetWindowRect(native_edit,&fresh) || !EqualRect(&fresh,&rect))) return false;
+        return c.guard();
+    }
+
     bool find(const wchar_t *encoded,bool require_focus=true) {
         wchar_t trailing=0;
         if(!c.expected_xid || !c.guard() || !encoded || wcslen(encoded)>63 ||
@@ -6515,8 +6526,8 @@ struct ReviewedComposer {
             p.status="rejected";
         VariantClear(&v);
     }
-    bool collect(const wchar_t *encoded) {
-        if(!editor.find(encoded)) return false;
+    bool collect(const wchar_t *encoded,bool read_only=false) {
+        if(!editor.find(encoded,!read_only) || (read_only && !editor.observation_guard())) return false;
         const Client &c=editor.c;
         auto *e=editor.uia_edit.get();
         if(e) {
@@ -6583,7 +6594,7 @@ struct ReviewedComposer {
         }
         if(children!=1) sources[9]=BubbleProvider{};
         if(button_count!=1) {button.reset(); enabled=-1;}
-        return editor.guard();
+        return read_only?editor.observation_guard():editor.guard();
     }
     const char *value_state(const wchar_t *expected=reviewed_self_text) const {
         BSTR prior=nullptr;
@@ -6607,6 +6618,28 @@ struct ReviewedComposer {
             physical_modifiers_idle();
     }
 };
+
+// Called only by the explicitly authenticated UIA composer diagnosis; no
+// key, click, focus, clipboard, resize or send operation is possible here.
+static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded) {
+    ReviewedComposer review(c);
+    if(!review.collect(encoded,true) || !review.editor.observation_guard()) return 92;
+    const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
+    const int proof=review.editor.focus_proof();
+    const char *state=review.value_state(L""); // different = a nonempty value, not a failed comparison
+    if(!review.editor.observation_guard()) return 92;
+    printf("{\"candidate_count\":%d,\"eligible\":true,\"focus_proof\":\"%s\",\"pointer\":\"%s\",\"value_state\":\"%s\",\"room_kind\":\"unknown\",\"sources\":[",
+           review.editor.candidate_count,proof_names[proof],review.editor.pointer(),state);
+    for(size_t i=0;i<review.sources.size();++i) {
+        const auto &p=review.sources[i];
+        const char *status=!strcmp(p.status,"type_mismatch")?"rejected":p.status;
+        printf("%s{\"source\":\"%s\",\"status\":\"%s\",\"length\":%d,\"text\":",i?",":"",review_source_names[i],status,p.length);
+        write_bubble_string(p.data); putchar('}');
+    }
+    printf("],\"send_button_count\":%d,\"send_enabled\":%s}\n",review.button_count,
+           review.enabled==1?"true":review.enabled==0?"false":"null");
+    return review.editor.observation_guard()?0:92;
+}
 
 static int self_review_operation(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
     const bool generic=!wcscmp(mode,L"inspect_current_review_composer") ||
@@ -7038,6 +7071,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send") ||
        !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send"))
         return self_review_operation(c,mode,expected_text);
+    if(!wcscmp(mode,L"inspect_room_composer_sources")) return inspect_room_composer_sources(c,expected_text);
     if(!wcscmp(mode,L"direct_room_keys")) return direct_room_keys(c,expected_text);
     if(!wcscmp(mode,L"read_room_draft")) return read_room_draft(c,expected_text);
     if(!wcscmp(mode,L"direct_login_account") || !wcscmp(mode,L"direct_login_password"))
@@ -7306,7 +7340,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
     const bool self_review_mode=!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send") ||
        !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send");
-    const bool direct_room_mode=self_review_mode || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
+    const bool direct_room_mode=self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");

@@ -27,7 +27,7 @@ import websockets
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
 
 from app.uia import accessibility_overlay as uia_overlay
-from app.uia import active_window_read
+from app.uia import active_window_read, composer_sources
 from app.uia.accessibility_actions import Diagnostics as AccessibilityDiagnostics, number_notes
 from app.uia import accessibility_navigation as uia_navigation
 from app.selftest.accessibility_self_hybrid import HybridSelf
@@ -1241,6 +1241,31 @@ def active_accessibility_scope(authorization: str | None = Header(default=None))
     except (DesktopError,ValueError,OSError):
         return JSONResponse({"state":"unverified","active_window":None,"switch_room_title":None},
                             headers=NO_STORE)
+
+
+@app.get("/v1/desktop/chat-send/accessibility/composer")
+def inspect_accessibility_composer(authorization: str | None = Header(default=None)) -> Response:
+    """Explicit read-only draft-provider diagnostic; no write or action token."""
+    def authorize():
+        authorize_viewer_session(authorization)
+    try:
+        with desktop_transaction(timeout=3):
+            authorize()
+            target = _window_switch.active_target(authorization, authorize,
+                verified_open=_current_chat.verified_open_focus(),
+                invalidate=_uia_diagnostics.invalidate_all)
+            result = composer_sources.inspect(target, authorize, _window_switch.recheck_read_only_room)
+            return JSONResponse(result, headers=NO_STORE)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=NO_STORE)
+    except (DesktopError, ValueError, OSError) as exc:
+        allowed = {"composer_diagnostic_room_required", "composer_diagnostic_candidate_ambiguous",
+                   "accessibility_window_changed", "accessibility_geometry_mismatch"}
+        code = str(exc) if str(exc) in allowed else "composer_diagnostic_unavailable"
+        if isinstance(exc, DesktopCommandError):
+            code = "composer_diagnostic_native_timeout" if exc.kind == "timeout" else "composer_diagnostic_native_unavailable"
+        print("KAKAO_COMPOSER_DIAGNOSTIC blocked", code, flush=True)
+        return JSONResponse({"detail": {"code": code}}, status_code=409, headers=NO_STORE)
 
 
 @app.post("/v1/desktop/chat-send/accessibility/names")

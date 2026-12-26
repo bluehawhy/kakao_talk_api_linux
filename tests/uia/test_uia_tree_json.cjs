@@ -339,3 +339,17 @@ test("unknown active window raw JSON retains facts and suppresses protected valu
   await f.el("normal").fire("click");raw=JSON.parse(f.el("json").value);
   assert.equal(raw.names,undefined);assert.equal(raw.operation_facts.element_count,3);
 });
+
+test("explicit composer diagnosis exposes provider text only in an active room, never an action ticket",async()=>{
+  const active={scope:"room",title:"합성방",x11_window:101,hwnd:201};
+  const names=["uia_current_name","uia_name_property","uia_value_property","uia_value_pattern","uia_text","legacy_name","legacy_value","msaa_value","win32_value","child_name"];
+  const text="새 문구?? 🩷";
+  const sources=names.map(source=>source==="uia_value_property"?{source,status:"read",length:text.length,text}:{source,status:"unavailable",length:-1,text:null});
+  const report={state:"read",active_window:active,row_id:45,rect:[10,450,400,510],value_state:"nonempty",focus_proof:"unavailable",pointer:"same_pid_background",send_button_count:1,send_enabled:true,sources};
+  const f=fixture(async()=>({...report,action_ticket:"discard",sources:sources.map(x=>({...x,token:"discard"}))}));
+  f.session("token");assert.equal(f.el("composer").disabled,true);await f.el("composer").fire("click");assert.equal(f.requests.length,0);
+  f.scope("room","change",active);assert.equal(f.el("composer").disabled,false);
+  await f.el("composer").fire("click");assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/composer"]);
+  assert.deepEqual(JSON.parse(f.el("json").value),report);
+  f.session("");assert.equal(f.el("json").value,"");assert.equal(f.el("composer").disabled,true);
+});

@@ -298,6 +298,7 @@
           <div class="controls diagnostic-controls">
             <button id="uia-tree-normal" type="button" disabled>UIA 트리 JSON</button>
             <button id="uia-tree-button" type="button" disabled>UIA 트리 원본</button>
+            <button id="uia-tree-composer" type="button" disabled>작성란 UIA 진단</button>
             <button id="uia-inspect-button" type="button" aria-describedby="uia-inspect-status" disabled>UIA 접근성 요소 비교</button>
           </div>
           <p id="uia-inspect-status" class="notice" role="status" aria-live="polite"></p>
@@ -571,7 +572,7 @@
     </dialog>
       <dialog id="uia-tree-dialog" class="capture-dialog" aria-labelledby="uia-tree-title">
         <form method="dialog"><strong id="uia-tree-title">UIA 트리 원본 JSON (읽기 전용)</strong><button type="submit">닫기</button></form>
-        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 활성 창의 일반 Name에는 채팅방 이름·미리보기·버튼과 일반 텍스트가 포함될 수 있습니다. 메인 창의 일반 텍스트와 공급자 진단은 main_text_reads 및 main_provider_diagnostics에 별도 표시합니다. 대화창에서는 확인된 읽기 전용 말풍선과 일반 텍스트의 Name·Value·Text(room_bubble_reads, room_text_reads), 공급자별 확인 상태(room_provider_diagnostics), 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID와 소유권 경로를 표시합니다. 작성 중인 입력값·이미지·동작 토큰은 JSON에 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
+        <p class="ocr-summary">숫자 배열(rows)은 그대로 유지합니다. 실제 Name과 출처는 names에 따로 표시합니다. 활성 창의 일반 Name에는 채팅방 이름·미리보기·버튼과 일반 텍스트가 포함될 수 있습니다. 메인 창의 일반 텍스트와 공급자 진단은 main_text_reads 및 main_provider_diagnostics에 별도 표시합니다. 대화창에서는 확인된 읽기 전용 말풍선과 일반 텍스트의 Name·Value·Text(room_bubble_reads, room_text_reads), 공급자별 확인 상태(room_provider_diagnostics), 입력칸의 검증 단계(room_edit_diagnostics), 활성 창 ID와 소유권 경로를 표시합니다. 작성 중인 입력값은 별도의 작성란 UIA 진단에서 명시적으로 조회합니다. 진단은 읽기 전용이며 이미지·동작 토큰은 JSON에 포함하지 않습니다. 로그인 진단의 별표는 고정 마스크입니다.</p>
         <textarea id="uia-tree-json" aria-label="UIA 트리 JSON" readonly spellcheck="false" class="ocr-full-text" style="width:100%;height:min(55vh,480px);resize:vertical;white-space:pre;overflow:auto"></textarea>
         <div class="controls"><button id="uia-tree-copy" type="button" disabled>전체 JSON 복사</button></div>
         <p id="uia-tree-status" class="notice" role="status" aria-live="polite"></p>
@@ -2194,7 +2195,7 @@
     (() => {
       const el = id => document.getElementById("uia-tree-" + id);
       const button = el("button"), normal = el("normal"), dialog = el("dialog"), output = el("json"),
-            copy = el("copy"), state = el("status"), query = el("query"), search = el("search"), loginFields = el("login"), chat = el("chat");
+            copy = el("copy"), state = el("status"), query = el("query"), search = el("search"), loginFields = el("login"), chat = el("chat"), composer = el("composer");
       const scopeSelect=document.getElementById("uia-diagnostic-scope"), title=el("title");
       let generation = 0, busy = false;
       // Never retain a previous session's diagnostics, including a late response.
@@ -2203,37 +2204,62 @@
         state.textContent = ""; normal.disabled = button.disabled = !token||!["main","room","window"].includes(uiaRoomIdentity.selected()); search.disabled=query.disabled=!token;
         if (loginFields) loginFields.disabled = !token;
         if (chat) chat.disabled = !token;
+        if (composer) composer.disabled = !token||uiaRoomIdentity.selected()!=="room";
       };
       const close = () => { if (dialog.open) dialog.close(); reset(); query.value = ""; };
       window.addEventListener("kakao-chat-session", close);
       window.addEventListener("pagehide", close);
       for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,close);
       window.addEventListener("kakao-uia-foreground",close);
-      window.addEventListener("kakao-uia-switch-start",()=>{close();normal.disabled=button.disabled=true;});
-      window.addEventListener("kakao-uia-switch-end",()=>{normal.disabled=button.disabled=!token||!["main","room","window"].includes(uiaRoomIdentity.selected());});
+      window.addEventListener("kakao-uia-switch-start",()=>{close();normal.disabled=button.disabled=true;if(composer)composer.disabled=true;});
+      window.addEventListener("kakao-uia-switch-end",()=>{normal.disabled=button.disabled=!token||!["main","room","window"].includes(uiaRoomIdentity.selected());if(composer)composer.disabled=!token||uiaRoomIdentity.selected()!=="room";});
       screenRefreshButton.addEventListener("click", close);
       dialog.addEventListener("close", () => { if (!dialog.open) reset(); });
-      const inspect = async (searchQuery, loginOnly = false, chatOnly = false, normalOnly = false) => {
-        if (!token || busy || scopeSelect._uiaSwitchPending) return;
+      const inspect = async (searchQuery, loginOnly = false, chatOnly = false, normalOnly = false, composerOnly = false) => {
+        if (!token || busy || scopeSelect._uiaSwitchPending || (composerOnly&&uiaRoomIdentity.selected()!=="room")) return;
         if(!searchQuery&&!loginOnly&&!chatOnly&&!["main","room","window"].includes(uiaRoomIdentity.selected()))return;
         reset();
         const run = generation, session = token, scope=uiaRoomIdentity.selected();
         const scoped=!searchQuery&&!loginOnly&&!chatOnly;
-        title.textContent="UIA 트리 원본 JSON (읽기 전용)"+(scoped?" · "+uiaRoomIdentity.label(scope):"");
+        title.textContent=(composerOnly?"작성란 UIA 진단 (읽기 전용)":"UIA 트리 원본 JSON (읽기 전용)")+(scoped?" · "+uiaRoomIdentity.label(scope):"");
         const proofVersion=typeof uiaNumberActions!=="undefined"?uiaNumberActions.begin():null;
         busy = true; normal.disabled = button.disabled = search.disabled = true;
         if (loginFields) loginFields.disabled = true;
         if (chat) chat.disabled = true;
+        if (composer) composer.disabled = true;
         dialog.showModal(); state.textContent = searchQuery ? "서버에서 검색 후 UIA 결과를 읽는 중…" : (scoped?uiaRoomIdentity.label(scope)+" · ":"")+"현재 UIA 트리를 읽는 중…";
         const releaseRead=uiaRoomIdentity.beginRead();
         try {
-          const result = searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
+          const result = composerOnly ? await api("/v1/desktop/chat-send/accessibility/composer") :
+            searchQuery ? await api("/v1/desktop/chat-send/search-count", {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({query:searchQuery})}) :
             chatOnly ? await api("/v1/desktop/chat-send/uia-tree") :
             loginOnly ? await api("/v1/desktop/screenshot?login_fields=true") :
             await api("/v1/desktop/chat-send/accessibility/names?scope=auto"+
                       (normalOnly?"&bubbles=false":""),{method:"POST"});
           const data = searchQuery ? result.tree : result;
           if (run !== generation || session !== token || !dialog.open || (scoped&&scope!==uiaRoomIdentity.selected())) return;
+          if(composerOnly){
+            const active=uiaRoomIdentity.activeWindow(data);
+            if(!active||active.scope!=="room"||data.state!=="read")throw new Error("composer_diagnostic_unavailable");
+            uiaRoomIdentity.showContext(data,"room");
+            const allowed=["uia_current_name","uia_name_property","uia_value_property","uia_value_pattern","uia_text","legacy_name","legacy_value","msaa_value","win32_value","child_name"];
+            const statuses=["read","empty","unavailable","conflict","rejected"];
+            const sourceRows=data.sources;
+            if(!Array.isArray(sourceRows)||sourceRows.length!==allowed.length||new Set(sourceRows.map(x=>x.source)).size!==allowed.length||
+               !sourceRows.every(x=>allowed.includes(x.source)&&statuses.includes(x.status)&&Number.isInteger(x.length)&&
+                 (["read","empty"].includes(x.status)?typeof x.text==="string"&&x.text.length===x.length&&x.length<=2048&&((x.status==="empty")===(x.length===0)):x.text===null&&x.length>=-1&&x.length<=2049))||
+               !Number.isInteger(data.row_id)||data.row_id<1||!Array.isArray(data.rect)||data.rect.length!==4||!data.rect.every(Number.isInteger)||
+               !["empty","nonempty","unavailable","conflict"].includes(data.value_state))throw new Error("composer_diagnostic_invalid");
+            const report={state:"read",active_window:active,row_id:data.row_id,rect:data.rect,value_state:data.value_state,
+              focus_proof:["uia","msaa","caret","win32","unavailable"].includes(data.focus_proof)?data.focus_proof:null,
+              pointer:["same_root","same_pid_background","foreign","unavailable"].includes(data.pointer)?data.pointer:null,
+              send_button_count:Number.isInteger(data.send_button_count)?data.send_button_count:null,
+              send_enabled:typeof data.send_enabled==="boolean"?data.send_enabled:null,
+              sources:sourceRows.map(({source,status,length,text})=>({source,status,length,text}))};
+            output.value=JSON.stringify(report,null,2);copy.disabled=false;
+            state.textContent=active.title+" · 작성란 #"+data.row_id+" · 공급자 "+sourceRows.length+"개 · 값 상태: "+data.value_state+" · 읽기 전용";
+            return;
+          }
           if(scoped&&!uiaRoomIdentity.scopeCheck(data,scope))throw uiaRoomIdentity.failure(scope);
           if(scoped)uiaRoomIdentity.showContext(data,scope);
           if (chatOnly) {
@@ -2353,9 +2379,11 @@
             busy = false; normal.disabled = button.disabled = !token||!["main","room","window"].includes(uiaRoomIdentity.selected()); search.disabled = !token;
             if (loginFields) loginFields.disabled = !token;
             if (chat) chat.disabled = !token;
+            if (composer) composer.disabled = !token||uiaRoomIdentity.selected()!=="room";
           }
         }
       };
+      composer?.addEventListener("click", () => inspect(null,false,false,false,true));
       button.addEventListener("click", () => inspect(null));
       normal.addEventListener("click", () => inspect(null,false,false,true));
       chat?.addEventListener("click", () => inspect(null, false, true));
