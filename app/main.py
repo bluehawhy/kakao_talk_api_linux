@@ -2490,42 +2490,80 @@ def _live_search_check(body,authorization,guard=lambda:None):
 
 class UiaSearchCountRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    query: StrictStr = Field(min_length=1,max_length=32)
+    query: StrictStr = Field(min_length=1,max_length=120)
+    observe_only: StrictBool = False
 
 
 @app.post("/v1/desktop/chat-send/search-count")
-def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | None = Header(default=None)):
-    """Search only: no selection, opening, message composition, or dispatch."""
+def check_uia_search_count(body: UiaSearchCountRequest, authorization: str | None = Header(default=None),
+                           deferred: bool=False):
+    """Search only (or inspect the current list); never open a room or send."""
+    if deferred:
+        return _defer_tab(authorization,not body.observe_only,
+                          lambda guard:_check_uia_search_count(body,authorization,guard,summary_only=True))
+    return _check_uia_search_count(body,authorization)
+
+
+def _check_uia_search_count(body,authorization,guard=lambda:None,*,summary_only=False):
     def auth():
+        guard()
         authorize_viewer_session(authorization)
+        guard()
     auth()
     if not body.query.isprintable() or not body.query.strip():
         return JSONResponse({"detail":{"code":"invalid_search_query"}},status_code=422,headers=NO_STORE)
+    stage="acquire"
+    mode="observe" if body.observe_only else "search"
     try:
         with desktop_transaction(timeout=5):
             hybrid=_web_chat_send.hybrid
-            shell,data,query_verified=hybrid.prepare_search_uia(body.query,authorize=auth)
-            if "_open_result_names" not in data:
-                data=hybrid._read_open_result_names(shell,data,body.query,auth,native_only=True)
-            query_evidence=("fresh_uia_filtered_results" if data.get("_query_list_proof") is not None else
-                            "active_window_uia_or_native_value" if query_verified else "unconfirmed")
-            auth()
-            # Count only the accessible list/data items; a virtualized list may
-            # expose fewer than the complete result set. Do not select rows.
+            if body.observe_only:
+                stage="result_read"
+                data=hybrid.observe_search_uia(body.query,authorize=auth)
+                query_verified=False
+                query_evidence="not_rechecked"
+            else:
+                stage="query"
+                shell,data,query_verified=hybrid.prepare_search_uia(body.query,authorize=auth)
+                query_evidence=("fresh_uia_filtered_results" if data.get("_query_list_proof") is not None else
+                                "active_window_uia_or_native_value" if query_verified else "unconfirmed")
+                stage="result_read"
+                if "_open_result_names" not in data:
+                    data=hybrid._read_open_result_names(shell,data,body.query,auth,native_only=True)
+            # An absent provider result is not a complete list containing zero matches.
             candidates=candidate_result_rows(data)
-            # Read-only list count is independent of point ownership.
+            names=data.get("_open_result_names")
+            full_match_ids=[]
+            prefix_only_ids=[]
+            unknown=0
+            for row in candidates:
+                rid,flags=row[0],row[10]
+                named=names.get(tuple(row[1:6])) if names is not None else None
+                if named=="exact" or flags&65536 and named is None:
+                    full_match_ids.append(rid)
+                else:
+                    if named!="different" or flags&65536:
+                        unknown+=1
+                    if flags&2048: prefix_only_ids.append(rid)
             count=len(candidates)
-            names=data.get("_open_result_names",{})
-            full_match_ids=[r[0] for r in candidates if r[10]&65536 or names.get(tuple(r[1:6]))=="exact"]
-            prefix_only_ids=[r[0] for r in candidates if r[10]&2048 and r[0] not in full_match_ids]
-            snapshot={k:data[k] for k in ("bounds","total","rows","name_evidence") if k in data}
-            print("KAKAO_UIA_SEARCH_COUNT", {"rows":count,"candidate_rows":len(candidates),
-                  "query_uia_verified":query_verified,"full_match_count":len(full_match_ids),"candidate_only_count":len(prefix_only_ids)},flush=True)
-            return JSONResponse({"count":count,"candidate_rows":len(candidates),
-                                 "query_uia_verified":query_verified,"query_evidence":query_evidence,
-                                 "full_match_ids":full_match_ids,"candidate_only_ids":prefix_only_ids,"tree":snapshot},headers=NO_STORE)
+            state=("names_unavailable" if names is None and not full_match_ids else
+                   "no_visible_rows" if not count else
+                   "incomplete_names" if unknown else
+                   "exact_matches" if full_match_ids else "no_exact_match")
+            auth()
+            result={"count":count,"candidate_rows":count,"query_uia_verified":query_verified,"query_evidence":query_evidence,
+                    "full_match_ids":full_match_ids,"candidate_only_ids":prefix_only_ids,"unknown_name_count":unknown,
+                    "result_state":state}
+            if not (body.observe_only or summary_only):
+                result["tree"]={k:data[k] for k in ("bounds","total","rows","name_evidence") if k in data}
+            print("KAKAO_UIA_SEARCH_COUNT",mode,stage,state,"rows",count,"exact",len(full_match_ids),
+                  "unknown",unknown,"query_evidence",query_evidence,flush=True)
+            return JSONResponse(result,headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
-        return _named_chat_error(exc)
+        response=_named_chat_error(exc)
+        code=json.loads(response.body)["detail"]["code"]
+        print("KAKAO_UIA_SEARCH_COUNT",mode,stage,"failed",code,flush=True)
+        return JSONResponse({"detail":{"code":code,"search_stage":stage}},status_code=response.status_code,headers=NO_STORE)
 
 
 _uia_self=HybridSelf()

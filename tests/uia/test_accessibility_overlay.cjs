@@ -484,3 +484,53 @@ test("unknown exact window provider unavailable reports failure without guessing
   assert.equal(f.el("dialog").open,undefined);
   assert.equal(f.requests.length,1);
 });
+
+// Synthetic handles only. In the real browser a polling response can observe
+// the room before the deferred Open or history job reports completion.
+const observedRoom={scope:"room",title:"합성 방",x11_window:101,hwnd:201};
+const receipt={...room,requested_scope:"auto",active_window:observedRoom};
+test("late open/history completion during comparison rechecks the exact foreground and shows the original sample without an action proof",async()=>{
+  let resolveNames,accepts=0;const f=fixture(path=>path.endsWith("/active")?
+    {state:"verified",readable:true,active_window:observedRoom}:new Promise(r=>resolveNames=r));
+  f.world.uiaNumberActions={begin:()=>1,accept:()=>accepts++};
+  f.session("viewer");f.scope("room","observe",observedRoom);
+  const pending=f.el("button").fire("click");
+  f.world.window.fire("kakao-chat-window-changed");resolveNames(receipt);await pending;
+  assert.equal(f.el("dialog").open,true);assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
+  assert.equal(f.el("rows").children.length,2);assert.equal(accepts,0);
+  assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/names?image=true&scope=auto","/v1/desktop/chat-send/accessibility/active"]);
+  f.world.window.fire("kakao-chat-window-changed");assert.equal(f.el("dialog").open,true);
+  f.scope("room","observe",{...observedRoom,hwnd:202});
+  assert.equal(f.el("dialog").open,false);assert.equal(f.el("image").src,undefined);
+});
+test("one room can be reclassified after Open; exact handles and fresh native scope proof remain mandatory",async()=>{
+  let resolveNames;const unknown={...observedRoom,scope:"popup_or_unverified"};
+  const f=fixture(path=>path.endsWith("/active")?
+    {state:"verified",readable:true,active_window:observedRoom}:new Promise(r=>resolveNames=r));
+  f.session("viewer");f.scope("window","observe",unknown);const pending=f.el("button").fire("click");
+  f.scope("room","observe",observedRoom);resolveNames(receipt);await pending;
+  assert.equal(f.el("dialog").open,true);assert.match(f.el("title").textContent,/열린 대화창/);
+  assert.equal(f.el("rows").children.length,2);assert.equal(f.el("frame").attrs["data-preview"],"screenshot");
+});
+test("a same-title foreign handle, unreadable foreground, or second in-flight change never publishes old pixels",async()=>{
+  for(const state of ["other-xid","other-hwnd","not-readable","unverified","new-hint","logout"]){
+    let resolveNames,resolveActive;const f=fixture(path=>new Promise(r=>{if(path.endsWith("/active"))resolveActive=r;else resolveNames=r;}));
+    f.session("viewer");f.scope("room","observe",observedRoom);
+    const pending=f.el("button").fire("click");f.world.window.fire("kakao-chat-window-changed");
+    resolveNames(receipt);await new Promise(r=>setImmediate(r));
+    if(state==="new-hint")f.world.window.fire("kakao-chat-window-changed");
+    if(state==="logout")f.session("");
+    resolveActive({state:"verified",readable:state!=="not-readable",active_window:
+      state==="other-xid"?{...observedRoom,x11_window:102}:state==="other-hwnd"?{...observedRoom,hwnd:202}:
+      state==="unverified"?null:observedRoom});
+    await pending;
+    assert.notEqual(f.el("dialog").open,true,state);assert.equal(f.el("image").src,undefined,state);
+    assert.equal(f.el("rows").children.length,0,state);
+  }
+});
+test("same-handle room classification in auto response can mature within the server read before the next poll",async()=>{
+  const f=fixture(()=>receipt);f.session("viewer");
+  f.scope("window","observe",{...observedRoom,scope:"popup_or_unverified"});await f.el("button").fire("click");
+  assert.equal(f.el("dialog").open,true);assert.match(f.el("title").textContent,/열린 대화창/);
+  assert.equal(f.el("frame").attrs["data-preview"],"screenshot");assert.equal(f.requests.length,1);
+});

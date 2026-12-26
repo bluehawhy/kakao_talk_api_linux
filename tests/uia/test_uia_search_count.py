@@ -1,4 +1,7 @@
 import unittest
+import io
+from contextlib import redirect_stdout
+from unittest.mock import Mock
 from contextlib import nullcontext
 from unittest.mock import patch
 from fastapi.testclient import TestClient
@@ -18,7 +21,7 @@ class UiaSearchCountTests(unittest.TestCase):
             hybrid._read_open_result_names.return_value=data
             res=TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이"})
             self.assertEqual(res.status_code,200)
-            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"query_evidence":"active_window_uia_or_native_value","full_match_ids":[1],"candidate_only_ids":[2],"tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
+            self.assertEqual(res.json(),{"count":3,"candidate_rows":3,"query_uia_verified":True,"query_evidence":"active_window_uia_or_native_value","full_match_ids":[1],"candidate_only_ids":[2],"unknown_name_count":2,"result_state":"incomplete_names","tree":{k:data[k] for k in ("bounds","total","rows","name_evidence")}})
             hybrid.prepare_search_uia.assert_called_once()
             hybrid.prepare_search.assert_not_called()
             self.assertTrue(hybrid._read_open_result_names.call_args.kwargs["native_only"])
@@ -47,3 +50,70 @@ class UiaSearchCountTests(unittest.TestCase):
         with patch.object(main,"authorize_viewer_session"),patch.object(main._web_chat_send,"hybrid") as hybrid:
             self.assertEqual(TestClient(main.app).post("/v1/desktop/chat-send/search-count",json={"query":"이\n"}).status_code,422)
             hybrid.prepare_search.assert_not_called()
+
+    def test_read_current_cannot_navigate_and_distinguishes_unread_from_absence(self):
+        row=[21,70,122,320,60,50007,0,1,4,0,48]
+        base={"bounds":[0,0,400,640],"total":1,"rows":[row]}
+        client=TestClient(main.app)
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            for data,expected,unknown in [
+                ({**base,"_open_result_names":{tuple(row[1:6]):"different"}},"no_exact_match",0),
+                ({**base,"_open_result_names":{tuple(row[1:6]):"unknown"}},"incomplete_names",1),
+                ({**base,"rows":[],"_open_result_names":{}},"no_visible_rows",0),
+            ]:
+                hybrid.observe_search_uia.return_value=data
+                r=client.post("/v1/desktop/chat-send/search-count",json={"query":"합성방","observe_only":True})
+                self.assertEqual(r.status_code,200,r.text)
+                self.assertEqual((r.json()["result_state"],r.json()["unknown_name_count"]),(expected,unknown))
+                self.assertEqual(r.json()["query_evidence"],"not_rechecked")
+                self.assertNotIn("tree",r.json())
+            hybrid.prepare_search_uia.assert_not_called()
+            hybrid.select_open.assert_not_called()
+
+    def test_search_query_and_result_failures_have_distinct_sanitized_diagnostics(self):
+        client=TestClient(main.app)
+        out=io.StringIO()
+        data={"bounds":[0,0,400,640],"total":0,"rows":[]}
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid,redirect_stdout(out):
+            hybrid.prepare_search_uia.side_effect=main.DesktopError("search_focus_unverified")
+            def post():
+                return client.post("/v1/desktop/chat-send/search-count",json={"query":"민감한방"})
+            self.assertEqual(post().json()["detail"],{"code":"search_focus_unverified","search_stage":"query"})
+            hybrid.prepare_search_uia.side_effect=None;hybrid.prepare_search_uia.return_value=(None,data,True)
+            hybrid._read_open_result_names.side_effect=ValueError("민감한 원문")
+            self.assertEqual(post().json()["detail"],{"code":"desktop_blocked","search_stage":"result_read"})
+            hybrid._read_open_result_names.side_effect=None;hybrid._read_open_result_names.return_value=data
+            self.assertEqual(post().json()["result_state"],"names_unavailable")
+            self.assertNotIn("민감한",out.getvalue())
+
+    def test_read_current_helper_uses_single_scoped_observation_without_focusing_or_resizing(self):
+        from app.handler.hybrid_room import HybridRoom
+        with patch("app.handler.hybrid_room._main_shell",return_value=object()),patch("app.uia.automatic_navigation.ActiveMain") as cls:
+            control=Mock();active=cls.return_value
+            active._named_search.return_value=({"rows":[]},None,())
+            result=HybridRoom.observe_search_uia(control,"합성방",authorize=Mock())
+            self.assertEqual(result,{"rows":[],"_open_result_names":{}})
+            active._named_search.assert_called_once_with("합성방")
+            active.guard.assert_called_once()
+            active.query.assert_not_called();active.ensure_tab.assert_not_called();active.repaint.assert_not_called()
+            control.native.activate.assert_not_called()
+
+    def test_deferred_search_posts_once_and_returns_only_a_summary_on_poll(self):
+        import time
+        row=[20,70,122,320,60,50007,0,1,4,0,48]
+        data={"bounds":[0,0,400,640],"rows":[row],"_open_result_names":{tuple(row[1:6]):"exact"}}
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"_tab_jobs",main.TabJobs()),patch.object(main,"desktop_transaction",return_value=nullcontext()),patch.object(main._web_chat_send,"hybrid") as hybrid:
+            hybrid.prepare_search_uia.return_value=(None,data,True)
+            client=TestClient(main.app)
+            headers={"Authorization":"Bearer fixture"}
+            job=client.post("/v1/desktop/chat-send/search-count?deferred=true",json={"query":"합성방"},headers=headers)
+            self.assertEqual(job.status_code,202,job.text)
+            for _ in range(20):
+                polled=client.get("/v1/desktop/chat-send/tab-job/"+job.json()["job_id"],headers=headers)
+                if polled.status_code!=202: break
+                time.sleep(.005)
+            self.assertEqual(polled.status_code,200,polled.text)
+            self.assertEqual(polled.json()["result_state"],"exact_matches")
+            self.assertNotIn("tree",polled.json())
+            hybrid.prepare_search_uia.assert_called_once()
+            self.assertEqual(client.post("/v1/desktop/chat-send/search-count?deferred=true",json={"query":"합성방","observe_only":True},headers=headers).status_code,422)

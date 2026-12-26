@@ -148,3 +148,16 @@ test('disconnected VNC still allows foreground and explicit window activation; e
   const count=f.requests.length;combo.value=B;await combo.fire('change');await f.poll();
   assert.equal(f.requests.length,count);
 });
+
+test("completion refresh keeps the already observed room and rejects pre-completion late polls",async()=>{
+  let active={state:'verified',readable:true,active_window:room},resolve;
+  const f=fixture(path=>path.endsWith('/active')?active:list);f.ready();await f.poll();
+  active=new Promise(r=>resolve=r);const pending=f.poll();
+  f.world.window.fire('kakao-chat-window-changed');
+  assert.equal(f.el('uia-diagnostic-scope').value,'room');assert.deepEqual(f.events,['room']);
+  resolve({state:'verified',readable:true,active_window:main});await pending;
+  assert.deepEqual(f.events,['room']);
+  active={state:'verified',readable:true,active_window:main};await f.poll();
+  assert.deepEqual(f.events,['room','main']);
+  f.world.window.fire('kakao-chat-window-closed');assert.equal(f.el('uia-diagnostic-scope').value,null);
+});

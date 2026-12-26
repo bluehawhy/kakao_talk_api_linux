@@ -194,7 +194,7 @@
             <button id="web-chat-send-open" type="button" disabled>채팅방 열기</button>
             <button id="web-open-review-start" type="button" hidden disabled>검색 결과 보고 열기</button>
             <button id="web-open-review-existing" type="button" hidden disabled>현재 검색 결과 확인 · 다시 입력하지 않음</button>
-            <button id="web-open-review-retry-input" type="button" hidden disabled>열린 검색칸 클릭 후 이름 입력 · 방은 열지 않음</button>
+            <button id="web-open-review-retry-input" type="button" hidden disabled>이름으로 검색 · 방은 열지 않음</button>
             <label id="web-open-review-mode" hidden><input id="web-open-review-ignore-emoji" type="checkbox" disabled> 이모지가 달라도 포함 (열기만)</label>
             <button id="web-chat-send-maximize" type="button" disabled>카카오톡 창 최대화</button>
             <button id="web-chat-close-window" type="button" disabled>현재 창 닫기</button>
@@ -2378,7 +2378,9 @@
             (result.query_evidence==="fresh_uia_filtered_results"?"새 UIA 목록 이름 일치":result.query_uia_verified?"검색어 UIA 일치":"검색어 UIA 값 미확인") +
             (Array.isArray(result.full_match_ids) ? " · 이름 100% 일치 " + result.full_match_ids.length + "개" +
               (result.full_match_ids.length ? " (ID " + result.full_match_ids.join(", ") + ")" : "") +
-              " · 후보 일치만 " + (result.candidate_only_ids || []).length + "개" : "") :
+              " · 후보 일치만 " + (result.candidate_only_ids || []).length + "개" : "") +
+            (result.result_state==="names_unavailable"?" · 결과 이름 조회 불가 (일치 0개로 확정할 수 없음)":
+              result.unknown_name_count?" · 이름 미확인 "+result.unknown_name_count+"개":"") :
             (scoped?uiaRoomIdentity.label(scope)+" · ":"")+"전체 " + data.total + "개 · 제공된 행 " + data.rows.length + "개" +
               (raw.name_scope==="verified_chat_room" ? " · 현재 대화창 읽기 전용 · 입력칸 "+(raw.room_edit_diagnostics?.length||0)+"개 · 적격 "+(raw.room_edit_diagnostics?.filter(d=>d.eligible===true).length||0)+"개" :
                 raw.name_scope==="main_unverified" ? " · 카카오톡 메인 화면 미확인으로 Name 비공개" :
@@ -2433,7 +2435,13 @@
       const confirmEmpty=el("confirm-empty"), openSelf=el("open"), mode=el("mode"), frame=el("frame");
       const previewButton=el("preview-button"), previewNote=el("preview-note"), selection=el("selection");
       const identity=el("identity"), identityText=el("identity-text"), hitDetail=el("hit-detail"), hitText=el("hit-text");
-      let openTicket=null, shownView="names";
+      let openTicket=null, shownView="names", readOwner=null, changeEpoch=0;
+      // Scope is a classification, not an identity. Only exact Kakao handles
+      // and title can retain a read; a main/non-main contradiction cannot.
+      const sameReadWindow=(a,b)=>!!a&&!!b&&Number.isSafeInteger(a.x11_window)&&a.x11_window>0&&
+        Number.isSafeInteger(a.hwnd)&&a.hwnd>0&&a.x11_window===b.x11_window&&a.hwnd===b.hwnd&&
+        !!a.title&&a.title===b.title&&(a.scope===b.scope||[a.scope,b.scope].every(k=>["room","popup_or_unverified"].includes(k)));
+      const retained=()=>!!uiaRoomIdentity.selected()&&sameReadWindow(readOwner,scopeSelect._uiaActiveWindow);
       const releaseImage=()=>{
         if(url) URL.revokeObjectURL(url);
         url=null;image.removeAttribute("src");image.hidden=true;
@@ -2471,7 +2479,7 @@
           "\n비밀번호 속성 "+yes(d.password)+" · 활성 속성 "+yes(d.enabled);
       };
       const clean = (clearStatus=false) => {
-        seq++; busy=false; snapshot=null; selected=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
+        seq++; busy=false; snapshot=null; selected=null; readOwner=null; visualTicket=null; openTicket=null; confirmEmpty.hidden=true; confirmEmpty.disabled=true; openSelf.hidden=true; openSelf.disabled=true;
         mode.hidden=false;identity.hidden=true;identity.open=false;identityText.textContent="";
         hitDetail.hidden=true;hitText.textContent="";
         if(clearStatus)status.textContent="";
@@ -2491,7 +2499,17 @@
         clearAll();
         if(hadComparison)status.textContent=token?"활성 창 또는 연결 상태가 바뀌어 이전 접근성 비교를 지웠어요. 다시 조회하세요.":"연결이 종료되어 이전 접근성 비교를 지웠어요. 다시 연결하세요.";
       };
-      for(const event of ["kakao-chat-session","kakao-uia-foreground","kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,invalidateComparison);
+      for(const event of ["kakao-chat-session","kakao-uia-switch-start","kakao-chat-window-closed"])window.addEventListener(event,invalidateComparison);
+      const observedChange=(refreshOnly=false)=>{
+        changeEpoch++;
+        if(!retained()){invalidateComparison();return;}
+        // This is a point-in-time, read-only sample. Revoke numbered action
+        // indications immediately even when retaining the exact window.
+        if(snapshot?.actionable?.size){snapshot.actionable.clear();draw();}
+        if(snapshot&&refreshOnly)status.textContent="이 비교는 조회 시점의 읽기 전용 결과예요. 최신 화면은 다시 조회하세요.";
+      };
+      window.addEventListener("kakao-uia-foreground",()=>observedChange());
+      window.addEventListener("kakao-chat-window-changed",()=>observedChange(true));
       window.addEventListener("pagehide",clearAll);
       screenRefreshButton.addEventListener("click",invalidateComparison);
       dialog.addEventListener("close",()=>{if(!dialog.open) clean();});
@@ -2615,7 +2633,8 @@
         const mapSummary=keepMap?summary.textContent:"";
         if(keepMap)seq++;
         else clean();
-        const id=seq, session=token;
+        const id=seq, session=token, owner=withNames?scopeSelect._uiaActiveWindow:null, initialEpoch=changeEpoch;
+        readOwner=owner;
         const proofVersion=typeof uiaNumberActions!=="undefined"?uiaNumberActions.begin():null;
         busy=true; button.disabled=mode.disabled=previewButton.disabled=true;
         status.textContent=ocrNotice.textContent=uiaRoomIdentity.label(scope)+" · 접근성 정보를 실제 화면과 비교하고 있습니다…";
@@ -2625,9 +2644,23 @@
           const data=withNames?await api("/v1/desktop/chat-send/accessibility/names?image=true&scope=auto",{method:"POST"}):
             await api("/v1/desktop/screenshot?accessibility_overlay=true");
           if(id!==seq||session!==token)return;
-          if(scope!==uiaRoomIdentity.selected()){invalidateComparison();return;}
-          if(withNames&&!uiaRoomIdentity.scopeCheck(data,scope))throw uiaRoomIdentity.failure(scope);
-          if(withNames)uiaRoomIdentity.showContext(data,scope);
+          const actual=withNames?uiaRoomIdentity.activeWindow(data):null;
+          let responseScope=scope;
+          if(withNames&&owner){
+            if(!retained()||!sameReadWindow(owner,actual))throw uiaRoomIdentity.failure(scope);
+            responseScope=actual.scope==="popup_or_unverified"?"window":actual.scope;
+            if(changeEpoch!==initialEpoch){
+              // Completion of Open/Read is a hint, not evidence of a switch.
+              // Reconfirm once *after* the hint before publishing any pixels.
+              const verifying=changeEpoch, fresh=await api("/v1/desktop/chat-send/accessibility/active");
+              if(id!==seq||session!==token)return;
+              if(verifying!==changeEpoch||fresh?.readable!==true||!retained()||
+                 !sameReadWindow(owner,uiaRoomIdentity.activeWindow(fresh)))throw uiaRoomIdentity.failure(scope);
+            }
+          }else if(scope!==uiaRoomIdentity.selected()){invalidateComparison();return;}
+          if(withNames&&!uiaRoomIdentity.scopeCheck(data,responseScope))throw uiaRoomIdentity.failure(scope);
+          if(withNames)uiaRoomIdentity.showContext(data,responseScope);
+          title.textContent="접근성 요소 비교 (읽기 전용) · "+uiaRoomIdentity.label(responseScope);
           if(!data||!Array.isArray(data.rows)||!Array.isArray(data.bounds)||data.bounds.length!==4||
              !data.bounds.every(Number.isInteger)||data.bounds[2]<1||data.bounds[3]<1||
              (!withNames&&typeof data.png!=="string")) throw new Error("invalid_overlay");
@@ -2690,7 +2723,8 @@
           ].filter(Boolean).join("\n");
           const hits=new Map((identities.room_edit_hits||[]).map(h=>[h.id,h]));
           const coordinates=new Map((identities.coordinate_context?.rows||[]).map(c=>[c.id,c]));
-          const actionable=new Set(withNames&&data.frame_stable!==false&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
+          const allowActions=changeEpoch===initialEpoch&&scope===responseScope&&scope===uiaRoomIdentity.selected();
+          const actionable=new Set(withNames&&allowActions&&data.frame_stable!==false&&data.name_scope==="signed_in_main"&&typeof data.action_ticket==="string"&&
             /^[A-Za-z0-9_-]{16,256}$/.test(data.action_ticket)&&Array.isArray(data.actionable)?
             data.actionable.filter(a=>a&&Number.isInteger(a.id)&&data.rows.some(r=>r[0]===a.id)).map(a=>a.id):[]);
           snapshot={rows:data.rows,bounds:data.bounds,total:data.total,names,nameScope:withNames?data.name_scope:null,bubbleReads,textReads,providerDiagnostics,providerScope,listNameProviders,editDiagnostics,hits,coordinates,actionable,operationFacts:windowScope?uiaRoomIdentity.operationFacts(data):null,roomNativeEditProbe:roomScope?data.room_native_edit_probe:null};
@@ -2701,7 +2735,7 @@
           confirmEmpty.hidden=!visualTicket;confirmEmpty.disabled=!visualTicket;
           openTicket=legacy&&data.frame_stable!==false&&!roomScope&&typeof data.self_open_ticket==="string"?data.self_open_ticket:null;
           openSelf.hidden=!openTicket;openSelf.disabled=!openTicket;
-          if(withNames && typeof uiaNumberActions!=="undefined")uiaNumberActions.accept(proofVersion,session,data);
+          if(withNames&&allowActions&&typeof uiaNumberActions!=="undefined")uiaNumberActions.accept(proofVersion,session,data);
           draw(); if(!dialog.open) dialog.showModal();
           status.textContent=ocrNotice.textContent=data.frame_stable===false?
             (diagnosticImage?"같은 활성 창의 UIA 조회와 진단용 캡처를 표시합니다. 화면 일치 미확인 · 읽기 전용 · 동작 불가.":"같은 활성 창의 UIA 조회만 표시합니다. 화면 미결합 · 읽기 전용 · 동작 불가.")+" 클릭이나 전송은 실행하지 않았습니다.":roomScope?
@@ -2709,7 +2743,7 @@
             "접근성 비교 화면을 열었습니다. 클릭이나 전송은 실행하지 않았습니다.";
         } catch(error) {
           if(id!==seq||session!==token)return;
-          if(scope!==uiaRoomIdentity.selected()){invalidateComparison();return;}
+          if(scope!==uiaRoomIdentity.selected()&&!retained()){invalidateComparison();return;}
           const reasons={accessibility_window_changed:"검사 중 창이 변경되었습니다.",accessibility_geometry_mismatch:"Wine과 X11의 창 좌표가 일치하지 않습니다.",accessibility_frame_changed:"검사 중 화면이 변경되었습니다.",
             search_client_changed:"현재 카카오톡 창을 확인하지 못했습니다.",accessibility_room_scope_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",accessibility_room_unverified:"현재 대화창의 소유권을 확인하지 못했습니다.",...uiaRoomIdentity.scopeErrors};
           const code=withNames&&error.detail?.requested_scope!==undefined&&![scope,"auto"].includes(error.detail.requested_scope)?
@@ -2815,7 +2849,13 @@
       const update=()=>{if(!connected()){clear();notice.textContent="";}else if(timer===null)void poll();};
       panel.addEventListener("toggle",update);
       window.addEventListener("kakao-chat-session",()=>{uiaRoomIdentity.clearReads();clear();notice.textContent="";update();});
-      for(const event of ["kakao-chat-window-changed","kakao-chat-window-closed"])window.addEventListener(event,()=>{clear();notice.textContent="";update();});
+      window.addEventListener("kakao-chat-window-closed",()=>{clear();notice.textContent="";update();});
+      window.addEventListener("kakao-chat-window-changed",()=>{
+        // Open/history completion can arrive after /active already observed
+        // that very room. Reject older polls, but do not synthesize null.
+        generation++;clearTimeout(timer);timer=null;lastInventory=0;notice.textContent="";
+        if(connected())void poll();
+      });
       window.addEventListener("pagehide",()=>{clear();notice.textContent="";});
       combo.addEventListener("change",async()=>{
         const id=combo.value;
@@ -3916,7 +3956,10 @@
         const text=body.value;
         if(action==="draft"&&!text.trim()){line.textContent="웹 입력란에 메시지를 적어 주세요.";return;}
         const payload={action};
-        if(action==="open"&&room.value.trim())payload.name=room.value.trim();
+        if(action==="open"){
+          window.dispatchEvent(new Event("kakao-chat-open-start"));
+          if(room.value.trim())payload.name=room.value.trim();
+        }
         if(action==="draft")payload.text=text;
         if(action==="read"||action==="send")payload.request_id=crypto.randomUUID();
         const reviewingSend=action==="send"&&reviewedDraft;
@@ -4207,25 +4250,25 @@
       window.addEventListener("kakao-chat-session",()=>{retryName="";clear();});
       window.addEventListener("pagehide",clear);
       window.addEventListener("kakao-chat-window-closed",clear);
-      room.addEventListener("input",clear);
+      for(const event of ["kakao-chat-open-start","kakao-uia-switch-start"])
+        window.addEventListener(event,()=>{retryName="";clear();});
+      room.addEventListener("input",()=>{retryName="";clear();});
       agree.addEventListener("change",sync);
       queryAgree.addEventListener("change",sync);
       cancel.addEventListener("click",clear);
-      async function beginReview(existingOnly){
+      async function beginReview(){
         const typed=room.value.trim();
-        if(!token||busy||!typed||(!existingOnly&&offered!==typed))return;
-        const name=existingOnly?typed:offered,relax=!existingOnly&&ignoreEmoji.checked===true,attempt=++revision;
+        if(!token||busy||!typed||offered!==typed)return;
+        const name=offered,relax=ignoreEmoji.checked===true,attempt=++revision;
         review=null;busy=true;panel.hidden=true;choices=[];agree.checked=queryAgree.checked=false;
         query.replaceChildren();results.replaceChildren();
-        state.textContent=existingOnly?
-          "보이는 검색 결과만 확인 중이에요. 검색어를 다시 입력하지 않아요.":"검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
+        state.textContent="검색 결과를 확인 중이에요. 아직 열지 않았어요.";sync();
         try{
-          const data=existingOnly?await request("start",{name,existing_only:true}):
-            await tabJob("/v1/desktop/chat-send/open-review/start",relax?{name,ignore_emoji:true}:{name},
+          const data=await tabJob("/v1/desktop/chat-send/open-review/start",relax?{name,ignore_emoji:true}:{name},
               ()=>attempt===revision,()=>{state.textContent="서버 검색 준비 중 · 탭 전환은 10초 간격 최대 3회…";});
           if(attempt!==revision||!token)return;
           const isPng=value=>typeof value==="string"&&/^[A-Za-z0-9+/]+=*$/.test(value);
-          if(data.state!=="review_required"||existingOnly&&data.existing_only!==true||typeof data.ticket!=="string"||!isPng(data.query_png)||
+          if(data.state!=="review_required"||typeof data.ticket!=="string"||!isPng(data.query_png)||
             !Array.isArray(data.candidates)||!data.candidates.length||data.candidates.length>6||
             (relax&&(data.ignore_emoji!==true||typeof data.query_name!=="string"||data.candidates.length!==1))||
             data.candidates.some((candidate,i)=>candidate.index!==i||
@@ -4262,27 +4305,53 @@
         }catch(error){if(attempt===revision)explain(error);}
         finally{if(attempt===revision){busy=false;sync();}}
       }
-      start.addEventListener("click",()=>beginReview(false));
-      existing.addEventListener("click",()=>beginReview(true));
-      retry.addEventListener("click",async()=>{
+      start.addEventListener("click",beginReview);
+      // Search and read-current are independent of legacy visual open tickets.
+      // Search can type once; read-current must never activate, resize or type.
+      async function searchOnly(observeOnly){
         const name=room.value.trim();
-        if(!token||busy||!name||retryName===name)return;
-        const attempt=++revision;
-        retryName=name;
+        if(!token||busy||!name||(!observeOnly&&retryName===name))return;
+        const attempt=++revision,session=token;
+        if(!observeOnly)retryName=name;
         busy=true;review=null;panel.hidden=true;query.replaceChildren();results.replaceChildren();
         choices=[];agree.checked=queryAgree.checked=false;
-        state.textContent="열린 검색칸을 확인하고 이름만 입력 중이에요. 방은 열지 않아요.";sync();
-        try {
-          const data=await request("retry-input",{name,request_id:crypto.randomUUID()});
-          if(attempt!==revision||!token)return;
-          state.textContent=({
-            search_input_verified:"검색칸 이름을 확인했어요. 현재 검색 결과를 별도로 확인하세요.",
-            search_input_pixels_changed:"검색칸은 바뀌었지만 이름 일치는 미확인이에요. 현재 검색 결과를 별도로 확인하세요.",
-            search_input_unconfirmed:"검색칸에 이름이 반영됐는지 확인하지 못했어요. 자동으로 다시 입력하지 않아요."
-          })[data.state]||"검색 입력 결과를 확인하지 못했어요. 방은 열지 않았어요.";
-        }catch(error){if(attempt===revision)explain(error);}
-        finally{if(attempt===revision){busy=false;sync();}}
-      });
+        state.textContent=observeOnly?"현재 목록을 읽는 중이에요. 검색어를 다시 입력하지 않아요.":"채팅 탭에서 이름을 검색하는 중이에요. 방은 열지 않아요.";sync();
+        const current=()=>attempt===revision&&session===token;
+        const path="/v1/desktop/chat-send/search-count";
+        try{
+          const data=observeOnly?await api(path,{method:"POST",headers:{"Content-Type":"application/json"},
+            body:JSON.stringify({query:name,observe_only:true})}):await tabJob(path,{query:name},current);
+          if(!current())return;
+          const {result_state:result,count,unknown_name_count:unknown,full_match_ids:exact}=data;
+          if(!Number.isInteger(count)||count<0||!Number.isInteger(unknown)||unknown<0||unknown>count||
+              !Array.isArray(exact)||exact.length+unknown>count)throw Error("invalid_receipt");
+          const resultText={
+            exact_matches:"표시된 결과에서 이름이 정확히 일치하는 항목 "+exact.length+"개.",
+            incomplete_names:"확인한 이름 일치 "+exact.length+"개 · 이름을 판별하지 못한 행 "+unknown+"개.",
+            no_exact_match:"읽은 "+count+"개 행 중 이름이 정확히 일치하는 항목이 없어요.",
+            no_visible_rows:"현재 UIA 목록에 보이는 결과 행이 없어요.",
+            names_unavailable:"UIA에서 결과 이름을 읽지 못했어요. 일치 항목이 0개라는 뜻은 아니에요."
+          };
+          if(!Object.hasOwn(resultText,result))throw Error("invalid_receipt");
+          state.textContent=(observeOnly?"현재 목록 · ":data.query_uia_verified?"검색 확인 · ":"검색어 미확인 · ")+resultText[result];
+        }catch(error){
+          if(!current())return;
+          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
+          const stage=({acquire:"데스크톱 작업 대기",query:"검색어 입력·확인",result_read:"결과 목록 읽기"})[error.detail?.search_stage]||
+            (observeOnly?"현재 결과 확인":"검색");
+          const known={search_value_mismatch:"검색칸의 값이 입력한 이름과 달라요.",
+            search_text_unverified:"검색칸의 값이나 목록 변화를 확인하지 못했어요.",
+            search_focus_unverified:"검색칸 포커스를 확인하지 못했어요.",
+            navigation_uia_unavailable:"현재 창에서 UIA 정보를 확인하지 못했어요.",
+            search_result_observation_unavailable:"검색 결과의 UIA 이름을 읽지 못했어요.",
+            tab_job_busy:"다른 작업이 진행 중이에요.",tab_job_deadline:"서버 확인 시간이 지났어요."};
+          const code=typeof error?.code==="string"&&/^[a-z][a-z0-9_]{0,79}$/.test(error.code)?error.code:null;
+          state.textContent=stage+" 실패: "+(Object.hasOwn(known,code)?known[code]:"결과를 확인하지 못했어요.")+
+            (code?" ("+code+")":"")+" 자동 재입력이나 방 열기는 하지 않아요.";
+        }finally{if(current()){busy=false;sync();}}
+      }
+      existing.addEventListener("click",()=>searchOnly(true));
+      retry.addEventListener("click",()=>searchOnly(false));
       async function confirm(index,directOnly=false,diagnoseOnly=false){
         if(!token||busy||!review||!agree.checked||!queryAgree.checked||room.value.trim()!==review.name)return;
         const {name,ticket,relax}=review,attempt=++revision;

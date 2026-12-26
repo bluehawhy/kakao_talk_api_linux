@@ -116,36 +116,48 @@ test("ownership probe uses distinct read-only request and does not signal an ope
   assert.match(f.el("status").textContent,/X11 불일치 · Win32 일치/);
 });
 
-test("existing results button asks for only a read-only preview, not new input or send",async()=>{
-  const f=fixture(path=>path.includes("/start")?{...previewResult,existing_only:true}:{state:"opened",room_kind:"one_to_one"});
-  f.room.value="합성방";
-  await f.room.fire("input");
-  await f.el("existing").fire("click");
-  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/start",body:{name:"합성방",existing_only:true}}]);
-  const pick=f.el("results").querySelectorAll("button")[0];
-  assert.equal(pick.disabled,true);
-  await pick.fire("click");
+const searchReceipt={count:1,unknown_name_count:0,full_match_ids:[20],
+  result_state:"exact_matches",query_uia_verified:true};
+test("search-only buttons use UIA search or read-current, never an OCR/open/dispatch route",async()=>{
+  const f=fixture(()=>searchReceipt);
+  f.room.value="합성방🩷";await f.room.fire("input");
+  await f.el("retry-input").fire("click");
+  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/search-count?deferred=true",body:{query:f.room.value}}]);
+  assert.match(f.el("status").textContent,/검색 확인.*일치하는 항목 1개/);
+  await f.el("retry-input").fire("click");
   assert.equal(f.requests.length,1);
-  f.el("agree").checked=f.el("query-agree").checked=true;
-  await pick.fire("click");
-  assert.deepEqual(f.requests[1].body,{name:"합성방",ticket:"fixture ticket",index:0,confirmed:true,query_confirmed:true});
-  assert.ok(f.requests.every(x=>x.path.includes("/open-review/")));
+  await f.el("existing").fire("click");
+  assert.deepEqual(f.requests[1],{path:"/v1/desktop/chat-send/search-count",body:{query:f.room.value,observe_only:true}});
+  assert.match(f.el("status").textContent,/현재 목록/);
+  assert.equal(f.el("panel").hidden,true);
 });
 
+test("search failures describe search rather than room opening and are invalidated by later open or switch",async()=>{
+  let release;
+  const error=Object.assign(Error("unverified"),{code:"search_focus_unverified",detail:{search_stage:"query"}});
+  const f=fixture((path,body)=>{if(body.observe_only)return new Promise(resolve=>{release=resolve});throw error;});
+  f.room.value="합성방";await f.room.fire("input");
+  await f.el("retry-input").fire("click");
+  assert.match(f.el("status").textContent,/검색어 입력·확인 실패.*포커스.*search_focus_unverified/);
+  assert.doesNotMatch(f.el("status").textContent,/채팅방 열기를 확인하지/);
+  await f.window.fire("kakao-chat-open-start");
+  assert.equal(f.el("status").textContent,"");
+  const pending=f.el("existing").fire("click");
+  await f.window.fire("kakao-uia-switch-start");
+  release(searchReceipt);await pending;
+  assert.equal(f.el("status").textContent,"");
+  // Actual independent chat-open button notifies the search widget before its request.
+  assert.match(page,/if\(action==="open"\)\{\s*window\.dispatchEvent\(new Event\("kakao-chat-open-start"\)\)/);
+});
 
-test("explicit refocus types one search filter and never opens or repeats it",async()=>{
-  const f=fixture(()=>({state:"search_input_unconfirmed"}));
-  f.room.value="합성방";
-  await f.room.fire("input");
-  const retry=f.el("retry-input");
-  assert.equal(retry.disabled,false);
-  await retry.fire("click");
-  assert.deepEqual(f.requests,[{path:"/v1/desktop/chat-send/open-review/retry-input",
-    body:{name:"합성방",request_id:"test-id"}}]);
-  assert.match(f.el("status").textContent,/자동으로 다시 입력하지 않아요/);
-  assert.equal(retry.disabled,true);
-  assert.equal(f.el("panel").hidden,true);
-  await retry.fire("click");
-  assert.equal(f.requests.length,1);
-  assert.equal(f.el("existing").disabled,false);
+test("read-current distinguishes no visible rows, no match and unavailable names",async()=>{
+  for(const [result,count,unknown,pattern] of [
+    ["no_visible_rows",0,0,/보이는 결과 행이 없/],
+    ["no_exact_match",2,0,/읽은 2개 행 중.*없/],
+    ["incomplete_names",2,1,/판별하지 못한 행 1개/],
+    ["names_unavailable",2,2,/0개라는 뜻은 아니/]]){
+    const f=fixture(()=>({count,unknown_name_count:unknown,full_match_ids:[],result_state:result}));
+    f.room.value="합성방";await f.room.fire("input");await f.el("existing").fire("click");
+    assert.match(f.el("status").textContent,pattern);
+  }
 });

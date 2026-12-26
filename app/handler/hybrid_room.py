@@ -752,6 +752,18 @@ class HybridRoom:
                           **({"open_only":True} if open_only else {}))
         return active.shell,data,True
 
+    def observe_search_uia(self,name,*,authorize):
+        """Inspect the currently visible result list once; never activate, resize or type."""
+        from app.uia.automatic_navigation import ActiveMain
+        authorize()
+        active=ActiveMain(_main_shell(adaptive=True),authorize,self.desktop)
+        observed=active._named_search(name)
+        if observed is None or observed[2] is None:
+            _reject("search_result_observation_unavailable")
+        data,_,entries=observed
+        active.guard()
+        return {**data,"_open_result_names":dict(entries)}
+
     def verify_search_uia(self,shell,name,*,authorize,recover=False,list_proof=None):
         """Fresh read-only exact search evidence; no typing or OCR."""
         from app.uia.automatic_navigation import ActiveMain
