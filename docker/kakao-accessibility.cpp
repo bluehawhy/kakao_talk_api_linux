@@ -6585,7 +6585,7 @@ struct ReviewedComposer {
         if(button_count!=1) {button.reset(); enabled=-1;}
         return editor.guard();
     }
-    const char *value_state() const {
+    const char *value_state(const wchar_t *expected=reviewed_self_text) const {
         BSTR prior=nullptr;
         // Names and static labels are observations, not actual draft values.
         for(int i:{2,3,4,6,7,8}) {
@@ -6595,7 +6595,7 @@ struct ReviewedComposer {
             if(prior && !identical_name_bstr(prior,p.data.get())) return "conflict";
             prior=p.data.get();
         }
-        return !prior?"unavailable":!SysStringLen(prior)?"empty":same(prior,reviewed_self_text)?"exact":"different";
+        return !prior?"unavailable":!SysStringLen(prior)?"empty":same(prior,expected)?"exact":"different";
     }
     bool send_guard() const {
         RECT now{}; CONTROLTYPEID role=0;
@@ -6609,14 +6609,21 @@ struct ReviewedComposer {
 };
 
 static int self_review_operation(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
-    if(!reviewed_self_owner(c)) return 90;
+    const bool generic=!wcscmp(mode,L"inspect_current_review_composer") ||
+        !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send");
+    DirectTextPipe payload;
+    if(generic && !payload.read()) return 90;
+    const wchar_t *expected=generic?payload.text:reviewed_self_text;
+    const auto owner_guard=[&] {return generic?(c.title && c.expected_xid && c.guard()):reviewed_self_owner(c);};
+    if(!owner_guard()) return 90;
     RoomKindEvidence room_kind;
-    if(reviewed_heart_target(c) && inspect_room_kind(c,&room_kind)) return 92;
-    if(wcscmp(mode,L"inspect_self_review_composer") && !reviewed_room_kind_allowed(c,room_kind)) return 90;
+    if((generic || reviewed_heart_target(c)) && inspect_room_kind(c,&room_kind)) return 92;
+    if(generic && room_kind.conflict) return 90;
+    if(!generic && wcscmp(mode,L"inspect_self_review_composer") && !reviewed_room_kind_allowed(c,room_kind)) return 90;
     ReviewedComposer review(c);
     if(!review.collect(encoded) || !review.editor.guard()) return 92;
-    const char *state=review.value_state();
-    if(!wcscmp(mode,L"inspect_self_review_composer")) {
+    const char *state=review.value_state(expected);
+    if(!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"inspect_current_review_composer")) {
         const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
         const int proof=review.editor.focus_proof();
         if(!proof || !review.editor.guard()) return 92;
@@ -6632,24 +6639,24 @@ static int self_review_operation(const Client &c,const wchar_t *mode,const wchar
             review.enabled==1?"true":review.enabled==0?"false":"null");
         return c.guard()?0:32;
     }
-    if(!wcscmp(mode,L"self_review_keys")) {
+    if(!wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"current_review_keys")) {
         if(strcmp(state,"empty") && strcmp(state,"unavailable")) return 95;
-        if(reviewed_heart_target(c) &&
-           (inspect_room_kind(c,&room_kind) || !reviewed_room_kind_allowed(c,room_kind))) return 90;
-        const int rc=direct_unicode_keys(reviewed_self_text,false,[&] {return reviewed_self_owner(c) && review.editor.guard();});
+        if((generic || reviewed_heart_target(c)) &&
+           (inspect_room_kind(c,&room_kind) || (generic?room_kind.conflict:!reviewed_room_kind_allowed(c,room_kind)))) return 90;
+        const int rc=direct_unicode_keys(expected,false,[&] {return owner_guard() && review.editor.guard();});
         if(!rc) puts("keys_attempted");
         return rc;
     }
-    if(wcscmp(mode,L"self_review_send")) return 90;
+    if(wcscmp(mode,L"self_review_send") && wcscmp(mode,L"current_review_send")) return 90;
     if(strcmp(state,"exact") && strcmp(state,"unavailable")) return 95;
     if(!review.button_count) return 80;
     if(review.button_count!=1) return 81;
     if(review.enabled!=1) return 82;
-    if(!review.send_guard() || !reviewed_self_owner(c)) return 83;
+    if(!review.send_guard() || !owner_guard()) return 83;
     auto invoke_pattern=pattern<IUIAutomationInvokePattern>(review.button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
-    if(reviewed_heart_target(c) &&
-       (inspect_room_kind(c,&room_kind) || !reviewed_room_kind_allowed(c,room_kind))) return 90;
-    if(!review.send_guard() || !reviewed_self_owner(c)) return 83;
+    if((generic || reviewed_heart_target(c)) &&
+       (inspect_room_kind(c,&room_kind) || (generic?room_kind.conflict:!reviewed_room_kind_allowed(c,room_kind)))) return 90;
+    if(!review.send_guard() || !owner_guard()) return 83;
     if(invoke_pattern) {
         if(FAILED(invoke_pattern->Invoke())) return 84;
     } else {
@@ -7028,7 +7035,8 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_chat_controls")) return inspect_chat_tree(c,true);
     if(!wcscmp(mode,L"read_search_value")) return read_search_value(c,name,expected_text);
     if(!wcscmp(mode,L"direct_search_keys")) return direct_search_keys(c,name,expected_text);
-    if(!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send"))
+    if(!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send") ||
+       !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send"))
         return self_review_operation(c,mode,expected_text);
     if(!wcscmp(mode,L"direct_room_keys")) return direct_room_keys(c,expected_text);
     if(!wcscmp(mode,L"read_room_draft")) return read_room_draft(c,expected_text);
@@ -7296,7 +7304,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool room_kind_mode=!wcscmp(mode,L"inspect_room_kind") || room_structure_mode;
     const bool room_bubbles_mode=!wcscmp(mode,L"inspect_room_bubbles") || !wcscmp(mode,L"inspect_room_bubbles_diagnostics");
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
-    const bool self_review_mode=!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send");
+    const bool self_review_mode=!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send") ||
+       !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send");
     const bool direct_room_mode=self_review_mode || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||

@@ -119,7 +119,8 @@ def native_context_env(xid: int, *, main_xid: int | None = None) -> dict[str, st
 
 
 def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0,
-         expected_xid: int | None = None, main_xid: int | None = None) -> bytes:
+         expected_xid: int | None = None, main_xid: int | None = None,
+         capture_with_input: bool = False) -> bytes:
     """Do not log arguments, output, clipboard content, or screenshots."""
     operation = " ".join(args[:2])
     options = {}
@@ -136,7 +137,7 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0,
             stdin=subprocess.DEVNULL if input_bytes is None else None,
             # xclip -in forks a clipboard owner; do not leave a captured stdout
             # pipe open in that background process.
-            stdout=subprocess.DEVNULL if input_bytes is not None else subprocess.PIPE,
+            stdout=subprocess.DEVNULL if input_bytes is not None and not capture_with_input else subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=timeout,
             check=False,

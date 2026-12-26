@@ -5,6 +5,9 @@ class N{
   addEventListener(key,handler){this.events[key]=handler;}
   fire(key,event={preventDefault(){}}){return this.events[key]?.(event);}
   replaceChildren(){}
+  removeAttribute(key){delete this[key];}
+  showModal(){this.open=true;}
+  close(){this.open=false;this.fire("close");}
   dispatchEvent(e){return this.fire(e.type,e);}
   reportValidity(){return true;}
 }
@@ -132,4 +135,40 @@ test("open receipt distinguishes actual resized dimensions from fresh bubble pai
   assert.match(f.get("web-chat-send-status").textContent,/크기 변경 1280×800 → 380×640/);
   assert.match(f.get("web-chat-send-status").textContent,/말풍선 윤곽 3개 확인/);
   assert.equal(f.requests.length,2);
+});
+
+
+test("ordinary draft offers a one-use current-room review when Value is absent",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const text="일반 메시지??",room="합성방";
+  const preview=stage=>({state:"preview",stage,target:"current",room_name:room,test_text:text,ticket:stage+"-proof",png:"aGVsbG8=",history_state:"complete"});
+  let drafts=0;
+  const f=fixture(s.slice(a),b=>{
+    if(b.action==="draft"&&drafts++===0)return preview("draft");
+    if(b.action==="draft")return {state:"draft_attempted"};
+    if(b.action==="preview_send")return preview("send");
+    if(b.action==="send")return {state:"outgoing_bubble_verified"};
+  });
+  f.get("web-chat-send-text").value=text;
+  await f.get("web-chat-send-draft").fire("click");
+  assert.equal(f.requests.length,1);
+  assert.equal(f.get("current-caret-dialog").open,true);
+  assert.equal(f.get("current-caret-confirm").disabled,true);
+  f.get("current-caret-image").fire("load");
+  f.get("current-caret-agree").checked=true;
+  f.get("current-caret-agree").fire("change");
+  await f.get("current-caret-confirm").fire("click");
+  assert.equal(f.requests.length,2);
+  assert.deepEqual(f.requests[1].body,{action:"draft",ticket:"draft-proof",confirmed:true,identity_confirmed:true});
+  await f.get("web-chat-send-button").fire("click");
+  assert.deepEqual(f.requests[2].body,{action:"preview_send"});
+  assert.equal(f.get("current-caret-confirm").disabled,true);
+  f.get("current-caret-image").fire("load");
+  f.get("current-caret-agree").checked=true;
+  f.get("current-caret-agree").fire("change");
+  await f.get("current-caret-confirm").fire("click");
+  assert.equal(f.requests.length,4);
+  assert.deepEqual(f.requests[3].body,{action:"send",ticket:"send-proof",confirmed:true,identity_confirmed:true,request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"});
+  assert.match(f.get("web-chat-send-status").textContent,/새로 보낸 말풍선/);
 });

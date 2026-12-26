@@ -240,7 +240,7 @@
             <button id="web-chat-send-button" type="button" disabled>전송 버튼 누르기</button>
             <button id="web-chat-send-status-button" type="button" hidden disabled>전송 결과 다시 확인</button>
           </div>
-          <p class="ocr-summary">입력과 전송은 별개예요. 전송은 현재 카카오톡 입력칸에 적힌 메시지를 보내며, 웹 입력란에 있는 문구를 자동으로 넣지 않아요.</p>
+          <p class="ocr-summary">입력과 전송은 별개예요. UIA 입력값이 없으면 현재 방의 실제 화면을 검수한 뒤 한 번만 입력·전송해요. 기존 입력칸을 덮어쓰지 않아요.</p>
           <details id="strict-direct-panel">
             <summary>1:1 전송 검증 · 중복 확인</summary>
             <p class="ocr-summary">현재 방의 정확한 이름과 위 문구가 필요해요. 1:1 방과 가장 최근에 보낸 말을 확인하지 못하면 입력·전송하지 않아요.</p>
@@ -545,6 +545,16 @@
       <label id="self-caret-history-row" hidden><input id="self-caret-history" type="checkbox" disabled> 최근 대화의 맨 아래까지 정상적으로 표시되며 실제 마지막 보낸 항목(사진 또는 문구)을 확인했고, 보이는 최근 보낸 메시지 중 ‘테스트 전달’이 없습니다. 내용이 가려져 있거나 맨 아래가 보이지 않거나 판단이 어려우면 선택하지 않습니다.</label>
       <button id="self-caret-confirm" type="button" disabled>확인</button>
       <p id="self-caret-result" role="status"></p>
+    </dialog>
+    <dialog id="current-caret-dialog" class="capture-dialog" aria-labelledby="current-caret-title">
+      <form method="dialog"><strong id="current-caret-title">현재 대화창 메시지 검수</strong><button type="submit">닫기</button></form>
+      <p id="current-caret-prompt"></p>
+      <img id="current-caret-image" alt="현재 대화창의 검수 화면" style="width:100%;max-width:100%;display:block;margin:auto">
+      <p>UIA가 입력값을 제공하지 않을 수 있습니다. 실제 화면과 정확한 방을 확인한 뒤에만 진행하세요.</p>
+      <label><input id="current-caret-agree" type="checkbox"> <span id="current-caret-agree-text"></span></label>
+      <label id="current-caret-history-row" hidden><input id="current-caret-history" type="checkbox"> 현재 목록 맨 아래의 마지막 보낸 말이 위 문구와 다르고 내용이 가려져 있지 않음을 확인했습니다.</label>
+      <button id="current-caret-confirm" type="button" disabled>확인</button>
+      <p id="current-caret-result" role="status"></p>
     </dialog>
     <dialog id="chat-read-dialog" class="capture-dialog" aria-labelledby="chat-read-pick-title">
       <form method="dialog"><strong id="chat-read-pick-title">말풍선 영역 지정</strong><button type="submit">닫기</button></form>
@@ -3743,6 +3753,69 @@
         draft:el("draft"),send};
       const key="kakao-web-send-pending-v1";
       let request=null,busy=false,version=0,chatSession=token;
+      const reviewEl=id=>document.getElementById("current-caret-"+id);
+      const reviewDialog=reviewEl("dialog"),reviewImage=reviewEl("image"),reviewAgree=reviewEl("agree"),
+        reviewHistory=reviewEl("history"),reviewConfirm=reviewEl("confirm");
+      let review=null,reviewImageReady=false,reviewedDraft=null;
+      const reviewedCall=payload=>api("/v1/desktop/chat-send/current-caret-review",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
+      function reviewSync(){
+        reviewConfirm.disabled=!review||!reviewImageReady||busy||!reviewAgree.checked||
+          (review.history&&!reviewHistory.checked);
+      }
+      function clearReview(){
+        review=null;reviewImageReady=false;reviewAgree.checked=reviewHistory.checked=false;
+        reviewImage.removeAttribute("src");reviewSync();
+      }
+      function displayReview(data,kind,expected){
+        if(data.state!=="preview"||data.stage!==kind||data.target!=="current"||
+          data.test_text!==expected||typeof data.room_name!=="string"||!data.room_name||
+          typeof data.ticket!=="string"||typeof data.png!=="string"||!data.png)throw Error("invalid_review");
+        clearReview();
+        review={ticket:data.ticket,kind,room:data.room_name,text:expected,history:kind==="send"&&data.history_state==="visual_review"};
+        reviewEl("title").textContent=data.room_name+" · 메시지 "+(kind==="draft"?"입력":"전송")+" 검수";
+        reviewEl("prompt").textContent="대상: "+data.room_name+" / 문구: "+expected;
+        reviewEl("agree-text").textContent=kind==="draft"?"정확한 대화창이며 실제 입력칸이 완전히 비어 있고 정상적으로 그려져 있음을 확인했습니다.":"정확한 대화창이며 입력칸에 위 문구만 정확히 표시됨을 확인했습니다.";
+        reviewEl("history-row").hidden=!review.history;
+        reviewEl("result").textContent="";
+        reviewConfirm.textContent=kind==="draft"?"확인 후 1회 입력":"확인 후 1회 전송";
+        reviewImage.src="data:image/png;base64,"+data.png;
+        reviewDialog.showModal();
+        reviewSync();
+      }
+      reviewImage.addEventListener("load",()=>{reviewImageReady=!!review;reviewSync();});
+      reviewImage.addEventListener("error",()=>{clearReview();reviewEl("result").textContent="검수 화면을 표시하지 못했어요.";});
+      reviewAgree.addEventListener("change",reviewSync);reviewHistory.addEventListener("change",reviewSync);
+      reviewDialog.addEventListener("close",clearReview);
+      for(const event of ["kakao-uia-switch-start","kakao-chat-window-changed","kakao-chat-window-closed"]){
+        window.addEventListener(event,()=>{if(reviewDialog.open)reviewDialog.close();});
+      }
+      reviewConfirm.addEventListener("click",async()=>{
+        if(!token||busy||!review||reviewConfirm.disabled)return;
+        const proof=review,history=review.history&&reviewHistory.checked,attempt=++version;
+        const payload={action:proof.kind,ticket:proof.ticket,confirmed:true,identity_confirmed:true};
+        if(proof.kind==="send"){payload.request_id=crypto.randomUUID();remember(payload.request_id);if(history)payload.history_confirmed=true;}
+        busy=true;review=null;sync();reviewSync();
+        try{
+          const data=await reviewedCall(payload);
+          if(attempt!==version)return;
+          if(proof.kind==="draft"){
+            if(["draft_verified","draft_attempted"].includes(data.state)){
+              reviewedDraft={room:proof.room,text:proof.text};
+              body.value="";
+              line.textContent=data.state==="draft_verified"?"현재 채팅창에 메시지를 입력했어요. 아직 보내지 않았어요.":"키 입력을 한 번 실행했어요. 전송 전에 실제 입력칸의 문구를 확인해 주세요.";
+            }else{
+              reviewedDraft=null;
+              line.textContent=data.state==="draft_blocked"?"입력을 실행하지 않았어요 ("+data.reason+").":"입력 결과가 불확실해요. 다시 입력하지 말고 실제 창을 확인하세요.";
+            }
+          }else{
+            confirmation(data);
+            if(["outgoing_bubble_verified","already_present","dispatched_unconfirmed","dispatch_unknown"].includes(data.state))reviewedDraft=null;
+          }
+          reviewDialog.close();
+        }catch(error){
+          if(attempt===version)reviewEl("result").textContent="동작 결과 확인 실패 ("+(error.code||"미확인")+"). 반복하지 마세요.";
+        }finally{if(attempt===version){busy=false;sync();reviewSync();}}
+      });
       try{request=sessionStorage.getItem(key);}catch{}
       function remember(id){
         request=id;try{if(id)sessionStorage.setItem(key,id);else sessionStorage.removeItem(key);}catch{}
@@ -3761,8 +3834,9 @@
         }
       }
       function confirmation(data){
-        if(["dispatched_unconfirmed","blocked","not_dispatched","already_present"].includes(data.state))remember(null);
+        if(["outgoing_bubble_verified","dispatched_unconfirmed","blocked","not_dispatched","already_present"].includes(data.state))remember(null);
         line.textContent=({
+          outgoing_bubble_verified:"새로 보낸 말풍선을 UIA에서 확인했어요. 상대방 수신 확인은 아닙니다.",
           dispatched_unconfirmed:"현재 입력칸의 전송 동작을 한 번 실행했어요. 수신 여부는 카카오톡에서 확인해 주세요.",
           already_present:"화면에서 마지막으로 보낸 말풍선이 같은 내용이라 다시 보내지 않았어요.",
           blocked:"확인할 수 없어 보내지 않았어요.",
@@ -3772,7 +3846,7 @@
       }
       window.addEventListener("kakao-chat-session",()=>{
         if(chatSession===token)return;
-        chatSession=token;version++;busy=false;body.value="";line.textContent="";readResults.replaceChildren();sync();
+        chatSession=token;version++;busy=false;reviewedDraft=null;if(reviewDialog.open)reviewDialog.close();body.value="";line.textContent="";readResults.replaceChildren();sync();
       });
       window.addEventListener("pagehide",()=>{version++;busy=false;sync();});
       form.addEventListener("submit",event=>event.preventDefault());
@@ -3786,7 +3860,8 @@
         if(action==="open"&&room.value.trim())payload.name=room.value.trim();
         if(action==="draft")payload.text=text;
         if(action==="read"||action==="send")payload.request_id=crypto.randomUUID();
-        if(action==="send")remember(payload.request_id);
+        const reviewingSend=action==="send"&&reviewedDraft;
+        if(action==="send"&&!reviewingSend)remember(payload.request_id);
         readResults.replaceChildren();
         busy=true;const attempt=++version;sync();
         line.textContent=({open:"채팅방을 찾고 여는 중…",
@@ -3796,8 +3871,20 @@
           const data=action==="open"?
             await tabJob("/v1/desktop/chat-send/current-action",payload,()=>attempt===version,
               ()=>{line.textContent="서버에서 채팅방을 찾는 중 · 탭 전환은 10초 간격 최대 3회…";}):
-            await step(payload);
+            reviewingSend?await reviewedCall({action:"preview_send"}):await step(payload);
           if(attempt!==version)return;
+          if(reviewingSend&&data.state==="preview"){
+            if(data.room_name!==reviewingSend.room)throw Error("review_room_changed");
+            displayReview(data,"send",reviewingSend.text);
+            line.textContent="실제 입력값과 방 이름을 확인한 뒤 전송하세요.";
+            return;
+          }
+          if(reviewingSend&&data.state==="already_present"){reviewedDraft=null;confirmation(data);return;}
+          if(action==="draft"&&data.state==="preview"){
+            displayReview(data,"draft",text);
+            line.textContent="UIA가 입력값을 제공하지 않아 실제 빈 입력칸을 확인합니다.";
+            return;
+          }
           if(action==="open"&&["opened","opened_not_maximized","opened_render_unconfirmed"].includes(data.state)){
             const kind=({one_to_one:"1:1 채팅",group:"그룹 채팅",self:"나와의 채팅"})[data.room_kind]||"채팅 유형 미확인";
             line.textContent=({
@@ -3809,7 +3896,7 @@
           }else if(action==="archive"&&data.state==="archive"){
             renderArchive(data.items);line.textContent="현재 채팅방에 저장된 최근 메시지 "+(data.items||[]).length+"개";
           }else if(action==="draft"&&data.state==="draft_verified"){
-            body.value="";line.textContent="현재 채팅창에 메시지를 입력했어요. 아직 보내지 않았어요.";
+            reviewedDraft=null;body.value="";line.textContent="현재 채팅창에 메시지를 입력했어요. 아직 보내지 않았어요.";
           }else if(action==="send"){
             confirmation(data);
           }else if(action==="read"){
@@ -3877,7 +3964,7 @@
           if(action==="send"&&blocked[error.code])remember(null);
           line.textContent=blocked[error.code]||(action==="send"?"전송 결과를 확인할 수 없어요. 다시 누르기 전에 결과를 조회하세요.":
             "동작을 완료하지 못했어요 ("+(error.code||"미확인")+").");
-        }finally{if(attempt===version){busy=false;sync();}}
+        }finally{if(attempt===version){busy=false;sync();reviewSync();}}
       }
       for(const [action,button] of Object.entries(buttons))button.addEventListener("click",()=>chatStep(action));
       check.addEventListener("click",async()=>{

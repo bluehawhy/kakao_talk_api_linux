@@ -186,7 +186,8 @@ class CurrentChat:
             prior=self._drafts.get(focus,untracked)
             self._drafts[focus]=None
             try:
-                self.hybrid.paste_accessibility(focus,text,authorize=authorize,allow_native_focus=True)
+                self.hybrid.paste_accessibility(focus,text,authorize=authorize,allow_native_focus=True,
+                                                **({"allow_review":True} if viewer is not None and expected_focus is None else {}))
             except NamedChatError as exc:
                 if exc.code=="hybrid_composer_not_empty":
                     if prior is untracked:

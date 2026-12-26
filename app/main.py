@@ -2275,7 +2275,12 @@ def _current_chat_action(body,background,authorization,guard=lambda:None):
         elif action == "maximize":
             result = window_maximize.maximize(auth)
         elif action == "draft":
-            result = _current_chat.draft(body.text, auth, viewer=authorization)
+            try:
+                result = _current_chat.draft(body.text, auth, viewer=authorization)
+            except NamedChatError as exc:
+                if exc.code!="current_caret_review_required":
+                    raise
+                result = _current_caret_review.run(authorization,"preview_draft",auth,text=body.text)
         elif action == "send":
             result = _current_chat.send(str(body.request_id), auth, viewer=authorization)
         else:
@@ -2605,6 +2610,60 @@ def self_caret_review(body: SelfCaretReviewRequest, authorization: str | None=He
             "self_review_reconcile_ambiguous","self_review_reconcile_history","self_review_reconcile_record",
         }
         return JSONResponse({"detail":{"code":code if code in allowed else "self_review_unavailable"}},status_code=409,headers=NO_STORE)
+
+
+from app.handler.current_caret_review import CurrentCaretReview
+
+_current_caret_review = CurrentCaretReview(_current_chat)
+
+
+class CurrentCaretReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["preview_draft","draft","preview_send","send"]
+    text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
+    ticket: StrictStr | None = Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    confirmed: StrictBool | None = None
+    identity_confirmed: StrictBool | None = None
+    history_confirmed: StrictBool | None = None
+    request_id: UUID4 | None = None
+
+
+@app.post("/v1/desktop/chat-send/current-caret-review")
+def current_caret_review(body: CurrentCaretReviewRequest, authorization: str | None=Header(default=None)):
+    """Use the same reviewed caret path for arbitrary user-entered text.
+
+    Preview is read-only. An opaque, single-use ticket binds text and active
+    room to the confirmed screenshot; neither action accepts replacement text.
+    """
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    fields=body.model_fields_set
+    expected={
+        "preview_draft":{"action","text"},
+        "draft":{"action","ticket","confirmed","identity_confirmed"},
+        "preview_send":{"action"},
+        "send":{"action","ticket","confirmed","identity_confirmed","request_id"},
+    }[body.action]
+    if body.action=="send" and body.history_confirmed is True:
+        expected=expected|{"history_confirmed"}
+    if fields!=expected or any(getattr(body,k) is None for k in fields) or (
+        body.action in {"draft","send"} and (body.confirmed is not True or body.identity_confirmed is not True)
+    ):
+        return JSONResponse({"detail":{"code":"invalid_chat_request"}},status_code=422,headers=NO_STORE)
+    try:
+        result=_current_caret_review.run(authorization,body.action,auth,text=body.text,
+            ticket=body.ticket,request_id=str(body.request_id) if body.request_id else None,
+            history_confirmed=body.history_confirmed is True)
+        return JSONResponse(result,headers=NO_STORE)
+    except (NamedChatError,DesktopError,ValueError,OSError) as exc:
+        code=getattr(exc,"code",str(exc))
+        allowed={"invalid_chat_request","self_review_target","self_review_composer","self_review_value",
+                 "self_review_button","self_review_changed","self_review_ticket","self_review_confirmation",
+                 "self_review_prior_attempt","self_review_history","self_review_invalid","request_store_unavailable"}
+        code=code if code in allowed else "self_review_unavailable"
+        print("KAKAO_CURRENT_CARET",body.action,"blocked",code,flush=True)
+        return JSONResponse({"detail":{"code":code}},status_code=422 if code=="invalid_chat_request" else 409,headers=NO_STORE)
 
 
 _hybrid_review=HybridReview(_web_chat_send)

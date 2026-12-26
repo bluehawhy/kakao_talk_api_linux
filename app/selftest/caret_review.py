@@ -1,4 +1,4 @@
-"""Fixed, explicitly reviewed self/heart caret tests. Never a generic sender."""
+"""Explicitly reviewed caret input: fixed regression cases and current-room messages."""
 from __future__ import annotations
 
 import base64
@@ -19,6 +19,7 @@ from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run,
 from app.desktop.window_switch import _measure_focus
 from app.handler.internal_draft import current_focus, composer_rect
 from app.handler.named_chat import Ledger, NamedChatError
+from app.handler.web_steps import ChatSteps
 from app.desktop.window_maximize import Window, alternate_verified_mode
 from app.handler.strict_send_proof import TailProof
 from app.history.visible_bubbles import capture_parent_rows, _parent_entries, _photo_entries
@@ -116,10 +117,18 @@ def _same(a,b):
 
 
 class ReviewedSelfCaret:
-    def __init__(self,current,ledger=None,*,target="self"):
-        if target not in {"self","heart"}:
+    def __init__(self,current,ledger=None,*,target="self",room=None,text=None):
+        if target not in {"self","heart","current"}:
             raise ValueError("invalid diagnostic target")
         self.target=target
+        if target=="current":
+            ChatSteps.valid_text(text)
+            if not room or not room.strip() or len(room)>120 or not room.isprintable():
+                _fail("self_review_target")
+        elif room is not None or text is not None:
+            raise ValueError("fixed diagnostic target")
+        self.room=room
+        self.text=TEST_TEXT if target!="current" else text
         self.current=current
         self.hybrid=current.hybrid
         self.ledger=ledger if ledger is not None else Ledger(Path("/data/wine/.kakao-self-caret-review-v1.sqlite3"))
@@ -128,6 +137,8 @@ class ReviewedSelfCaret:
         self.attempt=None
 
     def _owner(self):
+        if self.target=="current":
+            return self.room
         if self.target=="heart":
             return HEART_TITLE
         name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME","")
@@ -136,12 +147,15 @@ class ReviewedSelfCaret:
         return name
 
     def _fingerprint(self,kind):
-        return self.current.service._fingerprint("\0"+self.target+"-caret-review:"+kind+":"+self._owner(),TEST_TEXT)
+        if self.target=="current":
+            scope="\0parent-row-current:" if kind=="send" else "\0current-caret-draft:"
+            return self.current.service._fingerprint(scope+self._owner(),self.text)
+        return self.current.service._fingerprint("\0"+self.target+"-caret-review:"+kind+":"+self._owner(),self.text)
 
     def _target(self,authorize):
         authorize()
         focus=current_focus()
-        if focus.title!=self._owner() or (self.target=="heart" and self.current.verified_open_focus()!=focus):
+        if focus.title!=self._owner() or (self.target in {"heart","current"} and self.current.verified_open_focus()!=focus):
             _fail("self_review_target")
         self.hybrid._guard_room(focus,authorize)
         target=_measure_focus(focus,self.hybrid.desktop)
@@ -175,7 +189,7 @@ class ReviewedSelfCaret:
         latest=entries[-1]
         rect=latest[0]
         if (latest[4]!="read" or latest[3] not in {"uia","msaa"} or
-            latest[1]!="outgoing" or latest[2]!=TEST_TEXT or
+            latest[1]!="outgoing" or latest[2]!=self.text or
             not (0<=rect[0]<rect[2]<=w and 64<=rect[1]<rect[3]<=h) or
             any(e[0][3]>rect[1] for e in entries[:-1]) or
             any(p[3]>rect[1] for p in media)):
@@ -206,7 +220,7 @@ class ReviewedSelfCaret:
         seq=tuple((e[0],e[1],e[4],hashlib.sha256(e[2].encode()).digest() if isinstance(e[2],str) else None) for e in entries)
         photo_seq=tuple(photos)
         name_digest=hashlib.sha256(matches[0].encode()).digest()
-        latest_public={"text":TEST_TEXT,"direction":"outgoing","source":latest[3]}
+        latest_public={"text":self.text,"direction":"outgoing","source":latest[3]}
         final_metadata=metadata.get(rect,{})
         stamp=final_metadata.get("timestamp")
         unread=final_metadata.get("unread_count")
@@ -217,7 +231,7 @@ class ReviewedSelfCaret:
         return (target,seq,photo_seq,name_digest),latest_public
 
     def _reconcile_public(self,latest,*,evidence="existing_outgoing_observed"):
-        return {"target":self.target,"room_name":self._owner(),"test_text":TEST_TEXT,
+        return {"target":self.target,"room_name":self._owner(),"test_text":self.text,
                 "readback":latest,"observed_latest_outgoing":True,"evidence":evidence,
                 "delivery_verified":False}
 
@@ -243,7 +257,7 @@ class ReviewedSelfCaret:
     def reconcile(self,session,ticket,authorize,confirmed=True,identity_confirmed=False):
         with desktop_transaction(timeout=5):
             authorize()
-            if confirmed is not True or (self.target=="heart" and identity_confirmed is not True):
+            if confirmed is not True or (self.target in {"heart","current"} and identity_confirmed is not True):
                 _fail("self_review_confirmation")
             proof=self.reconcile_tickets.pop(ticket,None)
             if not proof or proof[0]<=time.monotonic() or proof[1]!=_session(session):
@@ -261,6 +275,12 @@ class ReviewedSelfCaret:
             return {"state":"outgoing_reconciled","outgoing_verified":True,**self._reconcile_public(latest,evidence="existing_outgoing_operator_confirmed_prior_send")}
 
     def _native(self,mode,target,rect,timeout=8):
+        if self.target=="current":
+            mode={"inspect_self_review_composer":"inspect_current_review_composer",
+                  "self_review_keys":"current_review_keys","self_review_send":"current_review_send"}[mode]
+            return _run("wine","/opt/kakao/kakao-accessibility.exe",mode,target.focus.title,
+                        ",".join(map(str,rect)),expected_xid=target.focus.window,timeout=timeout,
+                        input_bytes=self.text.encode("utf-8"),capture_with_input=True)
         return _run("wine","/opt/kakao/kakao-accessibility.exe",mode,target.focus.title,
                     ",".join(map(str,rect)),expected_xid=target.focus.window,timeout=timeout)
 
@@ -321,19 +341,19 @@ class ReviewedSelfCaret:
         if not (x<=l<r<=x+gw and y<=t<b<=y+gh):
             _fail("self_review_composer")
         # Full footer including the send control, not a selective text image.
-        footer=target.rect if self.target=="heart" else (x,t,gw,y+gh-t)
+        footer=target.rect if self.target in {"heart","current"} else (x,t,gw,y+gh-t)
         facts=_parse_facts(self._native("inspect_self_review_composer",target,rect))
         if (facts["candidate_count"]!=1 or not facts["eligible"] or facts["focus_proof"]=="unavailable" or
             facts["pointer"] not in {"same_root","same_pid_background"}):
             _fail("self_review_composer")
-        if self.target=="heart" and facts["room_kind"] not in {"one_to_one","unknown"}:
+        if (self.target=="heart" and facts["room_kind"] not in {"one_to_one","unknown"}) or (self.target=="current" and facts["room_kind"]=="conflict"):
             _fail("self_review_target")
-        media=self._media(target,rect,authorize) if self.target=="heart" else ()
+        media=self._media(target,rect,authorize) if self.target in {"heart","current"} else ()
         first=_crop(desktop.screenshot_png(),footer)
         self._check_target(target,authorize)
         second=_crop(desktop.screenshot_png(),footer)
         self._check_target(target,authorize)
-        media_after=self._media(target,rect,authorize) if self.target=="heart" else ()
+        media_after=self._media(target,rect,authorize) if self.target in {"heart","current"} else ()
         a=Sample(target,rect,footer,first,facts,media)
         b=Sample(target,rect,footer,second,facts,media_after)
         if not _same(a,b):
@@ -361,13 +381,29 @@ class ReviewedSelfCaret:
         out=BytesIO()
         sample.pixels.save(out,format="PNG")
         return {"png":base64.b64encode(out.getvalue()).decode("ascii"),
-                "room_name":sample.target.focus.title,"test_text":TEST_TEXT,"facts":sample.facts,
-                **({"target":"heart","room_kind":sample.facts["room_kind"],"media_count":len(sample.media)} if self.target=="heart" else {})}
+                "room_name":sample.target.focus.title,"test_text":self.text,"facts":sample.facts,
+                **({"target":self.target,"room_kind":sample.facts["room_kind"],"media_count":len(sample.media)} if self.target in {"heart","current"} else {})}
 
     def _prior(self,session,target):
         if (self.attempt is None or self.attempt[:2]!=(_session(session),target.identity()) or
                 self.attempt[3]):
             _fail("self_review_prior_attempt")
+        if self.target=="current":
+            attempted=self.ledger.read(self.attempt[2])
+            if not attempted or attempted[1]!="dispatched_unconfirmed":
+                _fail("self_review_prior_attempt")
+
+    def _prior_send_exists(self):
+        if self.target=="current":
+            return self.ledger.unresolved_fingerprint(self._fingerprint("send"))
+        return self.ledger.reviewed_fingerprint_exists(self._fingerprint("send")) is True
+
+    def _finish_generic_draft(self):
+        if self.target=="current" and self.attempt is not None:
+            draft_id=self.attempt[2]
+            existing=self.ledger.read(draft_id)
+            if existing and existing[1]=="dispatched_unconfirmed":
+                self.ledger.change(draft_id,"dispatched_unconfirmed","outgoing_bubble_verified")
 
     def preview(self,session,stage,authorize):
         if stage not in {"draft","send"}:
@@ -378,13 +414,13 @@ class ReviewedSelfCaret:
             self._stage(sample,stage)
             if stage=="draft":
                 if (self.attempt is not None or self.ledger.unresolved_fingerprint(self._fingerprint("draft")) or
-                    self.ledger.reviewed_fingerprint_exists(self._fingerprint("send")) is True):
+                    self._prior_send_exists()):
                     _fail("self_review_prior_attempt")
             else:
                 self._prior(session,sample.target)
             history_state="not_requested"
             tail=None
-            if stage=="send" and self.target=="heart":
+            if stage=="send" and self.target in {"heart","current"}:
                 try:
                     tail=self._tail(sample,authorize)
                     if tail.latest_outgoing_equal:
@@ -405,7 +441,7 @@ class ReviewedSelfCaret:
             self.tickets.clear()
             token=secrets.token_urlsafe(24)
             self.tickets[token]=Review(time.monotonic()+60,_session(session),stage,sample,history_state,tail)
-            return {"state":"preview","stage":stage,"ticket":token,**self._public(sample),**({"history_state":history_state} if self.target=="heart" else {})}
+            return {"state":"preview","stage":stage,"ticket":token,**self._public(sample),**({"history_state":history_state} if self.target in {"heart","current"} else {})}
 
     def _consume(self,session,ticket,stage,authorize,confirmed):
         if confirmed is not True:
@@ -422,18 +458,20 @@ class ReviewedSelfCaret:
     def draft(self,session,ticket,authorize,confirmed=True,*,identity_confirmed=False):
         with desktop_transaction(timeout=5):
             authorize()
-            if self.target=="heart" and identity_confirmed is not True:
+            if self.target in {"heart","current"} and identity_confirmed is not True:
                 _fail("self_review_confirmation")
             sample,_=self._consume(session,ticket,"draft",authorize,confirmed)
             fp=self._fingerprint("draft")
             if (self.attempt is not None or self.ledger.unresolved_fingerprint(fp) or
-                self.ledger.reviewed_fingerprint_exists(self._fingerprint("send")) is True):
+                self._prior_send_exists()):
                 _fail("self_review_prior_attempt")
             draft_id=str(uuid4())
             self._check_target(sample.target,authorize)
             self.ledger.begin(draft_id,fp)
             self.ledger.change(draft_id,"prepared","dispatching")
             self.attempt=(_session(session),sample.target.identity(),draft_id,False)
+            if self.target=="current":
+                self.current._drafts[sample.target.focus]=None
             try:
                 response=self._native("self_review_keys",sample.target,sample.rect,timeout=25)
                 if response.strip()!=b"keys_attempted":
@@ -499,7 +537,7 @@ class ReviewedSelfCaret:
                 last=item["text"]
         if last is None:
             _fail("self_review_history")
-        return TailProof(sample.target.focus,sample.target.rect,tuple(seq),last==TEST_TEXT)
+        return TailProof(sample.target.focus,sample.target.rect,tuple(seq),last==self.text)
 
     def _media_append(self, before, target, authorize):
         """Prove a unique prior photo anchor followed by one new terminal row.
@@ -507,7 +545,7 @@ class ReviewedSelfCaret:
         Only used after an explicit same-frame visual latest-history review.
         No prior empty conversation assumption or remote delivery claim.
         """
-        if self.target!="heart" or len(before.media)!=1:
+        if self.target not in {"heart","current"} or len(before.media)!=1:
             return False
         _,anchor=before.media[0]
         if self._target(authorize).identity()!=target.identity():
@@ -550,11 +588,11 @@ class ReviewedSelfCaret:
             return False
         entries=_parent_entries(snapshot)
         later=[e for e in entries if e[0][1]>=parent[2]+parent[4]]
-        if len(later)!=1 or later[0][1]!="outgoing" or later[0][2]!=TEST_TEXT or later[0][4]!="read":
+        if len(later)!=1 or later[0][1]!="outgoing" or later[0][2]!=self.text or later[0][4]!="read":
             return False
         # One terminal target globally in the visible tree. Another wide
         # message row after the anchor is unknown, including another media.
-        if sum(e[1]=="outgoing" and e[2]==TEST_TEXT and e[4]=="read" for e in entries)!=1:
+        if sum(e[1]=="outgoing" and e[2]==self.text and e[4]=="read" for e in entries)!=1:
             return False
         newrect=later[0][0]
         for r in rows:
@@ -568,7 +606,7 @@ class ReviewedSelfCaret:
     def send(self,session,ticket,request_id,authorize,confirmed=True,*,identity_confirmed=False,history_confirmed=False):
         with desktop_transaction(timeout=5):
             authorize()
-            if confirmed is not True or (self.target=="heart" and identity_confirmed is not True):
+            if confirmed is not True or (self.target in {"heart","current"} and identity_confirmed is not True):
                 _fail("self_review_confirmation")
             fp=self._fingerprint("send")
             previous=self.ledger.read(request_id)
@@ -582,12 +620,12 @@ class ReviewedSelfCaret:
             try:
                 before=self._tail(sample,authorize)
             except DesktopError as exc:
-                if (str(exc)!="self_review_history" or self.target!="heart" or
+                if (str(exc)!="self_review_history" or self.target not in {"heart","current"} or
                     proof.history_state!="visual_review" or history_confirmed is not True):
                     raise
-            if self.target=="heart" and proof.tail is not None and before!=proof.tail:
+            if self.target in {"heart","current"} and proof.tail is not None and before!=proof.tail:
                 _fail("self_review_changed")
-            if self.target=="heart" and proof.history_state=="visual_review" and history_confirmed is not True:
+            if self.target in {"heart","current"} and proof.history_state=="visual_review" and history_confirmed is not True:
                 _fail("self_review_confirmation")
             if before is not None and before.latest_outgoing_equal:
                 self.ledger.begin(request_id,fp)
@@ -629,6 +667,7 @@ class ReviewedSelfCaret:
                             self._media_append(before_media,fresh.target,authorize)):
                             print("KAKAO_REVIEWED_CARET",self.target,"send","media_anchor_append",flush=True)
                             self.ledger.change(request_id,dispatch_state,"outgoing_bubble_verified")
+                            self._finish_generic_draft()
                             return {"state":"outgoing_bubble_verified","outgoing_verified":True,"delivery_verified":False}
                         _fail("self_review_history")
                     after=self._tail(fresh,authorize)
@@ -656,5 +695,6 @@ class ReviewedSelfCaret:
                             break
                     continue
                 self.ledger.change(request_id,dispatch_state,"outgoing_bubble_verified")
+                self._finish_generic_draft()
                 return {"state":"outgoing_bubble_verified","outgoing_verified":True,"delivery_verified":False}
             return {"state":dispatch_state,"delivery_verified":False}

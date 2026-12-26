@@ -2406,7 +2406,7 @@ class HybridRoom:
             _reject("hybrid_composer_unverified")
         return facts
 
-    def _keyboard_composer_value(self,focus,data,row,authorize,*,allow_focus_recovery=False):
+    def _keyboard_composer_value(self,focus,data,row,authorize,*,allow_focus_recovery=False,allow_review=False):
         # The Win32 pointer can report the background main HWND for a virtual
         # Edit. Only a fresh same-root native probe and actual keyboard focus
         # can establish an alternative to the pointer-owned row.
@@ -2429,8 +2429,10 @@ class HybridRoom:
             print("KAKAO_COMPOSER_FACTS focus_click_attempted",flush=True)
             time.sleep(.1)
             facts=self._composer_focus_facts(focus,data,row,authorize)
-        if facts["focus_proof"]=="unavailable" or facts["value"]=="unavailable":
+        if facts["focus_proof"]=="unavailable":
             _reject("hybrid_composer_unverified")
+        if facts["value"]=="unavailable":
+            _reject("current_caret_review_required" if allow_review else "hybrid_composer_unverified")
         try:
             actual=read_native_draft(focus,rect=composer_rect(data,row))
         except DraftRejected:
@@ -2541,7 +2543,7 @@ class HybridRoom:
         if not _same_pixels(image,_crop(self.desktop.screenshot_png(),data["bounds"]).crop(_rect(row))):
             _reject("hybrid_frame_changed")
 
-    def _snapshot_native_composer(self,focus,authorize,expected_text=None,*,require="known",max_attempts=3,allow_focus_recovery=False):
+    def _snapshot_native_composer(self,focus,authorize,expected_text=None,*,require="known",max_attempts=3,allow_focus_recovery=False,allow_review=False):
         """Exact active native Edit; no image sampling/OCR. Retry only absent evidence."""
         if require not in {"known","empty","exact"} or max_attempts not in {1,2,3}:
             raise ValueError("invalid native composer proof")
@@ -2582,7 +2584,7 @@ class HybridRoom:
                     row=candidates[0]
                     if not nav._hit(row):
                         actual=self._keyboard_composer_value(focus,data,row,authorize,
-                            allow_focus_recovery=allow_focus_recovery)
+                            allow_focus_recovery=allow_focus_recovery,allow_review=allow_review)
                         row[10]&=~(512|1024|16384|131072)
                         row[10]|=512 if actual=="" else 1024
                         if expected_text is not None and actual and actual==expected_text:
@@ -2601,6 +2603,10 @@ class HybridRoom:
                             self._guard_composer_geometry(focus,data,authorize)
                         except DraftRejected:
                             print("KAKAO_NATIVE_COMPOSER","focused_value","unavailable",flush=True)
+                            if allow_review:
+                                facts=self._composer_focus_facts(focus,data,row,authorize)
+                                if facts["focus_proof"]!="unavailable" and facts["value"]=="unavailable":
+                                    _reject("current_caret_review_required")
                         else:
                             empty=actual==""
                             nonempty=not empty
@@ -2647,10 +2653,11 @@ class HybridRoom:
             self._native_composer_focus(focus,data,row,authorize,set_focus=True,native_timeout=4)
         self._native_composer_focus(focus,data,row,authorize,native_timeout=3)
 
-    def paste_accessibility(self,focus,text,*,authorize,allow_native_focus=True):
+    def paste_accessibility(self,focus,text,*,authorize,allow_native_focus=True,allow_review=False):
         # The historical allow_native_focus option is accepted for compatibility;
         # automated input now always requires the exact native Edit and focus.
-        data,row,_=self._snapshot_native_composer(focus,authorize,require="empty",allow_focus_recovery=allow_native_focus)
+        data,row,_=self._snapshot_native_composer(focus,authorize,require="empty",
+            allow_focus_recovery=allow_native_focus,allow_review=allow_review)
         self._focus_native_composer(focus,data,row,authorize)
         def guard_keys():
             fresh,edit,_=self._snapshot_native_composer(focus,authorize,require="empty",max_attempts=1)
