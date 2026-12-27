@@ -20,6 +20,7 @@ from app.desktop.window_switch import _measure_focus
 from app.handler.internal_draft import current_focus, composer_rect
 from app.handler.named_chat import Ledger, NamedChatError
 from app.handler.web_steps import ChatSteps
+from app.ocr.composer import compare_draft
 from app.desktop.window_maximize import Window, alternate_verified_mode, fit_review_window
 from app.handler.strict_send_proof import TailProof
 from app.history.visible_bubbles import capture_parent_rows, _parent_entries, _photo_entries
@@ -531,12 +532,42 @@ class ReviewedSelfCaret:
                 latest=None
             return {"state":"draft_attempted",**(self._public(latest) if latest else {})}
 
+    def _compare_visible_draft(self,before,authorize):
+        """Rebind the exact Edit after typing. Never resize or repeat input."""
+        target=before.target
+        def observe():
+            self._check_target(target,authorize)
+            facts=_parse_facts(self._native("inspect_self_review_composer",target,before.rect,timeout=4))
+            if (facts["candidate_count"]!=1 or not facts["eligible"] or
+                    facts["focus_proof"]=="unavailable" or facts["room_kind"]=="conflict" or
+                    facts["pointer"] not in {"same_root","same_pid_background"}):
+                _fail("self_review_changed")
+            return facts
+        try:
+            facts=observe()
+            if facts["value_state"]!="unavailable":
+                self._check_target(target,authorize)
+                return facts["value_state"],"not_run"
+            if facts["send_button_count"]!=1 or facts["send_enabled"] is not True:
+                return "unavailable","unverified"
+            image,_=self.hybrid.desktop.capture_foreground_region(
+                before.rect,expected_window_id=target.focus.window)
+            if observe()!=facts:
+                return "target_changed","unverified"
+            status=compare_draft(image,self.text)
+            self._check_target(target,authorize)
+            return "unavailable",status
+        except (DesktopError,OSError,ValueError,NamedChatError):
+            return "readback_unavailable","unavailable"
+
     def _current_draft_readback(self,before,authorize):
         """Report completed key dispatch separately from any verified draft."""
         started=time.monotonic()
         receipt={"state":"draft_attempted","input_dispatch":"keys_attempted",
                  "value_verification":"provider_unavailable_before_input","send_dispatched":False}
-        if before.facts["value_state"]!="unavailable":
+        if before.facts["value_state"]=="unavailable":
+            receipt["value_verification"],receipt["composer_ocr"]=self._compare_visible_draft(before,authorize)
+        else:
             # At most one read-only verification. No redraw or second write.
             # A changed or unavailable frame never establishes exact text.
             try:
@@ -552,7 +583,7 @@ class ReviewedSelfCaret:
             except (DesktopError,OSError,ValueError,NamedChatError):
                 receipt["value_verification"]="readback_unavailable"
         print("KAKAO_REVIEWED_CARET",self.target,"draft_receipt",receipt["input_dispatch"],
-              "value",receipt["value_verification"],"elapsed_ms",
+              "value",receipt["value_verification"],"ocr",receipt.get("composer_ocr","not_run"),"elapsed_ms",
               round((time.monotonic()-started)*1000),flush=True)
         return receipt
 

@@ -522,6 +522,20 @@ static String accessible_name(IUIAutomationElement *e) {
     SysFreeString(raw); return {};
 }
 
+// Wine extension in docker/wine-11.8-edit.patch. It asks the bound Qt
+// ITextProvider for this exact Edit's document, without using focus or Name.
+static constexpr PROPERTYID edit_document_property=51001;
+
+static String edit_document(IUIAutomationElement *e) {
+    VARIANT v; VariantInit(&v);
+    String result;
+    if(e->GetCurrentPropertyValueEx(edit_document_property,TRUE,&v)==S_OK &&
+       V_VT(&v)==VT_BSTR && V_BSTR(&v) && SysStringLen(V_BSTR(&v))<=2048)
+        result.reset(SysAllocStringLen(V_BSTR(&v),SysStringLen(V_BSTR(&v))));
+    VariantClear(&v);
+    return result;
+}
+
 // Read UIA Value, then accessibility fallback providers; never OCR.
 static String accessible_value(IUIAutomationElement *e) {
     VARIANT property; VariantInit(&property);
@@ -3209,6 +3223,14 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 // provider defaults so unsupported is never mistaken for empty.
                 auto actual_value=accessible_value(e.get());
                 if(!actual_value) actual_value=msaa_read_at(c,r,false);
+                if(room && type==UIA_EditControlTypeId && y>=height*60/100 &&
+                   w>=width/3 && explicit_bool(e.get(),UIA_IsPasswordPropertyId)==0) {
+                    auto document=edit_document(e.get());
+                    if(document && actual_value && !identical_name_bstr(document.get(),actual_value.get()))
+                        actual_value.reset(); // inconsistent evidence cannot prove empty
+                    else if(!actual_value && document && SysStringLen(document.get()))
+                        actual_value=std::move(document);
+                }
                 if(room && focus_is(e.get()) && actual_value) {
                     for(const wchar_t *ch=actual_value.get(); *ch; ++ch) {
                         if(!iswspace(*ch)) { flags|=131072; break; }
@@ -6446,6 +6468,11 @@ struct DirectRoomEdit {
                 }
             }
         }
+        if(uia_edit && observation_guard()) {
+            auto document=edit_document(uia_edit.get());
+            if(document && out && !identical_name_bstr(document.get(),out.get())) return {};
+            if(!out && document && SysStringLen(document.get())) out=std::move(document);
+        }
         if(native_edit) {
             wchar_t buffer[2049]{};
             DWORD_PTR length=0,copied=0;
@@ -6553,6 +6580,8 @@ struct ReviewedComposer {
     int button_count=0,enabled=-1;
     const char *msaa_path="no_focus";
     const char *win32_path="no_handle";
+    HRESULT value_hr=E_PENDING, document_hr=E_PENDING;
+    const char *text_path="none";
     explicit ReviewedComposer(const Client &c):editor(c) {}
 
     // Called by the explicit composer diagnostic only. Never reuse a
@@ -6607,7 +6636,7 @@ struct ReviewedComposer {
         return diagnostic ? reviewed_pattern<T>(element,id,iid) : pattern<T>(element,id,iid);
     }
 
-    void property(BubbleProvider &p,IUIAutomationElement *e,PROPERTYID prop) {
+    HRESULT property(BubbleProvider &p,IUIAutomationElement *e,PROPERTYID prop) {
         VARIANT v; VariantInit(&v);
         const HRESULT hr=e->GetCurrentPropertyValueEx(prop,TRUE,&v);
         if(hr==S_OK && V_VT(&v)==VT_BSTR && V_BSTR(&v))
@@ -6615,6 +6644,7 @@ struct ReviewedComposer {
         else if(hr==S_OK && V_VT(&v)!=VT_UNKNOWN && V_VT(&v)!=VT_EMPTY && V_VT(&v)!=VT_NULL)
             p.status="rejected";
         VariantClear(&v);
+        return hr;
     }
     bool collect(const wchar_t *encoded,bool read_only=false) {
         if(!editor.find(encoded,!read_only,read_only) || (read_only && !editor.observation_guard())) return false;
@@ -6629,7 +6659,7 @@ struct ReviewedComposer {
             BSTR raw=nullptr;
             auto hr=e->get_CurrentName(&raw); provider_name_bstr(sources[0],hr,raw);
             property(sources[1],e,UIA_NamePropertyId);
-            property(sources[2],e,UIA_ValueValuePropertyId);
+            value_hr=property(sources[2],e,UIA_ValueValuePropertyId);
             auto value=composer_pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern,read_only);
             BOOL readonly=FALSE;
             if(read_only && value && value->get_CurrentIsReadOnly(&readonly)==S_OK && readonly) return false;
@@ -6649,6 +6679,12 @@ struct ReviewedComposer {
                         } else provider_name_bstr(sources[4],hr,raw);
                     }
                 }
+            }
+            if(sources[4].data) text_path="text_pattern";
+            else if(!strcmp(sources[4].status,"unavailable") && editor.observation_guard()) {
+                document_hr=property(sources[4],e,edit_document_property);
+                if(sources[4].data) text_path="provider_document";
+                if(!editor.observation_guard()) return false;
             }
             if(legacy_state && !(state&STATE_SYSTEM_PROTECTED)) {
                 raw=nullptr; hr=legacy->get_CurrentName(&raw); provider_name_bstr(sources[5],hr,raw);
@@ -6996,7 +7032,9 @@ static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded)
     printf("],\"read_paths\":{\"msaa\":\"%s\",\"win32\":\"%s\"}",review.msaa_path,review.win32_path);
     printf(",\"send_button_count\":%d,\"send_enabled\":%s,\"containers\":[",review.button_count,
            review.enabled==1?"true":review.enabled==0?"false":"null");
-    write_composer_container(pane);putchar(',');write_composer_container(group);printf("]}\n");
+    write_composer_container(pane);putchar(',');write_composer_container(group);
+    printf("],\"provider_calls\":{\"value_hr\":%ld,\"document_hr\":%ld,\"text_path\":\"%s\"}}\n",
+           static_cast<long>(review.value_hr),static_cast<long>(review.document_hr),review.text_path);
     return review.editor.observation_guard()?0:92;
 }
 

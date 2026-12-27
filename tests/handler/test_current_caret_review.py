@@ -48,7 +48,7 @@ class GeneralReviewTests(TestCase):
         self.native.assert_not_called()
         self.assertEqual(self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)["state"],"draft_attempted")
         self.assertIsNone(self.current._drafts[self.focus])
-        args,kw=self.native.call_args
+        args,kw=self.native.call_args_list[0]
         self.assertEqual(args[2:4],("current_review_keys","합성방"))
         self.assertNotIn(TEXT,args)
         self.assertEqual(kw["input_bytes"],TEXT.encode())
@@ -62,15 +62,36 @@ class GeneralReviewTests(TestCase):
         self.snapshot.side_effect=[self.sample,DesktopCommandError("fixture",kind="timeout")]
         out=self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)
         self.assertEqual(out,{"state":"draft_attempted","input_dispatch":"keys_attempted",
-                              "value_verification":"provider_unavailable_before_input","send_dispatched":False})
+                              "value_verification":"readback_unavailable","composer_ocr":"unavailable","send_dispatched":False})
         self.assertEqual(self.snapshot.call_count,2)  # preview, consumed ticket
         self.service._redraw.assert_not_called()
         self.ledger.change.assert_called_with(self.ledger.begin.call_args.args[0],"dispatching","dispatched_unconfirmed")
-        self.native.assert_called_once()
+        self.assertEqual([a.args[2] for a in self.native.call_args_list],
+                         ["current_review_keys","inspect_current_review_composer"])
         self.assertIsNone(self.current._drafts[self.focus]) # cannot be used as exact native send proof
         with self.assertRaisesRegex(DesktopError,"self_review_ticket"):
             self.service.draft("viewer",p["ticket"],self.auth,identity_confirmed=True)
-        self.native.assert_called_once()
+        self.assertEqual([a.args[2] for a in self.native.call_args_list],
+                         ["current_review_keys","inspect_current_review_composer"])
+
+    def test_ocr_match_is_only_a_hint_and_never_replays_input(self):
+        desktop=self.current.hybrid.desktop
+        desktop.capture_foreground_region.return_value=(self.sample.pixels,None)
+        with patch.object(c,"_parse_facts",return_value=self.sample.facts), patch.object(c,"compare_draft",return_value="match"):
+            out=self.service._current_draft_readback(self.sample,self.auth)
+        self.assertEqual(out["composer_ocr"],"match")
+        self.assertEqual(out["state"],"draft_attempted")
+        self.assertEqual(out["value_verification"],"unavailable")
+        self.assertFalse(out["send_dispatched"])
+        desktop.capture_foreground_region.assert_called_once_with(self.sample.rect,expected_window_id=self.focus.window)
+        self.assertEqual([a.args[2] for a in self.native.call_args_list],["inspect_current_review_composer"]*2)
+
+    def test_changed_composer_cannot_supply_ocr_evidence(self):
+        self.current.hybrid.desktop.capture_foreground_region.return_value=(self.sample.pixels,None)
+        with patch.object(c,"_parse_facts",side_effect=[self.sample.facts,dict(self.sample.facts,send_enabled=False)]), patch.object(c,"compare_draft") as ocr:
+            out=self.service._current_draft_readback(self.sample,self.auth)
+        self.assertEqual(out["value_verification"],"target_changed")
+        ocr.assert_not_called()
 
     def test_readable_empty_provider_gets_one_separate_readback_after_keys(self):
         empty=replace(self.sample,facts={**self.sample.facts,"value_state":"empty"})
@@ -115,7 +136,8 @@ class GeneralReviewTests(TestCase):
             r=self.service.send("viewer",p["ticket"],RID,self.auth,identity_confirmed=True)
         self.assertEqual(r["state"],"outgoing_bubble_verified")
         self.assertFalse(r["delivery_verified"])
-        self.assertEqual(self.native.call_count,2)
+        self.assertEqual([a.args[2] for a in self.native.call_args_list],
+                         ["current_review_keys","inspect_current_review_composer","current_review_send"])
         self.assertEqual(self.native.call_args.args[2],"current_review_send")
         self.assertEqual(self.native.call_args.kwargs["input_bytes"],TEXT.encode())
 
@@ -134,14 +156,16 @@ class GeneralReviewTests(TestCase):
         self.ledger.read.return_value=("draft","dispatch_unknown")
         with self.assertRaisesRegex(DesktopError,"self_review_prior_attempt"):
             self.service.preview("viewer","send",self.auth)
-        self.native.assert_called_once()
+        self.assertEqual([a.args[2] for a in self.native.call_args_list],
+                         ["current_review_keys","inspect_current_review_composer"])
 
     def test_duplicate_last_outgoing_never_sends(self):
         self.prepare()
         t=self.sample.target
         with patch.object(self.service,"_tail",return_value=c.TailProof(t.focus,t.rect,(("right",b"x"),),True)):
             self.assertEqual(self.service.preview("viewer","send",self.auth)["state"],"already_present")
-        self.native.assert_called_once()
+        self.assertEqual([a.args[2] for a in self.native.call_args_list],
+                         ["current_review_keys","inspect_current_review_composer"])
 
     def test_manager_requires_current_verified_open_and_own_viewer(self):
         with patch("app.handler.current_caret_review.desktop_transaction",return_value=nullcontext()), \

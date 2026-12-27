@@ -137,6 +137,13 @@ def _probe(target, authorize, recheck, data, rect):
         payload = json.loads(native)
         if not isinstance(payload, dict):
             raise ValueError
+        calls = payload.pop("provider_calls", {})
+        if (not isinstance(calls, dict) or (calls and (
+                set(calls) != {"value_hr", "document_hr", "text_path"} or
+                calls["text_path"] not in {"none", "text_pattern", "provider_document"} or
+                any(type(calls[k]) is not int or not -(2**31) <= calls[k] < 2**31
+                    for k in ("value_hr", "document_hr"))))):
+            raise ValueError
         paths = payload.pop("read_paths", {})
         if not isinstance(paths, dict) or (paths and
                 (paths.keys() != READ_PATHS.keys() or
@@ -154,11 +161,11 @@ def _probe(target, authorize, recheck, data, rect):
     # candidates. This is a provider observation, not a write authorization.
     observation = _value_observation(facts)
     result = {"state":"read","native_candidate_count":facts["candidate_count"], **observation,
-              "read_paths":paths,
+              "read_paths":paths,"provider_calls":calls,
               "sources":facts["sources"],"focus_proof":facts["focus_proof"],"pointer":facts["pointer"],
               "send_button_count":facts["send_button_count"],"send_enabled":facts["send_enabled"],
               "containers":containers}
-    print("KAKAO_COMPOSER_DIAGNOSTIC", observation["value_state"], "paths", paths,
+    print("KAKAO_COMPOSER_DIAGNOSTIC", observation["value_state"], "paths", paths, "calls", calls,
           "hint", observation["draft_hint"], "sources",
           {item["source"]: item["status"] for item in facts["sources"]},
           "containers", {node["role"]: {"state": node["state"],

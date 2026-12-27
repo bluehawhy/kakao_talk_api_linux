@@ -2340,6 +2340,12 @@
                    ids.some((v,i)=>v!==sample.value_sources[i]))throw composerError("composer_diagnostic_invalid");
                 result.value_sources=ids;
               }
+              const calls=sample.provider_calls;
+              if(calls&&Object.keys(calls).length){
+                if(!Number.isInteger(calls.value_hr)||!Number.isInteger(calls.document_hr)||
+                   !["none","text_pattern","provider_document"].includes(calls.text_path))throw composerError("composer_diagnostic_invalid");
+                result.provider_calls={value_hr:calls.value_hr,document_hr:calls.document_hr,text_path:calls.text_path};
+              }
               const paths=sample.read_paths;
               if(paths&&Object.keys(paths).length){
                 if(!["focus","no_focus","root","incomplete","no_match","ambiguous"].includes(paths.msaa)||
@@ -4147,6 +4153,9 @@
               body.value="";
               line.textContent=data.state==="draft_verified"?"현재 채팅창에 정확한 메시지가 입력됐어요. 아직 보내지 않았어요.":
                 "키 입력을 한 번 실행했어요. 아직 보내지 않았어요. "+(
+                  data.composer_ocr==="match"?"작성란 OCR이 입력 문구와 일치했어요. UIA 원문은 확인되지 않았어요. ":
+                  data.value_verification==="exact"?"입력 후 작성란 값이 일치했어요. ":
+                  data.composer_ocr==="no_ink"?"작성란 화면에 글자가 아직 보이지 않아요. ":
                   data.value_verification==="provider_unavailable_before_input"?"UIA가 작성란 값을 제공하지 않아 자동 검증하지 않았어요. ":
                   ["different","conflict","target_changed"].includes(data.value_verification)?"작성란 확인 결과가 일치하지 않거나 창이 변경됐어요. ":
                   "작성란의 정확한 문구는 아직 확인되지 않았어요. ")+

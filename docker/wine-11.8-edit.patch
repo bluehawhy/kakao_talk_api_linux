@@ -1,0 +1,114 @@
+--- a/dlls/uiautomationcore/uia_ids.c
++++ b/dlls/uiautomationcore/uia_ids.c
+@@ -164,7 +164,9 @@
+     { &Annotation_Author_Property_GUID,                  UIA_AnnotationAuthorPropertyId, },
+     { &Orientation_Property_GUID,                        UIA_OrientationPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
+-    { &Value_Value_Property_GUID,                        UIA_ValueValuePropertyId, },
++    { &Value_Value_Property_GUID,                        UIA_ValueValuePropertyId,
++      PROP_TYPE_PATTERN_PROP,                            UIAutomationType_String,
++      UIA_ValuePatternId, },
+     { &VisualEffects_Property_GUID,                      UIA_VisualEffectsPropertyId,
+       PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
+     { &Selection2_FirstSelectedItem_Property_GUID,       UIA_Selection2FirstSelectedItemPropertyId, },
+@@ -318,10 +320,18 @@
+ #define PROP_ID_MIN 30000
+ #define PROP_ID_MAX (PROP_ID_MIN + ARRAY_SIZE(default_uia_properties))
+
++/* Private read-only DocumentRange on this image. Use a GUID for the nested
++ * process boundary and keep the generated standard property table intact. */
++static const GUID edit_document_guid = {0x6208eb04,0x49c2,0x44d0,{0xab,0x67,0xf1,0x87,0x71,0x79,0x68,0x3a}};
++static const struct uia_prop_info edit_document = {
++    &edit_document_guid, 51001, PROP_TYPE_PATTERN_PROP, UIAutomationType_String, UIA_TextPatternId
++};
++
+ static const struct uia_prop_info *uia_prop_info_from_guid(const GUID *guid)
+ {
+     struct uia_prop_info *prop;
+
++    if (IsEqualGUID(guid, &edit_document_guid)) return &edit_document;
+     if ((prop = bsearch(guid, default_uia_properties, ARRAY_SIZE(default_uia_properties), sizeof(*prop),
+             uia_property_guid_compare)))
+         return prop;
+@@ -331,6 +341,7 @@
+
+ const struct uia_prop_info *uia_prop_info_from_id(PROPERTYID prop_id)
+ {
++    if (prop_id == edit_document.prop_id) return &edit_document;
+     if ((prop_id < PROP_ID_MIN) || (prop_id >= PROP_ID_MAX))
+         return NULL;
+
+--- a/dlls/uiautomationcore/uia_client.c
++++ b/dlls/uiautomationcore/uia_client.c
+@@ -1671,6 +1671,45 @@
+     return S_OK;
+ }
+
++/* Refuse unclassified or protected controls, including when a provider
++ * omits its password property. Never manufacture an empty string. */
++static BOOL readable_edit(IRawElementProviderSimple *provider)
++{
++    VARIANT v;
++    BOOL allowed;
++
++    VariantInit(&v);
++    allowed = IRawElementProviderSimple_GetPropertyValue(provider, UIA_ControlTypePropertyId, &v) == S_OK
++              && V_VT(&v) == VT_I4 && V_I4(&v) == UIA_EditControlTypeId;
++    VariantClear(&v);
++    if (!allowed) return FALSE;
++    allowed = IRawElementProviderSimple_GetPropertyValue(provider, UIA_IsPasswordPropertyId, &v) == S_OK
++              && V_VT(&v) == VT_BOOL && V_BOOL(&v) == VARIANT_FALSE;
++    VariantClear(&v);
++    return allowed;
++}
++
++/* Read the Qt UIA server-side provider in its own process. Do not marshal
++ * a raw COM pointer or assume that a range belongs to the requested Edit. */
++static HRESULT edit_document_text(IRawElementProviderSimple *provider, ITextProvider *text, BSTR *value)
++{
++    IRawElementProviderSimple *owner = NULL;
++    ITextRangeProvider *range = NULL;
++    IUnknown *a = NULL, *b = NULL;
++    HRESULT hr = E_FAIL;
++
++    if (ITextProvider_get_DocumentRange(text, &range) == S_OK && range &&
++        ITextRangeProvider_GetEnclosingElement(range, &owner) == S_OK && owner &&
++        IRawElementProviderSimple_QueryInterface(provider, &IID_IUnknown, (void **)&a) == S_OK && a &&
++        IRawElementProviderSimple_QueryInterface(owner, &IID_IUnknown, (void **)&b) == S_OK && a == b)
++        hr = ITextRangeProvider_GetText(range, 2049, value);
++    if (b) IUnknown_Release(b);
++    if (a) IUnknown_Release(a);
++    if (owner) IRawElementProviderSimple_Release(owner);
++    if (range) ITextRangeProvider_Release(range);
++    return hr;
++}
++
+ static HRESULT uia_provider_get_pattern_prop_val(struct uia_provider *prov,
+         const struct uia_prop_info *prop_info, VARIANT *ret_val)
+ {
+@@ -1693,6 +1732,25 @@
+
+     switch (prop_info->prop_id)
+     {
++    case UIA_ValueValuePropertyId:
++    case 51001: /* edit_document */
++    {
++        BSTR value = NULL;
++
++        if (!readable_edit(prov->elprov)) break;
++        if (prop_info->prop_id == UIA_ValueValuePropertyId)
++            hr = IValueProvider_get_Value((IValueProvider *)pattern_prov, &value);
++        else
++            hr = edit_document_text(prov->elprov, (ITextProvider *)pattern_prov, &value);
++        if (hr == S_OK && value && SysStringLen(value) <= 2048 && readable_edit(prov->elprov))
++        {
++            V_VT(ret_val) = VT_BSTR;
++            V_BSTR(ret_val) = value;
++        }
++        else SysFreeString(value);
++        break;
++    }
++
+     case UIA_ValueIsReadOnlyPropertyId:
+     {
+         BOOL val;

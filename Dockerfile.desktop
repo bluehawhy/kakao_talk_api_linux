@@ -1,3 +1,18 @@
+# Build only the Wine UIA module for both the 64-bit client and WoW64 providers.
+# No external DLLs or changes to a user's Wine prefix at image build time.
+FROM debian:trixie-slim AS wine-uia
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential flex bison curl ca-certificates patch gcc-mingw-w64-x86-64-posix gcc-mingw-w64-i686-posix \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+RUN curl -fsSL --retry 3 https://codeload.github.com/wine-mirror/wine/tar.gz/refs/tags/wine-11.8 -o /tmp/wine.tar.gz \
+    && echo '4bf5a72ec59b70f3893bf596d11668d8bc487f276b0bf52a2b60a0be52a674c3  /tmp/wine.tar.gz' | sha256sum -c - \
+    && tar -xzf /tmp/wine.tar.gz --strip-components=1 && rm /tmp/wine.tar.gz
+COPY docker/wine-11.8-edit.patch /tmp/
+RUN patch -p1 < /tmp/wine-11.8-edit.patch \
+    && (./configure --enable-archs=i386,x86_64 --without-x --without-freetype --disable-tests >/tmp/configure.log || (tail -60 /tmp/configure.log && exit 1)) \
+    && make -j2 -s dlls/uiautomationcore/x86_64-windows/uiautomationcore.dll dlls/uiautomationcore/i386-windows/uiautomationcore.dll
+
 FROM debian:bookworm-slim AS kakao-wine-input
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix \
     && rm -rf /var/lib/apt/lists/*
@@ -54,6 +69,9 @@ RUN curl --fail --location --silent --show-error \
     && tar -xJf /tmp/wine-11.8-staging-amd64-wow64.tar.xz -C /opt \
     && rm /tmp/wine-11.8-staging-amd64-wow64.tar.xz \
     && /opt/wine-11.8-staging-amd64-wow64/bin/wine --version
+
+COPY --from=wine-uia /src/dlls/uiautomationcore/x86_64-windows/uiautomationcore.dll /opt/wine-11.8-staging-amd64-wow64/lib/wine/x86_64-windows/uiautomationcore.dll
+COPY --from=wine-uia /src/dlls/uiautomationcore/i386-windows/uiautomationcore.dll /opt/wine-11.8-staging-amd64-wow64/lib/wine/i386-windows/uiautomationcore.dll
 
 WORKDIR /opt/kakao
 COPY requirements.txt ./

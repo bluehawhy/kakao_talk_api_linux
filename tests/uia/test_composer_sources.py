@@ -60,6 +60,26 @@ class ComposerSourceTests(TestCase):
         self.assertNotIn("input_bytes",run.call_args.kwargs)
         self.assertEqual(recheck.call_count,3)
 
+    def test_document_fallback_keeps_real_hresult_and_rejects_conflicts(self):
+        raw=receipt()
+        raw["provider_calls"]={"value_hr":-2147467263,"document_hr":0,"text_path":"provider_document"}
+        for src in raw["sources"]:
+            if src["source"]=="uia_text":
+                src.update(text=TEXT,length=len(TEXT.encode("utf-16-le"))//2,status="read")
+            if src["source"]=="uia_value_property":
+                src.update(text=None,length=-1,status="unavailable")
+        with patch.object(s,"_run",side_effect=[json.dumps(TREE).encode(),json.dumps(raw).encode()]):
+            result=s.inspect(ROOM,Mock(),Mock())
+        self.assertEqual(result["provider_calls"],raw["provider_calls"])
+        self.assertEqual(result["value_sources"],["uia_text"])
+        self.assertEqual(result["value_state"],"nonempty")
+        next(x for x in raw["sources"] if x["source"]=="uia_value_property").update(text="",length=0,status="empty")
+        self.assertEqual(s._value_observation(raw)["value_state"],"conflict")
+        raw["provider_calls"]["text_path"]="unknown"
+        with patch.object(s,"_run",side_effect=[json.dumps(TREE).encode(),json.dumps(raw).encode()]):
+            candidates=s.inspect(ROOM,Mock(),Mock())["candidates"]
+            self.assertEqual([c["state"] for c in candidates if c["footer_geometry"]],["native_receipt_invalid"])
+
     def test_no_main_popup_or_unknown_target_can_read_draft(self):
         with patch.object(s,"_run") as run:
             for target in (None,replace(ROOM,scope="main"),replace(ROOM,scope="popup_or_unverified"),replace(ROOM,native=replace(ROOM.native,foreground=False))):
