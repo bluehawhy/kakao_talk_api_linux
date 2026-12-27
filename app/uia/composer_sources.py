@@ -74,6 +74,44 @@ def _container_reads(raw, data, edit_rect):
 
 
 MAX_PROBES = 3
+VALUE_SOURCES = {"uia_value_property", "uia_value_pattern", "uia_text",
+                 "legacy_value", "msaa_value", "win32_value"}
+READ_PATHS = {
+    "msaa": {"focus", "no_focus", "root", "incomplete", "no_match", "ambiguous"},
+    "win32": {"native", "no_handle", "exact_rect", "ambiguous"},
+}
+PLACEHOLDERS = {"메시지 입력", "Type a message"}
+
+
+def _value_observation(facts):
+    """Reconcile direct reads. An empty Name and a placeholder are never values."""
+    sources = {s["source"]: s for s in facts["sources"]}
+    direct = [s for s in facts["sources"] if s["source"] in VALUE_SOURCES]
+    read = [s for s in direct if s["status"] in {"read", "empty"}]
+    values = {s["text"] for s in read}
+    if len(values) > 1 or any(s["status"] in {"conflict", "rejected"} for s in direct):
+        state = "conflict"
+    elif not values:
+        state = "unavailable"
+    else:
+        state = "empty" if values == {""} else "nonempty"
+    # The native diagnostic compares against the empty string. A disagreement
+    # must not turn a missing receipt into a claim of a verified empty draft.
+    reported = {"different": "nonempty", "exact": "empty"}.get(facts["value_state"], facts["value_state"])
+    if state != reported:
+        state = "conflict"
+
+    hint = "none"
+    if state == "unavailable":
+        child = sources["child_name"]
+        placeholder = child["status"] == "read" and child["text"] in PLACEHOLDERS
+        enabled = facts["send_enabled"] if facts["send_button_count"] == 1 else None
+        if placeholder:
+            hint = ("contradictory" if enabled is True else
+                    "likely_empty" if enabled is False else "placeholder")
+        elif enabled is True:
+            hint = "send_enabled"
+    return {"value_state": state, "value_sources": [s["source"] for s in read], "draft_hint": hint}
 
 
 def _probe(target, authorize, recheck, data, rect):
@@ -99,6 +137,11 @@ def _probe(target, authorize, recheck, data, rect):
         payload = json.loads(native)
         if not isinstance(payload, dict):
             raise ValueError
+        paths = payload.pop("read_paths", {})
+        if not isinstance(paths, dict) or (paths and
+                (paths.keys() != READ_PATHS.keys() or
+                 any(value not in READ_PATHS[key] for key, value in paths.items()))):
+            raise ValueError
         containers = _container_reads(payload.pop("containers", None), data, rect)
         facts = _parse_facts(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         if not facts["eligible"]:
@@ -109,16 +152,14 @@ def _probe(target, authorize, recheck, data, rect):
     recheck(target, authorize)
     # Distinct, individually rebound rectangles may have several safe Edit
     # candidates. This is a provider observation, not a write authorization.
-    state = facts["value_state"]
-    if state == "different":
-        state = "nonempty"
-    elif state == "exact":
-        state = "empty"
-    result = {"state":"read","native_candidate_count":facts["candidate_count"],"value_state":state,
+    observation = _value_observation(facts)
+    result = {"state":"read","native_candidate_count":facts["candidate_count"], **observation,
+              "read_paths":paths,
               "sources":facts["sources"],"focus_proof":facts["focus_proof"],"pointer":facts["pointer"],
               "send_button_count":facts["send_button_count"],"send_enabled":facts["send_enabled"],
               "containers":containers}
-    print("KAKAO_COMPOSER_DIAGNOSTIC", state, "sources",
+    print("KAKAO_COMPOSER_DIAGNOSTIC", observation["value_state"], "paths", paths,
+          "hint", observation["draft_hint"], "sources",
           {item["source"]: item["status"] for item in facts["sources"]},
           "containers", {node["role"]: {"state": node["state"],
               "sources": {item["source"]: item["status"] for item in node["sources"]}} for node in containers}, flush=True)

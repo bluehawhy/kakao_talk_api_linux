@@ -1841,6 +1841,9 @@ struct ComposerScan {
     HWND found=nullptr;
     RECT rect{};
     bool ambiguous=false;
+    // Only an independently verified exact UIA Edit may request a read-only
+    // match when Wine reports another surface under the pointer.
+    const RECT *diagnostic_rect=nullptr;
 };
 
 static BOOL CALLBACK find_native_composer(HWND handle, LPARAM cookie) {
@@ -1864,9 +1867,13 @@ static BOOL CALLBACK find_native_composer(HWND handle, LPARAM cookie) {
     const LONG rw=r.right-r.left,rh=r.bottom-r.top,y=r.top-c.bounds.top;
     if(r.left<c.bounds.left || r.right>c.bounds.right || y<h*60/100 ||
        r.bottom>c.bounds.bottom || rw<w/3 || rh<17 || y+rh/2<h*72/100) return TRUE;
-    const POINT point{r.left+rw/2,r.top+rh/2};
-    const HWND hit=WindowFromPoint(point);
-    if(hit!=handle && (!hit || !IsChild(handle,hit))) return TRUE;
+    if(scan.diagnostic_rect) {
+        if(!style || !EqualRect(&r,scan.diagnostic_rect) || !c.guard()) return TRUE;
+    } else {
+        const POINT point{r.left+rw/2,r.top+rh/2};
+        const HWND hit=WindowFromPoint(point);
+        if(hit!=handle && (!hit || !IsChild(handle,hit))) return TRUE;
+    }
     if(scan.found) { scan.ambiguous=true; return FALSE; }
     scan.found=handle; scan.rect=r;
     return TRUE;
@@ -2604,7 +2611,11 @@ struct MsaaHistoryCandidate {
     RECT rect{};
     bool edit=false;
 };
-struct MsaaHistoryIndex {
+struct MsaaTextIndex {
+    // The history instance only accepts read-only edits. A separate one-shot
+    // index may look up a writable Edit at one exact diagnostic rectangle.
+    const RECT *const draft_rect;
+    explicit MsaaTextIndex(const RECT *draft=nullptr):draft_rect(draft) {}
     bool scanned=false,complete=false;
     int budget=128;
     HRESULT status=E_NOTIMPL;
@@ -2629,7 +2640,8 @@ struct MsaaHistoryIndex {
                 // geometry cannot authorize a transfer from the provider.
                 safe=acc->get_accState(child,&state)==S_OK && V_VT(&state)==VT_I4 &&
                     !(V_I4(&state)&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_UNAVAILABLE)) &&
-                    (!edit || (V_I4(&state)&STATE_SYSTEM_READONLY)) &&
+                    (draft_rect ? (edit && EqualRect(&rect,draft_rect) && !(V_I4(&state)&STATE_SYSTEM_READONLY))
+                                : (!edit || (V_I4(&state)&STATE_SYSTEM_READONLY))) &&
                     WindowFromAccessibleObject(acc,&window)==S_OK && room_owns_hwnd(c,window) &&
                     c.guard();
             }
@@ -2693,7 +2705,7 @@ struct MsaaHistoryIndex {
                 WindowFromAccessibleObject(root.get(),&hwnd)==S_OK && room_owns_hwnd(c,hwnd) &&
                 scan(c,root.get(),CHILDID_SELF,0);
         }
-        const bool need_name=std::strcmp(name.status,"read") && std::strcmp(name.status,"empty");
+        const bool need_name=!draft_rect && std::strcmp(name.status,"read") && std::strcmp(name.status,"empty");
         const bool need_value=std::strcmp(value.status,"read") && std::strcmp(value.status,"empty");
         if(!need_name && !need_value) return;
         if(!complete) {
@@ -2732,6 +2744,7 @@ struct MsaaHistoryIndex {
         }
     }
 };
+using MsaaHistoryIndex = MsaaTextIndex;
 struct ProviderRead {
     RoomBubbleRead read;
     bool edit;
@@ -6537,7 +6550,62 @@ struct ReviewedComposer {
     Ptr<IUIAutomationElement> button;
     RECT button_rect{};
     int button_count=0,enabled=-1;
+    const char *msaa_path="no_focus";
+    const char *win32_path="no_handle";
     explicit ReviewedComposer(const Client &c):editor(c) {}
+
+    // Called by the explicit composer diagnostic only. Never reuse a
+    // display-only handle or MSAA value for an input or send decision.
+    bool read_msaa_root() {
+        if(!editor.observation_guard()) return false;
+        MsaaTextIndex index(&editor.rect);
+        BubbleProvider unused,value;
+        index.read(editor.c,editor.rect,true,unused,value);
+        if(!editor.observation_guard()) return false;
+        msaa_path=!index.complete?"incomplete":index.candidates.empty()?"no_match":
+                  index.candidates.size()>1?"ambiguous":"root";
+        if(!strcmp(value.status,"unsafe")) return true;
+        sources[7]=std::move(value);
+        return true;
+    }
+
+    bool read_win32(bool diagnostic) {
+        HWND handle=editor.native_edit;
+        if(handle) win32_path="native";
+        if(diagnostic && editor.uia_edit) {
+            if(!editor.observation_guard()) return false;
+            ComposerScan scan{editor.c};
+            scan.diagnostic_rect=&editor.rect;
+            EnumChildWindows(editor.c.hwnd,find_native_composer,reinterpret_cast<LPARAM>(&scan));
+            if(scan.ambiguous) { win32_path="ambiguous"; return true; }
+            if(handle && handle!=scan.found) return false;
+            if(!handle && scan.found) win32_path="exact_rect";
+            handle=scan.found;
+        }
+        if(!handle) return true;
+        const auto valid=[&] {
+            RECT now{};
+            return editor.observation_guard() && room_owns_hwnd(editor.c,handle) &&
+                   native_composer_control_safe(handle) && GetWindowRect(handle,&now) &&
+                   EqualRect(&now,&editor.rect);
+        };
+        if(diagnostic && !valid()) return false;
+        wchar_t buffer[2049]{};
+        DWORD_PTR length=0,copied=0;
+        const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+        if(SendMessageTimeoutW(handle,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+           length<ARRAYSIZE(buffer) &&
+           SendMessageTimeoutW(handle,WM_GETTEXT,ARRAYSIZE(buffer),reinterpret_cast<LPARAM>(buffer),flags,150,&copied) &&
+           copied==length && copied==wcslen(buffer))
+            provider_name_bstr(sources[8],S_OK,SysAllocStringLen(buffer,UINT(copied)));
+        SecureZeroMemory(buffer,sizeof(buffer));
+        return !diagnostic || valid();
+    }
+    template<class T> static Ptr<T> composer_pattern(IUIAutomationElement *element,
+                                                  PATTERNID id,const IID &iid,bool diagnostic) {
+        return diagnostic ? reviewed_pattern<T>(element,id,iid) : pattern<T>(element,id,iid);
+    }
+
     void property(BubbleProvider &p,IUIAutomationElement *e,PROPERTYID prop) {
         VARIANT v; VariantInit(&v);
         const HRESULT hr=e->GetCurrentPropertyValueEx(prop,TRUE,&v);
@@ -6552,13 +6620,20 @@ struct ReviewedComposer {
         const Client &c=editor.c;
         auto *e=editor.uia_edit.get();
         if(e) {
+            auto legacy=composer_pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern,read_only);
+            DWORD state=0;
+            const bool legacy_state=legacy && legacy->get_CurrentState(&state)==S_OK;
+            if(read_only && legacy_state && (state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_READONLY|
+                    STATE_SYSTEM_UNAVAILABLE|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN))) return false;
             BSTR raw=nullptr;
             auto hr=e->get_CurrentName(&raw); provider_name_bstr(sources[0],hr,raw);
             property(sources[1],e,UIA_NamePropertyId);
             property(sources[2],e,UIA_ValueValuePropertyId);
-            auto value=pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+            auto value=composer_pattern<IUIAutomationValuePattern>(e,UIA_ValuePatternId,IID_IUIAutomationValuePattern,read_only);
+            BOOL readonly=FALSE;
+            if(read_only && value && value->get_CurrentIsReadOnly(&readonly)==S_OK && readonly) return false;
             if(value) { raw=nullptr; hr=value->get_CurrentValue(&raw); provider_name_bstr(sources[3],hr,raw); }
-            auto tp=pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern);
+            auto tp=composer_pattern<IUIAutomationTextPattern>(e,UIA_TextPatternId,IID_IUIAutomationTextPattern,read_only);
             IUIAutomationTextRange *range_raw=nullptr;
             if(tp && tp->get_DocumentRange(&range_raw)==S_OK && range_raw) {
                 Ptr<IUIAutomationTextRange> range(range_raw);
@@ -6574,27 +6649,17 @@ struct ReviewedComposer {
                     }
                 }
             }
-            auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
-            DWORD state=0;
-            if(legacy && legacy->get_CurrentState(&state)==S_OK && !(state&STATE_SYSTEM_PROTECTED)) {
+            if(legacy_state && !(state&STATE_SYSTEM_PROTECTED)) {
                 raw=nullptr; hr=legacy->get_CurrentName(&raw); provider_name_bstr(sources[5],hr,raw);
                 raw=nullptr; hr=legacy->get_CurrentValue(&raw); provider_name_bstr(sources[6],hr,raw);
             }
             raw=nullptr;
-            if(focused_by_msaa(c,editor.focus,editor.rect,&raw)) provider_name_bstr(sources[7],S_OK,raw);
+            if(editor.focus) msaa_path="focus";
+            if(editor.focus && focused_by_msaa(c,editor.focus,editor.rect,&raw)) provider_name_bstr(sources[7],S_OK,raw);
             else SysFreeString(raw);
         }
-        if(editor.native_edit) {
-            wchar_t buffer[2049]{};
-            DWORD_PTR length=0,copied=0;
-            const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
-            if(SendMessageTimeoutW(editor.native_edit,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
-               length<ARRAYSIZE(buffer) &&
-               SendMessageTimeoutW(editor.native_edit,WM_GETTEXT,ARRAYSIZE(buffer),reinterpret_cast<LPARAM>(buffer),flags,150,&copied) &&
-               copied==length && copied==wcslen(buffer))
-                provider_name_bstr(sources[8],S_OK,SysAllocStringLen(buffer,UINT(copied)));
-            SecureZeroMemory(buffer,sizeof(buffer));
-        }
+        if(!read_win32(read_only)) return false;
+        if(read_only && e && !strcmp(value_state(L""),"unavailable") && !read_msaa_root()) return false;
         auto tree=all_controls(c);
         const int n=count(tree.get());
         if(n<0) return false;
@@ -6627,8 +6692,15 @@ struct ReviewedComposer {
            login_password_kind(read_child.get())==0 && !positive_secure_edit(c,read_child.get(),read_child_rect) &&
            editor.observation_guard()) {
             RECT fresh{};
-            if(read_child->get_CurrentBoundingRectangle(&fresh)==S_OK && EqualRect(&fresh,&read_child_rect))
+            if(read_child->get_CurrentBoundingRectangle(&fresh)==S_OK && EqualRect(&fresh,&read_child_rect) &&
+               explicit_bool(read_child.get(),UIA_IsOffscreenPropertyId)!=1) {
                 provider_name_property(sources[9],read_child.get());
+                if(!strcmp(sources[9].status,"unavailable")) {
+                    BSTR label=nullptr;
+                    const auto hr=read_child->get_CurrentName(&label);
+                    provider_name_bstr(sources[9],hr,label);
+                }
+            }
         }
         if(children!=1) sources[9]=BubbleProvider{};
         if(button_count!=1) {button.reset(); enabled=-1;}
@@ -6766,7 +6838,8 @@ static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded)
         printf("%s{\"source\":\"%s\",\"status\":\"%s\",\"length\":%d,\"text\":",i?",":"",review_source_names[i],status,p.length);
         write_bubble_string(p.data); putchar('}');
     }
-    printf("],\"send_button_count\":%d,\"send_enabled\":%s,\"containers\":[",review.button_count,
+    printf("],\"read_paths\":{\"msaa\":\"%s\",\"win32\":\"%s\"}",review.msaa_path,review.win32_path);
+    printf(",\"send_button_count\":%d,\"send_enabled\":%s,\"containers\":[",review.button_count,
            review.enabled==1?"true":review.enabled==0?"false":"null");
     write_composer_container(pane);putchar(',');write_composer_container(group);printf("]}\n");
     return review.editor.observation_guard()?0:92;
