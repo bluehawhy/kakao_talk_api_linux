@@ -50,6 +50,8 @@ from app.handler.web_self_room import WebSelfRoom
 from app.handler.web_chat_send import WebChatSend
 from app.handler.web_steps import ChatSteps, LoginProbe, LoginSteps
 from app.handler.current_chat import CurrentChat
+from app.handler.draft_qa import DraftQa, AttemptStore, LiveBackend
+from app.handler.chat_actions import validate_room_name
 from app.handler.tab_jobs import TabJobs
 from app.uia import tab_retry
 from app.handler.strict_direct_send import StrictDirectSend
@@ -2026,6 +2028,49 @@ def send_web_named_chat(body: WebChatSendRequest, authorization: str | None = He
 
 _chat_steps = ChatSteps(_web_chat_send)
 _current_chat = CurrentChat(_web_chat_send)
+# Separate from the ordinary draft/send request journal. A restart never
+# replays an uncertain test mutation; no room names or draft text persisted.
+_draft_qa = DraftQa(AttemptStore(Path("/data/wine/.kakao-draft-qa.sqlite3")))
+
+
+class DraftQaRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    room: StrictStr = Field(min_length=1, max_length=120)
+    number: StrictInt = Field(ge=1, le=100)
+    request_id: UUID4
+    confirmed: StrictBool
+
+
+@app.post("/v1/desktop/chat-send/draft-qa")
+def run_draft_qa(body: DraftQaRequest, authorization: str | None = Header(default=None), deferred: bool = False):
+    """One numeric draft test on the exact already-open foreground; never send."""
+    authorize_viewer_session(authorization)
+    if body.confirmed is not True or not deferred:
+        return JSONResponse({"detail":{"code":"qa_confirmation_and_deferred_required"}},status_code=422,headers=NO_STORE)
+    try:
+        validate_room_name(body.room)
+    except (NamedChatError,ValueError):
+        return JSONResponse({"detail":{"code":"qa_invalid_room"}},status_code=422,headers=NO_STORE)
+    def work(job_guard):
+        # Authorization and the bounded job lease are rechecked by every
+        # native guard, including before/after typing and targeted cleanup.
+        def authorize():
+            job_guard()
+            authorize_viewer_session(authorization)
+            job_guard()
+        def active():
+            return _window_switch.active_target(authorization,authorize,
+                verified_open=_current_chat.verified_open_focus(),
+                invalidate=_uia_diagnostics.invalidate_all)
+        backend = LiveBackend(_current_chat,active,_window_switch.recheck_read_only_room,
+                              authorize,_uia_diagnostics.invalidate_all)
+        authorize()
+        result=_draft_qa.cycle(backend,body.room,body.number,str(body.request_id))
+        print("KAKAO_DRAFT_QA",result["state"],result.get("reason","none"),
+              "uia",result["uia_after"],"ocr",result["ocr"],"cleanup",result["cleanup_verified"],flush=True)
+        return JSONResponse(result,headers=NO_STORE)
+    return _defer_tab(authorization,True,work)
+
 _open_review = OpenReview(_current_chat)
 _strict_direct = StrictDirectSend(_current_chat)
 

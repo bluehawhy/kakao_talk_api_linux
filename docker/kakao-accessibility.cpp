@@ -20,6 +20,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <memory>
+#include <string>
 #include <initializer_list>
 #include <utility>
 #include <vector>
@@ -6729,6 +6730,160 @@ struct ReviewedComposer {
     }
 };
 
+// Numeric draft QA has no send capability, arbitrary text, selection or
+// clipboard fallback. A targeted writer must positively read the same value
+// and possess a stable identity before the first key. Missing Value is not
+// evidence of empty, nor may pixels authorize deletion.
+struct DraftQaWriter {
+    HWND native=nullptr;
+    Ptr<IUIAutomationValuePattern> uia;
+    std::wstring anchor;
+    String value;
+
+    bool locate(DirectRoomEdit &editor) {
+        if(!editor.guard()) return false;
+        if(editor.native_edit) {
+            const HWND handle=editor.native_edit;
+            wchar_t buf[2049]{};
+            DWORD_PTR length=0,copied=0;
+            const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+            if(SendMessageTimeoutW(handle,WM_GETTEXTLENGTH,0,0,flags,150,&length) &&
+               length<ARRAYSIZE(buf) &&
+               SendMessageTimeoutW(handle,WM_GETTEXT,ARRAYSIZE(buf),reinterpret_cast<LPARAM>(buf),flags,150,&copied) &&
+               length==copied && copied==wcslen(buf)) {
+                value.reset(SysAllocStringLen(buf,UINT(copied)));
+                native=handle;
+                anchor=L"n:"+std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(handle)));
+            }
+            SecureZeroMemory(buf,sizeof(buf));
+            // Do not switch writers if a concrete native Edit disagrees.
+            return value && editor.guard();
+        }
+        if(!editor.uia_edit) return false;
+        uia=pattern<IUIAutomationValuePattern>(editor.uia_edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+        BOOL read_only=TRUE;
+        BSTR raw=nullptr;
+        if(!uia || uia->get_CurrentIsReadOnly(&read_only)!=S_OK || read_only ||
+           uia->get_CurrentValue(&raw)!=S_OK || !raw) {
+            SysFreeString(raw); return false;
+        }
+        value.reset(raw);
+        SAFEARRAY *id=nullptr;
+        if(editor.uia_edit->GetRuntimeId(&id)!=S_OK || !id) {
+            if(id) SafeArrayDestroy(id);
+            return false;
+        }
+        LONG lo=0,hi=-1;
+        VARTYPE type=VT_EMPTY;
+        const bool valid=SafeArrayGetDim(id)==1 && SafeArrayGetVartype(id,&type)==S_OK && type==VT_I4 &&
+            SafeArrayGetLBound(id,1,&lo)==S_OK && SafeArrayGetUBound(id,1,&hi)==S_OK &&
+            lo>=0 && hi>=lo && hi-lo<32;
+        bool read=valid;
+        if(valid) {
+            anchor=L"u:";
+            for(LONG i=lo;i<=hi;++i) {
+                LONG part=0;
+                if(SafeArrayGetElement(id,&i,&part)!=S_OK) {read=false;break;}
+                if(i!=lo) anchor+=L",";
+                anchor+=std::to_wstring(part);
+            }
+        }
+        SafeArrayDestroy(id);
+        return read && !anchor.empty() && editor.guard();
+    }
+
+    bool clear(DirectRoomEdit &editor, const wchar_t *expected) {
+        DraftQaWriter fresh;
+        if(!fresh.locate(editor) || fresh.anchor!=anchor || !same(fresh.value.get(),expected) ||
+           !editor.guard() || !physical_modifiers_idle()) return false;
+        // Only these concrete, independently rebound targeted setters are
+        // permitted. Never emit Backspace, Ctrl+A, Return or a button action.
+        if(fresh.native) {
+            DWORD_PTR result=0;
+            const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+            return editor.guard() &&
+                SendMessageTimeoutW(fresh.native,WM_SETTEXT,0,reinterpret_cast<LPARAM>(L""),flags,300,&result) &&
+                result && editor.guard();
+        }
+        String empty(SysAllocString(L""));
+        return empty && fresh.uia && editor.guard() && fresh.uia->SetValue(empty.get())==S_OK && editor.guard();
+    }
+};
+
+static bool draft_qa_number(const wchar_t *value) {
+    if(!value || !*value) return false;
+    const size_t n=wcslen(value);
+    if(n<1 || n>3 || value[0]==L'0' || wcsspn(value,L"0123456789")!=n) return false;
+    const long number=wcstol(value,nullptr,10);
+    return number>=1 && number<=100;
+}
+
+static const char *draft_qa_uia_state(const ReviewedComposer &review,const wchar_t *expected) {
+    BSTR prior=nullptr;
+    for(int i:{2,3,4}) {
+        const auto &p=review.sources[i];
+        if(!strcmp(p.status,"rejected") || !strcmp(p.status,"conflict")) return "conflict";
+        if(!p.data) continue;
+        if(prior && !identical_name_bstr(prior,p.data.get())) return "conflict";
+        prior=p.data.get();
+    }
+    return !prior?"unavailable":!SysStringLen(prior)?"empty":same(prior,expected)?"exact":"different";
+}
+
+static int draft_qa_operation(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
+    DirectTextPipe payload;
+    if(!payload.read(512)) return 90;
+    wchar_t *sep=wcschr(payload.text,L'|');
+    const bool probe=!wcscmp(mode,L"draft_qa_probe");
+    if(probe!=(sep==nullptr)) return 90;
+    if(sep) { *sep++=0; if(!*sep || wcslen(sep)>400) return 90; }
+    if(!draft_qa_number(payload.text) || !c.expected_xid || !c.guard()) return 90;
+    ReviewedComposer review(c);
+    if(!review.collect(encoded) || !review.editor.guard()) return 92;
+    const char *state=review.value_state(payload.text);
+    DraftQaWriter writer;
+    const bool have=writer.locate(review.editor);
+    const bool agrees=have && (( !strcmp(state,"empty") && same(writer.value.get(),L"")) ||
+                               ( !strcmp(state,"exact") && same(writer.value.get(),payload.text)));
+    if(probe) {
+        // Private server receipt: only an opaque internal writer anchor and
+        // state labels. Even unexpected draft content is never emitted.
+        printf("{\"value_state\":\"%s\",\"uia_state\":\"%s\",\"send_button_count\":%d,\"send_enabled\":%s,\"writer\":",
+               state,draft_qa_uia_state(review,payload.text),review.button_count,review.enabled==1?"true":review.enabled==0?"false":"null");
+        if(agrees) {
+            putchar('"');
+            for(wchar_t ch:writer.anchor) putchar(static_cast<char>(ch));
+            putchar('"');
+        } else printf("null");
+        printf("}\n");
+        return review.editor.guard()?0:92;
+    }
+    if(!agrees || writer.anchor!=sep || !review.editor.guard() || review.button_count!=1) return 95;
+    if(!wcscmp(mode,L"draft_qa_redraw")) {
+        // A targeted paint request only; it cannot change focus or draft.
+        return RedrawWindow(c.hwnd,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_ALLCHILDREN) && review.editor.guard()?0:98;
+    }
+    if(!wcscmp(mode,L"draft_qa_type")) {
+        if(strcmp(state,"empty") || review.enabled!=0 || !physical_modifiers_idle()) return 95;
+        // Re-read exact writer and native focus immediately before attempting keys.
+        DraftQaWriter fresh;
+        if(!fresh.locate(review.editor) || fresh.anchor!=writer.anchor ||
+           !same(fresh.value.get(),L"") || !review.editor.guard()) return 95;
+        const int rc=direct_unicode_keys(payload.text,false,[&]{return review.editor.guard();});
+        if(!rc) puts("qa_keys_attempted");
+        return rc;
+    }
+    if(!wcscmp(mode,L"draft_qa_clear")) {
+        if(strcmp(state,"exact") || review.enabled!=1) return 95;
+        // The only deletion target is an independently verified exact test
+        // number in the very same concrete Edit, not an inferred OCR value.
+        if(!writer.clear(review.editor,payload.text)) return 98;
+        puts("qa_clear_attempted");
+        return 0;
+    }
+    return 90;
+}
+
 // Read only the unique footer Pane/Group overlapping the exact composer.
 // Wine may not implement TreeWalker; these are independently bound root
 // descendants and geometry candidates, not assumed parent links or actions.
@@ -7275,6 +7430,9 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send") ||
        !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send"))
         return self_review_operation(c,mode,expected_text);
+    if(!wcscmp(mode,L"draft_qa_probe") || !wcscmp(mode,L"draft_qa_type") ||
+       !wcscmp(mode,L"draft_qa_clear") || !wcscmp(mode,L"draft_qa_redraw"))
+        return draft_qa_operation(c,mode,expected_text);
     if(!wcscmp(mode,L"inspect_room_composer_sources")) return inspect_room_composer_sources(c,expected_text);
     if(!wcscmp(mode,L"direct_room_keys")) return direct_room_keys(c,expected_text);
     if(!wcscmp(mode,L"read_room_draft")) return read_room_draft(c,expected_text);
@@ -7544,7 +7702,9 @@ int wmain(int argc,wchar_t **argv) {
     const bool room_names_mode=room_bubbles_mode || !wcscmp(mode,L"inspect_room_names");
     const bool self_review_mode=!wcscmp(mode,L"inspect_self_review_composer") || !wcscmp(mode,L"self_review_keys") || !wcscmp(mode,L"self_review_send") ||
        !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send");
-    const bool direct_room_mode=self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
+    const bool draft_qa_mode=!wcscmp(mode,L"draft_qa_probe") || !wcscmp(mode,L"draft_qa_type") ||
+        !wcscmp(mode,L"draft_qa_clear") || !wcscmp(mode,L"draft_qa_redraw");
+    const bool direct_room_mode=draft_qa_mode || self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
