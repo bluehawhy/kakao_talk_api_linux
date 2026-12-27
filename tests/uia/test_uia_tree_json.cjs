@@ -352,6 +352,12 @@ test("explicit composer diagnosis exposes provider text only in an active room, 
   f.scope("room","change",active);assert.equal(f.el("composer").disabled,false);
   await f.el("composer").fire("click");assert.deepEqual(f.requests,["/v1/desktop/chat-send/accessibility/composer"]);
   assert.deepEqual(JSON.parse(f.el("json").value),report);
+  report.provider_calls={value_hr:0,document_hr:-2147024809,text_path:"none"};
+  await f.el("composer").fire("click");
+  assert.deepEqual(JSON.parse(f.el("json").value).provider_calls,report.provider_calls);
+  report.provider_calls.text_path="untrusted";
+  await f.el("composer").fire("click");
+  assert.match(f.el("status").textContent,/composer_diagnostic_invalid/);
   f.session("");assert.equal(f.el("json").value,"");assert.equal(f.el("composer").disabled,true);
 });
 

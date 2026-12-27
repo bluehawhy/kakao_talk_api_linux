@@ -138,6 +138,31 @@ test("open receipt distinguishes actual resized dimensions from fresh bubble pai
 });
 
 
+test("composer OCR only reports a visual match and never sends or replays",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const text="일반 메시지??",room="합성방";
+  const preview=stage=>({state:"preview",stage,target:"current",room_name:room,test_text:text,ticket:stage+"-proof",png:"aGVsbG8=",history_state:"complete"});
+  let drafts=0;
+  const f=fixture(s.slice(a),b=>{
+    if(b.action==="draft"&&drafts++===0)return preview("draft");
+    if(b.action==="draft")return {state:"draft_attempted",input_dispatch:"keys_attempted",value_verification:"unavailable",composer_ocr:"match",send_dispatched:false};
+    throw new Error("unexpected action");
+  });
+  f.get("web-chat-send-text").value=text;
+  await f.get("web-chat-send-draft").fire("click");
+  assert.equal(f.requests.length,1);
+  assert.equal(f.get("current-caret-dialog").open,true);
+  assert.equal(f.get("current-caret-confirm").disabled,true);
+  f.get("current-caret-image").fire("load");
+  f.get("current-caret-agree").checked=true;
+  f.get("current-caret-agree").fire("change");
+  await f.get("current-caret-confirm").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/작성란 OCR이 입력 문구와 일치.*UIA 원문은 확인되지/);
+  await f.get("current-caret-confirm").fire("click");
+  assert.deepEqual(f.requests.map(x=>x.body.action),["draft","draft"]);
+});
+
 test("ordinary draft offers a one-use current-room review when Value is absent",async()=>{
   const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
   const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
