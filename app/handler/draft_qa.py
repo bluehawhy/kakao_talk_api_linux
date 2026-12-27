@@ -179,7 +179,8 @@ class LiveBackend:
         # coordinates. Never project a clipped Edit into a write target.
         from app.desktop.window_maximize import Window, fit_review_window
         f = target.focus
-        fitted = fit_review_window(self.authorize, Window(f.window, f.pid, f.process_start, f.title), target.rect)
+        fitted = fit_review_window(self.authorize, Window(f.window, f.pid, f.process_start, f.title),
+                                   target.rect, native_rect=target.native.rect)
         if fitted != target.rect:
             fresh = self.active_target()
             if (fresh is None or fresh.scope != "room" or not fresh.native.foreground or

@@ -21,6 +21,25 @@ class MaximizeTests(unittest.TestCase):
         self.state=self.enterContext(patch.object(wm,"_maximized",side_effect=[False,True]))
         self.authorize=Mock()
 
+    def test_visible_x11_but_clipped_full_width_wine_room_restores_once(self):
+        area=(0,0,1280,800)
+        full=wm.Geometry(area,area,(1280,800),(0,0))
+        normal=wm.Geometry(area,(213,100,1066,700),(853,600),(213,100))
+        change={"state":"changed","mode":"normal","geometry":{"after":[853,600]}}
+        with patch.object(wm,"_safe_geometry",side_effect=[full,normal]), \
+             patch.object(wm,"display_mode",return_value=change) as mode:
+            got=wm.fit_review_window(self.authorize,self.target,area,native_rect=(0,0,1288,834))
+        self.assertEqual(got,(213,100,853,600))
+        mode.assert_called_once_with(self.authorize,"restore",expected=self.target,expected_geometry=full)
+
+    def test_visible_matching_full_or_decorated_normal_room_does_not_resize(self):
+        area=(0,0,1280,800)
+        for rect,native in [(area,area),((213,100,853,600),(213,100,861,634))]:
+            geom=wm.Geometry(area,(0,0,*rect[2:]),rect[2:],rect[:2])
+            with patch.object(wm,"_safe_geometry",return_value=geom),patch.object(wm,"display_mode") as mode:
+                self.assertEqual(wm.fit_review_window(self.authorize,self.target,rect,native_rect=native),rect)
+                mode.assert_not_called()
+
     def test_alternate_mode_requires_verified_size_change(self):
         # 목적/방법: 최대화·복원 응답만으로 성공 처리하지 않고 실제 크기 변화와
         # 같은 exact target을 요구한다. 부분 최대화 상태에서는 실행하지 않는다.

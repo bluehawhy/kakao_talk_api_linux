@@ -331,7 +331,7 @@ class ReviewedSelfCaret:
         focus=target.focus
         if prepare_draft and self.target=="current":
             expected=Window(focus.window,focus.pid,focus.process_start,focus.title)
-            rect=fit_review_window(authorize,expected,target.rect)
+            rect=fit_review_window(authorize,expected,target.rect,native_rect=target.native.rect)
             if rect!=target.rect:
                 # Discard all pre-restore coordinates and rebind the same native room.
                 fresh=self._target(authorize)

@@ -531,8 +531,8 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
         return result("blocked",after,reason)
 
 
-def fit_review_window(approve, expected, rect):
-    """Restore only a displaced full-size client before the first draft preview."""
+def fit_review_window(approve, expected, rect, *, native_rect=None):
+    """Restore a full-size room when its X11 or Wine frame is clipped."""
     def measure():
         approve()
         if foreground_kakao() != expected:
@@ -546,9 +546,19 @@ def fit_review_window(approve, expected, rect):
         before = measure()
         if before.client_origin + before.client_size != rect:
             raise NamedChatError("self_review_changed")
+        full = _physically_full(before)
+        # A visible 1280x800 X11 client may wrap a 1288x834 Wine frame.
+        # In that case strict projection drops the entire full-width Edit.
+        # Only use the native frame from the same pre-bound room. A normal
+        # window's decoration alone never triggers a resize.
         if before.client_visible():
-            return rect
-        if not _physically_full(before):
+            if not full or native_rect is None:
+                return rect
+            x, y, width, height = rect
+            nx, ny, nw, nh = native_rect
+            if x <= nx and y <= ny and nx + nw <= x + width and ny + nh <= y + height:
+                return rect
+        if not full:
             raise NamedChatError("self_review_out_of_bounds")
 
         # Reuse the guarded Wine/Openbox restore. Never clip the room image:
