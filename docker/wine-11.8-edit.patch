@@ -11,7 +11,7 @@
      { &VisualEffects_Property_GUID,                      UIA_VisualEffectsPropertyId,
        PROP_TYPE_ELEM_PROP,                               UIAutomationType_Int, },
      { &Selection2_FirstSelectedItem_Property_GUID,       UIA_Selection2FirstSelectedItemPropertyId, },
-@@ -318,10 +320,18 @@
+@@ -318,10 +320,30 @@
  #define PROP_ID_MIN 30000
  #define PROP_ID_MAX (PROP_ID_MIN + ARRAY_SIZE(default_uia_properties))
 
@@ -22,25 +22,39 @@
 +    &edit_document_guid, 51001, PROP_TYPE_PATTERN_PROP, UIAutomationType_String, UIA_TextPatternId
 +};
 +
++static const GUID edit_value_probe_guid = {0x6208eb04,0x49c2,0x44d0,{0xab,0x67,0xf1,0x87,0x71,0x79,0x68,0x3b}};
++static const struct uia_prop_info edit_value_probe = {
++    &edit_value_probe_guid, 51002, PROP_TYPE_PATTERN_PROP, UIAutomationType_Int, UIA_ValuePatternId
++};
++
++static const GUID edit_text_probe_guid = {0x6208eb04,0x49c2,0x44d0,{0xab,0x67,0xf1,0x87,0x71,0x79,0x68,0x3c}};
++static const struct uia_prop_info edit_text_probe = {
++    &edit_text_probe_guid, 51003, PROP_TYPE_PATTERN_PROP, UIAutomationType_Int, UIA_TextPatternId
++};
++
  static const struct uia_prop_info *uia_prop_info_from_guid(const GUID *guid)
  {
      struct uia_prop_info *prop;
 
++    if (IsEqualGUID(guid, &edit_value_probe_guid)) return &edit_value_probe;
++    if (IsEqualGUID(guid, &edit_text_probe_guid)) return &edit_text_probe;
 +    if (IsEqualGUID(guid, &edit_document_guid)) return &edit_document;
      if ((prop = bsearch(guid, default_uia_properties, ARRAY_SIZE(default_uia_properties), sizeof(*prop),
              uia_property_guid_compare)))
          return prop;
-@@ -331,6 +341,7 @@
+@@ -331,6 +353,9 @@
 
  const struct uia_prop_info *uia_prop_info_from_id(PROPERTYID prop_id)
  {
++    if (prop_id == edit_value_probe.prop_id) return &edit_value_probe;
++    if (prop_id == edit_text_probe.prop_id) return &edit_text_probe;
 +    if (prop_id == edit_document.prop_id) return &edit_document;
      if ((prop_id < PROP_ID_MIN) || (prop_id >= PROP_ID_MAX))
          return NULL;
 
 --- a/dlls/uiautomationcore/uia_client.c
 +++ b/dlls/uiautomationcore/uia_client.c
-@@ -1671,6 +1671,45 @@
+@@ -1671,6 +1671,58 @@
      return S_OK;
  }
 
@@ -75,7 +89,20 @@
 +        ITextRangeProvider_GetEnclosingElement(range, &owner) == S_OK && owner &&
 +        IRawElementProviderSimple_QueryInterface(provider, &IID_IUnknown, (void **)&a) == S_OK && a &&
 +        IRawElementProviderSimple_QueryInterface(owner, &IID_IUnknown, (void **)&b) == S_OK && a == b)
++    {
++        int delta = 1;
 +        hr = ITextRangeProvider_GetText(range, 2049, value);
++        /* A NULL BSTR alone proves nothing. An owned full document with
++         * identical endpoints positively establishes zero characters. */
++        if (hr == S_OK && (!*value || !SysStringLen(*value)))
++        {
++            if (ITextRangeProvider_CompareEndpoints(range, TextPatternRangeEndpoint_Start,
++                    range, TextPatternRangeEndpoint_End, &delta) != S_OK || delta != 0)
++                hr = E_FAIL;
++            else if (!*value && !(*value = SysAllocStringLen(NULL, 0)))
++                hr = E_OUTOFMEMORY;
++        }
++    }
 +    if (b) IUnknown_Release(b);
 +    if (a) IUnknown_Release(a);
 +    if (owner) IRawElementProviderSimple_Release(owner);
@@ -86,21 +113,48 @@
  static HRESULT uia_provider_get_pattern_prop_val(struct uia_provider *prov,
          const struct uia_prop_info *prop_info, VARIANT *ret_val)
  {
-@@ -1693,6 +1732,25 @@
+@@ -1678,8 +1730,19 @@
+     IUnknown *unk, *pattern_prov;
+     HRESULT hr;
+
++    BOOL probe = prop_info->prop_id == 51002 || prop_info->prop_id == 51003;
++
++    /* The two diagnostic properties return stage codes only, never text.
++     * An outer S_OK can otherwise hide a missing pattern or failed QI. */
++    if (probe)
++    {
++        V_VT(ret_val) = VT_I4;
++        V_I4(ret_val) = 1;
++        if (!readable_edit(prov->elprov)) return S_OK;
++    }
+     unk = pattern_prov = NULL;
+     hr = IRawElementProviderSimple_GetPatternProvider(prov->elprov, prop_info->pattern_id, &unk);
++    if (probe) V_I4(ret_val) = FAILED(hr) ? 2 : !unk ? 3 : 4;
+     if (FAILED(hr) || !unk)
+         return S_OK;
+
+@@ -1693,6 +1756,32 @@
 
      switch (prop_info->prop_id)
      {
 +    case UIA_ValueValuePropertyId:
 +    case 51001: /* edit_document */
++    case 51002: /* edit_value_probe */
++    case 51003: /* edit_text_probe */
 +    {
 +        BSTR value = NULL;
 +
 +        if (!readable_edit(prov->elprov)) break;
-+        if (prop_info->prop_id == UIA_ValueValuePropertyId)
++        if (prop_info->prop_id == UIA_ValueValuePropertyId || prop_info->prop_id == 51002)
 +            hr = IValueProvider_get_Value((IValueProvider *)pattern_prov, &value);
 +        else
 +            hr = edit_document_text(prov->elprov, (ITextProvider *)pattern_prov, &value);
-+        if (hr == S_OK && value && SysStringLen(value) <= 2048 && readable_edit(prov->elprov))
++        if (probe)
++        {
++            V_I4(ret_val) = hr != S_OK ? 5 : !value ? 6 : SysStringLen(value) > 2048 ? 7 : 8;
++            SysFreeString(value);
++        }
++        else if (hr == S_OK && value && SysStringLen(value) <= 2048 && readable_edit(prov->elprov))
 +        {
 +            V_VT(ret_val) = VT_BSTR;
 +            V_BSTR(ret_val) = value;

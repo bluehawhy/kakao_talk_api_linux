@@ -114,6 +114,12 @@ def _value_observation(facts):
     return {"value_state": state, "value_sources": [s["source"] for s in read], "draft_hint": hint}
 
 
+# Private diagnostic stage codes in docker/wine-11.8-edit.patch. A second
+# observation can explain missing text, but must never supply a value.
+_PROBE_STAGES = ("not_observed", "guard_blocked", "pattern_failed", "no_pattern",
+                 "interface_failed", "read_failed", "null_bstr", "oversize", "returned")
+
+
 def _probe(target, authorize, recheck, data, rect):
     """Read a new exact geometry candidate. A rejected provider supplies no value."""
     recheck(target, authorize)
@@ -137,6 +143,11 @@ def _probe(target, authorize, recheck, data, rect):
         payload = json.loads(native)
         if not isinstance(payload, dict):
             raise ValueError
+        stages = payload.pop("probe_stages", [0, 0])
+        if (not isinstance(stages, list) or len(stages) != 2 or
+                any(type(code) is not int or not 0 <= code < len(_PROBE_STAGES) for code in stages)):
+            raise ValueError
+        probe_stages = dict(zip(("value", "document"), (_PROBE_STAGES[code] for code in stages)))
         calls = payload.pop("provider_calls", {})
         if (not isinstance(calls, dict) or (calls and (
                 set(calls) != {"value_hr", "document_hr", "text_path"} or
@@ -161,11 +172,11 @@ def _probe(target, authorize, recheck, data, rect):
     # candidates. This is a provider observation, not a write authorization.
     observation = _value_observation(facts)
     result = {"state":"read","native_candidate_count":facts["candidate_count"], **observation,
-              "read_paths":paths,"provider_calls":calls,
+              "read_paths":paths,"provider_calls":calls,"probe_stages":probe_stages,
               "sources":facts["sources"],"focus_proof":facts["focus_proof"],"pointer":facts["pointer"],
               "send_button_count":facts["send_button_count"],"send_enabled":facts["send_enabled"],
               "containers":containers}
-    print("KAKAO_COMPOSER_DIAGNOSTIC", observation["value_state"], "paths", paths, "calls", calls,
+    print("KAKAO_COMPOSER_DIAGNOSTIC", observation["value_state"], "paths", paths, "calls", calls, "stages", probe_stages,
           "hint", observation["draft_hint"], "sources",
           {item["source"]: item["status"] for item in facts["sources"]},
           "containers", {node["role"]: {"state": node["state"],

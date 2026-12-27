@@ -7010,6 +7010,17 @@ static void write_composer_container(const ComposerContainerRead &read) {
     printf("]}");
 }
 
+// Stage only. This optional second observation is never a draft or action proof.
+static int edit_probe_stage(IUIAutomationElement *element, PROPERTYID property) {
+    if(!element) return 0;
+    VARIANT v; VariantInit(&v);
+    int stage=0;
+    if(element->GetCurrentPropertyValueEx(property,TRUE,&v)==S_OK && V_VT(&v)==VT_I4 &&
+       V_I4(&v)>=1 && V_I4(&v)<=8) stage=V_I4(&v);
+    VariantClear(&v);
+    return stage;
+}
+
 // Called only by the explicitly authenticated UIA composer diagnosis; no
 // key, click, focus, clipboard, resize or send operation is possible here.
 static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded) {
@@ -7018,6 +7029,12 @@ static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded)
     const char *proof_names[]={"unavailable","uia","msaa","caret","win32"};
     const int proof=review.editor.focus_proof();
     const char *state=review.value_state(L""); // different = a nonempty value, not a failed comparison
+    int value_stage=0,document_stage=0;
+    if(!strcmp(state,"unavailable") && review.editor.observation_guard()) {
+        value_stage=edit_probe_stage(review.editor.uia_edit.get(),51002);
+        document_stage=edit_probe_stage(review.editor.uia_edit.get(),51003);
+        if(!review.editor.observation_guard()) return 92;
+    }
     const auto pane=inspect_composer_container(review,UIA_PaneControlTypeId);
     const auto group=inspect_composer_container(review,UIA_GroupControlTypeId);
     if(!review.editor.observation_guard()) return 92;
@@ -7033,7 +7050,8 @@ static int inspect_room_composer_sources(const Client &c,const wchar_t *encoded)
     printf(",\"send_button_count\":%d,\"send_enabled\":%s,\"containers\":[",review.button_count,
            review.enabled==1?"true":review.enabled==0?"false":"null");
     write_composer_container(pane);putchar(',');write_composer_container(group);
-    printf("],\"provider_calls\":{\"value_hr\":%ld,\"document_hr\":%ld,\"text_path\":\"%s\"}}\n",
+    printf("],\"probe_stages\":[%d,%d]",value_stage,document_stage);
+    printf(",\"provider_calls\":{\"value_hr\":%ld,\"document_hr\":%ld,\"text_path\":\"%s\"}}\n",
            static_cast<long>(review.value_hr),static_cast<long>(review.document_hr),review.text_path);
     return review.editor.observation_guard()?0:92;
 }

@@ -80,6 +80,22 @@ class ComposerSourceTests(TestCase):
             candidates=s.inspect(ROOM,Mock(),Mock())["candidates"]
             self.assertEqual([c["state"] for c in candidates if c["footer_geometry"]],["native_receipt_invalid"])
 
+    def test_probe_stages_explain_absence_but_cannot_supply_draft_proof(self):
+        raw=receipt()
+        raw["probe_stages"]=[6,3]
+        for src in raw["sources"]:
+            src.update(text=None,length=-1,status="unavailable")
+        raw["value_state"]="unavailable"
+        with patch.object(s,"_run",side_effect=[json.dumps(TREE).encode(),json.dumps(raw).encode()]):
+            result=s.inspect(ROOM,Mock(),Mock())
+        self.assertEqual(result["probe_stages"],{"value":"null_bstr","document":"no_pattern"})
+        self.assertEqual(result["value_state"],"unavailable")
+        self.assertEqual(result["value_sources"],[])
+        raw["probe_stages"]=[True,8]
+        with patch.object(s,"_run",side_effect=[json.dumps(TREE).encode(),json.dumps(raw).encode()]):
+            candidates=s.inspect(ROOM,Mock(),Mock())["candidates"]
+        self.assertEqual([c["state"] for c in candidates if c["footer_geometry"]],["native_receipt_invalid"])
+
     def test_no_main_popup_or_unknown_target_can_read_draft(self):
         with patch.object(s,"_run") as run:
             for target in (None,replace(ROOM,scope="main"),replace(ROOM,scope="popup_or_unverified"),replace(ROOM,native=replace(ROOM.native,foreground=False))):
