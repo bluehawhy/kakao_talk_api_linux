@@ -9,6 +9,7 @@ from io import BytesIO
 import json
 import math
 import time
+from urllib.parse import urlsplit
 
 from PIL import Image, ImageChops, ImageOps
 
@@ -536,6 +537,52 @@ def _parent_entries(snapshot,metadata=None):
 
 _PARENT_SOURCES={"uia_current_name","uia_name_property","legacy_iaccessible","msaa_name"}
 _MEDIA_FIELDS={"사진","동영상","파일","이모티콘","스티커","링크","카드"}
+_READONLY_EDIT_PROOFS={"value_readonly","text_readonly","legacy_readonly"}
+_LINK_DOMAIN=re.compile(r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+                        r"[A-Za-z]{2,63}\Z")
+_LINK_PARENT_SUFFIX=re.compile(r" ([A-Za-z0-9.-]+) 링크\Z")
+_LINK_URL=re.compile(r"https?://[^\s<>\"']+",re.IGNORECASE)
+
+
+def _link_preview_metadata(body,preview_title,domain,parent_body):
+    """Corroborate the independently read body/card without reconstructing text."""
+    if not (_text_valid(parent_body) and len(domain)<=253 and _LINK_DOMAIN.fullmatch(domain)
+            and parent_body.startswith(body+" ")):
+        return None
+    urls=_LINK_URL.findall(body)
+    if len(urls)!=1:
+        return None
+    try:
+        url=urlsplit(urls[0])
+        if url.hostname!=domain.lower() or url.username is not None or url.password is not None:
+            return None
+    except ValueError:
+        return None
+    card=parent_body[len(body)+1:]
+    suffix=_LINK_PARENT_SUFFIX.search(card)
+    if suffix is None or len(suffix.group(1))>253 or not _LINK_DOMAIN.fullmatch(suffix.group(1)):
+        return None
+    # The observed provider displays the clicked URL host in the card Edit,
+    # but may use a www sibling in the aggregated Name (after a redirect).
+    # Match that literal bounded variant, not arbitrary domain suffixes.
+    parent_host=suffix.group(1).lower()
+    host=domain.lower()
+    if (parent_host!=host and not
+            (host.count(".")>=2 and parent_host=="www."+host.split(".",1)[1])):
+        return None
+    description=card[:suffix.start()]
+    marker="..." if preview_title.endswith("...") else "…" if preview_title.endswith("…") else ""
+    exact=description==preview_title or description.startswith(preview_title+" ")
+    truncated=not exact and bool(marker)
+    if truncated:
+        prefix=preview_title[:-len(marker)]
+        if len(prefix)<3 or not description.startswith(prefix) or len(description)<=len(prefix):
+            return None
+    elif not exact:
+        return None
+    # Only return the separate Edit's actual (possibly truncated) title.
+    # Do not infer the full title, description, or rewritten URL from Name.
+    return {"title":preview_title,"domain":domain,"title_truncated":truncated}
 
 
 def read_current_visible_bubbles(snapshot,metadata):
@@ -543,8 +590,8 @@ def read_current_visible_bubbles(snapshot,metadata):
 
     This is ONLY a display projection. The strict parent reader used by send
     guards retains its single-Edit rule and original geometry/metadata tests.
-    No descendant text is joined, and no image/card label is promoted to a
-    message body solely because it has a time suffix.
+    No descendant text is joined. An independently read link-message body
+    can be returned separately from its corroborated card metadata.
     """
     entries=_parent_entries(snapshot,metadata=metadata)
     bounds=snapshot.get("bounds")
@@ -574,6 +621,70 @@ def read_current_visible_bubbles(snapshot,metadata):
         return {rec.get(k) for k in ("name","value","text") if _text_valid(rec.get(k))}
     def provider_conflict(ids):
         return any(v.get("status")=="conflict" for i in ids for v in diagnostic.get(i,{}).values())
+
+    def readonly_value(row):
+        rec=scoped_edits.get(row[0],{})
+        observed=values(rec)
+        if (rec.get("proof") not in _READONLY_EDIT_PROOFS or len(observed)!=1 or
+                not any(_text_valid(rec.get(k)) for k in ("value","text"))):
+            return None
+        return next(iter(observed))
+
+    def split_link_preview(key,body,stamp,children,groups,parent_values,label):
+        # One real text bubble above one card, with two non-overlapping
+        # read-only card Edits (title and displayed domain). All four
+        # regions must share a side; no guessed concatenation of children.
+        if len(groups)!=1 or len(children)!=3:
+            return None
+        group=groups[0]
+        region=rect(group)
+        inside=[c for c in children if contains(region,rect(c))]
+        outside=[c for c in children if not overlaps(region,rect(c))]
+        if len(inside)!=2 or len(outside)!=1:
+            return None
+        edit=outside[0]
+        title_row,domain_row=sorted(inside,key=lambda c:c[2])
+        direction=direction_of(edit)
+        if (direction is None or direction_of(group)!=direction or
+                any(direction_of(c)!=direction or not 8<=c[3]<=width*.75 or c[4]<8 for c in children) or
+                not 8<=group[3]<=width*.75 or group[4]<8 or
+                rect(edit)[3]>region[1] or rect(title_row)[3]>rect(domain_row)[1] or
+                any(r[5] in {50004,50006,50026} and overlaps(key,rect(r)) and
+                    not contains(key,rect(r)) for r in rows)):
+            return None
+        text,title,domain=map(readonly_value,(edit,title_row,domain_row))
+        if any(value is None for value in (text,title,domain)):
+            return None
+        # The exact parent label is additional evidence, never a substitute
+        # for the independent body. For incoming rows require a real sender
+        # header, not a guessed comma split.
+        prefix=body
+        sender=None
+        if direction=="incoming":
+            sender=incoming_sender(key,edit,stamp)
+            if not sender or not prefix.startswith(sender+", "):
+                return None
+            prefix=prefix[len(sender)+2:]
+        preview=_link_preview_metadata(text,title,domain,prefix)
+        if preview is None or not parent_values<={label,body}:
+            return None
+        # One independent timestamp, beside the lower card edge, on the
+        # correct side. A terminal string alone is not a card association.
+        timestamps=[r for r in rows if r[5]==50020 and contains(key,rect(r)) and
+                    names.get(r[0],{}).get("name")==stamp]
+        if len(timestamps)!=1:
+            return None
+        time_row=timestamps[0]
+        idx,x,y,w,h,*_=time_row
+        time_entry=names.get(idx,{})
+        gap=region[0]-(x+w) if direction=="outgoing" else x-region[2]
+        if (idx in protected or idx not in raw or time_entry.get("status")!="read" or
+                time_entry.get("source") not in _PARENT_SOURCES or provider_conflict([idx]) or
+                not values(scoped_text.get(idx,{}))<={stamp} or
+                not (0<=gap<=128 and 10<=w<=110 and 6<=h<=44 and region[1]<=y<region[3]
+                     and region[3]-24<=y+h<=key[3])):
+            return None
+        return direction,text,rect(edit),preview,sender
 
     senders_by_bottom={}
     def incoming_sender(key,edit,stamp):
@@ -656,6 +767,16 @@ def read_current_visible_bubbles(snapshot,metadata):
         parent_values=values(scoped_text.get(i,{}))
         has_image=any(r[5]==50006 and contains(key,rect(r)) for r in rows)
         safe_region=regions_unique and not (ids&protected) and not has_image and not provider_conflict(ids)
+        if safe_region:
+            split=split_link_preview(key,body,stamp,children,groups,parent_values,label)
+            if split is not None:
+                direction,text,body_rect,preview,sender=split
+                table[key]=(key,direction,text,source,"read",body_rect)
+                metadata[key]={"timestamp":stamp,"link_preview":preview}
+                if sender is not None:
+                    senders_by_bottom[key[3],body_rect[0],stamp]=sender
+                added+=1
+                continue
         if simple:
             # Incoming Name is "sender, body, time", while the read-only
             # Edit exposes just the body. Never split on a guessed comma or
@@ -663,7 +784,7 @@ def read_current_visible_bubbles(snapshot,metadata):
             edit=children[0]
             evidence=scoped_edits.get(edit[0],{})
             if (groups or not safe_region
-                    or evidence.get("proof") not in {"value_readonly","text_readonly","legacy_readonly"}
+                    or evidence.get("proof") not in _READONLY_EDIT_PROOFS
                     or len(child_values)!=1 or not any(_text_valid(evidence.get(k)) for k in ("value","text"))):
                 continue
             text=next(iter(child_values))

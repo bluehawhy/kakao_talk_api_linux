@@ -3992,6 +3992,15 @@
               if(typeof row.timestamp==="string"&&/^(?:(?:오전|오후) (?:[1-9]|1[0-2])|(?:[01]?\d|2[0-3])):[0-5]\d$/.test(row.timestamp))detail.push("시간: "+row.timestamp);
               if(row.direction==="outgoing"&&Number.isSafeInteger(row.unread_count)&&row.unread_count>=0&&row.unread_count<=9999)detail.push("접근성 미확인 인원 표시: "+row.unread_count);
               if(detail.length){const meta=document.createElement("small");meta.textContent=detail.join(" · ");li.append(meta);}
+              const preview=row.link_preview;
+              if(preview&&typeof preview.title==="string"&&preview.title.length>0&&preview.title.length<=2048
+                  &&typeof preview.domain==="string"&&preview.domain.length>0&&preview.domain.length<=253
+                  &&typeof preview.title_truncated==="boolean"){
+                const card=document.createElement("div");
+                card.style.whiteSpace="pre-wrap";card.style.overflowWrap="anywhere";
+                card.textContent="링크 미리보기: "+preview.title+"\n도메인: "+preview.domain;
+                li.append(card);
+              }
             }
             fragment.append(li);
           }

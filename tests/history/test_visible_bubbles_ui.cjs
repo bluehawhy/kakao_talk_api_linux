@@ -90,6 +90,23 @@ test("parsed timestamp and outgoing unread count display as separate metadata, n
  assert.equal(rows[1].children[2].textContent,"시간: 08:00");assert.equal(rows[2].children.length,2);
 });
 
+test("link preview is separate escaped metadata and does not append to original message",async()=>{
+ const body="합성 메시지\nhttps://example.com/fixture\n";
+ const preview={title:"<img src=x onerror=evil()>...",domain:"example.com",title_truncated:true};
+ const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,items:[
+   {direction:"outgoing",source:"uia",status:"read",text:body,timestamp:"오후 7:21",link_preview:preview},
+   {direction:"outgoing",source:null,status:"provider_conflict",text:null,link_preview:preview},
+   {direction:"outgoing",source:"uia",status:"read",text:"plain",link_preview:{title:"bad",domain:42}}]});
+ f.session("fixture");await f.el("read").fire("click");
+ const rows=f.el("items").children;
+ assert.equal(rows[0].children[1].textContent,body);
+ assert.equal(rows[0].children[2].textContent,"시간: 오후 7:21");
+ assert.equal(rows[0].children[3].textContent,"링크 미리보기: "+preview.title+"\n도메인: example.com");
+ assert.equal(rows[1].children.length,2);
+ assert.equal(rows[2].children.length,2);
+ assert.match(f.el("status").textContent,/3개 중 2개/);
+});
+
 test("unclassified parent is counted but no text, sender or clipping is invented",async()=>{
  const f=harness(path=>path.endsWith("current-room")?room:{
   room_name:room.room_name,items:[{direction:null,source:null,status:"provider_conflict",text:null}],
