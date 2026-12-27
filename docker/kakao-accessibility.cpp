@@ -3228,7 +3228,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                     auto document=edit_document(e.get());
                     if(document && actual_value && !identical_name_bstr(document.get(),actual_value.get()))
                         actual_value.reset(); // inconsistent evidence cannot prove empty
-                    else if(!actual_value && document && SysStringLen(document.get()))
+                    else if(!actual_value && document)
                         actual_value=std::move(document);
                 }
                 if(room && focus_is(e.get()) && actual_value) {
@@ -6471,7 +6471,7 @@ struct DirectRoomEdit {
         if(uia_edit && observation_guard()) {
             auto document=edit_document(uia_edit.get());
             if(document && out && !identical_name_bstr(document.get(),out.get())) return {};
-            if(!out && document && SysStringLen(document.get())) out=std::move(document);
+            if(!out && document) out=std::move(document);
         }
         if(native_edit) {
             wchar_t buffer[2049]{};
@@ -6770,7 +6770,37 @@ struct ReviewedComposer {
 // clipboard fallback. A targeted writer must positively read the same value
 // and possess a stable identity before the first key. Missing Value is not
 // evidence of empty, nor may pixels authorize deletion.
+static bool draft_qa_number(const wchar_t *value);
+
 struct DraftQaWriter {
+    using NumericEdit=HRESULT (WINAPI *)(IUIAutomationElement *,ULONG,BSTR,LONG,LONG *);
+    NumericEdit numeric=nullptr;
+    LONG fragment=0;
+
+    bool numeric_edit(DirectRoomEdit &editor,LONG clear_id) const {
+        LONG observed=0;
+        return numeric && fragment && value && editor.guard() && editor.observation_guard() &&
+            numeric(editor.uia_edit.get(),HandleToULong(editor.c.hwnd),value.get(),clear_id,&observed)==S_OK &&
+            observed==fragment && editor.guard();
+    }
+
+    bool locate_document(DirectRoomEdit &editor) {
+        // The first call is always read-only. Wine independently checks Qt's
+        // writable Value provider and the exact document in the same process.
+        HMODULE library=GetModuleHandleW(L"uiautomationcore.dll");
+        if(!library || !editor.observation_guard()) return false;
+        auto proc=GetProcAddress(library,"WineUiaNumericEdit");
+        static_assert(sizeof(proc)==sizeof(numeric));
+        std::memcpy(&numeric,&proc,sizeof(proc));
+        value=edit_document(editor.uia_edit.get());
+        if(!numeric || !value || SysStringLen(value.get())!=wcslen(value.get()) ||
+           (SysStringLen(value.get()) && !draft_qa_number(value.get())) || !editor.guard()) return false;
+        if(numeric(editor.uia_edit.get(),HandleToULong(editor.c.hwnd),value.get(),0,&fragment)!=S_OK ||
+           !fragment || !editor.guard()) return false;
+        anchor=L"q:"+std::to_wstring(HandleToULong(editor.c.hwnd))+L","+std::to_wstring(fragment);
+        return true;
+    }
+
     HWND native=nullptr;
     Ptr<IUIAutomationValuePattern> uia;
     std::wstring anchor;
@@ -6799,7 +6829,8 @@ struct DraftQaWriter {
         uia=pattern<IUIAutomationValuePattern>(editor.uia_edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
         BOOL read_only=TRUE;
         BSTR raw=nullptr;
-        if(!uia || uia->get_CurrentIsReadOnly(&read_only)!=S_OK || read_only ||
+        if(!uia) return locate_document(editor);
+        if(uia->get_CurrentIsReadOnly(&read_only)!=S_OK || read_only ||
            uia->get_CurrentValue(&raw)!=S_OK || !raw) {
             SysFreeString(raw); return false;
         }
@@ -6832,6 +6863,10 @@ struct DraftQaWriter {
         DraftQaWriter fresh;
         if(!fresh.locate(editor) || fresh.anchor!=anchor || !same(fresh.value.get(),expected) ||
            !editor.guard() || !physical_modifiers_idle()) return false;
+        if(fresh.numeric) {
+            return draft_qa_number(expected) && fresh.fragment==fragment &&
+                fresh.numeric_edit(editor,fresh.fragment);
+        }
         // Only these concrete, independently rebound targeted setters are
         // permitted. Never emit Backspace, Ctrl+A, Return or a button action.
         if(fresh.native) {

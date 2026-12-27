@@ -3,10 +3,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from uuid import uuid4
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from dataclasses import replace
+from app.desktop.window_switch import Native, Target
+from app.handler.internal_draft import Focus
 
 from PIL import Image, ImageDraw, ImageFont
-from app.handler.draft_qa import AttemptStore, DraftQa, Proof, QaBlocked, QaNoDispatch, _parse_probe, numeric_ocr
+from app.handler.draft_qa import AttemptStore, LiveBackend, DraftQa, Proof, QaBlocked, QaNoDispatch, _parse_probe, numeric_ocr
 
 
 class Fixture:
@@ -187,6 +190,26 @@ class DraftQaTests(unittest.TestCase):
             _parse_probe(valid.replace(b'n:123',b'private draft'))
         with self.assertRaises(QaBlocked):
             _parse_probe(valid.replace(b'"send_enabled":false',b'"send_enabled":"false"'))
+
+    def test_qt_anchor_requires_both_nonzero_window_and_fragment(self):
+        probe=b'{"value_state":"empty","uia_state":"empty","send_button_count":1,"send_enabled":false,"writer":"q:123,-42"}'
+        self.assertEqual(_parse_probe(probe).writer,"q:123,-42")
+        for invalid in (b"q:0,-42",b"q:123,0",b"q:123",b"q:123,45,67",b"q:123,word"):
+            with self.assertRaises(QaBlocked):
+                _parse_probe(probe.replace(b"q:123,-42",invalid))
+
+    def test_restore_must_rebind_same_window_before_qa_probe(self):
+        old=Target("room",Focus(1,1,"room",5,"10"),Native(8,6,"20",(0,0,800,600),True),(0,0,800,600))
+        fitted=(0,0,640,480)
+        current=Mock()
+        current.focus.return_value=old.focus
+        switched=replace(old,rect=fitted,native=replace(old.native,hwnd=9,rect=fitted))
+        backend=LiveBackend(current,Mock(side_effect=[old,switched]),Mock(),Mock())
+        with patch("app.desktop.window_maximize.fit_review_window",return_value=fitted), \
+             patch("app.uia.composer_sources.inspect") as inspect:
+            with self.assertRaisesRegex(QaBlocked,"qa_target_changed"):
+                backend.pin("room")
+            inspect.assert_not_called()
 
     def test_native_qa_only_targeted_clear_and_no_send_branch(self):
         code=Path("docker/kakao-accessibility.cpp").read_text()

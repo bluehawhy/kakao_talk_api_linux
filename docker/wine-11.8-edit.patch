@@ -166,3 +166,171 @@
      case UIA_ValueIsReadOnlyPropertyId:
      {
          BOOL val;
+@@ -2011,6 +2100,89 @@
+     return get_variant_for_elprov_node(elprov, prov->return_nested_node, prov->refuse_hwnd_node_providers, ret_val);
+ }
+
++/* Only a Qt child with a stable fragment ID in the foreground process.
++ * clear_id == 0 probes the concrete writer without calling its setter.
++ * A clear additionally requires the exact nonempty test number and ID. */
++static LONG numeric_fragment_id(IRawElementProviderSimple *provider)
++{
++    IRawElementProviderFragment *fragment = NULL;
++    SAFEARRAY *id = NULL;
++    LONG index = 0, first, second = 0, lo, hi;
++    VARTYPE type;
++
++    if (IRawElementProviderSimple_QueryInterface(provider, &IID_IRawElementProviderFragment,
++            (void **)&fragment) != S_OK || !fragment) return 0;
++    if (IRawElementProviderFragment_GetRuntimeId(fragment, &id) == S_OK && id &&
++        SafeArrayGetDim(id) == 1 && SafeArrayGetVartype(id, &type) == S_OK && type == VT_I4 &&
++        SafeArrayGetLBound(id, 1, &lo) == S_OK && lo == 0 &&
++        SafeArrayGetUBound(id, 1, &hi) == S_OK && hi == 1 &&
++        SafeArrayGetElement(id, &index, &first) == S_OK && first == UiaAppendRuntimeId)
++    {
++        index = 1;
++        if (SafeArrayGetElement(id, &index, &second) != S_OK) second = 0;
++    }
++    if (id) SafeArrayDestroy(id);
++    IRawElementProviderFragment_Release(fragment);
++    return second;
++}
++
++static BOOL numeric_foreground(ULONG hwnd)
++{
++    HWND window = ULongToHandle(hwnd);
++    DWORD pid = 0;
++
++    return window && GetForegroundWindow() == window && GetWindowThreadProcessId(window, &pid)
++           && pid == GetCurrentProcessId();
++}
++
++static HRESULT WINAPI uia_provider_numeric_edit(IWineUiaProvider *iface, ULONG hwnd, BSTR expected,
++        LONG clear_id, LONG *edit_id)
++{
++    IRawElementProviderSimple *provider = impl_from_IWineUiaProvider(iface)->elprov;
++    IUnknown *v = NULL, *t = NULL;
++    IValueProvider *writer = NULL;
++    ITextProvider *text = NULL;
++    BSTR document = NULL, value = NULL;
++    LONG id;
++    BOOL readonly = TRUE;
++    UINT i, len;
++    HRESULT hr = E_FAIL;
++
++    if (!expected || !edit_id) return E_INVALIDARG;
++    *edit_id = 0;
++    len = SysStringLen(expected);
++    if (len > 3 || (clear_id && !len) || (len && expected[0] == '0') ||
++        (len == 3 && memcmp(expected, L"100", 3 * sizeof(WCHAR)))) return E_INVALIDARG;
++    for (i = 0; i < len; ++i)
++        if (expected[i] < '0' || expected[i] > '9') return E_INVALIDARG;
++
++    if (!numeric_foreground(hwnd) || !readable_edit(provider)) return E_ACCESSDENIED;
++    id = numeric_fragment_id(provider);
++    if (!id || (clear_id && clear_id != id)) return E_ACCESSDENIED;
++    if (IRawElementProviderSimple_GetPatternProvider(provider, UIA_ValuePatternId, &v) != S_OK || !v ||
++        IUnknown_QueryInterface(v, &IID_IValueProvider, (void **)&writer) != S_OK || !writer ||
++        IValueProvider_get_IsReadOnly(writer, &readonly) != S_OK || readonly ||
++        IRawElementProviderSimple_GetPatternProvider(provider, UIA_TextPatternId, &t) != S_OK || !t ||
++        IUnknown_QueryInterface(t, &IID_ITextProvider, (void **)&text) != S_OK || !text) goto done;
++    if (IValueProvider_get_Value(writer, &value) != S_OK ||
++        (value && (SysStringLen(value) != len || memcmp(value, expected, len * sizeof(WCHAR)))) ||
++        edit_document_text(provider, text, &document) != S_OK || !document ||
++        SysStringLen(document) != len || memcmp(document, expected, len * sizeof(WCHAR)) ||
++        !readable_edit(provider) || numeric_fragment_id(provider) != id || !numeric_foreground(hwnd))
++        goto done;
++
++    hr = clear_id ? IValueProvider_SetValue(writer, L"") : S_OK;
++    if (hr == S_OK) *edit_id = id;
++done:
++    SysFreeString(value);
++    SysFreeString(document);
++    if (writer) IValueProvider_Release(writer);
++    if (text) ITextProvider_Release(text);
++    if (v) IUnknown_Release(v);
++    if (t) IUnknown_Release(t);
++    return hr;
++}
++
+ static const IWineUiaProviderVtbl uia_provider_vtbl = {
+     uia_provider_QueryInterface,
+     uia_provider_AddRef,
+@@ -2023,6 +2195,7 @@
+     uia_provider_attach_event,
+     uia_provider_respond_to_win_event,
+     uia_provider_create_node_from_prov,
++    uia_provider_numeric_edit,
+ };
+
+ static HRESULT create_wine_uia_provider(struct uia_node *node, IRawElementProviderSimple *elprov,
+@@ -2505,6 +2678,18 @@
+     VariantClear(&v);
+
+     return S_OK;
++}
++
++static HRESULT WINAPI uia_nested_node_provider_numeric_edit(IWineUiaProvider *iface, ULONG hwnd,
++        BSTR expected, LONG clear_id, LONG *edit_id)
++{
++    struct uia_nested_node_provider *nested = impl_from_nested_node_IWineUiaProvider(iface);
++    IWineUiaProvider *provider = NULL;
++    HRESULT hr = IWineUiaNode_get_provider(nested->nested_node, 0, &provider);
++    if (hr != S_OK || !provider) return E_FAIL;
++    hr = IWineUiaProvider_numeric_edit(provider, hwnd, expected, clear_id, edit_id);
++    IWineUiaProvider_Release(provider);
++    return hr;
+ }
+
+ static const IWineUiaProviderVtbl uia_nested_node_provider_vtbl = {
+@@ -2519,6 +2704,7 @@
+     uia_nested_node_provider_attach_event,
+     uia_nested_node_provider_respond_to_win_event,
+     uia_nested_node_provider_create_node_from_prov,
++    uia_nested_node_provider_numeric_edit,
+ };
+
+ static BOOL is_nested_node_provider(IWineUiaProvider *iface)
+--- a/dlls/uiautomationcore/uia_com_client.c
++++ b/dlls/uiautomationcore/uia_com_client.c
+@@ -4414,3 +4414,22 @@
+     *iface = (IUnknown *)&uia->IUIAutomation6_iface;
+     return S_OK;
+ }
++
++/* Private operation on a bound element only. Do not expose a generic writer
++ * or perform mutations via any property getter. */
++HRESULT WINAPI WineUiaNumericEdit(IUIAutomationElement9 *iface, ULONG hwnd, BSTR expected,
++        LONG clear_id, LONG *edit_id)
++{
++    struct uia_element *element;
++    IWineUiaProvider *provider = NULL;
++    HRESULT hr;
++
++    if (!iface || iface->lpVtbl != &uia_element_vtbl || !edit_id || !expected) return E_INVALIDARG;
++    *edit_id = 0;
++    element = impl_from_IUIAutomationElement9(iface);
++    hr = IWineUiaNode_get_provider((IWineUiaNode *)element->node, 0, &provider);
++    if (hr != S_OK || !provider) return E_FAIL;
++    hr = IWineUiaProvider_numeric_edit(provider, hwnd, expected, clear_id, edit_id);
++    IWineUiaProvider_Release(provider);
++    return hr;
++}
+--- a/dlls/uiautomationcore/uia_classes.idl
++++ b/dlls/uiautomationcore/uia_classes.idl
+@@ -96,6 +96,8 @@
+         HRESULT respond_to_win_event([in]DWORD win_event, [in]ULONG hwnd, [in]LONG obj_id, [in]LONG child_id,
+                                     [in]IProxyProviderWinEventSink *sink);
+         HRESULT create_node_from_prov([in]long flags, [out, retval]VARIANT *ret_val);
++        HRESULT numeric_edit([in]ULONG hwnd, [in]BSTR expected, [in]long clear_id,
++                             [out, retval]long *edit_id);
+     }
+
+     [
+--- a/dlls/uiautomationcore/uiautomationcore.spec
++++ b/dlls/uiautomationcore/uiautomationcore.spec
+@@ -102,3 +102,4 @@
+ @ stub WindowPattern_Close
+ @ stub WindowPattern_SetWindowVisualState
+ @ stub WindowPattern_WaitForInputIdle
++@ stdcall -private WineUiaNumericEdit(ptr long ptr long ptr)

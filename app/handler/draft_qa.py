@@ -96,7 +96,7 @@ class Proof:
     writer: str | None
 
 
-_WRITER = re.compile(r"(?:n:[1-9][0-9]{0,19}|u:-?[0-9]{1,11}(?:,-?[0-9]{1,11}){0,31})\Z")
+_WRITER = re.compile(r"(?:q:[1-9][0-9]{0,9},-?[1-9][0-9]{0,9}|n:[1-9][0-9]{0,19}|u:-?[0-9]{1,11}(?:,-?[0-9]{1,11}){0,31})\Z")
 _STATES = {"empty", "exact", "different", "conflict", "unavailable"}
 _PREKEY = {30, 31, 32, 90, 92, 95, 96}
 
@@ -175,6 +175,17 @@ class LiveBackend:
         if (target is None or target.scope != "room" or not target.native.foreground or
             target.focus.title != name or self.current.focus(self.authorize) != target.focus):
             raise QaBlocked("qa_exact_room_unverified")
+        # Restore only a displaced full-size Wine client, before binding any
+        # coordinates. Never project a clipped Edit into a write target.
+        from app.desktop.window_maximize import Window, fit_review_window
+        f = target.focus
+        fitted = fit_review_window(self.authorize, Window(f.window, f.pid, f.process_start, f.title), target.rect)
+        if fitted != target.rect:
+            fresh = self.active_target()
+            if (fresh is None or fresh.scope != "room" or not fresh.native.foreground or
+                    fresh.identity() != target.identity() or fresh.rect != fitted):
+                raise QaBlocked("qa_target_changed")
+            target = fresh
         self.target = target
         self.guard()
         # A diagnostic can observe unavailable value without using it as a
