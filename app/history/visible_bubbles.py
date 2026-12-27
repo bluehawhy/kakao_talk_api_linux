@@ -575,6 +575,27 @@ def read_current_visible_bubbles(snapshot,metadata):
     def provider_conflict(ids):
         return any(v.get("status")=="conflict" for i in ids for v in diagnostic.get(i,{}).values())
 
+    senders_by_bottom={}
+    def incoming_sender(key,edit,stamp):
+        """Prove the sender independently of the message's punctuation."""
+        left,top,_,_=rect(edit)
+        headers=[r for r in rows if r[5]==50020 and contains(key,rect(r))
+                 and r[1]==left and r[2]+r[4]<=top]
+        if not headers and top==key[1]:
+            # Qt omits the header on a continuation. Only the immediately
+            # adjoining, verified row in this snapshot can supply it.
+            return senders_by_bottom.get((key[1],left,stamp))
+        if len(headers)!=1:
+            return None
+        idx=headers[0][0]
+        entry=names.get(idx,{})
+        sender=entry.get("name")
+        if (idx in raw and idx not in protected and entry.get("status")=="read"
+                and entry.get("source") in _PARENT_SOURCES and _text_valid(sender)
+                and not provider_conflict([idx]) and values(scoped_text.get(idx,{}))<={sender}):
+            return sender
+        return None
+
     # The extended native history probe can conservatively return its 65%
     # fallback if writable Edit Value properties are absent. In that case
     # the unique wide footer Edit geometry provides a separate display-only
@@ -599,7 +620,8 @@ def read_current_visible_bubbles(snapshot,metadata):
             continue
         candidates.append((p,item,label,match))
     added=0
-    for p,item,label,match in candidates:
+    # Native tree order can be newest first. Resolve headers top to bottom.
+    for p,item,label,match in sorted(candidates,key=lambda c:c[0][2]):
         key=rect(p);i=p[0]
         old=table.get(key)
         if old and old[4]=="read":
@@ -610,8 +632,10 @@ def read_current_visible_bubbles(snapshot,metadata):
         if not (0<=key[0]<key[2]<=width and 64<=key[1]<key[3]<=boundary):
             continue
         children=[r for r in rows if r[5]==50004 and r[0]!=i and contains(key,rect(r))]
-        if len(children)==1 and p[4]<=height*.55:
-            continue  # Preserve the original simple-row decisions.
+        simple=len(children)==1 and p[4]<=height*.55
+        if simple and (not old or old[1]!="incoming" or old[4]!="provider_conflict"
+                       or old[5]!=rect(children[0])):
+            continue
         groups=[r for r in rows if r[5]==50026 and contains(key,rect(r))]
         if not children:
             continue  # Media-only rows retain the separate media projection.
@@ -624,30 +648,49 @@ def read_current_visible_bubbles(snapshot,metadata):
         ids={i,*[r[0] for r in children],*[r[0] for r in groups]}
         regions_unique=(len([q for q,*_ in candidates if overlaps(key,rect(q))])==1 and
                         all(other_key==key or not overlaps(key,other_key) for other_key in table))
-        source=item.get("source")
+        source="msaa" if item.get("source") in {"legacy_iaccessible","msaa_name"} else "uia"
         body=label[:match.start()]
         stamp=label[match.start()+2:]
         direction=direction_of(witness) if witness is not None else None
         child_values={v for c in children for v in values(scoped_edits.get(c[0],{}))}
         parent_values=values(scoped_text.get(i,{}))
+        has_image=any(r[5]==50006 and contains(key,rect(r)) for r in rows)
+        safe_region=regions_unique and not (ids&protected) and not has_image and not provider_conflict(ids)
+        if simple:
+            # Incoming Name is "sender, body, time", while the read-only
+            # Edit exposes just the body. Never split on a guessed comma or
+            # accept a suffix alone. Leave every other strict conflict intact.
+            edit=children[0]
+            evidence=scoped_edits.get(edit[0],{})
+            if (groups or not safe_region
+                    or evidence.get("proof") not in {"value_readonly","text_readonly","legacy_readonly"}
+                    or len(child_values)!=1 or not any(_text_valid(evidence.get(k)) for k in ("value","text"))):
+                continue
+            text=next(iter(child_values))
+            sender=incoming_sender(key,edit,stamp)
+            if (not sender or body!=f"{sender}, {text}" or
+                    not parent_values<={label,body,text}):
+                continue
+            table[key]=(key,"incoming",text,source,"read",rect(edit))
+            metadata[key]={"timestamp":stamp}
+            senders_by_bottom[key[3],edit[1],stamp]=sender
+            continue
         # A provider unread suffix can be kept literally unless an independent
         # badge/time or child observation proves precisely that suffix.
         unread=None
         contradiction=False
         if witness is not None:
             body,unread,contradiction=_unread_metadata(snapshot,p,witness,body,stamp,direction,child_values)
-        mixed=(any(field.strip() in _MEDIA_FIELDS for field in body.split(", ")) or
-               any(r[5]==50006 and contains(key,rect(r)) for r in rows))
+        mixed=any(field.strip() in _MEDIA_FIELDS for field in body.split(", "))
         valid_children=(all(c[0] not in protected and 8<=c[3]<=width*.75 and c[4]>=8 and
                             direction_of(c)==direction for c in children) and
                         all(g[0] not in protected and 8<=g[3]<=width*.75 for g in groups))
         proven=(witness is not None and direction is not None and len(groups)<=1 and valid_children and
-                not (ids&protected) and regions_unique and not mixed and not provider_conflict(ids) and
+                safe_region and not mixed and
                 not contradiction and _text_valid(body) and
                 (not child_values or child_values=={body}) and parent_values<={label,body})
         if proven:
-            table[key]=(key,direction,body,"msaa" if source in {"legacy_iaccessible","msaa_name"} else "uia",
-                        "read",rect(witness))
+            table[key]=(key,direction,body,source,"read",rect(witness))
             metadata[key]={"timestamp":stamp}
             if unread is not None:
                 metadata[key]["unread_count"]=unread
@@ -782,6 +825,7 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
     authorize()
     hybrid._guard_room(focus,authorize)
     print("KAKAO_VISIBLE_BUBBLES parent_rows count",len(items),"read",read_count,
+          "unresolved_text",len(items)-read_count,"statuses",dict(Counter(i["status"] for i in items)),
           "media",len(media),"ambiguous",conflict,"limited",limited,
           "composite_candidates",composite_count,"frame_stable",snapshot.get("frame_stable"),flush=True)
     known_media_only=bool(media) and not entries
