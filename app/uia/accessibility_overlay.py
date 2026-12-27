@@ -730,11 +730,15 @@ def align_snapshot(data, geometry, *, room_comparison=False):
     return result
 
 
+class ScreenBoundsError(ValueError):
+    """The requested client rectangle is not fully present in the screenshot."""
+
+
 def _crop(png, rect):
     x,y,w,h = rect
     with Image.open(BytesIO(png)) as image:
         if not (0 <= x < x+w <= image.width and 0 <= y < y+h <= image.height):
-            raise ValueError("out of screen")
+            raise ScreenBoundsError("out of screen")
         return image.crop((x,y,x+w,y+h)).convert("RGB")
 
 

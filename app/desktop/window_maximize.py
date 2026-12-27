@@ -24,6 +24,17 @@ class Geometry:
     area: tuple[int, int, int, int]
     outer: tuple[int, int, int, int]
     client_size: tuple[int, int]
+    client_origin: tuple[int, int] | None = None
+
+    def client_visible(self):
+        ax, ay, aw, ah = self.area
+        if self.client_origin is None:
+            left, top, right, bottom = self.outer
+        else:
+            left, top = self.client_origin
+            width, height = self.client_size
+            right, bottom = left + width, top + height
+        return ax <= left < right <= ax + aw and ay <= top < bottom <= ay + ah
 
     def covers(self):
         x, y, w, h = self.area
@@ -147,7 +158,7 @@ def _measure_geometry(xid):
     else:
         left = right = top = bottom = 0
     outer = (x - left, y - top, x + w + right, y + h + bottom)
-    return Geometry((ax, ay, aw, ah), outer, (w, h))
+    return Geometry((ax, ay, aw, ah), outer, (w, h), (x, y))
 
 
 def _covers_workarea(xid):
@@ -361,7 +372,7 @@ def close_active(approve):
         raise NamedChatError("close_unconfirmed")
 
 
-def display_mode(approve, action=None, *, expected=None):
+def display_mode(approve, action=None, *, expected=None, expected_geometry=None):
     """Observe or change the same foreground Kakao client's real dimensions."""
     with desktop_transaction(timeout=5):
         approve()
@@ -404,6 +415,8 @@ def display_mode(approve, action=None, *, expected=None):
             raise NamedChatError("window_state_unverified")
 
         baseline=measure()
+        if expected_geometry is not None and baseline != expected_geometry:
+            raise NamedChatError("window_geometry_changed")
         before=observe(baseline)
         native_before=None
         if action!="maximize" or before!=_FULL_AXES:
@@ -433,7 +446,8 @@ def display_mode(approve, action=None, *, expected=None):
             return result("blocked",before,"window_geometry_unverified")
         maximize=action=="maximize"
         wanted=_FULL_AXES if maximize else frozenset()
-        if (maximize and baseline.covers()) or (not maximize and not before and not baseline.covers()):
+        if (maximize and baseline.covers() and baseline.client_visible()) or (
+                not maximize and not before and not baseline.covers()):
             last_stage="already_positioned"
             return result("unchanged",wanted)
 
@@ -443,7 +457,8 @@ def display_mode(approve, action=None, *, expected=None):
             for _ in range(8):
                 latest=measure()
                 after=observe(latest)
-                if _client_resize(baseline,latest,maximize=maximize) and after==wanted:
+                if (after==wanted and _client_resize(baseline,latest,maximize=maximize)
+                        and latest.client_visible()):
                     if (not maximize and native_before is True and
                             _native_zoomed(target) is not False):
                         guard()
@@ -514,6 +529,38 @@ def display_mode(approve, action=None, *, expected=None):
                 ("window_manager_command_failed" if command_failed else
                  "window_maximize_not_applied" if maximize else "window_restore_not_applied"))
         return result("blocked",after,reason)
+
+
+def fit_review_window(approve, expected, rect):
+    """Restore only a displaced full-size client before the first draft preview."""
+    def measure():
+        approve()
+        if foreground_kakao() != expected:
+            raise NamedChatError("self_review_target")
+        geometry = _safe_geometry(expected.xid)
+        if geometry is None or geometry.client_origin is None:
+            raise NamedChatError("self_review_geometry_unverified")
+        return geometry
+
+    with desktop_transaction(timeout=5):
+        before = measure()
+        if before.client_origin + before.client_size != rect:
+            raise NamedChatError("self_review_changed")
+        if before.client_visible():
+            return rect
+        if not _physically_full(before):
+            raise NamedChatError("self_review_out_of_bounds")
+
+        # Reuse the guarded Wine/Openbox restore. Never clip the room image:
+        # that could remove the composer or send button from the proof.
+        result = display_mode(approve, "restore", expected=expected, expected_geometry=before)
+        if result["state"] != "changed" or result["mode"] != "normal":
+            raise NamedChatError("self_review_restore_unconfirmed")
+        after = measure()
+        if (after.area != before.area or not after.client_visible()
+                or list(after.client_size) != result["geometry"]["after"]):
+            raise NamedChatError("self_review_restore_unconfirmed")
+        return after.client_origin + after.client_size
 
 
 def alternate_verified_mode(approve, expected):

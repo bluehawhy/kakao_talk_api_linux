@@ -2355,6 +2355,24 @@ def current_chat_action(body: CurrentChatRequest, background: BackgroundTasks,
     return _current_chat_action(body,background,authorization)
 
 
+def _current_review_code(exc):
+    # Both preview entry points expose only fixed codes, never provider text.
+    code=getattr(exc,"code",str(exc))
+    if code in {"maximize_target_changed","maximize_target_unverified","window_switch_target_changed",
+                "window_switch_source_unverified"}:
+        return "self_review_target"
+    if code in {"window_geometry_changed","accessibility_window_changed","accessibility_frame_changed"}:
+        return "self_review_changed"
+    if code in {"window_state_unverified","window_switch_geometry_unverified","accessibility_geometry_mismatch"}:
+        return "self_review_geometry_unverified"
+    allowed={"invalid_chat_request","self_review_target","self_review_composer","self_review_value",
+             "self_review_button","self_review_changed","self_review_ticket","self_review_confirmation",
+             "self_review_prior_attempt","self_review_history","self_review_invalid","request_store_unavailable",
+             "self_review_out_of_bounds","self_review_restore_unconfirmed","self_review_geometry_unverified",
+             "self_review_capture_unavailable"}
+    return code if code in allowed else "self_review_unavailable"
+
+
 def _current_chat_action(body,background,authorization,guard=lambda:None):
     def auth():
         guard()
@@ -2378,7 +2396,11 @@ def _current_chat_action(body,background,authorization,guard=lambda:None):
             except NamedChatError as exc:
                 if exc.code!="current_caret_review_required":
                     raise
-                result = _current_caret_review.run(authorization,"preview_draft",auth,text=body.text)
+                try:
+                    result = _current_caret_review.run(authorization,"preview_draft",auth,text=body.text)
+                except (NamedChatError,DesktopError,ValueError,OSError) as review_error:
+                    code=_current_review_code(review_error)
+                    raise NamedChatError(code,422 if code=="invalid_chat_request" else 409) from None
         elif action == "send":
             result = _current_chat.send(str(body.request_id), auth, viewer=authorization)
         else:
@@ -2812,11 +2834,7 @@ def _run_current_caret_review(body,authorization,guard=lambda:None):
             history_confirmed=body.history_confirmed is True)
         return JSONResponse(result,headers=NO_STORE)
     except (NamedChatError,DesktopError,ValueError,OSError) as exc:
-        code=getattr(exc,"code",str(exc))
-        allowed={"invalid_chat_request","self_review_target","self_review_composer","self_review_value",
-                 "self_review_button","self_review_changed","self_review_ticket","self_review_confirmation",
-                 "self_review_prior_attempt","self_review_history","self_review_invalid","request_store_unavailable"}
-        code=code if code in allowed else "self_review_unavailable"
+        code=_current_review_code(exc)
         print("KAKAO_CURRENT_CARET",body.action,"blocked",code,flush=True)
         return JSONResponse({"detail":{"code":code}},status_code=422 if code=="invalid_chat_request" else 409,headers=NO_STORE)
 

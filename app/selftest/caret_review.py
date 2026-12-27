@@ -20,10 +20,10 @@ from app.desktop.window_switch import _measure_focus
 from app.handler.internal_draft import current_focus, composer_rect
 from app.handler.named_chat import Ledger, NamedChatError
 from app.handler.web_steps import ChatSteps
-from app.desktop.window_maximize import Window, alternate_verified_mode
+from app.desktop.window_maximize import Window, alternate_verified_mode, fit_review_window
 from app.handler.strict_send_proof import TailProof
 from app.history.visible_bubbles import capture_parent_rows, _parent_entries, _photo_entries
-from app.uia.accessibility_overlay import align_snapshot, parse, _crop, inspect
+from app.uia.accessibility_overlay import ScreenBoundsError, align_snapshot, parse, _crop, inspect
 
 
 TEST_TEXT = "테스트 전달"
@@ -325,9 +325,18 @@ class ReviewedSelfCaret:
             evidence.append(((cx,cy,cx+cw,cy+ch),hashlib.sha256(label.encode()).digest()))
         return tuple(sorted(evidence))
 
-    def _snapshot(self,authorize):
+    def _snapshot(self,authorize,*,prepare_draft=False):
         target=self._target(authorize)
         focus=target.focus
+        if prepare_draft and self.target=="current":
+            expected=Window(focus.window,focus.pid,focus.process_start,focus.title)
+            rect=fit_review_window(authorize,expected,target.rect)
+            if rect!=target.rect:
+                # Discard all pre-restore coordinates and rebind the same native room.
+                fresh=self._target(authorize)
+                if fresh.identity()!=target.identity() or fresh.rect!=rect:
+                    _fail("self_review_changed")
+                target=fresh
         desktop=self.hybrid.desktop
         data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe","inspect_room",
                   focus.title,expected_xid=focus.window,timeout=8),room=True),target.rect)
@@ -349,10 +358,18 @@ class ReviewedSelfCaret:
         if (self.target=="heart" and facts["room_kind"] not in {"one_to_one","unknown"}) or (self.target=="current" and facts["room_kind"]=="conflict"):
             _fail("self_review_target")
         media=self._media(target,rect,authorize) if self.target in {"heart","current"} else ()
-        first=_crop(desktop.screenshot_png(),footer)
-        self._check_target(target,authorize)
-        second=_crop(desktop.screenshot_png(),footer)
-        self._check_target(target,authorize)
+        def capture():
+            try:
+                image=_crop(desktop.screenshot_png(),footer)
+            except ScreenBoundsError:
+                _fail("self_review_out_of_bounds")
+            except (DesktopError,OSError,ValueError):
+                _fail("self_review_capture_unavailable")
+            self._check_target(target,authorize)
+            return image
+
+        first=capture()
+        second=capture()
         media_after=self._media(target,rect,authorize) if self.target in {"heart","current"} else ()
         a=Sample(target,rect,footer,first,facts,media)
         b=Sample(target,rect,footer,second,facts,media_after)
@@ -410,7 +427,7 @@ class ReviewedSelfCaret:
             _fail("self_review_invalid")
         with desktop_transaction(timeout=5):
             authorize()
-            sample=self._snapshot(authorize)
+            sample=self._snapshot(authorize,prepare_draft=stage=="draft")
             self._stage(sample,stage)
             if stage=="draft":
                 if (self.attempt is not None or self.ledger.unresolved_fingerprint(self._fingerprint("draft")) or
