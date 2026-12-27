@@ -320,6 +320,7 @@
           </div>
           <p class="ocr-summary">UIA 트리 조회와 별개로 사용할 수 있어요. 현재 카카오톡 검색칸 또는 말풍선 입력칸에 포커스를 먼저 두세요. 카톡 메시지를 전송하거나 로그인하지 않아요.</p>
           <p id="uia-number-status" class="notice" role="status" aria-live="polite"></p>
+
         </section>
         <details class="card fold" id="diagnostics-details">
           <summary><span>상세 진단</span><small>기존 단계별 테스트 · UIA</small></summary>
@@ -440,6 +441,22 @@
         </section>
           </div>
         </details>
+          <details id="draft-qa-panel">
+            <summary>작성란 숫자 검수 · 전송 없음</summary>
+            <p class="ocr-summary">열린 방의 정확한 이름을 지정하세요. 서버가 실제 빈 입력값 및 동일한 안전한 지우기 대상을 확인한 경우에만 숫자 키를 입력합니다. UIA 값과 OCR을 별도로 비교하고 해당 숫자만 지웁니다. 미확인 상태에서는 다음 숫자로 넘어가지 않습니다.</p>
+            <div class="controls">
+              <label>현재 방 이름 <input id="draft-qa-room" maxlength="120" autocomplete="off" disabled></label>
+              <label>시작 <input id="draft-qa-start" type="number" min="1" max="100" value="1" step="1" disabled></label>
+              <label>끝 <input id="draft-qa-end" type="number" min="1" max="100" value="1" step="1" disabled></label>
+            </div>
+            <label><input id="draft-qa-confirm" type="checkbox" disabled> 현재 방의 빈 작성란에 숫자만 검수하며, 메시지를 보내지 않는다는 것을 확인합니다. 검수 중 직접 조작하지 않겠습니다.</label>
+            <div class="controls">
+              <button id="draft-qa-run" type="button" disabled>작성란 숫자 검수 시작</button>
+              <button id="draft-qa-stop" type="button" disabled>현재 회차 정리 후 중지</button>
+            </div>
+            <p id="draft-qa-status" class="row-status" role="status" aria-live="polite"></p>
+            <ol id="draft-qa-results" aria-label="숫자별 UIA 및 OCR 검수 결과"></ol>
+          </details>
       </div>
     </details>
     <details class="card fold" id="settings-panel">
@@ -3707,6 +3724,67 @@
     })();
   </script>
   <script>
+    // Only the separate numeric QA route, never a general input/send action.
+    (() => {
+      const el=id=>document.getElementById("draft-qa-"+id);
+      const room=el("room"), first=el("start"), last=el("end"), agree=el("confirm"),
+        run=el("run"), stop=el("stop"), status=el("status"), results=el("results");
+      let busy=false, stopRequested=false;
+      const valid=()=>typeof crypto?.randomUUID==="function" && !!room.value.trim() &&
+        room.value===room.value.trim() && Number.isInteger(first.valueAsNumber) &&
+        Number.isInteger(last.valueAsNumber) && first.valueAsNumber>=1 &&
+        last.valueAsNumber<=100 && first.valueAsNumber<=last.valueAsNumber;
+      const sync=()=>{
+        for(const field of [room,first,last,agree]) field.disabled=!token||busy;
+        run.disabled=!token||busy||!agree.checked||!valid();
+        stop.disabled=!busy||stopRequested;
+      };
+      for(const field of [room,first,last,agree]) {
+        field.addEventListener("input",sync);
+        field.addEventListener("change",sync);
+      }
+      window.addEventListener("kakao-chat-session",()=>{ if(!token){agree.checked=false;stopRequested=true;}sync(); });
+      stop.addEventListener("click",()=>{stopRequested=true;status.textContent="현재 회차 결과를 확인한 뒤 중지합니다.";sync();});
+      run.addEventListener("click",async()=>{
+        if(!token||busy||!agree.checked||!valid())return;
+        const session=token, name=room.value, start=first.valueAsNumber,end=last.valueAsNumber;
+        let completed=0, ui=0, ocr=0, attempted=0;
+        busy=true;stopRequested=false;agree.checked=false;results.replaceChildren();sync();
+        try{
+          for(let n=start;n<=end&&!stopRequested;n++){
+            if(session!==token||!token)throw new Error("세션 변경");
+            status.textContent=n+"번 검수 중 · 완료 "+completed+" / "+(end-start+1);
+            // A request ID is generated once. Poll only; no auto-retry.
+            const data=await tabJob("/v1/desktop/chat-send/draft-qa",
+              {room:name,number:n,request_id:crypto.randomUUID(),confirmed:true},
+              ()=>busy&&session===token);
+            if(!data||data.number!==n||data.send_dispatched!==false)throw new Error("검수 결과 미확인");
+            attempted++;
+            if(data.uia_after==="exact")ui++;
+            if(data.ocr==="exact")ocr++;
+            if(data.state==="complete"&&data.cleanup_verified===true&&data.cleanup_ocr==="empty")completed++;
+            const item=document.createElement("li");
+            item.textContent=n+" · "+data.state+" · 입력 "+data.input_dispatch+" · UIA "+
+              data.uia_before+" → "+data.uia_after+" · 직접 값 "+(data.value_before||"미제공")+" → "+(data.value_after||"미제공")+
+              " · OCR "+data.ocr+" · 삭제 값 "+(data.cleanup_value||"미제공")+" / 화면 "+data.cleanup_ocr+(data.reason?" · "+data.reason:"");
+            results.appendChild(item);
+            if(data.state!=="complete"||data.cleanup_verified!==true||data.cleanup_ocr!=="empty"){
+              stopRequested=true;
+              status.textContent="검수 중지 · 완료 "+completed+" / "+(end-start+1)+
+                " · UIA 정확 "+ui+" · OCR 정확 "+ocr+" · "+(data.reason||"정리 확인 필요");
+            }
+          }
+          if(!stopRequested)status.textContent="검수 완료 · "+completed+" / "+(end-start+1)+" · UIA 정확 "+ui+" · OCR 정확 "+ocr+" · 전송 0회";
+          else status.textContent += " · 요청 응답 "+attempted+"회 · 다음 숫자는 실행하지 않았어요.";
+        }catch(error){
+          status.textContent="검수 중지 · 완료 "+completed+" · 결과를 확인하지 못했어요 ("+
+            (error.code||"qa_result_unconfirmed")+") · 같은 번호 자동 재시도 없음.";
+        }finally{busy=false;sync();}
+      });
+      sync();
+    })();
+  </script>
+  <script>
     (() => {
       const el = key => document.getElementById("notice-archive" + (key ? "-" + key : ""));
       const panel = el(""), refresh = el("refresh"), state = el("state"), list = el("list");
@@ -4562,5 +4640,7 @@
       sync();
     })();
   </script>
+
+
 </body>
 </html>
