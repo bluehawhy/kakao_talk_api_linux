@@ -16,8 +16,10 @@
 
 class FakeApi final : public ApiClient {
 public:
-    int calls=0, draftCalls=0, sendCalls=0, readCalls=0;
-    QString chosen, favorite;
+    int calls=0, draftCalls=0, sendCalls=0, readCalls=0, openCalls=0;
+    QString chosen, favorite, removed;
+    bool staleFavorite=false, ambiguousFavorite=false;
+    int rebindCalls=0;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
     bool loggedIn=false,credentialsExact=false;
     bool wrongRoom=false, sessionBodyEmpty=false;
@@ -43,20 +45,36 @@ public:
         }
         else if(path=="/v1/desktop-app/rooms" && method=="GET"){
             QJsonArray rows;
-            for(int i=0;i<6;i++)
-                rows.append(QJsonObject{{"id",QString::number(i)},{"name","Same label"},{"can_open",true}});
+            for(int i=0;i<6;i++){
+                bool unique=i==2&&!ambiguousFavorite;
+                auto row=QJsonObject{{"id",QString::number(i)},{"name",i==2||(ambiguousFavorite&&i==3)?"Unique room":"Duplicate room"},
+                                     {"label","Same display"},{"can_open",unique}};
+                if(!staleFavorite&&!favorite.isEmpty()&&QString::number(i)==favorite){
+                    row["favorite"]=true;row["favorite_id"]="saved-favorite";
+                }
+                rows.append(row);
+            }
             QJsonArray favorites;
-            if(!favorite.isEmpty()) favorites.append(QJsonObject{{"id",favorite},{"name","Same label"},{"can_open",true},{"favorite",true}});
+            if(!favorite.isEmpty()) favorites.append(QJsonObject{{"id","saved-favorite"},{"favorite_id","saved-favorite"},
+                           {"name","Unique room"},{"label","Unique room"},{"can_open",!staleFavorite},{"favorite",true}});
             result.body={{"state","recent"},{"rooms",rows},{"favorites",favorites}};
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="open"){
-            chosen=body.value("id").toString();
-            result.body={{"state","opened"},{"room_id","room-"+chosen},{"name","Same label"}};
+            ++openCalls;chosen=body.value("id").toString();
+            result.body={{"state","opened"},{"room_id","room-"+chosen},{"name","Unique room"}};
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite"){
             favorite=body.value("id").toString();
-            result.body={{"state","favorited"}};
+            result.body={{"state","favorite"},{"favorite_id","saved-favorite"}};
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="rebind"){
+            ++rebindCalls;
+            if(body.value("favorite_id")!="saved-favorite"||body.value("id")!="2")result.status=409;
+            else{staleFavorite=false;favorite=body.value("id").toString();result.body={{"state","rebind"},{"favorite_id","saved-favorite"}};}
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="unfavorite"){
+            removed=body.value("id").toString();
+            if(removed!="saved-favorite")result.status=409;
+            else{favorite.clear();result.body={{"state","unfavorite"}};}
         }else if(path.startsWith("/v1/desktop-app/room?")){
             ++readCalls;
-            result.body={{"room_id",wrongRoom?"incorrect":"room-"+chosen},{"name","Same label"},
+            result.body={{"room_id",wrongRoom?"incorrect":"room-"+chosen},{"name","Unique room"},
                          {"messages",QJsonArray{
                           QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
                           QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
@@ -216,6 +234,45 @@ private slots:
         QVERIFY(btn("kakaoLogout")->isVisible());
         QVERIFY(!btn("kakaoLogout")->isEnabled());
     }
+    void staleFavoriteRebindExplicitly(){
+        FakeApi api;
+        api.favorite="2";api.staleFavorite=true;api.ambiguousFavorite=true;
+        MainWindow window(&api);window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        auto field=[&](const char *name){return window.findChild<QLineEdit*>(name);};
+        field("serverUrl")->setText("https://synthetic.invalid/favorites-rebind");
+        field("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();
+        btn("refreshRooms")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        QVERIFY(favorites&&recent);QCOMPARE(favorites->count(),1);
+        const auto clickFavorite=[&]{
+            QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        };
+        clickFavorite();QCOMPARE(api.openCalls,0);QVERIFY(!btn("rebindFavorite")->isEnabled());
+        QCOMPARE(api.rebindCalls,0);
+        api.ambiguousFavorite=false;
+        btn("refreshRooms")->click();
+        clickFavorite();QCOMPARE(api.openCalls,0);QVERIFY(btn("rebindFavorite")->isEnabled());
+        QTimer::singleShot(0,&window,[]{
+            auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(dialog)dialog->button(QMessageBox::No)->click();
+        });
+        btn("rebindFavorite")->click();
+        QCOMPARE(api.rebindCalls,0);
+        QTimer::singleShot(0,&window,[]{
+            auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(dialog)dialog->button(QMessageBox::Yes)->click();
+        });
+        btn("rebindFavorite")->click();QCOMPARE(api.rebindCalls,1);QCOMPARE(api.openCalls,0);
+        clickFavorite();QCOMPARE(api.openCalls,1);QCOMPARE(api.chosen,QString("saved-favorite"));
+        // Removing via the recent row uses the persistent favorite ID, not its transient row ID.
+        QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
+        QVERIFY(btn("toggleFavorite")->isEnabled());
+        btn("toggleFavorite")->click();QCOMPARE(api.removed,QString("saved-favorite"));
+        QCOMPARE(favorites->count(),0);
+    }
     void syntheticRoomSelectionDraftSendAndLock_data(){
         QTest::addColumn<bool>("switchRoom");
         QTest::newRow("single-send-lock") << false;
@@ -245,15 +302,20 @@ private slots:
         QVERIFY(rooms);QCOMPARE(rooms->count(),5);
         // All rows share the same label. Only the opaque selected row ID may be sent.
         QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(2)).center());
+        QVERIFY(!btn("openRoom"));
+        QCOMPARE(api.chosen,QString("2"));QCOMPARE(api.openCalls,1);QCOMPARE(api.readCalls,1);
+        QTest::mouseDClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(2)).center());
+        QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(2)).center());
+        QCOMPARE(api.openCalls,1);
         QVERIFY(btn("toggleFavorite")->isEnabled());
         btn("toggleFavorite")->click();
         QCOMPARE(api.favorite,QString("2"));
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QVERIFY(favorites);QCOMPARE(favorites->count(),1);
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QVERIFY(btn("openRoom")->isEnabled());
-        btn("openRoom")->click();
-        QCOMPARE(api.chosen,QString("2"));QCOMPARE(api.readCalls,1);
+        QCOMPARE(api.chosen,QString("saved-favorite"));QCOMPARE(api.openCalls,2);QCOMPARE(api.readCalls,2);
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QCOMPARE(api.openCalls,2);
         const auto incoming=window.findChildren<QWidget*>("incomingBubble");
         const auto outgoing=window.findChildren<QWidget*>("outgoingBubble");
         QCOMPARE(incoming.size(),1);QCOMPARE(outgoing.size(),1);
@@ -265,8 +327,13 @@ private slots:
         btn("inputDraft")->click();QCOMPARE(api.draftCalls,0);
         compose->setPlainText(QStringLiteral("테스트 초안"));
         QVERIFY(btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
+        QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(3)).center());
+        QCOMPARE(api.openCalls,2);QCOMPARE(compose->toPlainText(),QStringLiteral("테스트 초안"));
         btn("inputDraft")->click();QCOMPARE(api.draftCalls,1);
         QVERIFY(btn("sendMessage")->isEnabled());QVERIFY(!btn("inputDraft")->isEnabled());
+        QVERIFY(!rooms->isEnabled());QVERIFY(!favorites->isEnabled());
+        QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(4)).center());
+        QCOMPARE(api.openCalls,2);
         if(switchRoom){
             api.wrongRoom=true;
             btn("refreshMessages")->click();

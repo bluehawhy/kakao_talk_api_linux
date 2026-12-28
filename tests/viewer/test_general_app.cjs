@@ -18,7 +18,7 @@ function fixture(registered=false,reply={}){
     "/enroll":()=>({registered:true,expires_at:expiry()}),
     "/session":()=>({session_token:session,expires_at:expiry()}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
-    "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
+    "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"device",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
     ["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",messages:[{status:"read",direction:"incoming",text:"<test>",timestamp:"오후 1:00"}]}),
     "/action":body=>body.action==="draft"?{state:"draft_verified"}:{state:"dispatched_unconfirmed"},
     ["/send/"+req]:()=>({state:"outgoing_bubble_verified"}),...reply};
@@ -81,4 +81,33 @@ test("one explicit login installs then starts then submits once; repeated status
 test("device issuance, listing and administrative revocation are terminal-only",()=>{
   assert.match(html,/서버 터미널에서 관리자가 발급한 일회용 등록 코드/);
   assert.doesNotMatch(html,/app-device-admin|X-Kakao-Control-Authorization/);
+});
+test("device favorite stale rows explicitly rebind and remove by durable ID only",async()=>{
+  const favorite="F".repeat(32),fresh="G".repeat(32),other="H".repeat(32);
+  let rebound=false,removed=false;
+  const f=fixture(true,{"/rooms":body=>{
+    if(body?.action==="rebind"){assert.deepEqual(body,{action:"rebind",id:fresh,favorite_id:favorite});rebound=true;return {state:"rebound"};}
+    if(body?.action==="unfavorite"){assert.equal(body.id,favorite);removed=true;return {state:"unfavorited"};}
+    return {state:"recent",favorite_scope:"device",rooms:[{id:fresh,name:"테스트",label:"테스트 · 최신 미리보기",can_open:true,favorite:rebound,favorite_id:rebound?favorite:undefined},{id:other,name:"다른 방",can_open:true}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:rebound,favorite:true}]};}});
+  await flush();await f.el("connect").fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
+  let li=f.el("favorites").children[0];
+  assert.match(li.children[0].textContent,/재확인 필요/);
+  assert.equal(li.children[0].disabled,true);
+  await li.children[0].fire("click");assert.equal(f.calls.filter(c=>c.body?.action==="open").length,0);
+  assert.equal(li.children[2].textContent,"재연결");
+  await li.children[2].fire("click");assert.equal(rebound,true);
+  await f.el("recent").children[0].children[1].fire("click");assert.equal(removed,true);
+  assert.deepEqual(f.stored,{});
+});
+test("ambiguous same-name recent rows never offer stale favorite rebind and stale removal uses saved ID",async()=>{
+  const favorite="F".repeat(32),other="G".repeat(32);let removed=false;
+  const f=fixture(true,{"/rooms":body=>{
+    if(body?.action==="unfavorite"){assert.equal(body.id,favorite);removed=true;return {state:"unfavorited"};}
+    return {state:"recent",favorite_scope:"device",rooms:[{id:row,name:"테스트",can_open:true},{id:other,name:"테스트",can_open:false}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:false,favorite:true}]};
+  }});
+  await flush();await f.el("connect").fire("click");
+  const li=f.el("favorites").children[0];assert.match(li.children[2].textContent,/유일하게 확인된 방이 없습니다/);
+  await li.children[1].fire("click");assert.equal(removed,true);
+  assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
 });

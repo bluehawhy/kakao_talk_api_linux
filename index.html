@@ -229,7 +229,7 @@
         <div class="controls"><h2>최근 채팅 5개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
         <ul id="app-recent" class="app-rooms"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
-        <small>즐겨찾기는 현재 서버 세션 동안만 유지됩니다. 동일 채팅방을 확인할 수 없다면 목록을 다시 조회하세요.</small>
+        <small>즐겨찾기는 등록 기기별로 서버에 저장됩니다. 다시 연결할 방을 확인할 수 없다면 최근 채팅 목록을 새로고침하세요. 이름만으로 자동 연결하지 않습니다.</small>
       </section>
       <section class="card app-card" aria-label="채팅 내용">
         <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
@@ -4040,33 +4040,64 @@
         uncertain=false;clearRoom();rows=[];favs=[];renderRooms();draftNote("입력 잠금만 해제했습니다. 방을 다시 선택하면 서버가 빈 작성란과 실제 원문을 다시 검증합니다.");sync();
       });
       function renderRooms(){
-        for(const [target,items] of [[ui.recent,rows],[ui.favorites,favs]]){
+        for(const [target,items,isFavoriteList] of [[ui.recent,rows,false],[ui.favorites,favs,true]]){
           target.replaceChildren();
           for(const row of items){
             if(!safeId(row.id)||typeof row.name!=="string")continue;
             const li=document.createElement("li"),open=document.createElement("button"),star=document.createElement("button");
-            open.type=star.type="button";open.textContent=row.label||row.name;star.textContent=row.favorite?"★":"☆";
-            if(!row.can_open){open.dataset.proven="no";open.textContent+=" · 재확인 필요";}
-            star.setAttribute("aria-label",row.favorite?"즐겨찾기 해제":"즐겨찾기 추가");
+            const favorite=isFavoriteList||row.favorite===true;
+            const favoriteId=isFavoriteList?row.id:row.favorite_id;
+            const openId=isFavoriteList?(row.open_id||row.id):row.id;
+            open.type=star.type="button";open.textContent=row.label||row.name;star.textContent=favorite?"★":"☆";
+            if(row.can_open!==true||!safeId(openId)){open.dataset.proven="no";open.textContent+=" · 재확인 필요";}
+            if(favorite&&!safeId(favoriteId))star.dataset.proven="no";
+            star.setAttribute("aria-label",favorite?"즐겨찾기 해제":"즐겨찾기 추가");
             open.addEventListener("click",()=>run(async()=>{
-              if(staged||uncertain||pending||pendingBroken||row.can_open!==true)return;
-              clearRoom();const d=await request("/rooms",{action:"open",id:row.id});
+              if(staged||uncertain||pending||pendingBroken||row.can_open!==true||!safeId(openId))return;
+              clearRoom();const d=await request("/rooms",{action:"open",id:openId});
               if(d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
               room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
             }));
             star.addEventListener("click",()=>run(async()=>{
               if(staged||uncertain||pending||pendingBroken)return;
-              await request("/rooms",{action:row.favorite?"unfavorite":"favorite",id:row.id});await roomsRead();
+              if(favorite&&!safeId(favoriteId))return;
+              if(favorite&&!window.confirm("이 즐겨찾기를 해제할까요?"))return;
+              await request("/rooms",{action:favorite?"unfavorite":"favorite",id:favorite?favoriteId:row.id});await roomsRead();
             }));
-            li.append(open,star);target.append(li);
+            li.append(open,star);
+            if(isFavoriteList&&row.can_open!==true){
+              // Compare every displayed candidate, including ambiguous ones.
+              // Only a single exact name with separately proven openability
+              // may be offered. Naming equality is a UI suggestion, not identity.
+              const matches=rows.filter(r=>r.name===row.name);
+              const candidate=matches.length===1&&matches[0].can_open===true&&safeId(matches[0].id)?matches[0]:null;
+              if(candidate){
+                const reconnect=document.createElement("button");
+                reconnect.type="button";reconnect.textContent="재연결";
+                reconnect.setAttribute("aria-label","현재 최근 채팅 행을 즐겨찾기에 다시 연결");
+                reconnect.addEventListener("click",()=>run(async()=>{
+                  if(staged||uncertain||pending||pendingBroken)return;
+                  if(rows.filter(r=>r.name===row.name).length!==1||!rows.includes(candidate)||candidate.can_open!==true)return;
+                  const label=candidate.label||candidate.name;
+                  if(!window.confirm("현재 목록의 다음 행을 직접 확인하고 즐겨찾기에 다시 연결할까요?\n"+label+"\n동일한 대화방인지 확인한 뒤 승인하세요."))return;
+                  await request("/rooms",{action:"rebind",id:candidate.id,favorite_id:row.id});await roomsRead();
+                }));
+                li.append(reconnect);
+              }else{
+                const help=document.createElement("small");
+                help.textContent="최근 목록에서 유일하게 확인된 방이 없습니다. 목록을 새로고침해 주세요.";li.append(help);
+              }
+            }
+            target.append(li);
           }
         }
       }
       async function roomsRead(){
         clearRoom();rows=[];favs=[];renderRooms();
         const d=await request("/rooms");
-        if(d.state!=="recent"||!Array.isArray(d.rooms)||!Array.isArray(d.favorites))throw Error("rooms_unverified");
-        rows=d.rooms.slice(0,5);favs=d.favorites.slice(0,100);renderRooms();
+        if(d.state!=="recent"||d.favorite_scope!=="device"||!Array.isArray(d.rooms)||!Array.isArray(d.favorites))throw Error("rooms_unverified");
+        rows=d.rooms.slice(0,5);favs=d.favorites.slice(0,20);renderRooms();
+        if(d.list_state==="unverified")say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
       }
       ui["rooms-refresh"].addEventListener("click",()=>{if(!locked())return run(roomsRead);});
       async function readRoom(){

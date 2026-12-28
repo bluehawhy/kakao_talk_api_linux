@@ -35,7 +35,8 @@ class NativeAppHttpTests(TestCase):
         self.current=self.stack.enter_context(patch.object(main,"_current_chat"))
         self.focus=Focus(10,10,"synthetic room",20,"synthetic start")
         self.rooms.guard_room.return_value=self.focus
-        self.rooms.list.return_value={"state":"recent","rooms":[],"favorites":[]}
+        self.rooms.list.return_value={"state":"recent","rooms":[],"favorites":[],"favorite_scope":"device"}
+        self.rooms.action.return_value={"state":"rebind","favorite_id":"F"*32}
         self.ledger=self.stack.enter_context(patch.object(main._web_chat_send,"ledger"))
         self.ledger.read.return_value=None
         self.current.draft.return_value={"state":"draft_verified"}
@@ -141,3 +142,18 @@ class NativeAppHttpTests(TestCase):
             self.assertEqual(self.client.get(P+"/status",headers=headers).json()["account_state"],"logged_in")
         self.assertEqual(self.client.post(P+"/kakao/logout",headers=headers,json={"confirm":True}).json()["detail"]["code"],"app_kakao_logout_unverified")
         self.assertEqual(self.client.post(P+"/kakao/login",headers=headers,json={"username":"sensitive-invalid-value","password":123}).json(),{"detail":{"code":"invalid_app_request"}})
+
+
+    def test_exact_favorite_rebind_is_bound_to_device_principal(self):
+        headers=self.native()
+        room="R"*32
+        favorite="F"*32
+        self.assertEqual(self.client.post(P+"/rooms",headers=headers,json={"action":"rebind","id":room}).status_code,422)
+        self.assertEqual(self.client.post(P+"/rooms",headers=headers,json={"action":"open","id":room,"favorite_id":favorite}).status_code,422)
+        self.rooms.action.assert_not_called()
+        result=self.client.post(P+"/rooms",headers=headers,json={"action":"rebind","id":room,"favorite_id":favorite})
+        self.assertEqual(result.status_code,200)
+        args,kwargs=self.rooms.action.call_args
+        self.assertEqual(args[1:3],("rebind",room))
+        self.assertEqual(kwargs["favorite_id"],favorite)
+        self.assertEqual(kwargs["principal"],self.registry.authorize(headers["X-Kakao-Device-Authorization"]))

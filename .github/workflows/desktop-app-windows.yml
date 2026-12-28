@@ -49,9 +49,15 @@ jobs:
           Copy-Item "build/desktop/Release/KakaoDesktop.exe" "dist/KakaoDesktop/"
           & "$qt/bin/windeployqt.exe" --release --compiler-runtime --no-translations "dist/KakaoDesktop/KakaoDesktop.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path "dist/KakaoDesktop/platforms/qwindows.dll")) { throw "Missing Qt Windows platform DLL" }
           Copy-Item "docs/qt-desktop-build.md" "dist/KakaoDesktop/"
+          $required = @("KakaoDesktop.exe","Qt6Core.dll","Qt6Gui.dll","Qt6Widgets.dll","Qt6Network.dll","platforms/qwindows.dll","qt-desktop-build.md")
+          foreach ($file in $required) {
+            if (!(Test-Path "dist/KakaoDesktop/$file")) { throw "Missing package file: $file" }
+            Get-Item "dist/KakaoDesktop/$file" | Select-Object Name,Length
+          }
+          if (!(Get-ChildItem "dist/KakaoDesktop/tls" -Filter "*.dll" -ErrorAction SilentlyContinue)) { throw "Missing Qt TLS backend plugin" }
           Compress-Archive -Path "dist/KakaoDesktop" -DestinationPath "dist/KakaoDesktop-win-x64.zip"
+          Get-FileHash "dist/KakaoDesktop-win-x64.zip" -Algorithm SHA256
       - uses: actions/upload-artifact@v4
         with:
           name: KakaoDesktop-win-x64

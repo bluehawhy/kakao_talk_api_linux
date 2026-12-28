@@ -2404,8 +2404,9 @@ _app_rooms = AppRooms(_current_chat)
 
 class AppRoomRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["open", "favorite", "unfavorite"]
+    action: Literal["open", "favorite", "unfavorite", "rebind"]
     id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    favorite_id: StrictStr|None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
 
 
 @app.get("/v1/desktop/chat-send/app-rooms")
@@ -2417,7 +2418,7 @@ def app_recent_rooms(request: Request, authorization: str | None = Header(defaul
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        return JSONResponse(_app_rooms.list(owner,auth),headers=NO_STORE)
+        return JSONResponse(_app_rooms.list(owner,auth,principal=request.state.app_principal),headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -2431,7 +2432,11 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth),headers=NO_STORE)
+        if (body.action=="rebind")!=(body.favorite_id is not None):
+            raise NamedChatError("invalid_chat_request",422)
+        return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth,
+                                              principal=request.state.app_principal,
+                                              favorite_id=body.favorite_id),headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
 

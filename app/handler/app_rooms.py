@@ -6,6 +6,7 @@ import time
 
 from app.desktop.desktop_control import desktop_transaction, DesktopError, _run
 from app.handler.auto_self_room import _main_shell
+from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
 from app.handler.named_chat import NamedChatError
@@ -61,15 +62,17 @@ class Session:
     snapshot: tuple | None = None
     tickets: dict = field(default_factory=dict)
     favorites: dict = field(default_factory=dict)
+    kinds: dict = field(default_factory=dict)
     active: tuple | None = None
     ready: bool = False
 
 
 class AppRooms:
-    def __init__(self, current, *, clock=time.monotonic):
+    def __init__(self, current, *, clock=time.monotonic, registry=None):
         self.current=current
         self.clock=clock
         self.sessions={}
+        self.registry=device_registry if registry is None else registry
 
     def _session(self, owner):
         now=self.clock()
@@ -112,40 +115,95 @@ class AppRooms:
         return {"id":ticket,"name":entry.name,"label":entry.label,"favorite":favorite,
                 "can_open":valid and sum(e.name==entry.name for e in entries)==1}
 
-    def list(self,owner,authorize):
+    def list(self,owner,authorize,*,principal=None):
         with desktop_transaction(timeout=5):
             authorize()
+            records=self.registry.list_favorites(principal)
             session=self._session(owner)
             session.active=None
             session.ready=False
-            active=self._main(authorize,activate=True)
-            _,snapshot=self._snapshot(active)
-            _,second=self._snapshot(active)
-            if snapshot!=second:
-                reject("app_room_list_changed")
-            if session.snapshot!=snapshot:
+            try:
+                active=self._main(authorize,activate=True)
+                _,snapshot=self._snapshot(active)
+                _,second=self._snapshot(active)
+                if snapshot!=second:
+                    reject("app_room_list_changed")
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                # A registered device's saved preferences remain available
+                # for deletion when native list evidence is unavailable.
+                # No old ticket, inferred name, or guessed room is actionable.
+                authorize()
+                session.snapshot=None
                 session.tickets={}
+                session.favorites={}
+                session.kinds={}
+                stale=[{"id":r["id"],"favorite_id":r["id"],"name":r["name"],
+                        "label":r["name"],"kind":r["kind"],"favorite":True,"can_open":False} for r in records]
+                return {"state":"recent","list_state":"unverified","rooms":[],"favorites":stale,"favorite_scope":"device"}
+            if session.snapshot!=snapshot:
+                # Explicit refresh may preserve an unchanged *exact* row
+                # while unrelated previews redraw. Same root/process/geometry
+                # and uniqueness in both observations are required, never
+                # title-only or relocated-row matching.
+                prior=session.snapshot
+                kept={}
+                if prior is not None and prior[:3]==snapshot[:3]:
+                    for ticket,entry in session.tickets.items():
+                        if (prior[-1].count(entry)==1 and snapshot[-1].count(entry)==1 and
+                            sum(e.name==entry.name for e in prior[-1])==1 and
+                            sum(e.name==entry.name for e in snapshot[-1])==1 and entry in snapshot[-1][:5]):
+                            kept[ticket]=entry
+                session.tickets=kept
+                session.favorites={fid:ticket for fid,ticket in session.favorites.items() if ticket in kept}
+                session.kinds={ticket:kind for ticket,kind in session.kinds.items() if ticket in kept}
                 session.snapshot=snapshot
             entries=snapshot[-1]
             session.ready=True
             for entry in entries[:5]:
                 if entry not in session.tickets.values():
                     session.tickets[secrets.token_urlsafe(24)]=entry
-            recent=[self._wire(ticket,e,entries,ticket in session.favorites)
-                    for e in entries[:5] for ticket,value in session.tickets.items() if value==e]
-            favorites=[self._wire(ticket,e,entries,True,valid=session.tickets.get(ticket)==e)
-                       for ticket,e in session.favorites.items()]
-            return {"state":"recent","rooms":recent,"favorites":favorites,"favorite_scope":"session"}
+            durable={record["id"]:record for record in records}
+            # Drop bindings if another request removed a durable preference.
+            session.favorites={fid:ticket for fid,ticket in session.favorites.items()
+                               if fid in durable and ticket in session.tickets}
+            by_ticket={ticket:fid for fid,ticket in session.favorites.items()}
+            recent=[]
+            for entry in entries[:5]:
+                for ticket,value in session.tickets.items():
+                    if value==entry:
+                        fid=by_ticket.get(ticket)
+                        recent.append({**self._wire(ticket,entry,entries,fid is not None),
+                                       **({"favorite_id":fid} if fid is not None else {})})
+            favorites=[]
+            for fid,record in durable.items():
+                ticket=session.favorites.get(fid)
+                entry=session.tickets.get(ticket)
+                valid=(entry is not None and entry.name==record["name"] and
+                       sum(e.name==entry.name for e in entries)==1)
+                # Do not preserve or return a stale private preview. The
+                # durable entry is only the user's explicitly saved label.
+                favorites.append({"id":fid,"favorite_id":fid,"name":record["name"],
+                                  "label":record["name"],"kind":record["kind"],
+                                  "favorite":True,"can_open":valid})
+            authorize()
+            return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"device"}
 
-    def action(self,owner,action,ticket,authorize):
+    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
         with desktop_transaction(timeout=5):
             authorize()
             session=self._session(owner)
+            durable={r["id"]:r for r in self.registry.list_favorites(principal)}
             if action=="unfavorite":
-                if ticket not in session.favorites:
+                fid=favorite_id or ticket
+                if fid not in durable:
                     reject("app_room_ticket_expired")
-                del session.favorites[ticket]
+                authorize()
+                self.registry.delete_favorite(principal,fid)
+                session.favorites.pop(fid,None)
                 return {"state":"unfavorite"}
+            from_favorite=ticket if action=="open" and ticket in durable else None
+            if from_favorite is not None:
+                ticket=session.favorites.get(from_favorite)
             entry=session.tickets.get(ticket)
             if entry is None or not session.ready:
                 reject("app_room_ticket_expired")
@@ -154,11 +212,47 @@ class AppRooms:
             if snapshot!=session.snapshot:
                 reject("app_room_list_changed")
             if action=="favorite":
-                if len(session.favorites)>=20 and ticket not in session.favorites:
-                    reject("app_favorites_full")
-                session.favorites[ticket]=entry
-                return {"state":"favorite"}
-            if action!="open" or sum(e.name==entry.name for e in snapshot[-1])!=1:
+                if favorite_id is not None:
+                    reject("invalid_app_room_request")
+                bound=next((fid for fid,value in session.favorites.items()
+                            if value==ticket and fid in durable),None)
+                if bound is None:
+                    authorize()
+                    record=self.registry.add_favorite(principal,entry.name,session.kinds.get(ticket,"unknown"))
+                    bound=record["id"]
+                    session.favorites[bound]=ticket
+                return {"state":"favorite","favorite_id":bound}
+            rebind_kind=None
+            if action=="rebind":
+                record=durable.get(favorite_id)
+                if (record is None or record["name"]!=entry.name or
+                        sum(e.name==entry.name for e in snapshot[-1])!=1):
+                    # Recent row proof has no independently verified room
+                    # type. Never guess a stored known type or same-name row.
+                    reject("app_favorite_rebind_unverified")
+                if favorite_id in session.favorites and session.favorites[favorite_id]!=ticket:
+                    reject("app_favorite_rebind_unverified")
+                if any(fid!=favorite_id and linked==ticket and fid in durable
+                       for fid,linked in session.favorites.items()):
+                    reject("app_favorite_rebind_unverified")
+                named=active.snapshot_names(entry.name)
+                if project(named)!=snapshot[-1]:
+                    reject("app_room_list_changed")
+                states=_filtered_list_observation(named,entry.name)
+                if states is None or states.count((entry.geometry,"exact"))!=1 or any(
+                        state!="different" for geo,state in states if geo!=entry.geometry):
+                    reject("app_favorite_rebind_unverified")
+                authorize()
+                if record["kind"]=="unknown":
+                    session.favorites[favorite_id]=ticket
+                    return {"state":"rebind","favorite_id":favorite_id}
+                # Known kind requires independently opening the explicitly
+                # selected exact row, then observing the matching type. No
+                # send/draft or automatic title-only selection occurs.
+                rebind_kind=record["kind"]
+            if ((action!="open" and rebind_kind is None) or
+                    (action=="open" and favorite_id is not None) or
+                    sum(e.name==entry.name for e in snapshot[-1])!=1):
                 reject("room_ambiguous")
             # Ask the existing independent exact-title provider, then select
             # the same reviewed row by geometry; never search again by title.
@@ -186,9 +280,53 @@ class AppRooms:
             result=self.current._finish_open(focus,authorize)
             if result["state"]!="opened":
                 reject("app_room_open_unconfirmed")
+            # Only the independently observed provider type of this very
+            # opened room is persisted. No type inference from row title.
+            kind,source=result.get("room_kind"),result.get("room_kind_source")
+            verified_kind=kind if (kind,source) in {
+                ("one_to_one","uia_type"),("one_to_one","msaa_type"),
+                ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),
+                ("self","uia_type"),("self","msaa_type")} else "unknown"
+            authorize()
+            self.current.hybrid._guard_room(focus,authorize)
+            if rebind_kind is not None:
+                if verified_kind!=rebind_kind:
+                    session.favorites.pop(favorite_id,None)
+                    reject("app_favorite_rebind_unverified")
+                session.favorites[favorite_id]=ticket
+                session.kinds[ticket]=verified_kind
+                session.ready=True
+                # Rebind only: no action-capable current-room token is
+                # issued. The user explicitly opens it from the new list.
+                return {"state":"rebind","favorite_id":favorite_id}
+            if verified_kind!="unknown":
+                session.kinds[ticket]=verified_kind
+            else:
+                session.kinds.pop(ticket,None)
+            for fid,linked in list(session.favorites.items()):
+                if linked!=ticket or fid not in durable:
+                    continue
+                prior=durable[fid]["kind"]
+                if prior!="unknown" and verified_kind!=prior:
+                    # A stored kind must not survive contradictory/missing
+                    # proof for an opening from that favorite.
+                    del session.favorites[fid]
+                    if from_favorite==fid:
+                        reject("app_favorite_rebind_unverified")
+                    continue
+                if prior=="unknown" and verified_kind!="unknown":
+                    authorize()
+                    self.registry.update_favorite_kind(principal,fid,verified_kind)
+            authorize()
+            self.current.hybrid._guard_room(focus,authorize)
             room_id=secrets.token_urlsafe(24)
             session.active=(room_id,focus)
-            return {"state":"opened","room_id":room_id,"name":focus.title}
+            # A successful exact open completes the attempted operation;
+            # subsequent user actions must re-activate the main and recheck
+            # the entire cached row list, not trust the old coordinates.
+            session.ready=True
+            return {"state":"opened","room_id":room_id,"name":focus.title,
+                    "room_kind":verified_kind}
 
     def guard_room(self,owner,room_id,authorize):
         """Caller holds desktop transaction; verify opaque token and actual Focus."""

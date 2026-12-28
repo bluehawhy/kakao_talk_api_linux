@@ -21,10 +21,13 @@ GLOBAL_ATTEMPTS = 60
 PEER_ATTEMPTS = 12
 MAX_PENDING_CODES = 16
 MAX_DEVICES = 128
+MAX_FAVORITES = 20
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 _CODE = re.compile(r"[A-HJ-NP-Z2-9]{16}", re.ASCII)
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{43}", re.ASCII)
 _ID = re.compile(r"[a-f0-9]{32}", re.ASCII)
+_FAVORITE_ID = re.compile(r"[A-Za-z0-9_-]{32}", re.ASCII)
+_FAVORITE_KINDS = frozenset({"unknown", "one_to_one", "group", "self"})
 
 
 @dataclass(frozen=True)
@@ -66,6 +69,7 @@ class DeviceRegistry:
                 os.close(fd)
             conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA secure_delete=ON")
             try:
                 conn.executescript("""
                     CREATE TABLE IF NOT EXISTS codes(
@@ -75,6 +79,11 @@ class DeviceRegistry:
                         label TEXT NOT NULL, created INTEGER NOT NULL, expires INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS viewer_bindings(
                         digest TEXT PRIMARY KEY, device_id TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS favorites(
+                        id TEXT PRIMARY KEY, device_id TEXT NOT NULL, name TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK(kind IN ('unknown','one_to_one','group','self')),
+                        created_at INTEGER NOT NULL);
+                    CREATE INDEX IF NOT EXISTS favorites_device ON favorites(device_id);
                     CREATE TABLE IF NOT EXISTS attempts(
                         peer TEXT NOT NULL, attempted INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS attempts_time ON attempts(attempted);
@@ -97,6 +106,7 @@ class DeviceRegistry:
         conn.execute("DELETE FROM codes WHERE expires <= ?", (now,))
         conn.execute("DELETE FROM devices WHERE expires <= ?", (now,))
         conn.execute("DELETE FROM viewer_bindings WHERE expires <= ? OR device_id NOT IN (SELECT id FROM devices)", (now,))
+        conn.execute("DELETE FROM favorites WHERE device_id NOT IN (SELECT id FROM devices)")
         conn.execute("DELETE FROM attempts WHERE attempted <= ?", (now - RATE_WINDOW,))
 
     def issue(self, label):
@@ -173,7 +183,74 @@ class DeviceRegistry:
                             (device_id, int(time.time()))).rowcount != 1:
                 raise _failure(404, "app_device_not_found")
             conn.execute("DELETE FROM viewer_bindings WHERE device_id=?", (device_id,))
+            conn.execute("DELETE FROM favorites WHERE device_id=?", (device_id,))
 
+
+    def list_favorites(self, principal):
+        """Return device-owned labels, never a durable Kakao room identifier."""
+        now = int(time.time())
+        with self._database() as conn:
+            self._prune(conn, now)
+            self._assert_principal(conn, principal, now)
+            return [dict(row) for row in conn.execute(
+                "SELECT id,name,kind,created_at FROM favorites WHERE device_id=? ORDER BY created_at,id",
+                (principal.subject,))]
+
+    def add_favorite(self, principal, name, kind="unknown"):
+        """Caller must supply a verified display name ONLY, not the UIA row Name."""
+        if (not isinstance(name, str) or not 1 <= len(name) <= 120 or name.strip() != name
+                or not name.isprintable() or not isinstance(kind, str) or kind not in _FAVORITE_KINDS):
+            raise _failure(400, "app_favorite_invalid")
+        now = int(time.time())
+        with self._database() as conn:
+            self._prune(conn, now)
+            self._assert_principal(conn, principal, now)
+            if conn.execute("SELECT COUNT(*) FROM favorites WHERE device_id=?",
+                            (principal.subject,)).fetchone()[0] >= MAX_FAVORITES:
+                raise _failure(409, "app_favorites_full")
+            favorite_id = secrets.token_urlsafe(24)
+            conn.execute("INSERT INTO favorites VALUES(?,?,?,?,?)",
+                         (favorite_id, principal.subject, name, kind, now))
+            return {"id": favorite_id, "name": name, "kind": kind, "created_at": now}
+
+    def update_favorite_kind(self, principal, favorite_id, kind):
+        """Record a caller-verified kind once; never overwrite conflicting proof."""
+        if (not isinstance(favorite_id, str) or not _FAVORITE_ID.fullmatch(favorite_id)
+                or not isinstance(kind, str) or kind not in _FAVORITE_KINDS - {"unknown"}):
+            raise _failure(400, "app_favorite_invalid")
+        now = int(time.time())
+        with self._database() as conn:
+            self._prune(conn, now)
+            self._assert_principal(conn, principal, now)
+            row = conn.execute(
+                "SELECT id,name,kind,created_at FROM favorites WHERE id=? AND device_id=?",
+                (favorite_id, principal.subject)).fetchone()
+            if row is None:
+                raise _failure(404, "app_favorite_not_found")
+            result = dict(row)
+            if row["kind"] == "unknown":
+                changed = conn.execute(
+                    "UPDATE favorites SET kind=? WHERE id=? AND device_id=? AND kind='unknown'",
+                    (kind, favorite_id, principal.subject)).rowcount
+                if changed != 1:
+                    raise _failure(409, "app_favorite_kind_conflict")
+                result["kind"] = kind
+            elif row["kind"] != kind:
+                raise _failure(409, "app_favorite_kind_conflict")
+            return result
+
+    def delete_favorite(self, principal, favorite_id):
+        if not isinstance(favorite_id, str) or not _FAVORITE_ID.fullmatch(favorite_id):
+            raise _failure(400, "app_favorite_invalid")
+        now = int(time.time())
+        with self._database() as conn:
+            self._prune(conn, now)
+            self._assert_principal(conn, principal, now)
+            if conn.execute("DELETE FROM favorites WHERE id=? AND device_id=?",
+                            (favorite_id, principal.subject)).rowcount != 1:
+                raise _failure(404, "app_favorite_not_found")
+
+    remove_favorite = delete_favorite
 
     @staticmethod
     def _viewer_digest(viewer_authorization):

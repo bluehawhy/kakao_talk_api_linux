@@ -211,3 +211,81 @@ class AppDeviceConsoleTests(TestCase):
                 self.assertEqual(auth.interactive_console(registry, read=read, write=output.append), 0)
                 self.assertEqual(len(registry.list_devices()), 1)
                 registry.authorize("Bearer " + enrolled["device_token"])
+
+
+class AppDeviceFavoritesTests(TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.registry = auth.DeviceRegistry(Path(temp) / "registry")
+        self.clock = self.enterContext(patch.object(auth.time, "time", return_value=1000))
+        a = self.registry.exchange(self.registry.issue("Synthetic A")["code"], "peer")
+        self.clock.return_value += 10
+        b = self.registry.exchange(self.registry.issue("Synthetic B")["code"], "peer")
+        self.a = self.registry.authorize("Bearer "+a["device_token"])
+        self.b = self.registry.authorize("Bearer "+b["device_token"])
+
+    def test_duplicate_names_separate_ids_restart_and_device_isolation(self):
+        first = self.registry.add_favorite(self.a, "Synthetic room")
+        second = self.registry.add_favorite(self.a, "Synthetic room", "group")
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(set(first), {"id", "name", "kind", "created_at"})
+        self.assertEqual(first["kind"], "unknown")
+        reloaded = auth.DeviceRegistry(self.registry.directory)
+        self.assertEqual({x["id"] for x in reloaded.list_favorites(self.a)}, {first["id"], second["id"]})
+        self.assertEqual(reloaded.list_favorites(self.b), [])
+        with self.assertRaises(HTTPException) as failure:
+            reloaded.delete_favorite(self.b, first["id"])
+        self.assertEqual(failure.exception.status_code, 404)
+        reloaded.delete_favorite(self.a, first["id"])
+        self.assertEqual(reloaded.list_favorites(self.a), [second])
+
+    def test_revoke_and_expiry_prune_favorites(self):
+        first = self.registry.add_favorite(self.a, "Synthetic room")
+        second = self.registry.add_favorite(self.b, "Synthetic room")
+        self.clock.return_value = self.a.expiry
+        with self.assertRaises(HTTPException):
+            self.registry.list_favorites(self.a)
+        self.assertEqual(self.registry.list_favorites(self.b), [second])
+        with self.registry._database() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM favorites WHERE id=?", (first["id"],)).fetchone())
+        self.registry.revoke(self.b.subject)
+        with self.registry._database() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM favorites").fetchone()[0], 0)
+        with self.assertRaises(HTTPException):
+            self.registry.add_favorite(self.b, "Synthetic room")
+
+    def test_strict_input_and_limit(self):
+        for name, kind in [("", "unknown"), ("Bad\nname", "unknown"), (" Room", "unknown"),
+                           ("x"*121, "unknown"), ("Room", "invalid"), ("Room", [])]:
+            with self.subTest(name=name, kind=kind), self.assertRaises(HTTPException) as failure:
+                self.registry.add_favorite(self.a, name, kind)
+            self.assertEqual(failure.exception.status_code, 400)
+        for _ in range(auth.MAX_FAVORITES):
+            self.registry.add_favorite(self.a, "Synthetic room")
+        with self.assertRaises(HTTPException) as failure:
+            self.registry.add_favorite(self.a, "Too many")
+        self.assertEqual(failure.exception.status_code, 409)
+        self.registry.add_favorite(self.b, "Other PC room")
+        self.assertEqual(len(self.registry.list_favorites(self.b)), 1)
+
+
+    def test_favorite_kind_once_verified_cas_and_isolation(self):
+        favorite = self.registry.add_favorite(self.a, "Synthetic room")
+        for principal, kind, expected in [(self.b, "group", 404),
+                                          (self.a, "unknown", 400),
+                                          (self.a, "", 400),
+                                          (self.a, [], 400)]:
+            with self.assertRaises(HTTPException) as failure:
+                self.registry.update_favorite_kind(principal, favorite["id"], kind)
+            self.assertEqual(failure.exception.status_code, expected)
+        updated = self.registry.update_favorite_kind(self.a, favorite["id"], "group")
+        self.assertEqual(updated, {**favorite, "kind": "group"})
+        self.assertEqual(self.registry.update_favorite_kind(self.a, favorite["id"], "group"), updated)
+        with self.assertRaises(HTTPException) as failure:
+            self.registry.update_favorite_kind(self.a, favorite["id"], "one_to_one")
+        self.assertEqual(failure.exception.detail, {"code": "app_favorite_kind_conflict"})
+        self.assertEqual(self.registry.list_favorites(self.a), [updated])
+        self.registry.revoke(self.a.subject)
+        with self.assertRaises(HTTPException) as failure:
+            self.registry.update_favorite_kind(self.a, favorite["id"], "group")
+        self.assertEqual(failure.exception.status_code, 401)

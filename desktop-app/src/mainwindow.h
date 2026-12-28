@@ -38,6 +38,8 @@ private:
     void refreshRooms();
     void chooseRoom(QListWidgetItem *item);
     void toggleFavorite();
+    void rebindFavorite();
+    QJsonObject rebindCandidate() const;
     void readRoom();
     void inputDraft();
     void sendDraft();
@@ -50,13 +52,13 @@ private:
     ApiClient *api_;
     bool connected_=false,busy_=false,clientReady_=false,loginSubmitted_=false,accountLoggedIn_=false;
     bool wineInstall_=false,kakaoInstall_=false,startAvailable_=false,staged_=false,draftUncertain_=false,dispatchKnown_=false;
-    QString roomId_, roomName_, pendingId_, verifiedDraft_, apiBase_;
+    QString roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
     QString pendingAccount_, pendingPassword_;
     bool loginFlow_=false, wineRequested_=false, kakaoRequested_=false, startRequested_=false;
     QLineEdit *server_, *deviceCode_, *account_, *password_;
     QLabel *status_, *roomTitle_, *installation_, *draftStatus_, *deviceStatus_, *accountLabel_, *passwordLabel_;
     QPushButton *connect_, *disconnect_, *login_, *kakaoLogout_, *cancelLogin_, *refreshInstall_, *refreshRooms_,
-                *favorite_, *openRoom_, *refreshMessages_, *input_, *send_, *pending_, *resolve_, *registerDevice_, *enroll_, *forgetDevice_;
+                *favorite_, *rebind_, *refreshMessages_, *input_, *send_, *pending_, *resolve_, *registerDevice_, *enroll_, *forgetDevice_;
     QListWidget *recent_, *favorites_;
     QPlainTextEdit *compose_;
     QScrollArea *scroll_;
