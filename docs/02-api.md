@@ -1,6 +1,6 @@
 # API
 
-> 기준 소스: main 7a38dd9 (2026-12-29 KST). FastAPI 경로 및 현재 지원 범위를 정리합니다. 실제 공급자·운영 성공은 [검수 기록](test-runs/)을 참고하세요.
+> 기준 소스: main `3cb8302` (2026-12-29 KST). FastAPI 경로 및 현재 지원 범위를 정리합니다. 실제 공급자·운영 성공은 [검수 기록](test-runs/)을 참고하세요.
 
 ## 호출 및 인증 경계
 
@@ -69,18 +69,211 @@ draft는 기존 작성란의 빈 값·포커스 등 확인 뒤 정확한 원문 
 
 ## 개발자 및 등록 화면 연결
 
-| 경로 | 인증·기능 |
+일반 앱의 방 ID/작성·전송 API와 개발자 도구의 창·요소 단위 검수를 구분합니다. 일반 앱 세션 또는 native(Qt) 기기 토큰만으로 아래 개발자 HTTP API를 호출할 수 없습니다. 이 절의 계약은 [공개 허용 목록](../app/handler/manual_viewer_policy.py), [Desktop 라우트·요청 모델](../app/main.py), [Gateway](../app/gateway.py), [웹 개발자 호출](../index.html)의 교집합을 기준으로 합니다. 허용 목록에 남아 있어도 실제 핸들러가 없거나 OCR 정책으로 차단되는 경로는 별도로 표시합니다.
+
+### 1. 등록 브라우저의 권한 및 호출 예
+
+| 메서드 | 경로 | 요청 및 주요 응답 |
+| --- | --- | --- |
+| POST | `/v1/desktop-app/privileged/session` | 등록 웹 쿠키, **일반 앱** Bearer, JSON `{}`. `session_token`(개발자), `expires_at`(Unix 초), 별도 화면 cookie를 발급(최대15분). |
+| GET | `/v1/desktop/privileged/validate` | **개발자** Bearer로 재검증. `{valid:true,expires_at:…}`. |
+| POST | `/v1/desktop/privileged/logout` | 개발자 권한 종료. `{logged_out:true}`, 화면 쿠키 만료; 카카오 계정 로그아웃 아님. |
+| GET | `/v1/desktop/viewer-status` | 공개 Gateway에서는 개발자 권한 필요. `enabled,state,runtime,installation`; 실제 계정 인증 증거와 다름. |
+| GET | `/healthz` | 공개, `status,runtime,installation`. 설치/실행 단계만 확인하며 로그인 성공을 뜻하지 않음. |
+
+등록된 실제 웹 origin에서 HTTPS로 보내며 `X-Kakao-App-Browser: 1`, `credentials: include`, 해당 단계의 `Authorization: Bearer …`가 필요합니다. `Origin`과 쿠키는 브라우저가 제공하며, 운영 일반 앱 session_token으로 개발자 세션을 발급한 뒤 응답의 **별도 개발자 session_token**을 다음 호출에 사용합니다. 서버는 기기+부모 앱 세션+개발자 세션, 실제 origin 및 사용 시점의 창 소유권을 다시 검사합니다. 쿠키와 토큰을 코드/문서·URL·로그·localStorage에 넣지 않습니다. 웹용 개발자 인증을 native/CORS 우회 또는 임의 Origin 헤더로 대체하는 API는 없습니다. [등록 인증 구현](../app/handler/privileged_viewer.py).
+
+공개 상태 요청 예(자신의 실제 배포 URL로 바꾼 뒤 사용):
+
+```bash
+curl --fail --silent --show-error "https://<API_URL>/<서비스명>/healthz"
+```
+
+이미 등록되어 유효한 일반 앱 세션을 보유한 **해당 웹 애플리케이션 코드 안에서**, 개발자 권한을 명시적으로 요청하고 읽기 전용 창 목록/원문을 확인하는 요청 형태 예:
+
+```javascript
+// apiBase 및 appSessionToken은 기존 웹 세션의 메모리 변수.
+// 임의 웹 페이지/터미널에서 브라우저 자격을 복제해 호출하는 예제가 아님.
+const appHeaders = {
+  "X-Kakao-App-Browser": "1",
+  "Authorization": "Bearer " + appSessionToken,
+  "Content-Type": "application/json"
+};
+const response = await fetch(apiBase + "/v1/desktop-app/privileged/session", {
+  method: "POST", credentials: "include", headers: appHeaders, body: "{}"
+});
+if (!response.ok) throw new Error("개발자 권한 확인 실패");
+const { session_token: developerSessionToken } = await response.json();
+const developerHeaders = {
+  ...appHeaders, "Authorization": "Bearer " + developerSessionToken
+};
+const windows = await fetch(apiBase + "/v1/desktop/chat-send/accessibility/windows", {
+  credentials: "include", headers: developerHeaders
+});
+const snapshot = await fetch(apiBase +
+  "/v1/desktop/chat-send/accessibility/names?scope=auto&image=false&bubbles=true", {
+  method: "POST", credentials: "include", headers: developerHeaders
+});
+// 응답은 실제 사용자의 인증된 UI에서만 표시. 원문/화면을 로그로 남기지 않음.
+```
+
+아래 JSON은 **형식 설명용 가상 값**입니다. 실제 action_ticket, 창 ID, 방 이름, 요청 UUID는 현재의 검증된 서버 응답과 고유한 사용자 요청에서만 사용하며, 문서 예를 복사하여 실제 조작을 실행하지 않습니다. UUID4는 재발송 ID가 아니라 한 번의 요청 결과를 추적하는 고유 식별자입니다. 본문 모델이 있는 요청에는 표에 표시한 필수 필드를 사용합니다. 모델의 지정 외 필드 또는 실제 단계의 잘못된 조합은 422로 거부됩니다.
+
+### 2. 창 선택·크기·화면·UIA 조회
+
+이 절과 다음 절의 짧은 경로는 **`/v1/desktop/chat-send`** 바로 아래입니다. `/v1/desktop/screenshot`만 전체 경로를 표시합니다.
+
+| 메서드 | 경로 | 요청 파라미터 | 주요 응답/제약 |
+| --- | --- | --- | --- |
+| GET | `/accessibility/windows` | 없음 | `state,windows,complete,active_window_id`. 창 행 `id,title,scope,active,x11_window,hwnd`; 목록 미확인/잠금은 빈 목록 또는 `busy/unverified`. |
+| GET | `/accessibility/active` | 없음 | 현재 활성 `state,active_window,switch_room_title`; 창 활성화하지 않음. |
+| POST | `/accessibility/windows/activate` | `{window_id:string}`(목록 반환의 64자리 소문자 hex ID) | `activated/already_active`, 실제 `active_window,active_window_id,raise_requested,above_verified_windows`. 좌표·임의 XID·이름으로 선택하지 않음. |
+| POST | `/accessibility/activate?scope=main` 또는 `?scope=room` | query `scope` 필수 enum, body 선택 `{room_title:string}`(room만 1~120자, main에서는 생략) | 이전에 독립 확인된 정확한 창만 전경으로. 제목을 URL에 넣지 않음. |
+| GET | `/window-mode` | 없음 | `state:observed,mode:normal/partial/maximized,stage,geometry:{before,after,workarea}`. |
+| POST | `/window-mode` | `{action:"maximize"}` 또는 `{action:"restore"}` | 동일 실제 창의 기하 전후 검증, 위 응답 및 필요시 `reason`. 차단도 HTTP 200의 `state:blocked`일 수 있음. |
+| POST | `/maximize-active` | 없음 | 검증된 전경 카카오톡 창 `maximized/already_maximized`; 임의 프로그램 최대화 아님. |
+| POST | `/close-active` | 없음 | 정확한 전경 카카오톡 창에 한 번 닫기 요청, 확인되면 `{state:"closed"}`; 프로세스 강제 종료 아님. |
+| GET | `/v1/desktop/screenshot` | 선택 query: `bind_window=false`, `accessibility_overlay=false`, `login_fields=false` (boolean) | 기본 `image/png`; bind는 `X-Kakao-Window-Id`, `X-Kakao-Window-Region=x,y,width,height`. overlay는 UIA JSON/PNG base64와 가능 시 visual_ticket, login_fields는 로그인 필드 메타데이터 JSON(자격증명 값 아님). |
+| POST | `/accessibility/names` | 선택 query `scope=auto/main/room`, `image=false`, `bubbles=true`; body 없음 | 현재 창 원문/UIA 비교. `bounds,total,rows,name_scope,names`, 가능한 context/provider, room text 및 선택적 png/action_ticket/actionable. 고유 창과 source를 구분; 방 읽기에 행동 ticket 없음. **이 경로 실제 handler는 POST**. GET은 allowlist에 남아 있어도 실제 조회 계약으로 사용하지 않음. |
+| GET | `/accessibility/composer` | 없음 | 활성 방의 작성란 진단 유일 확인 시 `active_window,row_id,bounds,edit_geometry`, 그 외 `state:candidates,candidates,reason` 등; 제공값/값 상태/포커스 증거(읽기 전용). 작성·포커스·전송 없음. |
+| GET | `/uia-tree` | 없음 | **서버 설정의 검증된 자기 채팅방 전용** 구조 `view,bounds,complete,columns,rows`; 다른 일반 방의 원문은 `POST /accessibility/names?scope=room`. |
+| GET | `/bubble-preview` | 없음 | 검증된 현재 방 말풍선 영역 PNG(실제 원본 사진/전체 기록 아님). 읽기 준비 과정에서 동일 창 적합 크기 재검증 가능. |
+| POST | `/visible-bubbles` | `{room_name:string}`(1~120자, 실제 활성 방과 일치) | `room_name,state,items,clipped,limited,surface,clipped_or_limited`; 현재 보이는 원문/방향/시각만 제공, `read/partial/no_detected_text` 및 공급자 미확인 상태 구분. |
+| GET | `/current-room` | 없음 | `{state:"open",room_name,…}` 및 가능한 방 유형, 또는 `{state:"none"}`. 방 열기·본문 읽기·전송 자체를 실행하지 않음. |
+
+UIA 읽기 `bounds=[x,y,width,height]`, 행 `rows=[id,x,y,width,height,control_type,visible,nav,label,actions,flags]`(좌표는 bounds에 대한 상대 위치), `names`의 id/status/source/name을 같은 스냅샷에서 대응합니다. 원문 미제공·충돌은 빈 문자열과 다릅니다. 프레임이 불안정할 때 읽기 전용 Name을 제공하더라도 화면 좌표 및 행동 근거로 사용하지 않습니다. 클릭 가능 여부는 행의 flags나 좌표를 직접 판단하지 않고 서버가 발급한 `actionable`과 현재 `action_ticket`을 사용합니다. `/uia-tree`는 다른 columns 스키마이므로 두 종류의 rows를 섞지 않습니다. 일반 스크린샷에는 사용자의 실제 화면이 포함될 수 있으므로 보호된 UI에서만 처리합니다. 비밀번호 필드 메타데이터와 일반 원문은 별도 정책입니다. [창·UIA 상세](07-desktop-control.md).
+
+### 3. 클릭·키보드 입력 및 검색 (UIA 경로)
+
+| 메서드 | 경로 (`/v1/desktop/chat-send` 하위) | 요청 | 성공/차단 및 실행 범위 |
+| --- | --- | --- | --- |
+| POST | `/accessibility/by-number` | `{mode:"mouse" 또는 "keyboard",id:integer(1~256),ticket:string(20~80 URL-safe)}`. 선택 query `deferred=false`. | 이전 **메인** names 스냅샷에서 발급한 행동 티켓, 같은 세션/창과 현재 행의 role·Name·기하·새 포인터/포커스 증거. mouse는 확인된 대상의 중심점, keyboard는 지원 대상의 네이티브 UIA 동작 또는 친구/채팅 탭의 SetFocus/Space. 응답 `state,reason,action_attempted` 등. 실제 방 전송 버튼 클릭 API가 아님. |
+| POST | `/accessibility/input` | `{text:string}` 1~512자(메인 검색칸 최대32자), 실제 printable 텍스트만. | 현재 확인된 검색 Edit 또는 활성 방의 작성란 포커스 및 빈/정확한 원문 증거. `input_verified/blocked/unconfirmed`, `reason,action_attempted`. 줄바꿈·제어키 입력 거부, 임의 다른 창·직접 전송 없음; 일반 멀티라인은 일반 앱 draft/별도 검증 경로. 세션별 입력 간격 제한. |
+| POST | `/accessibility/input-compare?deferred=true` | `{case:"keys" 또는 "keys_korean" 또는 "paste_ascii" 또는 "paste_korean"}` | 이미 열린 정확한 검색 Edit에 한정된 고정 합성 입력/임시 Notepad 비교(QA). 클립보드 비교 case도 별도 진단일 뿐 일반 입력 fallback 아님. `input_comparison_observed,case,same_active_main,kakao,notepad,restored,cleanup` 및 provider 증거, 원문 없음. 일반 메시지 전송 금지. |
+| POST | `/navigation` | `{action:"chat_tab" 또는 "search_button" 또는 "query_self"}`, 선택 `visual_ticket`(20~80자, query_self만). 선택 `deferred=false`; queue는 chat_tab만. | 고정 공개 메뉴/설정된 자기 채팅 검색만, 자유 키 입력 아님. `state` 등 관측 증거, UIA/창 변경 시 409. |
+| POST | `/live-search` | 단계별 JSON 아래 참고. | 독립 검수: tab → query → results. 실제 방 열기와 전송은 하지 않음. |
+| POST | `/search-count` | `{query:string(1~120),observe_only:boolean=false}`, printable 비공백. 선택 `deferred=false` (검색 실행만 허용). | observe_only는 기존 결과만 읽으며 query 값을 새로 확인하지 않음. 그 외 검증된 검색 직접 입력 후 결과 읽기. `count,candidate_rows,query_uia_verified,query_evidence,full_match_ids,candidate_only_ids,unknown_name_count,result_state,query_render_state` 등. 미제공을 실제 결과 0으로 착각하지 않음, 검색 결과를 자동 열지 않음. |
+
+번호 티켓은 최대90초이며 한 번 사용하면 소진됩니다. 새 조회/창 활성화·기하 변경 뒤 이전 번호를 재사용하지 않습니다. 허용 종류는 `friends_tab/chats_tab/search_button/search_edit/list_item`의 검증된 후보입니다. 조회 결과의 `actionable`에 없는 행은 새 클릭/입력이 허용되지 않습니다. 예시:
+
+```json
+{"mode":"mouse","id":3,"ticket":"<현재 메인 스냅샷 action_ticket>"}
+```
+
+```json
+{"mode":"keyboard","id":4,"ticket":"<새 메인 스냅샷 action_ticket>"}
+```
+
+```json
+{"text":"합성 입력 검수"}
+```
+
+형태가 같아도 실제 값/소유권 증거 없이 실행하지 않습니다. synthetic 예 `{"state":"blocked","reason":"snapshot_expired","action_attempted":false}`는 행동하지 않은 차단, `{"state":"input_verified","reason":null,"action_attempted":true}`는 입력 증거 확인이지 메시지 발송이 아닙니다. `snapshot_row_changed`, `pointer_owner_unverified`, `keyboard_focus_changed`, `invalid_input`, `rate_limited` 등의 차단을 구분합니다. `action_attempted:true`이면서 `unconfirmed`이면 실제 결과와 같은 창을 다시 확인하고 불명확한 행동을 자동 재실행하지 않습니다. 이미 선택된 탭 또는 같은 검색 원문이면 행동 없이 성공할 수 있습니다. [번호 행동 검증](../app/uia/accessibility_actions.py).
+
+**특수키·좌표에 대한 지원 범위:** 현재 공개 HTTP에는 임의 `keydown`, `type(keys)`, 좌표 click/drag/scroll 같은 범용 명령 API가 없습니다. 직접 Enter로 보내거나 Escape/Delete/Tab/Shift 조합을 임의 호출하는 경로도 제공하지 않습니다. 검증된 탭 이동/검색/닫기/창 크기/메시지 전송 API를 사용합니다. 개발자 권한에서 사용자 직접 마우스·키보드·특수키 조작이 필요한 경우 아래 등록 화면 연결을 이용합니다. 서버 내부 `DesktopControl.press(keys)`, `click(x,y)`, `scroll(direction,steps)` 등의 Python 함수는 외부 HTTP 계약이 아닙니다. `POST /v1/desktop/click`은 구형 OCR 설치 버튼 경로로 현 운영에서 차단되며, 일반 좌표 클릭으로 쓰지 않습니다.
+
+#### 명시적 UIA 검색 단계
+
+`/live-search`는 아래 4가지 단계만 실제 운영 UIA handler가 수행합니다. 불필요한/누락된 필드 거부, 티켓은 같은 검증 창 및 개발자 세션 내에서 사용합니다. `tab`만 선택 `?deferred=true` 가능.
+
+| stage | JSON 필수 및 선택 항목 | 주요 응답 |
+| --- | --- | --- |
+| `tab` | stage만 | `tab_verified/already_on_chats,after,tab_ticket`; 필요 시 검증된 친구→채팅 탭. |
+| `query` | `stage,tab_ticket,query`(printable 1~32자), `request_id:UUID4` | `query_verified,evidence,query_ticket`. 정확한 검색값 또는 독립 필터 목록 수신 확인. |
+| `results` | `stage,tab_ticket,query_ticket`, 선택 `expected_kind:"direct" 또는 "group"` | `results_exact/results_duplicate/results_unconfirmed/result_kind_unconfirmed,visible_rows,exact_rows,client_size`; 목록만으로 방 종류 확정하지 않음. |
+| `title_scan` | `stage,tab_ticket,query` | `visible_result_title_scan,action_attempted:false,verified_titles,visible_titles_complete,visible_rows,exact_rows`; 보이는 정확한 제목 읽기만. |
+
+합성 요청 구조:
+
+```json
+{"stage":"tab"}
+```
+
+```json
+{"stage":"query","tab_ticket":"<직전 tab_ticket>","query":"QA 합성방","request_id":"123e4567-e89b-42d3-a456-426614174001"}
+```
+
+```json
+{"stage":"results","tab_ticket":"<tab_ticket>","query_ticket":"<직전 query_ticket>"}
+```
+
+구형 `motion/motion_x11/ascii_x11/ascii_focus_x11/ascii_append_x11/ascii_focus_append_x11/keyboard_friends/keyboard_chats`는 요청 모델에 남아 있어도 운영 `run_uia`에서 `uia_only_ocr_disabled`로 차단(409)합니다. 이 단계로 임의 특수키·ASCII를 실행하지 않습니다. [검색 구현](../app/handler/live_search_check.py).
+
+### 4. 개발자 도구의 정확한 방 열기·작성·1회 전송·판정 원장
+
+일반 웹/Qt 연동의 권장 경로는 위 일반 앱 `/v1/desktop-app/rooms`, `/room`, `/action`입니다. 아래는 실제 활성 창을 대상으로 한 명시적 개발자 검수용이며 권한/전송 증거는 더 이상 완화하지 않습니다. 모두 `/v1/desktop/chat-send` 하위.
+
+| 메서드 | 경로 | JSON 계약/응답 |
+| --- | --- | --- |
+| POST | `/current-action` | `{action:"open",name?:string(1~120)}`: 이름을 넣으면 UIA 검증 검색 및 정확한 결과/방 열기, 생략은 확인된 현재 선택 행(임의 이름 추측 없음). `{action:"maximize"}`: 활성 창 최대화. `{action:"draft",text:RoomMessageText}`만 작성, `{action:"send",request_id:UUID4}`만 별도 전송(이미 검증된 동일 방·작성란; 다른 본문 전달 금지). 이름은 open에만, text는 draft에만, request_id는 send에 필수. `read/archive` enum은 개발자 권한에서 403. `deferred=true`는 open만. `state` 및 증거로 결과 판단. |
+| POST | `/strict-direct/diagnose` | `{name:string(1~120)}` → `state:diagnosed,room_kind,kind_source,composer_proven,viewport_proven,history_bottom`; 실제 활성 방 읽기 진단. |
+| POST | `/strict-direct` | 모든 stage에서 `name:string(1~120),text:RoomMessageText,request_id:UUID4`, `stage:"check"`에는 ticket 없어야 함, `stage:"draft"/"send"`에는 각각 직전 `ticket`(32~64 URL-safe) 필수. `preflight_verified → draft_verified → outgoing_bubble_verified` 또는 차단/중복/미확인. 1:1 방·맨 아래 발신 증거·작성란 등 strict 검증 사용, 일반 경로로 자동 우회 금지. |
+| POST | `/current-caret-review` | `preview_draft`: action,text; `draft`: action,ticket,confirmed:true,identity_confirmed:true; `preview_send`: action만; `send`: action,ticket,confirmed:true,identity_confirmed:true,request_id:UUID4, 필요 시 history_confirmed:true. 티켓 20~80 URL-safe, text 1~512자. 실제 화면/방 검토 후 명시 확인, 확인 이후 본문 교체 금지. `?deferred=true`는 draft만. |
+| POST | `/recover-pending` | `{request_id:UUID4,name:string(1~120),text:RoomMessageText,confirmed_before_dispatch:true}`. 과거 요청이 실제 dispatch 이전 차단됐다는 운영자 확인과 새 동일성 증거가 있을 때 해당 ID 차단 기록; 입력·전송하지 않음. 불확실한 이전 전송을 성공/미발송으로 임의 인정하지 않음. |
+| GET | `/{request_id}` | UUID4 요청 원장 상태 조회: `{state,delivery_verified:false}` 또는 fixed error. 새 발신 없음. |
+| POST | `/draft-qa?deferred=true` | `{room:string(1~120),number:integer(1~100),request_id:UUID4,confirmed:true}`. 정확한 이미 열린 활성 방에서 숫자만 입력·UIA 확인/OCR 별도 검수·삭제·빈 작성란 확인; **전송하지 않음**. [무전송 QA](21-draft-qa.md). |
+
+RoomMessageText는 일반 텍스트 계약(512 Unicode 문자/2048 UTF-8 바이트, 허용 줄바꿈 정규화 및 정확한 원문)을 적용합니다. current-action의 draft 경로는 필요 시 수동 caret review를 반환할 수 있습니다. 다음은 독립 테스트 fixture용 요청 **형식**이며 실제 전송 실행 예제가 아닙니다.
+
+```json
+{"action":"open","name":"QA 합성방"}
+```
+
+```json
+{"action":"draft","text":"QA 줄 1\nQA 줄 2"}
+```
+
+작성 성공은 `draft_verified`, 발신 말풍선 확인은 `outgoing_bubble_verified`; 실제 상대 수신/읽음 증명과 다릅니다. 다른 방·초안·직전 발신 검증 실패면 중단합니다. 결과 애매하면 관련 요청 ID 조회만 사용하며 클릭·전송 POST 재실행을 하지 않습니다. `current_draft_unverified`, `send_history_text_unverified`, `current_send_button_unverified`, `strict_direct_previous_send_unknown` 등을 구분합니다. [공용 전송 설계](18-unified-hybrid-send.md).
+
+#### 비동기 검수 작업 (deferred)
+
+일부 명시된 검수에만 query `?deferred=true` 지원: 번호 행동의 mouse 탭 선택, input-compare(필수), navigation의 chat_tab, live-search의 tab, search-count의 실제 검색, current-action의 open, current-caret-review의 draft, draft-qa(필수). 구형 open-review/start는 OCR 정책 차단. 요청은 한 번 제출하며 `HTTP 202 {"job_state":"running","job_id":"…"}`를 반환합니다. **GET `/v1/desktop/chat-send/tab-job/{job_id}`**(서버 발급 32자리 URL-safe)만 같은 개발자 세션으로 polling. 진행 중 202, 완료 시 원래 응답/HTTP 상태를 반환합니다. 최대120초 작업, 완료 결과 약300초 유지, in-memory 단일 활성 작업. `tab_job_busy(409)`, `tab_job_capacity(429)`, `tab_job_not_found(404)`, `tab_job_deadline(409)`, `tab_job_action_not_allowed(422)` 등을 구분하며 요청 유실/timeout 시 새 POST를 자동 제출하지 않습니다. `send`는 이 큐에 넣지 않습니다. [작업 구현](../app/handler/tab_jobs.py).
+
+### 5. 설치·실행·등록 화면
+
+| 메서드 | 경로 | 요청 및 주요 응답 |
+| --- | --- | --- |
+| POST | `/v1/wine/install` | 개발자 권한, 요청 body 없음. 유효 설치 대기 단계의 Wine 준비 요청, 202 접수 `accepted,operation,restart_pending`. |
+| POST | `/v1/kakao/install` | 개발자 권한, body 없음. Wine 준비 확인 후 카카오톡 설치 접수(202). |
+| POST | `/v1/kakao/reinstall` | `{confirm:"REINSTALL_KAKAO",request_id:UUID4}`. 지원 설치 패키지·상태 검증, 202 접수 `accepted,operation,status`; 결과는 install stage/reinstall_status 등 조회. |
+| GET | `/v1/kakao/lifecycle` | 개발자 권한, body 없음. `state,window_ready,available,busy,operation`. |
+| POST | `/v1/kakao/lifecycle` | `{action:"start" 또는 "stop" 또는 "restart",request_id:UUID4,confirm:"KAKAO_CLIENT_ONLY"}`. 202 `request_id,action,status:queued`; 동일 요청 ID에서 다른 action이면 409. 실제 설치 PE 소유권 및 현재 작업 상태 검증. |
+| GET | `/viewer/managed.html` | 공개 Gateway가 전달하는 등록 화면용 HTML 클라이언트. 이 HTML 자체만으로 실제 화면 인증·프레임을 제공하는 것이 아님. |
+| WebSocket | `wss://<API_URL>/<서비스명>/viewer/registered-websockify` | API origin의 관리 iframe에 등록 기기 및 screen cookie 모두 필요. binary RFB relay, 양쪽 서비스에서 연결 전/중 권한 검증. 임의 JSON 키보드 API가 아님. |
+
+화면 세션은 privileged/session 발급에서 동시에 만들어집니다. 화면 쿠키 `__Host-kakao_screen_session`은 API 호스트 전용 Secure/HttpOnly/SameSite=Strict이며 브라우저가 관리합니다. 관리 HTML을 자신의 웹 안에서 사용하면 사용자가 직접 마우스/키보드·특수키·계정 로그인/모바일 인증을 조작할 수 있습니다. WebSocket의 HTTP Origin은 path 없는 **API origin**이며 등록 웹 origin을 임의로 전송하지 않습니다. Cookie/권한 없는 WS, 만료·철회·다른 origin은 거부하고(연결 전 HTTP403 또는 연결 후 close1008), 실제 RFB 비밀번호를 JSON/URL/JS로 보내지 않습니다. 정상 종료 close1000, transport 장애 close1011 등을 구분합니다. 내부 VNC port와 `/internal/registered-websockify`는 외부 클라이언트에서 호출하지 않습니다. [운영 및 권한](06-runtime.md).
+
+설치와 실행 요청은 화면/UIA 계정 확인을 의미하지 않습니다. 현재 설치 진행 중 또는 `launching`에서 일반 앱 status의 `account_state_reason=lifecycle_unverified`가 반환되면 계정 UIA 검사 이전 대기 상태입니다. `complete/process_running` 뒤 독립 친구/채팅 목록 또는 실제 방 구조/로그인 폼으로 계정 상태를 확인합니다. UIA 확인 실패 시 `uia_unverified`; 창 존재·프로세스와 실제 로그인은 별도. [상태 판정 상세](06-runtime.md#5-실행로그인-상태-판정의-최신-변경).
+
+재설치는 같은 ID 재작업 금지, 충돌 409. 검증된 설치 경로의 프로그램만 교체하고 사용자 데이터/Wine 환경은 보존합니다. 기존 독립 `DELETE /v1/wine/data`, 로그/데이터 삭제, 제어 토큰 전용 관리 등은 개발자/화면/일반 등록 인증으로 수행할 수 없습니다.
+
+### 6. 별도 고정 대상 검수 및 폐기/제한 경로
+
+일반 앱에서 사용하는 API가 아닌 개발자 QA 호환 경로입니다. 실제 자기 방 테스트·기존 설정된 대상·증거에 한정됩니다. 임의 입력이나 다른 방 전송으로 재사용하지 않습니다. 이 절의 모델에 존재한다는 사실이 특정 실기 공급자 성공을 뜻하지 않습니다.
+
+| 메서드 | 전체 경로 | 요청·응답/정책 |
+| --- | --- | --- |
+| POST | `/v1/desktop/chat-send/hybrid-self` | `action:open/preview_draft/draft/preview_send/send`, 단계 선택 ticket(20~80자), send에 request_id:UUID4. 고정 자기 방 설정 및 단계 증거, snapshot의 self_open_ticket 등 실제 티켓 필요. |
+| POST | `/v1/desktop/chat-send/self-caret-review` | 고정 자기 방/설정 대상의 `action:preview_draft/draft/preview_send/send/preview_reconcile/reconcile`, action별 ticket(20~80 URL-safe)·confirmed:true, send UUID4, 선택 target:"heart"이면 확인 단계 identity_confirmed:true와 필요시 send history_confirmed:true. preview는 action과 선택 target만. 실제 확인 후 제한된 QA이며 사용자 본문 지정 API 아님. |
+| POST | `/v1/desktop/self-room/preview`, `/v1/desktop/self-room/enroll`, `/v1/desktop/self-room/open` | 구형 자기 방 등록/고정 위치 검수. preview stage:"entry"/"result"/"visible" → ticket+png. enroll: stage,name(1~120),ticket(32자),rect:[x,y,w,h],point:[x,y](캡처 내부 상대 정수),clicks:1/2,confirm:true → enrolled. open은 body 없음 → foreground_verified. 같은 캡처·창·등록 대상 증거만; result 준비는 검색 입력을 포함할 수 있음. 범용 좌표 click/키보드 API가 아님. |
+| POST | `/v1/desktop/self-test/prepare`, `/v1/desktop/self-test/send` | prepare `{confirm_self_chat:true}` → draft_verified,ticket. send는 같은 확인과 ticket(30~60자) 필수 → send_dispatched 또는 409. 이전 자기 방 엄격 확인, 고정 시험용 경로. |
+| GET | `/v1/desktop/api-self-test/status` | 기존 자기 방 API 검수 ledger/latest 및 readiness. 새 시험 실행 없음. |
+| GET | `/v1/desktop/notification-previews` | 권한 있는 개발자에 기존 감시/보존 자료 `enabled,items,watch,collector`, 새 OCR 수집 중단(collector.state:paused). POST probe/전체 메시지 아카이브는 공개 허용 목록 밖. |
+
+아래는 허용 목록에 남은 구형 API 또는 서버 내부 동작의 의도적 차단입니다.
+
+| 메서드·경로 | 요청 구조와 현재 상태 |
 | --- | --- |
-| POST /v1/desktop-app/privileged/session | 정확한 웹 origin, 등록 쿠키, 일반 앱 Bearer, 빈 JSON {}. 최대15분 별도 개발자 토큰 및 별도 화면 쿠키 발급 |
-| GET /v1/desktop/privileged/validate, POST /v1/desktop/privileged/logout | 동일 기기 및 개발자 권한 재검증/종료 |
-| /v1/desktop/chat-send/accessibility/* 등 | 명시된 개발자 UIA 창·검색·작성란·원문·원소 동작·읽기/전송·진단. 실제 허용 메서드/경로는 app/handler/manual_viewer_policy.py |
-| WebSocket /viewer/registered-websockify | API origin 및 등록/별도 화면 쿠키; 내부 검증 및 스트림 중 재검증 |
-| POST /v1/wine/install, /v1/kakao/install, /v1/kakao/reinstall | 독립 개발자 설치 버튼 및 지원되는 설치 패키지 재설치. 실제 설치 단계/충돌 검증 필요 |
-| GET /v1/desktop/notification-previews | 권한 있는 개발자에게 기존 설정·감시 상태 및 보존 자료 조회; 신규 OCR 기반 본문 수집은 중단 |
+| GET `/v1/desktop/ocr` | 구 OCR 화면 조회, 운영 UIA-only에서 409 `uia_only_ocr_disabled`. |
+| POST `/v1/desktop/click` | `{text:string,x:integer,y:integer}` 구 OCR 설치 버튼 확인용(지원 라벨과 최신 OCR 중심 일치 조건). 일반 좌표 클릭 아님. 운영에서는 OCR 금지로 409, 지원 라벨 밖은 400. |
+| POST `/v1/desktop/wine-mono/install` | 구 OCR 설치 버튼 경로; 운영 409 `uia_only_ocr_disabled`. 등록 화면에서 사용자가 직접 확인. |
+| POST `/v1/desktop/chat-send/open-review/start`, `/v1/desktop/chat-send/open-review/retry-input`, `/v1/desktop/chat-send/open-review/confirm` | 구 OCR 방 열기 리뷰. start:{name,ignore_emoji?:boolean=false,existing_only?:boolean=false}; retry-input:{name,request_id:UUID4}; confirm:{name,ignore_emoji?,ticket:32~64자,index:0~5,confirmed:boolean,query_confirmed:boolean,direct_only?:boolean=false,diagnose_only?:boolean=false}. 이름 1~120자. 운영 409 `uia_only_ocr_disabled`; 현재 UIA current-action open 또는 일반 rooms 사용. |
+| `GET /v1/desktop/chat-send/accessibility/names` | 허용 목록에 남아 있으나 Desktop 실제 핸들러는 POST. GET을 실행 가능한 조회 계약으로 사용하지 않음. |
+| `/v1/desktop/chat-send/step`, `/review`, `POST /v1/desktop/chat-send`, `/v1/desktop/chat-history/*`, `/v1/desktop/chat-ocr` | 예전 자동화/저장·전체 이력 등 구현이 일부 남아 있어도 공개 개발자 허용 목록 밖(403). |
+| `/v1/desktop/session/*`, `/v1/session/login*`, `/v1/desktop-app/kakao/login` | 구 비밀번호 세션/직접 계정 로그인 폐기(410). |
+| `/internal/*`, `/viewer/internal*`, `/viewer/websockify`, `/v1/wine/data` | 내부/레거시 화면·위험 관리 기능. 공개 Gateway에서 내부 경로 404, 구 WS 거부, 관리자 관리 API 403. 등록 토큰·제어 토큰을 혼용하지 않음. |
 
-화면 쿠키 __Host-kakao_screen_session은 API 호스트 전용 Secure/HttpOnly/SameSite=Strict. 내부 RFB 인증을 서버에서 처리하며 암호/쿠키 값을 JSON, URL, JS 저장소로 반환하지 않습니다. 일반/개발자/화면 토큰은 서로 대체하지 않으며 새 일반 세션·철회·종료·만료에 따라 무효화합니다. Wine 데이터 초기화/삭제, 별도 채팅 아카이브 접근, 제어 토큰 전용 관리 작업은 개발자 허용 목록 밖입니다.
-
-재설치의 JSON {confirm:"REINSTALL_KAKAO",request_id:UUID4}. 같은 ID 재작업 금지, 충돌 409, 202는 접수. 설치 상태 reinstall_status 확인. 검증된 설치 경로의 프로그램만 교체하고 사용자 데이터/Wine 환경은 보존합니다. 별도 DELETE /v1/wine/data 경로와 다른 작업이며 공개 앱 권한에서 사용할 수 없습니다.
+오류는 HTTP 코드와 실제 응답의 `detail.code`, `state/reason/action_attempted`를 함께 판정합니다. 정상 HTTP200에서도 `blocked/unconfirmed`가 있을 수 있고, HTTP202는 접수/진행일 뿐 실제 행동 성공이 아닙니다. 등록 누락/만료 401, 잘못된 origin·권한 또는 정확한 경로 아님 403, 현재 증거/창/작업 불일치 409, 요청 모델·단계 불일치 422, 서비스/공급자 장애 502/503를 구별합니다. 특히 모호한 timeout 뒤 실제 입력/클릭/전송을 자동 반복하지 않습니다.
 
 ## 폐기·내부·호환 경로 및 오류
 
@@ -90,4 +283,4 @@ draft는 기존 작성란의 빈 값·포커스 등 확인 뒤 정확한 원문 
 - GET /v1/desktop/chat-send/app-rooms와 POST 별칭은 일반 앱 기기/세션 인증을 적용합니다. 신규 연동은 /v1/desktop-app/rooms 사용.
 - GET /healthz는 서비스 상태 확인용이며 카카오톡 로그인 성공을 증명하지 않습니다. 401 권한 만료/없음, 403 권한·origin 거부, 409 창/행/작업/상태 충돌 또는 증거 미확인, 410 폐기, 413 크기 초과, 422 잘못된 요청, 503 공급자/서버 저장소 불가, 507 보관 공간 부족 등을 구분합니다. 구체적인 고정 detail.code 및 state로 판단하고 HTTP 성공/202만으로 실제 발송을 단정하지 않습니다.
 
-지속적 저장 정책은 [데이터 저장](03-database.md), 일반 앱의 인증/설치·Windows 빌드 절차는 [일반 앱](desktop-app.md), [기기 등록](qt-desktop-device-registration.md), [Windows 빌드](windows-web-build.md)를 참고하세요.
+[개발자 API 문서 검수 기록](test-runs/test_2026-12-29_3cb8302_developer_api_docs.md). 지속적 저장 정책은 [데이터 저장](03-database.md), 일반 앱의 인증/설치·Windows 빌드 절차는 [일반 앱](desktop-app.md), [기기 등록](qt-desktop-device-registration.md), [Windows 빌드](windows-web-build.md)를 참고하세요.
