@@ -3711,6 +3711,17 @@ def _app_client_process_state():
         return "unknown"
 
 
+def _app_window_presence(authorization,authorize):
+    """Use the same live window identities as the picker, without exposing titles."""
+    try:
+        return _window_inventory.presence(authorization,authorize,
+            verified_open=_current_chat.verified_open_focus(),room_pin=_window_switch._pin(authorization))
+    except _AppStatusChanged:
+        raise
+    except (DesktopError,ValueError,OSError,KeyError):
+        return "unknown"
+
+
 @app.get("/v1/desktop-app/status")
 def native_app_status(authorization: str|None=Header(default=None)):
     def auth():
@@ -3721,6 +3732,7 @@ def native_app_status(authorization: str|None=Header(default=None)):
     reason=_app_account_probe_reason(data)
     observed="unknown"
     process="unknown"
+    window="unknown"
     account_source=None
     if reason is None:
         changed=False
@@ -3741,7 +3753,9 @@ def native_app_status(authorization: str|None=Header(default=None)):
             # Process mapping is a diagnostic only. Do not infer sign-in or
             # readiness from a live executable without the exact UIA proof.
             if observed=="unknown":
-                process=_app_client_process_state()
+                window=_app_window_presence(authorization,guarded_auth)
+                guarded_auth()
+                process="running" if window!="unknown" else _app_client_process_state()
             guarded_auth()
         except _AppStatusChanged:
             observed="unknown"
@@ -3756,11 +3770,14 @@ def native_app_status(authorization: str|None=Header(default=None)):
             observed="unknown"
             if reason!="uia_unverified":
                 process="unknown"
+                window="unknown"
     auth()
     # Do not mutate the health/lifecycle data or any stage files. A current
     # positive UIA proof can correct ONLY this authenticated app response.
     data={**data,"installation":dict(data.get("installation",{}))}
     if observed in {"logged_in","login_required"}:
+        window={"foreground_main":"main","background_main":"background_main",
+                "foreground_room":"room"}.get(account_source,"unknown")
         data["installation"].update(reported_label=data["installation"].get("label"),
                                     readiness_source="uia_account",client_ready=True,
                                     success=True,result="success",
@@ -3773,6 +3790,10 @@ def native_app_status(authorization: str|None=Header(default=None)):
         label={"running":"설치 파일 있음 · 카카오톡 실행 중",
                "stopped":"설치 파일 있음 · 카카오톡 실행 안 됨",
                "unknown":"설치 파일 있음 · 카카오톡 실행 상태 미확인"}[process]
+        if window!="unknown":
+            label="카카오톡 실행 중 · "+{"main":"메인 창 확인","background_main":"뒤쪽 메인 창 확인",
+                                       "room":"열린 대화창 확인"}[window]
+        print("KAKAO_APP_STATUS uia_unverified",process,window,flush=True)
         data["installation"].update(reported_label=data["installation"].get("label"),
                                     client_ready=False,success=False,result="pending",label=label)
         account_source=None
@@ -3782,7 +3803,8 @@ def native_app_status(authorization: str|None=Header(default=None)):
             data["installation"].update(reported_label=data["installation"].get("label"),
                                         label="설치 파일 있음 · 카카오톡 실행 상태 미확인")
     data.update(account_state=observed,account_state_reason=reason,
-                account_state_source=account_source,client_process_state=process)
+                account_state_source=account_source,client_process_state=process,
+                client_window_state=window)
     return JSONResponse(data,headers=NO_STORE)
 
 

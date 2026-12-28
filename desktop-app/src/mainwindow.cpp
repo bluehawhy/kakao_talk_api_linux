@@ -506,6 +506,8 @@ void MainWindow::refreshInstallation(){
         if(accountLoggedIn_)status(tr("카카오톡 로그인 상태를 확인했어요. 최근 채팅 목록을 조회하세요."));
         else if(clientReady_)status(tr("카카오톡 실행 확인. 웹 화면 연결에서 직접 로그인 및 모바일 인증을 완료한 뒤 상태를 조회하세요."));
         else if(startAvailable_)status(tr("설치된 카카오톡이 중지되어 있습니다. 카카오톡 준비 버튼을 눌러 주세요."));
+        else if(process=="running"&&r.body.value("client_window_state").toString("unknown")!="unknown")
+            status(tr("카카오톡 창을 확인했습니다. 로그인 상태는 아직 확인하지 못했습니다."));
         else if(process=="running")status(tr("카카오톡은 실행 중입니다. 창과 로그인 상태를 확인하지 못했습니다."));
         else if(process=="unknown"&&data.value("package_installed").toBool())status(tr("카카오톡 실행/로그인 상태를 확인하지 못했습니다."));
         else if(!clientReady_&&(wineInstall_||kakaoInstall_))status(tr("서버 설치가 필요합니다. 카카오톡 준비를 눌러 주세요."));

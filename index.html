@@ -4298,7 +4298,7 @@
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
       let connectionPhase="idle";
-      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",clientReady=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
+      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
       let roomCountNotice=null;
@@ -4506,7 +4506,7 @@
       function clearRoom(){clearPhoto();clearMedia();room="";roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
-      function disconnectLocal(){resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
+      function disconnectLocal(){resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function sync(){
         const connected=!!session&&sessionExpiry>Date.now()/1000&&!!device&&expires>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
@@ -4522,12 +4522,12 @@
         ui["recover-draft"].hidden=!uncertain||!!pending||pendingBroken;
         const accountReady=account==="logged_in";
         ui["recover-draft"].disabled=!accountReady||busy||!!pending||pendingBroken||!!staged;
-        ui["chat-layout"].hidden=!connected||(!accountReady&&!pending&&!pendingBroken);
+        ui["chat-layout"].hidden=!connected||(!accountReady&&!windowOnly&&!pending&&!pendingBroken);
         ui["rooms-refresh"].disabled=!connected||!accountReady||locked();ui["room-refresh"].disabled=!accountReady||!room||busy;
         ui.compose.disabled=!accountReady||!room||roomNeedsReview||locked()||!!photo;
         get("pick-photo").disabled=ui.compose.disabled||!!ui.compose.value;
         get("archive").disabled=get("archive-status").disabled=!connected||busy;
-        get("archive-status").hidden=accountReady;
+        get("archive-status").hidden=accountReady||windowOnly;
         get("photo-send").disabled=!photo||photo.room!==room||!accountReady||roomNeedsReview||locked();
         get("photo-remove").disabled=busy;
         get("photo-resolve").hidden=!pendingPhoto||!pending;
@@ -4712,7 +4712,8 @@
         account=["logged_in","login_required","logged_out"].includes(d.account_state)?d.account_state:"unknown";
         // A contradictory lifecycle/probe result must not promote stale account evidence.
         if(reason!==undefined&&reason!=="uia_verified")account="unknown";
-        clientReady=i.client_ready===true;
+        windowOnly=reason==="uia_unverified"&&d.client_process_state==="running"&&
+          ["main","background_main","room"].includes(d.client_window_state);
         const label=typeof i.label==="string"&&i.label?i.label:"설치 상태 확인 중";
         let detail,help;
         if(account==="logged_in"){
@@ -4729,6 +4730,11 @@
           detail="설치/실행 상태 확인 필요 · 계정 상태 미확인";help="아래 개발자 도구에서 서버 설치·실행 상태를 확인한 뒤 상태 확인을 다시 눌러주세요.";
         }else if(reason==="package_not_installed"){
           detail="카카오톡 설치 미확인 · 계정 상태 미확인";help="아래 개발자 도구에서 서버의 설치 상태를 확인해 주세요.";
+        }else if(windowOnly){
+          detail="계정 상태 미확인";
+          help=d.client_window_state==="main"?
+            "메인 창이 열려 있어요. 화면이 표시되면 상태 확인을 다시 눌러 주세요.":
+            "개발자 도구의 ‘열린 카카오톡 창’에서 메인 창을 선택한 뒤 도구를 닫고 상태를 확인해 주세요.";
         }else if(d.client_process_state==="stopped"){
           detail="카카오톡이 실행되지 않았습니다 · 계정 상태 미확인";help="아래 개발자 도구에서 카카오톡 실행 상태를 확인하고, 실제 창이 열린 뒤 상태 확인을 다시 눌러주세요.";
         }else if(d.client_process_state==="running"){
@@ -4738,8 +4744,19 @@
         }
         ui["install-status"].textContent=label+" · "+detail;
         ui["account-help"].textContent=help;
+        if(!windowOnly&&ui.recent.dataset.listState==="paused"){
+          ui.recent.dataset.listState="";
+          // Never reactivate the previous room tickets after a gap in account evidence.
+          rows=[];favs=[];renderRooms();
+          ui["rooms-status"].textContent=account==="logged_in"?"최근 채팅을 새로고침해 주세요.":"";
+        }
         if(account!=="logged_in"){
-          rows=[];favs=favs.map(f=>({...f,can_open:false}));renderRooms();
+          if(windowOnly){
+            ui.recent.dataset.listState="paused";
+            ui["rooms-status"].textContent="로그인 확인 전까지 채팅 조작이 잠겨 있어요. 이전에 표시된 내용은 갱신되지 않습니다.";
+          }else{
+            rows=[];favs=favs.map(f=>({...f,can_open:false}));renderRooms();
+          }
           // Keep unsent local text and pending receipt IDs. The selected room
           // is only a display reference until the user explicitly rereads it.
           if(room)roomNeedsReview=true;

@@ -89,9 +89,9 @@ class WindowInventory:
                            ensure_ascii=True,separators=(",",":")).encode()
         return hmac.new(self._secret,key+payload,hashlib.sha256).hexdigest()
 
-    def _scan(self, authorize):
+    def _scan(self, authorize, *, budget=12):
         authorize()
-        deadline=time.monotonic()+12
+        deadline=time.monotonic()+budget
         active=_x11_foreground()
         ids=_client_ids(deadline)
         observations=[]
@@ -116,7 +116,7 @@ class WindowInventory:
         authorize()
         return observations,active,complete
 
-    def _scope(self,key,item,verified_open,room_pin):
+    def _scope(self,key,item,verified_open,room_pin,*,remember=True):
         if item.focus.title in _MAIN:
             return "main"
         ident=item.identity()
@@ -132,14 +132,30 @@ class WindowInventory:
             pair=(key,ident)
             conflict=room_pin is not None and getattr(room_pin,"focus",None)==item.focus and not pinned
             if conflict:
-                self._known.pop(pair,None)
+                if remember:
+                    self._known.pop(pair,None)
                 return "popup_or_unverified"
             if pinned or (isinstance(verified_open,Focus) and verified_open==item.focus and item.native.foreground):
+                if not remember:
+                    return "room"
                 self._known[pair]=now+_TTL
                 self._known.move_to_end(pair)
                 while len(self._known)>64:
                     self._known.popitem(last=False)
             return "room" if pair in self._known else "popup_or_unverified"
+
+    def presence(self,authorization,authorize,*,verified_open=None,room_pin=None):
+        """Status-only view of the switcher. Never issue IDs, pin rooms or activate."""
+        key=_hash(authorization)
+        with desktop_transaction(timeout=.3):
+            rows,_,_=self._scan(authorize,budget=4)
+            # A partial scan may prove presence but cannot prove absence.
+            for row in rows:
+                if row.focus.title in _MAIN:
+                    return "main" if row.native.foreground else "background_main"
+            if any(self._scope(key,row,verified_open,room_pin,remember=False)=="room" for row in rows):
+                return "room"
+            return "unknown"
 
     def _public(self,key,item,verified_open,room_pin):
         scope=self._scope(key,item,verified_open,room_pin)
