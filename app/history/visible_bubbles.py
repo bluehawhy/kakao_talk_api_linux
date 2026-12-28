@@ -1033,10 +1033,27 @@ def _raw_display_candidates(snapshot,entries):
                                   "matches_suffix":len(observed)==1 and body.endswith(", "+next(iter(observed)))})
         times=[r for r in rows if r[5]==50020 and r[0]!=idx and contains(region,rect(r)) and
                stamp is not None and names.get(r[0],{}).get("name")==label[stamp.start()+2:]]
+        time_evidence=[]
+        for node in times:
+            ti,_,ty,tw,th,*_=node
+            time_entry=names[ti];literal_time=time_entry.get("name")
+            time_scope=(ti in raw and ti not in protected and time_entry.get("status")=="read" and
+                        time_entry.get("source") in {"uia_current_name","uia_name_property"})
+            time_consistent=not conflicted(ti) and values(text_reads.get(ti,{}))<={literal_time}
+            time_geometry=(10<=tw<=110 and 6<=th<=44 and 0<=region[3]-(ty+th)<=24)
+            time_evidence.append({"rect":rect(node),"scope":time_scope,"consistent":time_consistent,"geometry":time_geometry})
+        # Some visible Qt rows expose a complete parent Name and an actual
+        # timestamp Text but no Edit at all. One independently scoped time
+        # node beside the lower row edge can corroborate the row association
+        # for literal display only, never identify a body or its direction.
+        childless_time=(not children and not groups and not images and _text_valid(body) and
+                        not _DATE_SEPARATOR.match(label) and len(time_evidence)==1 and
+                        all(time_evidence[0][k] for k in ("scope","consistent","geometry")))
         summary.append({"rect":region,"direction":direction,"parent_scope":scope_ok,"visible":visible,
-                        "unique":unique,"groups":len(groups),"images":len(images),"times":len(times),"children":child_summary})
-        if (scope_ok and visible and unique and children and
-                any(8<=r[3]<=width*.75 and r[4]>=8 for r in children)):
+                        "unique":unique,"groups":len(groups),"images":len(images),"times":len(times),
+                        "time_evidence":time_evidence,"childless_time_proof":childless_time,"children":child_summary})
+        narrow_edit=any(8<=r[3]<=width*.75 and r[4]>=8 for r in children)
+        if scope_ok and visible and unique and (narrow_edit or childless_time):
             candidates[region]=(label,entry.get("source"))
     if summary:
         print("KAKAO_VISIBLE_BUBBLES display_unresolved_structure",{"boundary":boundary,"rows":summary},flush=True)
