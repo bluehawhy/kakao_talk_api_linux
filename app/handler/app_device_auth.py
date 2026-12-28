@@ -84,6 +84,14 @@ class DeviceRegistry:
                         kind TEXT NOT NULL CHECK(kind IN ('unknown','one_to_one','group','self')),
                         created_at INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS favorites_device ON favorites(device_id);
+                    CREATE TABLE IF NOT EXISTS shared_favorites(
+                        id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK(kind IN ('unknown','one_to_one','group','self')),
+                        created_at INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS favorite_import_receipts(
+                        source TEXT PRIMARY KEY, shared_id TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS favorite_migrations(
+                        migration TEXT PRIMARY KEY);
                     CREATE TABLE IF NOT EXISTS attempts(
                         peer TEXT NOT NULL, attempted INTEGER NOT NULL);
                     CREATE INDEX IF NOT EXISTS attempts_time ON attempts(attempted);
@@ -102,11 +110,40 @@ class DeviceRegistry:
             raise _failure(503, "app_device_registry_unavailable") from None
 
     @staticmethod
-    def _prune(conn, now):
+    def _favorite_source(device_id, source_id):
+        return _digest("shared-favorite-import-v1", device_id+"\x00"+source_id)
+
+    @staticmethod
+    def _insert_shared_favorite(conn, name, kind, created_at):
+        favorite_id=secrets.token_urlsafe(24)
+        conn.execute("INSERT INTO shared_favorites VALUES(?,?,?,?)",
+                     (favorite_id,name,kind,created_at))
+        return {"id":favorite_id,"name":name,"kind":kind,"created_at":created_at}
+
+    @classmethod
+    def _migrate_shared_favorites(cls, conn):
+        # A single transaction preserves every legacy record, even if the
+        # previous per-device limits created more than the shared limit.
+        # The import receipts outlive deletion: old browser snapshots cannot
+        # resurrect a shared item. IDs in local storage aren't command targets.
+        if conn.execute("SELECT 1 FROM favorite_migrations WHERE migration='device-to-shared-v1'").fetchone():
+            return
+        rows=conn.execute("SELECT id,device_id,name,kind,created_at FROM favorites ORDER BY created_at,id").fetchall()
+        for row in rows:
+            key=cls._favorite_source(row["device_id"],row["id"])
+            item=cls._insert_shared_favorite(conn,row["name"],row["kind"],row["created_at"])
+            conn.execute("INSERT INTO favorite_import_receipts VALUES(?,?)",(key,item["id"]))
+        # Leave legacy rows untouched for rollback/backup verification.
+        # No new-version action reads them except this one migration;
+        # its durable marker and receipt tombstones prevent reimport.
+        conn.execute("INSERT INTO favorite_migrations VALUES('device-to-shared-v1')")
+
+    @classmethod
+    def _prune(cls, conn, now):
+        cls._migrate_shared_favorites(conn)
         conn.execute("DELETE FROM codes WHERE expires <= ?", (now,))
         conn.execute("DELETE FROM devices WHERE expires <= ?", (now,))
         conn.execute("DELETE FROM viewer_bindings WHERE expires <= ? OR device_id NOT IN (SELECT id FROM devices)", (now,))
-        conn.execute("DELETE FROM favorites WHERE device_id NOT IN (SELECT id FROM devices)")
         conn.execute("DELETE FROM attempts WHERE attempted <= ?", (now - RATE_WINDOW,))
 
     def issue(self, label):
@@ -183,73 +220,101 @@ class DeviceRegistry:
                             (device_id, int(time.time()))).rowcount != 1:
                 raise _failure(404, "app_device_not_found")
             conn.execute("DELETE FROM viewer_bindings WHERE device_id=?", (device_id,))
-            conn.execute("DELETE FROM favorites WHERE device_id=?", (device_id,))
+            self._migrate_shared_favorites(conn)
 
+
+    @staticmethod
+    def _valid_favorite(name,kind):
+        return (isinstance(name,str) and 1<=len(name)<=120 and name.strip()==name
+                and not any(not ch.isprintable() and ch!="\u200d" for ch in name)
+                and isinstance(kind,str) and kind in _FAVORITE_KINDS)
 
     def list_favorites(self, principal):
-        """Return device-owned labels, never a durable Kakao room identifier."""
-        now = int(time.time())
+        """The owner's shared labels, never a durable Kakao room identifier."""
+        now=int(time.time())
         with self._database() as conn:
-            self._prune(conn, now)
-            self._assert_principal(conn, principal, now)
+            self._assert_principal(conn,principal,now)
+            self._prune(conn,now)
             return [dict(row) for row in conn.execute(
-                "SELECT id,name,kind,created_at FROM favorites WHERE device_id=? ORDER BY created_at,id",
-                (principal.subject,))]
+                "SELECT id,name,kind,created_at FROM shared_favorites ORDER BY created_at,id")]
 
     def add_favorite(self, principal, name, kind="unknown"):
-        """Caller must supply a verified display name ONLY, not the UIA row Name."""
-        if (not isinstance(name, str) or not 1 <= len(name) <= 120 or name.strip() != name
-                or any(not ch.isprintable() and ch!="\u200d" for ch in name)
-                or not isinstance(kind, str) or kind not in _FAVORITE_KINDS):
-            raise _failure(400, "app_favorite_invalid")
-        now = int(time.time())
+        """Called only after a verified current native row selection."""
+        if not self._valid_favorite(name,kind):
+            raise _failure(400,"app_favorite_invalid")
+        now=int(time.time())
         with self._database() as conn:
-            self._prune(conn, now)
-            self._assert_principal(conn, principal, now)
-            if conn.execute("SELECT COUNT(*) FROM favorites WHERE device_id=?",
-                            (principal.subject,)).fetchone()[0] >= MAX_FAVORITES:
-                raise _failure(409, "app_favorites_full")
-            favorite_id = secrets.token_urlsafe(24)
-            conn.execute("INSERT INTO favorites VALUES(?,?,?,?,?)",
-                         (favorite_id, principal.subject, name, kind, now))
-            return {"id": favorite_id, "name": name, "kind": kind, "created_at": now}
+            self._assert_principal(conn,principal,now)
+            self._prune(conn,now)
+            if conn.execute("SELECT 1 FROM shared_favorites WHERE name=?",(name,)).fetchone():
+                raise _failure(409,"app_favorite_rebind_unverified")
+            if conn.execute("SELECT COUNT(*) FROM shared_favorites").fetchone()[0]>=MAX_FAVORITES:
+                raise _failure(409,"app_favorites_full")
+            return self._insert_shared_favorite(conn,name,kind,now)
+
+    def import_favorites(self, principal, entries):
+        """Atomically import one old browser snapshot; never trust its kind."""
+        if not isinstance(entries,list) or len(entries)>MAX_FAVORITES:
+            raise _failure(400,"app_favorite_import_invalid")
+        seen=set()
+        for entry in entries:
+            if (not isinstance(entry,dict) or set(entry)!={"id","name","kind"}
+                    or not isinstance(entry["id"],str)
+                    or re.fullmatch(r"[A-Za-z0-9_-]{20,80}",entry["id"]) is None
+                    or entry["id"] in seen or not self._valid_favorite(entry["name"],entry["kind"])):
+                raise _failure(400,"app_favorite_import_invalid")
+            seen.add(entry["id"])
+        now=int(time.time())
+        with self._database() as conn:
+            self._assert_principal(conn,principal,now)
+            self._prune(conn,now)
+            pending=[]
+            for entry in entries:
+                key=self._favorite_source(principal.subject,entry["id"])
+                if not conn.execute("SELECT 1 FROM favorite_import_receipts WHERE source=?",(key,)).fetchone():
+                    pending.append((key,entry))
+            count=conn.execute("SELECT COUNT(*) FROM shared_favorites").fetchone()[0]
+            if pending and count+len(pending)>MAX_FAVORITES:
+                raise _failure(409,"app_favorites_full")
+            for key,entry in pending:
+                item=self._insert_shared_favorite(conn,entry["name"],"unknown",now)
+                conn.execute("INSERT INTO favorite_import_receipts VALUES(?,?)",(key,item["id"]))
+            return {"state":"migrated","imported":len(pending),"already_handled":len(entries)-len(pending)}
 
     def update_favorite_kind(self, principal, favorite_id, kind):
-        """Record a caller-verified kind once; never overwrite conflicting proof."""
-        if (not isinstance(favorite_id, str) or not _FAVORITE_ID.fullmatch(favorite_id)
-                or not isinstance(kind, str) or kind not in _FAVORITE_KINDS - {"unknown"}):
-            raise _failure(400, "app_favorite_invalid")
-        now = int(time.time())
+        """Record independently verified kind once; conflict fails closed."""
+        if (not isinstance(favorite_id,str) or not _FAVORITE_ID.fullmatch(favorite_id)
+                or not isinstance(kind,str) or kind not in _FAVORITE_KINDS-{"unknown"}):
+            raise _failure(400,"app_favorite_invalid")
+        now=int(time.time())
         with self._database() as conn:
-            self._prune(conn, now)
-            self._assert_principal(conn, principal, now)
-            row = conn.execute(
-                "SELECT id,name,kind,created_at FROM favorites WHERE id=? AND device_id=?",
-                (favorite_id, principal.subject)).fetchone()
+            self._assert_principal(conn,principal,now)
+            self._prune(conn,now)
+            row=conn.execute("SELECT id,name,kind,created_at FROM shared_favorites WHERE id=?",(favorite_id,)).fetchone()
             if row is None:
-                raise _failure(404, "app_favorite_not_found")
-            result = dict(row)
-            if row["kind"] == "unknown":
-                changed = conn.execute(
-                    "UPDATE favorites SET kind=? WHERE id=? AND device_id=? AND kind='unknown'",
-                    (kind, favorite_id, principal.subject)).rowcount
-                if changed != 1:
-                    raise _failure(409, "app_favorite_kind_conflict")
-                result["kind"] = kind
-            elif row["kind"] != kind:
-                raise _failure(409, "app_favorite_kind_conflict")
+                raise _failure(404,"app_favorite_not_found")
+            result=dict(row)
+            if row["kind"]=="unknown":
+                changed=conn.execute("UPDATE shared_favorites SET kind=? WHERE id=? AND kind='unknown'",
+                                     (kind,favorite_id)).rowcount
+                if changed!=1:
+                    raise _failure(409,"app_favorite_kind_conflict")
+                result["kind"]=kind
+            elif row["kind"]!=kind:
+                raise _failure(409,"app_favorite_kind_conflict")
             return result
 
     def delete_favorite(self, principal, favorite_id):
-        if not isinstance(favorite_id, str) or not _FAVORITE_ID.fullmatch(favorite_id):
-            raise _failure(400, "app_favorite_invalid")
-        now = int(time.time())
+        if not isinstance(favorite_id,str) or not _FAVORITE_ID.fullmatch(favorite_id):
+            raise _failure(400,"app_favorite_invalid")
+        now=int(time.time())
         with self._database() as conn:
-            self._prune(conn, now)
-            self._assert_principal(conn, principal, now)
-            if conn.execute("DELETE FROM favorites WHERE id=? AND device_id=?",
-                            (favorite_id, principal.subject)).rowcount != 1:
-                raise _failure(404, "app_favorite_not_found")
+            self._assert_principal(conn,principal,now)
+            self._prune(conn,now)
+            if conn.execute("DELETE FROM shared_favorites WHERE id=?",(favorite_id,)).rowcount!=1:
+                raise _failure(404,"app_favorite_not_found")
+            # Keep source receipts as tombstones; they contain only hashed
+            # source identity and the old opaque shared ID, no room text.
 
     remove_favorite = delete_favorite
 

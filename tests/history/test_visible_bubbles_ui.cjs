@@ -130,3 +130,16 @@ test("unclassified parent is counted but no text, sender or clipping is invented
  assert.match(row.children[0].textContent,/방향 미확인/);
  assert.match(row.children[1].textContent,/서로 달라/);
 });
+
+
+test("verified repeated parent literal remains explicitly unparsed and not a successful read",async()=>{
+ const raw="합성 발신자, <b>합성 링크</b>\n오전 9:08";
+ const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,state:"partial",items:[
+  {direction:"incoming",source:null,status:"provider_conflict",text:null,raw_parent_name:raw},
+  {direction:null,source:null,status:"provider_conflict",text:null}] ,unclassified_count:1});
+ f.session("fixture");await f.el("read").fire("click");
+ assert.match(f.el("status").textContent,/2개 중 0개/);
+ assert.match(f.el("items").children[0].children[0].textContent,/접근성 원문\(본문 분리 미확인\)/);
+ assert.equal(f.el("items").children[0].children[1].textContent,raw);
+ assert.match(f.el("items").children[1].children[1].textContent,/서로 달라/);
+});

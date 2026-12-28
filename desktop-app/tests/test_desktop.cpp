@@ -21,7 +21,7 @@ public:
     int calls=0, draftCalls=0, sendCalls=0, readCalls=0, openCalls=0;
     QString chosen, favorite, removed, draftText, sentText;
     bool staleFavorite=false, ambiguousFavorite=false;
-    int rebindCalls=0;
+    int rebindCalls=0, migratedFavoriteCount=0;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
     bool loggedIn=false;
     bool wrongRoom=false, sessionBodyEmpty=false;
@@ -58,7 +58,10 @@ public:
             QJsonArray favorites;
             if(!favorite.isEmpty()) favorites.append(QJsonObject{{"id","saved-favorite"},{"favorite_id","saved-favorite"},
                            {"name","Unique room"},{"label","Unique room"},{"can_open",!staleFavorite},{"favorite",true}});
-            result.body={{"state","recent"},{"rooms",rows},{"favorites",favorites}};
+            for(int i=0;i<migratedFavoriteCount;++i)
+                favorites.append(QJsonObject{{"id",QString("legacy-%1").arg(i)},{"name",QString("Saved %1").arg(i)},
+                    {"label",QString("Saved %1").arg(i)},{"can_open",false},{"favorite",true}});
+            result.body={{"state","recent"},{"rooms",rows},{"favorites",favorites},{"favorite_scope","shared"}};
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="open"){
             ++openCalls;chosen=body.value("id").toString();
             result.body={{"state","opened"},{"room_id","room-"+chosen},{"name","Unique room"}};
@@ -272,6 +275,22 @@ private slots:
         QVERIFY(btn("toggleFavorite")->isEnabled());
         btn("toggleFavorite")->click();QCOMPARE(api.removed,QString("saved-favorite"));
         QCOMPARE(favorites->count(),0);
+    }
+    void sharedMigrationOverflowRemainsVisible(){
+        FakeApi api;
+        api.migratedFavoriteCount=21;
+        MainWindow window(&api);window.show();
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/shared-overflow");
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        window.findChild<QPushButton*>("enrollDevice")->click();
+        window.findChild<QPushButton*>("connectServer")->click();
+        window.findChild<QPushButton*>("refreshRooms")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        QCOMPARE(favorites->count(),21);
+        QCOMPARE(recent->count(),5);
+        QVERIFY(!favorites->item(20)->data(Qt::UserRole).toJsonObject().value("can_open").toBool());
+        QCOMPARE(api.openCalls,0);
     }
     void syntheticRoomSelectionDraftSendAndLock_data(){
         QTest::addColumn<bool>("switchRoom");

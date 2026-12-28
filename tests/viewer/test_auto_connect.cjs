@@ -17,7 +17,7 @@ const scope="a".repeat(64),session="T".repeat(43),pending="12345678-1234-4123-81
 const validDevice=()=>({registered:true,expires_at:Math.floor(Date.now()/1000)+1800,favorite_scope_id:scope});
 const sessionReceipt=()=>({session_token:session,expires_at:Math.floor(Date.now()/1000)+900,favorite_scope_id:scope});
 const ready=()=>({installation:{client_ready:true,label:"UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"});
-const list=()=>({state:"recent",list_state:"read",favorite_scope:"device",rooms:[{id:"R".repeat(32),name:"합성 방",label:"합성 방, 합성 미리보기, 오전 9:00",can_open:true}],favorites:[]});
+const list=()=>({state:"recent",list_state:"read",favorite_scope:"shared",rooms:[{id:"R".repeat(32),name:"합성 방",label:"합성 방, 합성 미리보기, 오전 9:00",can_open:true}],favorites:[]});
 const http=(status,data)=>({httpStatus:status,data});
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(overrides={},initialStorage={},navigatorMock=undefined){
@@ -56,13 +56,13 @@ test("revocation between cookie check and session fails closed without status or
 test("one-time migration rechecks the scoped local state under the browser lock, never restores removed favorites",async()=>{
   let release,lockName;const key="kakaoGeneralFavorites-v1:"+scope;
   const legacy={id:"F".repeat(32),name:"합성 이전 즐겨찾기",kind:"self",label:"합성 미리보기 금지"};
-  const f=fixture({"/rooms":()=>({...list(),favorites:[legacy]})},{},{locks:{request:(name,opts,callback)=>new Promise((resolve,reject)=>{
+  const f=fixture({"/rooms":list},{[key]:JSON.stringify({version:1,migrated:true,items:[{id:legacy.id,name:legacy.name,kind:legacy.kind}]})},{locks:{request:(name,opts,callback)=>new Promise((resolve,reject)=>{
     lockName=name;assert.equal(opts.mode,"exclusive");release=()=>{try{resolve(callback());}catch(e){reject(e);}};
   })}});
   await flush();assert.equal(lockName,key);assert.ok(release);
   // Another same-registration tab completes its migration then removes the prior favorite.
   const emptied=JSON.stringify({version:1,migrated:true,items:[]});f.stored[key]=emptied;
-  release();await flush();assert.equal(f.stored[key],emptied);assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children.length,1);assertNoOpenOrSend(f);
+  release();await flush();assert.equal(f.stored[key],emptied);assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children.length,1);assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,0);assertNoOpenOrSend(f);
 });
 test("changed registration scope between check and session never loads another scope or previous local favorites",async()=>{
   const oldKey="kakaoGeneralFavorites-v1:"+scope,old=JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"이전 합성 방",kind:"unknown"}]});
@@ -80,4 +80,35 @@ test("explicit disconnect remains effective until a manual connect or the next l
 });
 test("reload with previous uncertain send auto-connects only to status; no automatic list/open/send or pending removal",async()=>{
   const f=fixture({}, {"kakaoGeneralPending-v1":pending});await flush();assert.deepEqual(paths(f),["/device/check","/session","/status"]);assert.equal(f.el("check-send").disabled,false);assert.equal(f.el("send").disabled,true);assert.equal(f.stored["kakaoGeneralPending-v1"],pending);assertNoOpenOrSend(f);
+});
+
+test("connection badge reflects transport state, never localized room/account status",async()=>{
+  let complete;const target=fixture({"/session":()=>new Promise(resolve=>complete=resolve)});
+  await flush();assert.equal(target.el("connection-badge").dataset.state,"connecting");
+  complete(sessionReceipt());await flush();assert.equal(target.el("connection-badge").dataset.state,"connected");
+  assert.match(target.el("status").textContent,/최근 채팅/);assert.equal(target.el("connection-badge").textContent,"서버 연결 완료");
+  await target.el("disconnect").fire("click");assert.equal(target.el("connection-badge").dataset.state,"disconnected");
+  const unavailable=fixture({"/session":()=>http(503,{detail:{code:"service_unavailable"}})});await flush();
+  assert.equal(unavailable.el("connection-badge").dataset.state,"error");
+  const unauthorized=fixture({"/status":()=>http(401,{detail:{code:"app_session_required"}})});await flush();
+  assert.equal(unauthorized.el("connection-badge").dataset.state,"error");
+  const noRegistration=fixture({"/device/check":()=>http(401,{detail:{code:"app_device_grant_required"}})});await flush();
+  assert.equal(noRegistration.el("connection-badge").dataset.state,"unregistered");
+  const unknownAccount=fixture({"/status":()=>({account_state:"unknown",account_state_reason:"uia_unverified"})});await flush();
+  assert.equal(unknownAccount.el("connection-badge").dataset.state,"connected");
+  let statusHealthy=false;
+  const statusFailure=fixture({"/status":()=>statusHealthy?ready():http(503,{detail:{code:"service_unavailable"}})});await flush();
+  assert.equal(statusFailure.el("connection-badge").dataset.state,"error");
+  statusHealthy=true;await statusFailure.el("status-refresh").fire("click");
+  assert.equal(statusFailure.el("connection-badge").dataset.state,"connected");
+  const missingList=fixture({"/rooms":()=>({...list(),list_state:"unverified",rooms:[]})});await flush();
+  assert.equal(missingList.el("connection-badge").dataset.state,"connected");
+  const listFailure=fixture({"/rooms":()=>http(503,{detail:{code:"app_recent_unverified"}})});await flush();
+  assert.equal(listFailure.el("connection-badge").dataset.state,"connected");
+});
+test("compact connection row is keyboard scrollable, native build disclosure preserved",()=>{
+  assert.match(html,/<div class="app-connect-line" role="region" aria-label="서버 연결 및 앱 관리" tabindex="0">/);
+  assert.match(html,/<span id="app-connection-badge" role="status" aria-live="polite" data-state="connecting">/);
+  for(const state of ["connected","error"])assert.ok(html.includes('data-state="'+state+'"'));
+  assert.match(html,/<details id="app-windows-build-panel"[^>]*>/);assert.match(html,/<summary class="app-build-summary">/);
 });

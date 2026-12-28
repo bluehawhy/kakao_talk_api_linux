@@ -35,7 +35,7 @@ class NativeAppHttpTests(TestCase):
         self.current=self.stack.enter_context(patch.object(main,"_current_chat"))
         self.focus=Focus(10,10,"synthetic room",20,"synthetic start")
         self.rooms.guard_room.return_value=self.focus
-        self.rooms.list.return_value={"state":"recent","rooms":[],"favorites":[],"favorite_scope":"device"}
+        self.rooms.list.return_value={"state":"recent","rooms":[],"favorites":[],"favorite_scope":"shared"}
         self.rooms.action.return_value={"state":"rebind","favorite_id":"F"*32}
         self.ledger=self.stack.enter_context(patch.object(main._web_chat_send,"ledger"))
         self.ledger.read.return_value=None
@@ -239,6 +239,21 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(self.client.post(P+"/device/forget",headers=BROWSER,json={}).status_code,200)
         self.assertEqual(self.client.get(P+"/rooms",headers=headers).status_code,401)
 
+    def test_browser_read_returns_separate_unparsed_original_without_send_proof(self):
+        response=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
+        self.assertEqual(response.status_code,200)
+        connected=self.client.post(P+"/session",headers=BROWSER,json={})
+        self.assertEqual(connected.status_code,200)
+        headers={**BROWSER,"Authorization":"Bearer "+connected.json()["session_token"]}
+        literal="합성 발신자, 합성 본문, 오전 9:08"
+        with patch.object(main.visible_bubbles,"capture",return_value={"items":[{"direction":"incoming","status":"provider_conflict","text":None,"raw_parent_name":literal,"source":None}],"state":"partial"}) as read:
+            response=self.client.get(P+"/room?room_id="+"R"*32,headers=headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()["read_state"],"partial")
+        self.assertEqual(response.json()["messages"],[{"direction":"incoming","status":"provider_conflict","text":None,"raw_parent_name":literal}])
+        self.assertEqual(response.headers["cache-control"],"no-store")
+        read.assert_called_once();self.current.draft.assert_not_called();self.current.send.assert_not_called()
+
     def test_exact_room_stage_send_and_status_namespace(self):
         headers=self.native()
         room="R"*32
@@ -310,7 +325,7 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(kwargs["principal"],self.registry.authorize(headers["X-Kakao-Device-Authorization"]))
 
 
-    def test_browser_favorite_scope_is_stable_noncredential_and_mutations_local(self):
+    def test_browser_favorite_scope_is_stable_noncredential_and_shared_mutations(self):
         enrolled=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
         self.assertEqual(enrolled.status_code,200)
         scope=enrolled.json()["favorite_scope_id"]
@@ -328,12 +343,11 @@ class NativeAppHttpTests(TestCase):
         headers={**BROWSER,"Authorization":"Bearer "+session.json()["session_token"]}
         for payload in [{"action":"favorite","id":"R"*32},{"action":"unfavorite","id":"F"*32},
                         {"action":"rebind","id":"R"*32,"favorite_id":"F"*32}]:
-            denied=self.client.post(P+"/rooms",headers=headers,json=payload)
-            self.assertEqual(denied.status_code,403)
-            self.assertEqual(denied.json()["detail"]["code"],"app_browser_favorites_local")
-        self.rooms.action.assert_not_called()
+            result=self.client.post(P+"/rooms",headers=headers,json=payload)
+            self.assertEqual(result.status_code,200)
+            self.assertEqual(self.rooms.action.call_args.kwargs["principal"],principal)
         self.client.post(P+"/rooms",headers=headers,json={"action":"open","id":"R"*32})
-        self.assertIs(self.rooms.action.call_args.kwargs["persist_favorites"],False)
+        self.assertNotIn("persist_favorites",self.rooms.action.call_args.kwargs)
         self.assertEqual(self.client.post(P+"/session",headers=BROWSER,json={}).json()["favorite_scope_id"],scope)
         self.registry.revoke(principal.subject)
         denied=self.client.get(P+"/device/check",headers=BROWSER)
@@ -346,3 +360,35 @@ class NativeAppHttpTests(TestCase):
         self.assertNotIn("favorite_scope_id",checked.json())
         receipt=self.client.post(P+"/session",headers={"X-Kakao-Device-Authorization":native["X-Kakao-Device-Authorization"]},json={})
         self.assertNotIn("favorite_scope_id",receipt.json())
+
+
+    def test_browser_local_favorite_import_scope_receipt_cross_device_and_tombstone(self):
+        enrolled=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
+        scope=enrolled.json()["favorite_scope_id"]
+        principal=self.registry.authorize("Bearer "+self.client.cookies.get("__Host-kakao_app_device"))
+        session=self.client.post(P+"/session",headers=BROWSER,json={}).json()["session_token"]
+        headers={**BROWSER,"Authorization":"Bearer "+session}
+        local_id=str(uuid4())
+        body={"scope_id":scope,"items":[{"id":local_id,"name":"Synthetic metadata","kind":"group"}]}
+        path=P+"/favorites/migrate"
+        self.assertEqual(upstream_for(path.lstrip("/")),DESKTOP_URL)
+        self.assertEqual(self.client.post(path,headers=BROWSER,json=body).status_code,401)
+        self.assertEqual(self.client.post(path,headers={**headers,"Origin":"https://wrong.invalid"},json=body).status_code,403)
+        self.assertEqual(self.client.post(path,headers=headers,json={**body,"scope_id":"f"*64}).status_code,409)
+        result=self.client.post(path,headers=headers,json=body)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json(),{"state":"migrated","imported":1,"already_handled":0})
+        other=self.native()
+        other_principal=self.registry.authorize(other["X-Kakao-Device-Authorization"])
+        saved=self.registry.list_favorites(other_principal)
+        self.assertEqual(len(saved),1)
+        self.assertEqual(saved[0]["kind"],"unknown")
+        self.assertNotEqual(saved[0]["id"],local_id)
+        self.assertEqual(self.client.post(path,headers=other,json=body).status_code,403)
+        self.registry.delete_favorite(other_principal,saved[0]["id"])
+        again=self.client.post(path,headers=headers,json=body)
+        self.assertEqual(again.status_code,200,again.text)
+        self.assertEqual(again.json(),{"state":"migrated","imported":0,"already_handled":1})
+        self.assertEqual(self.registry.list_favorites(other_principal),[])
+        self.registry.revoke(principal.subject)
+        self.assertEqual(self.client.post(path,headers=headers,json=body).status_code,401)

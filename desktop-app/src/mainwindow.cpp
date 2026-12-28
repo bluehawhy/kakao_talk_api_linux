@@ -293,7 +293,7 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     auto *split=new QSplitter(Qt::Horizontal,central);split->setChildrenCollapsible(false);split->setHandleWidth(9);root->addWidget(split,1);
     auto *sidebar=new QWidget(split);sidebar->setObjectName("roomPanel");sidebar->setMinimumWidth(195);auto *side=new QVBoxLayout(sidebar);side->setContentsMargins(12,12,12,12);side->setSpacing(7);
     refreshRooms_=button(tr("최근 채팅 새로고침"),"refreshRooms",sidebar);side->addWidget(refreshRooms_);
-    auto *favoritesTitle=plainLabel(tr("즐겨찾기 · 등록 기기별 보존"),sidebar);favoritesTitle->setProperty("role","section");side->addWidget(favoritesTitle);
+    auto *favoritesTitle=plainLabel(tr("즐겨찾기 · 등록 기기 공유"),sidebar);favoritesTitle->setProperty("role","section");side->addWidget(favoritesTitle);
     favorites_=new QListWidget(sidebar);favorites_->setObjectName("favoriteRooms");side->addWidget(favorites_,1);
     auto *recentTitle=plainLabel(tr("최근 채팅 5개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
     recent_=new QListWidget(sidebar);recent_->setObjectName("recentRooms");side->addWidget(recent_,2);
@@ -546,7 +546,8 @@ void MainWindow::refreshRooms(){
                 auto *item=new QListWidgetItem(label,list);item->setData(Qt::UserRole,row);
             }
         };
-        populate(recent_,r.body.value("rooms").toArray(),5);populate(favorites_,r.body.value("favorites").toArray(),20);
+        const auto saved=r.body.value("favorites").toArray();
+        populate(recent_,r.body.value("rooms").toArray(),5);populate(favorites_,saved,saved.size());
         status(r.body.value("list_state").toString()=="unverified"?tr("최근 목록을 확인하지 못했습니다. 저장된 즐겨찾기는 재확인 필요로 표시합니다."):tr("최근 채팅 목록 확인. 항목을 선택하면 채팅방이 열립니다."));
     });
 }
