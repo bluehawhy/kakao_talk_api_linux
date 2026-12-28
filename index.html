@@ -452,6 +452,12 @@
     #general-app .app-conversation .app-action-row:last-of-type { justify-content:flex-start;margin-top:5px; }
     #general-app #app-account-panel #app-account-help { font-size:12px;margin-top:2px;line-height:1.5; }
     #general-app .app-rooms { margin:6px 0 14px;gap:5px; }
+    /* Keep the recent viewport approximately five rows high; saved favorites
+       remain outside this independent scrolling region. */
+    #general-app #app-recent { max-height:290px;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#aabed2 transparent;padding:4px; }
+    #general-app #app-recent:focus-visible { outline:3px solid #527ca8;outline-offset:2px;border-radius:10px; }
+    #general-app #app-recent-hint { display:block;font-size:11px;line-height:1.5;color:#52677f;margin:2px 0 5px; }
+
     #general-app .app-rooms li { flex-wrap:nowrap; }
     #general-app .app-rooms li:has(>small) { flex-wrap:wrap; }
     #general-app .app-rooms li>small { flex:0 0 100%; }
@@ -579,11 +585,12 @@
     </section>
     <div id="app-chat-layout" class="app-layout" hidden>
       <section class="card app-card app-sidebar" aria-label="채팅 목록">
-        <div class="controls"><h2>최근 채팅 5개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
+        <div class="controls"><h2 id="app-recent-heading">최근 채팅 최대 10개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
         <p id="app-rooms-status" role="status" aria-live="polite"></p>
-        <ul id="app-recent" class="app-rooms"></ul>
+        <small id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 10개 표시합니다. 확인된 항목이 적으면 더 적게 표시돼요.</small>
+        <ul id="app-recent" class="app-rooms" tabindex="0" aria-labelledby="app-recent-heading" aria-describedby="app-recent-hint"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
-        <small>즐겨찾기는 등록된 기기끼리 공유되며 서버에 최대 20개 저장돼요. 다시 연결할 때는 최근 채팅에서 같은 방인지 확인해 주세요.</small>
+        <small>즐겨찾기는 등록된 기기끼리 공유되며 서버에 최대 20개 저장돼요.</small>
       </section>
       <section class="card app-card app-conversation" aria-label="채팅 내용">
         <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
@@ -4571,15 +4578,14 @@
             title.textContent=row.name;open.title=row.name;open.append(title);
             const label=typeof row.label==="string"?row.label:"";
             const prefix=["오픈채팅, ","나와의 채팅, ",""].find(p=>label.startsWith(p+row.name+", "));
-            if(row.can_open!==true||!safeId(openId)){
+            if(!isFavoriteList&&(row.can_open!==true||!safeId(openId))){
               open.dataset.proven="no";
-              detail.textContent=isFavoriteList?"재확인 필요":"같은 이름의 방이 여러 개예요";
+              detail.textContent="같은 이름의 방이 여러 개예요";
             }else if(!isFavoriteList&&prefix!==undefined){
               const rest=label.slice(prefix.length+row.name.length+2);
               detail.textContent=(prefix?prefix.slice(0,-2)+" · ":"")+rest;
             }
             const needsRebind=!favorite&&favs.some(f=>f.name===row.name);
-            if(needsRebind&&row.can_open===true)detail.textContent="즐겨찾기에서 재연결해 주세요";
             if(detail.textContent)open.append(detail);
             star.textContent=favorite?"★":"☆";
             if(favorite?!safeId(favoriteId):row.can_open!==true||needsRebind)star.dataset.proven="no";
@@ -4587,9 +4593,23 @@
             star.setAttribute("aria-label",star.title);
             star.setAttribute("aria-pressed",String(favorite));
             open.addEventListener("click",()=>run(async()=>{
-              if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||row.can_open!==true||!safeId(openId)||!canLeaveRoom())return;
+              if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||!safeId(openId))return;
               const currentList=isFavoriteList?favs:rows;
               if(!currentList.includes(row))return;
+              let rebound=null;
+              if(row.can_open!==true){
+                if(!isFavoriteList)return;
+                const matches=rows.filter(r=>r.name===row.name),saved=favs.filter(f=>f.name===row.name);
+                const candidate=ui.recent.dataset.listState==="verified"&&matches.length===1&&saved.length===1&&saved[0]===row&&
+                  matches[0].can_open===true&&safeId(matches[0].id)&&typeof matches[0].label==="string"&&matches[0].label?matches[0]:null;
+                if(!candidate){say("현재 확인된 최근 채팅에서 동일한 즐겨찾기 방을 하나로 확인하지 못했어요. 목록을 새로고침해 주세요.");return;}
+                if(!canLeaveRoom())return;
+                if(!window.confirm("현재 최근 채팅의 다음 항목이 동일한 대화방인가요?\n"+candidate.label+"\n확인하면 즐겨찾기를 연결하고 대화를 엽니다."))return;
+                clearRoom();
+                const receipt=await request("/rooms",{action:"rebind",id:candidate.id,favorite_id:row.id});
+                if(!stillCurrent()||receipt?.state!=="rebind"||receipt.favorite_id!==row.id)throw Error("favorite_result_unverified");
+                rebound=candidate;
+              }else if(!canLeaveRoom())return;
               clearRoom();const d=await request("/rooms",{action:"open",id:openId});
               if(!stillCurrent()||d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
               const saved=favoriteId?favs.find(f=>f.id===favoriteId):null;
@@ -4597,6 +4617,14 @@
                 rows=[];favs=favs.map(f=>({...f,can_open:false}));renderRooms();throw Error("app_favorite_rebind_unverified");
               }
               room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
+              if(rebound&&stillCurrent()&&room===d.room_id&&account==="logged_in"&&favs.includes(row)&&rows.includes(rebound)){
+                // Only the exact confirmed recent snapshot becomes starred.
+                // The server independently validated the durable favorite and
+                // the successful read; do not bind any other same-name row.
+                favs=favs.map(f=>f===row?{...f,can_open:true,kind:favoriteKind(d.room_kind)?d.room_kind:f.kind}:f);
+                rows=rows.map(r=>r===rebound?{...r,favorite:true,favorite_id:row.id}:r);
+                renderRooms();
+              }
             }));
             star.addEventListener("click",()=>run(async()=>{
               if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no"||!(isFavoriteList?favs:rows).includes(row)||!canLeaveRoom())return;
@@ -4607,30 +4635,6 @@
               await roomsRead({migrate:false});
             }));
             li.append(open,star);
-            if(isFavoriteList&&row.can_open!==true){
-              const matches=rows.filter(r=>r.name===row.name);
-              const candidate=matches.length===1&&matches[0].can_open===true&&safeId(matches[0].id)&&
-                favs.filter(f=>f.name===row.name).length===1?matches[0]:null;
-              if(candidate){
-                const reconnect=document.createElement("button");
-                reconnect.type="button";reconnect.textContent="재연결";
-                reconnect.setAttribute("aria-label","현재 최근 채팅 행을 즐겨찾기에 다시 연결");
-                reconnect.addEventListener("click",()=>run(async()=>{
-                  if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken)return;
-                  if(rows.filter(r=>r.name===row.name).length!==1||!rows.includes(candidate)||candidate.can_open!==true)return;
-                  const saved=favs.filter(f=>f.name===row.name);
-                  if(saved.length!==1||saved[0]!==row||!canLeaveRoom())return;
-                  if(!window.confirm("현재 목록의 다음 행을 직접 확인하고 즐겨찾기에 다시 연결할까요?\n"+(candidate.label||candidate.name)+"\n동일한 대화방인지 확인한 뒤 승인하세요."))return;
-                  const receipt=await request("/rooms",{action:"rebind",id:candidate.id,favorite_id:row.id});
-                  if(receipt?.state!=="rebind"||receipt.favorite_id!==row.id)throw Error("favorite_result_unverified");
-                  await roomsRead({migrate:false});
-                }));
-                li.append(reconnect);
-              }else{
-                const help=document.createElement("small");
-                help.textContent="최근 목록에서 유일하게 확인된 방이 없습니다. 목록을 새로고침해 주세요.";li.append(help);
-              }
-            }
             target.append(li);
           }
         }
@@ -4671,11 +4675,11 @@
           if(!current())return;
           const unverified=d.list_state!=="read";
           ui.recent.dataset.listState=unverified?"unverified":"verified";
-          rows=unverified?[]:d.rooms.slice(0,5);
+          rows=unverified?[]:d.rooms.slice(0,10);
           favs=d.favorites.map(f=>({...f,can_open:!unverified&&f.can_open===true}));
           renderRooms();
           ui["rooms-status"].textContent=[unverified?recentListHint(d.list_reason):"",migrationWarning].filter(Boolean).join(" ");
-          if(unverified)say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
+          if(unverified)say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 그대로 표시합니다.");
           else sayRoomCounts({refresh:true});
         }catch(error){
           if(!current())throw error;

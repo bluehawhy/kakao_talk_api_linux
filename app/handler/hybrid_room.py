@@ -173,7 +173,11 @@ def _result_hit(row):
 def _uia_result_choice(data):
     """One exact title; only a standalone Open receipt may tolerate provider-unread rows."""
     rows=candidate_result_rows(data)
-    if len(rows)>12:
+    proof=data.get("_query_list_proof")
+    from app.uia.automatic_navigation import FilteredListProof, RECENT_CANDIDATE_LIMIT
+    recent=(isinstance(proof,FilteredListProof) and proof.recent_panel and proof.existing
+            and not proof.unread_candidates)
+    if len(rows)>(RECENT_CANDIDATE_LIMIT if recent else 12):
         _reject("room_ambiguous")
     if not rows:
         return None
@@ -181,9 +185,12 @@ def _uia_result_choice(data):
     if len(set(geometries))!=len(rows):
         _reject("room_ambiguous")
     names=data.get("_open_result_names",{})
+    if recent and (dict(proof.entries)!=names or set(names)!=set(geometries) or
+                   sum(value=="exact" for value in names.values())!=1 or
+                   any(value not in {"exact","different"} for value in names.values())):
+        _reject("room_ambiguous")
     choices=[]
     unknown=[]
-    proof=data.get("_query_list_proof")
     # Only the explicit non-ticketed Open route can issue such a receipt.
     open_only_keys=tuple(entry[0] for entry in getattr(proof,"unread_candidates",())) if getattr(proof,"existing",False) else ()
     for row,key in zip(rows,geometries):

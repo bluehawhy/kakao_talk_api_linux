@@ -295,8 +295,15 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     refreshRooms_=button(tr("최근 채팅 새로고침"),"refreshRooms",sidebar);side->addWidget(refreshRooms_);
     auto *favoritesTitle=plainLabel(tr("즐겨찾기 · 등록 기기 공유"),sidebar);favoritesTitle->setProperty("role","section");side->addWidget(favoritesTitle);
     favorites_=new QListWidget(sidebar);favorites_->setObjectName("favoriteRooms");side->addWidget(favorites_,1);
-    auto *recentTitle=plainLabel(tr("최근 채팅 5개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
-    recent_=new QListWidget(sidebar);recent_->setObjectName("recentRooms");side->addWidget(recent_,2);
+    auto *recentTitle=plainLabel(tr("최근 채팅 · 최대 10개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
+    recent_=new QListWidget(sidebar);recent_->setObjectName("recentRooms");
+    // Keep recent rows inside their own fixed-height scrolling viewport.
+    // Requesting ten verified rows must not expand the overall chat window.
+    recent_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
+    recent_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    recent_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    recent_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    recent_->setMaximumHeight(230);side->addWidget(recent_,2);
     favorite_=button(tr("선택한 항목 즐겨찾기 변경"),"toggleFavorite",sidebar);side->addWidget(favorite_);
     rebind_=button(tr("즐겨찾기 재연결"),"rebindFavorite",sidebar);side->addWidget(rebind_);
     auto *chat=new QWidget(split);chat->setObjectName("chatPanel");chat->setMinimumWidth(380);auto *chatLayout=new QVBoxLayout(chat);chatLayout->setContentsMargins(14,12,14,12);chatLayout->setSpacing(9);
@@ -541,18 +548,28 @@ void MainWindow::refreshRooms(){
     request("GET","/v1/desktop-app/rooms",{},[this](const ApiResult &r){
         if(!r.ok()){fail(r,tr("채팅 목록 조회"));return;}
         if(r.body.value("state")!="recent"){status(tr("채팅 목록을 검증하지 못했어요."));return;}
-        const auto populate=[](QListWidget *list,const QJsonArray &rows,int max){
+        const auto populate=[](QListWidget *list,const QJsonArray &rows,int max,bool savedFavorites){
             for(int i=0;i<rows.size()&&i<max;i++){
                 const auto row=rows.at(i).toObject();const QString id=row.value("id").toString();if(id.isEmpty())continue;
-                QString label=row.value("label").toString(row.value("name").toString());
-                if(!row.value("can_open").toBool())label+=QObject::tr(" · 재확인 필요");
-                else if(row.value("favorite").toBool())label=QStringLiteral("★ ")+label;
+                const QString title=row.value("name").toString();
+                QString label;
+                if(savedFavorites){
+                    // The saved list shows only a star and room title; never
+                    // expose a stored message preview or inline proof state.
+                    if(title.isEmpty())continue;
+                    label=QStringLiteral("★ ")+title;
+                }else{
+                    label=row.value("label").toString(title);
+                    if(!row.value("can_open").toBool())label+=QObject::tr(" · 재확인 필요");
+                    else if(row.value("favorite").toBool())label=QStringLiteral("★ ")+label;
+                }
                 auto *item=new QListWidgetItem(label,list);item->setData(Qt::UserRole,row);
+                if(savedFavorites)item->setData(Qt::AccessibleTextRole,QObject::tr("즐겨찾기: %1").arg(title));
             }
         };
         const auto saved=r.body.value("favorites").toArray();
-        populate(recent_,r.body.value("rooms").toArray(),5);populate(favorites_,saved,saved.size());
-        status(r.body.value("list_state").toString()=="unverified"?tr("최근 목록을 확인하지 못했습니다. 저장된 즐겨찾기는 재확인 필요로 표시합니다."):tr("최근 채팅 목록 확인. 항목을 선택하면 채팅방이 열립니다."));
+        populate(recent_,r.body.value("rooms").toArray(),10,false);populate(favorites_,saved,saved.size(),true);
+        status(r.body.value("list_state").toString()=="unverified"?tr("최근 목록을 확인하지 못했습니다. 저장된 즐겨찾기는 그대로 표시합니다."):tr("최근 채팅 %1개 확인 (최대 10개). 확인된 항목만 표시하며 선택하면 채팅방이 열립니다.").arg(recent_->count()));
     });
 }
 void MainWindow::chooseRoom(QListWidgetItem *item){
@@ -561,7 +578,7 @@ void MainWindow::chooseRoom(QListWidgetItem *item){
     const auto rowId=row.value("id").toString();
     if(rowId.isEmpty()||rowId==openedRowId_)return; // 같은 항목의 재클릭/더블클릭은 다시 열지 않음
     if(!composerText(compose_).isEmpty()){status(tr("작성 중인 내용이 있습니다. 먼저 내용을 확인하고 비운 후 채팅방을 선택하세요."));return;}
-    if(!row.value("can_open").toBool()){status(tr("채팅방의 동일성을 확인할 수 없어 열지 않습니다. 오래된 즐겨찾기는 최근 목록을 확인하고 재연결하세요."));return;}
+    if(!row.value("can_open").toBool()){status(tr("채팅방을 정확히 확인하지 못해 열지 않았습니다. 즐겨찾기 재연결 또는 최근 목록을 확인하세요."));return;}
     resetRoom();openedRowId_=rowId;status(tr("선택한 채팅방의 동일성 확인 중…"));
     request("POST","/v1/desktop-app/rooms",{{"action","open"},{"id",row.value("id")}},[this](const ApiResult &r){
         if(!r.ok()){fail(r,tr("채팅방 열기"));return;}
@@ -610,7 +627,7 @@ void MainWindow::rebindFavorite(){
         tr("오래된 즐겨찾기와 현재 최근 채팅 항목의 표시를 직접 비교하세요. 이름만으로 같은 채팅방임을 확정할 수 없습니다. 같은 대상임을 직접 확인했나요?"),
         QMessageBox::Yes|QMessageBox::No,this);
     confirm.setTextFormat(Qt::PlainText);
-    confirm.setInformativeText(tr("기존 즐겨찾기: ")+favorite.value("label").toString(favorite.value("name").toString())+
+    confirm.setInformativeText(tr("기존 즐겨찾기: ")+favorite.value("name").toString()+
         QStringLiteral("\n")+tr("현재 최근 채팅: ")+candidate.value("label").toString(candidate.value("name").toString()));
     confirm.setDefaultButton(QMessageBox::No);
     if(confirm.exec()!=QMessageBox::Yes)return;

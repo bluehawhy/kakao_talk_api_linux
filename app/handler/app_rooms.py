@@ -10,8 +10,11 @@ from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
 from app.handler.named_chat import NamedChatError
-from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation
+from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
 from app.uia.search_row_names import list_room_title, _NAME_SOURCES
+
+
+RECENT_VISIBLE_LIMIT=10
 
 
 def reject(code):
@@ -69,15 +72,17 @@ def project(frame):
         fail("app_search_value_unverified")
     rows = sorted(candidate_result_rows(frame), key=lambda r: (r[2], r[1]))
     row_count=len(rows)
-    if not rows or len(rows) > 12:
+    if not rows or len(rows) > RECENT_CANDIDATE_LIMIT:
         fail("app_recent_rows_unverified")
     names = {v["id"]: v for v in frame.get("names", [])}
     if len(names) != len(frame.get("names", [])):
         fail("app_recent_name_unverified")
     entries = []
     previous_bottom = -1
+    _,_,width,height=frame["bounds"]
     for row in rows:
-        if row[2] < previous_bottom:
+        x,y,w,h=row[1:5]
+        if row[2] < previous_bottom or not (0<=x<x+w<=width and 0<=y<y+h<=height):
             fail("app_recent_geometry_unverified")
         previous_bottom = row[2]+row[4]
         evidence=names.get(row[0], {})
@@ -90,6 +95,60 @@ def project(frame):
         entries.append(Entry(tuple(row[1:6]), name, label))
     print("KAKAO_APP_ROOMS projection verified candidate_rows",row_count,flush=True)
     return tuple(entries)
+
+
+def composite_row_receipt(entry):
+    """Non-title literal evidence; never treat a bare title as a moved room."""
+    label=entry.label
+    for prefix in ("나와의 채팅, ","오픈채팅, ",""):
+        start=prefix+entry.name+", "
+        if not label.startswith(start):
+            continue
+        remainder=label[len(start):]
+        if prefix=="오픈채팅, ":
+            # The member count alone describes the row kind, not its preview.
+            _,separator,remainder=remainder.partition(", ")
+            if not separator:
+                return False
+        evidence=remainder.strip(" ,\r\n\t")
+        # A bare member count supplies type metadata only, not independent
+        # non-title conversation evidence. Do not follow a relocation by it.
+        return bool(evidence) and not (evidence.endswith("명") and evidence[:-1].isdecimal())
+    return False
+
+
+def exact_recent_target(entries,name,label,geometry):
+    """Same live target row, uniquely named, with all projected rows readable."""
+    matches=[e for e in entries if e.name==name]
+    if len(matches)>1:
+        reject("room_ambiguous")
+    if len(matches)!=1 or matches[0].label!=label or matches[0].geometry!=geometry:
+        reject("app_room_list_changed")
+    return matches[0]
+
+
+def refreshed_target(prior,fresh,entry):
+    """Map a reviewed row to current geometry only by exact composite Name.
+
+    The session's root/process/viewport is unchanged; all rows are still
+    read independently. Allow ONLY vertical repositioning of the selected
+    row with an unchanged complete Name and unique title in both captures.
+    Name-only rows retain the original whole-snapshot guard.
+    """
+    if prior is None or prior[:3]!=fresh[:3]:
+        reject("app_room_list_changed")
+    exact_recent_target(prior[-1],entry.name,entry.label,entry.geometry)
+    matches=[e for e in fresh[-1] if e.name==entry.name]
+    if len(matches)>1:
+        reject("room_ambiguous")
+    if len(matches)!=1:
+        reject("app_room_list_changed")
+    candidate=matches[0]
+    if (candidate.label!=entry.label or
+            candidate.geometry[:1]+candidate.geometry[2:]!=entry.geometry[:1]+entry.geometry[2:] or
+            (prior!=fresh and not composite_row_receipt(entry))):
+        reject("app_room_list_changed")
+    return candidate
 
 
 @dataclass
@@ -207,25 +266,29 @@ class AppRooms:
                 return {"state":"recent","list_state":"unverified","list_reason":reason,
                         "rooms":[],"favorites":stale,"favorite_scope":"shared"}
             if session.snapshot!=snapshot:
-                # Explicit refresh may preserve an unchanged *exact* row
-                # while unrelated previews redraw. Same root/process/geometry
-                # and uniqueness in both observations are required, never
-                # title-only or relocated-row matching.
+                # Preserve exact transient bindings across unrelated list
+                # changes. A previously bound favorite can remain outside
+                # the displayed ten ONLY while its same complete row is visible.
+                # A vanished, changed or duplicate row still needs rebind.
                 prior=session.snapshot
                 kept={}
+                durable_ids={r["id"] for r in records}
+                bound={ticket for fid,ticket in session.favorites.items() if fid in durable_ids}
                 if prior is not None and prior[:3]==snapshot[:3]:
                     for ticket,entry in session.tickets.items():
-                        if (prior[-1].count(entry)==1 and snapshot[-1].count(entry)==1 and
-                            sum(e.name==entry.name for e in prior[-1])==1 and
-                            sum(e.name==entry.name for e in snapshot[-1])==1 and entry in snapshot[-1][:5]):
-                            kept[ticket]=entry
+                        try:
+                            candidate=refreshed_target(prior,snapshot,entry)
+                        except NamedChatError:
+                            continue
+                        if candidate in snapshot[-1][:RECENT_VISIBLE_LIMIT] or ticket in bound:
+                            kept[ticket]=candidate
                 session.tickets=kept
                 session.favorites={fid:ticket for fid,ticket in session.favorites.items() if ticket in kept}
                 session.kinds={ticket:kind for ticket,kind in session.kinds.items() if ticket in kept}
                 session.snapshot=snapshot
             entries=snapshot[-1]
             session.ready=True
-            for entry in entries[:5]:
+            for entry in entries[:RECENT_VISIBLE_LIMIT]:
                 if entry not in session.tickets.values():
                     session.tickets[secrets.token_urlsafe(24)]=entry
             durable={record["id"]:record for record in records}
@@ -234,7 +297,7 @@ class AppRooms:
                                if fid in durable and ticket in session.tickets}
             by_ticket={ticket:fid for fid,ticket in session.favorites.items()}
             recent=[]
-            for entry in entries[:5]:
+            for entry in entries[:RECENT_VISIBLE_LIMIT]:
                 for ticket,value in session.tickets.items():
                     if value==entry:
                         fid=by_ticket.get(ticket)
@@ -286,10 +349,31 @@ class AppRooms:
             entry=session.tickets.get(ticket)
             if entry is None or not session.ready:
                 reject("app_room_ticket_expired")
+            if from_favorite is not None and durable[from_favorite]["name"]!=entry.name:
+                reject("app_favorite_rebind_unverified")
+            if action in {"open","rebind"}:
+                # The user explicitly left the old conversation. A rejected
+                # new selection must not retain its old action-capable token.
+                session.active=None
             active=self._main(authorize,activate=True)
-            fresh,snapshot=self._snapshot(active)
-            if snapshot!=session.snapshot:
+            _,snapshot=self._snapshot(active)
+            # Explicit open does not depend on unrelated previews or order.
+            # The selected row still requires an exact previously reviewed
+            # full label, unique title, same native root and current geometry.
+            if action in {"open","rebind"}:
+                previous=entry
+                try:
+                    entry=refreshed_target(session.snapshot,snapshot,entry)
+                except NamedChatError as exc:
+                    if action=="rebind" and exc.code=="room_ambiguous":
+                        reject("app_favorite_rebind_unverified")
+                    raise
+                if snapshot!=session.snapshot:
+                    print("KAKAO_APP_ROOMS target revalidated","relocated",entry.geometry!=previous.geometry,
+                          "visible_rows",len(snapshot[-1]),flush=True)
+            elif snapshot!=session.snapshot:
                 reject("app_room_list_changed")
+            scoped_open=action in {"open","rebind"} and composite_row_receipt(entry)
             if action=="favorite":
                 if favorite_id is not None:
                     reject("invalid_app_room_request")
@@ -319,7 +403,12 @@ class AppRooms:
                        for fid,linked in session.favorites.items()):
                     reject("app_favorite_rebind_unverified")
                 named=active.snapshot_names(entry.name)
-                if project(named)!=snapshot[-1]:
+                entries=project(named)
+                if scoped_open:
+                    if (active.shell,active.identity,active.geometry)!=snapshot[:3]:
+                        reject("app_room_list_changed")
+                    exact_recent_target(entries,entry.name,entry.label,entry.geometry)
+                elif entries!=snapshot[-1]:
                     reject("app_room_list_changed")
                 states=_filtered_list_observation(named,entry.name)
                 if states is None or states.count((entry.geometry,"exact"))!=1 or any(
@@ -340,20 +429,32 @@ class AppRooms:
             # Ask the existing independent exact-title provider, then select
             # the same reviewed row by geometry; never search again by title.
             named=active.snapshot_names(entry.name)
-            if project(named)!=snapshot[-1]:
+            entries=project(named)
+            if scoped_open:
+                if (active.shell,active.identity,active.geometry)!=snapshot[:3]:
+                    reject("app_room_list_changed")
+                exact_recent_target(entries,entry.name,entry.label,entry.geometry)
+            elif entries!=snapshot[-1]:
                 reject("app_room_list_changed")
             states=_filtered_list_observation(named,entry.name)
             if states is None or states.count((entry.geometry,"exact"))!=1 or any(
                     state!="different" for geo,state in states if geo!=entry.geometry):
                 reject("room_ambiguous")
-            selected=active.existing_result(entry.name,(named,ActiveMain._structural_search_edit(named,recent=True),states))
+            options={"recent_panel":True}
+            if scoped_open:
+                options["recent_target"]=(entry.geometry,entry.label)
+            selected=active.existing_result(entry.name,(named,ActiveMain._structural_search_edit(named,recent=True),states),**options)
             if selected is None:
                 reject("app_recent_unverified")
             selected["_uia_exact_result"]=entry.geometry
             row=next(r for r in candidate_result_rows(selected) if tuple(r[1:6])==entry.geometry)
             def check():
                 _,latest=self._snapshot(active)
-                if latest!=snapshot:
+                if scoped_open:
+                    if latest[:3]!=snapshot[:3]:
+                        reject("app_room_list_changed")
+                    exact_recent_target(latest[-1],entry.name,entry.label,entry.geometry)
+                elif latest!=snapshot:
                     reject("app_room_list_changed")
             # Consume before attempted selection, never auto-retry.
             session.active=None
@@ -405,8 +506,8 @@ class AppRooms:
             room_id=secrets.token_urlsafe(24)
             session.active=(room_id,focus)
             # A successful exact open completes the attempted operation;
-            # subsequent user actions must re-activate the main and recheck
-            # the entire cached row list, not trust the old coordinates.
+            # subsequent user actions must re-activate the main and prove
+            # the chosen row again; never dispatch stale coordinates.
             session.ready=True
             return {"state":"opened","room_id":room_id,"name":focus.title,
                     "room_kind":verified_kind}

@@ -1,19 +1,19 @@
 import unittest
 from unittest.mock import Mock, patch
 from types import SimpleNamespace
-from app.handler.app_rooms import AppRooms, project
+from app.handler.app_rooms import AppRooms, Entry, project, composite_row_receipt
 from app.handler.named_chat import NamedChatError
 from app.desktop.desktop_control import DesktopError
 from app.uia.automatic_navigation import ActiveMain
 
 
-def frame(labels=("Alpha, text, yesterday","Beta, sample, now")):
+def frame(labels=("Alpha, text, yesterday","Beta, sample, now"),*,height=640,row_height=60):
     rows=[[1,70,70,300,25,50004,0,1,0,0,512]]
     names=[]
     for i,label in enumerate(labels,2):
-        rows.append([i,70,110+(i-2)*60,300,60,50007,0,0,0,0,0])
+        rows.append([i,70,110+(i-2)*row_height,300,row_height,50007,0,0,0,0,0])
         names.append({"id":i,"status":"read","source":"uia_current_name","name":label})
-    return {"bounds":[0,0,400,640],"rows":rows,"names":names,"_native_view":"chats"}
+    return {"bounds":[0,0,400,height],"rows":rows,"names":names,"_native_view":"chats"}
 
 
 class Registry:
@@ -107,11 +107,11 @@ class AppRoomsTests(unittest.TestCase):
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_reveal_missing_search_once_and_require_two_fresh_empty_snapshots(self,transaction):
-        data=frame(tuple(f"Title-{i}, preview" for i in range(6)))
+        data=frame(tuple(f"Title-{i}, preview" for i in range(13)),height=800,row_height=50)
         service,active=self._reveal_fixture(self._missing_search(),data,data)
         result=service.list("owner",Mock())
         self.assertEqual(result["list_state"],"read")
-        self.assertEqual([row["name"] for row in result["rooms"]],[f"Title-{i}" for i in range(5)])
+        self.assertEqual([row["name"] for row in result["rooms"]],[f"Title-{i}" for i in range(10)])
         active._request_search_focus.assert_called_once_with()
         self.assertEqual(active.snapshot_names.call_count,3)
         self.assertEqual([call[0] for call in active.method_calls],
@@ -213,11 +213,11 @@ class AppRoomsTests(unittest.TestCase):
         current=Mock()
         service=AppRooms(current,registry=Registry())
         active=SimpleNamespace(shell="shell",identity=("hwnd","pid"),geometry=(0,0,400,640),
-                               snapshot_names=lambda *args:frame(tuple(f"Title-{i}, preview" for i in range(6))))
+                               snapshot_names=lambda *args:frame(tuple(f"Title-{i}, preview" for i in range(13)),height=800,row_height=50))
         service._main=Mock(return_value=active)
         auth=Mock()
         result=service.list("Bearer one",auth)
-        self.assertEqual(len(result["rooms"]),5)
+        self.assertEqual(len(result["rooms"]),10)
         ticket=result["rooms"][0]["id"]
         saved=service.action("Bearer one","favorite",ticket,auth,principal="device-one")
         favorites=service.list("Bearer one",auth,principal="device-one")
@@ -342,6 +342,196 @@ class AppRoomsTests(unittest.TestCase):
         with self.assertRaisesRegex(NamedChatError,"app_room_list_changed"):
             service.action("owner","open",a,auth,principal="device")
         self.assertEqual(current.hybrid.select_open.call_count,2)
+
+    def test_composite_relocation_never_uses_title_or_member_count_only(self):
+        geometry=(70,110,300,60,50007)
+        for label,valid in (("Alpha",False),("Alpha, ",False),("Alpha, 12명",False),
+                            ("오픈채팅, Alpha, 12명",False),("오픈채팅, Alpha, 12명, preview",True),
+                            ("나와의 채팅, Alpha, preview",True),("Alpha, synthetic preview, now",True)):
+            with self.subTest(label=label):
+                self.assertEqual(composite_row_receipt(Entry(geometry,"Alpha",label)),valid)
+
+    def _target_open_fixture(self,labels=("Alpha, same preview, yesterday","Beta, old preview, now","Gamma, old preview, now"),*,height=640):
+        current=Mock()
+        registry=Registry()
+        service=AppRooms(current,registry=registry)
+        data=frame(labels,height=height)
+        active=Mock(shell="synthetic shell",identity=("synthetic hwnd","synthetic pid"),geometry=(0,0,400,height))
+        active.snapshot_names.return_value=data
+        active.existing_result.side_effect=lambda name,observed,**kw:observed[0].copy()
+        service._main=Mock(return_value=active)
+        auth=Mock()
+        initial=service.list("first session",auth,principal="device-one")
+        row=initial["rooms"][0]["id"]
+        favorite=service.action("first session","favorite",row,auth,principal="device-one")["favorite_id"]
+        current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"}
+        return service,current,active,auth,row,favorite
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_favorite_and_recent_open_relocate_exact_target_before_pointer_only(self,transaction):
+        for favorite_open in (True,False):
+            with self.subTest(favorite_open=favorite_open):
+                service,current,active,auth,row,favorite=self._target_open_fixture()
+                # Other room moves ahead and updates. Candidate count and
+                # order change from old displayed list; chosen Name is exact.
+                first=frame(("Beta, changed","Alpha, same preview, yesterday"))
+                second=frame(("Gamma, changed again","Alpha, same preview, yesterday","Beta, other preview"))
+                last=frame(("Other, another preview","Alpha, same preview, yesterday"))
+                active.snapshot_names.side_effect=[first,second,last]
+                dispatch=[]
+                def attempt(shell,data,selected,name,*,authorize,selection_guard):
+                    self.assertEqual(name,"Alpha")
+                    self.assertEqual(tuple(selected[1:6]),(70,170,300,60,50007))
+                    selection_guard()
+                    dispatch.append(name)
+                    return SimpleNamespace(title=name)
+                current.hybrid.select_open.side_effect=attempt
+                reply=service.action("first session","open",favorite if favorite_open else row,auth,principal="device-one")
+                self.assertEqual(reply["state"],"opened")
+                self.assertEqual(reply["name"],"Alpha")
+                self.assertEqual(dispatch,["Alpha"])
+                self.assertEqual(active.existing_result.call_args.kwargs["recent_target"],
+                                 ((70,170,300,60,50007),"Alpha, same preview, yesterday"))
+                self.assertIsNotNone(service._session("first session").active)
+                current.draft.assert_not_called();current.send.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_changed_target_label_missing_duplicate_root_or_shape_no_dispatch(self,transaction):
+        for condition in ("preview","missing","duplicate","root","shape","title_only","unread_other"):
+            with self.subTest(condition=condition):
+                labels=("Alpha","Beta, old preview") if condition=="title_only" else (
+                    "Alpha, same preview, yesterday","Beta, old preview","Gamma, old preview")
+                service,current,active,auth,row,favorite=self._target_open_fixture(labels)
+                service._session("first session").active=("old room token","old focus")
+                fresh=frame(labels)
+                code="app_room_list_changed"
+                if condition=="preview":fresh=frame(("Alpha, NEW preview, yesterday","Beta, changed"))
+                if condition=="missing":fresh=frame(("Beta, changed","Gamma, changed"))
+                if condition=="duplicate":fresh=frame(("Alpha, same preview, yesterday","Alpha, different"));code="room_ambiguous"
+                if condition=="root":active.identity=("replacement","pid")
+                if condition=="shape":fresh["rows"][1][3]-=1
+                if condition=="title_only":fresh=frame(("Alpha","Beta, changed"))
+                if condition=="unread_other":fresh["names"].pop();code="app_recent_name_unverified"
+                active.snapshot_names.return_value=fresh
+                with self.assertRaisesRegex(NamedChatError,code):
+                    service.action("first session","open",favorite,auth,principal="device-one")
+                current.hybrid.select_open.assert_not_called();current._finish_open.assert_not_called()
+                self.assertIsNone(service._session("first session").active)
+                current.draft.assert_not_called();current.send.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_selected_row_cannot_move_or_change_during_pre_dispatch_recheck(self,transaction):
+        for moved in (True,False):
+            for stage in ("name_capture","final_guard"):
+                with self.subTest(moved=moved,stage=stage):
+                    service,current,active,auth,row,favorite=self._target_open_fixture()
+                    first=frame(("Beta, changed","Alpha, same preview, yesterday"))
+                    changed=frame(("Alpha, same preview, yesterday","Beta, changed")) if moved else frame(("Beta, changed","Alpha, changed preview"))
+                    active.snapshot_names.side_effect=[first,changed] if stage=="name_capture" else [first,first,changed]
+                    dispatched=[]
+                    def attempt(*args,selection_guard,**kw):
+                        selection_guard()
+                        dispatched.append(True)
+                    current.hybrid.select_open.side_effect=attempt
+                    with self.assertRaisesRegex(NamedChatError,"app_room_list_changed"):
+                        service.action("first session","open",favorite,auth,principal="device-one")
+                    self.assertEqual(dispatched,[])
+                    current._finish_open.assert_not_called()
+                    current.draft.assert_not_called();current.send.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_refresh_preserves_bound_favorite_visible_outside_ten_without_cross_device_binding(self,transaction):
+        service,current,active,auth,row,favorite=self._target_open_fixture(height=900)
+        moved=frame(tuple(f"Other-{i}, preview, now" for i in range(10))+("Alpha, same preview, yesterday",),height=900)
+        active.snapshot_names.return_value=moved
+        latest=service.list("first session",auth,principal="device-one")
+        self.assertEqual(len(latest["rooms"]),10)
+        self.assertTrue(latest["favorites"][0]["can_open"])
+        self.assertNotIn("Alpha",[r["name"] for r in latest["rooms"]])
+        other=service.list("other session",auth,principal="device-two")
+        self.assertFalse(other["favorites"][0]["can_open"])
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            service.action("other session","open",favorite,auth,principal="device-two")
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            service.action("other session","open",row,auth,principal="device-two")
+        current.hybrid.select_open.assert_not_called()
+        def attempt(shell,data,selected,name,*,authorize,selection_guard):
+            selection_guard()
+            self.assertEqual(selected[2],710)
+            return SimpleNamespace(title=name)
+        current.hybrid.select_open.side_effect=attempt
+        self.assertEqual(service.action("first session","open",favorite,auth,principal="device-one")["name"],"Alpha")
+        active.snapshot_names.return_value=frame(tuple(f"Other-{i}, preview, now" for i in range(10)),height=900)
+        self.assertFalse(service.list("first session",auth,principal="device-one")["favorites"][0]["can_open"])
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            service.action("first session","open",favorite,auth,principal="device-one")
+        current.hybrid.select_open.assert_called_once()
+        current.draft.assert_not_called();current.send.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_removed_shared_favorite_does_not_preserve_ticket_outside_ten(self,transaction):
+        service,current,active,auth,row,favorite=self._target_open_fixture(height=900)
+        service.registry.list_favorites("device-two")
+        service.registry.delete_favorite("device-two",favorite)
+        active.snapshot_names.return_value=frame(tuple(f"Other-{i}, preview, now" for i in range(10))+("Alpha, same preview, yesterday",),height=900)
+        result=service.list("first session",auth,principal="device-one")
+        self.assertEqual(result["favorites"],[])
+        self.assertNotIn(row,service._session("first session").tickets)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            service.action("first session","open",row,auth,principal="device-one")
+        current.hybrid.select_open.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_refreshed_relocated_target_still_requires_exact_verified_favorite_kind(self,transaction):
+        service,current,active,auth,row,favorite=self._target_open_fixture()
+        service.registry.update_favorite_kind("device-one",favorite,"group")
+        active.snapshot_names.return_value=frame(("Beta, changed","Alpha, same preview, yesterday"))
+        def attempt(*args,selection_guard,**kw):
+            selection_guard()
+            return SimpleNamespace(title="Alpha")
+        current.hybrid.select_open.side_effect=attempt
+        current._finish_open.return_value={"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
+            service.action("first session","open",favorite,auth,principal="device-one")
+        self.assertIsNone(service._session("first session").active)
+        current.draft.assert_not_called();current.send.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_current_verified_count_max_ten_and_all_other_rows_must_be_read(self,transaction):
+        for count in (3,10,13,16,17):
+            with self.subTest(count=count):
+                data=frame(tuple(f"Room-{i}, synthetic preview, now" for i in range(count)),height=1000,row_height=50)
+                service,active=self._reveal_fixture(data,data)
+                result=service.list("owner",Mock(),foreground_only=True)
+                active.ensure_tab.assert_called_once_with("chats")
+                service._main.assert_called_once()
+                self.assertEqual(service._main.call_args.kwargs["activate"],False)
+                self.assertEqual(len(result["rooms"]),min(10,count) if count<=16 else 0)
+                self.assertEqual(result["list_state"],"read" if count<=16 else "unverified")
+        clipped=frame(tuple(f"Room-{i}, synthetic preview" for i in range(13)),height=640,row_height=50)
+        service,active=self._reveal_fixture(clipped,clipped)
+        self.assertEqual(service.list("owner",Mock())["list_reason"],"app_recent_geometry_unverified")
+        bad=frame(tuple(f"Room-{i}, synthetic preview" for i in range(13)),height=1000,row_height=50)
+        bad["names"].pop() # even a row after ten cannot be silently skipped
+        service,active=self._reveal_fixture(bad,bad)
+        result=service.list("owner",Mock())
+        self.assertEqual(result["rooms"],[])
+        self.assertEqual(result["list_reason"],"app_recent_name_unverified")
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_explicit_rebind_of_fresh_reviewed_row_survives_unrelated_changes(self,transaction):
+        service,current,active,auth,row,favorite=self._target_open_fixture()
+        other=service.list("new session",auth,principal="device-two")
+        stale=other["favorites"][0]
+        self.assertFalse(stale["can_open"])
+        first=frame(("Beta, changed","Alpha, same preview, yesterday"))
+        second=frame(("Gamma, changed again","Alpha, same preview, yesterday"))
+        active.snapshot_names.side_effect=[first,second]
+        receipt=service.action("new session","rebind",other["rooms"][0]["id"],auth,principal="device-two",favorite_id=favorite)
+        self.assertEqual(receipt["state"],"rebind")
+        self.assertIsNone(service._session("new session").active)
+        current.hybrid.select_open.assert_not_called()
+        current.draft.assert_not_called();current.send.assert_not_called()
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_unrelated_preview_refresh_keeps_only_same_unique_exact_row(self,transaction):
