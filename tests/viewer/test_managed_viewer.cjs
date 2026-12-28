@@ -3,34 +3,27 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { runInNewContext } = require("node:vm");
-
 const read = path => readFileSync(join(__dirname, "..", "..", path), "utf8");
 const managed = read("app/viewer/viewer_managed.html").split("<script>")[1].split("</script>")[0];
 const client = read("app/viewer/viewer_client.js").replace('import UI from "./app/ui.js";', "");
-const settle = () => new Promise(resolve => setImmediate(resolve));
+const api = "https://api.bluewaikiki.top", app = "https://app.bluewaikiki.top";
 
-function managedHarness() {
-  let now = 1_000_000;
-  let id = 0;
+function managedHarness(origin = api) {
+  let now = 1_000_000, id = 0;
   const timers = new Map(), intervals = [];
-  const handlers = {}, messages = [], frames = [], credentials = [];
+  const handlers = {}, messages = [], frames = [];
   const outer = {postMessage: (message, origin) => messages.push([message, origin])};
-  const location = new URL("https://api.example/kakao_talk/viewer/managed.html?parentOrigin=https://app.example");
+  const location = new URL(origin + "/kakao_talk/viewer/managed.html?password=ignore&parentOrigin=https://wrong.invalid");
   const state = {};
   const env = {
-    URL, URLSearchParams, AbortController, location,
-    parent: outer, navigator: {onLine:true},
+    URL, location,parent:outer,
     Date: {now: () => now},
     setTimeout: (cb, delay) => {timers.set(++id, {cb, delay}); return id;},
     clearTimeout: id => timers.delete(id),
-    setInterval: cb => intervals.push(cb),
-    fetch: async (url, init) => {
-      credentials.push([url, init.headers.Authorization, init.cache]);
-      return {ok:true, json:async () => ({vnc_password:"fixture!", expires_at:now / 1000 + 1800})};
-    },
+    setInterval: cb => intervals.push(cb), clearInterval: () => {},
+    fetch: () => {throw Error("browser must never request credentials")},
     window: {addEventListener: (type, fn) => handlers[type] = fn},
     document: {
-      referrer:"https://app.example/",
       getElementById: () => state,
       body: {appendChild: frame => frames.push(frame)},
       createElement: () => ({
@@ -43,110 +36,83 @@ function managedHarness() {
   };
   runInNewContext(managed, env);
   return {
-    connect: (origin = "https://app.example", source = outer) => handlers.message({
-      origin, source, data:{type:"kakao-viewer-session", token:"fixture-token"},
+    feed: (phase, frame = frames.at(-1), origin = api) => handlers.message({
+      origin, source:frame, data:{type:"kakao-vnc-event", phase},
     }),
-    feed: (phase, frame = frames.at(-1)) => handlers.message({
-      origin:"https://api.example", source:frame, data:{type:"kakao-vnc-event", phase},
-    }),
-    phase: () => messages.at(-1)?.[0].phase, messages, frames, credentials, timers,
+    forged: () => handlers.message({origin:app, source:outer, data:{type:"kakao-viewer-session",token:"legacy"}}),
+    phase: () => messages.at(-1)?.[0].phase, messages, frames, timers,
     fire: delay => {
       const option = [...timers].find(([,item]) => item.delay === delay);
-      assert.ok(option, "timer " + delay + " not found");
-      timers.delete(option[0]);
-      option[1].cb();
+      assert.ok(option); timers.delete(option[0]); option[1].cb();
     },
     idle: delta => { now += delta; intervals.forEach(cb => cb()); },
   };
 }
-
-test("managed frame starts only from its parent and sends one password without URL/storage", async () => {
+test("managed screen opens only fixed cookie WS, ignores parent/query credentials", () => {
+  assert.equal(managedHarness("https://wrong.invalid").frames.length,0);
   const h = managedHarness();
-  h.connect("https://wrong.example"); h.connect("https://app.example", {});
-  await settle();
-  assert.equal(h.credentials.length, 0);
-  h.connect(); await settle();
-  const frame = h.frames[0];
-  assert.deepEqual(h.credentials[0], ["/kakao_talk/v1/desktop/session/credentials", "Bearer fixture-token", "no-store"]);
-  assert.ok(!frame.src.includes("fixture"));
-  const src = new URL(frame.src);
-  assert.equal(src.searchParams.get("path"), "kakao_talk/viewer/websockify");
+  assert.equal(h.frames.length,1);
+  const frame = h.frames[0], src = new URL(frame.src);
+  assert.equal(src.searchParams.get("path"), "kakao_talk/viewer/registered-websockify");
   assert.equal(src.searchParams.get("autoconnect"), "false");
   assert.equal(src.searchParams.get("encrypt"), "true");
-  h.connect(); h.feed("boot"); h.feed("boot");
-  assert.equal(h.credentials.length, 1);
-  assert.equal(frame.sent.length, 1);
-  assert.equal(frame.sent[0][0].password, "fixture!");
-  assert.ok(h.messages.every(message => !JSON.stringify(message).includes("fixture")));
+  assert.ok(!src.searchParams.has("password"));
+  h.forged();
+  h.feed("boot",frame,"https://wrong.invalid");
+  assert.equal(frame.sent.length,0);
+  h.feed("boot",{});h.feed("boot");h.feed("boot");
+  assert.equal(frame.sent.length,1);
+  assert.equal(JSON.stringify(frame.sent[0][0]), '{"type":"kakao-vnc-start"}');
+  assert.ok(h.messages.every(item => item[1]===app));
 });
-
-test("connected without a first paint times out and retries once; a quiet canvas never reconnects", async () => {
-  const h = managedHarness();
-  h.connect(); await settle();
-  h.feed("boot"); h.feed("connected");
-  assert.equal(h.phase(), "frame_pending");
-  const first = h.frames[0];
+test("first paint timeout, quiet and disconnect never attempt automatic reauthorization", () => {
+  const h=managedHarness(), first=h.frames[0];
+  h.feed("boot");h.feed("connected");
+  assert.equal(h.phase(),"frame_pending");
   h.fire(16000);
-  assert.equal(h.phase(), "retrying");
-  assert.equal(first.removed, true);
-  h.feed("frame", first);
-  assert.equal(h.phase(), "retrying");
-  h.fire(1500); await settle();
-  assert.equal(h.frames.length, 2);
-  h.feed("boot"); h.feed("connected"); h.feed("frame");
-  assert.equal(h.phase(), "ready");
-  assert.ok(![...h.timers.values()].some(timer => timer.delay === 16000));
-  h.idle(31000);
-  assert.equal(h.phase(), "quiet");
-  assert.equal(h.frames.length, 2);
-  h.feed("frame");
-  assert.equal(h.phase(), "ready");
-  h.feed("disconnected");
-  assert.equal(h.phase(), "disconnected");
-  assert.ok(![...h.timers.values()].some(timer => timer.delay === 1500));
+  assert.equal(h.phase(),"viewer_unavailable");assert.equal(first.removed,true);
+  h.feed("frame",first);
+  assert.equal(h.frames.length,1);
+  const active=managedHarness();
+  active.feed("boot");active.feed("connected");active.feed("frame");
+  assert.equal(active.phase(),"ready");active.idle(31000);
+  assert.equal(active.phase(),"quiet");
+  active.feed("frame");assert.equal(active.phase(),"ready");
+  active.feed("disconnected");assert.equal(active.phase(),"disconnected");
+  assert.equal(active.frames.length,1);
 });
-
-test("clean close or credential rejection never automatically reconnect", async () => {
-  for (const [phase, expected] of [["closed", "disconnected"], ["credentials_required", "security_failed"]]) {
-    const h = managedHarness();
-    h.connect(); await settle();
-    h.feed("boot"); h.feed(phase);
-    assert.equal(h.phase(), expected);
-    assert.ok(![...h.timers.values()].some(timer => timer.delay === 1500));
+test("credential rejection closes without password prompt or reconnect", () => {
+  for(const phase of ["credentials_required","security_failed","closed"]){
+    const h=managedHarness();h.feed("boot");h.feed(phase);
+    assert.equal(h.phase(),phase==="closed"?"disconnected":"security_failed");
+    assert.equal(h.frames[0].removed,true);
+    assert.equal(h.frames.length,1);
   }
 });
-
-test("stock UI takes the first credential directly and only reports real RFB/canvas events", () => {
-  const calls = [], messages = [], handlers = {};
-  const rfb = {addEventListener: (key, fn) => handlers[key] = fn};
-  const UI = {connect: (...args) => calls.push(args), rfb};
-  const parent = {postMessage: (e, origin) => messages.push([e.phase, origin])};
-  let receive;
-  let now = 0;
-  const canvasProto = {drawImage() { return "painted"; }};
-  const env = {
-    UI, parent, location: {origin:"https://api.example"},
-    performance: {now: () => now},
-    MutationObserver: class {observe() {} disconnect() {}},
-    document: {documentElement: {classList:{contains: () => false}}},
-    window: {addEventListener: (_, fn) => {receive = fn;}},
-    CanvasRenderingContext2D: {prototype:canvasProto},
-  };
-  runInNewContext(client, env);
-  assert.equal(messages.at(-1)[0], "boot");
-  const msg = {origin:"https://api.example", source:parent, data:{type:"kakao-vnc-start",password:"fixture!"}};
-  receive({...msg, source:{}}); receive(msg); receive(msg);
-  assert.deepEqual(calls, [[null,"fixture!"]]);
-  const live = {canvas:{closest: () => true}};
-  const hidden = {canvas:{closest: () => false}};
-  canvasProto.drawImage.call(live);
-  assert.equal(messages.at(-1)[0], "boot");
-  handlers.connect(); canvasProto.drawImage.call(hidden);
-  assert.equal(messages.at(-1)[0], "connected");
-  canvasProto.drawImage.call(live); canvasProto.drawImage.call(live);
-  assert.equal(messages.filter(x => x[0] === "frame").length, 1);
-  now += 1000; canvasProto.drawImage.call(live);
-  assert.equal(messages.filter(x => x[0] === "frame").length, 2);
-  handlers.disconnect({detail:{clean:true}});
-  assert.equal(messages.at(-1)[0], "closed");
+test("stock noVNC uses explicit null credential and real frame events only", () => {
+  const calls=[],messages=[],handlers={};let disconnects=0;
+  const rfb={addEventListener:(key,fn)=>handlers[key]=fn,disconnect(){disconnects++;}};
+  const UI={connect:(...args)=>calls.push(args),rfb};
+  const parent={postMessage:(e,origin)=>messages.push([e.phase,origin])};
+  let receive,now=0;
+  const canvasProto={drawImage(){return "painted";}};
+  const env={UI,parent,location:{origin:api},performance:{now:()=>now},
+    MutationObserver:class{observe(){}disconnect(){}},
+    document:{documentElement:{classList:{contains:()=>false}}},
+    window:{addEventListener:(_,fn)=>receive=fn},
+    CanvasRenderingContext2D:{prototype:canvasProto}};
+  runInNewContext(client,env);
+  const msg={origin:api,source:parent,data:{type:"kakao-vnc-start"}};
+  receive({...msg,source:{}});receive({...msg,data:{...msg.data,password:"ignored"}});
+  assert.deepEqual(calls,[]);
+  receive(msg);receive(msg);assert.deepEqual(calls,[[null,null]]);
+  const live={canvas:{closest:()=>true}},hidden={canvas:{closest:()=>false}};
+  canvasProto.drawImage.call(live);assert.equal(messages.at(-1)[0],"boot");
+  handlers.connect();canvasProto.drawImage.call(hidden);
+  assert.equal(messages.at(-1)[0],"connected");
+  canvasProto.drawImage.call(live);canvasProto.drawImage.call(live);
+  assert.equal(messages.filter(x=>x[0]==="frame").length,1);
+  now+=1000;canvasProto.drawImage.call(live);
+  assert.equal(messages.filter(x=>x[0]==="frame").length,2);
+  handlers.credentialsrequired();assert.equal(disconnects,1);
 });

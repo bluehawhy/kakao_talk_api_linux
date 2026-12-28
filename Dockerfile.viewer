@@ -14,9 +14,9 @@ RUN apt-get update \
     && chown -R app:app /data/settings
 
 WORKDIR /opt/kakao
-RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.3 websockets==14.2
+RUN pip install --no-cache-dir fastapi==0.115.12 uvicorn==0.34.3 websockets==14.2 httpx==0.28.1 cryptography==50.0.0
 COPY app ./app
 COPY --chmod=755 docker/debug-desktop.sh /usr/local/bin/debug-desktop
 USER app
 EXPOSE 6080
-CMD ["uvicorn", "app.viewer_agent:app", "--host", "0.0.0.0", "--port", "6080", "--no-access-log"]
+CMD ["uvicorn", "app.viewer_agent:app", "--host", "0.0.0.0", "--port", "6080", "--no-access-log", "--ws-max-size", "1048576"]

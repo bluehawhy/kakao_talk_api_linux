@@ -6,7 +6,7 @@ Ubuntu 서버에서 카카오톡을 실행하고 클라이언트가 API로 로�
 
 ## 일반 웹 및 Qt 클라이언트
 
-일반 웹은 기기 등록 → 서버 연결 → 화면 연결에서 사용자가 실제 카카오톡 로그인 → 최근 채팅 최대 5개/기기별 영속 즐겨찾기(유일한 실제 행의 명시 재연결) → 실제 UIA 말풍선 읽기 → 작성란 원문 확인 및 전송 순서입니다. 화면 연결과 기존 개발자 도구는 독립 접이식 구획이며 기본 닫혀 있습니다. VNC 화면 연결 인증과 카카오 계정 입력은 구분하며 직접 카카오 계정 비밀번호 폼/API는 제거했습니다.
+일반 웹은 기기 등록 → 서버 연결 → 화면 연결에서 사용자가 실제 카카오톡 로그인 → 최근 채팅 최대 5개/기기별 영속 즐겨찾기(유일한 실제 행의 명시 재연결) → 실제 UIA 말풍선 읽기 → 작성란 원문 확인 및 전송 순서입니다. 화면 연결과 기존 개발자 도구는 독립 접이식 구획이며 기본 닫혀 있습니다. 유효한 브라우저 기기 등록만으로 일반 채팅·개발자 도구·화면 연결을 이용하며 별도 화면 비밀번호를 입력하지 않습니다. 내부적으로 일반 앱 세션(최대 1시간), 기기와 세션에 결합한 개발자 권한(최대 15분), 별도 HttpOnly 화면 쿠키를 발급하고 매 동작 및 화면 스트림 중 철회·만료를 검증합니다. 실제 카카오 계정 로그인은 화면에서 수동으로 진행하며 직접 자격증명 폼/API는 제거했습니다.
 
 서버 관리자만 터미널에서 등록 코드를 발급하거나 기기 권한을 해제합니다. 관리자 HTTP 발급/조회/철회 API는 제공하지 않습니다.
 
@@ -23,12 +23,16 @@ docker compose exec kakao-desktop python -m app.handler.app_device_auth
 | Function | Dockerfile | 역할 | 영구 데이터 |
 |---|---|---|---|
 | `api` | `Dockerfile` | 공개 API 인증과 KakaoTalk·Viewer Function으로 요청 전달 | 없음 |
-| `kakao-viewer` | `Dockerfile.viewer` | noVNC 웹 화면, VNC 연결과 비밀번호 설정 | `/data/settings` |
+| `kakao-viewer` | `Dockerfile.viewer` | noVNC 웹 화면, 등록 기기 검증 및 내부 VNC 인증 브리지 | `/data/settings` |
 | `kakao-desktop` | `Dockerfile.desktop` | Xvfb, Wine, 카카오톡 설치·실행 및 GUI 조작 API | `/data/wine` |
 
-Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소유합니다. API Function은 두 볼륨을 마운트하지 않으므로 API만 업데이트해도 VNC 비밀번호와 Wine/KakaoTalk 데이터는 유지됩니다. 화면 켜기·끄기는 설정을 저장한 뒤 Viewer Function만 재시작하며 KakaoTalk Function은 재시작하지 않습니다. Viewer 이미지를 업데이트해도 저장된 VNC 비밀번호는 그대로 남습니다. Wine 데이터는 KakaoTalk Function의 별도 영구 볼륨에 보관되어 API·Viewer 업데이트와 독립적입니다.
+Viewer가 `/data/settings`를, KakaoTalk Function이 `/data/wine`을 각각 소유합니다. API Function은 두 볼륨을 마운트하지 않으므로 API만 업데이트해도 Viewer 내부 passfile과 Wine/KakaoTalk·등록 기기 데이터는 유지됩니다. 화면 켜기·끄기는 설정을 저장한 뒤 Viewer Function만 재시작하며 KakaoTalk Function은 재시작하지 않습니다. Viewer 내부 passfile은 기존 개인 파일을 보존하거나 최초 시작 시 자동 생성하며 브라우저에 전달하지 않습니다. Wine 데이터는 KakaoTalk Function의 별도 영구 볼륨에 보관되어 API·Viewer 업데이트와 독립적입니다.
 
 각 Function은 서로 호출할 수 있도록 프로젝트 내부 네트워크 별칭을 사용합니다. BlueWaiKiki Dashboard에서 Function 네트워크 별칭 지원이 적용된 뒤 다음 이름을 설정해야 합니다: `fn-api`, `fn-kakao-viewer`, `fn-kakao-desktop`.
+
+등록 화면 연결은 Gateway·Desktop·Viewer 모두에 동일한 **32~512자 인쇄 가능한 공백 없는 ASCII** 비밀값 `KAKAO_CONTROL_TOKEN`을 서버 런타임으로 전달해야 합니다. Viewer의 신뢰된 Desktop 인증 주소는 프로젝트 내부 별칭 `http://fn-kakao-desktop:8100`입니다. 세 Function 및 웹 정적 페이지를 함께 업데이트해야 합니다. 기존 공개 raw WS 경로가 남지 않도록 먼저 Viewer와 Desktop을 갱신·검증하고, 이어 Gateway와 웹을 배포합니다. 상세 절차는 [런타임 배포](docs/06-runtime.md)를 참고하세요. 관리 토큰이나 내부 passfile은 앱·브라우저에 공개하지 않습니다.
+
+개발자 권한은 창 제어·검색·UIA·입력/전송·실행/설치 및 화면 조작의 명시된 경로에만 적용합니다. Wine 데이터 삭제·초기화, 제어 토큰 전용 관리 경로, 별도 저장 대화 기록 접근은 새 권한으로 허용하지 않습니다. 기존 비밀번호 발급·자격증명 반환 및 공개 raw `/viewer/websockify` 경로는 폐기했습니다.
 
 ## 설치 완료 판정
 
@@ -119,6 +123,7 @@ index.html                # 정적 관리 웹 진입점
 **전체 회귀 테스트** (저장소 루트, Python은 Linux/GNU find 기준):
 
 ```sh
+python -m pip install -r requirements.txt cryptography==50.0.0
 python -m unittest discover -s tests
 npm test
 npm run build
@@ -152,11 +157,11 @@ npm run build
 
 ## 로컬 실행 및 카카오톡 화면 보기
 
-Docker Compose로 API, noVNC 화면 뷰어, Wine·카카오톡 데스크톱을 실행하고 같은 컴퓨터의 브라우저에서 가상 화면을 확인할 수 있습니다. 로컬 API 포트는 `127.0.0.1:8000`에만 연결되며, VNC 원본 포트는 외부에 공개하지 않습니다.
+Docker Compose로 API, noVNC 화면 뷰어, Wine·카카오톡 데스크톱을 실행하고 로컬 상태를 점검할 수 있습니다. 로컬 API 포트는 `127.0.0.1:8000`에만 연결되며, VNC 원본 포트는 외부에 공개하지 않습니다. 인증된 일반 웹·개발자·화면 연결은 고정 운영 HTTPS origin에서만 허용되므로 로컬 HTTP 환경에서는 모의 테스트로 검수합니다.
 
 ### 1. 컨테이너 실행
 
-저장소 루트(`kakao_talk_api_linux`)에서 실행합니다.
+저장소 루트(`kakao_talk_api_linux`)에서 실행합니다. 세 Function이 공유할 비밀 `KAKAO_CONTROL_TOKEN`을 접근 제한된 런타임 설정에 먼저 준비합니다.
 
 ```bash
 docker compose up --build -d
@@ -170,37 +175,21 @@ curl http://127.0.0.1:8000/healthz
 docker compose logs -f kakao-desktop
 ```
 
-### 2. 가상 화면 비밀번호 설정
+### 2. 등록 및 화면 연결
 
-별도의 가상 화면 비밀번호를 한 번 설정합니다. 이 비밀번호는 카카오 계정 비밀번호와 다릅니다.
-
-```bash
-docker compose exec kakao-viewer debug-desktop password
-```
-
-### 3. 로컬 웹 화면 열기
-
-저장소 루트에서 정적 페이지 서버를 실행합니다.
+등록 코드 발급은 서버 터미널에서만 수행합니다.
 
 ```bash
-python3 -m http.server 8080 --bind 127.0.0.1
+docker compose exec kakao-desktop python -m app.handler.app_device_auth
 ```
 
-같은 컴퓨터의 브라우저에서 아래 주소를 엽니다.
+운영 HTTPS 웹 `https://app.bluewaikiki.top/kakao_talk/`에서 발급 코드를 한 번 입력합니다. 개발자 도구 또는 화면 연결 패널을 열면 추가 비밀번호 없이 내부 단기 권한을 검증합니다. 실제 카카오톡 계정과 모바일/QR 인증은 연결된 화면에서 진행합니다. Viewer의 내부 passfile은 자동 준비되며 별도 사용자 설정/입력 단계가 없습니다.
 
-```text
-http://127.0.0.1:8080/?api=http%3A%2F%2F127.0.0.1%3A8000
-```
-
-화면 페이지에서 앞서 설정한 가상 화면 비밀번호로 로그인하면 카카오톡 가상 화면이 표시됩니다. 이 페이지는 설치 상태 확인과 OCR 버튼 조작도 제공합니다. 별도 터미널에서 `Ctrl+C`를 누르면 정적 페이지 서버를 종료할 수 있습니다.
-
-API 상태 확인 주소는 `http://127.0.0.1:8000/healthz`입니다. 종료할 때는 저장소 루트에서 다음을 실행합니다.
+로컬 API 상태 확인 주소는 `http://127.0.0.1:8000/healthz`입니다. 종료할 때는 저장소 루트에서 다음을 실행합니다.
 
 ```bash
 docker compose down
 ```
-
-> 로컬 접속은 Compose가 실행 중인 같은 컴퓨터에서만 가능합니다. 다른 기기나 외부 네트워크에서 보려면 별도 네트워크·인증 설정이 필요합니다. 카카오톡 로그인은 화면에 표시되는 카카오톡에서 진행합니다.
 
 ## 진행 순서
 

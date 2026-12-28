@@ -54,6 +54,9 @@ from app.handler.web_steps import ChatSteps, LoginProbe, LoginSteps
 from app.handler.current_chat import CurrentChat
 from app.handler.app_device_auth import authorize_app_device, device_registry
 from app.handler.app_viewer_session import app_viewers
+from app.handler.privileged_viewer import privileged_viewers, DEVICE_COOKIE, SCREEN_COOKIE, APP_ORIGIN, SCREEN_ORIGIN
+from app.handler.manual_viewer_policy import manual_request, app_route, retired_legacy_session, browser_developer_headers, browser_device_cookie
+from app.viewer.screen_transport import service_header_valid, screen_cookie_header, ScreenDenied
 from app.handler.draft_qa import DraftQa, AttemptStore, LiveBackend
 from app.handler.chat_actions import validate_room_name
 from app.handler.tab_jobs import TabJobs
@@ -87,6 +90,7 @@ from app.install.installer_flow import (
 
 
 _app_viewer_context = ContextVar("app_viewer_context", default=None)
+_privileged_viewer_context = ContextVar("privileged_viewer_context", default=None)
 
 from app.handler.chat_text import room_message_field
 
@@ -128,10 +132,30 @@ async def strip_public_api_prefix(request, call_next):
     if path.rstrip("/") in {"/v1/session/login","/v1/session/login/step","/v1/desktop-app/kakao/login"}:
         return JSONResponse({"detail":{"code":"direct_kakao_login_removed"}},status_code=410,
                             headers={"Cache-Control":"no-store"})
-    is_app=(path.startswith("/v1/desktop-app/") or path in {
-        "/v1/desktop/chat-send/app-rooms","/v1/desktop/chat-send/app-room",
-        "/v1/desktop/chat-send/app-action"})
+    if retired_legacy_session(path):
+        return JSONResponse({"detail":{"code":"legacy_viewer_session_removed"}},status_code=410,
+                            headers={"Cache-Control":"no-store"})
+    is_app=app_route(path)
+    manual=manual_request(request.method,path)
+    browser=request.headers.get("X-Kakao-App-Browser")=="1"
     context=None
+    privilege=None
+    if manual and browser:
+        if request.headers.get("Origin")!=APP_ORIGIN or request.headers.get("X-Kakao-Device-Authorization"):
+            return JSONResponse({"detail":{"code":"privileged_browser_required"}},status_code=403,
+                                headers={"Cache-Control":"no-store"})
+        try:
+            cookie,bearer=browser_developer_headers(request.headers)
+            principal=await asyncio.to_thread(authorize_app_device,"Bearer "+cookie)
+            privilege=await asyncio.to_thread(privileged_viewers.developer,principal,bearer)
+        except ValueError:
+            return JSONResponse({"detail":{"code":"privileged_viewer_session_expired"}},status_code=401,
+                                headers={"Cache-Control":"no-store"})
+        except HTTPException as exc:
+            return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={"Cache-Control":"no-store"})
+    elif path.startswith("/v1/desktop/privileged/"):
+        return JSONResponse({"detail":{"code":"privileged_browser_required"}},status_code=403,
+                            headers={"Cache-Control":"no-store"})
     if is_app:
         browser=request.headers.get("X-Kakao-App-Browser")=="1"
         if browser and request.headers.get("Origin")!="https://app.bluewaikiki.top":
@@ -158,13 +182,15 @@ async def strip_public_api_prefix(request, call_next):
         except HTTPException as exc:
             return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={"Cache-Control":"no-store"})
     token=_app_viewer_context.set(context)
+    privileged_token=_privileged_viewer_context.set(privilege)
     try:
         with automated_uia_only(), tab_retry.operation_policy(retry=False):
             response=await call_next(request)
-            if is_app:
+            if is_app or privilege is not None:
                 response.headers["Cache-Control"]="no-store"
             return response
     finally:
+        _privileged_viewer_context.reset(privileged_token)
         _app_viewer_context.reset(token)
 
 @app.exception_handler(OcrDisabled)
@@ -258,6 +284,10 @@ class KakaoLoginRequest(BaseModel):
 
 def authorize_viewer_session(authorization: str | None) -> None:
     """Validate the browser's short-lived viewer session with the viewer service."""
+    privilege=_privileged_viewer_context.get()
+    if privilege is not None:
+        privileged_viewers.check_developer(privilege,authorization)
+        return
     context=_app_viewer_context.get()
     if context is not None:
         app_viewers.check(context,authorization)
@@ -1100,7 +1130,24 @@ def _defer_tab(authorization, allowed, operation):
     authorize_viewer_session(authorization)
     if not allowed:
         return JSONResponse({"detail":{"code":"tab_job_action_not_allowed"}},status_code=422,headers=NO_STORE)
-    return _tab_jobs.start(authorization, operation)
+    # The worker is a new Thread; propagate only the authenticated session
+    # contexts. Preserve the worker's independent deferred-retry/UIA policy.
+    # Each existing guard rechecks the registered device and session.
+    app_context = _app_viewer_context.get()
+    privileged_context = _privileged_viewer_context.get()
+    def bound(deadline_guard):
+        app_token = _app_viewer_context.set(app_context)
+        privilege_token = _privileged_viewer_context.set(privileged_context)
+        try:
+            def guard():
+                deadline_guard()
+                authorize_viewer_session(authorization)
+            guard()
+            return operation(guard)
+        finally:
+            _privileged_viewer_context.reset(privilege_token)
+            _app_viewer_context.reset(app_token)
+    return _tab_jobs.start(authorization, bound)
 
 
 @app.get("/v1/desktop/chat-send/tab-job/{job_id}")
@@ -2510,6 +2557,10 @@ def _current_chat_action(body,background,authorization,guard=lambda:None):
     auth()
     try:
         action = body.action
+        if _privileged_viewer_context.get() is not None and action in {"read","archive"}:
+            # The approved manual controls do not include historical
+            # persistence or browsing the unrelated stored-message archive.
+            raise NamedChatError("privileged_route_not_allowed",403)
         if (body.text is not None) != (action == "draft") or (
                 (body.request_id is not None) != (action in {"read", "send"})):
             raise NamedChatError("invalid_chat_request", 422)
@@ -3220,58 +3271,9 @@ def desktop_viewer_status() -> dict[str, object]:
 
 
 async def relay_viewer(websocket: WebSocket) -> None:
-    try:
-        enabled = load_settings()["desktop_enabled"]
-    except (OSError, InvalidSettings):
-        enabled = False
-    state = await asyncio.to_thread(viewer_state)
-    if not enabled or state != "enabled":
-        await websocket.close(code=1013, reason="가상 화면이 켜져 있지 않습니다.")
-        return
-
-    client_protocol = websocket.headers.get("sec-websocket-protocol", "")
-    protocol = next((item.strip() for item in client_protocol.split(",") if item.strip()), None)
-    await websocket.accept(subprotocol=protocol)
-    try:
-        async with websockets.connect(
-            VIEWER_WS_URL + "/websockify",
-            subprotocols=[protocol] if protocol else None,
-            max_size=None,
-        ) as upstream:
-            async def browser_to_viewer() -> None:
-                while True:
-                    message = await websocket.receive()
-                    if message["type"] == "websocket.disconnect":
-                        return
-                    if message.get("bytes") is not None:
-                        await upstream.send(message["bytes"])
-                    elif message.get("text") is not None:
-                        await upstream.send(message["text"])
-
-            async def viewer_to_browser() -> None:
-                async for message in upstream:
-                    if isinstance(message, bytes):
-                        await websocket.send_bytes(message)
-                    else:
-                        await websocket.send_text(message)
-
-            tasks = {
-                asyncio.create_task(browser_to_viewer()),
-                asyncio.create_task(viewer_to_browser()),
-            }
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                task.result()
-    except WebSocketDisconnect:
-        return
-    except Exception:
-        try:
-            await websocket.close(code=1011, reason="화면 연결이 종료되었습니다.")
-        except Exception:
-            pass
+    # The legacy raw transport is retired; only the registered gateway's
+    # new authenticated viewer bridge may reach the Viewer Function.
+    await websocket.close(code=1008)
 
 
 @app.websocket("/viewer/websockify")
@@ -3489,14 +3491,87 @@ def check_app_device(request: Request):
 def forget_app_device(request: Request):
     if not request.state.app_browser:
         raise HTTPException(status_code=422,detail={"code":"app_browser_required"})
+    app_viewers.forget(request.state.app_principal)
     response=JSONResponse({"state":"device_forgotten"},headers=NO_STORE)
-    response.delete_cookie("__Host-kakao_app_device",secure=True,httponly=True,samesite="strict",path="/")
+    response.delete_cookie(DEVICE_COOKIE,secure=True,httponly=True,samesite="strict",path="/")
+    response.delete_cookie(SCREEN_COOKIE,secure=True,httponly=True,samesite="strict",path="/")
     return response
 
 
 @app.post("/v1/desktop-app/session")
 def create_app_viewer(body: AppSessionRequest,request: Request):
-    return JSONResponse(app_viewers.create(request.state.app_principal),headers=NO_STORE)
+    return JSONResponse(app_viewers.create(request.state.app_principal,browser=request.state.app_browser),headers=NO_STORE)
+
+
+@app.post("/v1/desktop-app/privileged/session")
+def create_privileged_viewer(body: AppSessionRequest,request: Request):
+    if (not request.state.app_browser or request.headers.getlist("origin")!=[APP_ORIGIN]
+            or request.headers.getlist("x-kakao-app-browser")!=["1"]
+            or request.headers.getlist("X-Kakao-Device-Authorization")):
+        raise HTTPException(status_code=403,detail={"code":"privileged_browser_required"})
+    context=_app_viewer_context.get()
+    if context is None:
+        raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
+    try:
+        cookie=browser_device_cookie(request.headers)
+    except ValueError:
+        raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"}) from None
+    if (authorize_app_device("Bearer "+cookie)!=context.principal
+            or request.headers.getlist("authorization")!=[context.app_authorization]):
+        raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
+    receipt,screen=privileged_viewers.create(context)
+    response=JSONResponse(receipt,headers=NO_STORE)
+    response.set_cookie(SCREEN_COOKIE,screen,max_age=max(0,receipt["expires_at"]-int(time.time())),
+                        secure=True,httponly=True,samesite="strict",path="/")
+    return response
+
+
+@app.get("/internal/registered-developer/validate")
+def internal_registered_developer(request: Request):
+    # Gateway rolling-release preflight: never forward a legacy viewer
+    # credential to an old Desktop merely because the caller supplied a cookie.
+    if not service_header_valid(request.headers):
+        raise HTTPException(status_code=403,detail={"code":"privileged_service_required"})
+    try:
+        cookie,bearer=browser_developer_headers(request.headers)
+    except ValueError:
+        raise HTTPException(status_code=401,detail={"code":"privileged_viewer_session_expired"}) from None
+    principal=authorize_app_device("Bearer "+cookie)
+    record=privileged_viewers.developer(principal,bearer)
+    return JSONResponse({"valid":True,"expires_at":record.expires},headers=NO_STORE)
+
+
+@app.get("/internal/registered-screen/validate")
+def internal_registered_screen(request: Request):
+    if not service_header_valid(request.headers) or request.headers.getlist("origin")!=[SCREEN_ORIGIN]:
+        raise HTTPException(status_code=403,detail={"code":"privileged_service_required"})
+    try:
+        # Reject duplicate or malformed cookies before selecting auth values.
+        screen_cookie_header(request.headers)
+    except ScreenDenied:
+        raise HTTPException(status_code=401,detail={"code":"privileged_viewer_session_expired"}) from None
+    record=privileged_viewers.screen(request.cookies.get(DEVICE_COOKIE),request.cookies.get(SCREEN_COOKIE))
+    return JSONResponse({"valid":True,"expires_at":record.expires},headers=NO_STORE)
+
+
+@app.get("/v1/desktop/privileged/validate")
+def validate_privileged_viewer(authorization: str | None = Header(default=None)):
+    record=_privileged_viewer_context.get()
+    if record is None:
+        raise HTTPException(status_code=401,detail={"code":"privileged_viewer_session_expired"})
+    privileged_viewers.check_developer(record,authorization)
+    return JSONResponse({"valid":True,"expires_at":record.expires},headers=NO_STORE)
+
+
+@app.post("/v1/desktop/privileged/logout")
+def logout_privileged_viewer(authorization: str | None = Header(default=None)):
+    record=_privileged_viewer_context.get()
+    if record is None:
+        raise HTTPException(status_code=401,detail={"code":"privileged_viewer_session_expired"})
+    privileged_viewers.logout(record,authorization)
+    response=JSONResponse({"logged_out":True},headers=NO_STORE)
+    response.delete_cookie(SCREEN_COOKIE,secure=True,httponly=True,samesite="strict",path="/")
+    return response
 
 
 @app.post("/v1/desktop-app/session/logout")
@@ -3505,7 +3580,9 @@ def logout_app_viewer():
     if context is None:
         raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
     app_viewers.logout(context)
-    return JSONResponse({"logged_out":True},headers=NO_STORE)
+    response=JSONResponse({"logged_out":True},headers=NO_STORE)
+    response.delete_cookie(SCREEN_COOKIE,secure=True,httponly=True,samesite="strict",path="/")
+    return response
 
 
 # Alias only the narrow non-destructive install/login/start and room APIs.

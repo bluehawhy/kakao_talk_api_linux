@@ -26,9 +26,9 @@ function fixture(script,reply,pending=null) {
   vm.runInNewContext(messageNormalizer+script,world);
   return {get,requests,window:world.window,storage};
 }
-test("direct Kakao credential fields and login requests are absent; VNC login remains",()=>{
+test("direct account and VNC password fields/requests are absent; registered screen access remains",()=>{
   assert.doesNotMatch(html,/kakao-login-form|kakao-account|kakao-password|\/v1\/session\/login|\/kakao\/login/);
-  assert.match(html,/id="viewer-login-form"/);assert.match(html,/id="vnc-password"/);
+  assert.doesNotMatch(html,/id="viewer-login-form"|id="vnc-password"|\/v1\/desktop\/session(?:["\/])/);assert.match(html,/id="screen-privilege-retry"/);
 });
 test("only Open uses the typed room; an unsubmitted browser draft cannot send a native message",async()=>{
   // 목적/방법: 웹에 새 문구가 있을 때 실제 작성란 전송을 방지하고

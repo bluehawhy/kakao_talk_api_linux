@@ -15,7 +15,7 @@ function fixture(reply){
   const world={token:"",apiBase:"https://fixture.invalid",window:new N(),AbortController,
     document:{getElementById:get},URL:{createObjectURL:()=>"blob:fixture",revokeObjectURL:value=>revoked.push(value)},
     fetch:async (path,options)=>{req.push({path,options});return reply()},expireSession(){}};
-  vm.runInNewContext(code,world);
+  vm.runInNewContext('const privilegedHeaders=value=>({Authorization:"Bearer "+value,"X-Kakao-App-Browser":"1"});'+code,world);
   return {req,revoked,el:id=>get("bubble-preview-"+id),
           set(value){world.token=value;world.window.fire("kakao-chat-session")}};
 }

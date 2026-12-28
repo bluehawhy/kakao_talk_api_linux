@@ -16,6 +16,7 @@ class AppViewer:
     principal: DevicePrincipal
     app_authorization: str
     expires: int
+    browser: bool = False
 
     @property
     def owner(self):
@@ -32,11 +33,11 @@ class AppViewerSessions:
         self._sessions={}
         self._lock=Lock()
 
-    def create(self, principal):
+    def create(self, principal, *, browser=False):
         # Administrator-authorized device enrollment is the independent
         # app access grant. It never issues or exposes a generic VNC session.
         token=secrets.token_urlsafe(32)
-        record=AppViewer(principal,"Bearer "+token,min(int(time.time())+3600,principal.expiry))
+        record=AppViewer(principal,"Bearer "+token,min(int(time.time())+3600,principal.expiry),browser=browser is True)
         with self._lock:
             self.registry.bind_viewer(principal,record.app_authorization,record.expires)
             now=int(time.time())
@@ -64,6 +65,16 @@ class AppViewerSessions:
         with self._lock:
             self.registry.unbind_viewer(record.principal,record.app_authorization)
             self._sessions.pop(record.owner,None)
+
+    def forget(self,principal):
+        # Browser forget also invalidates a forgotten parent session; a
+        # WebSocket whose cookies were sent before browser logout must stop.
+        with self._lock:
+            records=[record for record in self._sessions.values()
+                     if record.principal==principal]
+            for record in records:
+                self.registry.unbind_viewer(principal,record.app_authorization)
+                self._sessions.pop(record.owner,None)
 
 
 app_viewers=AppViewerSessions()

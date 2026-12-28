@@ -10,26 +10,33 @@ class Node{
   setAttribute(n,v){this[n]=v;}
   querySelectorAll(){return this.children.flatMap(c=>c.children).filter(x=>x.type==="button");}
 }
-const room="R".repeat(32),row="S".repeat(32),session="T".repeat(32),req="12345678-1234-4123-8123-123456789abc";
+const room="R".repeat(32),row="S".repeat(32),session="T".repeat(32),privilege="P".repeat(43),req="12345678-1234-4123-8123-123456789abc";
 const expiry=()=>Math.floor(Date.now()/1000)+300;
 function fixture(registered=false,reply={}){
-  const nodes={},calls=[],stored={},get=id=>nodes[id]??=new Node();
+  const nodes={},calls=[],stored={},manual=[],get=id=>nodes[id]??=new Node();
   const routes={
     "/device/check":()=>({registered,expires_at:expiry()}),
     "/enroll":()=>({registered:true,expires_at:expiry()}),
     "/session":()=>({session_token:session,expires_at:expiry()}),
+    "/privileged/session":()=>({session_token:privilege,expires_at:expiry()}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
     "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
     ["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",messages:[{status:"read",direction:"incoming",text:"<test>",timestamp:"오후 1:00"}]}),
     "/action":body=>body.action==="draft"?{state:"draft_verified"}:{state:"dispatched_unconfirmed"},
     ["/send/"+req]:()=>({state:"outgoing_bubble_verified"}),...reply};
-  const world={Date,URL,location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",
+  const world={Date,URL,token:"",manualRetryButtons:[get("screen-privilege-retry"),get("developer-privilege-retry")],privilegeCleanup:Promise.resolve(),
+    manualStatus:t=>manual.push(["status",t]),validPrivilegeReceipt:d=>typeof d?.session_token==="string"&&/^[A-Za-z0-9_-]{43}$/.test(d.session_token)&&d.expires_at>Math.floor(Date.now()/1000),
+    setSession:(v,expiry)=>{world.token=v;manual.push(["grant",v,expiry]);},
+    closePrivileged:()=>{manual.push(["close",world.token]);world.token="";return Promise.resolve();},
+    queuePrivilegeLogout:v=>{manual.push(["late-logout",v]);return Promise.resolve();},
+    destroyViewerFrame:()=>manual.push(["frame-destroy"]),connectViewer:()=>manual.push(["frame-connect"]),
+    location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",
     localStorage:{getItem:k=>stored[k]||null,setItem:(k,v)=>stored[k]=v,removeItem:k=>delete stored[k]},
     document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(){}},
     crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
     fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;
       calls.push({path,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
-  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world};
+  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
@@ -285,4 +292,43 @@ test("native multiline draft not verified stays protected; local text remains an
   assert.equal(f.el("compose").value,"첫 줄\n둘째 줄");
   assert.equal(f.el("send").disabled,true);await f.el("send").fire("click");
   assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
+});
+test("unregistered manual panel never requests a privilege or iframe",async()=>{
+  const f=fixture(false);await flush();const screen=f.el("screen-disclosure");
+  screen.open=true;await screen.fire("toggle");await flush();
+  assert.equal(f.calls.filter(c=>c.path==="/privileged/session").length,0);
+  assert.equal(f.manual.filter(e=>e[0]==="frame-connect").length,0);
+  assert.equal(f.get("screen-privilege-retry").disabled,true);
+});
+test("registered-only panel silently obtains app and shared privilege, closes screen before final revoke",async()=>{
+  const f=fixture(true);await flush();
+  const developer=f.el("developer-disclosure"),screen=f.el("screen-disclosure");
+  developer.open=true;await developer.fire("toggle");await flush();
+  assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/privileged/session"]);
+  const call=f.calls.find(c=>c.path==="/privileged/session");
+  assert.equal(call.opts.headers.Authorization,"Bearer "+session);
+  assert.equal(call.opts.headers["X-Kakao-App-Browser"],"1");
+  assert.equal(f.world.token,privilege);assert.equal(f.manual.filter(e=>e[0]==="frame-connect").length,0);
+  screen.open=true;await screen.fire("toggle");await flush();
+  assert.equal(f.calls.filter(c=>c.path==="/privileged/session").length,1);
+  assert.ok(f.manual.some(e=>e[0]==="frame-connect"));
+  screen.open=false;await screen.fire("toggle");assert.equal(f.world.token,privilege);
+  assert.ok(f.manual.some(e=>e[0]==="frame-destroy"));
+  developer.open=false;await developer.fire("toggle");
+  assert.equal(f.world.token,"");assert.ok(f.manual.some(e=>e[0]==="close"&&e[1]===privilege));
+  assert.deepEqual(f.stored,{});
+});
+test("late manual grant after closing is revoked and never attached to UI",async()=>{
+  // The ordinary app session already exists; delay only the privilege response.
+  let respond;const f=fixture(true,{"/privileged/session":()=>({session_token:privilege,expires_at:expiry()})});
+  await flush();await f.el("connect").fire("click");
+  const original=f.world.fetch;
+  f.world.fetch=async(url,opts)=>{
+    if(url.endsWith("/privileged/session")){return new Promise(resolve=>respond=resolve);}
+    return original(url,opts);
+  };
+  const panel=f.el("screen-disclosure");panel.open=true;panel.fire("toggle");await flush();
+  panel.open=false;panel.fire("toggle");respond({ok:true,json:async()=>({session_token:privilege,expires_at:expiry()})});await flush();
+  assert.equal(f.world.token,"");assert.ok(f.manual.some(e=>e[0]==="late-logout"&&e[1]===privilege));
+  assert.equal(f.manual.filter(e=>e[0]==="frame-connect").length,0);
 });

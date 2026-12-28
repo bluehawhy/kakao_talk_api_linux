@@ -1,6 +1,6 @@
 # API
 
-> 상태: 설치 상태 조회와 서버 측 설치 화면 자동 진행이 구현되었습니다. 실제 설치기 화면에서 단계별 검증이 필요합니다.
+> 상태: 등록 기기 전용 일반 채팅 및 개발자·화면 연결 경로를 구현했습니다. 운영 검수 결과는 버전별 테스트 기록을 참고하세요.
 
 ## 제공할 기능
 
@@ -9,127 +9,53 @@
 | 서비스 연결 | 서비스 접근 및 실행 상태 확인 | 초기 구현 |
 | 설치 단계 조회 | 현재 단계 번호·이름 및 런타임 상태 조회 | 초기 구현 |
 | 화면 OCR 진단 | 현재 가상 화면의 OCR 결과·신뢰도·단어 좌표 조회, 마우스 동작 없음 | 구현, 서버 화면 확인 필요 |
-| 웹 뷰어 로그인 | VNC 비밀번호 확인 후 1시간 세션 토큰 발급 | 구현, 배포 후 확인 필요 |
+| 등록 브라우저 인증 | 서버 발급 기기 코드 + 일반 앱 세션, 개발자/화면 단기 권한 자동 발급 | 구현, 운영 배포 후 별도 확인 |
 | 서버 설치 감시 | 재시작 때 설치 여부를 확인하고 미설치 시 설치, 설치 시 실행 | 구현, 배포 후 확인 필요 |
 | 웹 OCR 버튼 클릭 | 웹에서 OCR 후보를 선택하고 현재 화면 재확인 후 버튼 클릭 | 구현, 배포 후 확인 필요 |
 | Wine Mono 설치 버튼 | 서버 OCR 감시가 버튼을 찾아 클릭 | 구현, 화면 확인 필요 |
 | 카카오톡 설치 화면 | 서버 OCR 감독 루프가 알려진 화면만 단계별 진행 | 구현, 화면 확인 필요 |
 | 화면 설정 | 켜짐·꺼짐 조회 및 변경 후 Viewer Function만 재시작 | 초기 구현, Docker 실환경 검증 필요 |
 | 카카오톡 로그인 | 사용자가 별도 화면 연결에서 실제 카카오톡 창 직접 로그인 | 직접 계정 입력 폼/API 폐기 |
-| 채팅 목록 조회 | 오늘부터 3일 전까지 4개 날짜의 모든 종류의 방을 카카오톡 최신 표시 순서대로 반환 | 미구현, 목록과 날짜 판별 방식 검증 필요 |
-| 채팅방 이동 | 목록에서 선택하거나 정확히 일치하는 이름으로 이동 후 결과 반환 | 미구현 |
-| 메시지 전송 | 지정 방에 텍스트 전송 후 보낸 결과를 재확인해 반환 | 미구현 |
+| 채팅 목록 조회 | 실제 UIA에서 검증된 최근 목록 최대 5개, 기기별 즐겨찾기 | 일반 앱 구현, 환경별 공급자 검수 필요 |
+| 채팅방 이동 | 검증된 행·동일 방 식별 확인 후 이동 | 일반 앱/개발자 경로 구현 |
+| 메시지 전송 | 검증된 작성란의 정확한 원문, 중복 확인 및 발신 말풍선 재확인 | 일반 앱/개발자 경로 구현, 실제 발송 별도 검수 |
 | 채팅방 제외 목록 | 사용자가 방을 직접 제외하고 관리 | 향후 검토 |
-| 메시지 수신·대화 내용 조회 | 이후 별도 검토 | 범위 제외 |
+| 메시지 수신·대화 내용 조회 | 가시 UIA 말풍선 확인, 미확인 값 추정 금지 | 일반 앱 구현, 별도 아카이브 접근은 신규 개발자 권한에서 제외 |
 
 서비스 접근 인증과 카카오 계정 로그인은 구분합니다. 프로세스가 실행 중인 상태만으로 로그인이나 메시지 송수신 가능을 보장하지 않습니다. 실제 카카오톡 화면에서 사용자가 직접 로그인하고 모바일/QR 인증을 완료합니다.
 
-직접 카카오 계정 자격증명 제출 경로(구 `POST /v1/session/login`, `/v1/session/login/step`, `/v1/desktop-app/kakao/login`)는 410으로 폐기했습니다. 일반 웹·Qt 및 개발자 화면에는 카카오 계정 아이디/비밀번호 제출 폼이 없습니다. VNC 화면 연결 인증은 기존대로 유지하며 실제 카카오톡 창의 수동 사용과 구분합니다.
+직접 카카오 계정 자격증명 제출 경로(구 `POST /v1/session/login`, `/v1/session/login/step`, `/v1/desktop-app/kakao/login`)는 410으로 폐기했습니다. 일반 웹·Qt 및 개발자 화면에는 카카오 계정 아이디/비밀번호 제출 폼이 없습니다. 등록 기기 기반 화면 연결은 별도 VNC 비밀번호 입력을 요구하지 않으며 실제 카카오톡 창의 수동 계정 로그인과 구분합니다.
 
+
+## 등록 브라우저의 개발자 도구 및 화면 연결
+
+일반 웹·Qt 기기 등록은 [등록 기기 API](desktop-app.md), 서버 운영자 등록 코드 발급 및 철회는 [터미널 관리](qt-desktop-device-registration.md)를 참고하세요.
+
+| 요청 | 인증 및 결과 |
+| --- | --- |
+| `POST /v1/desktop-app/session` | 유효 등록 기기에서 일반 앱 세션 발급(최대 1시간) |
+| `POST /v1/desktop-app/privileged/session` | 빈 JSON `{}`, 정확한 운영 웹 origin, 브라우저 기기 쿠키, 일반 앱 Bearer 토큰 필요. 개발자 토큰 최대 15분 및 별도의 화면 인증 쿠키 발급 |
+| `GET /v1/desktop/privileged/validate`, `POST /v1/desktop/privileged/logout` | 동일 기기와 개발자 토큰 재검증 및 권한 종료 |
+| 명시된 개발자 API | `X-Kakao-App-Browser: 1`, `credentials:include`, 개발자 Bearer, 등록 쿠키. 창 제어·검색·UIA·입력/전송·실행/설치·화면 진단만 허용 |
+| WebSocket `/viewer/registered-websockify` | 정확한 API origin, 등록 및 별도 화면 쿠키. 내부 Gateway·Viewer·Desktop 검증 후 연결, 스트림 유지 중에도 재검증 |
+
+브라우저 origin은 `https://app.bluewaikiki.top`이며 API는 `https://api.bluewaikiki.top/kakao_talk`입니다. 등록 쿠키 `__Host-kakao_app_device`와 화면 쿠키 `__Host-kakao_screen_session`은 API 호스트 전용 Secure/HttpOnly/SameSite=Strict이며 화면 쿠키 값은 JSON, URL, 로그 또는 JavaScript 저장소에 반환하지 않습니다. 권한은 기기 철회·일반 및 개발자 세션 종료·만료·새 세션 발급과 함께 무효화됩니다. 개발자·화면 권한은 사용자에게 별도의 암호나 승인 화면을 요구하지 않습니다.
+
+개발자 허용 목록은 `app/handler/manual_viewer_policy.py`가 정의합니다. 기존 UIA 소유권·포커스·원문·중복 전송 검증과 명시적 실행/설치 확인은 그대로 적용합니다. `DELETE /v1/wine/data`, Wine 초기화, 별도 저장 채팅 아카이브 조회/저장, 제어 토큰 전용 관리 경로는 이 권한에 포함되지 않습니다. 만료·불확실 전송·오류 시 자동 재전송하지 않습니다.
+
+구 비밀번호 기반 `/v1/desktop/session` 및 하위 경로(자격증명 반환 포함)는 공개 Gateway에서 410으로 폐기되었습니다. 구 raw WebSocket `/viewer/websockify` 및 내부 인증/전달 경로에는 공개 접근할 수 없습니다. Viewer는 localhost VNC의 내부 passfile을 사용해 서버 쪽 RFB 인증을 완료하며 브라우저에 VNC 암호를 반환하지 않습니다.
 
 ## Wine 환경 준비와 카카오톡 설치
 
-컨테이너 시작 시 서버가 `/data/wine`의 Wine prefix에서 신버전 `bin/KakaoTalkUI.exe` 또는 구버전 `KakaoTalk.exe`를 확인합니다. 유효한 파일이 있으면 기존 설치를 사용합니다. 최초 설치 또는 명시적 설치 요청 때만 설치 파일을 준비하며, 이전에 실패한 설치를 자동으로 반복하지 않습니다. 설치 화면 OCR과 버튼 진행도 `kakao-desktop` 서버가 자체 감독 루프에서 처리하므로 브라우저 세션이 필요하지 않습니다. `/v1/install`의 `phase`와 `phase_label`은 현재 구간을 표시합니다.
+컨테이너 시작 시 Desktop은 영구 Wine prefix의 검증된 기존 설치를 우선 사용합니다. 설치 파일을 찾지 못하면 최초 또는 명시적 설치 요청에 한해 설치를 진행하며, 브라우저 연결 여부에 의존하지 않습니다. `GET /healthz`는 공개 상태 확인용이고 일반 웹 설치/실행·계정 상태는 등록 앱 `GET /v1/desktop-app/status` 및 개발자 상태 UI에서 확인합니다. 설치 단계는 Wine 초기화, 의존성 설치, 준비, 카카오톡 설치 파일 다운로드, 설치, 실행입니다.
 
-진행 단계는 Wine 초기화(1/6), Wine 의존성 설치(2/6), Wine 준비 완료(3/6), 카카오톡 설치 파일 다운로드(4/6), 카카오톡 설치(5/6), 카카오톡 실행(6/6)입니다.
+등록 개발자 도구의 지원된 설치 버튼은 `POST /v1/wine/install`, `POST /v1/kakao/install`, 검증된 설치 패키지의 재설치는 `POST /v1/kakao/reinstall`을 사용합니다. Wine/카카오톡 실행 및 설치 여부는 계정 로그인 성공과 별개입니다. 기존 컨테이너 설치·복구 및 UIA 안전 검증 조건을 적용하며, 독립적인 Wine 데이터 초기화 경로는 공개 앱 권한에 포함되지 않습니다.
 
-`POST /v1/kakao/install`은 기존 클라이언트와의 호환성을 위한 수동 재개 요청입니다. 정상적인 컨테이너 시작 흐름은 이 요청을 필요로 하지 않습니다.
+## 화면 설정과 데이터 보존
 
-```http
-POST /v1/kakao/install
-Authorization: Bearer <KAKAO_CONTROL_TOKEN>
-```
+Viewer 설정 변경과 내부 제어 토큰 전용 API는 공개 개발자 권한이 아닙니다. Viewer Function의 영구 `/data/settings`에 설정과 내부 RFB passfile을 유지하고, Desktop Function은 `/data/wine`에 Wine prefix 및 등록 기기 정보를 유지합니다. 노출된 Gateway로 내부 제어 API를 호출하지 않습니다. [런타임 배포 구성](06-runtime.md)을 참고하세요.
 
-Wine이 준비되지 않았으면 `409 wine_environment_not_ready`를 반환합니다.
-
-## Wine Mono 설치 확인
-
-`GET /v1/install`은 Bearer 제어 토큰이 필요한 설치 진행 조회 API입니다. `/healthz`에도 민감 정보 없이 현재 런타임과 설치 단계가 포함됩니다. 6개 단계 중 Wine 초기화(1), Wine 의존성 설치(2), Wine 준비 완료(3), 카카오톡 설치 파일 다운로드(4), 카카오톡 설치(5), 카카오톡 실행(6) 순으로 표시합니다. 실패하면 해당 구간과 실패한 단계명이 표시됩니다. 상세 원인은 컨테이너 로그에서 확인합니다. 설치 창 버튼 처리는 서버에서 수행하고, 웹 화면은 상태 조회와 수동 점검용 OCR만 담당합니다.
-
-### 가상 화면 OCR 확인
-
-웹 뷰어(`/kakao_talk/`)에서 VNC 비밀번호로 로그인하면 1시간 유효한 세션 토큰을 발급합니다. 토큰과 VNC 비밀번호는 서버 프로세스 메모리에만 보관하며, 웹에서 로그아웃하거나 세션이 만료되면 토큰을 폐기합니다. 이 세션은 화면 연결, 상태 조회, 수동 OCR 및 화면 점검용 버튼 클릭에 사용합니다. 서버 설치 감시에는 사용하지 않습니다.
-
-`GET /v1/desktop/ocr`은 활성 창의 제목, 전체 인식 텍스트, 신뢰도와 원래 화면 기준의 단어 좌표를 반환합니다. 글자가 있는 줄을 위에서 아래로 찾고, 같은 줄에서 간격이 큰 구역은 따로 잘라 인식합니다. 각 줄의 결과는 왼쪽부터 배열하며, 서로 가까운 한글 한 음절 조각은 같은 단어로 결합합니다. 흐린 글자를 찾기 위해 지역 대비 임계값을 낮춰 사용합니다. 색이 다른 URL은 글자 영역을 한 번 더 읽어 주소 형태가 확인되면 해당 부분을 교체합니다. 줄을 안정적으로 나누기 어려운 화면에는 전체 창 인식(PSM 6·11·12) 결과를 표시합니다. Wine Mono 창은 영어, 카카오톡 창은 한국어, 그 외 창은 한국어와 영어 모델을 사용합니다. 웹 요청에는 로그인으로 발급된 세션 토큰을 Bearer 인증으로 보냅니다.
-
-```bash
-curl -sS -H "Authorization: Bearer <1시간 세션 토큰>" \
-  https://api.bluewaikiki.top/kakao_talk/v1/desktop/ocr
-```
-
-OCR 결과의 지원 버튼을 선택하고 `POST /v1/desktop/click`으로 클릭을 요청합니다. 서버는 활성 창과 OCR 결과를 새로 확인하고, 현재도 같은 지원 버튼과 좌표가 확인된 경우에만 마우스 입력을 보냅니다. 오래된 OCR 결과나 지원하지 않는 버튼은 거부합니다.
-
-화면에 Wine Mono 설치 창이 떠 있으면 아래 API로 설치 버튼을 누를 수 있습니다.
-
-```bash
-curl -X POST -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
-  http://127.0.0.1:8000/v1/install/wine-mono
-```
-
-요청은 현재 활성 창 제목에 `Wine Mono`가 포함될 때만 처리합니다. 정상 설치 흐름에서는 서버 감독 루프가 같은 기능을 호출합니다. 응답의 `click_dispatched`는 마우스 클릭 입력을 보냈다는 의미일 뿐, 버튼이 눌렸다는 증거는 아닙니다. 설치 완료 여부는 `GET /v1/install` 및 컨테이너 로그에서 확인합니다. 이 기능은 Docker 이미지에 한국어·영어 Tesseract OCR 패키지가 포함되어야 합니다.
-
-## 카카오톡 현재 사용자 경고 확인
-
-현재 활성 창 제목이 `KakaoTalk Setup`이고 마지막 OCR 줄에 `OK`가 있을 때, 해당 창에서 가장 아래에 인식된 `OK` 버튼을 누르는 단일 단계 API입니다. 경고 본문 OCR이 불완전해도 처리하며, 다른 창이나 마지막 줄에 `OK`가 없는 화면에서는 버튼을 누르지 않습니다. 서버 감독 루프가 내부에서 자동으로 호출합니다. 관리자 수동 점검 요청은 아래처럼 제어 토큰을 사용합니다.
-
-```bash
-curl -X POST \
-  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
-  http://127.0.0.1:8000/v1/install/confirm-kakao-warning
-```
-
-`GET /v1/install`의 단계가 `kakao_installation`이 아니면 `409 wrong_installation_step`, 지정된 창 제목이나 마지막 OCR 줄의 버튼이 확인되지 않으면 `409 kakao_warning_not_confirmed`를 반환합니다. 클릭 결과가 확인되면 `button_clicked`, 실제로 다음 화면이 달라졌는지는 `next_screen_changed`로 구분합니다.
-
-## 화면 설정 API
-
-`GET /v1/desktop`과 `PUT /v1/desktop`은 모두 `Authorization: Bearer <KAKAO_CONTROL_TOKEN>`을 요구합니다. 토큰은 12자 이상이어야 하며 설정하지 않으면 `503 control_token_not_configured`, 잘못된 토큰은 `401 unauthorized`입니다. 다른 카카오톡 API를 사용 가능하다는 의미는 아닙니다.
-
-`GET`은 저장된 `enabled`(기본 `true`), 설정 `revision`, 시작 시 읽은 `applied_revision`, 실제 화면 전달 `state`, `restart_pending`을 반환합니다. 실제 상태는 `starting`, `enabled`, `stopped`, `password_required`, `failed` 또는 `unknown` 등이 될 수 있습니다. 기본 설정이 켜져 있어도 VNC 비밀번호가 없으면 `password_required`이며 연결을 열지 않습니다.
-
-`PUT` 요청 본문은 `{"enabled":true}` 또는 `{"enabled":false}`입니다. 설정은 Viewer Function의 `/data/settings` 볼륨에 저장하고 `202`와 `enabled`, `revision`, `restart_pending`을 응답합니다. 값이 바뀐 경우 Viewer Function만 재시작하며 API와 KakaoTalk Function은 계속 실행됩니다. 기존과 같은 값을 보내면 재시작하지 않습니다. 재시작 대기 중 추가 변경은 `409 restart_pending`입니다. 설정 저장 실패는 `503 settings_unavailable`입니다.
-
-Viewer Function에는 Docker 재시작 정책이 필요합니다. `202`는 Viewer 설정 저장과 재시작 예약이며, 화면이 준비됐다는 뜻은 아닙니다. 클라이언트는 끊김 이후 `GET`을 다시 호출해 `restart_pending:false`, `revision == applied_revision` 및 실제 `state`를 확인합니다. KakaoTalk Function은 재시작되지 않으므로 Wine 데이터와 로그인 세션은 그대로 유지됩니다.
-
-## 배포 시 Wine 데이터 보존
-
-API Function 설정에서 컨테이너 경로 `/data/wine`을 영구 저장 경로로 지정하세요. Dockerfile의 Wine prefix는 `/data/wine/win64`입니다. 이 볼륨을 유지하면 컨테이너를 다시 배포해도 Wine 환경, 설치된 카카오톡, 로그인 세션을 재사용합니다.
-
-시작 스크립트는 prefix에 카카오톡 실행 파일이 있으면 설치 프로그램 다운로드와 재설치를 건너뜁니다. 영구 저장 경로가 연결되지 않았거나 실행 파일이 없을 때만 최신 공개 설치 프로그램을 내려받아 설치합니다. `/data/settings`는 화면 비밀번호와 설정용으로 별도 영구 저장 경로로 지정해야 합니다.
-
-## Wine 데이터 삭제와 설치 API
-
-Wine 환경이나 카카오톡 설치가 손상됐을 때는 **삭제와 설치를 별도 요청**으로 진행합니다. 기존 데이터를 비운 뒤 자동 설치하지 않으므로, 삭제 결과를 확인하고 별도로 설치를 시작할 수 있습니다.
-
-### 1. Wine 데이터 삭제
-
-`DELETE /v1/wine/data`는 Bearer 제어 토큰과 확인 문자열 `DELETE_WINE_DATA`를 요구합니다.
-
-```bash
-curl -X DELETE \
-  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"confirm":"DELETE_WINE_DATA"}' \
-  https://api.bluewaikiki.top/kakao_talk/v1/wine/data
-```
-
-요청을 접수하면 API가 Wine 프로세스를 종료하고 기본 Wine prefix `/data/wine/wine64`의 내용만 삭제한 뒤 컨테이너를 재시작합니다. 볼륨 객체는 삭제하지 않으며 `/data/settings`의 화면 비밀번호와 설정도 보존합니다. 재시작 후 설치 단계는 `install_required`가 되고 자동 설치는 대기합니다. `202 Accepted`는 삭제 작업 접수를 뜻하므로, 완료 뒤 `GET /v1/install`에서 `install_available:true`를 확인합니다.
-
-Wine 환경과 카카오톡 로그인 세션은 삭제됩니다. 다시 설치한 뒤 카카오 계정 로그인과 모바일 인증을 해야 할 수 있습니다.
-
-### 2. 설치 시작 또는 실패한 설치 재시도
-
-삭제가 끝나면 컨테이너가 재시작되고 서버가 자동으로 Wine과 카카오톡을 설치합니다. 설치 재시도 버튼이나 아래 API는 실패 복구용 수동 요청입니다.
-
-```bash
-curl -X POST \
-  -H "Authorization: Bearer $KAKAO_CONTROL_TOKEN" \
-  https://api.bluewaikiki.top/kakao_talk/v1/wine/install
-```
-
-요청 접수 시 `202 Accepted`와 `restart_pending:true`를 반환합니다. 컨테이너가 재시작된 뒤 서버가 설치 여부를 확인해 필요한 설치를 계속합니다.
-
-최초 컨테이너 시작과 삭제 후 재시작 모두 같은 자동 감시 흐름을 사용합니다. 카카오톡이 이미 설치되어 있으면 실행하고, 없으면 설치를 진행합니다. 설치 진행은 `GET /v1/install` 또는 `GET /healthz`에서 확인합니다.
-## 결과 모델 검토
+## 초기 결과 모델 검토 (설계 기록)
 
 요청 접수와 실제 작업 완료는 구분합니다. 작업 중, 모바일 인증 대기, 완료, 실패, 결과 확인 불가를 구별하고, 실패 시 원인과 사용자가 취할 조치를 반환하는 방향입니다. 같은 내용의 별도 요청도 순서대로 하나씩 처리하고 매 전송 전후 상태를 비교해 메시지가 새로 표시되었는지 확인합니다. 시간도 참고하지만 시간만으로 동일 메시지를 구분할 수는 없습니다. 화면 표시 확인이 상대방의 수신이나 읽음을 뜻하지는 않습니다. 전송 여부를 확인할 수 없는 경우 성공으로 단정하지 않습니다.
 
@@ -144,11 +70,11 @@ curl -X POST \
 
 ## 수신·대화 조회
 
-메시지 수신과 대화 내용 조회는 이번 목표에서 제외하고 나중에 검토합니다. 전송한 메시지의 표시를 확인하는 작업은 전송 결과 검증에 한정합니다. 카카오톡 GUI 자동화는 공식 카카오 대화 API가 아닙니다.
+현재 일반 앱의 UIA 가시 말풍선 읽기는 [일반 앱 API](desktop-app.md)가 정의합니다. 아래 전송 검증은 별도입니다. 전송한 메시지의 표시를 확인하는 작업은 전송 결과 검증에 한정합니다. 카카오톡 GUI 자동화는 공식 카카오 대화 API가 아닙니다.
 
 
 ## 카카오톡 재설치
 
-`POST /v1/kakao/reinstall`은 유효한 화면 세션을 인증하고 설치 완료 상태에서만 별도 작업을 등록합니다. JSON 본문은 `{"confirm":"REINSTALL_KAKAO","request_id":"<UUIDv4>"}`입니다. 같은 요청 ID는 다시 실행하지 않으며, 진행 중 다른 요청은 409로 거절합니다. 요청 응답 202는 등록을 뜻하며 완료 여부는 설치 상태의 `reinstall_status`로 확인합니다.
+`POST /v1/kakao/reinstall`은 유효한 등록 개발자 세션을 인증하고 설치 완료 상태에서만 별도 작업을 등록합니다. JSON 본문은 `{"confirm":"REINSTALL_KAKAO","request_id":"<UUIDv4>"}`입니다. 같은 요청 ID는 다시 실행하지 않으며, 진행 중 다른 요청은 409로 거절합니다. 요청 응답 202는 등록을 뜻하며 완료 여부는 설치 상태의 `reinstall_status`로 확인합니다.
 
 재설치는 표준 시스템 경로 또는 사용자별 `AppData/Local/Programs/Kakao/KakaoTalk`의 검증된 Qt 프로그램만 교체합니다. `/healthz`는 설치 완료 시 같은 판정의 참/거짓 값 `reinstall_package_supported`를 별도로 제공합니다. 이 값은 최대 10초간 캐시되며, 실제 요청은 설치 위치와 파일을 다시 확인합니다. `DELETE /v1/wine/data`와 달리 Wine 환경이나 사용자 데이터를 삭제하지 않습니다. 지원하지 않는 설치 경로, 실행 중인 프로세스 확인 실패, 복구 파일 확인이 필요한 경우 기존 데이터를 보존한 채 중단합니다.

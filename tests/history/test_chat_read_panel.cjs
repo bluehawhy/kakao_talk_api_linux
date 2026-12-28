@@ -37,7 +37,7 @@ function fixture(api) {
       return api?.();
     }
   };
-  vm.runInNewContext(script, world);
+  vm.runInNewContext('const privilegedHeaders=value=>({Authorization:"Bearer "+value,"X-Kakao-App-Browser":"1"});'+script, world);
   const el = (name) => get("chat-read-" + name);
   el("shot").naturalWidth = 640;
   el("shot").naturalHeight = 600;
@@ -108,12 +108,12 @@ test("legacy capture ignores a response that arrives after logout", async () => 
   let reply, created = 0;
   const world = {
     screenCaptureButton: new Node(), screenCaptureImage: new Node(), screenCaptureDialog: new Node(),
-    ocrNotice: new Node(), token:"synthetic", apiBase:"https://test.invalid",
+    ocrNotice: new Node(), token:"synthetic", apiBase:"https://test.invalid", frame:{},document:{getElementById:()=>({open:true})},
     fetch: () => new Promise((resolve) => { reply = resolve; }),
     URL: {createObjectURL: () => { created++; return "blob:synthetic"; }, revokeObjectURL: () => {}},
     screenCaptureUrl: null
   };
-  vm.runInNewContext(source, world);
+  vm.runInNewContext('const privilegedHeaders=value=>({Authorization:"Bearer "+value,"X-Kakao-App-Browser":"1"});'+source, world);
   const pending = world.screenCaptureButton.fire("click");
   world.token = "";
   reply({ok:true, blob:async () => ({})});

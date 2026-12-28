@@ -51,6 +51,7 @@ services:
       KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
       KAKAO_SETTINGS_DIR: /data/settings
       KAKAO_DESKTOP_DISPLAY: fn-kakao-desktop:99
+      KAKAO_DESKTOP_URL: http://fn-kakao-desktop:8100
     expose:
       - "6080"
     volumes:
