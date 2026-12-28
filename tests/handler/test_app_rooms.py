@@ -19,16 +19,19 @@ def frame(labels=("Alpha, text, yesterday","Beta, sample, now")):
 class Registry:
     def __init__(self):
         self.entries={}
+        self.shared={}
         self.next_id=0
     def list_favorites(self,principal):
-        return list(self.entries.get(principal,{}).values())
+        self.entries[principal]=self.shared
+        return list(self.shared.values())
     def add_favorite(self,principal,name,kind):
         self.next_id+=1
         entry={"id":f"favorite-{self.next_id}","name":name,"kind":kind}
-        self.entries.setdefault(principal,{})[entry["id"]]=entry
+        self.entries[principal]=self.shared
+        self.shared[entry["id"]]=entry
         return entry
     def delete_favorite(self,principal,id):
-        del self.entries[principal][id]
+        del self.shared[id]
     def update_favorite_kind(self,principal,id,kind):
         assert self.entries[principal][id]["kind"] in ("unknown",kind)
         self.entries[principal][id]["kind"]=kind
@@ -260,7 +263,7 @@ class AppRoomsTests(unittest.TestCase):
         restart=AppRooms(current,registry=registry)
         restart._main=Mock(return_value=active)
         new=restart.list("new session",auth,principal="device-one")
-        self.assertEqual(new["favorite_scope"],"device")
+        self.assertEqual(new["favorite_scope"],"shared")
         self.assertFalse(new["favorites"][0]["can_open"])
         self.assertFalse(new["rooms"][0]["favorite"])
         with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
@@ -280,8 +283,12 @@ class AppRoomsTests(unittest.TestCase):
         confirmed=restart.list("new session",auth,principal="device-one")
         self.assertTrue(confirmed["favorites"][0]["can_open"])
         self.assertEqual(confirmed["rooms"][0]["favorite_id"],durable)
-        self.assertEqual(restart.list("other session",auth,principal="device-two")["favorites"],[])
-        restart.action("new session","unfavorite",durable,auth,principal="device-one")
+        other=restart.list("other session",auth,principal="device-two")
+        self.assertEqual(other["favorites"][0]["id"],durable)
+        self.assertFalse(other["favorites"][0]["can_open"])
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            restart.action("other session","open",durable,auth,principal="device-two")
+        restart.action("other session","unfavorite",durable,auth,principal="device-two")
         self.assertEqual(restart.list("new session",auth,principal="device-one")["favorites"],[])
 
     @patch("app.handler.app_rooms.desktop_transaction")
@@ -411,7 +418,7 @@ class AppRoomsTests(unittest.TestCase):
 
     @patch("app.handler.app_rooms.desktop_transaction")
     @patch("app.handler.app_rooms._filtered_list_observation")
-    def test_browser_open_only_recent_ticket_and_never_writes_legacy_favorite(self,classify,transaction):
+    def test_shared_favorite_kind_verified_and_other_session_cannot_use_ticket(self,classify,transaction):
         current=Mock()
         registry=Registry()
         service=AppRooms(current,registry=registry)
@@ -430,12 +437,21 @@ class AppRoomsTests(unittest.TestCase):
         ticket=before["rooms"][0]["id"]
         legacy=service.action("owner","favorite",ticket,auth,principal="device")["favorite_id"]
         self.assertEqual(registry.entries["device"][legacy]["kind"],"unknown")
+        other=service.list("other-owner",auth,principal="other-device")
+        self.assertEqual(other["favorites"][0]["id"],legacy)
+        self.assertFalse(other["favorites"][0]["can_open"])
         with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
-            service.action("owner","open",legacy,auth,principal="device",persist_favorites=False)
-        with self.assertRaisesRegex(NamedChatError,"app_browser_favorites_local"):
-            service.action("owner","unfavorite",legacy,auth,principal="device",persist_favorites=False)
+            service.action("other-owner","open",legacy,auth,principal="other-device")
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            service.action("other-owner","open",ticket,auth,principal="other-device")
         current.hybrid.select_open.assert_not_called()
-        result=service.action("owner","open",ticket,auth,principal="device",persist_favorites=False)
+        result=service.action("owner","open",legacy,auth,principal="device")
         self.assertEqual(result["room_kind"],"group")
-        self.assertEqual(registry.entries["device"][legacy]["kind"],"unknown")
+        self.assertEqual(registry.entries["device"][legacy]["kind"],"group")
         current.hybrid.select_open.assert_called_once()
+        # A contradictory/missing kind never creates an action-capable room
+        # token, including a favorite-bound recent row.
+        current._finish_open.return_value={"state":"opened","room_kind":"unknown"}
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
+            service.action("owner","open",ticket,auth,principal="device")
+        self.assertIsNone(service._session("owner").active)

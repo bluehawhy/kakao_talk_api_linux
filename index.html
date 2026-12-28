@@ -277,6 +277,7 @@
     #general-app .app-bubble.outgoing { align-self:flex-end;border-radius:17px 17px 5px 17px;border-color:#f0d66e;background:linear-gradient(130deg,#fff2b0,#fce088);color:#3e3217; }
     #general-app .app-bubble.unknown { align-self:center;background:#e1e9f2;color:#4c627a;border-color:#c9d6e4;border-radius:15px;box-shadow:none; }
     #general-app .app-bubble small { display:block;color:inherit;opacity:.86;font-size:11px;text-align:right;margin-top:7px; }
+    #general-app .app-bubble.raw-parent small:first-child { color:#79501c;font-weight:600;text-align:left;margin:0 0 6px;opacity:1; }
     #general-app textarea { width:100%;min-height:90px;resize:vertical;line-height:1.6; }
     #general-app .app-conversation .controls:last-of-type { margin-top:11px;justify-content:flex-end; }
     #general-app #app-draft-status { color:#4d627a;font-size:12px;line-height:1.5;margin-top:12px;margin-bottom:0; }
@@ -408,12 +409,28 @@
     #general-app .app-card-head { gap:8px;margin-bottom:7px; }
     #general-app #app-status,#general-app #app-install-status { margin:3px 0 8px;padding:6px 9px; }
     #general-app .app-connect-card:has(#app-register-code[hidden]) .app-security-note { display:none; }
-    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-card-head { margin-bottom:2px; }
-    #general-app .app-connect-card:has(#app-register-code[hidden]) { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:12px; }
-    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-card-head { grid-column:1;grid-row:1; }
-    #general-app .app-connect-card:has(#app-register-code[hidden]) #app-status { grid-column:1;grid-row:2;justify-self:start; }
-    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-fields { grid-column:2;grid-row:1 / span 2; }
-    #general-app .app-connect-card:has(#app-register-code[hidden]) #app-windows-build-panel { grid-column:1/-1; }
+    #general-app .app-connect-line { display:flex;align-items:center;gap:9px;min-width:0;max-width:100%;overflow-x:auto;scrollbar-width:thin;padding:4px; }
+    #general-app .app-connect-line>.app-card-head { flex:0 0 auto;margin:0;white-space:nowrap; }
+    #general-app .app-connect-line .app-card-head>div { display:flex;gap:7px;align-items:center; }
+    #general-app .app-connect-line .app-section-label { margin:0;font-size:10px; }
+    #general-app .app-connect-line h2 { font-size:16px; }
+    #general-app #app-connection-badge { flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;margin:0;padding:7px 9px;border-radius:999px;border:1px solid #cbd6e3;background:#e8edf3;color:#45596e;font-size:12px;font-weight:700;white-space:nowrap; }
+    #general-app #app-connection-badge::before { content:"";width:7px;height:7px;flex:0 0 7px;background:#748699;border-radius:50%; }
+    #general-app #app-connection-badge[data-state="connected"] { background:#dff2e6;border-color:#b4dcc0;color:#245b36; }
+    #general-app #app-connection-badge[data-state="connected"]::before { background:#30824d; }
+    #general-app #app-connection-badge[data-state="error"] { background:#fce5e3;border-color:#e7b5b0;color:#952c26; }
+    #general-app #app-connection-badge[data-state="error"]::before { background:#b53832; }
+    #general-app .app-connect-line>.app-fields { flex:0 0 auto;max-width:none;overflow:visible; }
+    #general-app .app-connect-line>.app-fields input { width:160px;flex:none; }
+    #general-app .app-connect-line #app-windows-build-panel { flex:0 0 auto;margin:0;min-width:0; }
+    #general-app .app-connect-line #app-windows-build-panel summary { min-height:44px;white-space:nowrap; }
+    #general-app .app-connect-line #app-windows-build-panel .app-build-badge { display:none; }
+    #general-app .app-connect-line:has(#app-windows-build-panel[open]) { flex-wrap:wrap;overflow:visible; }
+    #general-app .app-connect-line:has(#app-windows-build-panel[open]) #app-windows-build-panel { flex:1 0 100%; }
+    #general-app .app-connect-line:has(#app-windows-build-panel[open]) .app-fields { flex-wrap:wrap;max-width:100%; }
+    #general-app .app-connect-line:has(#app-windows-build-panel[open]) #app-windows-build-panel .app-build-badge { display:inline-block; }
+    #general-app .app-connect-card #app-status { display:block;font-size:12px;font-weight:500;background:transparent;border:0;border-radius:0;padding:0 4px;margin:3px 0 0;overflow-wrap:anywhere; }
+    #general-app .app-connect-card #app-status::before { display:none; }
     #general-app .app-fields,#general-app .app-action-row {
       display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;max-width:100%;
       overflow-x:auto;scrollbar-width:thin;padding:4px;
@@ -458,12 +475,11 @@
       #general-app:has(#app-chat-layout:not([hidden])) > header,
       #general-app:has(#app-chat-layout:not([hidden])) > #app-chat-layout { grid-column:1/-1; }
       #general-app:has(#app-chat-layout:not([hidden])) > .app-connect-card,
-      #general-app:has(#app-chat-layout:not([hidden])) > #app-account-panel { align-self:stretch; }
+      #general-app:has(#app-chat-layout:not([hidden])) > #app-account-panel { grid-column:1/-1;align-self:stretch; }
     }
         @media(max-width:760px){
       #general-app { padding-top:15px; }
       #general-app .app-card { padding:12px; }
-      #general-app .app-connect-card:has(#app-register-code[hidden]) { display:block; }
       #general-app .app-fields input { flex:1 1 108px; }
       #general-app .app-layout { gap:0; }
       #general-app #app-messages { min-height:190px;padding:10px; }
@@ -485,8 +501,31 @@
       <span class="app-top-label">개인용 · 등록 기기 전용</span>
     </header>
     <section class="card app-card app-connect-card" aria-label="서버 연결">
+      <div class="app-connect-line" role="region" aria-label="서버 연결 및 앱 관리" tabindex="0">
       <div class="app-card-head"><div><span class="app-section-label">01 · Connect</span><h2>서버 연결</h2></div></div>
-      <p id="app-status" role="status" aria-live="polite">등록 코드를 입력해 주세요.</p>
+      <span id="app-connection-badge" role="status" aria-live="polite" data-state="connecting">연결 확인 중</span>
+    <details id="app-windows-build-panel" class="app-build-panel" aria-label="Windows 앱 받기·빌드">
+      <summary class="app-build-summary"><strong>Windows 앱 받기·빌드</strong><span class="app-build-badge">Windows x64</span></summary>
+      <div class="app-build-content">
+      <p class="subtitle">기본 설치 파일을 받거나, 등록된 기기에서 원하는 이름으로 새로운 Windows 앱을 빌드할 수 있어요.</p>
+      <div class="app-build-grid">
+        <div><strong>기본 앱 다운로드</strong><p id="app-build-default-status" class="subtitle" aria-live="polite">설치 파일 확인 중</p></div>
+        <button id="app-build-default-download" type="button" disabled>기본 ZIP 받기</button>
+      </div>
+      <div class="app-build-grid">
+        <div><label for="app-build-basename"><strong>내 파일 이름</strong></label>
+          <input id="app-build-basename" type="text" value="KakaoDesktop" maxlength="40" autocomplete="off" spellcheck="false" aria-describedby="app-build-preview">
+          <p id="app-build-preview" class="subtitle"></p>
+        </div>
+        <button id="app-build-start" type="button" disabled>새 Windows 빌드</button>
+      </div>
+      <p id="app-build-access" class="subtitle">기기 등록 후 서버에 연결하면 빌드 권한을 확인합니다.</p>
+      <progress id="app-build-progress" aria-label="Windows 빌드 진행 중" hidden></progress>
+      <p id="app-build-status" role="status" aria-live="polite">파일 이름은 확장자 없이 입력하세요.</p>
+      <div class="controls"><button id="app-build-check" type="button" disabled>빌드 상태 확인</button><button id="app-build-download" type="button" disabled>내 ZIP 다운로드</button><button id="app-build-clear" type="button" hidden>완료 기록 지우기</button></div>
+      <small>새 빌드는 공개 저장소의 실제 Windows CI에서 실행되므로 파일 이름에 개인정보·비밀번호를 넣지 마세요. 기존 작업이 확인되지 않으면 다시 요청하지 않아요. ZIP을 풀고 해당 이름의 EXE를 DLL과 함께 실행하세요.</small>
+      </div>
+    </details>
       <div class="app-fields">
         <label class="sr-only" for="app-register-code">일회용 등록 코드</label>
         <input id="app-register-code" type="password" autocomplete="off" maxlength="80" placeholder="일회용 등록 코드">
@@ -495,6 +534,8 @@
         <button id="app-disconnect" type="button" hidden>서버 연결 해제</button>
         <button id="app-forget" type="button" hidden>이 브라우저 등록 해제</button>
       </div>
+      </div>
+      <p id="app-status" role="status" aria-live="polite">등록 코드를 입력해 주세요.</p>
       <p class="app-security-note">서버 터미널에서 관리자가 발급한 일회용 등록 코드를 입력하세요. 기기 등록은 이 브라우저 프로필의 안전한 인증 쿠키로 유지됩니다. 웹은 카카오 계정 비밀번호를 받지 않습니다.</p>
       <details id="app-registration-guide" class="app-register-guide" open>
         <summary>등록 코드 발급 방법</summary>
@@ -529,28 +570,7 @@
         </div>
       </details>
 
-    <details id="app-windows-build-panel" class="app-build-panel" aria-label="Windows 앱 받기·빌드">
-      <summary class="app-build-summary"><strong>Windows 앱 받기·빌드</strong><span class="app-build-badge">Windows x64</span></summary>
-      <div class="app-build-content">
-      <p class="subtitle">기본 설치 파일을 받거나, 등록된 기기에서 원하는 이름으로 새로운 Windows 앱을 빌드할 수 있어요.</p>
-      <div class="app-build-grid">
-        <div><strong>기본 앱 다운로드</strong><p id="app-build-default-status" class="subtitle" aria-live="polite">설치 파일 확인 중</p></div>
-        <button id="app-build-default-download" type="button" disabled>기본 ZIP 받기</button>
-      </div>
-      <div class="app-build-grid">
-        <div><label for="app-build-basename"><strong>내 파일 이름</strong></label>
-          <input id="app-build-basename" type="text" value="KakaoDesktop" maxlength="40" autocomplete="off" spellcheck="false" aria-describedby="app-build-preview">
-          <p id="app-build-preview" class="subtitle"></p>
-        </div>
-        <button id="app-build-start" type="button" disabled>새 Windows 빌드</button>
-      </div>
-      <p id="app-build-access" class="subtitle">기기 등록 후 서버에 연결하면 빌드 권한을 확인합니다.</p>
-      <progress id="app-build-progress" aria-label="Windows 빌드 진행 중" hidden></progress>
-      <p id="app-build-status" role="status" aria-live="polite">파일 이름은 확장자 없이 입력하세요.</p>
-      <div class="controls"><button id="app-build-check" type="button" disabled>빌드 상태 확인</button><button id="app-build-download" type="button" disabled>내 ZIP 다운로드</button><button id="app-build-clear" type="button" hidden>완료 기록 지우기</button></div>
-      <small>새 빌드는 공개 저장소의 실제 Windows CI에서 실행되므로 파일 이름에 개인정보·비밀번호를 넣지 마세요. 기존 작업이 확인되지 않으면 다시 요청하지 않아요. ZIP을 풀고 해당 이름의 EXE를 DLL과 함께 실행하세요.</small>
-      </div>
-    </details>
+
     </section>
     <section id="app-account-panel" class="card app-card" hidden aria-label="카카오톡 연결 상태">
       <div class="app-card-head"><div><span class="app-section-label">02 · Status</span><h2>카카오톡 연결 상태</h2></div><button id="app-status-refresh" type="button">상태 확인</button></div>
@@ -563,7 +583,7 @@
         <p id="app-rooms-status" role="status" aria-live="polite"></p>
         <ul id="app-recent" class="app-rooms"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
-        <small>즐겨찾기는 이 브라우저에 로컬로 최대 20개 저장돼요. 다시 연결할 때는 최근 채팅에서 같은 방인지 확인해 주세요.</small>
+        <small>즐겨찾기는 등록된 기기끼리 공유되며 서버에 최대 20개 저장돼요. 다시 연결할 때는 최근 채팅에서 같은 방인지 확인해 주세요.</small>
       </section>
       <section class="card app-card app-conversation" aria-label="채팅 내용">
         <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
@@ -4223,6 +4243,7 @@
       let windowsBuildPanel=null,manualIssuing=false,manualGeneration=0;
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
+      let connectionPhase="idle";
       let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",clientReady=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
@@ -4242,7 +4263,11 @@
       function disconnectLocal(){resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function sync(){
-        const connected=!!session&&sessionExpiry>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
+        const connected=!!session&&sessionExpiry>Date.now()/1000&&!!device&&expires>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
+        const badge=get("connection-badge");
+        const state=connectionPhase==="error"?"error":connected?"connected":checkingDevice||connectionPhase==="connecting"?"connecting":registered?"disconnected":"unregistered";
+        badge.dataset.state=state;
+        badge.textContent={error:"서버 연결 오류",connected:"서버 연결 완료",connecting:"연결 확인 중",disconnected:"서버 연결 해제",unregistered:"기기 등록 필요"}[state];
         ui.enroll.hidden=ui["register-code"].hidden=registrationGuide.hidden=registered||checkingDevice;
         ui.enroll.disabled=busy||registered||checkingDevice||!ui["register-code"].value.trim();
         ui.connect.hidden=!registered||connected;ui.connect.disabled=busy||!registered;
@@ -4261,7 +4286,7 @@
         ui.stage.disabled=!accountReady||!room||roomNeedsReview||locked()||normalized===null;
         ui.send.disabled=!accountReady||!room||roomNeedsReview||busy||!staged||uncertain||!!pending||pendingBroken||normalized!==staged;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
-        for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=(!accountReady&&button.dataset.localRemoval!=="yes")||!connected||locked()||button.dataset.proven==="no";
+        for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=!accountReady||!connected||locked()||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
         windowsBuildPanel?.setConnected(connected&&mode==="general");
       }
@@ -4335,15 +4360,18 @@
         if(apiBase!=="https://api.bluewaikiki.top/kakao_talk"||location.origin!=="https://app.bluewaikiki.top")throw Error("browser_origin_required");
         const browser={"X-Kakao-App-Browser":"1"};
         if(["/enroll","/device/check","/device/forget"].includes(path))return browser;
-        if(!device||expires<=Date.now()/1000){forgetDevice();disconnectLocal();throw Error("device_expired");}
+        if(!device||expires<=Date.now()/1000){forgetDevice();disconnectLocal();connectionPhase="error";sync();throw Error("device_expired");}
         if(path==="/session")return browser;
-        if(!session||sessionExpiry<=Date.now()/1000){disconnectLocal();throw Error("session_expired");}
+        if(!session||sessionExpiry<=Date.now()/1000){disconnectLocal();connectionPhase="error";sync();throw Error("session_expired");}
         return {...browser,Authorization:"Bearer "+session};
       }
       async function request(path,body){
         const headers=authHeaders(path),requestEpoch=epoch;
-        const res=await fetch(apiBase+prefix+path,{method:body===undefined?"GET":"POST",headers:{...headers,...(body!==undefined?{"Content-Type":"application/json"}:{})},
-          ...(body!==undefined?{body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"include"});
+        const connectionRoute=["/device/check","/session","/session/logout","/device/forget","/enroll"].includes(path);
+        let res;
+        try{res=await fetch(apiBase+prefix+path,{method:body===undefined?"GET":"POST",headers:{...headers,...(body!==undefined?{"Content-Type":"application/json"}:{})},
+          ...(body!==undefined?{body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"include"});}
+        catch(error){if((connectionRoute||path==="/status")&&requestEpoch===epoch)connectionPhase="error";throw error;}
         const data=await res.json().catch(()=>({}));
         if(requestEpoch!==epoch)throw Error("page_changed");
         if(!res.ok){
@@ -4351,10 +4379,12 @@
           if(res.status===401&&path!=="/enroll"){
             const code=data.detail?.code||"";
             if(code.includes("device")&&!code.includes("session"))forgetDevice();
-            disconnectLocal();
+            disconnectLocal();connectionPhase="error";
           }
+          if(connectionRoute&&(path!=="/enroll"||res.status>=500)||path==="/status"&&res.status>=500)connectionPhase="error";
           throw Error(typeof data.detail?.code==="string"&&/^[a-z0-9_]{1,100}$/.test(data.detail.code)?data.detail.code:"request_failed");
         }
+        if(path==="/status"&&session&&sessionExpiry>Date.now()/1000&&device&&expires>Date.now()/1000)connectionPhase="idle";
         return data;
       }
       async function run(work){
@@ -4371,7 +4401,7 @@
             };
             ui["rooms-status"].textContent=hint[e.message];say(hint[e.message]);
           }else if(rev===epoch&&e?.message==="local_favorites_unavailable"){
-            say("브라우저 즐겨찾기 저장소를 확인하지 못했어요. 최근 채팅은 계속 사용할 수 있습니다.");
+            say("기존 브라우저 즐겨찾기 이전을 확인하지 못했어요. 서버 즐겨찾기는 계속 사용할 수 있습니다.");
           }else if(rev===epoch&&e?.message==="device_scope_changed"){
             say("브라우저 등록 정보가 바뀌었어요. 페이지를 새로고침해 등록 상태를 다시 확인해 주세요.");
           }else if(rev===epoch&&e?.message==="composer_multiline_writer_unavailable"){
@@ -4384,7 +4414,9 @@
         // A valid device is checked on each page load. Do not mint a second
         // session when a delayed click or panel event arrives after auto-connect.
         if(session&&sessionExpiry>Date.now()/1000)return;
-        const d=await request("/session",{});
+        connectionPhase="connecting";sync();
+        let d;
+        try{d=await request("/session",{});
         if(!safeId(d.session_token)||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000||Number(d.expires_at)>expires)throw Error("session_receipt_invalid");
         // A registration can change in another tab between check and session.
         // Never load another scope under old device evidence, or carry the old
@@ -4392,16 +4424,20 @@
         if(favoriteScope&&typeof d.favorite_scope_id==="string"&&/^[0-9a-f]{64}$/.test(d.favorite_scope_id)&&d.favorite_scope_id!==favoriteScope){
           forgetDevice();disconnectLocal();throw Error("device_scope_changed");
         }
+        }catch(error){connectionPhase="error";sync();throw error;}
+        connectionPhase="idle";
         resetFavoriteBindings();setFavoriteScope(d.favorite_scope_id===favoriteScope?d.favorite_scope_id:null);
         session=d.session_token;sessionExpiry=Number(d.expires_at);
-        clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();say("서버 세션이 만료되었습니다. 서버를 다시 연결해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
+        clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();connectionPhase="error";sync();say("서버 세션이 만료되었습니다. 서버를 다시 연결해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
         say("서버 연결 완료");sync();if(readStatus)await statusRead();
       }
       ui.enroll.addEventListener("click",()=>run(async()=>{
         const code=ui["register-code"].value.trim();ui["register-code"].value="";
         if(!code||device)return;
-        const d=await request("/enroll",{code});
-        if(d.registered!==true||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000)throw Error("device_receipt_invalid");
+        connectionPhase="connecting";sync();
+        let d;
+        try{d=await request("/enroll",{code});}catch(error){if(connectionPhase!=="error")connectionPhase="idle";throw error;}
+        if(d.registered!==true||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000){connectionPhase="error";throw Error("device_receipt_invalid");}
         device=true;expires=Number(d.expires_at);setFavoriteScope(d.favorite_scope_id);
         await connect();
       }));
@@ -4409,12 +4445,12 @@
       ui.forget.addEventListener("click",()=>run(async()=>{
         if(pending||pendingBroken||staged||uncertain||!window.confirm("이 브라우저의 등록 인증을 제거할까요? 다시 등록 코드를 발급받아야 합니다."))return;
         if(session)await request("/session/logout",{});
-        await request("/device/forget",{});disconnectLocal();forgetDevice();say("이 브라우저의 등록 인증을 제거했습니다.");
+        await request("/device/forget",{});disconnectLocal();forgetDevice();connectionPhase="idle";say("이 브라우저의 등록 인증을 제거했습니다.");
       }));
       ui.disconnect.addEventListener("click",()=>run(async()=>{
         if((staged||uncertain||pending)&&!window.confirm("서버에 미전송 작성란 또는 결과 미확인 요청이 남아 있을 수 있습니다. 자동 삭제하지 않고 연결을 해제할까요?"))return;
         uncertain=uncertain||!!staged;
-        try{await request("/session/logout",{});}finally{disconnectLocal();say("서버 연결 해제 · 카카오톡 계정은 로그아웃되지 않았습니다.");}
+        try{await request("/session/logout",{});connectionPhase="idle";}finally{disconnectLocal();say("서버 연결 해제 · 카카오톡 계정은 로그아웃되지 않았습니다.");}
       }));
       async function statusRead(){
         const d=await request("/status"),i=d.installation||{},reason=d.account_state_reason;
@@ -4444,7 +4480,7 @@
         ui["install-status"].textContent=label+" · "+detail;
         ui["account-help"].textContent=help;
         if(account!=="logged_in"){
-          favoriteBinding.clear();rows=[];loadFavorites();renderRooms();
+          rows=[];favs=favs.map(f=>({...f,can_open:false}));renderRooms();
           // Keep unsent local text and pending receipt IDs. The selected room
           // is only a display reference until the user explicitly rereads it.
           if(room)roomNeedsReview=true;
@@ -4472,87 +4508,44 @@
       function canLeaveRoom(){
         return !ui.compose.value||window.confirm("작성 중인 메시지가 지워집니다. 계속할까요?");
       }
-      // Durable browser preferences contain names and verified kinds only.
-      // Current native row receipts are deliberately memory-only.
-      let favoriteScope="",favoriteBinding=new Map(),favoriteItems=[],favoriteStorageOK=false;
+      // The server is authoritative. Local metadata is read only for one-time
+      // migration, never used as an action target or automatic room binding.
+      let favoriteScope="",migrationWarning="",migrationAttempted=false;
       const favoriteKey=()=>favoriteScope?"kakaoGeneralFavorites-v1:"+favoriteScope:"";
       const favoriteKind=k=>["unknown","one_to_one","group","self"].includes(k);
       const favoriteName=n=>typeof n==="string"&&n===n.trim()&&[...n].length<=120&&!/[\r\n]/.test(n)&&normalizeChatMessage(n)!==null;
-      function resetFavoriteBindings(){favoriteBinding.clear();favoriteItems=[];favoriteStorageOK=false;favs=[];}
+      function resetFavoriteBindings(){favs=[];migrationAttempted=false;migrationWarning="";}
       function setFavoriteScope(id){
         const next=typeof id==="string"&&/^[0-9a-f]{64}$/.test(id)?id:"";
         if(next!==favoriteScope){resetFavoriteBindings();favoriteScope=next;}
       }
-      function readFavoriteState(){
-        if(!favoriteKey())throw Error("local_favorites_unavailable");
-        const raw=localStorage.getItem(favoriteKey());
-        if(raw===null)return {version:1,migrated:false,items:[]};
-        if(raw.length>20000)throw Error("local_favorites_unavailable");
-        const d=JSON.parse(raw);
-        if(!d||Object.keys(d).sort().join(",")!=="items,migrated,version"||d.version!==1||d.migrated!==true||
-           !Array.isArray(d.items)||d.items.length>20||d.items.some(x=>!x||Object.keys(x).sort().join(",")!=="id,kind,name"||
+      async function migrateFavorites(){
+        if(migrationAttempted||!favoriteKey())return false;
+        migrationAttempted=true;
+        const key=favoriteKey(),scope=favoriteScope,boundSession=session;
+        const current=()=>favoriteScope===scope&&favoriteKey()===key&&session===boundSession&&device&&expires>Date.now()/1000&&sessionExpiry>Date.now()/1000;
+        const work=async()=>{
+          if(!current())throw Error("local_favorites_unavailable");
+          const raw=localStorage.getItem(key);
+          if(raw===null)return false;
+          if(raw.length>20000)throw Error("local_favorites_unavailable");
+          const d=JSON.parse(raw);
+          if(!d||Object.keys(d).sort().join(",")!=="items,migrated,version"||d.version!==1||d.migrated!==true||
+             !Array.isArray(d.items)||d.items.length>20||d.items.some(x=>!x||Object.keys(x).sort().join(",")!=="id,kind,name"||
              !safeId(x.id)||!favoriteName(x.name)||!favoriteKind(x.kind))||new Set(d.items.map(x=>x.id)).size!==d.items.length)
-          throw Error("local_favorites_unavailable");
-        return d;
-      }
-      function writeFavoriteState(items){
-        if(!favoriteKey())throw Error("local_favorites_unavailable");
-        localStorage.setItem(favoriteKey(),JSON.stringify({version:1,migrated:true,items}));
-      }
-      async function withFavoriteLock(work){
-        const key=favoriteKey(),boundSession=session;
-        if(!key||!boundSession)throw Error("local_favorites_unavailable");
-        const guarded=()=>{
-          if(favoriteKey()!==key||session!==boundSession||!device||expires<=Date.now()/1000||sessionExpiry<=Date.now()/1000)throw Error("local_favorites_unavailable");
-          return work();
+            throw Error("local_favorites_unavailable");
+          if(!d.items.length)return false;
+          const result=await request("/favorites/migrate",{scope_id:scope,items:d.items});
+          const complete=result?.state==="migrated"&&Number.isSafeInteger(result.imported)&&result.imported>=0&&
+            Number.isSafeInteger(result.already_handled)&&result.already_handled>=0&&result.imported+result.already_handled===d.items.length;
+          if(!complete||!current()||localStorage.getItem(key)!==raw)throw Error("local_favorites_unavailable");
+          localStorage.removeItem(key);
+          return true;
         };
-        // Serialize cooperating tabs on browsers that support Web Locks. The
-        // fallback is one synchronous read/recheck/write with no async gap.
-        if(typeof navigator!=="undefined"&&typeof navigator.locks?.request==="function")
-          return navigator.locks.request(key,{mode:"exclusive"},guarded);
-        return guarded();
-      }
-      async function migrateFavorites(migration){
-        if(!Array.isArray(migration)||!favoriteKey())return;
         try{
-          await withFavoriteLock(()=>{
-            // A previous tab may have already migrated, or the user may have
-            // removed all entries. Never overwrite that explicit empty state.
-            if(readFavoriteState().migrated)return;
-            const items=migration.filter(x=>x&&safeId(x.id)&&favoriteName(x.name)&&favoriteKind(x.kind||"unknown"))
-              .map(x=>({id:x.id,name:x.name,kind:x.kind||"unknown"})).slice(0,20);
-            if(new Set(items.map(x=>x.id)).size!==items.length)throw Error("local_favorites_unavailable");
-            if(!readFavoriteState().migrated)writeFavoriteState(items);
-          });
-        }catch(_){/* display validated local data, never overwrite corruption */}
-      }
-      function loadFavorites(){
-        favoriteStorageOK=false;favoriteItems=[];
-        try{
-          const d=readFavoriteState();
-          if(d.migrated){favoriteItems=d.items;favoriteStorageOK=true;}
-        }catch(_){favoriteBinding.clear();}
-        const candidate=(f)=>rows.filter(r=>r.name===f.name);
-        for(const [id,ticket] of favoriteBinding){
-          const f=favoriteItems.find(x=>x.id===id);
-          if(!f||candidate(f).length!==1||!candidate(f).some(r=>r.id===ticket&&r.can_open===true))favoriteBinding.delete(id);
-        }
-        const bound=new Map([...favoriteBinding].map(([id,ticket])=>[ticket,id]));
-        rows=rows.map(r=>({...r,favorite:bound.has(r.id),favorite_id:bound.get(r.id)}));
-        favs=favoriteItems.map(f=>({...f,open_id:favoriteBinding.get(f.id),can_open:favoriteBinding.has(f.id)}));
-      }
-      async function editFavorites(update){
-        if(!favoriteStorageOK||!favoriteKey())throw Error("local_favorites_unavailable");
-        try{
-          await withFavoriteLock(()=>{
-            const d=readFavoriteState();
-            if(!d.migrated)throw Error("local_favorites_unavailable");
-            const next=update(d.items);
-            if(!Array.isArray(next)||next.length>20)throw Error("app_favorites_full");
-            try{writeFavoriteState(next);}catch(_){throw Error("local_favorites_unavailable");}
-          });
-        }catch(e){loadFavorites();renderRooms();throw e;}
-        loadFavorites();renderRooms();sayRoomCounts();
+          return typeof navigator!=="undefined"&&typeof navigator.locks?.request==="function"?
+            await navigator.locks.request(key,{mode:"exclusive"},work):await work();
+        }catch(_){migrationWarning="기존 브라우저 즐겨찾기 이전을 확인하지 못했어요. 원본은 보존합니다. 서버 목록은 그대로 사용할 수 있습니다.";return false;}
       }
       function renderRooms(){
         for(const [target,items,isFavoriteList] of [[ui.recent,rows,false],[ui.favorites,favs,true]]){
@@ -4564,7 +4557,7 @@
             const li=document.createElement("li"),open=document.createElement("button"),star=document.createElement("button");
             const favorite=isFavoriteList||row.favorite===true;
             const favoriteId=isFavoriteList?row.id:row.favorite_id;
-            const openId=isFavoriteList?row.open_id:row.id;
+            const openId=row.id;
             open.type=star.type="button";
             const title=document.createElement("strong"),detail=document.createElement("small");
             title.textContent=row.name;open.title=row.name;open.append(title);
@@ -4581,63 +4574,48 @@
             if(needsRebind&&row.can_open===true)detail.textContent="즐겨찾기에서 재연결해 주세요";
             if(detail.textContent)open.append(detail);
             star.textContent=favorite?"★":"☆";
-            if(!favoriteStorageOK||(favorite?!safeId(favoriteId):row.can_open!==true||needsRebind))star.dataset.proven="no";
-            if(favorite)star.dataset.localRemoval="yes";
+            if(favorite?!safeId(favoriteId):row.can_open!==true||needsRebind)star.dataset.proven="no";
             star.title=favorite?"즐겨찾기 해제":"즐겨찾기 추가";
             star.setAttribute("aria-label",star.title);
             star.setAttribute("aria-pressed",String(favorite));
             open.addEventListener("click",()=>run(async()=>{
               if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||row.can_open!==true||!safeId(openId)||!canLeaveRoom())return;
-              if(!rows.some(r=>r.id===openId&&r.name===row.name&&r.can_open===true)||rows.filter(r=>r.name===row.name).length!==1)return;
-              let saved=null;
-              if(favoriteId){
-                saved=readFavoriteState().items.find(f=>f.id===favoriteId);
-                if(!saved||saved.name!==row.name||favoriteBinding.get(saved.id)!==openId)return;
-              }
+              const currentList=isFavoriteList?favs:rows;
+              if(!currentList.includes(row))return;
               clearRoom();const d=await request("/rooms",{action:"open",id:openId});
               if(!stillCurrent()||d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
-              if(saved){
-                if(saved.kind!=="unknown"&&d.room_kind!==saved.kind){
-                  favoriteBinding.delete(saved.id);loadFavorites();renderRooms();throw Error("app_favorite_rebind_unverified");
-                }
-                if(saved.kind==="unknown"&&favoriteKind(d.room_kind)&&d.room_kind!=="unknown"){
-                  await editFavorites(items=>items.map(f=>f.id===saved.id&&f.kind==="unknown"?{...f,kind:d.room_kind}:f));
-                }
+              const saved=favoriteId?favs.find(f=>f.id===favoriteId):null;
+              if(saved&&favoriteKind(saved.kind)&&saved.kind!=="unknown"&&d.room_kind!==saved.kind){
+                rows=[];favs=favs.map(f=>({...f,can_open:false}));renderRooms();throw Error("app_favorite_rebind_unverified");
               }
               room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
             }));
             star.addEventListener("click",()=>run(async()=>{
-              if(!stillCurrent()||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no")return;
-              if(favorite){
-                if(!window.confirm("이 즐겨찾기를 해제할까요?"))return;
-                await editFavorites(items=>items.filter(f=>f.id!==favoriteId));
-                favoriteBinding.delete(favoriteId);
-              }else{
-                if(account!=="logged_in"||rows.filter(r=>r.name===row.name).length!==1||!rows.some(r=>r.id===row.id&&r.can_open===true&&r.name===row.name))return;
-                const id=crypto.randomUUID();
-                await editFavorites(items=>{
-                  if(items.some(f=>f.name===row.name||f.id===id))throw Error("app_favorite_rebind_unverified");
-                  return [...items,{id,name:row.name,kind:"unknown"}];
-                });
-                favoriteBinding.set(id,row.id);loadFavorites();renderRooms();sayRoomCounts();
-              }
+              if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no"||!(isFavoriteList?favs:rows).includes(row)||!canLeaveRoom())return;
+              if(favorite&&!window.confirm("이 즐겨찾기를 해제할까요?"))return;
+              const action=favorite?"unfavorite":"favorite";
+              const receipt=await request("/rooms",{action,id:favorite?favoriteId:row.id});
+              if(receipt?.state!==action||(action==="favorite"&&!safeId(receipt.favorite_id)))throw Error("favorite_result_unverified");
+              await roomsRead({migrate:false});
             }));
             li.append(open,star);
             if(isFavoriteList&&row.can_open!==true){
               const matches=rows.filter(r=>r.name===row.name);
               const candidate=matches.length===1&&matches[0].can_open===true&&safeId(matches[0].id)&&
                 favs.filter(f=>f.name===row.name).length===1?matches[0]:null;
-              if(candidate&&favoriteStorageOK){
+              if(candidate){
                 const reconnect=document.createElement("button");
                 reconnect.type="button";reconnect.textContent="재연결";
                 reconnect.setAttribute("aria-label","현재 최근 채팅 행을 즐겨찾기에 다시 연결");
                 reconnect.addEventListener("click",()=>run(async()=>{
                   if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken)return;
                   if(rows.filter(r=>r.name===row.name).length!==1||!rows.includes(candidate)||candidate.can_open!==true)return;
-                  const saved=readFavoriteState().items.filter(f=>f.name===row.name);
-                  if(saved.length!==1||saved[0].id!==row.id)return;
+                  const saved=favs.filter(f=>f.name===row.name);
+                  if(saved.length!==1||saved[0]!==row||!canLeaveRoom())return;
                   if(!window.confirm("현재 목록의 다음 행을 직접 확인하고 즐겨찾기에 다시 연결할까요?\n"+(candidate.label||candidate.name)+"\n동일한 대화방인지 확인한 뒤 승인하세요."))return;
-                  favoriteBinding.set(row.id,candidate.id);loadFavorites();renderRooms();sayRoomCounts();
+                  const receipt=await request("/rooms",{action:"rebind",id:candidate.id,favorite_id:row.id});
+                  if(receipt?.state!=="rebind"||receipt.favorite_id!==row.id)throw Error("favorite_result_unverified");
+                  await roomsRead({migrate:false});
                 }));
                 li.append(reconnect);
               }else{
@@ -4668,31 +4646,33 @@
         if(navigation.has(reason))return "카카오톡 채팅 화면의 상태 또는 이동 결과를 확인하지 못했어요. "+refresh;
         return details.app_recent_unverified;
       }
-      async function roomsRead(){
+      async function roomsRead({migrate=true}={}){
         if(account!=="logged_in")return;
-        clearRoom();rows=[];favs=[];ui.recent.dataset.listState="loading";ui["rooms-status"].textContent="최근 채팅 목록 확인 중…";renderRooms();
+        const receiptSession=session,receiptEpoch=epoch;
+        const current=()=>receiptSession===session&&receiptEpoch===epoch&&!!session;
+        clearRoom();rows=[];favs=favs.map(f=>({...f,can_open:false}));ui.recent.dataset.listState="loading";ui["rooms-status"].textContent="최근 채팅 목록 확인 중…";renderRooms();
         try{
-          const d=await request("/rooms");
-          if(d.state!=="recent"||d.favorite_scope!=="device"||!Array.isArray(d.rooms)||!Array.isArray(d.favorites))throw Error("rooms_unverified");
+          let d=await request("/rooms");
+          const valid=d=>d?.state==="recent"&&d.favorite_scope==="shared"&&Array.isArray(d.rooms)&&Array.isArray(d.favorites);
+          if(!valid(d))throw Error("rooms_unverified");
+          if(migrate&&await migrateFavorites()){
+            if(!current())return;
+            d=await request("/rooms");if(!valid(d))throw Error("rooms_unverified");
+          }
+          if(!current())return;
           const unverified=d.list_state!=="read";
           ui.recent.dataset.listState=unverified?"unverified":"verified";
-          // An unverified list is not an empty chat history. Durable favorites
-          // remain available as metadata; no row can be opened or rebound.
           rows=unverified?[]:d.rooms.slice(0,5);
-          await migrateFavorites(d.favorites);loadFavorites();
+          favs=d.favorites.map(f=>({...f,can_open:!unverified&&f.can_open===true}));
           renderRooms();
-          ui["rooms-status"].textContent=(unverified?recentListHint(d.list_reason):"")+(!favoriteStorageOK?" 브라우저 즐겨찾기 저장소를 확인하지 못했어요.":"");
+          ui["rooms-status"].textContent=[unverified?recentListHint(d.list_reason):"",migrationWarning].filter(Boolean).join(" ");
           if(unverified)say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
           else sayRoomCounts({refresh:true});
         }catch(error){
-          rows=[];loadFavorites();renderRooms();ui.recent.dataset.listState="unverified";ui["rooms-status"].textContent=recentListHint(error?.message);throw error;
+          if(!current())throw error;
+          rows=[];favs=favs.map(f=>({...f,can_open:false}));renderRooms();ui.recent.dataset.listState="unverified";ui["rooms-status"].textContent=recentListHint(error?.message);throw error;
         }
       }
-      window.addEventListener("storage",event=>{
-        if(event.key===favoriteKey()&&favoriteKey()&&device&&expires>Date.now()/1000&&session&&sessionExpiry>Date.now()/1000&&!busy){
-          loadFavorites();renderRooms();sayRoomCounts();sync();
-        }
-      });
       ui["rooms-refresh"].addEventListener("click",()=>{if(account==="logged_in"&&!locked()&&canLeaveRoom())return run(roomsRead);});
       async function readRoom(){
         const id=room;
@@ -4704,8 +4684,15 @@
         for(const row of d.messages){
           const bubble=document.createElement("div"),stamp=document.createElement("small"),body=document.createElement("span");
           bubble.className="app-bubble "+(["incoming","outgoing"].includes(row.direction)?row.direction:"unknown");
-          body.textContent=row.status==="read"&&typeof row.text==="string"?row.text:"읽을 수 없는 메시지";
-          stamp.textContent=[typeof row.date==="string"?row.date:"",typeof row.timestamp==="string"?row.timestamp:""].filter(Boolean).join(" ");
+          // A repeated, verified UIA parent Name is a literal accessibility
+          // label, not a parsed message body or a successful message read.
+          const original=row.status==="provider_conflict"&&typeof row.raw_parent_name==="string"&&row.raw_parent_name.length>0&&[...row.raw_parent_name].length<=2048;
+          body.textContent=row.status==="read"&&typeof row.text==="string"?row.text:original?row.raw_parent_name:"읽을 수 없는 메시지";
+          if(original){
+            const notice=document.createElement("small");notice.textContent="접근성 원문(본문 분리 미확인)";
+            bubble.className+=" raw-parent";bubble.append(notice);
+          }
+          stamp.textContent=original?"": [typeof row.date==="string"?row.date:"",typeof row.timestamp==="string"?row.timestamp:""].filter(Boolean).join(" ");
           bubble.append(body);if(stamp.textContent)bubble.append(stamp);ui.messages.append(bubble);
         }
         if(!d.messages.length)ui.messages.textContent="현재 화면에 확인 가능한 메시지가 없습니다.";
@@ -4773,8 +4760,10 @@
             // cookie. Explicit disconnect remains effective until a manual
             // connect or the next page load. No room or message auto-action.
             await connect();
-          }else say("등록 코드를 입력해 주세요.");
-        }finally{checkingDevice=false;sync();}
+          }else if(d.registered===false||d.registered===true&&Number.isFinite(Number(d.expires_at))&&d.expires_at<=Date.now()/1000)say("등록 코드를 입력해 주세요.");
+          else {connectionPhase="error";throw Error("device_receipt_invalid");}
+        }catch(error){if(checkingDevice)connectionPhase="error";throw error;}
+        finally{checkingDevice=false;sync();}
       });
     })();
     // End general app controller.
@@ -4967,9 +4956,10 @@
             const direction=({incoming:"받은 말",outgoing:"보낸 말"})[row.direction]||"방향 미확인";
             const source=({uia:"접근성",msaa:"접근성"})[row.source];
             const seen=!!source&&row.status==="read"&&typeof row.text==="string"&&row.text.length>0;
-            label.textContent=direction+" · "+(seen?source:"읽지 못함");
+            const original=row.status==="provider_conflict"&&typeof row.raw_parent_name==="string"&&row.raw_parent_name.length>0&&[...row.raw_parent_name].length<=2048;
+            label.textContent=direction+" · "+(seen?source:original?"접근성 원문(본문 분리 미확인)":"읽지 못함");
             text.style.whiteSpace="pre-wrap";text.style.overflowWrap="anywhere";
-            text.textContent=seen?row.text:({
+            text.textContent=seen?row.text:original?row.raw_parent_name:({
               provider_conflict:"접근성 정보가 서로 달라 읽지 않았어요.",
               provider_unavailable:"접근성에서 본문을 제공하지 않았어요.",
               time_budget:"시간 내에 확인하지 못했어요."

@@ -23,7 +23,7 @@ function fixture(registered=false,reply={},stored={}){
     "/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:scope}),
     "/privileged/session":()=>({session_token:privilege,expires_at:expiry()}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
-    "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
+    "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"shared",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
     ["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",messages:[{status:"read",direction:"incoming",text:"<test>",timestamp:"오후 1:00"}]}),
     "/action":body=>body.action==="draft"?{state:"draft_verified"}:{state:"dispatched_unconfirmed"},
     ["/send/"+req]:()=>({state:"outgoing_bubble_verified"}),...reply};
@@ -66,6 +66,15 @@ test("room selection, exact staging then one send, receipt query only, no guesse
   await f.el("send").fire("click");assert.equal(f.calls.filter(x=>x.body?.action==="send").length,1);
   await f.el("check-send").fire("click");assert.equal(f.calls.filter(x=>x.path==="/send/"+req).length,1);assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
 });
+test("general room shows literal repeated UIA parent Name separately from an unread parsed body",async()=>{
+  const raw="합성 발신자, <b>합성 카드</b>\n오전 9:08";
+  const f=fixture(true,{["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",read_state:"partial",messages:[{direction:"incoming",status:"provider_conflict",text:null,raw_parent_name:raw},{direction:null,status:"provider_conflict",text:null}]})});
+  await flush();await f.el("connect").fire("click");await f.el("recent").children[0].children[0].fire("click");
+  const rows=f.el("messages").children;assert.equal(rows.length,2);
+  assert.match(rows[0].children[0].textContent,/접근성 원문\(본문 분리 미확인\)/);assert.equal(rows[0].children[1].textContent,raw);
+  assert.equal(rows[0].children.length,2);assert.equal(rows[1].children[0].textContent,"읽을 수 없는 메시지");
+  assert.equal(f.calls.filter(c=>c.path==="/action").length,0);
+});
 test("account status prompts manual screen login without credential or install requests",async()=>{
   const f=fixture(true,{"/status":()=>({installation:{client_ready:true,label:"준비"},account_state:"login_required"})});
   await flush();await f.el("connect").fire("click");await f.el("status-refresh").fire("click");
@@ -77,113 +86,74 @@ test("device issuance, listing and administrative revocation are terminal-only",
   assert.match(html,/서버 터미널에서 관리자가 발급한 일회용 등록 코드/);
   assert.doesNotMatch(html,/app-device-admin|X-Kakao-Control-Authorization/);
 });
-test("local favorite migrates metadata once, follows explicit recent ticket and removal is never server mutation",async()=>{
-  const favorite="F".repeat(32),fresh="G".repeat(32),other="H".repeat(32),stored={};
-  const routes={"/rooms":body=>{
-    if(body){assert.deepEqual(body,{action:"open",id:fresh});return {state:"opened",room_id:room,name:"테스트 방",room_kind:"group"};}
-    return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:fresh,name:"테스트 방",label:"테스트 방, private preview",can_open:true},{id:other,name:"다른 방",can_open:true}],favorites:[{id:favorite,name:"테스트 방",kind:"group",label:"private server preview",can_open:true,favorite:true}]};
-  }};
-  let f=fixture(true,routes,stored);await flush();await f.el("connect").fire("click");
-  assert.equal(f.el("status").textContent,"최근 채팅 2개 · 즐겨찾기 1개");
-  let li=f.el("favorites").children[0];
-  assert.match(li.children[0].textContent,/재확인 필요/);
-  assert.equal(li.children[0].disabled,true);
-  assert.equal(li.children[2].textContent,"재연결");
-  await li.children[2].fire("click");assert.equal(f.el("recent").children[0].children[1].textContent,"★");
-  assert.equal(f.el("status").textContent,"최근 채팅 2개 · 즐겨찾기 1개");
-  await f.el("favorites").children[0].children[0].fire("click");
-  assert.equal(f.calls.filter(c=>c.body?.action==="open").length,1);
-  assert.deepEqual(JSON.parse(stored[favoriteKey]),{version:1,migrated:true,items:[{id:favorite,name:"테스트 방",kind:"group"}]});
-  assert.doesNotMatch(stored[favoriteKey],/private|preview/);
-  // New tab/session requires explicit rebind again; removal survives server GET migration.
-  f=fixture(true,routes,stored);await flush();await f.el("connect").fire("click");
+const serverFavorite="F".repeat(32),localFavorite="L".repeat(32);
+const legacy=items=>JSON.stringify({version:1,migrated:true,items});
+const listed=(favorites=[],rooms=[{id:row,name:"테스트 방",can_open:true}],state="read")=>({state:"recent",favorite_scope:"shared",list_state:state,rooms,favorites});
+test("server favorites shared across browsers with no local storage write, immediate count refresh",async()=>{
+  let saved=[];
+  const handler=body=>{
+    if(body?.action==="favorite"){assert.equal(body.id,row);saved=[{id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:true}];return {state:"favorite",favorite_id:serverFavorite};}
+    if(body?.action==="unfavorite"){assert.equal(body.id,serverFavorite);saved=[];return {state:"unfavorite"};}
+    if(body)throw Error("unexpected mutation");
+    return listed(saved,[{id:row,name:"테스트 방",can_open:true,favorite:!!saved.length,favorite_id:saved.length?serverFavorite:undefined}]);
+  };
+  const first=fixture(true,{"/rooms":handler});await flush();
+  await first.el("recent").children[0].children[1].fire("click");
+  assert.equal(first.el("favorites").children.length,1);
+  assert.equal(first.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 1개");
+  assert.equal(first.stored[favoriteKey],undefined);
+  const second=fixture(true,{"/rooms":handler});await flush();
+  assert.equal(second.el("favorites").children.length,1);
+  await second.el("favorites").children[0].children[1].fire("click");
+  assert.equal(second.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");
+  await first.el("rooms-refresh").fire("click");assert.equal(first.el("favorites").children.length,0);
+});
+test("local migration sends scoped metadata only, clears only after full receipt, then fresh authoritative list",async()=>{
+  const item={id:localFavorite,name:"테스트 방",kind:"group"},stored={[favoriteKey]:legacy([item])};let imported=false;
+  const routes={"/rooms":()=>listed(imported?[{id:serverFavorite,name:item.name,kind:item.kind,can_open:false}]:[]),
+    "/favorites/migrate":body=>{assert.deepEqual(body,{scope_id:scope,items:[item]});assert.ok(stored[favoriteKey]);imported=true;return {state:"migrated",imported:1,already_handled:0};}};
+  const f=fixture(true,routes,stored);await flush();
+  assert.equal(stored[favoriteKey],undefined);assert.equal(f.el("favorites").children.length,1);
+  assert.match(f.el("favorites").children[0].children[0].textContent,/재확인 필요/);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms").length,2);
+  await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,1);
+  const reload=fixture(true,routes,stored);await flush();assert.equal(reload.calls.filter(c=>c.path==="/favorites/migrate").length,0);
+});
+test("corrupt or incomplete migration preserves original, server favorites still usable",async()=>{
+  for(const raw of ["corrupt",legacy([{id:localFavorite,name:"테스트 방",kind:"group"}])]){
+    const stored={[favoriteKey]:raw},f=fixture(true,{"/rooms":()=>listed([{id:serverFavorite,name:"서버 방",kind:"unknown",can_open:false}]),"/favorites/migrate":()=>({state:"migrated",imported:0,already_handled:0})},stored);await flush();
+    assert.equal(stored[favoriteKey],raw);assert.equal(f.el("favorites").children.length,1);assert.match(f.el("rooms-status").textContent,/원본은 보존/);
+    assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,raw==="corrupt"?0:1);
+  }
+});
+test("scope change cannot import metadata belonging to another device",async()=>{
+  const stored={[favoriteKey]:legacy([{id:localFavorite,name:"테스트 방",kind:"group"}])},otherScope="b".repeat(64);
+  const f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry(),favorite_scope_id:otherScope}),"/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:otherScope})},stored);await flush();
+  assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,0);assert.ok(stored[favoriteKey]);
+});
+test("stale server favorite rebind is explicit, durable server ID opens; known kind mismatch blocks conversation read",async()=>{
+  let bound=false;
+  const f=fixture(true,{"/rooms":body=>{
+    if(body?.action==="rebind"){assert.deepEqual(body,{action:"rebind",id:row,favorite_id:serverFavorite});bound=true;return {state:"rebind",favorite_id:serverFavorite};}
+    if(body?.action==="open"){assert.equal(body.id,serverFavorite);return {state:"opened",room_id:room,name:"테스트 방",room_kind:"one_to_one"};}
+    return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:bound}]);
+  }});await flush();
   assert.equal(f.el("favorites").children[0].children[0].disabled,true);
-  await f.el("favorites").children[0].children[1].fire("click");
-  assert.equal(f.el("status").textContent,"최근 채팅 2개 · 즐겨찾기 0개");
-  await f.el("rooms-refresh").fire("click");assert.equal(f.el("favorites").children.length,0);
-  assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[]);
-  assert.equal(f.calls.filter(c=>["favorite","unfavorite","rebind"].includes(c.body?.action)).length,0);
-});
-test("ambiguous same-name recent rows never offer stale local rebind and stale removal works",async()=>{
-  const favorite="F".repeat(32),other="G".repeat(32);
-  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트",can_open:true},{id:other,name:"테스트",can_open:false}],favorites:[{id:favorite,name:"테스트",can_open:false,favorite:true}]})});
-  await flush();await f.el("connect").fire("click");
-  const li=f.el("favorites").children[0];assert.match(li.children[2].textContent,/유일하게 확인된 방이 없습니다/);
-  await li.children[1].fire("click");assert.equal(f.el("favorites").children.length,0);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
-});
-test("local add saves only metadata, no server mutation, scope isolation and corruption fail closed",async()=>{
-  const stored={};let f=fixture(true,{},stored);await flush();await f.el("connect").fire("click");
-  await f.el("recent").children[0].children[1].fire("click");
-  assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[{id:req,name:"테스트 방",kind:"unknown"}]);
-  assert.equal(f.el("favorites").children[0].children[0].disabled,false);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
-  const otherScope="b".repeat(64);
-  f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry(),favorite_scope_id:otherScope}),"/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:otherScope})},stored);
-  await flush();await f.el("connect").fire("click");assert.equal(f.el("favorites").children.length,0);
-  assert.equal(JSON.parse(stored[favoriteKey]).items.length,1);
-  stored[favoriteKey]="corrupt";
-  f=fixture(true,{},stored);await flush();await f.el("connect").fire("click");
-  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children[0].children[1].disabled,true);
-  assert.equal(f.el("recent").children[0].children[0].disabled,false);
-  assert.equal(stored[favoriteKey],"corrupt");
-});
-test("local favorite count immediately follows rendered add and remove without another request",async()=>{
-  const f=fixture(true);await flush();assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");
-  const before=f.calls.length;
-  await f.el("recent").children[0].children[1].fire("click");
-  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 1개");
-  await f.el("favorites").children[0].children[1].fire("click");
-  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");
-  assert.equal(f.calls.length,before);
-});
-test("same-scope storage event updates the rendered count only after local preference validation",async()=>{
-  const f=fixture(true);await flush();const before=f.calls.length;
-  f.stored[favoriteKey]=JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"테스트 방",kind:"unknown"}]});
-  f.events.storage({key:favoriteKey});
-  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 1개");
-  f.stored[favoriteKey]=JSON.stringify({version:1,migrated:true,items:[]});f.events.storage({key:favoriteKey});
-  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");assert.equal(f.calls.length,before);
-});
-test("successful local favorite edit preserves independent room open error and draft status",async()=>{
-  const f=fixture(true,{"/rooms":body=>body?null:{state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",can_open:true}],favorites:[]}});await flush();
-  await f.el("recent").children[0].children[0].fire("click");
-  const error=f.el("status").textContent;assert.match(error,/요청 결과를 확인하지 못했습니다/);
-  f.el("draft-status").textContent="기존 작성 상태 문구";
-  await f.el("recent").children[0].children[1].fire("click");
-  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("status").textContent,error);assert.equal(f.el("draft-status").textContent,"기존 작성 상태 문구");
-});
-test("missing scope disables local favorites but normal recent opens still work",async()=>{
-  const stored={[favoriteKey]:JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"테스트 방",kind:"unknown"}]})};
-  const f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry()}),"/session":()=>({session_token:session,expires_at:expiry()})},stored);
-  await flush();await f.el("connect").fire("click");
-  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children[0].children[1].disabled,true);
-  await f.el("recent").children[0].children[0].fire("click");
-  assert.equal(f.calls.filter(c=>c.body?.action==="open").length,1);
-  assert.equal(JSON.parse(stored[favoriteKey]).items.length,1);
-});
-test("local favorite deletion remains available on an unverified recent list and cannot reimport",async()=>{
-  const stored={},favorite="F".repeat(32);
-  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",rooms:[],favorites:[{id:favorite,name:"테스트 방",kind:"unknown"}]})},stored);
-  await flush();await f.el("connect").fire("click");
-  const warning=f.el("status").textContent;assert.match(warning,/최근 채팅 목록을 확인하지 못했어요/);
-  await f.el("favorites").children[0].children[1].fire("click");
-  assert.equal(f.el("status").textContent,warning);
-  await f.el("rooms-refresh").fire("click");
-  assert.equal(f.el("favorites").children.length,0);assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[]);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
-});
-test("known local favorite kind is independently verified before any conversation read",async()=>{
-  const favorite="F".repeat(32);
-  const f=fixture(true,{"/rooms":body=>body?{state:"opened",room_id:room,name:"테스트 방",room_kind:"one_to_one"}:
-    {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",can_open:true}],favorites:[{id:favorite,name:"테스트 방",kind:"group"}]}});
-  await flush();await f.el("connect").fire("click");await f.el("favorites").children[0].children[2].fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
+  await f.el("favorites").children[0].children[2].fire("click");
   await f.el("favorites").children[0].children[0].fire("click");
   assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);
   assert.equal(f.el("stage").disabled,true);
-  assert.equal(f.el("favorites").children[0].children[0].disabled,true);
 });
-
+test("ambiguous recent names cannot rebind; stale favorite can be explicitly removed",async()=>{
+  let saved=true;const other="G".repeat(32);
+  const f=fixture(true,{"/rooms":body=>{
+    if(body){assert.deepEqual(body,{action:"unfavorite",id:serverFavorite});saved=false;return {state:"unfavorite"};}
+    return listed(saved?[{id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:false}]:[],[{id:row,name:"테스트 방",can_open:true},{id:other,name:"테스트 방",can_open:false}]);
+  }});await flush();
+  const li=f.el("favorites").children[0];assert.match(li.children[2].textContent,/유일하게 확인된 방이 없습니다/);
+  await li.children[1].fire("click");assert.equal(f.el("favorites").children.length,0);
+});
 test("developer disclosure starts collapsed; opening invalidates staged room and disables normal workspace",async()=>{
   assert.match(html,/<details id="app-developer-disclosure" class="app-dev-disclosure">/);
   assert.match(html,/id="app-developer-summary"[^>]*aria-expanded="false"/);
@@ -289,7 +259,7 @@ test("unverified recent reason is precise; only proven nonempty asks to clear se
     ["private provider detail",/최근 채팅 목록을 확인하지 못했어요/]
   ];
   for(const [list_reason,expected] of cases){
-    const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",list_reason,rooms:[],favorites:[]})});
+    const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:"unverified",list_reason,rooms:[],favorites:[]})});
     await flush();await f.el("connect").fire("click");
     const text=f.el("rooms-status").textContent;
     assert.match(text,expected,list_reason);
@@ -302,7 +272,7 @@ test("unverified recent reason is precise; only proven nonempty asks to clear se
 });
 test("unverified recent cannot open returned stale rows; durable favorite metadata remains without rebind",async()=>{
   const favorite="F".repeat(32);
-  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",list_reason:"app_search_value_unverified",rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:favorite,name:"즐겨찾기",can_open:true,favorite:true}]})});
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:"unverified",list_reason:"app_search_value_unverified",rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:favorite,name:"즐겨찾기",can_open:true,favorite:true}]})});
   await flush();await f.el("connect").fire("click");
   assert.equal(f.el("recent").children.length,0);
   const li=f.el("favorites").children[0];
@@ -312,7 +282,7 @@ test("unverified recent cannot open returned stale rows; durable favorite metada
 });
 test("verified recent still caps at five and clears previous unverified explanation",async()=>{
   let verified=false;
-  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:verified?"read":"unverified",list_reason:"app_recent_unverified",rooms:verified?Array.from({length:7},(_,i)=>({id:String(i).repeat(32),name:"채팅 "+i,can_open:true,favorite:false})):[],favorites:[]})});
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:verified?"read":"unverified",list_reason:"app_recent_unverified",rooms:verified?Array.from({length:7},(_,i)=>({id:String(i).repeat(32),name:"채팅 "+i,can_open:true,favorite:false})):[],favorites:[]})});
   await flush();await f.el("connect").fire("click");assert.notEqual(f.el("rooms-status").textContent,"");
   verified=true;await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("recent").children.length,5);assert.equal(f.el("recent").dataset.listState,"verified");assert.equal(f.el("rooms-status").textContent,"");
@@ -320,7 +290,7 @@ test("verified recent still caps at five and clears previous unverified explanat
 
 test("missing or unexpected list_state never exposes native room actions, even with purported rows",async()=>{
   for(const value of [undefined,null,"unknown","verified","READ"]){
-    const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:value,rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:"F".repeat(32),name:"보존된 즐겨찾기",can_open:true,favorite:true}]})});
+    const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:value,rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:"F".repeat(32),name:"보존된 즐겨찾기",can_open:true,favorite:true}]})});
     await flush();await f.el("connect").fire("click");
     assert.equal(f.el("recent").dataset.listState,"unverified");
     assert.equal(f.el("recent").children.length,0);

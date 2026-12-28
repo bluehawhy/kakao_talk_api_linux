@@ -200,7 +200,7 @@ class AppRooms:
                 stale=[{"id":r["id"],"favorite_id":r["id"],"name":r["name"],
                         "label":r["name"],"kind":r["kind"],"favorite":True,"can_open":False} for r in records]
                 return {"state":"recent","list_state":"unverified","list_reason":reason,
-                        "rooms":[],"favorites":stale,"favorite_scope":"device"}
+                        "rooms":[],"favorites":stale,"favorite_scope":"shared"}
             if session.snapshot!=snapshot:
                 # Explicit refresh may preserve an unchanged *exact* row
                 # while unrelated previews redraw. Same root/process/geometry
@@ -248,28 +248,25 @@ class AppRooms:
                                   "favorite":True,"can_open":valid})
             authorize()
             print("KAKAO_APP_ROOMS list verified visible_rows",len(entries),"recent_rows",len(recent),flush=True)
-            return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"device"}
+            return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
 
-    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,persist_favorites=True):
+    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
         kind=action if action in {"open","favorite","unfavorite","rebind"} else "unknown"
         try:
-            result=self._action(owner,action,ticket,authorize,principal=principal,favorite_id=favorite_id,persist_favorites=persist_favorites)
+            result=self._action(owner,action,ticket,authorize,principal=principal,favorite_id=favorite_id)
             print("KAKAO_APP_ROOMS action verified",kind,flush=True)
             return result
         except (NamedChatError,DesktopError,OSError,ValueError) as exc:
             print("KAKAO_APP_ROOMS action blocked",kind,_safe_list_reason(exc),flush=True)
             raise
 
-    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,persist_favorites=True):
+    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
         with desktop_transaction(timeout=5):
             authorize()
             session=self._session(owner)
-            # Browser preferences are writable only in localStorage; this
-            # path requires a current recent-row ticket and never updates
-            # the legacy server favorites retained for Qt/read-only migration.
-            if not persist_favorites and (action!="open" or favorite_id is not None):
-                reject("app_browser_favorites_local")
-            durable={r["id"]:r for r in self.registry.list_favorites(principal)} if persist_favorites else {}
+            # Browser and native apps share the authenticated owner's durable
+            # metadata, never the per-viewer exact row or active-room receipt.
+            durable={r["id"]:r for r in self.registry.list_favorites(principal)}
             if action=="unfavorite":
                 fid=favorite_id or ticket
                 if fid not in durable:
@@ -392,9 +389,9 @@ class AppRooms:
                     # A stored kind must not survive contradictory/missing
                     # proof for an opening from that favorite.
                     del session.favorites[fid]
-                    if from_favorite==fid:
-                        reject("app_favorite_rebind_unverified")
-                    continue
+                    # A bound recent-row click is also an explicit favorite
+                    # selection. Do not expose a differently typed room token.
+                    reject("app_favorite_rebind_unverified")
                 if prior=="unknown" and verified_kind!="unknown":
                     authorize()
                     self.registry.update_favorite_kind(principal,fid,verified_kind)

@@ -2494,14 +2494,11 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        if request.state.app_browser and body.action!="open":
-            raise HTTPException(status_code=403,detail={"code":"app_browser_favorites_local"})
         if (body.action=="rebind")!=(body.favorite_id is not None):
             raise NamedChatError("invalid_chat_request",422)
-        options={"persist_favorites":False} if request.state.app_browser else {}
         return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth,
                                               principal=request.state.app_principal,
-                                              favorite_id=body.favorite_id,**options),headers=NO_STORE)
+                                              favorite_id=body.favorite_id),headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -3480,6 +3477,35 @@ def _favorite_scope_id(device_id: str) -> str:
     return hashlib.sha256(b"kakao-browser-local-favorites-v1\0"+device_id.encode("ascii")).hexdigest()
 
 
+class AppFavoriteMigrationItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    name: StrictStr = Field(min_length=1,max_length=120)
+    kind: Literal["unknown","one_to_one","group","self"]
+
+
+class AppFavoriteMigrationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    scope_id: StrictStr = Field(pattern=r"^[0-9a-f]{64}$")
+    items: list[AppFavoriteMigrationItem] = Field(max_length=20)
+
+
+@app.post("/v1/desktop-app/favorites/migrate")
+def migrate_app_browser_favorites(body: AppFavoriteMigrationRequest,request: Request,
+                                  authorization: str | None=Header(default=None)):
+    # A scope id is a non-secret namespace, never an authorization mechanism.
+    # The authenticated browser session and revocable device grant must both
+    # belong to it. Local IDs are import receipts, never actionable room IDs.
+    authorize_viewer_session(authorization)
+    principal=request.state.app_principal
+    if not request.state.app_browser:
+        raise HTTPException(status_code=403,detail={"code":"app_browser_required"})
+    if not hmac.compare_digest(body.scope_id,_favorite_scope_id(principal.subject)):
+        raise HTTPException(status_code=409,detail={"code":"app_favorite_scope_mismatch"})
+    result=device_registry.import_favorites(principal,[item.model_dump() for item in body.items])
+    return JSONResponse({"state":"migrated",**result},headers=NO_STORE)
+
+
 @app.post("/v1/desktop-app/enroll")
 def enroll_app_device(body: AppEnrollmentRequest,request: Request):
     data=device_registry.exchange(body.code,request.client.host if request.client else "unknown")
@@ -3758,7 +3784,7 @@ def read_app_room(request: Request,room_id: str=Query(pattern=r"^[A-Za-z0-9_-]{2
         with desktop_transaction(timeout=5):
             focus=_app_rooms.guard_room(request.state.app_owner,room_id,auth)
             result=visible_bubbles.capture(_current_chat.hybrid,focus.title,auth,expected_focus=focus)
-        items=[{key:item[key] for key in ("direction","text","status","timestamp","date") if key in item}
+        items=[{key:item[key] for key in ("direction","text","status","timestamp","date","raw_parent_name") if key in item}
                for item in result["items"]]
         return JSONResponse({"state":"room","room_id":room_id,"name":focus.title,
                              "messages":items,"read_state":result["state"],

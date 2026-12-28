@@ -930,7 +930,120 @@ def _photo_entries(snapshot):
                   if sum(other[3]==i for other in candidates)==1)
 
 
-def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False):
+@dataclass
+class _ParentObservation:
+    result: dict
+    regions: list
+    raw_names: dict
+    binding: tuple | None
+    frame_stable: bool | None
+
+
+def _parent_native_binding(snapshot):
+    """Identity for two independent visible-room observations, not a click proof."""
+    binding=snapshot.get("context_binding",{})
+    values=tuple(binding.get(k) for k in ("x11_window","hwnd","win32_pid"))
+    if (binding.get("scope")!="room" or binding.get("foreground") is not True or
+            any(type(v) is not int or v<=0 for v in values)):
+        return None
+    win32=snapshot.get("window_identity",{}).get("win32",{})
+    active=win32.get("active",win32) if isinstance(win32,dict) else {}
+    rect=active.get("rect",[])
+    return (*values,tuple(rect) if isinstance(rect,(list,tuple)) else ())
+
+
+def _raw_display_candidates(snapshot,entries):
+    """Verified original UIA parent Names only; never a parsed message body.
+
+    Do not reconstruct sender, body or card fields. An unresolved row can be
+    displayed as the provider's literal Name only after a second, independent
+    observation of the same scoped region, identity and exact Name. This
+    helper is never used by duplicate detection or other actions.
+    """
+    bounds=snapshot.get("bounds",[])
+    if len(bounds)!=4:
+        return {}
+    _,_,width,height=bounds
+    rows=snapshot.get("rows",[])
+    names={n["id"]:n for n in snapshot.get("names",[])}
+    raw=set(snapshot.get("raw_name_scope",[]))
+    protected=set(snapshot.get("password_ids",[]))
+    diagnostics={n["id"]:n.get("sources",{}) for n in snapshot.get("room_provider_diagnostics",[])}
+    edits={n["id"]:n for n in snapshot.get("room_bubble_reads",[])}
+    text_reads={n["id"]:n for n in snapshot.get("room_text_reads",[])}
+    def rect(r):
+        x,y,w,h=r[1:5]
+        return x,y,x+w,y+h
+    def contains(a,b):
+        return a[0]<=b[0]<b[2]<=a[2] and a[1]<=b[1]<b[3]<=a[3]
+    def overlaps(a,b):
+        return max(a[0],b[0])<min(a[2],b[2]) and max(a[1],b[1])<min(a[3],b[3])
+    def conflicted(idx):
+        return any(v.get("status")=="conflict" for v in diagnostics.get(idx,{}).values())
+    def values(rec):
+        return {rec.get(k) for k in ("name","value","text") if _text_valid(rec.get(k))}
+    # Same conservative visible history boundary as display projection. A
+    # full-width verified footer may refine the native 65% fallback.
+    boundary=snapshot.get("room_bubble_boundary")
+    footer=[r for r in rows if r[5]==50004 and r[0] not in protected and
+            r[3]>=width*.80 and r[2]>=height*.65 and r[2]+r[4]>=height*.80]
+    if len(footer)==1:
+        if boundary in (None,height*65//100):
+            boundary=footer[0][2]
+        elif type(boundary) is int:
+            boundary=min(boundary,footer[0][2])
+    parents=[p for p in rows if p[5]==50020 and p[3]>=width*.80 and p[2]>=64 and
+             isinstance(names.get(p[0],{}).get("name"),str) and
+             _PARENT_TIME.search(names[p[0]]["name"])]
+    candidates={};summary=[]
+    for region,direction,_,_,status,_ in entries[-MAX_ROWS:]:
+        if status!="provider_conflict":
+            continue
+        matched=[p for p in parents if rect(p)==region]
+        if len(matched)!=1:
+            summary.append({"rect":region,"parent_count":len(matched)})
+            continue
+        parent=matched[0];idx=parent[0];entry=names[idx];label=entry.get("name")
+        stamp=_PARENT_TIME.search(label)
+        body=label[:stamp.start()] if stamp else ""
+        children=[r for r in rows if r[5]==50004 and contains(region,rect(r))]
+        groups=[r for r in rows if r[5]==50026 and contains(region,rect(r))]
+        images=[r for r in rows if r[5]==50006 and contains(region,rect(r))]
+        scope_ok=(idx in raw and entry.get("status")=="read" and entry.get("source") in
+                  {"uia_current_name","uia_name_property"} and not conflicted(idx) and
+                  _text_valid(label) and values(text_reads.get(idx,{}))<={label})
+        visible=(type(boundary) is int and height*.60<=boundary<=height and
+                 0<=region[0]<region[2]<=width and 64<=region[1]<region[3]<=boundary)
+        unique=(sum(overlaps(region,rect(p)) for p in parents)==1 and
+                sum(e[0]==region for e in entries)==1 and
+                not any(r[0] in protected and overlaps(region,rect(r)) for r in rows) and
+                not any(r[5] in {50004,50006,50026} and overlaps(region,rect(r)) and
+                        not contains(region,rect(r)) for r in rows))
+        # PII-free diagnostics distinguish structural conflicts from missing
+        # scoped provider proof. Never log the Name, any raw values or sender.
+        child_summary=[]
+        for child in children:
+            evidence=edits.get(child[0],{});observed=values(evidence)
+            headers=[r for r in rows if r[5]==50020 and contains(region,rect(r)) and
+                     r[1]==child[1] and r[2]+r[4]<=child[2]]
+            child_summary.append({"rect":rect(child),"proof":evidence.get("proof") in _READONLY_EDIT_PROOFS,
+                                  "value":_text_valid(evidence.get("value")),"text":_text_valid(evidence.get("text")),
+                                  "values":len(observed),"conflict":conflicted(child[0]),"headers":len(headers),
+                                  "matches_parent":observed=={body},
+                                  "matches_suffix":len(observed)==1 and body.endswith(", "+next(iter(observed)))})
+        times=[r for r in rows if r[5]==50020 and r[0]!=idx and contains(region,rect(r)) and
+               stamp is not None and names.get(r[0],{}).get("name")==label[stamp.start()+2:]]
+        summary.append({"rect":region,"direction":direction,"parent_scope":scope_ok,"visible":visible,
+                        "unique":unique,"groups":len(groups),"images":len(images),"times":len(times),"children":child_summary})
+        if (scope_ok and visible and unique and children and
+                any(8<=r[3]<=width*.75 and r[4]>=8 for r in children)):
+            candidates[region]=(label,entry.get("source"))
+    if summary:
+        print("KAKAO_VISIBLE_BUBBLES display_unresolved_structure",{"boundary":boundary,"rows":summary},flush=True)
+    return candidates
+
+
+def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False):
     """One exact native parent-row observation, without OCR or scrolling.
 
     This is a visible viewport receipt only. It cannot, by itself, prove
@@ -974,9 +1087,11 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
     else:
         entries,composite_count=_resolve_parent_rows(snapshot,metadata,allow_composites=False)
     entries=[entry for entry in entries if entry[0] not in media_regions]
-    if not media and not composite_count and (not entries or not any(e[4]=="read" for e in entries)):
+    display_conflict=read_only_composites and any(e[4]=="provider_conflict" for e in entries)
+    raw_candidates=_raw_display_candidates(snapshot,entries) if display_conflict else {}
+    if not media and not composite_count and not raw_candidates and (not entries or not any(e[4]=="read" for e in entries)):
         return None
-    items=[]
+    items=[];regions=[]
     conflict=False
     for region,direction,text,source,status,_ in entries:
         if direction is None:
@@ -985,8 +1100,9 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
                 continue
         items.append({"direction":direction,"source":source,"status":status,"text":text,
                       "ocr_score":None,"ocr_profile":None,**metadata.get(region,{})})
+        regions.append(region)
     limited=len(items)>MAX_ROWS
-    items=items[-MAX_ROWS:]
+    items=items[-MAX_ROWS:];regions=regions[-MAX_ROWS:]
     read_count=sum(i["status"]=="read" for i in items)
     # There may be clipped messages elsewhere on the viewport; the receipt
     # never asserts every conversation message has been read.
@@ -1008,7 +1124,42 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
         result["media_count"]=len(media)
     if read_only_composites:
         result["unclassified_count"]=sum(i["direction"] is None for i in items)
-    return result
+    return _ParentObservation(result,regions,raw_candidates,_parent_native_binding(snapshot) if read_only_composites else None,snapshot.get("frame_stable"))
+
+
+def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False):
+    """Strict action callers sample once. Explicit display may re-read once."""
+    first=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,read_only_composites=read_only_composites)
+    if first is None:
+        return None
+    if (not read_only_composites or first.binding is None or
+            not any(i["status"]=="provider_conflict" for i in first.result["items"]) or
+            deadline-time.monotonic()<4):
+        return first.result
+    # A repaint does not invalidate an independent native Name/Value, but a
+    # conflicting projection deserves a fresh measurement of exactly the
+    # same active room. No resize, scroll, key or pixel/text guess here.
+    authorize();hybrid._guard_room(focus,authorize)
+    time.sleep(.25)
+    second=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,read_only_composites=True)
+    if second is None:
+        authorize();hybrid._guard_room(focus,authorize)
+        return first.result
+    if second.binding!=first.binding:
+        raise BubbleReadError("visible_bubbles_window_changed")
+    # Do not merge text from old rows. Only expose a literal, still unresolved
+    # Name when the current scoped parent repeats exactly; it remains partial,
+    # has no reconstructed body/time/sender and is never a send receipt.
+    raw_count=0
+    for item,region in zip(second.result["items"],second.regions):
+        raw=second.raw_names.get(region)
+        if item["status"]=="provider_conflict" and raw is not None and first.raw_names.get(region)==raw:
+            item["raw_parent_name"]=raw[0]
+            raw_count+=1
+    print("KAKAO_VISIBLE_BUBBLES display_retry",{"first_frame_stable":first.frame_stable,
+          "fresh_frame_stable":second.frame_stable,"fresh_read":sum(i["status"]=="read" for i in second.result["items"]),
+          "raw_repeat":raw_count},flush=True)
+    return second.result
 
 
 def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False,parent_rows=False):
