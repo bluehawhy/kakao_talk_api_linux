@@ -6723,11 +6723,24 @@ static bool send_button_point(const Client &c,IUIAutomationElement *button,const
     return (send_button_hit(c,r,button) && send_surface(c,r,false) && c.guard()) || reject(98);
 }
 
+// One-tap callers opt into a separate exact-body protocol. Legacy callers
+// retain the old mode and arity; a missing new helper cannot dispatch.
+static bool exact_send_button_mode(const wchar_t *mode) {
+    return !wcscmp(mode,L"invoke_room_send_button_exact") ||
+           !wcscmp(mode,L"legacy_room_send_button_exact") ||
+           !wcscmp(mode,L"click_uia_room_send_button_exact");
+}
+
 static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
+    const bool exact=exact_send_button_mode(mode);
+    DirectTextPipe expected;
+    if(exact && (!c.expected_xid || !expected.read(512,true))) return 104;
     const bool probe=!wcscmp(mode,L"probe_room_send_button");
     const bool visual=!wcscmp(mode,L"click_room_send_button");
-    const bool legacy_request=!wcscmp(mode,L"legacy_room_send_button");
-    const bool point_request=!wcscmp(mode,L"click_uia_room_send_button");
+    const bool legacy_request=!wcscmp(mode,L"legacy_room_send_button") ||
+        !wcscmp(mode,L"legacy_room_send_button_exact");
+    const bool point_request=!wcscmp(mode,L"click_uia_room_send_button") ||
+        !wcscmp(mode,L"click_uia_room_send_button_exact");
     RECT editor{},quoted{};
     if(!decode_send_rects(encoded,editor,quoted,!probe) || editor.left<c.bounds.left ||
        editor.top<c.bounds.top+(c.bounds.bottom-c.bounds.top)*65/100 ||
@@ -6816,12 +6829,26 @@ static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *e
         std::printf("%s %ld,%ld,%ld,%ld\n",transport,observed.left,observed.top,observed.right,observed.bottom);
         return 0;
     }
+    // Re-read the actual focused Edit at the native event boundary. A
+    // Python preflight alone does not bind a body against manual input.
+    // DirectRoomEdit::value rejects conflicting provider/native values;
+    // only CRLF/LF equivalence is allowed, never Name or guessed text.
+    const auto exact_body=[&] {
+        if(!exact) return true;
+        if(!editor_ready()) return false;
+        auto actual=focused.value();
+        const bool matches=room_text_matches(actual.get(),expected.text);
+        if(actual) SecureZeroMemory(actual.get(),SysStringLen(actual.get())*sizeof(wchar_t));
+        return matches && editor_ready() && physical_modifiers_idle();
+    };
     if(invocation) {
+        if(!exact_body()) return 104;
         if(FAILED(invocation->Invoke())) return 84;
     } else if(legacy) {
         // Do not switch to a click if a semantic dispatch is attempted.
         auto fresh_legacy=send_legacy_action(button.get());
         if(!fresh_legacy) return 99;
+        if(!exact_body()) return 104;
         if(FAILED(fresh_legacy->DoDefaultAction())) return 84;
     } else {
         // Actual keyboard ownership is required immediately before the
@@ -6830,8 +6857,17 @@ static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *e
         if(!editor_ready() || !send_button_point(c,button.get(),observed,list.get())) return 98;
         POINT center{observed.left+(observed.right-observed.left)/2,
                      observed.top+(observed.bottom-observed.top)/2};
+        bool before_down=true;
         int rc=click_room_native_point(c,center,[&] {
-            return send_button_point(c,button.get(),observed,list.get());
+            if(!send_button_point(c,button.get(),observed,list.get())) return false;
+            // The first callback precedes any down event; the second
+            // protects the corresponding up even if down changed focus.
+            // Never require the body to persist after a possible event.
+            if(before_down) {
+                if(!exact_body()) return false;
+                before_down=false;
+            }
+            return true;
         });
         if(rc) return rc==76?98:84;
     }
@@ -8002,7 +8038,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"probe_room_composer_focus_facts")) return probe_room_composer_focus_facts(c,expected_text);
     if(!wcscmp(mode,L"probe_room_send_button") || !wcscmp(mode,L"invoke_room_send_button") ||
        !wcscmp(mode,L"legacy_room_send_button") || !wcscmp(mode,L"click_uia_room_send_button") ||
-       !wcscmp(mode,L"click_room_send_button")) return room_send_button(c,mode,expected_text);
+       !wcscmp(mode,L"click_room_send_button") || exact_send_button_mode(mode)) return room_send_button(c,mode,expected_text);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
         auto button=chat_zone(c,1);
@@ -8470,7 +8506,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"legacy_room_send_button") ||
-        !wcscmp(mode,L"click_uia_room_send_button") || !wcscmp(mode,L"click_room_send_button");
+        !wcscmp(mode,L"click_uia_room_send_button") || !wcscmp(mode,L"click_room_send_button") || exact_send_button_mode(mode);
     const bool accepts_extra=input_compare||diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
@@ -8503,7 +8539,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
+       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

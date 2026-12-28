@@ -40,6 +40,9 @@ class FakeBackend:
         self.calls=[]
         self.assets=[]
         self.screens=0
+        self.flow_state="queued"
+        self.flow_fail=False
+        self.send_active=False
     async def api(self,method,path,headers,body,limit=0):
         self.calls.append((method,path,dict(headers),body))
         assert headers[DEVICE_HEADER]=="Bearer "+DEVICE
@@ -53,7 +56,16 @@ class FakeBackend:
             value={"logged_out":True}
         else:
             assert headers["Authorization"]=="Bearer "+NATIVE
-            value={"state":"fixture"}
+            if path=="status":
+                value={"state":"fixture","server_send_active":self.send_active}
+            elif path=="send-flow" or path.startswith("send-flow/"):
+                if self.flow_fail:
+                    import httpx
+                    raise httpx.ConnectError("synthetic transport failure")
+                value={"state":self.flow_state,"stage":"queued","reason":None,
+                       "composer_empty_verified":False,"outgoing_verified":False,"delivery_verified":False}
+            else:
+                value={"state":"fixture"}
         return Reply(200,json.dumps(value).encode())
     async def asset(self,path):
         self.assets.append(path)
@@ -182,6 +194,36 @@ class HostTests(TestCase):
                     {**body,"confirm":""},{**body,"request_id":"x"},{**body,"extra":1}):
             self.assertEqual(self.client.post(P+"lifecycle",headers=self.auth,json=bad).status_code,422)
         self.assertEqual(len(self.backend.calls),before)
+
+    def test_deferred_send_flow_exact_route_and_screen_fence(self):
+        payload={"room_id":ROOM,"text":"합성\n본문","request_id":UUID}
+        self.assertEqual(self.client.post(P+"send-flow",headers=self.h,json=payload).status_code,401)
+        self.connect()
+        self.assertEqual(self.client.post(P+"send-flow",headers=self.auth,json=payload).status_code,200)
+        self.assertNotIn(NATIVE,self.client.get(P+"send-flow/"+UUID,headers=self.auth).text)
+        self.assertEqual(self.client.get(P+"send-flow/not-a-uuid",headers=self.auth).status_code,404)
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,409)
+        self.assertEqual(self.client.post(P+"rooms/refresh",headers=self.auth,json={}).status_code,409)
+        self.backend.flow_state="dispatched_unconfirmed"
+        self.assertEqual(self.client.get(P+"send-flow/"+UUID,headers=self.auth).status_code,200)
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,200)
+
+    def test_lost_flow_response_only_known_terminal_clears_screen_fence(self):
+        self.connect()
+        self.backend.flow_fail=True
+        payload={"room_id":ROOM,"text":"synthetic","request_id":UUID}
+        self.assertEqual(self.client.post(P+"send-flow",headers=self.auth,json=payload).status_code,502)
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,409)
+        self.backend.flow_fail=False
+        self.backend.flow_state="dispatch_unknown"
+        other="22222222-2222-4222-8222-222222222222"
+        self.assertEqual(self.client.get(P+"send-flow/"+other,headers=self.auth).status_code,200)
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,409)
+        self.assertEqual(self.client.get(P+"send-flow/"+UUID,headers=self.auth).status_code,200)
+        self.backend.send_active=True
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,409)
+        self.backend.send_active=False
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,200)
 
     def test_screen_independent_lease_blocks_chat_and_restarts_session(self):
         self.connect()

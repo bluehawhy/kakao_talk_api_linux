@@ -166,6 +166,7 @@ class Session:
     previews: set = field(default_factory=set)
     draft_pending: bool = False
     pending_request: str | None = None
+    server_flow_request: str | None = None
 
 
 class AppRooms:
@@ -204,7 +205,31 @@ class AppRooms:
         return active
 
     def note_draft_attempt(self,owner):
-        self._session(owner).draft_pending=True
+        session=self._session(owner)
+        session.draft_pending=True
+        session.server_flow_request=None
+
+    def begin_server_send(self,owner,request_id,focus):
+        """Caller holds the desktop transaction and verified room identity."""
+        session=self._session(owner)
+        if any(other.pending_request not in (None,request_id) for other in self.sessions.values()):
+            reject("app_recent_send_pending")
+        if any(other is not session and other.draft_pending and other.active is not None
+               and other.active[1]==focus for other in self.sessions.values()):
+            reject("app_recent_draft_pending")
+        self.note_draft_attempt(owner)
+        session.server_flow_request=request_id
+        self.note_send_state(owner,request_id,"dispatching")
+
+    def note_server_send_result(self,owner,request_id,state,*,cleared=False):
+        """A read-only receipt must not release an unrelated later draft."""
+        session=self._session(owner)
+        if session.server_flow_request!=request_id:
+            return
+        self.note_send_state(owner,request_id,state,attempt=False)
+        if state=="outgoing_bubble_verified" or state in {"blocked","already_present"} and cleared:
+            session.draft_pending=False
+            session.server_flow_request=None
 
     def note_send_state(self,owner,request_id,state,*,attempt=True):
         session=self._session(owner)
@@ -223,6 +248,8 @@ class AppRooms:
             return
         if session.pending_request not in (None,request_id):
             return
+        if attempt and session.server_flow_request not in (None,request_id):
+            session.server_flow_request=None
         if state in {"dispatching","dispatch_unknown","dispatched_unconfirmed","photo_review"}:
             session.pending_request=request_id
         elif state=="outgoing_bubble_verified":

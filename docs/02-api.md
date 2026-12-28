@@ -32,8 +32,10 @@
 | POST | /rooms | {action:"open" 또는 "favorite" 또는 "unfavorite",id}; 재연결만 {action:"rebind",id,favorite_id}. action에 따른 검증된 결과 |
 | POST | /favorites/migrate | 등록 웹 전용 {scope_id,items:[{id,name,kind}]} 최대 20개, 기존 로컬 자료 이전. 결과 state:migrated, imported, already_handled. 로컬 ID는 이전 수신 확인 전용 |
 | GET | /room?room_id=… | 해당 세션의 실제 활성 방에서 가시 말풍선 조회. messages, read_state, media_count 등 |
-| POST | /action | {action:"draft",room_id,text} 또는 {action:"send",room_id,text,request_id:UUID4}. 작성/전송 분리 |
-| GET | /send/{request_id} | 해당 등록 기기의 요청 원장 상태만 확인; 새 전송 없음 |
+| POST | /send-flow | **일반 웹/localhost 원클릭 텍스트 전송**: `{room_id,text,request_id:UUID4}`. 서버가 영속 ID 예약 후 순차 작성·검증·전송·빈 작성란+신규 발신 확인, HTTP202 접수/상태. |
+| GET | /send-flow/{request_id} | 같은 등록 기기의 flow 상태/가능한 읽기 전용 사후 확인. 동일 ID 재발송 없음. |
+| POST | /action | 기존 Qt/호환 단계별 `{action:"draft",room_id,text}` 또는 `{action:"send",room_id,text,request_id:UUID4}`. 작성/전송 분리 |
+| GET | /send/{request_id} | 기존 텍스트/사진의 해당 기기 요청 원장 상태 확인; 새 전송 없음 |
 | POST | /photo | 현재 방 검증 후 사진 전송; 원시 이미지 바이트와 X-Kakao-Room-Id, X-Kakao-Request-Id(UUID4), Content-Type 필요 |
 | GET/POST | /media | 파일 보관함 목록/원시 파일 업로드. 자동 채팅 첨부 아님 |
 | GET | /media/{id} | 공유 보관 파일 다운로드. preview는 X-Kakao-Room-Id로 최신 해당 방 조회 권한 추가 검증 |
@@ -58,7 +60,33 @@
 
 메시지 text는 줄바꿈 포함 최대 512 Unicode 문자/2048 UTF-8 바이트, CRLF를 LF로 정규화하며 나머지 원문을 유지합니다. 단일 줄은 기존 직접 입력, 줄바꿈은 선택한 정확한 쓰기 가능한 UIA/표준 멀티라인 Edit의 전용 안전 경로가 있는 경우만 입력합니다. 확인되지 않으면 실패하며 클립보드/Enter로 대체하여 전송하지 않습니다.
 
-draft는 기존 작성란의 빈 값·포커스 등 확인 뒤 정확한 원문 입력을 검증합니다. send는 확인된 초안의 동일 원문 및 방, 중복 발신, 전송 버튼의 소유권/상태/포커스 검증을 요구합니다. 같은 요청 ID는 재발송하지 않습니다. 결과 예: draft_verified(작성란 확인), blocked/not_dispatched/already_present(미발송 또는 중복 차단), dispatch_unknown/dispatched_unconfirmed(불확실, 조회만), outgoing_bubble_verified(새 발신 표시 확인). delivery_verified:false는 실제 수신/읽음 증거가 없음을 뜻합니다.
+기존 Qt/호환 API의 draft는 작성란의 빈 값·포커스 등 확인 뒤 정확한 원문 입력을 검증합니다. send는 확인된 초안의 동일 원문 및 방, 중복 발신, 전송 버튼의 소유권/상태/포커스 검증을 요구합니다. 같은 요청 ID는 재발송하지 않습니다. 결과 예: draft_verified(작성란 확인), blocked/not_dispatched/already_present(미발송 또는 중복 차단), dispatch_unknown/dispatched_unconfirmed(불확실, 조회만), outgoing_bubble_verified(새 발신 표시 확인). delivery_verified:false는 실제 수신/읽음 증거가 없음을 뜻합니다.
+
+### 일반 웹의 서버 원클릭 전송
+
+`POST /v1/desktop-app/send-flow`는 등록 기기 및 유효 일반 앱 세션에서 사용합니다. `room_id`는 해당 세션의 정확한 활성 방 ticket(20~80 URL-safe), `text`는 위 RoomMessageText 규칙, `request_id`는 사용자 명시 전송 클릭당 새 UUID4. 요청 형식(가상 값, 실제 전송 실행 예제가 아님):
+
+```json
+{"room_id":"<현재 검증된 방 ID>","text":"합성 확인 줄 1\n합성 확인 줄 2","request_id":"123e4567-e89b-42d3-a456-426614174009"}
+```
+
+- 서버는 기존 영속 전송 ID namespace의 요청과 새 flow 상태를 한 트랜잭션에 예약한 뒤 작업을 접수합니다. 동일 ID로 같은 payload가 들어오면 상태만 반환하며, 기존 단계별/사진 요청과 같거나 payload 다름이면 새 동작하지 않습니다. 작업은 한 worker·desktop transaction과 반복 유효 권한·방 소유권 검증으로 수행합니다.
+- 접수 `HTTP202`, 내용은 `state,stage,reason,composer_empty_verified,outgoing_verified,delivery_verified:false`. 진행 상태는 `queued/running/verifying`, 단계는 `queued/input/verify_draft/prepare_send/dispatch/verify_result/complete` 및 실행 중단 확인 대기 `interrupted`. GET `/v1/desktop-app/send-flow/{request_id}`가 같은 상태를 읽고 유효 동일 방의 사후 읽기 검증을 제한적으로 수행할 수 있습니다. `404`·timeout·불명확 응답은 미발송 증거가 아니며 재전송하지 않습니다.
+- 서버가 기존 native 작성란의 빈 값을 확인하고 정확한 본문을 입력·Value/Text 재검증합니다. 정확한 활성 방/소유권·기존 초안·직전 발신 원문·중복 미확인 요청을 검사합니다. 검증한 메시지 본문은 native 전송 helper의 별도 UTF-8 표준입력으로 전달하여 같은 Edit의 원문을 실제 Invoke/Legacy/point down 직전에 다시 확인합니다. 원문·토큰은 로그나 영속 원장에 기록하지 않습니다.
+- 버튼 선택 단계에서 실제 native 전송 실행 전에 실패했다는 명확한 증거가 있고 같은 방·초안·최신 발신 앵커가 변하지 않은 경우만 제한된 새 계획을 허용합니다. 실행 호출 뒤에는 timeout/불확실/작성란 미초기화만으로 클릭하지 않습니다. 버튼을 호출한 전송의 자동 반복은 없습니다. 성공은 동일 작성란의 실제 빈 값과 이전 발신 대비 새 마지막 발신 원문 정확 일치를 함께 확인했을 때만 기록합니다. 이전 메시지만 일치하거나 두 결과 중 하나만 확인되면 전송 완료로 판단하지 않습니다.
+- 일반 웹은 전송 UUID 및 flow 식별을 저장(원문 저장 없음)한 뒤 한 번만 POST하고 제한된 같은 ID의 GET으로 진행 표시를 확인합니다. `outgoing_bubble_verified`이며 두 boolean이 모두 true일 때만 작성 중인 문구 제거·대화 읽기를 허용합니다. 미확정·응답 실패·404는 전송 버튼 잠금 및 기존 표시를 보존하고 **전송 결과 확인**으로 동일 ID 조회만 합니다. 같은 세션 및 실제 방에 대한 읽기 전용 확인 없이 새 ID로 밀어 넣지 않습니다. 세션 변경/브라우저 종료/서버 재시작으로 이전 native 증거를 잃으면 미확정으로 남을 수 있습니다.
+- 알려진 진행 작업 및 화면/개발자 권한·설치/실행 작업과 충돌하면 안전하게 차단합니다. 로컬 companion도 작업 진행 중 별도 화면 열기를 막으며, 검증된 터미널 상태나 적절한 수동 확인 뒤 필요한 경우 기존 안전 경계에서 처리합니다. 인증된 일반 등록 브라우저/Qt 헤더와 동일한 권한 검증을 사용하되 기존 Qt는 단계별 API를 사용합니다.
+
+| 종료/조회 결과 | 의미와 다음 동작 |
+| --- | --- |
+| `outgoing_bubble_verified` + `composer_empty_verified:true` + `outgoing_verified:true` | 같은 실제 방의 새 마지막 발신 원문 + 같은 작성란 빈 값. 상대 기기 수신/읽음 아님. |
+| `blocked / already_present` | 서버 단계 차단/중복. 독립적인 작성란 empty proof가 true인 경우만 기존 문구를 유지한 채 사용자가 새 요청을 결정할 수 있음. false/미확인이면 native 작성란을 임의 지우거나 자동 재요청하지 않음. |
+| `dispatched_unconfirmed / dispatch_unknown` | 실제 발송 여부/결과 불확실, 동일 ID 조회·수동 확인만. 작성란 빈 값만 또는 말풍선 일부만 true여도 재전송 금지. |
+| `queued / running / verifying` | 진행/확인 중, 더 누르지 않음. |
+
+중단된 작업은 새로 실행하지 않으며 기존 OS desktop transaction 잠금과 원장으로 더 이상 수행할 수 없음을 확인한 후 상태를 정리합니다. 다른 작업 때문에 명시적으로 `server_send_busy`(409)가 반환되면 새 요청 접수 전 차단이지만 일반적인 404/통신 실패를 미실행 근거로 사용하지 않습니다. `GET /status`의 `server_send_active`는 진행 작업 검증이며 로그인 상태와 별개입니다.
+
+[서버 원클릭 전송 상세](22-server-send-flow.md)와 [공용 전송 UIA 안전 흐름](18-unified-hybrid-send.md)에 따라 이 경로 추가로 기존 `/action` / `/send/{request_id}` 단계별 API, 사진 첨부 및 보관함 계약이 삭제되지는 않습니다.
 
 ### 사진 및 보관함
 

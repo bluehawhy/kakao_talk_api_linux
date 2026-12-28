@@ -100,6 +100,27 @@ class RoomSendButtonTests(TestCase):
         self.hybrid.desktop.press.assert_not_called()
         self.hybrid.desktop.click.assert_not_called()
 
+    def test_server_flow_exact_body_is_stdin_only_and_no_legacy_fallback(self):
+        self.focus.window=123
+        text="합성\n본문\n"
+        for transport,mode in (("uia","invoke_room_send_button_exact"),
+                               ("uia_legacy","legacy_room_send_button_exact"),
+                               ("uia_point","click_uia_room_send_button_exact")):
+            with self.subTest(mode=mode),patch.object(b,"_run",side_effect=[
+                (transport+" 1238,798,1285,827").encode(),b"send_attempted"]) as run:
+                plan=self.button.plan(self.focus,self.data,self.row,self.auth,uia_only=True)
+                self.button.dispatch(self.focus,self.data,self.row,plan,self.auth,expected_text=text)
+                self.assertEqual(run.call_count,2)
+                self.assertEqual(run.call_args.args[2],mode)
+                self.assertNotIn(text,run.call_args.args)
+                self.assertEqual(run.call_args.kwargs["input_bytes"],text.encode())
+                self.assertTrue(run.call_args.kwargs["capture_with_input"])
+            with patch.object(b,"_run",side_effect=b.DesktopCommandError("unknown",kind="exit",returncode=84)) as run:
+                with self.assertRaises(NamedChatError):
+                    self.button.dispatch(self.focus,self.data,self.row,plan,self.auth,expected_text=text)
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[2],mode)
+
     def test_exact_point_and_legacy_failures_never_trigger_second_action(self):
         for transport,command in (("uia_legacy","legacy_room_send_button"),("uia_point","click_uia_room_send_button")):
             with self.subTest(transport=transport),patch.object(self.button,"_call",side_effect=[

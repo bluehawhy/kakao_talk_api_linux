@@ -433,7 +433,7 @@ class CurrentChat:
             print("KAKAO_PENDING_RECOVERY fenced current_draft",draft_state,flush=True)
             return {"state":"pending_recovered","draft_state":draft_state,"delivery_verified":False}
 
-    def _prepare_send(self,request_id,authorize,viewer,ticket_binding,*,app_binding=None):
+    def _prepare_send(self,request_id,authorize,viewer,ticket_binding,*,app_binding=None,server_reserved=False):
         """All checks before the ledger dispatch reservation; never Invoke."""
         h=self.hybrid
         ledger=self.service.ledger
@@ -528,7 +528,8 @@ class CurrentChat:
             same,verified,edit=(self._parent_duplicate_with_fit(focus,verified,edit,observed,authorize)
                 if before is None else self._parent_duplicate_with_fit(focus,verified,edit,observed,authorize,anchor=before))
             if same:
-                ledger.begin(request_id,fingerprint)
+                if not server_reserved:
+                    ledger.begin(request_id,fingerprint)
                 ledger.change(request_id,"prepared","blocked")
                 self._recovery_viewers.pop(_viewer_digest(viewer),None)
                 return {"state":"already_present","delivery_verified":False}

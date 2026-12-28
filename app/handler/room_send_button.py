@@ -129,9 +129,13 @@ class RoomSendButton:
         return frame
 
     @staticmethod
-    def _call(focus,mode,*rects):
+    def _call(focus,mode,*rects,expected_text=None):
+        # One-tap mode supplies the canonical expected body through stdin
+        # only. Existing legacy helper modes retain their original ABI.
+        options={} if expected_text is None else {
+            "input_bytes":expected_text.encode("utf-8"),"capture_with_input":True}
         return _run("wine","/opt/kakao/kakao-accessibility.exe",mode,
-                    focus.title,";".join(_encoded(r) for r in rects),timeout=8,expected_xid=focus.window).strip()
+                    focus.title,";".join(_encoded(r) for r in rects),timeout=8,expected_xid=focus.window,**options).strip()
 
     def plan(self,focus,data,row,authorize,*,uia_only=False):
         editor=_rect_at(data,row)
@@ -175,7 +179,7 @@ class RoomSendButton:
         l,t,r,b=box
         return SendPlan("visual",editor,(x+l,y+t,x+r,y+b),geometry,second.crop(box))
 
-    def dispatch(self,focus,data,row,plan,authorize):
+    def dispatch(self,focus,data,row,plan,authorize,*,expected_text=None):
         if plan.geometry!=tuple(data["native_geometry"]) or plan.editor!=_rect_at(data,row):
             _reject("bounds")
         self.hybrid._guard_composer_geometry(focus,data,authorize)
@@ -197,9 +201,15 @@ class RoomSendButton:
             mode=_UIA_MODES[plan.mode]
         else:
             _reject("mode")
+        if expected_text is not None:
+            from app.handler.chat_actions import validate_text
+            if plan.mode not in _UIA_MODES or validate_text(expected_text)!=expected_text:
+                _reject("mode")
+            mode+="_exact"
         print("KAKAO_CURRENT_SEND button_attempt",plan.mode,flush=True)
         try:
-            receipt=self._call(focus,mode,plan.editor,plan.button)
+            receipt=(self._call(focus,mode,plan.editor,plan.button) if expected_text is None else
+                     self._call(focus,mode,plan.editor,plan.button,expected_text=expected_text))
         except DesktopCommandError as exc:
             _reject(_failure(exc))
         except (DesktopError,OSError):
