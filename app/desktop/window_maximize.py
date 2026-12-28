@@ -573,6 +573,95 @@ def fit_review_window(approve, expected, rect, *, native_rect=None):
         return after.client_origin + after.client_size
 
 
+def fit_large_room(approve,expected,rect):
+    """One guarded large, normal client inside the real work area.
+
+    A maximized Wine window can have a footer Edit a few pixels beyond
+    the X11 client. Restoring to a remembered small window loses history.
+    Restore, then fit the same verified normal window close to the available
+    area with measured frame extents and an explicit edge margin. Never
+    clip pixels, reuse a control rectangle, or maximize/restore again.
+    """
+    def guard():
+        approve()
+        if foreground_kakao()!=expected:
+            raise NamedChatError("maximize_target_changed")
+    def measure():
+        guard()
+        result=_safe_geometry(expected.xid)
+        guard()
+        if result is None or result.client_origin is None:
+            raise NamedChatError("composer_fit_unconfirmed")
+        return result
+    def normal_state():
+        guard()
+        forbidden={"_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ",
+                   "_NET_WM_STATE_FULLSCREEN","_NET_WM_STATE_HIDDEN","_NET_WM_STATE_SHADED"}
+        atoms=_window_atoms(expected.xid)
+        guard()
+        zoomed=_native_zoomed(expected)
+        guard()
+        return not atoms&forbidden and zoomed is not True
+    def fit_visible(g):
+        x,y,w,h=g.area
+        l,t,r,b=g.outer
+        return g.client_visible() and x<=l<r<=x+w and y<=t<b<=y+h
+    with desktop_transaction(timeout=5):
+        baseline=measure()
+        if baseline.client_origin+baseline.client_size!=tuple(rect):
+            raise NamedChatError("window_geometry_changed")
+        if _physically_full(baseline) or _native_zoomed(expected) is True:
+            restored=display_mode(approve,"restore",expected=expected,expected_geometry=baseline)
+            normal=measure()
+            if (restored.get("state")!="changed" or restored.get("mode")!="normal" or
+                    restored.get("geometry",{}).get("after")!=list(normal.client_size)):
+                raise NamedChatError("composer_fit_unconfirmed")
+        else:
+            normal=baseline
+        try:
+            if normal.area!=baseline.area or not fit_visible(normal) or not normal_state():
+                raise NamedChatError("composer_fit_unconfirmed")
+            x,y,w,h=normal.area
+            cx,cy=normal.client_origin
+            cw,ch=normal.client_size
+            l,t,r,b=normal.outer
+            extents=(cx-l,cy-t,r-cx-cw,b-cy-ch)
+            if any(not 0<=n<=150 for n in extents):
+                raise NamedChatError("composer_fit_unconfirmed")
+            # Leave room for the actual WM frame, plus 8 px on each
+            # edge. For a 1280x800 desktop this is a near-full normal
+            # window, not the old 2/3-width restore.
+            margin=8
+            width=w-extents[0]-extents[2]-2*margin
+            height=h-extents[1]-extents[3]-2*margin
+            if width<max(120,w*85//100) or height<max(220,h*85//100):
+                raise NamedChatError("composer_fit_unconfirmed")
+            if cw>=width-12 and ch>=height-12:
+                return normal.client_origin+normal.client_size
+            if not normal_state() or measure()!=normal:
+                raise NamedChatError("window_geometry_changed")
+            guard()
+            _run("wmctrl","-i","-r",hex(expected.xid),"-e",
+                 f"0,{x+margin},{y+margin},{width},{height}",timeout=2)
+            previous=None
+            for _ in range(8):
+                measured=measure()
+                mw,mh=measured.client_size
+                valid=(measured.area==baseline.area and fit_visible(measured) and
+                       not _physically_full(measured) and mw>=width-12 and mh>=height-12 and
+                       (mw>=cw+16 or mh>=ch+16) and normal_state())
+                if valid and previous==measured:
+                    guard()
+                    print("KAKAO_COMPOSER_FIT verified","before",baseline.client_size,
+                          "after",measured.client_size,"area",measured.area[2:],flush=True)
+                    return measured.client_origin+measured.client_size
+                previous=measured if valid else None
+                time.sleep(.1)
+        except (DesktopError,OSError):
+            raise NamedChatError("composer_fit_unconfirmed") from None
+        raise NamedChatError("composer_fit_unconfirmed")
+
+
 def alternate_verified_mode(approve, expected):
     """Change the exact foreground window once; never guess or toggle twice.
 

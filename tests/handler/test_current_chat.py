@@ -110,6 +110,23 @@ class CurrentChatTests(TestCase):
         self.current.send_button.dispatch.assert_not_called()
         self.service.ledger.begin.assert_not_called()
 
+    def test_no_outgoing_retries_fresh_draft_and_same_strict_duplicate_in_large_room(self):
+        small={"bounds":(213,100,853,600),"native_geometry":(213,100,853,600)}
+        large={"bounds":(11,38,1258,751),"native_geometry":(11,38,1258,751)}
+        edit=[41,14,651,1244,64,50004,1,1,0,0,48|1024|16384]
+        failures=[NamedChatError("send_history_text_unverified"),False]
+        with patch.object(self.current,"_parent_duplicate",side_effect=failures) as compare, \
+             patch.object(window_maximize,"fit_large_room",return_value=large["native_geometry"]) as fit:
+            self.h.verify_accessibility.return_value=(large,edit,None)
+            result=self.current._parent_duplicate_with_fit(self.focus,small,self.row,"synthetic",self.auth)
+        self.assertEqual(result,(False,large,edit))
+        self.assertEqual(compare.call_args_list[0].args[1],small)
+        self.assertEqual(compare.call_args_list[1].args[1],large)
+        fit.assert_called_once()
+        self.assertEqual(self.h.verify_accessibility.call_count,2)
+        self.h.paste_accessibility.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+
     def test_send_without_prior_web_draft_does_not_paste_or_replay(self):
         # 목적/방법: 네이티브 초안을 단독 전송하고 같은 요청 ID면 키를 다시 누르지 않는다.
         self.assertEqual(self.current.send("id", self.auth)["state"], "dispatched_unconfirmed")

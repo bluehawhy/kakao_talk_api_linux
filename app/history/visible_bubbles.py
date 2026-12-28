@@ -544,7 +544,7 @@ _LINK_PARENT_SUFFIX=re.compile(r" ([A-Za-z0-9.-]+) 링크\Z")
 _LINK_URL=re.compile(r"https?://[^\s<>\"']+",re.IGNORECASE)
 
 
-def _link_preview_metadata(body,preview_title,domain,parent_body):
+def _link_preview_metadata(body,preview_title,domain,parent_body,preview_description=None):
     """Corroborate the independently read body/card without reconstructing text."""
     if not (_text_valid(parent_body) and len(domain)<=253 and _LINK_DOMAIN.fullmatch(domain)
             and parent_body.startswith(body+" ")):
@@ -580,9 +580,25 @@ def _link_preview_metadata(body,preview_title,domain,parent_body):
             return None
     elif not exact:
         return None
-    # Only return the separate Edit's actual (possibly truncated) title.
-    # Do not infer the full title, description, or rewritten URL from Name.
-    return {"title":preview_title,"domain":domain,"title_truncated":truncated}
+    result={"title":preview_title,"domain":domain,"title_truncated":truncated}
+    if preview_description is not None:
+        # Three card Edits: title, description, domain. Require the complete
+        # title as an exact boundary before comparing the independent
+        # description. Never split a guessed truncated title or join Edits.
+        if truncated or not description.startswith(preview_title+" "):
+            return None
+        suffix_text=description[len(preview_title)+1:]
+        marker="..." if preview_description.endswith("...") else "…" if preview_description.endswith("…") else ""
+        shortened=suffix_text!=preview_description and bool(marker)
+        if shortened:
+            prefix=preview_description[:-len(marker)]
+            if len(prefix)<3 or not suffix_text.startswith(prefix) or len(suffix_text)<=len(prefix):
+                return None
+        elif suffix_text!=preview_description:
+            return None
+        result.update(description=preview_description,description_truncated=shortened)
+    # Return only actual independent Edit values, not the aggregated label.
+    return result
 
 
 def read_current_visible_bubbles(snapshot,metadata):
@@ -599,8 +615,7 @@ def read_current_visible_bubbles(snapshot,metadata):
 def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
     """Share verified incoming headers, never display-only bodies, with the send guard."""
     entries=_parent_entries(snapshot,metadata=metadata)
-    if not allow_composites and not any(
-            e[1]=="incoming" and e[4]=="provider_conflict" for e in entries):
+    if not allow_composites and not any(e[4]=="provider_conflict" for e in entries):
         return entries,0
     bounds=snapshot.get("bounds")
     if not bounds or len(bounds)!=4:
@@ -639,29 +654,34 @@ def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
         return next(iter(observed))
 
     def split_link_preview(key,body,stamp,children,groups,parent_values,label):
-        # One real text bubble above one card, with two non-overlapping
-        # read-only card Edits (title and displayed domain). All four
-        # regions must share a side; no guessed concatenation of children.
-        if len(groups)!=1 or len(children)!=3:
+        # One real text bubble above one card, with two or three
+        # non-overlapping read-only card Edits (title, optional description,
+        # displayed domain). All regions must share a side.
+        if len(groups)!=1 or len(children) not in (3,4):
             return None
         group=groups[0]
         region=rect(group)
         inside=[c for c in children if contains(region,rect(c))]
         outside=[c for c in children if not overlaps(region,rect(c))]
-        if len(inside)!=2 or len(outside)!=1:
+        if len(inside) not in (2,3) or len(outside)!=1:
             return None
         edit=outside[0]
-        title_row,domain_row=sorted(inside,key=lambda c:c[2])
+        inside=sorted(inside,key=lambda c:c[2])
+        title_row,domain_row=inside[0],inside[-1]
         direction=direction_of(edit)
         if (direction is None or direction_of(group)!=direction or
                 any(direction_of(c)!=direction or not 8<=c[3]<=width*.75 or c[4]<8 for c in children) or
                 not 8<=group[3]<=width*.75 or group[4]<8 or
-                rect(edit)[3]>region[1] or rect(title_row)[3]>rect(domain_row)[1] or
+                rect(edit)[3]>region[1] or
+                any(rect(a)[3]>rect(b)[1] for a,b in zip(inside,inside[1:])) or
                 any(r[5] in {50004,50006,50026} and overlaps(key,rect(r)) and
                     not contains(key,rect(r)) for r in rows)):
             return None
         text,title,domain=map(readonly_value,(edit,title_row,domain_row))
         if any(value is None for value in (text,title,domain)):
+            return None
+        description=readonly_value(inside[1]) if len(inside)==3 else None
+        if len(inside)==3 and description is None:
             return None
         # The exact parent label is additional evidence, never a substitute
         # for the independent body. For incoming rows require a real sender
@@ -673,7 +693,7 @@ def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
             if not sender or not prefix.startswith(sender+", "):
                 return None
             prefix=prefix[len(sender)+2:]
-        preview=_link_preview_metadata(text,title,domain,prefix)
+        preview=_link_preview_metadata(text,title,domain,prefix,description)
         if preview is None or not parent_values<={label,body}:
             return None
         # One independent timestamp, beside the lower card edge, on the
@@ -765,7 +785,7 @@ def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
             continue
         children=[r for r in rows if r[5]==50004 and r[0]!=i and contains(key,rect(r))]
         simple=len(children)==1 and p[4]<=height*.55
-        if not allow_composites and not simple:
+        if not allow_composites and not simple and (not old or old[4]!="provider_conflict"):
             continue
         if simple and (not old or old[1]!="incoming" or old[4]!="provider_conflict"
                        or old[5]!=rect(children[0])):
@@ -806,17 +826,23 @@ def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
             metadata[key]={"timestamp":stamp}
             senders_by_bottom[key[3],edit[1],stamp]=sender
             continue
-        # Only display callers reach the multi-Edit and tall-row projections.
+        # Strict duplicate callers may now resolve an independently proven
+        # INCOMING link row below the latest outgoing. Never promote a
+        # multi-Edit outgoing row into strict send evidence.
         if safe_region:
             split=split_link_preview(key,body,stamp,children,groups,parent_values,label)
-            if split is not None:
+            if split is not None and (allow_composites or split[0]=="incoming"):
                 direction,text,body_rect,preview,sender=split
                 table[key]=(key,direction,text,source,"read",body_rect)
-                metadata[key]={"timestamp":stamp,"link_preview":preview}
+                metadata[key]={"timestamp":stamp}
+                if allow_composites:
+                    metadata[key]["link_preview"]=preview
                 if sender is not None:
                     senders_by_bottom[key[3],body_rect[0],stamp]=sender
                 added+=1
                 continue
+        if not allow_composites:
+            continue
         # A provider unread suffix can be kept literally unless an independent
         # badge/time or child observation proves precisely that suffix.
         unread=None

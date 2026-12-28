@@ -37,7 +37,7 @@ def _viewer_digest(viewer):
 # native exception strings or authorization tokens.
 _DRAFT_SEND_REASONS=frozenset({
     "attempt_unresolved","expired","viewer_changed","empty","snapshot","value_unavailable",
-    "edit_missing","edit_ambiguous","focus","read","invalid_text","mismatch","exact","target_changed",
+    "edit_missing","edit_ambiguous","edit_edge_clipped","focus","read","invalid_text","mismatch","exact","target_changed",
 })
 
 
@@ -303,6 +303,42 @@ class CurrentChat:
         print("KAKAO_CURRENT_SEND parent_duplicate","same_visible" if equal else "different_visible",flush=True)
         return equal
 
+    def _parent_duplicate_with_fit(self,focus,data,edit,text,authorize):
+        """A small viewport may omit the last outgoing; enlarge once and
+        prove the exact existing draft again, then repeat the same guard."""
+        try:
+            return self._parent_duplicate(focus,data,text,authorize),data,edit
+        except NamedChatError as first:
+            if first.code!="send_history_text_unverified":
+                raise
+            geo=tuple(data["native_geometry"])
+            if geo[2]<120 or geo[3]<220:
+                raise
+            h=self.hybrid
+            h._guard_composer_geometry(focus,data,authorize)
+            expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
+            changed=window_maximize.fit_large_room(authorize,expected,geo)
+            if tuple(changed)==geo:
+                raise first
+            # All old geometry and control identities are invalid after
+            # resize. Never reuse the old plan, or enter the message again.
+            try:
+                fresh,new_edit,_=h.verify_accessibility(focus,text,authorize=authorize,max_attempts=1)
+                if tuple(fresh["native_geometry"])!=tuple(changed):
+                    _reject_send_draft("target_changed")
+                h._focus_native_composer(focus,fresh,new_edit,authorize)
+                if read_focused_draft(focus,rect=composer_rect(fresh,new_edit))!=text:
+                    _reject_send_draft("mismatch")
+                final,final_edit,_=h.verify_accessibility(focus,text,authorize=authorize,max_attempts=1)
+                if not h._same_native_composer(fresh,new_edit,final,final_edit):
+                    _reject_send_draft("target_changed")
+            except (DesktopError,NamedChatError,OSError,ValueError) as exc:
+                if isinstance(exc,NamedChatError) and exc.code.startswith("current_draft_unverified_"):
+                    raise
+                _reject_send_draft("exact")
+            print("KAKAO_CURRENT_SEND draft_exact after_viewport_fit",flush=True)
+            return self._parent_duplicate(focus,final,text,authorize),final,final_edit
+
     def recover_pending(self,request_id,name,text,authorize,*,viewer,confirmed_before_dispatch):
         """Fence an old, explicitly reviewed pre-dispatch ID; never send or type."""
         chat_actions.validate_room_name(name)
@@ -409,7 +445,7 @@ class CurrentChat:
         except NamedChatError as exc:
             if exc.code=="hybrid_composer_unverified":
                 reason=getattr(exc,"reason",None)
-                _reject_send_draft(reason if reason in {"value_unavailable","edit_missing","edit_ambiguous"} else "snapshot")
+                _reject_send_draft(reason if reason in {"value_unavailable","edit_missing","edit_ambiguous","edit_edge_clipped"} else "snapshot")
             # Keep specific target/ownership/geometry refusals intact.
             print("KAKAO_CURRENT_SEND draft_blocked snapshot_guard",flush=True)
             raise
@@ -458,7 +494,8 @@ class CurrentChat:
                        focus.title==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")))
         if parent_guard:
             fingerprint=self.service._fingerprint("\0parent-row-current:"+focus.title,observed)
-            if self._parent_duplicate(focus,verified,observed,authorize):
+            same,verified,edit=self._parent_duplicate_with_fit(focus,verified,edit,observed,authorize)
+            if same:
                 ledger.begin(request_id,fingerprint)
                 ledger.change(request_id,"prepared","blocked")
                 self._recovery_viewers.pop(_viewer_digest(viewer),None)

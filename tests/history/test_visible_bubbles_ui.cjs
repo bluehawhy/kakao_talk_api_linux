@@ -107,6 +107,18 @@ test("link preview is separate escaped metadata and does not append to original 
  assert.match(f.el("status").textContent,/3개 중 2개/);
 });
 
+test("verified card description remains separate escaped text and does not alter body",async()=>{
+ const body="합성 원문\nhttps://example.com/fixture\n";
+ const desc="<script>synthetic</script>...";
+ const f=harness(path=>path.endsWith("current-room")?room:{room_name:room.room_name,items:[
+  {direction:"incoming",source:"uia",status:"read",text:body,link_preview:{
+    title:"합성 제목",domain:"example.com",title_truncated:false,description:desc,description_truncated:true}}]});
+ f.session("fixture");await f.el("read").fire("click");
+ const children=f.el("items").children[0].children;
+ assert.equal(children[1].textContent,body);
+ assert.equal(children[2].textContent,"링크 미리보기: 합성 제목\n설명: "+desc+"\n도메인: example.com");
+});
+
 test("unclassified parent is counted but no text, sender or clipping is invented",async()=>{
  const f=harness(path=>path.endsWith("current-room")?room:{
   room_name:room.room_name,items:[{direction:null,source:null,status:"provider_conflict",text:null}],

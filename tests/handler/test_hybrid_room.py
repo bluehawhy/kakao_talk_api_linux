@@ -535,6 +535,35 @@ class HybridRoomTests(unittest.TestCase):
         room.desktop.screenshot_png.assert_not_called()
         room.desktop.press.assert_not_called()
 
+    def test_edge_clipped_footer_fits_large_normal_and_reenumerates_exact_row(self):
+        focus=Focus(42,42,"synthetic",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        maximum=(0,0,1280,800); fit=(11,38,1258,751)
+        raw={"bounds":[0,0,1288,834],"rows":[[45,14,719,1274,64,50004,1,1,0,0,48|1024]]}
+        fresh={"bounds":list(fit),"rows":[[41,14,651,1244,64,50004,1,1,0,0,48|1024]]}
+        active=[maximum]
+        room.desktop.window_geometry.side_effect=lambda _ : {"width":active[0][2],"height":active[0][3]}
+        def fitted(*args):
+            self.assertEqual(args[-1],maximum)
+            active[0]=fit
+            return fit
+        with patch.object(room,"_guard_room"),patch.object(h,"_geometry",side_effect=lambda _:active[0]), \
+             patch.object(h,"_run",return_value=b"fixture"),patch.object(h,"parse",side_effect=[raw,fresh]), \
+             patch.object(h.window_maximize,"fit_large_room",side_effect=fitted) as resize, \
+             patch.object(h.window_maximize,"display_mode") as legacy:
+            data,edit,_=room._snapshot_native_composer(focus,Mock(),require="known")
+        self.assertEqual(data["native_geometry"],fit)
+        self.assertEqual(edit[0],41)
+        resize.assert_called_once();legacy.assert_not_called()
+        with patch.object(room,"_guard_room"),patch.object(h,"_geometry",return_value=maximum), \
+             patch.object(h,"_run",return_value=b"fixture"),patch.object(h,"parse",return_value=raw), \
+             patch.object(h.window_maximize,"fit_large_room") as resize:
+            with self.assertRaises(h.ComposerProofError) as error:
+                room._snapshot_native_composer(focus,Mock(),require="known",max_attempts=1)
+            self.assertEqual(error.exception.reason,"edit_edge_clipped")
+        resize.assert_not_called()
+        room.desktop.press.assert_not_called()
+
     def test_native_known_composer_distinguishes_positive_empty_and_missing_value(self):
         from contextlib import redirect_stdout
         from io import StringIO

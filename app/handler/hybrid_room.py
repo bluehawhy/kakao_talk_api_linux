@@ -16,7 +16,7 @@ import os
 
 from PIL import Image, ImageChops, ImageOps
 
-from app.uia import accessibility_navigation as nav
+from app.uia import accessibility_navigation as nav, snapshot_geometry
 from app.desktop import window_maximize
 from app.uia import tab_retry
 from app.uia.accessibility_overlay import inspect, parse, _crop, same_frame, align_snapshot
@@ -43,6 +43,37 @@ class ComposerProofError(NamedChatError):
     def __init__(self,reason):
         super().__init__("hybrid_composer_unverified")
         self.reason=reason
+
+
+def _footer_edits(data):
+    rect=data["bounds"]
+    return [r for r in data["rows"] if r[5]==50004 and r[7]
+            and (r[2]>=rect[3]*.65 or (r[10]&262144 and r[2]>=rect[3]*.60-1
+                                       and r[2]+r[4]/2>=rect[3]*.72-1))
+            and r[3]>=rect[2]/3]
+
+
+def _edge_clipped_footer(raw,projected):
+    """Only diagnose a unique native footer lost at an aligned viewport edge.
+
+    The raw rectangle never becomes actionable. Fresh full containment is
+    required after the one same-window fit operation.
+    """
+    if not raw or "bounds" not in raw or "bounds" not in projected:
+        return False
+    candidates=_footer_edits(raw)
+    if len(candidates)!=1 or _footer_edits(projected):
+        return False
+    x,y=raw["bounds"][:2]
+    _,rx,ry,w,h,*_=candidates[0]
+    native=[x+rx,y+ry,w,h]
+    visible=snapshot_geometry.intersection(native,projected["bounds"])
+    if visible is None or visible==native:
+        return False
+    vx,vy,vw,vh=visible
+    return (0<=vx-native[0]<=16 and 0<=vy-native[1]<=16 and
+            0<=native[0]+w-vx-vw<=16 and 0<=native[1]+h-vy-vh<=16 and
+            vw*100>=w*95 and vh*100>=h*75)
 
 
 def _norm(value):
@@ -2573,6 +2604,7 @@ class HybridRoom:
         observation="snapshot_unavailable"
         target=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
         args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
+        fitted=False
         for attempt in range(max_attempts):
             observation="snapshot_unavailable"
             self._guard_room(focus,authorize)
@@ -2582,9 +2614,11 @@ class HybridRoom:
             remaining=deadline-time.monotonic()
             if remaining<.5:
                 break
+            raw=None
             try:
-                data=align_snapshot(parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,
-                    timeout=min(4,remaining),expected_xid=focus.window),room=True),geo)
+                raw=parse(_run("wine","/opt/kakao/kakao-accessibility.exe",*args,
+                    timeout=min(4,remaining),expected_xid=focus.window),room=True)
+                data=align_snapshot(raw,geo)
             except DesktopCommandError as exc:
                 # Timeout is uncertain rather than evidence that a different
                 # target is safe. Never resize/retry a concrete owner mismatch.
@@ -2598,10 +2632,9 @@ class HybridRoom:
                 observation="edit_missing"
                 rect=data["bounds"]
                 data["native_geometry"]=geo
-                candidates=[r for r in data["rows"] if r[5]==50004 and r[7]
-                    and (r[2]>=rect[3]*.65 or (r[10]&262144 and r[2]>=rect[3]*.60-1
-                                              and r[2]+r[4]/2>=rect[3]*.72-1))
-                    and r[3]>=rect[2]/3]
+                candidates=_footer_edits(data)
+                if not candidates and _edge_clipped_footer(raw,data):
+                    observation="edit_edge_clipped"
                 # Presence, wrong value or ambiguous ownership is not absence.
                 if len(candidates)>1:
                     raise ComposerProofError("edit_ambiguous")
@@ -2653,6 +2686,17 @@ class HybridRoom:
             print("KAKAO_NATIVE_COMPOSER",require,"missing",attempt+1,"state",observation,flush=True)
             if attempt+1>=max_attempts or deadline-time.monotonic()<4:
                 break
+            if observation=="edit_edge_clipped":
+                if fitted:
+                    break
+                fitted=True
+                changed=window_maximize.fit_large_room(authorize,target,tuple(geo))
+                if tuple(changed)==tuple(geo):
+                    break
+                # Discard all raw/aligned Edit coordinates and read a new
+                # fully contained provider row in the larger normal window.
+                self._guard_room(focus,authorize)
+                continue
             receipt=window_maximize.display_mode(authorize,expected=target)
             action={"normal":"maximize","maximized":"restore"}.get(receipt.get("mode"))
             if receipt.get("state")!="observed" or action is None or receipt.get("geometry",{}).get("after")!=list(geo[2:]):

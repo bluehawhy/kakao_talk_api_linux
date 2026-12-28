@@ -4004,7 +4004,9 @@
                   &&typeof preview.title_truncated==="boolean"){
                 const card=document.createElement("div");
                 card.style.whiteSpace="pre-wrap";card.style.overflowWrap="anywhere";
-                card.textContent="링크 미리보기: "+preview.title+"\n도메인: "+preview.domain;
+                const description=typeof preview.description==="string"&&preview.description.length>0&&preview.description.length<=2048&&
+                  typeof preview.description_truncated==="boolean"?"\n설명: "+preview.description:"";
+                card.textContent="링크 미리보기: "+preview.title+description+"\n도메인: "+preview.domain;
                 li.append(card);
               }
             }
@@ -4355,6 +4357,7 @@
             current_draft_unverified_snapshot:"현재 카카오톡 작성란을 확인하지 못했어요. 창과 입력칸을 확인해 주세요. 보내지 않았어요.",
             current_draft_unverified_edit_missing:"실제 카카오톡 작성란 요소를 찾지 못했어요. 보내지 않았어요.",
             current_draft_unverified_edit_ambiguous:"실제 카카오톡 작성란을 하나로 확인하지 못했어요. 보내지 않았어요.",
+            current_draft_unverified_edit_edge_clipped:"실제 작성란 일부가 현재 화면 밖에 있어요. 화면 크기를 확인해 주세요. 보내지 않았어요.",
             current_draft_unverified_value_unavailable:"UIA에서 실제 작성란의 값을 확인하지 못했어요. 보내지 않았어요.",
             current_draft_unverified_attempt_unresolved:"이전 입력 또는 전송 결과가 확인되지 않았어요. 실제 작성란을 확인하세요. 다시 보내지 않았어요.",
             current_draft_unverified_expired:"이전 입력 검증 시간이 지났어요. 실제 작성란을 확인하세요. 보내지 않았어요.",
@@ -4388,6 +4391,7 @@
             search_result_conflict:"검색 결과의 이름 정보가 서로 달라 채팅방을 열지 않았어요.",
             hybrid_frame_changed:"작업 직전에 화면이 바뀌었어요. 팝업이나 알림이 사라진 뒤 다시 눌러 주세요.",
             hybrid_window_geometry_changed:"작업 중 창 크기가 바뀌었어요. 창이 고정된 뒤 다시 눌러 주세요.",
+            composer_fit_unconfirmed:"같은 카카오톡 방을 화면 안의 큰 정상 크기로 맞추지 못했어요. 작성란과 최근 보낸 말을 확인해 주세요. 보내지 않았어요.",
             hybrid_composer_not_empty:"현재 입력칸에 이미 메시지가 있어요. 덮어쓰지 않았어요.",
             room_not_found:"입력한 이름과 일치하는 채팅방을 찾지 못했어요.",
             room_ambiguous:"같은 이름의 후보가 여러 개라 열지 않았어요.",
@@ -4488,6 +4492,7 @@
         current_draft_unverified_snapshot:"실제 카카오톡 작성란을 확인하지 못했어요. 보내지 않았어요.",
         current_draft_unverified_edit_missing:"실제 작성란 요소를 찾지 못했어요. 보내지 않았어요.",
         current_draft_unverified_edit_ambiguous:"실제 작성란을 하나로 확인하지 못했어요. 보내지 않았어요.",
+        current_draft_unverified_edit_edge_clipped:"실제 작성란 일부가 현재 화면 밖에 있어요. 보내지 않았어요.",
         current_draft_unverified_value_unavailable:"UIA에서 실제 작성란 값을 확인하지 못했어요. 보내지 않았어요.",
         current_draft_unverified_attempt_unresolved:"이전 입력 또는 전송 결과가 확인되지 않았어요. 다시 보내지 않았어요.",
         current_draft_unverified_expired:"이전 입력 검증 시간이 지났어요. 보내지 않았어요.",
@@ -4499,6 +4504,7 @@
         current_draft_unverified_exact:"실제 작성란 원문을 UIA에서 재확인하지 못했어요. 보내지 않았어요.",
         current_draft_unverified_target_changed:"검증 중 작성란 위치나 대상이 바뀌었어요. 보내지 않았어요.",
         current_send_button_unverified:"실제 전송 버튼 또는 작성란 포커스를 확인하지 못했어요. 보내지 않았어요.",
+        composer_fit_unconfirmed:"같은 채팅방의 큰 화면 크기를 확인하지 못했어요. 보내지 않았어요.",
         strict_direct_previous_send_unknown:"이전 전송 결과가 불확실해서 반복 전송을 막았어요.",
         hybrid_composer_unverified:"현재 방의 메시지 입력칸을 확인하지 못했어요. 보내지 않았어요.",
         send_history_changed:"대화 기록이 바뀌어 이 작업을 중단했어요.",
