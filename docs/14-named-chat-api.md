@@ -1,31 +1,25 @@
-# 특정 이름의 기존 대화창 열기·검수·전송
+# 이름 기반 내부 대화창 API (레거시 호환 참고)
 
-이 API는 Kakao 공식 채팅방 API가 아니라 관리 중인 PC 앱을 조작하는 **컨테이너 내부 전용** 기능입니다. `127.0.0.1:8100`의 데스크톱 컨테이너와 기존 관리용 Bearer 인증이 필요합니다. 공개 게이트웨이에서는 `/internal/`이 차단됩니다. 웹 뷰어, 웹 로그인 세션, MCP는 호출에 사용하지 않습니다.
+기준: 2026-12-29, main `7a38dd9`. 일반 웹/Qt 사용자는 [등록 앱의 방 선택 및 API](02-api.md)를 이용합니다. 여기서는 기존 `app.handler.named_chat.NamedChat`와 서버 내부 검수용 allowlist/원장을 설명합니다. 등록 브라우저 또는 Qt에서 불러야 하는 API가 아니며 공개 Gateway에서는 `/internal/`을 404로 차단합니다.
 
-## 순서
+## 경계 및 흐름
 
-1. 관리자가 동의받고 검증한 대상 방의 정확한 창 제목만 `KAKAO_ALLOWED_CHAT_NAMES` JSON 배열에 넣습니다. 기본값은 빈 목록입니다.
-2. 이미 한 번 생성된 카카오톡 대화창에서 `POST /internal/v1/chat/open`으로 `{"name":"정확한 제목"}`을 요청하면, 같은 제목의 카카오톡 창이 하나일 때에만 앞으로 엽니다. 닫힌 방은 [등록된 검색 결과 경로](15-closed-chat-search.md)가 있을 때만 다시 열 수 있습니다. 이름은 카카오의 안정적인 방 식별자가 아닙니다.
-3. 운영자가 해당 대화방과 빈 작성란에 놓인 커서를 확인한 뒤, 같은 데스크톱 컨테이너에서 그 창을 1회 지정합니다. 코드 유효 시간은 3분입니다.
+- Desktop 컨테이너의 정확한 루프백 요청과 관리 Bearer 인증이 필요합니다. `KAKAO_ALLOWED_CHAT_NAMES`는 운영자가 별도로 지정한 정확한 제목의 JSON 배열이며 기본 빈 목록입니다.
+- `POST /internal/v1/chat/open`은 같은 제목의 실제 유일한 창만 열거나, 해당 방이 닫힌 경우 기존에 등록된 [내부 검색 경로](15-closed-chat-search.md)를 사용합니다. 동명 창이나 불명확한 대상은 차단합니다.
+- 운영자의 로컬 지정 도구 `app.handler.named_chat`에서 정확한 기존 창을 별도로 검증·지정합니다. 지정 자체가 내부 방 ID 증명은 아닙니다.
+- `POST /internal/v1/chat/prepare`: `request_id` UUIDv4, `name`, `text`, `arm`. 실제 빈 작성란을 한 번 입력한 뒤 정확히 되읽은 경우에만 `draft_verified` 및 90초 ticket을 반환합니다. 현재 공용 입력기는 LF 줄바꿈 정규화를 포함하나 해당 내부 경로의 실기 다중 줄 전송은 이번 검수 대상이 아닙니다.
+- `POST /internal/v1/chat/send`: 동일 ID·방·본문·ticket 및 실제 작성란/포커스를 재검증하고 레거시 시험 전송 키를 최대 한 번 실행합니다. 일반 앱 UIA 버튼 경로와 구분합니다.
+- `GET /internal/v1/chat/requests/{request_id}`: 상태만 조회. 저장한 ID의 재호출은 새 전송을 만들지 않습니다. 불확실한 응답에서 새 UUID를 만들어 다시 보내지 않습니다.
 
-   ```sh
-   python -m app.handler.named_chat --name "$ROOM_TITLE" --window-id "$WINDOW_ID" --confirm-bound-chat
-   ```
-
-4. `POST /internal/v1/chat/prepare`: `request_id`(UUID v4), `name`, `text`, `arm`을 보냅니다. 한 줄만 지원합니다. 방·포커스·프로세스가 바뀌지 않았고 같은 한글 초안을 작성란에서 되읽었을 때에만 `draft_verified`와 90초짜리 `ticket`을 줍니다.
-5. `POST /internal/v1/chat/send`: 같은 `request_id`·`name`·`text`와 `ticket`을 보냅니다. 승인한 초안과 현재 앱의 작성란을 다시 비교하고, 창이 여전히 하나이며 포커스·프로세스가 같은지 확인한 뒤 Enter를 1회 시도합니다.
-6. 타임아웃 때는 `GET /internal/v1/chat/requests/{request_id}`로 조회하세요. 내용을 보내기 전에 요청 ID를 디스크에 먼저 기록합니다. 동일 ID의 재호출과 서버 재시작이 두 번째 전송을 만들지 않습니다. 임의로 새 요청 ID를 만들어 재시도하지 마세요.
-
-| 상태 | 의미 / 다음 행동 |
+| 상태 | 의미 및 다음 행동 |
 | --- | --- |
-| `room_not_found` / `room_ambiguous` | 보이는 창이 없거나 동명 후보가 있습니다. 동명 후보이면 검색으로 우회하지 않습니다. |
-| `closed_room_not_enrolled` / `search_results_changed` | 닫힌 방에 유효한 등록이 없거나 검색 결과 화면이 달라졌습니다. 선택하거나 전송하지 않습니다. |
-| `chat_not_allowed` / `allowlist_invalid` | 대상 미등록 또는 설정 형식 오류. 허용 목록을 확인합니다. |
-| `draft_blocked_or_unconfirmed` / `desktop_blocked` | 창·작성란·한글 붙여넣기 확인에 실패. 초안이 일부 들어갔을 수 있으니 먼저 화면을 확인합니다. |
-| `request_id_payload_conflict` | 사용했던 ID로 다른 방 또는 다른 문구를 요청함. 조작하지 않습니다. |
-| `blocked` / `preparation_lost` | 전송하지 않았거나 재시작 후 초안 승인을 복구할 수 없음. 초안을 직접 확인합니다. |
-| `dispatch_unknown` | 키 전달 전후 응답이 끊겼을 수 있음. 다른 기기에서 실제 수신 확인 전에는 재시도하지 않습니다. |
-| `dispatched_unconfirmed` | 전송 키는 1회 전달했습니다. 카카오 서버나 기기의 수신을 증명하지는 않습니다. |
-| `request_store_unavailable` | 중복 방지 기록을 안전하게 사용할 수 없으므로 전송하지 않습니다. |
+| `room_not_found` / `room_ambiguous` | 실제 유일 창 미확인. 동명 창이면 다른 검색으로 우회하지 않음 |
+| `closed_room_not_enrolled` / `search_results_changed` | 닫힌 방의 검증된 등록 또는 화면 증거가 없음 |
+| `chat_not_allowed` / `allowlist_invalid` | 내부 허용 목록/설정 실패 |
+| `draft_blocked_or_unconfirmed` / `desktop_blocked` | 작성란 확인/입력 단계 실패. 일부 키가 실행됐을 수 있으므로 먼저 실제 상태 확인 |
+| `request_id_already_used` / `request_id_payload_conflict` | 동일 요청 재사용/다른 payload 사용 금지 |
+| `blocked` / `preparation_lost` | 전송 차단 또는 승인 복구 불가. 새 입력보다 실제 작성란과 기존 요청부터 확인 |
+| `dispatch_unknown` / `dispatched_unconfirmed` | 전송 여부 또는 표시 미확인. 기존 요청 상태와 카카오톡 실제 상태 확인, 재실행 금지 |
+| `request_store_unavailable` | 중복 방지 기록 사용 불가로 전송 금지 |
 
-본문·방 제목·승인 코드는 DB에 저장하지 않습니다. 해시와 상태만 남깁니다. 검수하는 동안 다른 사용자가 같은 가상 데스크톱에서 방·클립보드·작성란을 조작하지 않아야 합니다. 카카오톡의 별도 수신 확인 기능과 같은 의미의 API 상태는 제공하지 않습니다.
+내부 전용 원장은 `/data/wine/.kakao-named-send-v1.sqlite3`에 요청 ID·해시·상태를 기록합니다. 원문·승인 코드는 저장하지 않습니다. 새 일반 앱 원장과 인증·방 ticket은 [현재 API/저장 설계](03-database.md), [공용 전송](18-unified-hybrid-send.md)을 참조하세요. 과거 내부 경로가 남아 있다는 사실이 최신 일반 웹과 동일한 기능/보안 검수를 마쳤다는 뜻은 아닙니다.

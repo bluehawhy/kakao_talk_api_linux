@@ -2,6 +2,8 @@
 
 Qt 6 (최소 6.5, CI 6.8.3), C++17, CMake 3.21 이상이 필요합니다. 서버에서 카카오톡을 실행하는 기존 Ubuntu/Wine API를 사용하며, 클라이언트는 카카오톡 설치 파일 자체를 포함하지 않습니다.
 
+> 2026-12-29 KST main 소스는 `7a38dd93edfe0bee4b65a388d73037e4de9ac5a8`입니다. 공개 기본 ZIP은 아래 소스보다 오래된 `1d70f5f` 기반입니다. 새 기능이 기존 ZIP에도 적용된 것으로 간주하지 마세요. [Caddy 없는 localhost](local-without-caddy.md)는 현재 직접 HTTP Qt 연결을 지원하지 않으며 앱은 HTTPS를 요구합니다.
+
 ## Windows x64
 
 Visual Studio 2022(C++ 데스크톱 개발 워크로드), Qt 6.8.3 MSVC 2022 64-bit SDK, CMake를 설치합니다.
@@ -18,7 +20,7 @@ Copy-Item build/desktop/Release/KakaoDesktop.exe dist/KakaoDesktop/
 & "$qt/bin/windeployqt.exe" --release --compiler-runtime --no-translations dist/KakaoDesktop/KakaoDesktop.exe
 ```
 
-GitHub Actions의 **Qt desktop (Windows x64)** 워크플로는 일반 push/PR에서 기존 `KakaoDesktop-win-x64` Artifact를 유지합니다.
+GitHub Actions의 **Qt desktop (Windows x64)** 워크플로는 해당 desktop-app·빌드 계약·workflow 경로에 변경이 있는 push/PR에서 기존 `KakaoDesktop-win-x64` Artifact를 유지합니다.
 
 ### 지정 이름으로 새로운 Windows 빌드
 
@@ -57,7 +59,11 @@ Windows ZIP은 실행 시 해당 PC의 Qt 런타임을 별도로 설치하지 �
 
 ## 인증 및 검수 유의 사항
 
-- 등록 코드는 서버 운영자가 터미널에서 발급하고 앱에서 한 번만 교환합니다. 정확한 발급 명령은 서버 운영 문서를 참고합니다. 앱은 HTTPS 주소를 고정하고 기기 권한으로 짧은 세션을 발급받습니다. 별도 화면 연결 비밀번호 입력은 요구하지 않습니다.
+- 등록 코드는 서버 운영자가 터미널에서 발급하고 앱에서 한 번만 교환합니다. 정확한 발급 명령은 서버 운영 문서를 참고합니다. 앱은 기본 HTTPS API 주소를 제시하며, 등록 전 다른 유효 HTTPS 서버 주소를 지정할 수 있습니다. 장기 등록 토큰을 정확한 서버 URL에 결합하고 리다이렉트를 거부합니다. 기기 권한으로 짧은 세션을 발급받습니다. 별도 화면 연결 비밀번호 입력은 요구하지 않습니다.
 - Windows에서는 OS의 DPAPI (현재 사용자 범위, 서버 URL에 바인딩)를 이용해 등록 토큰만 암호화 저장합니다. Linux에서는 평문 저장 대신 메모리에만 등록 토큰을 유지합니다. 카카오톡 계정 및 비밀번호를 앱에서 입력받지 않습니다. 세션 토큰은 저장하지 않습니다. 카카오톡 로그인은 서버 가상 화면에 연결한 뒤 사용자가 직접 진행합니다.
 - 소스 회귀 테스트는 실제 QWidget 동작 및 모의 API로 기기 등록 → 세션 → 최근 최대 5개 (확인된 수만) → 제목만 표시한 즐겨찾기 → 최근/즐겨찾기 행 클릭으로 정확한 방 자동 선택 (일반 화면에 수동 방 열기·검색 버튼 없음), 동일 행 반복 클릭 방지, 저장된 즐겨찾기 해제·명시 재연결 → 읽기 → 초안 확인 → 단 한 번의 전송 요청 → 결과 미확인 시 잠금, 방 변경 시 전송 차단을 검증합니다. 설치가 필요한 상태에서는 명시적인 설치/실행 요청으로 Wine 설치·Kakao 설치·실행을 각각 최대 한 번 요청하고 상태만 확인하는 모의 검수, 계정 입력·자동 로그인 API 제외 및 수동 로그인 상태 확인 검수와 실제 API 클라이언트의 HTTPS/허용 엔드포인트/토큰 요구 조건 및 로컬 기기 저장도 테스트합니다.
-- 현재 Linux(Qt 6.8.3/GCC 14.2)에서 C++ 빌드, CTest 1/1, QtTest 10/10, 실제 프로그램 offscreen 시작 확인까지 완료했습니다. Windows CI에서 MSVC 빌드와 DPAPI 검수, EXE 및 DLL 패키징 성공 여부를 별도 확인해야 합니다. 운영 서버 기기 등록/로그인/전송 및 물리 Windows 조작은 이번 소스 검수에서 수행하지 않았습니다.
+- 여러 줄 입력: 512 유니코드 스칼라, CRLF→LF만 정규화, 허용되지 않은 제어 문자·공백만인 메시지는 금지. 한글·조합 이모지·빈 줄·끝 공백/줄바꿈을 보존합니다. Enter는 줄바꿈이고 정확한 본문 검증 뒤 별도 버튼으로 전송합니다.
+- 사진 미리보기·파일 보관함·사진 업로드/첨부는 현재 Qt 소스에 연결하지 않았습니다. 웹/Qt 차이는 [일반 앱](desktop-app.md)을 참고합니다.
+- [최근 5개 복귀 소스 검수](test-runs/test_2026-12-28_2ac95e4.md): Linux(Qt 6.8.3/GCC 14.2)에서 C++ 빌드, CTest 1/1, QtTest 13/13(12→5, 3→3, 독립 목록 스크롤, 이전 즐겨찾기 21개 유지 포함) 통과. 별도 실제 Windows CI [1d70f5f 보고서](test-runs/test_2026-12-28_1d70f5f_windows.md)는 기본 및 합성 한글 파일명 MSVC/CTest/ZIP 검증 성공을 기록합니다. 이는 최신 main의 Windows 패키지 빌드나 운영 실기기 검수와 다릅니다.
+- 2026-12-29 KST 공개 기본 ZIP 상태 실제 조회 결과: `1d70f5fb84e814902b294a2139a69f8df8e75449`, 21,152,890 bytes, SHA256 `cd5441cafbd614b083bc0ff44de4ca8e0843d67adcd4b29238a03411101a3937`. 기존 CI 보고서와 일치합니다. 문서 갱신에서는 바이너리 재다운로드/재해시·등록·실제 Windows 실행은 하지 않았습니다. 최신 기능을 Windows에서 쓰려면 해당 버전의 새 CI ZIP을 검증해 운영 기본 패키지를 별도 교체해야 합니다. [다운로드 운영 절차](windows-web-build.md).
+- 물리 Windows 실행·운영 서버 인증·계정 로그인·사진/문자 송수신 및 최신 main Windows CI 검수는 이번 문서 갱신에서 수행하지 않았습니다.
