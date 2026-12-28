@@ -18,12 +18,33 @@ _WINDOW_MODES = {
 }
 _PREKEY = {"precondition_unverified", "predispatch_changed", "not_authorized"}
 _POSTKEY = {"shortcut_sent", "window_action_sent", "predispatch_changed", "dispatch_unconfirmed"}
+_SEARCH_CAUSES = frozenset({
+    "invalid_context","invalid_spec","process_identity","member_tree","chat_scope",
+    "edit_role","edit_password","edit_visibility","edit_conflict","edit_missing",
+    "gui_focus","uia_focus_unavailable","uia_focus_conflict","search_button_unverified",
+    "focus_changed","identity_changed","input_busy","ack_missing","key_transport",
+    "invoke_transport","post_identity","timeout","unavailable","invalid_receipt",
+    "approval_deadline","transport_error","root_focus_verified","com_unavailable","root_unavailable",
+})
+
 
 
 @dataclass(frozen=True)
 class ControlReceipt:
     outcome: str
     attempted: bool
+    reason: str | None = None
+
+
+def _search_receipt(raw,attempted):
+    """Bounded fixed native protocol; never relay arbitrary stdout."""
+    allowed=({"shortcut_sent","search_button_invoked","predispatch_changed","dispatch_unconfirmed"}
+             if attempted else _PREKEY)
+    outcome,separator,reason=raw.partition(":")
+    if outcome in allowed and (not separator or reason in _SEARCH_CAUSES):
+        return ControlReceipt(outcome,attempted,reason if separator else None)
+    return ControlReceipt("dispatch_unconfirmed" if attempted else "precondition_unverified",
+                          attempted,raw if raw in {"timeout","unavailable","invalid_receipt"} else "invalid_receipt")
 
 
 def _dispatch(mode, title, spec, xid, approve, *, clock=time.monotonic_ns):
@@ -32,6 +53,7 @@ def _dispatch(mode, title, spec, xid, approve, *, clock=time.monotonic_ns):
     deadline=clock()+12_000_000_000
     child=None
     attempted=False
+    search=mode=="main_search_shortcut"
     try:
         child=subprocess.Popen(
             ["wine","/opt/kakao/kakao-accessibility.exe",mode,title,spec],
@@ -40,20 +62,25 @@ def _dispatch(mode, title, spec, xid, approve, *, clock=time.monotonic_ns):
         )
         ready=_line(child.stdout,deadline,clock)
         if ready!="ready":
+            if search:
+                return _search_receipt(ready,False)
             return ControlReceipt(ready if ready in _PREKEY else "precondition_unverified",False)
         if clock()>=deadline:
-            return ControlReceipt("precondition_unverified",False)
+            return ControlReceipt("precondition_unverified",False,"approval_deadline" if search else None)
         approve()
         if clock()>=deadline:
-            return ControlReceipt("precondition_unverified",False)
+            return ControlReceipt("precondition_unverified",False,"approval_deadline" if search else None)
         attempted=True
         if child.stdin.write(b"1")!=1:
-            return ControlReceipt("dispatch_unconfirmed",True)
+            return ControlReceipt("dispatch_unconfirmed",True,"transport_error" if search else None)
         child.stdin.close()
         result=_line(child.stdout,deadline,clock)
+        if search:
+            return _search_receipt(result,True)
         return ControlReceipt(result if result in _POSTKEY else "dispatch_unconfirmed",True)
     except OSError:
-        return ControlReceipt("dispatch_unconfirmed" if attempted else "precondition_unverified",attempted)
+        return ControlReceipt("dispatch_unconfirmed" if attempted else "precondition_unverified",attempted,
+                              "transport_error" if search else None)
     finally:
         if child is not None:
             try:

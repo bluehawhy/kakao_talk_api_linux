@@ -23,6 +23,47 @@ class FavoriteSearchTests(unittest.TestCase):
         self.active._named_search.return_value=(self.frame,self.edit,self.before)
         self.receipt=f.SearchReceipt(self.active.shell,self.active.identity,self.native,self.active.geometry,'Alpha',None,'Alpha',tuple(self.edit[1:6]))
 
+    def test_delayed_closed_search_reveal_uses_one_action_and_bounded_reads(self):
+        self.active._structural_search_edit.side_effect=[None,None,None,None,self.edit]
+        with patch.object(f,'_native',return_value=self.native),patch.object(f,'_write') as write,patch.object(f,'_result',return_value=(self.frame,self.row,self.entries,'Alpha, verified')),patch.object(f.time,'sleep'):
+            receipt=f.begin_search(self.active,None,'Alpha')
+        self.assertEqual(receipt.label,'Alpha, verified')
+        self.active._request_search_focus.assert_called_once_with()
+        write.assert_called_once()
+
+    def test_delayed_reveal_still_missing_or_nonempty_never_writes_or_replays(self):
+        for after in (None,[*self.edit[:10],1024]):
+            with self.subTest(after=after):
+                self.active._request_search_focus.reset_mock()
+                self.active.snapshot_names.reset_mock()
+                self.active._structural_search_edit.side_effect=[None,None,None,None,after]
+                with patch.object(f,'_write') as write,patch.object(f.time,'sleep'):
+                    with self.assertRaises(f.SearchBlocked):
+                        f.begin_search(self.active,None,'Alpha')
+                self.active._request_search_focus.assert_called_once_with()
+                self.assertEqual(self.active.snapshot_names.call_count,5)
+                write.assert_not_called()
+
+    def test_reveal_aborts_immediately_on_changed_root_view_or_nonempty(self):
+        for condition in ("root","view","nonempty"):
+            with self.subTest(condition=condition):
+                self.active.identity=(100,200)
+                self.active._request_search_focus.reset_mock(side_effect=True)
+                self.active.snapshot_names.reset_mock(side_effect=True)
+                self.active.snapshot_names.return_value=self.frame
+                self.active._structural_search_edit.side_effect=[None,None,[*self.edit[:10],1024]]
+                if condition=="root":
+                    self.active._request_search_focus.side_effect=lambda:setattr(self.active,"identity",(111,222))
+                elif condition=="view":
+                    self.active.snapshot_names.side_effect=[self.frame,self.frame,{**self.frame,"_native_view":"friends"}]
+                with patch.object(f,'_write') as write,patch.object(f.time,'sleep') as sleep:
+                    with self.assertRaises(f.SearchBlocked):
+                        f.begin_search(self.active,None,'Alpha')
+                self.active._request_search_focus.assert_called_once_with()
+                self.assertEqual(self.active.snapshot_names.call_count,2 if condition=="root" else 3)
+                write.assert_not_called()
+                sleep.assert_not_called()
+
     def test_nonempty_never_writes(self):
         self.edit[10]=1024
         with patch.object(f,'_write') as write,self.assertRaisesRegex(f.SearchBlocked,'empty_unverified'):
