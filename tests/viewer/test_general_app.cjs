@@ -16,7 +16,7 @@ const room="R".repeat(32),row="S".repeat(32),session="T".repeat(32),privilege="P
 const expiry=()=>Math.floor(Date.now()/1000)+300;
 const scope="a".repeat(64),favoriteKey="kakaoGeneralFavorites-v1:"+scope;
 function fixture(registered=false,reply={},stored={}){
-  const nodes={},calls=[],manual=[],get=id=>nodes[id]??=new Node();
+  const nodes={},calls=[],manual=[],events={},get=id=>nodes[id]??=new Node();
   const routes={
     "/device/check":()=>({registered,expires_at:expiry(),favorite_scope_id:registered?scope:undefined}),
     "/enroll":()=>({registered:true,expires_at:expiry(),favorite_scope_id:scope}),
@@ -35,11 +35,11 @@ function fixture(registered=false,reply={},stored={}){
     destroyViewerFrame:()=>manual.push(["frame-destroy"]),connectViewer:()=>manual.push(["frame-connect"]),
     location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",
     localStorage:{getItem:k=>stored[k]||null,setItem:(k,v)=>stored[k]=v,removeItem:k=>delete stored[k]},
-    document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(){}},
+    document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(n,f){events[n]=f;}},
     crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
     fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;
       calls.push({path,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
-  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual};
+  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual,events};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
@@ -84,11 +84,13 @@ test("local favorite migrates metadata once, follows explicit recent ticket and 
     return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:fresh,name:"테스트 방",label:"테스트 방, private preview",can_open:true},{id:other,name:"다른 방",can_open:true}],favorites:[{id:favorite,name:"테스트 방",kind:"group",label:"private server preview",can_open:true,favorite:true}]};
   }};
   let f=fixture(true,routes,stored);await flush();await f.el("connect").fire("click");
+  assert.equal(f.el("status").textContent,"최근 채팅 2개 · 즐겨찾기 1개");
   let li=f.el("favorites").children[0];
   assert.match(li.children[0].textContent,/재확인 필요/);
   assert.equal(li.children[0].disabled,true);
   assert.equal(li.children[2].textContent,"재연결");
   await li.children[2].fire("click");assert.equal(f.el("recent").children[0].children[1].textContent,"★");
+  assert.equal(f.el("status").textContent,"최근 채팅 2개 · 즐겨찾기 1개");
   await f.el("favorites").children[0].children[0].fire("click");
   assert.equal(f.calls.filter(c=>c.body?.action==="open").length,1);
   assert.deepEqual(JSON.parse(stored[favoriteKey]),{version:1,migrated:true,items:[{id:favorite,name:"테스트 방",kind:"group"}]});
@@ -97,6 +99,7 @@ test("local favorite migrates metadata once, follows explicit recent ticket and 
   f=fixture(true,routes,stored);await flush();await f.el("connect").fire("click");
   assert.equal(f.el("favorites").children[0].children[0].disabled,true);
   await f.el("favorites").children[0].children[1].fire("click");
+  assert.equal(f.el("status").textContent,"최근 채팅 2개 · 즐겨찾기 0개");
   await f.el("rooms-refresh").fire("click");assert.equal(f.el("favorites").children.length,0);
   assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[]);
   assert.equal(f.calls.filter(c=>["favorite","unfavorite","rebind"].includes(c.body?.action)).length,0);
@@ -125,6 +128,31 @@ test("local add saves only metadata, no server mutation, scope isolation and cor
   assert.equal(f.el("recent").children[0].children[0].disabled,false);
   assert.equal(stored[favoriteKey],"corrupt");
 });
+test("local favorite count immediately follows rendered add and remove without another request",async()=>{
+  const f=fixture(true);await flush();assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");
+  const before=f.calls.length;
+  await f.el("recent").children[0].children[1].fire("click");
+  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 1개");
+  await f.el("favorites").children[0].children[1].fire("click");
+  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");
+  assert.equal(f.calls.length,before);
+});
+test("same-scope storage event updates the rendered count only after local preference validation",async()=>{
+  const f=fixture(true);await flush();const before=f.calls.length;
+  f.stored[favoriteKey]=JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"테스트 방",kind:"unknown"}]});
+  f.events.storage({key:favoriteKey});
+  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 1개");
+  f.stored[favoriteKey]=JSON.stringify({version:1,migrated:true,items:[]});f.events.storage({key:favoriteKey});
+  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");assert.equal(f.calls.length,before);
+});
+test("successful local favorite edit preserves independent room open error and draft status",async()=>{
+  const f=fixture(true,{"/rooms":body=>body?null:{state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",can_open:true}],favorites:[]}});await flush();
+  await f.el("recent").children[0].children[0].fire("click");
+  const error=f.el("status").textContent;assert.match(error,/요청 결과를 확인하지 못했습니다/);
+  f.el("draft-status").textContent="기존 작성 상태 문구";
+  await f.el("recent").children[0].children[1].fire("click");
+  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("status").textContent,error);assert.equal(f.el("draft-status").textContent,"기존 작성 상태 문구");
+});
 test("missing scope disables local favorites but normal recent opens still work",async()=>{
   const stored={[favoriteKey]:JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"테스트 방",kind:"unknown"}]})};
   const f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry()}),"/session":()=>({session_token:session,expires_at:expiry()})},stored);
@@ -138,7 +166,9 @@ test("local favorite deletion remains available on an unverified recent list and
   const stored={},favorite="F".repeat(32);
   const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",rooms:[],favorites:[{id:favorite,name:"테스트 방",kind:"unknown"}]})},stored);
   await flush();await f.el("connect").fire("click");
+  const warning=f.el("status").textContent;assert.match(warning,/최근 채팅 목록을 확인하지 못했어요/);
   await f.el("favorites").children[0].children[1].fire("click");
+  assert.equal(f.el("status").textContent,warning);
   await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("favorites").children.length,0);assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[]);
   assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
