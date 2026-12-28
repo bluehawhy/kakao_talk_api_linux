@@ -4,7 +4,8 @@ from dataclasses import replace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from app.desktop import window_inventory as w
+from app.desktop import window_inventory as w, window_switch as s, native_control
+from app.handler import app_account
 from app.desktop.window_switch import Target, Native, WindowSwitchError
 from app.handler.internal_draft import Focus
 
@@ -27,17 +28,31 @@ class WindowInventoryTests(TestCase):
         self.enterContext(patch.object(w,"_client_ids",side_effect=lambda d:tuple(self.targets)))
         self.measure=self.enterContext(patch.object(w,"_candidate",side_effect=self.sample))
         self.enterContext(patch.object(w,"_stacking",side_effect=lambda:tuple(x for x in self.targets if x!=self.active)+(self.active,)))
-        self.run=self.enterContext(patch.object(w,"_run",side_effect=self.dispatch))
-        self.desktop.raise_active_window.side_effect=lambda xid,guard:(guard(),True)[1]
+        self.run=self.enterContext(patch.object(w,"_run",side_effect=AssertionError("no X11 write fallback")))
+        self.enterContext(patch.object(s,"_x11_foreground",side_effect=lambda:self.active))
+        self.enterContext(patch.object(s,"_native_probe",side_effect=lambda focus:self.sample(focus.window,self.active,0,self.desktop).native))
+        self.mapping=self.enterContext(patch.object(app_account,"_installed_main_mapping",return_value=True))
+        self.ack_actions=[]
+        self.native=self.enterContext(patch.object(native_control,"window_action",side_effect=self.dispatch))
+        self.addCleanup(self.run.assert_not_called)
+        self.addCleanup(self.desktop.raise_active_window.assert_not_called)
 
     def sample(self,xid,active,deadline,desktop):
         t=self.targets[xid]
         return w.Observed(t.focus,replace(t.native,foreground=xid==self.active),t.rect)
 
-    def dispatch(self,*args,**kwargs):
-        self.assertEqual(args[:3],("xdotool","windowactivate","--sync"))
-        self.active=int(args[3])
-        return b""
+    def dispatch(self,action,target,source,approve):
+        self.assertEqual(source,self.active)
+        self.assertEqual(target,self.sample(target.focus.window,self.active,0,self.desktop))
+        approve()
+        self.ack_actions.append((action,target.focus.window,target.native.hwnd,source))
+        if action=="activate":
+            self.active=target.focus.window
+        elif action=="raise":
+            self.assertEqual(self.active,target.focus.window)
+        else:
+            self.fail("unexpected native action")
+        return native_control.ControlReceipt("window_action_sent",True)
 
     def test_duplicate_title_exact_id_and_opaque_viewer_scoping(self):
         result=self.inventory.inventory(self.viewer,self.auth)
@@ -47,12 +62,13 @@ class WindowInventoryTests(TestCase):
         self.assertNotEqual(same[0]["id"],same[1]["id"])
         self.assertNotEqual(result["windows"][0]["id"],
             self.inventory.inventory("Bearer other",self.auth)["windows"][0]["id"])
-        self.run.assert_not_called()
+        self.native.assert_not_called()
         out=self.inventory.activate(same[1]["id"],self.viewer,self.auth,self.invalidate)
         self.assertEqual(out["active_window"]["x11_window"],3)
         self.assertEqual(out["active_window"]["hwnd"],33)
         self.assertEqual(out["active_window_id"],same[1]["id"])
-        self.assertEqual(self.run.call_count,1)
+        self.assertEqual(self.native.call_count,2)
+        self.assertEqual(self.ack_actions,[("activate",3,33,1),("raise",3,33,3)])
         self.invalidate.assert_called_once()
 
     def test_stale_and_foreign_ids_blocked(self):
@@ -62,17 +78,68 @@ class WindowInventoryTests(TestCase):
         self.targets[2]=replace(ROOM,native=replace(ROOM.native,hwnd=99))
         with self.assertRaisesRegex(WindowSwitchError,"window_inventory_stale"):
             self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
-        self.run.assert_not_called()
+        self.native.assert_not_called()
         self.invalidate.assert_not_called()
 
     def test_foreground_recheck_stops_and_never_replays(self):
         id=self.inventory.inventory(self.viewer,self.auth)["windows"][1]["id"]
-        self.run.side_effect=None
-        self.run.return_value=b""
-        with self.assertRaisesRegex(WindowSwitchError,"window_inventory_unconfirmed"):
+        def no_change(action,target,source,approve):
+            approve()
+            return native_control.ControlReceipt("window_action_sent",True)
+        self.native.side_effect=no_change
+        with self.assertRaisesRegex(WindowSwitchError,"window_inventory_unconfirmed") as exc:
             self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
-        self.run.assert_called_once()
-        self.desktop.raise_active_window.assert_not_called()
+        self.assertTrue(exc.exception.attempted)
+        self.native.assert_called_once()
+
+    def test_ambiguous_activation_receipt_no_raise_even_if_x11_focus_changed(self):
+        id=self.inventory.inventory(self.viewer,self.auth)["windows"][1]["id"]
+        def ambiguous(action,target,source,approve):
+            self.dispatch(action,target,source,approve)
+            return native_control.ControlReceipt("dispatch_unconfirmed",True)
+        self.native.side_effect=ambiguous
+        with self.assertRaisesRegex(WindowSwitchError,"window_inventory_unconfirmed") as exc:
+            self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
+        self.assertTrue(exc.exception.attempted);self.assertEqual(self.active,2)
+        self.native.assert_called_once();self.assertEqual(self.ack_actions,[("activate",2,22,1)])
+
+    def test_ready_recheck_replaced_same_title_native_hwnd_prevents_ack(self):
+        id=self.inventory.inventory(self.viewer,self.auth)["windows"][1]["id"]
+        def changed_before_ack(action,target,source,approve):
+            self.targets[2]=replace(ROOM,native=replace(ROOM.native,hwnd=99))
+            approve()
+            self.fail("must not ACK replaced window")
+        self.native.side_effect=changed_before_ack
+        with self.assertRaisesRegex(WindowSwitchError,"window_inventory_stale") as exc:
+            self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
+        self.assertFalse(exc.exception.attempted);self.native.assert_called_once()
+        self.assertEqual(self.ack_actions,[])
+
+    def test_unverified_installed_mapping_blocks_activation_before_helper(self):
+        id=self.inventory.inventory(self.viewer,self.auth)["windows"][1]["id"]
+        self.mapping.return_value=False
+        with self.assertRaisesRegex(WindowSwitchError,"window_inventory_stale"):
+            self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
+        self.native.assert_not_called()
+
+    def test_known_negative_stack_is_unconfirmed_without_replay(self):
+        id=self.inventory.inventory(self.viewer,self.auth)["windows"][1]["id"]
+        w._stacking.side_effect=None
+        w._stacking.return_value=(2,1,3) # selected exact room below other verified clients
+        with self.assertRaisesRegex(WindowSwitchError,"window_inventory_unconfirmed") as exc:
+            self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
+        self.assertTrue(exc.exception.attempted)
+        self.assertEqual(self.active,2)
+        self.assertEqual(self.ack_actions,[("activate",2,22,1),("raise",2,22,2)])
+        self.assertEqual(self.native.call_count,2)
+
+    def test_unknown_stack_reports_no_above_claim(self):
+        id=self.inventory.inventory(self.viewer,self.auth)["windows"][1]["id"]
+        w._stacking.side_effect=ValueError("unknown stacking")
+        result=self.inventory.activate(id,self.viewer,self.auth,self.invalidate)
+        self.assertEqual(result["state"],"activated")
+        self.assertIsNone(result["above_verified_windows"])
+        self.assertEqual(self.ack_actions,[("activate",2,22,1),("raise",2,22,2)])
 
     def test_nonmain_scope_requires_room_receipt(self):
         self.active=2

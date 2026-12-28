@@ -903,7 +903,7 @@ class LiveSearchTests(TestCase):
         import json
         from pathlib import Path
         from app.uia import accessibility_overlay as overlay
-        cpp=(Path(__file__).resolve().parents[2]/"docker"/"kakao-accessibility.cpp").read_text()
+        cpp=(Path(__file__).resolve().parents[2]/"native"/"kakao-accessibility.cpp").read_text()
         self.assertIn("result_title_mode||main_search_focus||direct_open_mode||clip_mode;",cpp)
         self.assertIn("if(accepts_extra!=(argc==4)) return 30;",cpp)
         self.assertIn("act(c,mode,argv[2],accepts_extra?argv[3]:nullptr)",cpp)
@@ -961,7 +961,7 @@ class LiveSearchTests(TestCase):
         # 목적/방법: Wine에서 미구현된 두 API가 제목 진단 경로에
         # 되돌아오지 않도록, native 실행 모드가 사용하는 API와 경계 검사를 확인한다.
         from pathlib import Path
-        cpp=(Path(__file__).resolve().parents[2]/"docker"/"kakao-accessibility.cpp").read_text()
+        cpp=(Path(__file__).resolve().parents[2]/"native"/"kakao-accessibility.cpp").read_text()
         visibility=cpp.split("static bool owned_public_header_visible",1)[1].split("static Ptr<",1)[0]
         self.assertIn("explicit_bool(e,UIA_IsOffscreenPropertyId)",visibility)
         self.assertIn("if(off<0) visibility_unknown=true",visibility)

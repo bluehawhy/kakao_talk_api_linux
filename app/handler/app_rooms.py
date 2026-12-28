@@ -9,7 +9,7 @@ from app.handler.auto_self_room import _main_shell
 from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
-from app.desktop.window_switch import _measure, _x11_foreground, _stacking
+from app.desktop.window_switch import _require_control, _measure, _x11_foreground, _stacking
 from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
@@ -197,7 +197,16 @@ class AppRooms:
                 authorize()
                 if shell_identity(shell.id)!=shell:
                     reject("app_room_list_changed")
-                _run("xdotool","windowactivate","--sync",str(shell.id),timeout=3)
+                desktop=self.current.hybrid.desktop
+                source=_x11_foreground()
+                chosen=_measure("main",None,desktop)
+                if chosen.focus.window!=shell.id:
+                    reject("app_room_list_changed")
+                def preactivation():
+                    authorize()
+                    if _measure("main",None,desktop)!=chosen or _x11_foreground()!=source:
+                        reject("app_room_list_changed")
+                _require_control("activate",chosen,source,preactivation)
         shell=shell_identity(shell.id, focused=True)
         active=ActiveMain(shell,authorize,self.current.hybrid.desktop)
         if activate:
@@ -303,8 +312,14 @@ class AppRooms:
             reject("app_main_activation_unverified")
         xid=chosen.focus.window
         if source!=xid:
-            authorize()
-            _run("xdotool","windowactivate","--sync",str(xid),timeout=3)
+            def preactivation():
+                authorize()
+                if _measure("main",None,desktop)!=chosen or _x11_foreground()!=source:
+                    reject("app_main_activation_unverified")
+            try:
+                _require_control("activate",chosen,source,preactivation)
+            except DesktopError as exc:
+                raise NamedChatError("app_main_activation_unverified") from exc
         def guard():
             authorize()
             observed=_measure("main",None,desktop)
@@ -313,11 +328,14 @@ class AppRooms:
                     _x11_foreground()!=xid or not _installed_main_mapping(observed)):
                 reject("app_main_activation_unverified")
         guard()
-        if not desktop.raise_active_window(xid,guard=guard):
-            reject("app_main_activation_unverified")
+        try:
+            if not _require_control("raise",_measure("main",None,desktop),xid,guard):
+                reject("app_main_activation_unverified")
+        except DesktopError as exc:
+            raise NamedChatError("app_main_activation_unverified") from exc
         guard()
         stack=_stacking()
-        if xid not in stack or (source!=xid and source in stack and stack.index(xid)<=stack.index(source)):
+        if xid not in stack or (source!=xid and (source not in stack or stack.index(xid)<=stack.index(source))):
             reject("app_main_activation_unverified")
         shell=shell_identity(xid,focused=True)
         if (shell.id,shell.pid,shell.process_start,shell.title)!=(xid,chosen.focus.pid,chosen.focus.process_start,chosen.focus.title):

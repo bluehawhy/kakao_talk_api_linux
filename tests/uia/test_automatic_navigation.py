@@ -7,6 +7,7 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from app.desktop.desktop_control import DesktopCommandError, DesktopError
+from app.desktop.native_control import ControlReceipt
 from app.handler.closed_room_target import Shell
 from app.uia.automatic_navigation import ActiveMain, EditPaint, compare_edit_paint, _filtered_list_observation, _fresh_filtered_list, search_text_for_room, _without_literal_result_flags
 
@@ -690,12 +691,14 @@ class AutomaticNavigationTests(unittest.TestCase):
              patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
              patch("app.uia.accessibility_navigation._keyboard_search_edit",return_value=edit), \
              patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
-             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"snapshot_names",return_value={**frame,"_native_view":"chats"}), \
+             patch("app.uia.automatic_navigation.native_control.main_search_shortcut",return_value=ControlReceipt("shortcut_sent",True)) as native, \
              patch("app.uia.automatic_navigation._run") as coordinate, \
              patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
             with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
                 self.active.query(room,"검수")
-        native.return_value.shortcut.assert_called_once_with(self.shell)
+        self.assertEqual(native.call_count,1)
+        self.assertEqual(native.call_args.args[:2],(self.shell.id,(122,83,286,102)))
         coordinate.assert_not_called();resize.assert_not_called()
         room._native_direct_search.assert_not_called()
         self.assertFalse(self.active.query_input_attempted)
@@ -711,11 +714,12 @@ class AutomaticNavigationTests(unittest.TestCase):
              patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
              patch("app.uia.accessibility_navigation._keyboard_search_edit",side_effect=[None,None,edit,edit]), \
              patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
-             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"snapshot_names",return_value={**frame,"_native_view":"chats"}), \
+             patch("app.uia.automatic_navigation.native_control.main_search_shortcut",return_value=ControlReceipt("shortcut_sent",True)) as native, \
              patch.object(self.active,"repaint",side_effect=lambda:events.append("resize")) as resize, \
              patch.object(self.active,"verify_query",return_value=frame), \
              patch("app.uia.automatic_navigation.time.sleep"):
-            native.return_value.shortcut.side_effect=lambda shell:events.append("shortcut")
+            native.side_effect=lambda *_:events.append("shortcut") or ControlReceipt("shortcut_sent",True)
             room._native_direct_search.side_effect=lambda *a: events.append("keys") or "sent"
             self.assertIs(frame,self.active.query(room,"검수"))
         self.assertEqual(["shortcut","resize","shortcut","keys"],events)
@@ -733,19 +737,22 @@ class AutomaticNavigationTests(unittest.TestCase):
              patch("app.uia.accessibility_navigation._search_edits",return_value=[edit]), \
              patch("app.uia.accessibility_navigation._keyboard_search_edit",side_effect=[None,edit,edit]), \
              patch.object(self.active,"_baseline",return_value=(self.geo,None)), \
-             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"snapshot_names",return_value={**frame,"_native_view":"chats"}), \
+             patch("app.uia.automatic_navigation.native_control.main_search_shortcut",return_value=ControlReceipt("shortcut_sent",True)) as native, \
              patch.object(self.active,"repaint") as resize, \
              patch.object(self.active,"verify_query",return_value=frame), \
              patch("app.uia.automatic_navigation.time.sleep"):
             self.assertIs(frame,self.active.query(room,"검수"))
-        native.return_value.shortcut.assert_called_once_with(self.shell)
+        self.assertEqual(native.call_count,1)
+        self.assertEqual(native.call_args.args[:2],(self.shell.id,(122,83,286,102)))
         resize.assert_called_once()
         room._native_direct_search.assert_called_once()
 
     def test_missing_search_focus_only_three_reads_no_second_shortcut_or_resize(self):
         read=Mock(return_value=None)
         with patch.object(self.active,"view",return_value="chats"), \
-             patch("app.uia.automatic_navigation.NativeSearch") as native, \
+             patch.object(self.active,"snapshot_names",return_value={"bounds":list(self.geo),"rows":[],"_native_view":"chats"}), \
+             patch("app.uia.automatic_navigation.native_control.main_search_shortcut",return_value=ControlReceipt("shortcut_sent",True)) as native, \
              patch.object(self.active,"repaint") as resize, patch("app.uia.automatic_navigation.time.sleep"):
             self.active._request_search_focus()
             with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
@@ -753,8 +760,35 @@ class AutomaticNavigationTests(unittest.TestCase):
             with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
                 self.active._request_search_focus()
         self.assertEqual(3,read.call_count)
-        native.return_value.shortcut.assert_called_once_with(self.shell)
+        self.assertEqual(native.call_count,1)
+        self.assertEqual(native.call_args.args[:2],(self.shell.id,None))
         resize.assert_not_called()
+
+    def test_search_shortcut_uses_aligned_viewport_origin_for_native_rect(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        frame={"bounds":[8,10,390,630],"rows":[edit],"_native_view":"chats"}
+        with patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"snapshot_names",return_value=frame), \
+             patch("app.uia.automatic_navigation.native_control.main_search_shortcut",
+                   return_value=ControlReceipt("shortcut_sent",True)) as native, \
+             patch("app.uia.automatic_navigation.time.sleep"):
+            self.active._request_search_focus()
+            self.assertEqual(native.call_args.args[:2],(123,(130,93,294,112)))
+
+    def test_native_search_shortcut_uncertain_never_repeats_or_writes(self):
+        empty={"bounds":list(self.geo),"rows":[],"_native_view":"chats"}
+        with patch.object(self.active,"view",return_value="chats"), \
+             patch.object(self.active,"snapshot_names",return_value=empty), \
+             patch("app.uia.automatic_navigation.native_control.main_search_shortcut",
+                   return_value=ControlReceipt("dispatch_unconfirmed",True)) as native, \
+             patch("app.uia.automatic_navigation._run") as legacy:
+            for _ in range(2):
+                with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+                    self.active._request_search_focus()
+            native.assert_called_once()
+            legacy.assert_not_called()
+        self.assertTrue(self.active.search_shortcut_used)
+        self.assertFalse(self.active.query_input_attempted)
 
     def test_postwrite_stale_value_can_refresh_but_blocked_or_duplicate_never_does(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]

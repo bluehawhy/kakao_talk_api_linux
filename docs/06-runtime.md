@@ -12,7 +12,7 @@
 
 각 Function은 저장소 루트에서 빌드하며 같은 프로젝트의 사설 네트워크에 둡니다. Gateway만 공개 API 진입점입니다. Desktop과 Viewer의 HTTP, X11 TCP, VNC 원본 포트는 외부에 공개하지 않습니다. Xvfb의 TCP 연결은 프로젝트 내부 Viewer용이며, 서버 자체 Wayland 데스크톱이나 사용자의 물리 화면을 제어하지 않습니다.
 
-- Wine은 이미지에 고정된 11.8 staging 경로를 사용합니다. 64비트 일반 Wine prefix `WINEARCH=win64`를 만들며, WoW64 런타임으로 32비트 클라이언트도 지원합니다. 빌드 시 Wine UIA 보완 모듈(32/64비트), 네이티브 접근성·입력·시계 진단용 Windows 실행 파일을 준비합니다.
+- Wine은 이미지에 고정된 11.8 staging 경로를 사용합니다. 64비트 일반 Wine prefix `WINEARCH=win64`를 만들며, WoW64 런타임으로 32비트 클라이언트도 지원합니다. 빌드 시 Wine UIA 보완 모듈(32/64비트), 네이티브 접근성·입력·시계 진단용 Windows 실행 파일을 준비합니다. Native Win32 C/C++ 원본과 Wine 패치는 `native/`로 분리되어 있으며 Dockerfile.desktop이 종전과 같은 출력 경로 `/opt/kakao/`로 helper를 빌드합니다. `docker/`는 컨테이너 기동·진단 셸 스크립트입니다. Docker/Wine 런타임 자체를 없애는 변경이 아닙니다. [네이티브 제어](native-control.md).
 - Desktop의 Wine prefix와 프로그램/계정 데이터는 영구 볼륨에 유지됩니다. 등록 기기 DB, 즐겨찾기, 전송 기록과 앱의 서버측 저장 역시 영구 데이터이므로 백업·접근 권한 관리가 필요합니다. 브라우저 세션이나 화면 새로고침이 Wine 데이터를 초기화하지 않습니다.
 - Viewer는 영구 `settings.json`과 내부 RFB passfile을 사용합니다. 화면 설정 기본값은 켜짐이며 passfile이 없으면 내부 인증용 파일을 자동 생성합니다. 기존 안전한 파일을 보존하고, 형식/권한이 잘못된 파일은 화면 연결을 차단합니다.
 - 공개 `GET /healthz`는 서비스/설치 진단이며 로그인 완료 증명이 아닙니다. 카카오톡 계정 상태와 실행 상태의 최신 판정은 등록 후 `GET /v1/desktop-app/status`에서 확인합니다.

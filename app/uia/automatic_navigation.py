@@ -6,10 +6,10 @@ from dataclasses import dataclass, replace
 
 from PIL import ImageChops, ImageDraw
 
-from app.desktop import window_maximize
+from app.desktop import window_maximize, native_control
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run
 from app.handler.auto_self_room import _geometry, _pointer_path, confirm_pointer, settle_pointer
-from app.handler.closed_room_target import NativeSearch, shell_identity
+from app.handler.closed_room_target import shell_identity
 from app.uia import tab_retry
 from app.uia.accessibility_overlay import align_snapshot, parse, _crop
 from app.uia.ownership_probe import ClipRecovery
@@ -478,9 +478,29 @@ class ActiveMain:
             self.search_focus_recovery_used=True
         self.search_shortcut_used=True
         self.action_attempted=True
+        def observation():
+            self.guard()
+            frame=self.snapshot_names()
+            if frame["_native_view"]!="chats":
+                raise DesktopError("search_focus_unverified")
+            row=self._structural_search_edit(frame,recent=True)
+            if row is None:
+                if recovery:
+                    raise DesktopError("search_focus_unverified")
+                return None
+            _,x,y,w,h=row[:5]
+            left,top=frame["bounds"][:2]
+            return (left+x,top+y,left+x+w,top+y+h)
+        expected=observation()
+        def approve():
+            if observation()!=expected:
+                raise DesktopError("search_focus_unverified")
+            self.guard()
         print("KAKAO_SEARCH_FOCUS shortcut_requested",flush=True)
-        NativeSearch().shortcut(self.shell)
+        receipt=native_control.main_search_shortcut(self.shell.id,expected,approve)
         self.guard()
+        if receipt.outcome!="shortcut_sent":
+            raise DesktopError("search_focus_unverified")
         time.sleep(.4)
 
     def _read_focused_search(self,observe,*,recover=None):

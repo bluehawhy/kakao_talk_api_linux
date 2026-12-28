@@ -212,7 +212,7 @@ class DraftQaTests(unittest.TestCase):
             inspect.assert_not_called()
 
     def test_native_qa_only_targeted_clear_and_no_send_branch(self):
-        code=Path("docker/kakao-accessibility.cpp").read_text()
+        code=Path("native/kakao-accessibility.cpp").read_text()
         section=code[code.index("struct DraftQaWriter"):code.index("// Read only the unique footer Pane/Group")]
         self.assertIn("WM_SETTEXT",section)
         self.assertIn("SetValue(empty.get())",section)

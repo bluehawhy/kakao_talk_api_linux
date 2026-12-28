@@ -8,7 +8,7 @@ WORKDIR /src
 RUN curl -fsSL --retry 3 https://codeload.github.com/wine-mirror/wine/tar.gz/refs/tags/wine-11.8 -o /tmp/wine.tar.gz \
     && echo '4bf5a72ec59b70f3893bf596d11668d8bc487f276b0bf52a2b60a0be52a674c3  /tmp/wine.tar.gz' | sha256sum -c - \
     && tar -xzf /tmp/wine.tar.gz --strip-components=1 && rm /tmp/wine.tar.gz
-COPY docker/wine-11.8-edit.patch /tmp/
+COPY native/patches/wine-11.8-edit.patch /tmp/
 RUN patch -p1 < /tmp/wine-11.8-edit.patch \
     && (./configure --enable-archs=i386,x86_64 --without-x --without-freetype --disable-tests >/tmp/configure.log || (tail -60 /tmp/configure.log && exit 1)) \
     && make -j2 -s dlls/uiautomationcore/x86_64-windows/uiautomationcore.dll dlls/uiautomationcore/i386-windows/uiautomationcore.dll
@@ -16,15 +16,15 @@ RUN patch -p1 < /tmp/wine-11.8-edit.patch \
 FROM debian:bookworm-slim AS kakao-wine-input
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix \
     && rm -rf /var/lib/apt/lists/*
-COPY docker/kakao-chat-tab.c /tmp/kakao-chat-tab.c
-COPY docker/kakao-clock-probe.c /tmp/kakao-clock-probe.c
+COPY native/kakao-chat-tab.c /tmp/kakao-chat-tab.c
+COPY native/kakao-clock-probe.c /tmp/kakao-clock-probe.c
 RUN x86_64-w64-mingw32-gcc -municode -O2 -Wall -Wextra -Werror -o /kakao-chat-tab.exe /tmp/kakao-chat-tab.c -luser32 -loleacc -loleaut32 -lole32 -luuid \
     && x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -o /kakao-clock-probe.exe /tmp/kakao-clock-probe.c
 # Bookworm's MinGW headers omit the UI Automation client COM interfaces.
 # Pin the same cross compiler used to verify the helper locally.
 FROM python:3.12-slim-bookworm AS kakao-uia-input
 RUN pip install --no-cache-dir ziglang==0.13.0
-COPY docker/kakao-accessibility.cpp docker/kakao-photo.inc /tmp/
+COPY native/kakao-accessibility.cpp native/kakao-photo.inc /tmp/
 RUN python -m ziglang c++ -std=c++17 -target x86_64-windows-gnu -municode -O2 -Wall -Wextra -Werror /tmp/kakao-accessibility.cpp -o /kakao-accessibility.exe -lole32 -loleaut32 -loleacc -luuid -luser32 -lbcrypt
 
 

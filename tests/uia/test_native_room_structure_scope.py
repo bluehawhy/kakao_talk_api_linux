@@ -2,7 +2,7 @@
 from pathlib import Path
 import unittest
 
-SOURCE=(Path(__file__).resolve().parents[2]/"docker/kakao-accessibility.cpp").read_text()
+SOURCE=(Path(__file__).resolve().parents[2]/"native/kakao-accessibility.cpp").read_text()
 
 class NativeRoomStructureTests(unittest.TestCase):
     def setUp(self):

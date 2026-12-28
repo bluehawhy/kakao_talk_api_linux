@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from app.handler.app_rooms import AppRooms, Entry, project, composite_row_receipt
 from app.handler.named_chat import NamedChatError
 from app.desktop.desktop_control import DesktopError
+from app.desktop.native_control import ControlReceipt
 from app.uia.automatic_navigation import ActiveMain
 
 
@@ -197,7 +198,7 @@ class AppRoomsTests(unittest.TestCase):
         active._request_search_focus.assert_called_once_with()
 
     @patch("app.handler.app_rooms.desktop_transaction")
-    @patch("app.uia.automatic_navigation.NativeSearch")
+    @patch("app.uia.automatic_navigation.native_control.main_search_shortcut",return_value=ControlReceipt("shortcut_sent",True))
     @patch("app.uia.automatic_navigation.time.sleep")
     def test_reveal_existing_shortcut_rechecks_exact_panel_and_focus(self,sleep,native,transaction):
         for changed,reason in [("view","search_focus_unverified"),("focus","navigation_window_changed")]:
@@ -215,21 +216,25 @@ class AppRoomsTests(unittest.TestCase):
                 native.assert_not_called()
 
     @patch("app.handler.app_rooms.desktop_transaction")
-    @patch("app.uia.automatic_navigation.NativeSearch")
+    @patch("app.uia.automatic_navigation.native_control.main_search_shortcut",return_value=ControlReceipt("shortcut_sent",True))
     @patch("app.uia.automatic_navigation.time.sleep")
     def test_reveal_uses_existing_one_shot_public_shortcut_only(self,sleep,native,transaction):
-        service,active=self._reveal_fixture(self._missing_search(),frame(),frame())
+        service,active=self._reveal_fixture(self._missing_search(),self._missing_search(),frame(),frame())
+        active.shell=SimpleNamespace(id=10)
+        active._structural_search_edit.side_effect=ActiveMain._structural_search_edit
         active.query_input_attempted=False
         active.search_shortcut_used=False
         active.view.return_value="chats"
         active._request_search_focus.side_effect=lambda: ActiveMain._request_search_focus(active)
         result=service.list("owner",Mock(),refresh=True)
         self.assertEqual(result["list_state"],"read")
-        native.return_value.shortcut.assert_called_once_with("shell")
+        self.assertEqual(native.call_count,1)
+        self.assertEqual(native.call_args.args[:2],(10,None))
         self.assertTrue(active.search_shortcut_used)
         with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
             ActiveMain._request_search_focus(active)
-        native.return_value.shortcut.assert_called_once_with("shell")
+        self.assertEqual(native.call_count,1)
+        self.assertEqual(native.call_args.args[:2],(10,None))
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_read_only_get_never_reveals_search_or_invalidates_active_room(self,transaction):
@@ -307,19 +312,23 @@ class AppRoomsTests(unittest.TestCase):
         chosen=Target("main",focus,native,(0,0,400,640))
         foreground=replace(chosen,native=replace(native,foreground=True))
         auth=Mock()
-        with patch("app.handler.app_rooms._measure",side_effect=[chosen,chosen,foreground,foreground,foreground,foreground]) as measure, \
-             patch("app.handler.app_rooms._x11_foreground",side_effect=[99,99,10,10,10,10]), \
+        state=[99]
+        calls=[]
+        def control(action,target,source,guard):
+            guard()
+            calls.append((action,target.focus.window,source))
+            if action=="activate":
+                state[0]=target.focus.window
+            return True
+        with patch("app.handler.app_rooms._measure",side_effect=lambda *_:foreground if state[0]==10 else chosen), \
+             patch("app.handler.app_rooms._x11_foreground",side_effect=lambda:state[0]), \
              patch("app.handler.app_rooms._installed_main_mapping",return_value=True), \
              patch("app.handler.app_rooms._stacking",return_value=(99,10)), \
              patch("app.handler.app_rooms.shell_identity",return_value=Shell(10,20,"start","KakaoTalk",400,640)), \
-             patch("app.handler.app_rooms.ActiveMain") as active, patch("app.handler.app_rooms._run") as run:
+             patch("app.handler.app_rooms.ActiveMain") as active, patch("app.handler.app_rooms._require_control",side_effect=control):
             active.return_value.view.return_value="chats"
-            def raise_window(xid,guard):
-                guard()
-                return True
-            service.current.hybrid.desktop.raise_active_window.side_effect=raise_window
             self.assertEqual(service._refresh_main(auth),active.return_value)
-            run.assert_called_once_with("xdotool","windowactivate","--sync","10",timeout=3)
+            self.assertEqual(calls,[("activate",10,99),("raise",10,10)])
             active.return_value._check_identity.assert_called_once_with((30,40))
             active.return_value.ensure_tab.assert_called_once_with("chats")
         with patch("app.handler.app_rooms._measure",return_value=chosen), \

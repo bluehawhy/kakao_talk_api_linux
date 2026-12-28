@@ -22,7 +22,7 @@ def open_room(hybrid, name, authorize, *, open_existing=None, open_only=False):
     """Only an absent registered room permits a search. Ambiguity must propagate."""
     if open_existing is not None:
         try:
-            return open_existing(name)
+            return open_existing(name,authorize=authorize)
         except RoomTargetError as exc:
             if exc.code != "room_not_found":
                 raise

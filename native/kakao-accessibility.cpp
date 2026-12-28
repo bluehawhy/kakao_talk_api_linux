@@ -565,7 +565,7 @@ static String accessible_name(IUIAutomationElement *e) {
     SysFreeString(raw); return {};
 }
 
-// Wine extension in docker/wine-11.8-edit.patch. It asks the bound Qt
+// Wine extension in native/patches/wine-11.8-edit.patch. It asks the bound Qt
 // ITextProvider for this exact Edit's document, without using focus or Name.
 static constexpr PROPERTYID edit_document_property=51001;
 
@@ -4740,6 +4740,118 @@ static int keyboard_main_tab(const Client &c,const wchar_t *encoded,bool friends
     return reply(delivered==ARRAYSIZE(press)?"space_sent":"space_delivery_unconfirmed");
 }
 
+// Common fixed receipt for two-phase typed native controls. Never include
+// title, text, coordinates, or provider diagnostics in this action receipt.
+static int typed_control_reply(const char *receipt) {
+    std::puts(receipt); std::fflush(stdout); return 0;
+}
+
+static bool typed_input_idle() {
+    if(!physical_modifiers_idle()) return false;
+    for(const int key:{VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2,int('F')})
+        if(GetAsyncKeyState(key)&0x8000) return false;
+    return true;
+}
+
+static bool window_process_start(DWORD pid,unsigned long long &value);
+
+// Search is one typed public Ctrl+F. A current Chats heading and list, the
+// same root/keyboard focus, and zero or one exact safe search field must
+// survive the Python-side ACK. No coordinate action or provider SetFocus.
+static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
+    if(!c.expected_xid || !encoded || !c.guard()) return typed_control_reply("precondition_unverified");
+    const bool closed=!wcscmp(encoded,L"closed");
+    RECT expected{}; wchar_t trailing=0;
+    if(!closed && (wcslen(encoded)>75 || swscanf(encoded,L"refocus,%ld,%ld,%ld,%ld%lc",
+        &expected.left,&expected.top,&expected.right,&expected.bottom,&trailing)!=4 || IsRectEmpty(&expected)))
+        return typed_control_reply("precondition_unverified");
+    unsigned long long started=0;
+    if(!window_process_start(c.pid,started)) return typed_control_reply("precondition_unverified");
+    const auto identity=[&] {
+        unsigned long long now=0;
+        return c.guard() && window_process_start(c.pid,now) && now==started && c.guard();
+    };
+    MainNameScope scope;
+    HWND focus=nullptr;
+    Ptr<IUIAutomationElement> prior_focused;
+    Ptr<IUIAutomationElement> prior_edit;
+    const auto observe=[&](bool initial) {
+        if(!identity() || !typed_input_idle()) return false;
+        auto tree=all_controls(c);
+        const int n=count(tree.get());
+        if(n<1 || n>4096) return false;
+        const auto latest=semantic_main_name_scope(c,tree.get());
+        if(!latest.verified() || latest.kind!=2 || (!initial && !same_semantic_main_scope(scope,latest))) return false;
+        Ptr<IUIAutomationElement> search;
+        const LONG width=c.bounds.right-c.bounds.left;
+        for(int i=0;i<n;++i) {
+            auto e=at(tree.get(),i); CONTROLTYPEID role=0;
+            if(!e || e->get_CurrentControlType(&role)!=S_OK) return false;
+            if(role!=UIA_EditControlTypeId) continue;
+            RECT r{};
+            if(login_password_kind(e.get())!=0) return false;
+            const int off=explicit_bool(e.get(),UIA_IsOffscreenPropertyId);
+            if(off==1) continue;
+            if(off!=0 || e->get_CurrentBoundingRectangle(&r)!=S_OK || IsRectEmpty(&r) ||
+               !scoped_diagnostic_name_member(c,e.get(),r)) return false;
+            const LONG y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
+            if(closed || search || !EqualRect(&r,&expected) || r.left<c.bounds.left+chat_rail(width) ||
+               r.right>c.bounds.right || r.bottom>c.bounds.bottom || y<25 || y>125 ||
+               w<(width/8<120?width/8:120) || h<12 || h>48 ||
+               explicit_bool(e.get(),UIA_IsEnabledPropertyId)!=1 ||
+               explicit_bool(e.get(),UIA_IsPasswordPropertyId)!=0 ||
+               !writable_composer(e.get()) || positive_secure_edit(c,e.get(),r)) return false;
+            search=std::move(e);
+        }
+        if(!closed && !search) return false;
+        GUITHREADINFO gui{};
+        const HWND current= composer_gui_focus(c,&gui);
+        if(!current || gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize) return false;
+        IUIAutomationElement *raw=nullptr;
+        if(c.uia->GetFocusedElement(&raw)!=S_OK || !raw) return false;
+        Ptr<IUIAutomationElement> selected(raw);
+        RECT selected_rect{}; CONTROLTYPEID role=0;
+        if(selected->get_CurrentControlType(&role)!=S_OK ||
+           selected->get_CurrentBoundingRectangle(&selected_rect)!=S_OK ||
+           explicit_bool(selected.get(),UIA_IsPasswordPropertyId)!=0 ||
+           !scoped_diagnostic_name_member(c,selected.get(),selected_rect)) return false;
+        BOOL same=FALSE;
+        if(role==UIA_EditControlTypeId || gui.hwndCaret) {
+            // Caret/edit evidence can only belong to the unique existing
+            // search Edit, never a login, composer, other input or popup.
+            int alias_role=0; const char *rejection=nullptr;
+            if(!search || !win32_owned_search_hit(c,current,expected) ||
+               !search_focus_alias(c,search.get(),selected.get(),current,expected,alias_role,rejection)) return false;
+        } else {
+            wchar_t native_class[80]{};
+            if(!GetClassNameW(current,native_class,ARRAYSIZE(native_class)) ||
+               !_wcsicmp(native_class,L"Edit") || !_wcsnicmp(native_class,L"RichEdit",8)) return false;
+            if(role!=UIA_WindowControlTypeId && role!=UIA_PaneControlTypeId && role!=UIA_ListControlTypeId &&
+               role!=UIA_ListItemControlTypeId && role!=UIA_DataGridControlTypeId && role!=UIA_DataItemControlTypeId &&
+               role!=UIA_TextControlTypeId && role!=UIA_HeaderControlTypeId && role!=UIA_HeaderItemControlTypeId &&
+               role!=UIA_ButtonControlTypeId && role!=UIA_TabItemControlTypeId && role!=UIA_ImageControlTypeId) return false;
+        }
+        if(!initial) {
+            if(focus!=current || c.uia->CompareElements(prior_focused.get(),selected.get(),&same)!=S_OK || !same) return false;
+            if(search && (c.uia->CompareElements(prior_edit.get(),search.get(),&same)!=S_OK || !same)) return false;
+        } else {
+            scope=latest; focus=current; prior_focused=std::move(selected); prior_edit=std::move(search);
+        }
+        return identity() && composer_gui_focus(c)==current && typed_input_idle();
+    };
+    if(!observe(true)) return typed_control_reply("precondition_unverified");
+    typed_control_reply("ready");
+    if(std::getchar()!='1' || !observe(false)) return typed_control_reply("predispatch_changed");
+    INPUT events[]={search_key(VK_CONTROL),search_key('F'),search_key('F',0,KEYEVENTF_KEYUP),search_key(VK_CONTROL,0,KEYEVENTF_KEYUP)};
+    const UINT delivered=SendInput(ARRAYSIZE(events),events,sizeof(INPUT));
+    // Any partial sequence is uncertain, never retry Ctrl+F. Only release
+    // keys which the partial sequence might have left held down.
+    if(delivered==1 || delivered==3) SendInput(1,&events[3],sizeof(INPUT));
+    else if(delivered==2) SendInput(2,&events[2],sizeof(INPUT));
+    if(delivered!=ARRAYSIZE(events) || !identity() || !composer_gui_focus(c)) return typed_control_reply("dispatch_unconfirmed");
+    return typed_control_reply("shortcut_sent");
+}
+
 // The same candidate classification used for the snapshot is rerun on the
 // current window. This access-key path uses UIA only; no pointer, arbitrary
 // key, editor submit, or room activation is issued on unsupported controls.
@@ -7977,6 +8089,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"observe_chat_tab_state")) return observe_chat_tab_state(c);
     if(!wcscmp(mode,L"observe_friends_tab_state")) return observe_chat_tab_state(c,true);
     if(!wcscmp(mode,L"keyboard_main_tab")) return keyboard_main_tab(c,expected_text,!wcscmp(name,L"친구"));
+    if(!wcscmp(mode,L"main_search_shortcut")) return main_search_shortcut(c,expected_text);
     if(!wcscmp(mode,L"direct_reviewed_open")) return direct_reviewed_open(c,expected_text);
     if(!wcscmp(mode,L"probe_reviewed_owner")) return direct_reviewed_open(c,expected_text,true);
     if(!wcscmp(mode,L"probe_result_hit")) return direct_reviewed_open(c,expected_text,true,true);
@@ -8222,6 +8335,92 @@ static bool read_window_context(unsigned long long xid,const wchar_t *title,Wind
     return true;
 }
 
+// Typed window operations select an already inventoried exact Kakao HWND,
+// not a browser-supplied action target or an arbitrary Win32 handle.
+static bool exact_window_mode(const wchar_t *mode) {
+    return !wcscmp(mode,L"window_maximize_exact") || !wcscmp(mode,L"window_restore_exact") ||
+           !wcscmp(mode,L"window_activate_exact") || !wcscmp(mode,L"window_raise_exact");
+}
+
+static int exact_window_action(const wchar_t *mode,const wchar_t *title,const wchar_t *encoded) {
+    unsigned long long xid=0,unexpected_main=0,hwnd=0,pid=0,start=0,source=0;
+    long x=0,y=0,w=0,h=0; wchar_t trailing=0;
+    if(!context_xid(L"KAKAO_EXPECTED_XID",xid) || !xid ||
+       !context_xid(L"KAKAO_MAIN_CONTEXT_XID",unexpected_main) || unexpected_main ||
+       !title || !*title || wcslen(title)>120 || !encoded || wcslen(encoded)>145 ||
+       swscanf(encoded,L"%llu,%llu,%llu,%ld,%ld,%ld,%ld,%llu%lc",&hwnd,&pid,&start,&x,&y,&w,&h,&source,&trailing)!=8 ||
+       !hwnd || hwnd>UINTPTR_MAX || !pid || pid>0xffffffffULL || !start || !source || source>0xffffffffULL ||
+       x< -32768 || y< -32768 || x>32768 || y>32768 || w<=0 || h<=0 || w>32768 || h>32768)
+        return typed_control_reply("precondition_unverified");
+    const bool main=!wcscmp(title,L"KakaoTalk") || !wcscmp(title,L"카카오톡");
+    if(!main && reserved_room_title(title)) return typed_control_reply("precondition_unverified");
+    for(const wchar_t *p=title;*p;++p)
+        if(*p<32 || (*p>=127 && *p<=159)) return typed_control_reply("precondition_unverified");
+    const bool activate=!wcscmp(mode,L"window_activate_exact"),raise=!wcscmp(mode,L"window_raise_exact");
+    const bool maximize=!wcscmp(mode,L"window_maximize_exact"),restore=!wcscmp(mode,L"window_restore_exact");
+    if((!activate && source!=xid) || (activate && source==xid)) return typed_control_reply("precondition_unverified");
+    const RECT expected{x,y,x+w,y+h};
+    const HWND target=reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
+    WindowContextReceipt first{};
+    MONITORINFO work{}; work.cbSize=sizeof(work);
+    bool zoomed=false,covering=false;
+    const auto same_target=[&](const WindowContextReceipt &r) {
+        return r.hwnd==target && r.pid==pid && r.process_start==start && IsWindowVisible(target) && !IsIconic(target);
+    };
+    const auto source_matches=[&](HWND foreground) {
+        return foreground && GetAncestor(foreground,GA_ROOT)==foreground && IsWindowVisible(foreground) &&
+               whole_window_xid(foreground)==source && GetForegroundWindow()==foreground;
+    };
+    const auto observe=[&](bool initial) {
+        WindowContextReceipt observed{};
+        if(!read_window_context(xid,title,observed) || !same_target(observed) ||
+           !EqualRect(&expected,&observed.rect) || !source_matches(observed.foreground) || !typed_input_idle()) return false;
+        MONITORINFO now{}; now.cbSize=sizeof(now);
+        const bool current_zoom=IsZoomed(target)!=FALSE;
+        const bool have_work=GetMonitorInfoW(MonitorFromWindow(target,MONITOR_DEFAULTTONULL),&now)!=FALSE;
+        const RECT a=now.rcWork;
+        const bool covers=have_work && a.right-a.left>=160 && a.bottom-a.top>=160 &&
+            tab_delta(a.left,expected.left)<=16 && tab_delta(a.top,expected.top)<=16 &&
+            tab_delta(a.right,expected.right)<=16 && tab_delta(a.bottom,expected.bottom)<=16;
+        if(maximize && (current_zoom || covers)) return false;
+        if(restore && !current_zoom && !covers) return false;
+        if(initial) { first=observed; work=now; zoomed=current_zoom; covering=covers; }
+        else if(observed.foreground!=first.foreground || current_zoom!=zoomed || covers!=covering ||
+                (covering && !EqualRect(&now.rcWork,&work.rcWork))) return false;
+        return source_matches(observed.foreground) && typed_input_idle();
+    };
+    if(!observe(true)) return typed_control_reply("precondition_unverified");
+    typed_control_reply("ready");
+    if(std::getchar()!='1' || !observe(false)) return typed_control_reply("predispatch_changed");
+    BOOL issued=FALSE;
+    if(activate) issued=SetForegroundWindow(target);
+    else if(raise) issued=SetWindowPos(target,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+    else if(maximize) issued=ShowWindowAsync(target,SW_MAXIMIZE);
+    else if(restore && zoomed) issued=ShowWindowAsync(target,SW_RESTORE);
+    else if(restore && covering) {
+        const RECT a=work.rcWork; const LONG width=a.right-a.left,height=a.bottom-a.top;
+        issued=SetWindowPos(target,nullptr,a.left+width/6,a.top+height/8,width*2/3,height*3/4,
+                             SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
+    }
+    if(!issued) return typed_control_reply("dispatch_unconfirmed");
+    // One action only. Observe the same native identity; geometry and X11
+    // stacking/foreground are independently checked by the Python caller.
+    for(int i=0;i<14;++i) {
+        WindowContextReceipt after{};
+        const HWND active=GetForegroundWindow();
+        if(active!=target && (!activate || active!=first.foreground || !source_matches(active)))
+            return typed_control_reply("dispatch_unconfirmed");
+        if(read_window_context(xid,title,after) && same_target(after) && after.foreground==target) {
+            if((activate || raise) && EqualRect(&expected,&after.rect)) return typed_control_reply("window_action_sent");
+            if(maximize && IsZoomed(target)) return typed_control_reply("window_action_sent");
+            if(restore && !IsZoomed(target) && ((w-(after.rect.right-after.rect.left)>=16) ||
+                (h-(after.rect.bottom-after.rect.top)>=16))) return typed_control_reply("window_action_sent");
+        }
+        Sleep(75);
+    }
+    return typed_control_reply("dispatch_unconfirmed");
+}
+
 static int probe_window_context(const wchar_t *title) {
     unsigned long long xid=0,unexpected_main=0;
     if(!context_xid(L"KAKAO_EXPECTED_XID",xid) || !xid ||
@@ -8463,6 +8662,11 @@ int wmain(int argc,wchar_t **argv) {
         SetProcessDPIAware();
         return probe_main_account(argv[2],foreground_account);
     }
+    if(exact_window_mode(mode)) {
+        if(argc!=4) return 30;
+        SetProcessDPIAware();
+        return exact_window_action(mode,argv[2],argv[3]);
+    }
     if(!wcscmp(mode,L"probe_window_context")) {
         if(argc!=3) return 30;
         SetProcessDPIAware();
@@ -8489,6 +8693,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool public_tab_probe=!wcscmp(mode,L"probe_public_tab_hit");
     const bool main_search_focus=!wcscmp(mode,L"focus_main_search") || !wcscmp(mode,L"click_main_chat_tab");
     const bool keyboard_tab=!wcscmp(mode,L"keyboard_main_tab");
+    const bool search_shortcut=!wcscmp(mode,L"main_search_shortcut");
+    if(search_shortcut && wcscmp(argv[2],L"채팅")) return 30;
     if((keyboard_tab || public_tab_probe) && wcscmp(argv[2],L"친구") && wcscmp(argv[2],L"채팅")) return 30;
     const bool chat_tree_mode=!wcscmp(mode,L"inspect_chat_tree") || !wcscmp(mode,L"inspect_chat_controls");
     const bool visible_bubbles_mode=!wcscmp(mode,L"read_visible_bubbles") || !wcscmp(mode,L"read_visible_bubbles_readonly");
@@ -8507,7 +8713,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"legacy_room_send_button") ||
         !wcscmp(mode,L"click_uia_room_send_button") || !wcscmp(mode,L"click_room_send_button") || exact_send_button_mode(mode);
-    const bool accepts_extra=input_compare||diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
+    const bool accepts_extra=input_compare||diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||search_shortcut||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
     if(message_mode && (!*argv[3] || wcslen(argv[3])>1024)) return 30;
@@ -8533,13 +8739,13 @@ int wmain(int argc,wchar_t **argv) {
        ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
     if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !names_title_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
-        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && wcscmp(mode,L"inspect") && !main_diag_mode && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
+        wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && !search_shortcut && wcscmp(mode,L"inspect") && !main_diag_mode && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
     SetProcessDPIAware();
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
+       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || search_shortcut || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);

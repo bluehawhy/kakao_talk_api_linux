@@ -20,7 +20,7 @@ npm run build
 | 범위 | 주 검수 파일 또는 경로 | 통과 기준 |
 | --- | --- | --- |
 | 등록·세션 | `tests/api/test_native_app_http.py`, `test_registered_privilege_http.py`, `tests/handler/test_app_device_auth.py`, `tests/viewer/test_viewer_transport.py` | 등록 코드 1회 사용, 기기와 세션 일치, 별도 개발자·화면 권한, 미등록·만료·철회·잘못된 origin 거절, 기존 비밀번호/raw 경로 폐기 |
-| 시간대 | `tests/install/test_wine_timezone.py`, `docker/kakao-clock-probe.c` | Desktop의 Seoul zoneinfo, 필요할 때만 KST-9 fallback, Linux의 겨울·여름 +540분, 명시 관리자 override 유지 (실제 Win32/CRT는 별도 확인), 읽기 전용 probe 실패/timeout에도 기존 실행 계속 |
+| 시간대 | `tests/install/test_wine_timezone.py`, `native/kakao-clock-probe.c` | Desktop의 Seoul zoneinfo, 필요할 때만 KST-9 fallback, Linux의 겨울·여름 +540분, 명시 관리자 override 유지 (실제 Win32/CRT는 별도 확인), 읽기 전용 probe 실패/timeout에도 기존 실행 계속 |
 | 최근·즐겨찾기 | `tests/handler/test_app_rooms.py`, native 앱 HTTP/웹/Qt 테스트 | 실제 UIA 후보 검증 상한 16개, 표시 최근 최대 5개(미확인 목록≠0건), 동일 이름 구분, 공유 서버 즐겨찾기의 명시적 재연결·안전한 열기, visible 밖 임의 추정 금지, 양쪽 UI 카운트와 서버 일치 |
 | 말풍선·작성란 | `tests/history/test_visible_bubbles.py`, `tests/handler/test_current_chat.py`, UIA/작성란 테스트 | provider 원문, 방향·시간·링크/미디어 구분, 작성란 empty·Value/Text·포커스, exact/partial/unavailable 구분; 임의 원문·날짜 보완 금지 |
 | 입력/전송 | `tests/api/test_draft_qa_http.py`, `tests/handler/test_web_chat_send.py`, `test_room_send_button.py`, `test_strict_direct_send.py` | 서버 작성란 원문과 별도 전송 요청, 동일 방·중복 guard·1회 실행·결과 재조회; 불명확하면 미확인 표시, 자동 재전송 금지 |

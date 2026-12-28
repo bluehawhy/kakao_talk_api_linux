@@ -97,7 +97,7 @@ class AccessibilitySelf:
         with phase(Phase.ACTIVATE_CLIENT):
             authorize()
             shell = _main_shell()
-            self.native.activate(shell)
+            self.native.activate(shell,authorize=authorize)
         # Each native operation revalidates the foreground owning process.
         for mode, stage in (
             ("tab", Phase.UIA_TAB),

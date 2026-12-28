@@ -370,8 +370,9 @@ class ReaderTests(unittest.TestCase):
              patch.object(h,"view_bubbles",side_effect=bubbles),\
              patch.object(h,"decode_received",side_effect=lambda item,deadline:(item.key,item.key,99)) as decode:
             # rect is (2,83,398,515), wheel point center is (200,299).
-            mode,rows=h.Reader(hybrid).scan("정확한 방",["a","b"],["a","b"],lambda:None,time.monotonic()+10)
-        opened.assert_called_once_with("정확한 방")
+            authorize=lambda:None
+            mode,rows=h.Reader(hybrid).scan("정확한 방",["a","b"],["a","b"],authorize,time.monotonic()+10)
+        opened.assert_called_once_with("정확한 방",authorize=authorize)
         self.assertEqual(mode,"incremental")
         self.assertEqual([x[1] for x in rows],["c","d","e"])
         self.assertEqual(decode.call_count,3)

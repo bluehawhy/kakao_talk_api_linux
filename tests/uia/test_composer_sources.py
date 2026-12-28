@@ -189,7 +189,7 @@ class ComposerSourceTests(TestCase):
 
     def test_native_read_candidate_flag_is_only_on_diagnostic_path_and_password_unknown_vetoes(self):
         from pathlib import Path
-        text=(Path(__file__).resolve().parents[2]/"docker"/"kakao-accessibility.cpp").read_text()
+        text=(Path(__file__).resolve().parents[2]/"native"/"kakao-accessibility.cpp").read_text()
         editor=text[text.index("struct DirectRoomEdit"):text.index("static int probe_room_composer_focus_facts")]
         self.assertIn("bool read_candidate=false",editor)
         self.assertIn("if(read_candidate && !require_focus)",editor)

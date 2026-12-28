@@ -15,6 +15,7 @@ from threading import Lock
 from app.handler.auto_self_room import _geometry, _main_shell
 from app.handler.closed_room_target import Shell
 from app.desktop.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
+from app.desktop import native_control
 from app.handler.internal_draft import Focus, current_focus
 from app.handler.internal_room_target import _unique_candidate, _validate_name
 
@@ -114,6 +115,31 @@ def _stacking():
     if any(not v for v in ids) or len(ids)!=len(set(ids)):
         raise ValueError("window stack unavailable")
     return ids
+
+
+def _control_exact(action,target,source,guard):
+    """Native command plus a fresh server-owned cross-namespace receipt.
+
+    The caller keeps the desktop transaction and independently checks the
+    resulting X11 foreground/stack or geometry. There is no X11 replay.
+    """
+    from app.handler.app_account import _installed_main_mapping
+    def approve():
+        if (_x11_foreground()!=source or _native_probe(target.focus)!=target.native
+                or not _installed_main_mapping(target)):
+            raise WindowSwitchError("native_window_context_unverified")
+        # The caller's last guard independently re-authorizes and repeats
+        # the relevant source/target proof; avoid duplicate expensive scans.
+        guard()
+    approve()
+    return native_control.window_action(action,target,source,approve)
+
+
+def _require_control(action,target,source,guard):
+    receipt=_control_exact(action,target,source,guard)
+    if receipt.outcome!="window_action_sent":
+        raise WindowSwitchError("native_window_action_unconfirmed",attempted=receipt.attempted)
+    return True
 
 
 def _resolve(scope,title,control):
@@ -426,13 +452,14 @@ class WindowSwitch:
                     raise WindowSwitchError("window_switch_source_unverified")
                 already=source.focus.window==target.focus.window
                 if not already:
+                    def preactivation():
+                        authorize()
+                        if (_measure(scope,title,self.desktop)!=target
+                                or _x11_foreground()!=source.focus.window
+                                or _native_probe(source.focus)!=source.native):
+                            raise WindowSwitchError("window_switch_target_changed")
+                    _require_control("activate",target,source.focus.window,preactivation)
                     attempted=True
-                    try:
-                        # One exact EWMH activation, not an Alt+Tab loop. A
-                        # timeout might have succeeded; only inspect afterwards.
-                        _run("xdotool","windowactivate","--sync",str(target.focus.window),timeout=3)
-                    except DesktopError:
-                        pass
                 active=_measure(scope,title,self.desktop)
                 if active.identity()!=target.identity() or not active.native.foreground:
                     raise WindowSwitchError("window_switch_unconfirmed",attempted=attempted)
@@ -446,8 +473,8 @@ class WindowSwitch:
                             _native_probe(focus)!=active.native or _x11_foreground()!=active.focus.window):
                         raise WindowSwitchError("window_switch_target_changed",attempted=True)
                 authorize()
+                raised=_require_control("raise",active,active.focus.window,guard)
                 attempted=True
-                raised=self.desktop.raise_active_window(active.focus.window,guard=guard)
                 final=_measure(scope,title,self.desktop)
                 if final.identity()!=target.identity() or not final.native.foreground:
                     raise WindowSwitchError("window_switch_unconfirmed",attempted=True)
@@ -460,6 +487,8 @@ class WindowSwitch:
                         stack_verified=(stack.index(final.focus.window)>stack.index(source.focus.window))
                     except (DesktopError,ValueError,OSError):
                         stack_verified=None
+                if stack_verified is False:
+                    raise WindowSwitchError("window_switch_unconfirmed",attempted=True)
                 active=final
                 guard()
                 result={"state":"already_active" if already else "activated","scope":scope,
@@ -469,7 +498,7 @@ class WindowSwitch:
                       final.native.hwnd,"raise",bool(raised),"above_previous",stack_verified,flush=True)
                 return result
             except WindowSwitchError as exc:
-                if not attempted:
+                if not (attempted or exc.attempted):
                     raise
                 raise WindowSwitchError("window_switch_unconfirmed",attempted=True) from None
             except (DesktopError,ValueError,OSError,KeyError):

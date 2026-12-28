@@ -15,7 +15,7 @@ from collections import OrderedDict
 from threading import Lock
 
 from app.desktop.desktop_control import DesktopControl, DesktopError, _run, desktop_transaction
-from app.desktop.window_switch import _native_probe, _x11_foreground, _stacking, _hash, WindowSwitchError
+from app.desktop.window_switch import _native_probe, _x11_foreground, _stacking, _hash, WindowSwitchError, _require_control
 from app.handler.internal_draft import Focus, _LOCAL_DISPLAY
 from app.handler.auto_self_room import _geometry
 from app.handler.closed_room_target import Shell
@@ -239,12 +239,12 @@ class WindowInventory:
                     raise WindowInventoryError("window_inventory_stale")
                 already=source==xid
                 if not already:
-                    authorize()
+                    def preactivation():
+                        authorize()
+                        if refresh(source)!=selected or _x11_foreground()!=source:
+                            raise WindowInventoryError("window_inventory_stale")
+                    _require_control("activate",selected,source,preactivation)
                     attempted=True
-                    try:
-                        _run("xdotool","windowactivate","--sync",str(xid),timeout=3)
-                    except DesktopError:
-                        pass  # one dispatch; a timeout can still activate
                 active=refresh(xid)
                 if not active.native.foreground:
                     raise WindowInventoryError("window_inventory_unconfirmed")
@@ -252,8 +252,8 @@ class WindowInventory:
                     if refresh(xid)!=active:
                         raise WindowInventoryError("window_inventory_unconfirmed")
                 guard()
+                raised=_require_control("raise",active,xid,guard)
                 attempted=True
-                raised=self.desktop.raise_active_window(xid,guard=guard)
                 final=refresh(xid)
                 above=None
                 try:
@@ -264,12 +264,13 @@ class WindowInventory:
                             for row in rows if row.focus.window in stack)
                 except (DesktopError,ValueError,OSError):
                     pass
-                if not final.native.foreground:
-                    raise WindowInventoryError("window_inventory_unconfirmed")
+                if not final.native.foreground or above is False:
+                    raise WindowInventoryError("window_inventory_unconfirmed",attempted=True)
                 return {"state":"already_active" if already else "activated",
                         "active_window":self._public(key,final,verified_open,room_pin),
                         "active_window_id":window_id,
                         "raise_requested":bool(raised),"above_verified_windows":above}
-            except (DesktopError,ValueError,OSError,KeyError):
+            except (DesktopError,ValueError,OSError,KeyError) as exc:
+                attempted=attempted or bool(getattr(exc,"attempted",False))
                 raise WindowInventoryError("window_inventory_unconfirmed" if attempted else "window_inventory_stale",
                                            attempted=attempted) from None

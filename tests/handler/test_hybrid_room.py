@@ -843,7 +843,9 @@ class HybridRoomTests(unittest.TestCase):
         with patch.object(room,"_guard_shell"),patch.object(room,"_observe",side_effect=NamedChatError("fixture_stop")):
             with self.assertRaisesRegex(NamedChatError,"fixture_stop"):
                 room._prepare_search_once(shell,"합성방",authorize=Mock(),recover_query_paint=True)
-        native.activate.assert_called_once_with(shell)
+        native.activate.assert_called_once()
+        self.assertEqual(native.activate.call_args.args,(shell,))
+        self.assertTrue(callable(native.activate.call_args.kwargs["authorize"]))
         control.raise_active_window.assert_called_once()
         self.assertEqual(control.raise_active_window.call_args.args[0],42)
         self.assertEqual([c[0] for c in parent.mock_calls[:2]],["native.activate","desktop.raise_active_window"])

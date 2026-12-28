@@ -9,7 +9,7 @@ from pathlib import Path
 @unittest.skipUnless(shutil.which("c++"), "host C++ compiler unavailable")
 class NativeTitleChildScopeTests(unittest.TestCase):
     def test_preview_zone_and_non_title_badges_are_not_title_evidence(self):
-        source = (Path(__file__).resolve().parents[2] / "docker" / "kakao-accessibility.cpp").read_text()
+        source = (Path(__file__).resolve().parents[2] / "native" / "kakao-accessibility.cpp").read_text()
         body = ("static bool scoped_title_zone(" +
                 source.split("static bool scoped_title_zone(", 1)[1]
                 .split("static bool valid_search_query(", 1)[0])

@@ -20,7 +20,7 @@ class ChatMultilineTests(unittest.TestCase):
             normalize_line_endings("a\rb")
 
     def test_native_separate_targeted_route_and_no_keyboard_or_clipboard(self):
-        cpp=(Path(__file__).resolve().parents[2]/"docker"/"kakao-accessibility.cpp").read_text()
+        cpp=(Path(__file__).resolve().parents[2]/"native"/"kakao-accessibility.cpp").read_text()
         body=cpp.split("static int direct_room_multiline(",1)[1].split("static int read_room_draft(",1)[0]
         for marker in ('payload.read(512,true)',"fresh.find(encoded)","CompareElements",
                        "fresh.native_edit!=editor.native_edit","editor.guard()","fresh.guard()",
