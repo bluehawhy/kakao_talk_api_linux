@@ -43,6 +43,7 @@ class FakeBackend:
         self.flow_state="queued"
         self.flow_fail=False
         self.send_active=False
+        self.favorite_active=False
     async def api(self,method,path,headers,body,limit=0):
         self.calls.append((method,path,dict(headers),body))
         assert headers[DEVICE_HEADER]=="Bearer "+DEVICE
@@ -57,7 +58,7 @@ class FakeBackend:
         else:
             assert headers["Authorization"]=="Bearer "+NATIVE
             if path=="status":
-                value={"state":"fixture","server_send_active":self.send_active}
+                value={"state":"fixture","server_send_active":self.send_active,"favorite_search_active":self.favorite_active}
             elif path=="send-flow" or path.startswith("send-flow/"):
                 if self.flow_fail:
                     import httpx
@@ -224,6 +225,28 @@ class HostTests(TestCase):
         self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,409)
         self.backend.send_active=False
         self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,200)
+
+    def test_local_favorite_candidate_fences_screen_and_routes_only_explicit_action(self):
+        self.connect()
+        favorite="F"*32
+        nonce="N"*32
+        begin={"action":"favorite_open","id":favorite}
+        confirm={"action":"favorite_confirm","id":nonce,"favorite_id":favorite}
+        cancel={"action":"favorite_cancel","id":nonce,"favorite_id":favorite}
+        for body in (begin,confirm,cancel):
+            response=self.client.post(P+"rooms",headers=self.auth,json=body)
+            self.assertEqual(response.status_code,200)
+            method,path,headers,raw=self.backend.calls[-1]
+            self.assertEqual((method,path),("POST","rooms"))
+            self.assertEqual(json.loads(raw),body)
+        for value in (True,None,"false"):
+            self.backend.favorite_active=value
+            response=self.client.post("/local/screen/start",headers=self.auth,json={})
+            self.assertEqual(response.status_code,409)
+            self.assertEqual(response.json()["detail"]["code"],"local_favorite_search_pending")
+        self.backend.favorite_active=False
+        self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,200)
+        self.assertEqual(self.client.post(P+"rooms",headers=self.auth,json=begin).status_code,409)
 
     def test_screen_independent_lease_blocks_chat_and_restarts_session(self):
         self.connect()

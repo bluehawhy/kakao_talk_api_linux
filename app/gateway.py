@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 
 from app.viewer import screen_transport as screen
+from app.handler.favorite_request import favorite_request,FAVORITE_PROXY_TIMEOUT
 
 from app.handler.manual_viewer_policy import manual_request, manual_route, app_route, retired_legacy_session, browser_developer_headers
 
@@ -206,7 +207,9 @@ async def proxy_http(path: str, request: Request) -> Response:
     else:
         body=await request.body()
     try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=90.0 if photo or media_upload else 30.0) as client:
+        timeout=(FAVORITE_PROXY_TIMEOUT if favorite_request(request.method,path,body)
+                 else 90.0 if photo or media_upload else 30.0)
+        async with httpx.AsyncClient(follow_redirects=False, timeout=timeout) as client:
             upstream = await client.request(
                 request.method, url, content=body, headers=headers,
             )

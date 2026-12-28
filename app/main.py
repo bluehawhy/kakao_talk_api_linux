@@ -2485,6 +2485,8 @@ def strict_direct_diagnose(body: StrictDirectDiagnosticRequest,authorization: st
 
 
 from app.handler.app_rooms import AppRooms
+from app.handler.favorite_request import FAVORITE_DEADLINE
+_favorite_clock=time.monotonic
 from app.handler import app_media
 from app.handler.app_photos import AppPhotos, MAX_BYTES as PHOTO_LIMIT
 _app_rooms = AppRooms(_current_chat)
@@ -2493,7 +2495,7 @@ _app_photos = AppPhotos(_app_rooms,_current_chat)
 
 class AppRoomRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["open", "favorite", "unfavorite", "rebind"]
+    action: Literal["open", "favorite", "unfavorite", "rebind", "favorite_open", "favorite_confirm", "favorite_cancel"]
     id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
     favorite_id: StrictStr|None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
 
@@ -2521,13 +2523,39 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        if (body.action=="rebind")!=(body.favorite_id is not None):
+        if (body.action in {"rebind","favorite_confirm","favorite_cancel"})!=(body.favorite_id is not None):
             raise NamedChatError("invalid_chat_request",422)
+        # The new explicit favorite workflow can move multiple windows. A
+        # valid device/session alone does not authorize moving the desktop
+        # while another screen/developer lease, send worker or lifecycle
+        # operation is active. Repeat this check at each native proof/ACK,
+        # not only at HTTP entry.
+        if body.action in {"favorite_open","favorite_confirm","favorite_cancel"}:
+            deadline=_favorite_clock()+FAVORITE_DEADLINE
+            def guard():
+                if _favorite_clock()>=deadline:
+                    raise NamedChatError("app_favorite_deadline")
+                _explicit_room_navigation_guard(auth)
+            guard()
+            return JSONResponse(_app_rooms.action(owner,body.action,body.id,guard,
+                                                  principal=request.state.app_principal,
+                                                  favorite_id=body.favorite_id,
+                                                  refresh_guard=guard),headers=NO_STORE)
         return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth,
                                               principal=request.state.app_principal,
                                               favorite_id=body.favorite_id),headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
+
+
+def _explicit_room_navigation_guard(auth):
+    auth()
+    if _server_send_flow.busy():
+        raise NamedChatError("app_recent_send_pending")
+    if privileged_viewers.has_live():
+        raise NamedChatError("app_recent_manual_active")
+    if lifecycle_busy() or reinstall_in_progress() or restart_pending:
+        raise NamedChatError("app_recent_lifecycle_busy")
 
 
 class AppRoomRefreshRequest(BaseModel):
@@ -2542,13 +2570,7 @@ def app_refresh_rooms(body: AppRoomRefreshRequest,request: Request,authorization
     # Browser mutations require the exact app origin (also checked by the
     # app-route middleware); native/localhost use their independent grant.
     def manual_guard():
-        auth()
-        if _server_send_flow.busy():
-            raise NamedChatError("app_recent_send_pending")
-        if privileged_viewers.has_live():
-            raise NamedChatError("app_recent_manual_active")
-        if lifecycle_busy() or reinstall_in_progress() or restart_pending:
-            raise NamedChatError("app_recent_lifecycle_busy")
+        _explicit_room_navigation_guard(auth)
     try:
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
@@ -3626,6 +3648,11 @@ def create_privileged_viewer(body: AppSessionRequest,request: Request):
         with desktop_transaction(timeout=3):
             if _server_send_flow.busy():
                 raise HTTPException(409,detail={"code":"server_send_busy"})
+            # A favorite candidate retains only the operation-owned search
+            # query until a bounded confirmation/cancel. Do not grant manual
+            # control during that receipt's lifetime.
+            if _app_rooms.favorite_search_active():
+                raise HTTPException(409,detail={"code":"app_favorite_search_pending"})
             receipt,screen=privileged_viewers.create(context)
     except DesktopError:
         raise HTTPException(409,detail={"code":"desktop_blocked"}) from None
@@ -3847,7 +3874,8 @@ def native_app_status(authorization: str|None=Header(default=None)):
                                         label="설치 파일 있음 · 카카오톡 실행 상태 미확인")
     data.update(account_state=observed,account_state_reason=reason,
                 account_state_source=account_source,client_process_state=process,
-                client_window_state=window,server_send_active=_server_send_flow.busy())
+                client_window_state=window,server_send_active=_server_send_flow.busy(),
+                favorite_search_active=_app_rooms.favorite_search_active())
     return JSONResponse(data,headers=NO_STORE)
 
 

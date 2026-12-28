@@ -46,5 +46,6 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('if(exact_window_mode(mode)) {', SOURCE)
         self.assertIn('return exact_window_action(mode,argv[2],argv[3]);', SOURCE)
         self.assertIn('if(search_shortcut && wcscmp(argv[2],L"채팅")) return 30;', SOURCE)
-        self.assertIn('|| search_shortcut || exact_send_button_mode(mode)', SOURCE)
+        self.assertIn('|| search_shortcut || favorite_search_mode(mode) || exact_send_button_mode(mode)', SOURCE)
+        self.assertIn('if(favorite_search_mode(mode)) return favorite_search_operation(c,mode,name,expected_text);', SOURCE)
         self.assertIn('return main_search_shortcut(c,expected_text);', SOURCE)

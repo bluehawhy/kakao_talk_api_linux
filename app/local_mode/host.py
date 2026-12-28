@@ -21,6 +21,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.viewer.screen_transport import MAX_FRAME, close_socket, first_finished
 from app.local_mode.web import render_local_web, bootstrap_page, screen_page
+from app.handler.favorite_request import favorite_request,FAVORITE_PROXY_TIMEOUT
 
 HOST = "127.0.0.1"
 PORT = 8080
@@ -171,8 +172,8 @@ class LoopbackBackend:
             raise ValueError("invalid local bridge")
         self.bridge = bridge
 
-    async def _http(self, url, method, headers, body, limit):
-        async with httpx.AsyncClient(timeout=httpx.Timeout(95.0, connect=4.0),
+    async def _http(self, url, method, headers, body, limit, *, timeout=95.0):
+        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=4.0),
                                      trust_env=False, follow_redirects=False) as client:
             async with client.stream(method, url, headers=headers, content=body) as res:
                 if 300 <= res.status_code < 400:
@@ -190,8 +191,9 @@ class LoopbackBackend:
                              res.headers.get("content-disposition", ""))
 
     async def api(self, method, path, headers, body, limit=JSON_LIMIT):
-        return await self._http(API_URL + "/v1/desktop-app/" + path,
-                                method, headers, body, limit)
+        full="v1/desktop-app/"+path
+        return await self._http(API_URL + "/" + full,method,headers,body,limit,
+                                timeout=FAVORITE_PROXY_TIMEOUT if favorite_request(method,full,body) else 95.0)
 
     async def asset(self, path):
         return await self._http(VIEWER_URL + "/local-internal/assets/" + path,
@@ -560,6 +562,11 @@ def create_app(*, grant, bootstrap, backend, source=None, now=time.time):
             # status proof (older server release) cannot authorize screen.
             if status.get("server_send_active") is not False:
                 raise LocalDenied("local_send_flow_pending",409)
+            # Same local-only server owns the bounded favorite search
+            # receipt. Missing proof or a pending owned query cannot grant
+            # manual screen access until confirmation, cancellation or expiry.
+            if status.get("favorite_search_active") is not False:
+                raise LocalDenied("local_favorite_search_pending",409)
             state.screen_id=secrets.token_urlsafe(32)
             state.screen_until=min(int(state.now())+SCREEN_TTL,state.app_expiry,grant.expires)
             return JSONResponse({"state":"started","expires_at":state.screen_until})

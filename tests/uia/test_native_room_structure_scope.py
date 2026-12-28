@@ -25,7 +25,7 @@ class NativeRoomStructureTests(unittest.TestCase):
             self.assertIn(marker,self.body)
 
     def test_generic_window_receipt_observes_structure_without_authorizing_actions(self):
-        body=SOURCE.split("static int inspect_active_window_names(const Client &c)",1)[1].split("static int act(",1)[0]
+        body=SOURCE.split("static int inspect_active_window_names(const Client &c)",1)[1].split('#include "kakao-photo.inc"',1)[0]
         for forbidden in ("SendInput","SetFocus","SetValue","Invoke(","GetText(","get_CurrentValue","ElementFromPoint"):
             self.assertNotIn(forbidden,body)
         self.assertIn("!c.expected_xid",body)
