@@ -287,8 +287,11 @@ launch_kakao() {
           set_state launch_unconfirmed
           set_install_stage reinstall_confirmation_required
         elif ! kakao_client_visible; then
-          set_state process_exited
-          set_install_stage installed_client_stopped
+          # A Wine launcher exit plus no visible title is not evidence
+          # that the installed PE stopped. The Python supervisor can verify
+          # the actual process identity separately.
+          set_state launch_unconfirmed
+          set_install_stage installed_client_unverified
         fi ;;
     esac
   fi

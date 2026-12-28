@@ -21,8 +21,11 @@ class LifecycleTests(TestCase):
             maps=proc/"maps"
             maps.write_text(f"123-456 r-xp 00000000 {os.major(st.st_dev):x}:{os.minor(st.st_dev):x} {st.st_ino} {client}\n")
             self.assertEqual(life.process_state(client,root),"running")
+            self.assertTrue(life.mapped_client_pid(client,123,root))
+            self.assertFalse(life.mapped_client_pid(client,124,root))
             maps.write_text("123-456 r-xp 00000000 00:00 0 /other\n")
             self.assertEqual(life.process_state(client,root),"unknown")
+            self.assertFalse(life.mapped_client_pid(client,123,root))
             (proc/"comm").write_text("unrelated.exe")
             self.assertEqual(life.process_state(client,root),"stopped")
 
@@ -30,6 +33,31 @@ class LifecycleTests(TestCase):
         with patch.object(life,"process_state",return_value="stopped"), patch.object(life,"DesktopControl") as desktop:
             desktop.return_value.observe_kakao_windows.return_value="client"
             self.assertEqual(life.observe(Path("/client"))["state"],"unknown")
+
+    def test_running_client_with_missed_title_search_has_independent_window_receipt(self):
+        with patch.object(life,"process_state",return_value="running"),patch.object(life,"DesktopControl") as desktop, \
+                patch.object(life,"mapped_main_window",return_value=True) as background:
+            desktop.return_value.observe_kakao_windows.return_value="none"
+            self.assertEqual(life.observe(Path("/client")),{"state":"running","window_ready":True})
+            background.assert_called_once_with(Path("/client"),desktop.return_value)
+            background.return_value=False
+            self.assertEqual(life.observe(Path("/client")),{"state":"running","window_ready":False})
+            desktop.return_value.observe_kakao_windows.return_value="setup";background.reset_mock()
+            self.assertEqual(life.observe(Path("/client"))["state"],"unknown")
+            background.assert_not_called()
+
+    def test_exact_mapped_main_window_rechecks_ownership_without_focus(self):
+        main=MagicMock();main.focus.pid=123
+        desktop=MagicMock()
+        with patch("app.desktop.window_switch._measure",return_value=main) as measure, \
+                patch.object(life,"mapped_client_pid",return_value=True) as mapped:
+            self.assertTrue(life.mapped_main_window(Path("/client"),desktop))
+            mapped.assert_called_once_with(Path("/client"),123)
+            self.assertEqual(measure.call_count,2);desktop.assert_not_called()
+            mapped.return_value=False
+            self.assertFalse(life.mapped_main_window(Path("/client"),desktop))
+            mapped.return_value=True;measure.side_effect=[main,MagicMock()]
+            self.assertFalse(life.mapped_main_window(Path("/client"),desktop))
 
     def test_restart_stops_then_launches_same_executable(self):
         client=Path("/prefix/drive_c/KakaoTalkUI.exe")

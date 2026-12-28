@@ -151,7 +151,7 @@ class AppRooms:
         return {"id":ticket,"name":entry.name,"label":entry.label,"favorite":favorite,
                 "can_open":valid and sum(e.name==entry.name for e in entries)==1}
 
-    def list(self,owner,authorize,*,principal=None):
+    def list(self,owner,authorize,*,principal=None,foreground_only=False):
         with desktop_transaction(timeout=5):
             authorize()
             records=self.registry.list_favorites(principal)
@@ -160,7 +160,12 @@ class AppRooms:
             session.ready=False
             stage="main"
             try:
-                active=self._main(authorize,activate=True)
+                # Automatic list reads must not reactivate an obscured
+                # window after a status observation. An explicit list refresh
+                # keeps its existing guarded activation path.
+                active=self._main(authorize,activate=not foreground_only)
+                if foreground_only:
+                    active.ensure_tab("chats")
                 stage="first"
                 try:
                     _,snapshot=self._snapshot(active)

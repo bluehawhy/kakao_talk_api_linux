@@ -37,8 +37,8 @@ function fixture(registered=false,reply={},stored={}){
     localStorage:{getItem:k=>stored[k]||null,setItem:(k,v)=>stored[k]=v,removeItem:k=>delete stored[k]},
     document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(n,f){events[n]=f;}},
     crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
-    fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;
-      calls.push({path,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
+    fetch:async(url,opts)=>{const rawPath=url.split("/v1/desktop-app")[1],path=rawPath==="/rooms?foreground_only=true"?"/rooms":rawPath,body=opts.body?JSON.parse(opts.body):undefined;
+      calls.push({path,rawPath,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
   vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual,events};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
@@ -195,6 +195,34 @@ test("stale installed timeout stays unknown until fresh UIA account confirmation
   assert.equal(f.el("chat-layout").hidden,false);
   assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.opts.method==="GET").length,1);
 });
+test("background verified account or active chat never auto-activates main through recent lookup",async()=>{
+  for(const source of ["background_main","foreground_room"]){
+    const f=fixture(true,{"/status":()=>({installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified",account_state_source:source})});
+    await flush();
+    assert.equal(f.el("chat-layout").hidden,false);
+    assert.equal(f.calls.filter(c=>c.path==="/rooms").length,0);
+    assert.match(f.el("account-help").textContent,/다른 창을 유지/);
+    await f.el("status-refresh").fire("click");
+    assert.equal(f.calls.filter(c=>c.path==="/rooms").length,0);
+    await f.el("rooms-refresh").fire("click");
+    assert.equal(f.calls.filter(c=>c.rawPath==="/rooms"&&c.opts.method==="GET").length,1);
+  }
+});
+test("foreground main auto recent uses no forced window activation; running and unknown labels remain distinct",async()=>{
+  let observation={installation:{client_ready:false,label:"설치 파일 있음 · 카카오톡 실행 중"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"running"};
+  const f=fixture(true,{"/status":()=>observation});await flush();
+  assert.match(f.el("install-status").textContent,/실행 중.*창을 확인하지 못했어요/);
+  assert.doesNotMatch(f.el("install-status").textContent,/실행 안 됨/);
+  assert.match(f.el("account-help").textContent,/다른 창에 가려졌거나 트레이/);
+  observation={installation:{client_ready:false,label:"설치 파일 있음 · 카카오톡 실행 상태 미확인"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"unknown"};
+  await f.el("status-refresh").fire("click");
+  assert.match(f.el("install-status").textContent,/실행 상태 미확인/);
+  assert.doesNotMatch(f.el("install-status").textContent,/실행 안 됨/);
+  observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified",account_state_source:"foreground_main"};
+  await f.el("status-refresh").fire("click");
+  assert.equal(f.calls.filter(c=>c.rawPath==="/rooms?foreground_only=true").length,1);
+});
+
 test("busy lifecycle, absent package and actual stopped process use distinct read-only guidance",async()=>{
   let observation={installation:{client_ready:false,label:"설치 중"},account_state:"unknown",account_state_reason:"lifecycle_busy"};
   const f=fixture(true,{"/status":()=>observation});

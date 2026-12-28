@@ -331,7 +331,7 @@ class PostInstallWorkerTests(unittest.TestCase):
 
 class VerifyInstalledDesktopTests(unittest.TestCase):
     def verify(
-        self, states, *, stage="complete", busy=False, job_id="fixture", runtime="process_exited", grace=False,
+        self, states, *, stage="complete", busy=False, job_id="fixture", runtime="process_exited", grace=False, processes=("unknown","unknown"),
     ):
         with (
             patch.object(main, "read_install_mode", return_value="installed"),
@@ -340,12 +340,37 @@ class VerifyInstalledDesktopTests(unittest.TestCase):
             patch.object(main, "launch_grace_elapsed", return_value=grace),
             patch.object(main, "install_progress", return_value={"stage": stage}),
             patch.object(main, "wait_for_kakao_window", AsyncMock(side_effect=states)),
+            patch.object(main, "_app_client_process_state",side_effect=processes),
             patch.object(main, "confirm_post_reinstall_notice", return_value=True) as notice,
             patch.object(main, "advance_installer") as advance,
             patch.object(main, "mark_reinstall_window") as state,
         ):
             asyncio.run(main.reconcile_installed_desktop(stage, job_id, set()))
         return notice, advance, state
+
+    def test_empty_title_search_can_find_stable_mapped_background_main(self):
+        with patch.object(main,"DesktopControl") as desktop,patch.object(main,"_app_main_window_ready",return_value=True) as mapped:
+            desktop.return_value.observe_kakao_windows.return_value="none"
+            self.assertEqual(asyncio.run(main.wait_for_kakao_window(samples=2,delay=0)),"client")
+            self.assertEqual(mapped.call_count,2)
+            mapped.return_value=False
+            self.assertEqual(asyncio.run(main.wait_for_kakao_window(samples=2,delay=0)),"none")
+            desktop.return_value.observe_kakao_windows.return_value="setup";mapped.reset_mock()
+            self.assertEqual(asyncio.run(main.wait_for_kakao_window(samples=2,delay=0)),"setup")
+            mapped.assert_not_called()
+
+    def test_missing_visible_window_is_not_a_process_exit(self):
+        for samples,expected in (
+                (("running","running"),("installed_client_unverified","process_running")),
+                (("stopped","stopped"),("installed_client_stopped","process_exited")),
+                (("unknown","unknown"),("installed_client_unverified","launch_unconfirmed")),
+                (("running","stopped"),("installed_client_unverified","launch_unconfirmed"))):
+            with self.subTest(samples=samples):
+                notice,advance,state=self.verify(["none"],stage="complete",runtime="process_running",processes=samples)
+                state.assert_called_once_with(*expected)
+                notice.assert_not_called();advance.assert_not_called()
+        _,_,state=self.verify(["none"],stage="installed_client_stopped",runtime="process_exited",processes=("running","running"))
+        state.assert_called_once_with("installed_client_unverified","process_running")
 
     def test_stage_deadline_belongs_to_the_current_stage_file(self):
         with TemporaryDirectory() as temp:

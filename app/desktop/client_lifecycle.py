@@ -41,10 +41,40 @@ def _matches(line, stat):
             == (os.major(stat.st_dev), os.minor(stat.st_dev)))
 
 
+
+def mapped_client_pid(client: Path, pid: int, proc: Path = Path("/proc")) -> bool:
+    """Exact installed PE mapping for one already independently verified PID."""
+    if type(pid) is not int or pid<=0:
+        return False
+    try:
+        process=proc/str(pid)
+        if process.stat().st_uid!=os.geteuid() or (process/"comm").read_text().strip().casefold() not in CLIENT_NAMES:
+            return False
+        stat=client.stat()
+        return any(_matches(row,stat) for row in (process/"maps").read_text(errors="replace").splitlines())
+    except (OSError,ValueError):
+        return False
+
+
+
+def mapped_main_window(client: Path, desktop: DesktopControl) -> bool:
+    """Exact mapped EWMH main, including an occluded one; no activation/UIA."""
+    # Local import avoids a dependency cycle through window_switch.
+    from app.desktop.window_switch import _measure
+    try:
+        target=_measure("main",None,desktop)
+        return mapped_client_pid(client,target.focus.pid) and _measure("main",None,desktop)==target
+    except (DesktopError,OSError,ValueError,KeyError):
+        return False
+
+
 def observe(client: Path) -> dict:
     try:
         process = process_state(client)
-        window = DesktopControl().observe_kakao_windows()
+        desktop=DesktopControl()
+        window = desktop.observe_kakao_windows()
+        if window=="none" and process=="running" and mapped_main_window(client,desktop):
+            window="client"
     except (OSError, DesktopError, ValueError):
         return {"state": "unknown", "window_ready": False}
     if window == "setup" or (window == "client" and process != "running"):

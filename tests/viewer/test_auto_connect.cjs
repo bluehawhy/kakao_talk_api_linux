@@ -25,7 +25,7 @@ function fixture(overrides={},initialStorage={},navigatorMock=undefined){
   const routes={"/device/check":validDevice,"/session":sessionReceipt,"/status":ready,"/rooms":list,"/session/logout":()=>({logged_out:true}),...overrides};
   const world={Date,URL,navigator:navigatorMock,token:"",manualRetryButtons:[get("screen-privilege-retry"),get("developer-privilege-retry")],privilegeCleanup:Promise.resolve(),manualStatus(){},validPrivilegeReceipt:()=>false,setSession(){},closePrivileged:()=>Promise.resolve(),queuePrivilegeLogout:()=>Promise.resolve(),destroyViewerFrame(){},connectViewer(){},
     location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",localStorage:{getItem:k=>stored[k]??null,setItem:(k,v)=>stored[k]=String(v),removeItem:k=>delete stored[k]},document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(){}},crypto:{randomUUID:()=>pending},clearTimeout(){},setTimeout(){},
-    fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;calls.push({path,body,opts,chatHidden:el("chat-layout").hidden});const result=await routes[path]?.(body,opts);const code=result?.httpStatus|| (result?200:404);return {ok:code>=200&&code<300,status:code,json:async()=>result?.data||result||{detail:{code:"not_found"}}};}};
+    fetch:async(url,opts)=>{const rawPath=url.split("/v1/desktop-app")[1],path=rawPath==="/rooms?foreground_only=true"?"/rooms":rawPath,body=opts.body?JSON.parse(opts.body):undefined;calls.push({path,rawPath,body,opts,chatHidden:el("chat-layout").hidden});const result=await routes[path]?.(body,opts);const code=result?.httpStatus|| (result?200:404);return {ok:code>=200&&code<300,status:code,json:async()=>result?.data||result||{detail:{code:"not_found"}}};}};
   vm.createContext(world);vm.runInContext(normalize+general,world);return {el,calls,stored,world};
 }
 const paths=f=>f.calls.map(c=>c.path);
@@ -34,6 +34,7 @@ test("valid registered cookie auto-connects once after load; logged-in layout vi
   let complete;const f=fixture({"/rooms":()=>new Promise(resolve=>complete=resolve)});await flush();
   assert.deepEqual(paths(f),["/device/check","/session","/status","/rooms"]);
   assert.equal(f.calls.at(-1).chatHidden,false,"verified login reveals chat before the list reply");
+  assert.equal(f.calls.at(-1).rawPath,"/rooms?foreground_only=true");
   assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("compose").disabled,true);assert.equal(f.el("recent").dataset.listState,"loading");
   assert.equal(f.calls[1].opts.credentials,"include");assert.equal(f.calls[1].opts.headers.Authorization,undefined);
   assert.equal(f.calls[2].opts.headers.Authorization,"Bearer "+session);
