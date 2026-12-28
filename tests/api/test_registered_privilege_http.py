@@ -144,6 +144,30 @@ class RegisteredPrivilegeHttpTests(TestCase):
         self.assertEqual(self.client.get("/internal/registered-screen/validate",
                                          headers={**SCREEN,"Cookie":raw}).status_code,401)
 
+    def test_gateway_forget_preserves_both_cookie_deletions(self):
+        proxy=TestClient(gateway.app,base_url="https://api.bluewaikiki.top")
+        self.addCleanup(proxy.close)
+        original=httpx.AsyncClient
+        def local(*args,**kwargs):
+            return original(transport=httpx.ASGITransport(app=main.app),base_url="http://desktop")
+        with patch("app.viewer.screen_transport.client",side_effect=local),patch.object(gateway.httpx,"AsyncClient",side_effect=local):
+            app_headers=self.enroll(proxy)
+            developer=self.privilege(app_headers,proxy)
+            raw=DEVICE_COOKIE+"="+proxy.cookies.get(DEVICE_COOKIE)+"; "+SCREEN_COOKIE+"="+proxy.cookies.get(SCREEN_COOKIE)
+            self.assertEqual(proxy.get(DEV+"/validate",headers=developer).status_code,200)
+            response=proxy.post(APP+"/device/forget",headers=BROWSER,json={})
+            self.assertEqual(response.status_code,200)
+            cookies=response.headers.get_list("set-cookie")
+            self.assertEqual(len(cookies),2)
+            self.assertEqual({value.split("=",1)[0] for value in cookies},{DEVICE_COOKIE,SCREEN_COOKIE})
+            self.assertTrue(all("Max-Age=0" in value for value in cookies))
+            self.assertIsNone(proxy.cookies.get(DEVICE_COOKIE))
+            self.assertIsNone(proxy.cookies.get(SCREEN_COOKIE))
+            self.assertEqual(proxy.get(APP+"/device/check",headers=BROWSER).status_code,401)
+            self.assertEqual(proxy.get(DEV+"/validate",headers={**developer,"Cookie":raw}).status_code,401)
+            self.assertEqual(self.client.get("/internal/registered-screen/validate",headers={**SCREEN,"Cookie":raw}).status_code,401)
+        self.generic.assert_not_called()
+
     def test_gateway_private_preflight_and_unapproved_routes(self):
         app_headers=self.enroll(); developer=self.privilege(app_headers)
         cookie=self.client.cookies.get(DEVICE_COOKIE)

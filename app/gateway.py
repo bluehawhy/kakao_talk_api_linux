@@ -201,13 +201,18 @@ async def proxy_http(path: str, request: Request) -> Response:
         )
     response_headers = {
         key: value for key, value in upstream.headers.items()
-        if key.lower() not in HOP_HEADERS and key.lower() not in {"content-encoding", "content-length"}
+        if key.lower() not in HOP_HEADERS and key.lower() not in {"content-encoding", "content-length", "set-cookie"}
     }
-    return Response(
+    response = Response(
         content=upstream.content,
         status_code=upstream.status_code,
         headers=response_headers,
     )
+    # Set-Cookie is not comma-combinable (Expires itself contains a comma).
+    # Device forget must independently expire both the device and screen cookies.
+    response.raw_headers.extend((b"set-cookie", value) for key, value in upstream.headers.raw
+                                if key.lower() == b"set-cookie")
+    return response
 
 
 async def relay_registered_viewer(websocket: WebSocket) -> None:
