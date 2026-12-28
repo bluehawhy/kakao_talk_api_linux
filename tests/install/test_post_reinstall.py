@@ -177,6 +177,89 @@ class FinishAndNoticeTests(unittest.TestCase):
             self.assertEqual(desktop.observe_kakao_windows(), "client")
             focus.assert_not_called()
 
+    def test_empty_visible_search_checks_stable_exact_active_main_without_keyboard_action(self):
+        desktop=control.DesktopControl()
+        for title,wmclass in (("KakaoTalk","KakaoTalkUI.exe"),("카카오톡","KakaoTalk.exe")):
+            with self.subTest(title=title), patch.object(control.subprocess,"run",side_effect=[
+                    self.visible_windows(),self.visible_windows()]), patch.object(control,"_run") as read, \
+                    patch.object(control,"installer_log") as log:
+                def reply(*args,**kwargs):
+                    if args==("xdotool","getactivewindow"):
+                        return b"200\n"
+                    if args==("xdotool","getwindowname","200"):
+                        return title.encode()+b"\n"
+                    if args==("xprop","-id","0xc8","-notype","WM_CLASS"):
+                        return ('WM_CLASS = "'+wmclass+'", "'+wmclass+'"\n').encode()
+                    if args==("env","LC_ALL=C","xwininfo","-id","0xc8"):
+                        return b"  Map State: IsViewable\n"
+                    self.fail(f"unexpected command {args!r}")
+                read.side_effect=reply
+                self.assertEqual(desktop.observe_kakao_windows(),"client")
+                self.assertEqual(read.call_count,8)
+                self.assertEqual(log.call_args.args,("installer_complete","active_main_window_verified"))
+
+    def test_empty_visible_search_rejects_other_titles_classes_and_races(self):
+        desktop=control.DesktopControl()
+        cs=b'WM_CLASS = "kakaotalkui.exe", "kakaotalkui.exe"\n'
+        mapped=b"  Map State: IsViewable\n"
+        for evidence,expected in (
+                ([b"200",b"synthetic room"],"none"),
+                ([b"200",b"KakaoTalk Setup"],"none"),
+                ([b"200",b"KakaoTalk",b'WM_CLASS = "other.exe", "other.exe"'],"none"),
+                ([b"200",b"KakaoTalk",b'WM_CLASS = "kakaotalkui.exe", "other.exe"'],"none"),
+                ([b"garbage"],None),
+                ([b"200",b"KakaoTalk",b'WM_CLASS = malformed'],None),
+                ([b"200",b"KakaoTalk",cs,b"Map State: IsUnMapped"],None),
+                ([b"200",b"KakaoTalk",cs,mapped,b"changed"],None),
+                ([b"200",b"KakaoTalk",cs,mapped,b"KakaoTalk",b'WM_CLASS = "else.exe", "else.exe"'],None),
+                ([b"200",b"KakaoTalk",cs,mapped,b"KakaoTalk",cs,mapped,b"201"],None),
+                ([control.DesktopError("unavailable")],None)):
+            with self.subTest(evidence=evidence), patch.object(control.subprocess,"run",side_effect=[
+                    self.visible_windows(),self.visible_windows()]), patch.object(control,"_run",side_effect=evidence) as read, \
+                    patch.object(control,"installer_log") as log:
+                if expected is None:
+                    with self.assertRaises(control.DesktopError):
+                        desktop.observe_kakao_windows()
+                else:
+                    self.assertEqual(desktop.observe_kakao_windows(),expected)
+                log.assert_not_called()
+                self.assertTrue(all(c.args[:2] in {("xdotool","getactivewindow"),
+                    ("xdotool","getwindowname"),("xprop","-id"),("env","LC_ALL=C")} for c in read.call_args_list))
+
+    def test_empty_search_and_verified_no_active_window_preserves_none(self):
+        desktop=control.DesktopControl()
+        receipt=b"_NET_ACTIVE_WINDOW: window id # 0x0\n"
+        for start in (b"0\n",control.DesktopCommandError("no active",kind="exit",returncode=1)):
+            with self.subTest(start=start), patch.object(control.subprocess,"run",side_effect=[
+                    self.visible_windows(),self.visible_windows()]), patch.object(control,"_run",side_effect=[
+                        start,receipt]) as read:
+                self.assertEqual(desktop.observe_kakao_windows(),"none")
+                self.assertEqual(read.call_args.args,("xprop","-root","-notype","_NET_ACTIVE_WINDOW"))
+                self.assertEqual(read.call_count,2)
+        for receipt in (b"_NET_ACTIVE_WINDOW: not found.\n",
+                        b"_NET_ACTIVE_WINDOW: window id # 0x123\n",
+                        b"_NET_ACTIVE_WINDOW: window id # 0x0, 0x123\n",
+                        b"prefix _NET_ACTIVE_WINDOW: window id # 0x0\n",
+                        control.DesktopError("no display")):
+            with self.subTest(receipt=receipt), patch.object(control.subprocess,"run",side_effect=[
+                    self.visible_windows(),self.visible_windows()]), patch.object(control,"_run",side_effect=[
+                        b"0",receipt]), self.assertRaises(control.DesktopError):
+                desktop.observe_kakao_windows()
+        for error in (control.DesktopCommandError("bad display",kind="exit",returncode=2),
+                      control.DesktopCommandError("timeout",kind="timeout")):
+            with patch.object(control.subprocess,"run",side_effect=[
+                    self.visible_windows(),self.visible_windows()]), patch.object(control,"_run",side_effect=error) as read, \
+                    self.assertRaises(control.DesktopError):
+                desktop.observe_kakao_windows()
+            read.assert_called_once_with("xdotool","getactivewindow",timeout=2)
+
+    def test_setup_precedence_with_empty_client_search(self):
+        desktop=control.DesktopControl()
+        with patch.object(control.subprocess,"run",side_effect=[
+                self.visible_windows(b"100\n"),self.visible_windows()]), patch.object(control,"_run") as read:
+            self.assertEqual(desktop.observe_kakao_windows(),"setup")
+            read.assert_not_called()
+
     def test_bad_x_display_is_not_a_no_window_result(self):
         desktop = control.DesktopControl()
         with patch.object(control.subprocess, "run", return_value=SimpleNamespace(

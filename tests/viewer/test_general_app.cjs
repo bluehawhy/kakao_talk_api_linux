@@ -122,3 +122,67 @@ test("developer disclosure starts collapsed; opening invalidates staged room and
   assert.equal(f.el("send").disabled,true);
   assert.equal(f.el("developer-summary")["aria-expanded"],"false");
 });
+test("stale installed timeout stays unknown until fresh UIA account confirmation; unknown status makes no automatic room or write calls",async()=>{
+  let observation={installation:{client_ready:false,label:"설치 파일 확인 · 카카오톡 창 대기 시간 초과"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"running"};
+  const f=fixture(true,{"/status":()=>observation});
+  await flush();await f.el("connect").fire("click");
+  assert.match(f.el("install-status").textContent,/카카오톡 창을 확인하지 못했어요/);
+  assert.match(f.el("account-help").textContent,/아래 화면 연결에서 실제 카카오톡 창을 열고 상태 확인/);
+  assert.equal(f.el("chat-layout").hidden,true);
+  const before=f.calls.length;await f.el("status-refresh").fire("click");
+  assert.deepEqual(f.calls.slice(before).map(c=>[c.opts.method,c.path]),[["GET","/status"]]);
+  observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인",readiness_source:"fresh_uia"},account_state:"logged_in",account_state_reason:"uia_verified",client_process_state:"running"};
+  await f.el("status-refresh").fire("click");
+  assert.match(f.el("install-status").textContent,/카카오톡 창 UIA 확인 · 로그인 확인/);
+  assert.equal(f.el("chat-layout").hidden,false);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.opts.method==="GET").length,1);
+});
+test("busy lifecycle, absent package and actual stopped process use distinct read-only guidance",async()=>{
+  let observation={installation:{client_ready:false,label:"설치 중"},account_state:"unknown",account_state_reason:"lifecycle_busy"};
+  const f=fixture(true,{"/status":()=>observation});
+  await flush();await f.el("connect").fire("click");
+  assert.match(f.el("install-status").textContent,/작업 진행 중/);
+  assert.match(f.el("account-help").textContent,/완료된 뒤/);
+  observation={installation:{client_ready:false,label:"설치 필요"},account_state:"unknown",account_state_reason:"package_not_installed"};
+  await f.el("status-refresh").fire("click");
+  assert.match(f.el("account-help").textContent,/개발자 도구.*설치 상태/);
+  observation={installation:{client_ready:false,label:"설치됨"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"stopped"};
+  await f.el("status-refresh").fire("click");
+  assert.match(f.el("install-status").textContent,/실행되지 않았습니다/);
+  assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session"]);
+});
+test("loss of fresh account proof invalidates staged local room without dispatch or retry",async()=>{
+  let observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
+  const f=fixture(true,{"/status":()=>observation});
+  await flush();await f.el("connect").fire("click");
+  await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="synthetic draft";await f.el("stage").fire("click");
+  assert.equal(f.el("send").disabled,false);
+  observation={installation:{client_ready:false,label:"확인 실패"},account_state:"logged_in",account_state_reason:"uia_unverified"}; // contradictory stale account
+  await f.el("status-refresh").fire("click");
+  assert.equal(f.el("send").disabled,true);assert.equal(f.el("chat-layout").hidden,true);
+  assert.equal(f.el("compose").value,"synthetic draft");
+  await f.el("send").fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
+});
+
+test("status uncertainty preserves a typed unsent draft; fresh login still requires explicit room reread",async()=>{
+  let observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
+  const f=fixture(true,{"/status":()=>observation});
+  await flush();await f.el("connect").fire("click");
+  await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="local unsent text";f.el("compose").fire("input");
+  assert.equal(f.el("stage").disabled,false);
+  observation={installation:{client_ready:false,label:"상태 확인"},account_state:"unknown",account_state_reason:"lifecycle_changed"};
+  await f.el("status-refresh").fire("click");
+  assert.match(f.el("install-status").textContent,/상태가 바뀌어 다시 확인 필요/);
+  assert.equal(f.el("compose").value,"local unsent text");
+  const before=f.calls.length;await f.el("stage").fire("click");await f.el("room-refresh").fire("click");
+  assert.equal(f.calls.length,before);
+  observation={installation:{client_ready:false,label:"설치 준비"},account_state:"unknown",account_state_reason:"lifecycle_unverified"};
+  await f.el("status-refresh").fire("click");assert.match(f.el("install-status").textContent,/설치\/실행 상태 확인 필요/);
+  observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
+  await f.el("status-refresh").fire("click");
+  assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("stage").disabled,true);
+  await f.el("room-refresh").fire("click");assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("stage").disabled,false);
+});

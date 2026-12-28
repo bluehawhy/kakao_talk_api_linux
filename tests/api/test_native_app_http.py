@@ -44,6 +44,108 @@ class NativeAppHttpTests(TestCase):
         self.client=TestClient(main.app,base_url="https://api.bluewaikiki.top")
         self.addCleanup(self.client.close)
 
+    def status_fixture(self,*,stage="installed_launch_timed_out",runtime="launch_timed_out",ready=False,
+                       installed=True,reinstall_status=None,busy=False,reinstallation=False,restart=False):
+        """Test actual HTTP entry without contacting Wine or touching state files."""
+        from contextlib import contextmanager
+        @contextmanager
+        def fixture():
+            installation={"stage":stage,"install_mode":"installed" if installed else "install_required",
+                          "package_installed":installed,"client_ready":ready,"success":ready,
+                          "label":"reported stage label","result":"success" if ready else "pending",
+                          "reinstall_status":reinstall_status}
+            data={"status":"ok","runtime":runtime,"installation":installation}
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(main,"health",return_value=data))
+                stack.enter_context(patch.object(main,"runtime_state",return_value=runtime))
+                stack.enter_context(patch.object(main,"install_progress",return_value=installation))
+                stack.enter_context(patch.object(main,"lifecycle_busy",return_value=busy))
+                stack.enter_context(patch.object(main,"reinstall_active",return_value=reinstallation))
+                stack.enter_context(patch.object(main,"restart_pending",restart))
+                yield data
+        return fixture()
+
+    def test_status_stale_stage_reconciles_from_exact_uia_only(self):
+        headers=self.native()
+        for stage,runtime,state in (
+            ("installed_launch_timed_out","launch_timed_out","logged_in"),
+            ("installed_client_stopped","process_exited","login_required"),
+            ("reinstall_launch_unconfirmed","launch_unconfirmed","logged_in")):
+            with self.status_fixture(stage=stage,runtime=runtime) as raw, \
+                    patch.object(main,"account_state",return_value=state) as observe, \
+                    patch.object(main,"_app_client_process_state") as process, \
+                    patch.object(main,"mark_reinstall_window") as write:
+                res=self.client.get(P+"/status",headers=headers)
+                self.assertEqual(res.status_code,200,res.text)
+                body=res.json()
+                self.assertEqual(body["account_state"],state)
+                self.assertEqual(body["account_state_reason"],"uia_verified")
+                self.assertTrue(body["installation"]["client_ready"])
+                self.assertTrue(body["installation"]["success"])
+                self.assertEqual(body["installation"]["result"],"success")
+                self.assertEqual(body["installation"]["readiness_source"],"uia_account")
+                self.assertEqual(body["installation"]["reported_label"],raw["installation"]["label"])
+                self.assertEqual(body["runtime"],runtime)
+                self.assertEqual(body["installation"]["stage"],stage)
+                self.assertFalse(raw["installation"]["client_ready"])
+                self.assertEqual(raw["installation"]["result"],"pending")
+                observe.assert_called_once()
+                process.assert_not_called()
+                write.assert_not_called()
+
+    def test_status_unknown_never_infers_ready_from_process(self):
+        headers=self.native()
+        with self.status_fixture() as raw, patch.object(main,"account_state",return_value="unknown"), \
+                patch.object(main,"_app_client_process_state",return_value="running"):
+            body=self.client.get(P+"/status",headers=headers).json()
+            self.assertEqual(body["account_state"],"unknown")
+            self.assertEqual(body["account_state_reason"],"uia_unverified")
+            self.assertEqual(body["client_process_state"],"running")
+            self.assertFalse(body["installation"]["client_ready"])
+            self.assertEqual(body["installation"],raw["installation"])
+
+    def test_status_never_probes_during_install_lifecycle_recovery_or_unauthenticated(self):
+        headers=self.native()
+        scenarios=(
+            ({"installed":False},"package_not_installed"),
+            ({"stage":"kakao_installation","runtime":"installing"},"lifecycle_unverified"),
+            ({"stage":"launching","runtime":"launching"},"lifecycle_unverified"),
+            ({"stage":"reinstall_confirmation_required"},"lifecycle_unverified"),
+            ({"reinstall_status":"recovery_required"},"lifecycle_busy"),
+            ({"busy":True},"lifecycle_busy"),
+            ({"reinstallation":True},"lifecycle_busy"),
+            ({"restart":True},"lifecycle_busy"),
+            ({"runtime":"resetting"},"lifecycle_unverified"),
+        )
+        for options,reason in scenarios:
+            with self.subTest(options=options), self.status_fixture(**options), \
+                    patch.object(main,"account_state") as observe, \
+                    patch.object(main,"_app_client_process_state") as process:
+                body=self.client.get(P+"/status",headers=headers).json()
+                self.assertEqual(body["account_state"],"unknown")
+                self.assertEqual(body["account_state_reason"],reason)
+                self.assertEqual(body["client_process_state"],"unknown")
+                observe.assert_not_called()
+                process.assert_not_called()
+        with patch.object(main,"account_state") as observe:
+            self.assertEqual(self.client.get(P+"/status").status_code,401)
+            observe.assert_not_called()
+
+    def test_status_drops_positive_proof_if_lifecycle_changes(self):
+        headers=self.native()
+        with self.status_fixture() as raw, patch.object(main,"account_state") as observe, \
+                patch.object(main,"_app_client_process_state") as process:
+            def changed(*args):
+                raw["installation"]["stage"]="launching"
+                return "logged_in"
+            observe.side_effect=changed
+            body=self.client.get(P+"/status",headers=headers).json()
+            self.assertEqual(body["account_state"],"unknown")
+            self.assertEqual(body["account_state_reason"],"lifecycle_unverified")
+            self.assertFalse(body["installation"]["client_ready"])
+            self.assertNotIn("readiness_source",body["installation"])
+            process.assert_not_called()
+
     @staticmethod
     def generic_viewer(url,headers,timeout):
         return Mock(status_code=200 if headers.get("Authorization")==ADMIN["Authorization"] else 401)
@@ -138,7 +240,7 @@ class NativeAppHttpTests(TestCase):
 
     def test_status_login_only_from_native_proof_and_logout_refused(self):
         headers=self.native()
-        with patch.object(main,"health",return_value={"installation":{"client_ready":True}}), patch.object(main,"account_state",return_value="logged_in"):
+        with self.status_fixture(stage="complete",runtime="process_running",ready=True), patch.object(main,"account_state",return_value="logged_in"):
             self.assertEqual(self.client.get(P+"/status",headers=headers).json()["account_state"],"logged_in")
         self.assertEqual(self.client.post(P+"/kakao/logout",headers=headers,json={"confirm":True}).json()["detail"]["code"],"app_kakao_logout_unverified")
         self.assertEqual(self.client.post(P+"/kakao/login",headers=headers,json={"username":"sensitive-invalid-value","password":123}).json(),{"detail":{"code":"direct_kakao_login_removed"}})

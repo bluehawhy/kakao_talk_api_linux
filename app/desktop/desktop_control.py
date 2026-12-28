@@ -291,10 +291,82 @@ class DesktopControl:
                 return set()
             raise DesktopError("KakaoTalk window check unavailable")
 
+        def active_main_fallback() -> bool:
+            # A visible-name regex search can miss an actual Wine main
+            # window even while that exact HWND is active (observed on Xvfb).
+            # Do not activate or scan unrelated windows, and do not interpret
+            # an arbitrary chat title or another process as the main client.
+            def xid(command: str, *, allow_empty=False) -> int:
+                try:
+                    raw=_run("xdotool",command,timeout=2).strip()
+                except DesktopCommandError as exc:
+                    if not allow_empty or exc.kind!="exit" or exc.returncode!=1:
+                        raise
+                    raw=b"0"
+                if not re.fullmatch(rb"[0-9]{1,10}",raw) or not 0<=int(raw)<=0xffffffff:
+                    raise DesktopError("KakaoTalk active window check unverified")
+                value=int(raw)
+                if value==0:
+                    # Legitimate headless/no-active state after two empty
+                    # searches. Do not turn a missing property, nonzero ID,
+                    # command outage or partial parse into "none".
+                    if not allow_empty:
+                        raise DesktopError("KakaoTalk active window check unverified")
+                    prop=_run("xprop","-root","-notype","_NET_ACTIVE_WINDOW",timeout=2)
+                    if not re.fullmatch(rb"_NET_ACTIVE_WINDOW: window id # 0x0(?:\n)?",prop):
+                        raise DesktopError("KakaoTalk active window absence unverified")
+                return value
+
+            def title(window: int) -> str:
+                try:
+                    return _run("xdotool","getwindowname",str(window),
+                                timeout=2).decode("utf-8").removesuffix("\n")
+                except UnicodeError:
+                    raise DesktopError("KakaoTalk active window check unverified") from None
+
+            def window_class(window: int) -> str:
+                raw=_run("xprop","-id",hex(window),"-notype","WM_CLASS",timeout=2)
+                match=re.fullmatch(rb'WM_CLASS\s*=\s*"([A-Za-z0-9.]+)",\s*"([A-Za-z0-9.]+)"\s*',raw)
+                if not match:
+                    raise DesktopError("KakaoTalk active window class unverified")
+                left,right=(part.decode("ascii").lower() for part in match.groups())
+                return left if left==right else ""
+
+            def viewable(window: int) -> bool:
+                raw=_run("env","LC_ALL=C","xwininfo","-id",hex(window),timeout=2)
+                states=re.findall(rb"^\s*Map State:\s*([A-Za-z]+)\s*$",raw,re.M)
+                if len(states)!=1:
+                    raise DesktopError("KakaoTalk active window map unverified")
+                return states[0]==b"IsViewable"
+
+            # This is readiness (not keyboard ownership). The active
+            # client's focused child may differ from its top-level XID; UIA
+            # login and all actual action paths independently check focus.
+            active=xid("getactivewindow",allow_empty=True)
+            if active==0:
+                return False
+            first_title=title(active)
+            if first_title not in {"KakaoTalk","카카오톡"}:
+                return False
+            first_class=window_class(active)
+            if first_class not in {"kakaotalkui.exe","kakaotalk.exe"}:
+                return False
+            if not viewable(active):
+                raise DesktopError("KakaoTalk active window map unverified")
+            if (title(active)!=first_title or window_class(active)!=first_class or
+                    not viewable(active) or xid("getactivewindow")!=active):
+                raise DesktopError("KakaoTalk active window changed")
+            return True
+
         setup = visible_ids(_SETUP_WINDOW)
         client = visible_ids(_CLIENT_WINDOW)
         if not setup:
-            return "client" if client else "none"
+            if client:
+                return "client"
+            if active_main_fallback():
+                installer_log("installer_complete","active_main_window_verified")
+                return "client"
+            return "none"
         if client:
             # A mapped installer can remain behind the actual login window.
             # Use the real X11 focus, not active_window()'s visible-area

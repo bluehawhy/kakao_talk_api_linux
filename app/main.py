@@ -3508,14 +3508,102 @@ def logout_app_viewer():
 from app.handler.app_account import account_state, logout_account
 
 
+_APP_ACCOUNT_IDLE_STAGES = frozenset({
+    "complete", "installed_client_stopped", "installed_launch_timed_out",
+    "reinstall_launch_unconfirmed",
+})
+_APP_ACCOUNT_IDLE_RUNTIME = frozenset({
+    "process_running", "process_exited", "launch_timed_out", "launch_unconfirmed", "unknown",
+})
+
+
+class _AppStatusChanged(DesktopError):
+    """A status sample cannot complete after the lifecycle gate changes."""
+
+
+def _app_account_probe_reason(data):
+    installation=data.get("installation",{})
+    if (restart_pending or lifecycle_busy() or reinstall_active() or
+            installation.get("reinstall_status") in reinstall.ACTIVE | {"recovery_required"}):
+        return "lifecycle_busy"
+    if (installation.get("install_mode")!="installed" or
+            installation.get("package_installed") is not True):
+        return "package_not_installed"
+    if (installation.get("stage") not in _APP_ACCOUNT_IDLE_STAGES or
+            data.get("runtime") not in _APP_ACCOUNT_IDLE_RUNTIME):
+        return "lifecycle_unverified"
+    return None
+
+
+def _app_account_source(data):
+    installation=data.get("installation",{})
+    return (data.get("runtime"),installation.get("stage"),
+            installation.get("install_mode"),installation.get("package_installed"),
+            installation.get("reinstall_status"))
+
+
+def _app_client_process_state():
+    """Supplemental exact installed PE mapping fact; never account evidence."""
+    try:
+        client=reinstall.installed_package(reinstall.instance().prefix).client
+        state=client_lifecycle.process_state(client)
+        return state if state in {"running","stopped","unknown"} else "unknown"
+    except (OSError,ValueError,reinstall.ReinstallError):
+        return "unknown"
+
+
 @app.get("/v1/desktop-app/status")
 def native_app_status(authorization: str|None=Header(default=None)):
     def auth():
         authorize_viewer_session(authorization)
     auth()
     data=health()
-    data["account_state"]=(account_state(_current_chat,auth)
-                           if data.get("installation",{}).get("client_ready") else "unknown")
+    initial=_app_account_source(data)
+    reason=_app_account_probe_reason(data)
+    observed="unknown"
+    process="unknown"
+    if reason is None:
+        changed=False
+        def guarded_auth():
+            auth()
+            # Check again before each native read. This is a read-only
+            # snapshot, not a lifecycle task or a permission to launch.
+            live={"runtime":runtime_state(),"installation":install_progress()}
+            if _app_account_probe_reason(live) is not None or _app_account_source(live)!=initial:
+                raise _AppStatusChanged()
+        try:
+            guarded_auth()
+            observed=account_state(_current_chat,guarded_auth)
+            guarded_auth()
+            # Process mapping is a diagnostic only. Do not infer sign-in or
+            # readiness from a live executable without the exact UIA proof.
+            if observed=="unknown":
+                process=_app_client_process_state()
+            guarded_auth()
+        except _AppStatusChanged:
+            observed="unknown"
+            changed=True
+        data=health()
+        reason=_app_account_probe_reason(data)
+        if reason is None and (changed or _app_account_source(data)!=initial):
+            reason="lifecycle_changed"
+        if reason is None and observed not in {"logged_in","login_required"}:
+            reason="uia_unverified"
+        if reason is not None:
+            observed="unknown"
+            if reason!="uia_unverified":
+                process="unknown"
+    auth()
+    # Do not mutate the health/lifecycle data or any stage files. A current
+    # positive UIA proof can correct ONLY this authenticated app response.
+    data={**data,"installation":dict(data.get("installation",{}))}
+    if observed in {"logged_in","login_required"}:
+        data["installation"].update(reported_label=data["installation"].get("label"),
+                                    readiness_source="uia_account",client_ready=True,
+                                    success=True,result="success",label="카카오톡 창 UIA 확인")
+        reason="uia_verified"
+    data.update(account_state=observed,account_state_reason=reason,
+                client_process_state=process)
     return JSONResponse(data,headers=NO_STORE)
 
 
