@@ -1172,13 +1172,13 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
             "clipped_or_limited":clipped or limited}
 
 
-def capture(hybrid, expected_room, authorize):
+def capture(hybrid, expected_room, authorize, *, expected_focus=None):
     """Read active native bubbles; at most three captures and two verified resizes."""
     deadline=time.monotonic()+MAX_SECONDS
     with desktop_transaction(timeout=3):
         authorize()
         focus=current_focus()
-        if focus.title!=expected_room:
+        if focus.title!=expected_room or (expected_focus is not None and focus!=expected_focus):
             raise BubbleReadError("visible_bubbles_room_changed")
         expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
         binding=_owned_geometry(hybrid,focus,authorize)

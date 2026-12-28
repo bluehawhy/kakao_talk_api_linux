@@ -30,6 +30,7 @@ app.add_middleware(
     ],
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    allow_credentials=True,
     expose_headers=["X-Kakao-Window-Id", "X-Kakao-Window-Region"],
 )
 
@@ -49,6 +50,10 @@ async def strip_public_api_prefix(request: Request, call_next):
 
 
 def upstream_for(path: str) -> str:
+    # All native app auth/session/action endpoints live in the desktop
+    # service, where the revocable registration DB and desktop guard live.
+    if path.startswith("v1/desktop-app/"):
+        return DESKTOP_URL
     if path in {"v1/desktop/chat-send", "v1/desktop/chat-history"} or path.startswith(("v1/desktop/chat-send/", "v1/desktop/chat-history/")):
         return DESKTOP_URL
     if path in {
@@ -71,7 +76,7 @@ async def proxy_http(path: str, request: Request) -> Response:
     # Retired standalone endpoints must not reach an older Desktop worker
     # during a rolling release. Browser viewer sessions remain independent.
     if any(path == prefix or path.startswith(prefix + "/")
-           for prefix in ("internal", "mcp", "v1/desktop/dot-screen")):
+           for prefix in ("internal", "mcp", "v1/desktop/dot-screen", "v1/desktop/chat-send/app-device-admin")):
         return Response(status_code=404)
     base = upstream_for(path)
     suffix = "/" + path if path else "/"

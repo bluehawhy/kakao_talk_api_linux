@@ -1956,7 +1956,7 @@ class HybridRoom:
         data,row=self._park_exact_result(shell,data,exact[0],name,authorize,strict=True)
         return self.select_open(shell,data,row,name,authorize=authorize)
 
-    def select_open(self,shell,data,row,name,*,authorize,direct_only=False):
+    def select_open(self,shell,data,row,name,*,authorize,direct_only=False,selection_guard=None):
         with phase(Phase.SELECT_ROOM):
             if row not in result_rows(data):
                 _reject("hybrid_result_unverified")
@@ -1971,7 +1971,7 @@ class HybridRoom:
             if direct_only:
                 self._invoke_reviewed_result(shell,data,row,authorize)
             else:
-                self._click_verified_result(shell,data,row,authorize,name=name)
+                self._click_verified_result(shell,data,row,authorize,name=name,**({"selection_guard":selection_guard} if selection_guard is not None else {}))
         with phase(Phase.VERIFY_NEW_WINDOW):
             deadline=time.monotonic()+4
             while time.monotonic()<deadline:
@@ -2239,7 +2239,7 @@ class HybridRoom:
             return point
         _reject("hybrid_control_unverified")
 
-    def _click_verified_result(self,shell,data,row,authorize,*,name=None):
+    def _click_verified_result(self,shell,data,row,authorize,*,name=None,selection_guard=None):
         if name is not None and "_uia_exact_result" in data:
             frame_guard=self._uia_result_action_guard(shell,data,row,authorize,name)
         else:
@@ -2249,8 +2249,12 @@ class HybridRoom:
         # remains; the result-only scoped path never changes output/draft/send.
         def final():
             if frame_guard is None:
+                if selection_guard is not None:
+                    selection_guard()
                 return self._guard_click_frame(shell,data,authorize,point)
             scoped=frame_guard(point,final=True)
+            if selection_guard is not None:
+                selection_guard()
             if scoped:
                 # The additional result enumeration may have consumed time:
                 # reprove native exact same selected geometry and hit once.

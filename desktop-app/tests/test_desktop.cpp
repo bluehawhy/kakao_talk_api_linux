@@ -1,0 +1,288 @@
+#include "apiclient.h"
+#include "mainwindow.h"
+#include <QApplication>
+#include <QLineEdit>
+#include <QJsonArray>
+#include <QLabel>
+#include <QMessageBox>
+#include <QTimer>
+#include <QListWidget>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QSettings>
+#include <QTemporaryDir>
+#include <QtTest/QtTest>
+#include <functional>
+
+class FakeApi final : public ApiClient {
+public:
+    int calls=0, draftCalls=0, sendCalls=0, readCalls=0;
+    QString chosen, favorite;
+    int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
+    bool loggedIn=false,credentialsExact=false;
+    bool wrongRoom=false, sessionBodyEmpty=false;
+    void request(const QString &method,const QString &path,const QJsonObject &body,
+                 std::function<void(ApiResult)> done) override {
+        ++calls;
+        ApiResult result{};
+        result.status=200;
+        if(path=="/v1/desktop-app/enroll") result.body={{"device_token","synthetic-device"}};
+        else if(path=="/v1/desktop-app/session"){sessionBodyEmpty=body.isEmpty();result.body={{"session_token","synthetic-viewer"}};}
+        else if(path=="/v1/desktop-app/status") result.body={{"installation",QJsonObject{
+            {"client_ready",installationStage==3},{"wine_install_available",installationStage==0},
+            {"kakao_install_available",installationStage==1},{"package_installed",installationStage==2},
+            {"stage",installationStage==2?"installed_client_stopped":""}}},
+            {"account_state",loggedIn?"logged_in":"unknown"}};
+        else if(path=="/v1/desktop-app/wine/install"){++wineCalls;}
+        else if(path=="/v1/desktop-app/kakao/install"){++kakaoCalls;}
+        else if(path=="/v1/desktop-app/lifecycle"){++startCalls;}
+        else if(path=="/v1/desktop-app/kakao/login"){
+            ++loginCalls;
+            credentialsExact=body.value("username")=="synthetic-account"&&body.value("password")=="synthetic-password";
+            result.body={{"state","submitted_unconfirmed"}};
+        }
+        else if(path=="/v1/desktop-app/rooms" && method=="GET"){
+            QJsonArray rows;
+            for(int i=0;i<6;i++)
+                rows.append(QJsonObject{{"id",QString::number(i)},{"name","Same label"},{"can_open",true}});
+            QJsonArray favorites;
+            if(!favorite.isEmpty()) favorites.append(QJsonObject{{"id",favorite},{"name","Same label"},{"can_open",true},{"favorite",true}});
+            result.body={{"state","recent"},{"rooms",rows},{"favorites",favorites}};
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="open"){
+            chosen=body.value("id").toString();
+            result.body={{"state","opened"},{"room_id","room-"+chosen},{"name","Same label"}};
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite"){
+            favorite=body.value("id").toString();
+            result.body={{"state","favorited"}};
+        }else if(path.startsWith("/v1/desktop-app/room?")){
+            ++readCalls;
+            result.body={{"room_id",wrongRoom?"incorrect":"room-"+chosen},{"name","Same label"},
+                         {"messages",QJsonArray{
+                          QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
+                          QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
+        }else if(path=="/v1/desktop-app/action" && body.value("action")=="draft"){
+            ++draftCalls;result.body={{"state","draft_verified"}};
+        }else if(path=="/v1/desktop-app/action" && body.value("action")=="send"){
+            ++sendCalls;result.body={{"state","dispatched_unconfirmed"}};
+        }else result.status=503;
+        done(result);
+    }
+};
+
+class DesktopTest final : public QObject {
+    Q_OBJECT
+private slots:
+    void initTestCase(){
+        QVERIFY(settings_.isValid());
+        QCoreApplication::setOrganizationName("KakaoDesktopSyntheticTest");
+        QCoreApplication::setApplicationName("KakaoDesktopSyntheticTest");
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,settings_.path());
+    }
+    void initialStateBlocksSending(){
+        FakeApi api;
+        MainWindow window(&api);
+        window.show();
+        auto *compose=window.findChild<QPlainTextEdit*>("composeMessage");
+        auto *send=window.findChild<QPushButton*>("sendMessage");
+        auto *input=window.findChild<QPushButton*>("inputDraft");
+        QVERIFY(compose && send && input);
+        QVERIFY(!compose->isEnabled());
+        QVERIFY(!input->isEnabled());
+        QVERIFY(!send->isEnabled());
+        compose->setPlainText(QStringLiteral("테스트 초안"));
+        QVERIFY(!input->isEnabled());
+        QVERIFY(!send->isEnabled());
+        send->click();
+        input->click();
+        QCOMPARE(api.calls,0);
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        QVERIFY(recent && favorites);
+        QCOMPARE(recent->count(),0);
+        QCOMPARE(favorites->count(),0);
+    }
+    void loginSecretsMasked(){
+        FakeApi api;
+        MainWindow window(&api);
+        auto *code=window.findChild<QLineEdit*>("deviceCode");
+        auto *kakao=window.findChild<QLineEdit*>("kakaoPassword");
+        QVERIFY(code && kakao);
+        QVERIFY(!window.findChild<QLineEdit*>("viewerPassword"));
+        QCOMPARE(code->echoMode(),QLineEdit::Password);
+        QCOMPARE(kakao->echoMode(),QLineEdit::Password);
+        QVERIFY(code->text().isEmpty());
+        QVERIFY(kakao->text().isEmpty());
+    }
+    void invalidServerUrlDoesNotCallApi(){
+        FakeApi api;
+        MainWindow window(&api);
+        auto *url=window.findChild<QLineEdit*>("serverUrl");
+        auto *code=window.findChild<QLineEdit*>("deviceCode");
+        auto *button=window.findChild<QPushButton*>("enrollDevice");
+        QVERIFY(url && code && button);
+        QVERIFY(button->isEnabled());
+        url->setText(QStringLiteral("http://localhost"));
+        code->setText(QStringLiteral("synthetic-code"));
+        button->click();
+        QCOMPARE(api.calls,0);
+        url->setText(QStringLiteral("https://user:pass@example.invalid"));
+        button->click();
+        QCOMPARE(api.calls,0);
+    }
+    void networkAdmissionAndDeviceStorage(){
+        ApiClient api;
+        ApiResult result;
+        bool called=false;
+        auto callback=[&](ApiResult r){result=r;called=true;};
+        api.setBaseUrl(QUrl("http://synthetic.invalid"));
+        api.request("POST","/v1/desktop-app/enroll",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
+        api.setBaseUrl(QUrl("https://synthetic.invalid/admission"));
+        called=false;
+        api.request("GET","/v1/desktop-app/status",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("app_device_grant_required"));
+        called=false;
+        api.request("POST","/v1/desktop/session",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
+        const QByteArray token(43,'x');
+        api.setDeviceToken(token);
+        QVERIFY(api.hasDeviceToken());QVERIFY(!api.hasViewerToken());
+        called=false;
+        api.request("GET","/v1/desktop-app/status",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("app_viewer_session_expired"));
+        ApiClient another;
+        another.setBaseUrl(QUrl("https://synthetic.invalid/admission"));
+#ifdef Q_OS_WIN
+        QVERIFY(api.devicePersisted());
+        QVERIFY(another.restoreDeviceToken());
+        QVERIFY(another.hasDeviceToken());
+        const QSettings settings;
+        for(const auto &key:settings.allKeys())
+            QVERIFY(!settings.value(key).toByteArray().contains(token));
+#else
+        QVERIFY(!api.devicePersisted());
+        QVERIFY(!another.restoreDeviceToken());
+        QVERIFY(!another.hasDeviceToken());
+#endif
+        another.setBaseUrl(QUrl("https://synthetic.invalid/other-server"));
+        QVERIFY(!another.restoreDeviceToken());
+        QVERIFY(!another.hasDeviceToken());
+        api.reset();
+        another.setBaseUrl(QUrl("https://synthetic.invalid/admission"));
+        QVERIFY(!another.restoreDeviceToken());
+    }
+    void oneClickInstallationAndLogin(){
+        FakeApi api;
+        api.installationStage=0;
+        MainWindow window(&api);
+        window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        auto field=[&](const char *name){return window.findChild<QLineEdit*>(name);};
+        field("serverUrl")->setText("https://synthetic.invalid/install-login");
+        field("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();
+        btn("connectServer")->click();
+        QVERIFY(btn("kakaoLogin")->isEnabled());
+        field("kakaoAccount")->setText("synthetic-account");
+        field("kakaoPassword")->setText("synthetic-password");
+        QTimer::singleShot(0,&window,[]{
+            auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(dialog)dialog->button(QMessageBox::Yes)->click();
+        });
+        btn("kakaoLogin")->click();
+        QCOMPARE(api.wineCalls,1);QCOMPARE(api.loginCalls,0);
+        QVERIFY(field("kakaoAccount")->text().isEmpty());
+        QVERIFY(field("kakaoPassword")->text().isEmpty());
+        QVERIFY(!btn("kakaoLogin")->isEnabled());
+        QVERIFY(btn("cancelLogin")->isVisible());
+        btn("refreshInstallation")->click();QCOMPARE(api.wineCalls,1);
+        api.installationStage=1;
+        btn("refreshInstallation")->click();QCOMPARE(api.kakaoCalls,1);
+        btn("refreshInstallation")->click();QCOMPARE(api.kakaoCalls,1);
+        api.installationStage=2;
+        btn("refreshInstallation")->click();QCOMPARE(api.startCalls,1);
+        btn("refreshInstallation")->click();QCOMPARE(api.startCalls,1);
+        api.installationStage=3;
+        btn("refreshInstallation")->click();QCOMPARE(api.loginCalls,1);
+        QVERIFY(api.credentialsExact);
+        btn("refreshInstallation")->click();QCOMPARE(api.loginCalls,1);
+        QVERIFY(!btn("cancelLogin")->isVisible());
+        api.loggedIn=true;
+        btn("refreshInstallation")->click();
+        QVERIFY(!field("kakaoAccount")->isVisible());
+        QVERIFY(!field("kakaoPassword")->isVisible());
+        QVERIFY(!btn("kakaoLogin")->isVisible());
+        QVERIFY(btn("kakaoLogout")->isVisible());
+        QVERIFY(!btn("kakaoLogout")->isEnabled());
+    }
+    void syntheticRoomSelectionDraftSendAndLock_data(){
+        QTest::addColumn<bool>("switchRoom");
+        QTest::newRow("single-send-lock") << false;
+        QTest::newRow("room-changed-blocks-send") << true;
+    }
+    void syntheticRoomSelectionDraftSendAndLock(){
+        QFETCH(bool,switchRoom);
+        FakeApi api;
+        MainWindow window(&api);
+        window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        auto field=[&](const char *name){return window.findChild<QLineEdit*>(name);};
+        auto *enroll=btn("enrollDevice");
+        auto *connect=btn("connectServer");
+        auto *code=field("deviceCode");
+        QVERIFY(enroll && connect && code);
+        field("serverUrl")->setText(switchRoom?"https://synthetic.invalid/wrong-room":"https://synthetic.invalid/qt-flow");
+        code->setText("synthetic-code");
+        enroll->click();
+        QCOMPARE(api.calls,1);
+        QVERIFY(code->text().isEmpty());
+        connect->click();
+        QCOMPARE(api.calls,3);
+        QVERIFY(api.sessionBodyEmpty);
+        btn("refreshRooms")->click();
+        auto *rooms=window.findChild<QListWidget*>("recentRooms");
+        QVERIFY(rooms);QCOMPARE(rooms->count(),5);
+        // All rows share the same label. Only the opaque selected row ID may be sent.
+        QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(2)).center());
+        QVERIFY(btn("toggleFavorite")->isEnabled());
+        btn("toggleFavorite")->click();
+        QCOMPARE(api.favorite,QString("2"));
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        QVERIFY(favorites);QCOMPARE(favorites->count(),1);
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QVERIFY(btn("openRoom")->isEnabled());
+        btn("openRoom")->click();
+        QCOMPARE(api.chosen,QString("2"));QCOMPARE(api.readCalls,1);
+        const auto incoming=window.findChildren<QWidget*>("incomingBubble");
+        const auto outgoing=window.findChildren<QWidget*>("outgoingBubble");
+        QCOMPARE(incoming.size(),1);QCOMPARE(outgoing.size(),1);
+        QCOMPARE(window.findChildren<QLabel*>("bubbleTimestamp").size(),1);
+        auto *compose=window.findChild<QPlainTextEdit*>("composeMessage");
+        QVERIFY(compose && compose->isEnabled());
+        compose->setPlainText(QStringLiteral("line1\nline2"));
+        QVERIFY(!btn("inputDraft")->isEnabled());
+        btn("inputDraft")->click();QCOMPARE(api.draftCalls,0);
+        compose->setPlainText(QStringLiteral("테스트 초안"));
+        QVERIFY(btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
+        btn("inputDraft")->click();QCOMPARE(api.draftCalls,1);
+        QVERIFY(btn("sendMessage")->isEnabled());QVERIFY(!btn("inputDraft")->isEnabled());
+        if(switchRoom){
+            api.wrongRoom=true;
+            btn("refreshMessages")->click();
+            QVERIFY(!btn("sendMessage")->isEnabled());
+            btn("sendMessage")->click();
+            QCOMPARE(api.sendCalls,0);
+            return;
+        }
+        btn("sendMessage")->click();QCOMPARE(api.sendCalls,1);
+        QVERIFY(!btn("sendMessage")->isEnabled());btn("sendMessage")->click();
+        QCOMPARE(api.sendCalls,1);
+        QVERIFY(btn("checkPending")->isEnabled());
+    }
+
+private:
+    QTemporaryDir settings_;
+};
+QTEST_MAIN(DesktopTest)
+#include "test_desktop.moc"

@@ -163,10 +163,86 @@
     .viewer-password-keyboard small { color:#a8b1c7; line-height:1.5; overflow-wrap:anywhere; }
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
     @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
+
+    #general-app[hidden], #developer-app[hidden], #general-app [hidden] { display:none!important; }
+    .app-nav { width:min(1180px,calc(100% - 32px)); margin:20px auto 0; display:flex; gap:8px; }
+    .app-nav button[aria-pressed="true"] { background:#e9c94b;color:#26210d;border-color:#e9c94b; }
+    #general-app { padding-top:20px; }
+    #general-app .app-card { padding:16px; }
+    #general-app .app-fields { display:flex;gap:8px;flex-wrap:wrap;align-items:center; }
+    #general-app .app-fields input { flex:1;min-width:150px; }
+    #general-app .app-layout { display:grid;grid-template-columns:minmax(180px,280px) minmax(0,1fr);gap:12px; }
+    #general-app .app-rooms { list-style:none;margin:8px 0;padding:0;display:grid;gap:6px; }
+    #general-app .app-rooms li { display:flex;gap:6px;align-items:center; }
+    #general-app .app-rooms li button:first-child { flex:1;text-align:left;overflow-wrap:anywhere;min-width:0;white-space:normal; }
+    #general-app #app-messages { min-height:200px;max-height:56vh;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:10px;background:#111723;border-radius:9px; }
+    #general-app .app-bubble { align-self:flex-start;max-width:85%;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:12px;background:#30394d; }
+    #general-app .app-bubble.outgoing { align-self:flex-end;background:#fee500;color:#282313; }
+    #general-app .app-bubble.unknown { align-self:center;background:#202839;color:#bbc6d7; }
+    #general-app .app-bubble small { display:block;opacity:.8;margin-top:6px; }
+    #general-app textarea { width:100%;min-height:75px;resize:vertical;border-radius:9px;background:#252d3d;color:#eef2ff;border:1px solid #47536c;padding:10px;font:inherit; }
+    #developer-app[data-mode="screen"] > :not(#login-card):not(#screen-panel):not(header) { display:none!important; }
+    @media(max-width:620px){#general-app .app-layout{grid-template-columns:1fr} #general-app .app-fields input{min-width:100%;}}
   </style>
 </head>
 <body>
-  <main>
+
+  <nav class="app-nav" aria-label="모드 선택">
+    <button id="app-mode-general" type="button" aria-pressed="true">채팅</button>
+    <button id="app-mode-screen" type="button" aria-pressed="false">화면</button>
+    <button id="app-mode-developer" type="button" aria-pressed="false">개발자 모드</button>
+  </nav>
+  <main id="general-app">
+    <header><div><h1>카카오톡</h1><p class="subtitle">서버 카카오톡을 연결하고 채팅합니다.</p></div></header>
+    <section class="card app-card" aria-label="서버 연결">
+      <h2>서버 연결</h2>
+      <p id="app-status" role="status" aria-live="polite">등록 코드를 입력해 주세요.</p>
+      <div class="app-fields">
+        <label class="sr-only" for="app-register-code">일회용 등록 코드</label>
+        <input id="app-register-code" type="password" autocomplete="off" maxlength="80" placeholder="일회용 등록 코드">
+        <button id="app-enroll" type="button">기기 등록 및 연결</button>
+        <button id="app-connect" type="button" hidden>서버 연결</button>
+        <button id="app-disconnect" type="button" hidden>서버 연결 해제</button>
+        <button id="app-forget" type="button" hidden>이 브라우저 등록 해제</button>
+      </div>
+      <p class="subtitle">서버 터미널에서 관리자가 발급한 일회용 등록 코드를 입력하세요. 기기 등록은 이 브라우저 프로필의 안전한 인증 쿠키로 유지됩니다. 계정 비밀번호는 저장하지 않습니다.</p>
+    </section>
+    <section id="app-account-panel" class="card app-card" hidden aria-label="카카오톡 로그인">
+      <h2>카카오톡 연결 상태</h2>
+      <p id="app-install-status" role="status" aria-live="polite"></p>
+      <div class="app-fields">
+        <button id="app-status-refresh" type="button">상태 확인</button>
+        <button id="app-login-cancel" type="button" hidden>로그인 대기 취소</button>
+        <button id="app-kakao-logout" type="button" hidden disabled>카카오톡 계정 로그아웃 (UIA 미검증)</button>
+      </div>
+      <form id="app-login-form" class="app-fields" hidden autocomplete="off">
+        <label class="sr-only" for="app-login-account">아이디</label>
+        <input id="app-login-account" autocomplete="username" maxlength="254" placeholder="카카오톡 아이디" required>
+        <label class="sr-only" for="app-login-password">비밀번호</label>
+        <input id="app-login-password" type="password" autocomplete="off" maxlength="256" placeholder="비밀번호" required>
+        <button id="app-login-submit" type="submit">로그인</button>
+      </form>
+      <p id="app-account-help" class="subtitle">로그인 버튼을 누르면 서버에 필요할 경우 설치와 실행을 먼저 요청합니다. 로그아웃 동작은 실제 UIA 검증 전까지 비활성화됩니다. 서버 연결 해제와는 다릅니다.</p>
+    </section>
+    <div id="app-chat-layout" class="app-layout" hidden>
+      <section class="card app-card" aria-label="채팅 목록">
+        <div class="controls"><h2>최근 채팅 5개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
+        <ul id="app-recent" class="app-rooms"></ul>
+        <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
+        <small>즐겨찾기는 현재 서버 세션 동안만 유지됩니다. 동일 채팅방을 확인할 수 없다면 목록을 다시 조회하세요.</small>
+      </section>
+      <section class="card app-card" aria-label="채팅 내용">
+        <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
+        <div id="app-messages" role="log" aria-live="polite"></div>
+        <p class="subtitle">서버 화면에서 확인된 메시지만 표시합니다. 표시된 날짜·시간만 사용합니다.</p>
+        <label class="sr-only" for="app-compose">메시지</label>
+        <textarea id="app-compose" maxlength="512" placeholder="메시지 입력 (줄바꿈 미지원)" disabled></textarea>
+        <div class="controls"><button id="app-stage" type="button" disabled>입력 확인</button><button id="app-send" type="button" disabled>전송</button><button id="app-check-send" type="button" disabled>전송 결과 확인</button><button id="app-recover-draft" type="button" hidden disabled>서버 빈 작성란 확인 후 입력 잠금 해제</button></div>
+        <p id="app-draft-status" role="status" aria-live="polite"></p>
+      </section>
+    </div>
+  </main>
+  <main id="developer-app" data-mode="developer" hidden>
     <header>
       <div><h1>카카오톡 가상 데스크톱</h1><p class="subtitle">서버에서 카카오톡 메시지를 전송하고 알림을 확인합니다.</p></div>
       <div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div>
@@ -485,6 +561,10 @@
             <button id="install-button" type="button" aria-describedby="installation-status" disabled>설치</button>
             <span id="installation-status" class="row-status" role="status" aria-live="polite">상태: 확인 중</span>
           </div>
+        </section>
+        <section class="card" aria-label="기기 등록 안내">
+          <div class="control-row"><strong class="row-title">기기 등록 관리</strong></div>
+          <p class="ocr-summary" style="padding:0 16px 12px">등록 코드 발급, 등록 기기 조회 및 권한 철회는 서버 터미널에서 관리자만 수행합니다. 웹에서는 일회용 등록 코드로 이 브라우저를 등록할 수 있습니다.</p>
         </section>
         <section class="card" aria-label="카카오톡 계정 로그인">
           <form class="control-row account-login" id="kakao-login-form">
@@ -3795,6 +3875,262 @@
       });
       sync();
     })();
+  </script>
+  <script>
+    // General app controller; device grant and scoped session are separate.
+    (() => {
+      const get=id=>document.getElementById("app-"+id),app=document.getElementById("general-app"),dev=document.getElementById("developer-app");
+      const ui=Object.fromEntries(["mode-general","mode-screen","mode-developer","status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","status-refresh","login-cancel","kakao-logout","login-form","login-account","login-password","login-submit","chat-layout","rooms-refresh","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
+      const prefix="/v1/desktop-app",pendingKey="kakaoGeneralPending-v1";
+      const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
+      const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
+      let device=false,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",installPath="",startable=false,clientReady=false,rows=[],favs=[],timer=null,epoch=0,loginPlan=null,credentialTimer=null,sessionTimer=null;
+      try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
+      function say(t){ui.status.textContent=t;}
+      function draftNote(t){ui["draft-status"].textContent=t;}
+      function clearRoom(){room="";staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
+      function clearCredentials(){ui["register-code"].value=ui["login-account"].value=ui["login-password"].value="";}
+      function clearLoginPlan(){if(loginPlan){loginPlan.username="";loginPlan.password="";}loginPlan=null;clearTimeout(credentialTimer);credentialTimer=null;}
+      function forgetDevice(){device=false;expires=0;}
+      function disconnectLocal(){session="";sessionExpiry=0;account="unknown";clientReady=false;installPath="";startable=false;clearTimeout(timer);clearTimeout(sessionTimer);clearLoginPlan();clearCredentials();clearRoom();rows=[];favs=[];renderRooms();sync();}
+      function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
+      function validText(text){return typeof text==="string"&&text.trim().length>0&&[...text].length<=512&&!/[\x00-\x1f\x7f]/.test(text);}
+      function sync(){
+        const connected=!!session&&sessionExpiry>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
+        ui.enroll.hidden=ui["register-code"].hidden=registered;
+        ui.enroll.disabled=busy||registered||!ui["register-code"].value.trim();
+        ui.connect.hidden=!registered||connected;ui.connect.disabled=busy||!registered;
+        ui.disconnect.hidden=!connected;ui.disconnect.disabled=busy;ui.forget.hidden=!registered;ui.forget.disabled=busy||!!pending||pendingBroken||!!staged||uncertain;
+        ui["account-panel"].hidden=!connected;ui["status-refresh"].disabled=busy;
+        ui["login-form"].hidden=account==="logged_in";
+        ui["login-submit"].disabled=busy||!!loginPlan;
+        ui["login-account"].disabled=ui["login-password"].disabled=!!loginPlan||busy;
+        ui["login-cancel"].hidden=!loginPlan;ui["login-cancel"].disabled=busy;
+        ui["kakao-logout"].hidden=account!=="logged_in";ui["kakao-logout"].disabled=true;
+        ui["recover-draft"].hidden=!uncertain||!!pending||pendingBroken;
+        ui["recover-draft"].disabled=busy||!!pending||pendingBroken||!!staged;
+        ui["chat-layout"].hidden=!connected||(!clientReady&&!pending&&!pendingBroken);
+        ui["rooms-refresh"].disabled=!connected||locked();ui["room-refresh"].disabled=!room||busy;
+        ui.compose.disabled=!room||locked();
+        ui.stage.disabled=!room||locked()||!validText(ui.compose.value);
+        ui.send.disabled=!room||busy||!staged||uncertain||!!pending||pendingBroken||ui.compose.value!==staged;
+        ui["check-send"].disabled=!connected||busy||!uuid(pending);
+        for(const el of [ui["mode-general"],ui["mode-screen"],ui["mode-developer"]])el.disabled=busy;
+        for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=locked()||button.dataset.proven==="no";
+      }
+      function selectMode(next){
+        if(busy)return;
+        if(next!=="general"){clearLoginPlan();clearCredentials();clearTimeout(timer);}
+        mode=next;app.hidden=next!=="general";dev.hidden=next==="general";dev.dataset.mode=next;
+        for(const n of ["general","screen","developer"])ui["mode-"+n].setAttribute("aria-pressed",String(next===n));
+        if(next==="screen")document.getElementById("screen-panel").open=true;
+        // Never allow a staged app draft to survive a potential developer-side interaction.
+        if(next!=="general"&&(staged||room)){uncertain=uncertain||!!staged;clearRoom();draftNote("화면을 전환했습니다. 기존 작성란이 남아 있는지 확인하세요.");}
+        if(next==="general"&&session&&!locked())refreshStatus();
+        sync();
+      }
+      function authHeaders(path){
+        if(apiBase!=="https://api.bluewaikiki.top/kakao_talk"||location.origin!=="https://app.bluewaikiki.top")throw Error("browser_origin_required");
+        const browser={"X-Kakao-App-Browser":"1"};
+        if(["/enroll","/device/check","/device/forget"].includes(path))return browser;
+        if(!device||expires<=Date.now()/1000){forgetDevice();disconnectLocal();throw Error("device_expired");}
+        if(path==="/session")return browser;
+        if(!session||sessionExpiry<=Date.now()/1000){disconnectLocal();throw Error("session_expired");}
+        return {...browser,Authorization:"Bearer "+session};
+      }
+      async function request(path,body){
+        const headers=authHeaders(path),requestEpoch=epoch;
+        const res=await fetch(apiBase+prefix+path,{method:body===undefined?"GET":"POST",headers:{...headers,...(body!==undefined?{"Content-Type":"application/json"}:{})},
+          ...(body!==undefined?{body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"include"});
+        const data=await res.json().catch(()=>({}));
+        if(requestEpoch!==epoch)throw Error("page_changed");
+        if(!res.ok){
+          if(res.status===401&&path==="/device/check"){forgetDevice();return {registered:false};}
+          if(res.status===401&&path!=="/enroll"){
+            const code=data.detail?.code||"";
+            if(code.includes("device")&&!code.includes("session"))forgetDevice();
+            disconnectLocal();
+          }
+          throw Error(typeof data.detail?.code==="string"&&/^[a-z0-9_]{1,100}$/.test(data.detail.code)?data.detail.code:"request_failed");
+        }
+        return data;
+      }
+      async function run(work){
+        if(busy||mode!=="general")return;
+        const rev=epoch;busy=true;sync();
+        try{await work();}catch(e){
+          if(loginPlan){clearLoginPlan();clearCredentials();clearTimeout(timer);}
+          if(rev===epoch)say("요청 결과를 확인하지 못했습니다 ("+(/^[a-z0-9_]{1,100}$/.test(e.message)?e.message:"network_error")+"). 자동 재시도하지 않습니다.");
+        }finally{busy=false;sync();}
+      }
+      async function connect(){
+        const d=await request("/session",{});
+        if(!safeId(d.session_token)||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000)throw Error("session_receipt_invalid");
+        session=d.session_token;sessionExpiry=Number(d.expires_at);
+        clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();say("서버 세션이 만료되었습니다. 재연결 후 로그인 정보를 다시 입력해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
+        say("서버 연결 완료");sync();await statusRead();
+      }
+      ui.enroll.addEventListener("click",()=>run(async()=>{
+        const code=ui["register-code"].value.trim();ui["register-code"].value="";
+        if(!code||device)return;
+        const d=await request("/enroll",{code});
+        if(d.registered!==true||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000)throw Error("device_receipt_invalid");
+        device=true;expires=Number(d.expires_at);
+        await connect();
+      }));
+      ui.connect.addEventListener("click",()=>run(connect));
+      ui.forget.addEventListener("click",()=>run(async()=>{
+        if(pending||pendingBroken||staged||uncertain||!window.confirm("이 브라우저의 등록 인증을 제거할까요? 다시 등록 코드를 발급받아야 합니다."))return;
+        if(session)await request("/session/logout",{});
+        await request("/device/forget",{});disconnectLocal();forgetDevice();say("이 브라우저의 등록 인증을 제거했습니다.");
+      }));
+      ui.disconnect.addEventListener("click",()=>run(async()=>{
+        if((staged||uncertain||pending)&&!window.confirm("서버에 미전송 작성란 또는 결과 미확인 요청이 남아 있을 수 있습니다. 자동 삭제하지 않고 연결을 해제할까요?"))return;
+        uncertain=uncertain||!!staged;
+        try{await request("/session/logout",{});}finally{disconnectLocal();say("서버 연결 해제 · 카카오톡 계정은 로그아웃되지 않았습니다.");}
+      }));
+      async function statusRead(){
+        const d=await request("/status"),i=d.installation||{};
+        account=d.account_state||i.account_state||"unknown";clientReady=i.client_ready===true||account==="logged_in";
+        installPath=i.wine_install_available?"/wine/install":i.kakao_install_available?"/kakao/install":"";
+        startable=i.package_installed===true&&!clientReady&&["installed_client_stopped","installed_launch_timed_out"].includes(i.stage);
+        ui["install-status"].textContent=(i.label||"설치 상태 확인 중")+" · "+(account==="logged_in"?"로그인 확인":account==="login_required"||account==="logged_out"?"로그인 필요":"계정 상태 미확인");
+        clearTimeout(timer);
+        if(loginPlan){
+          if(Date.now()>=loginPlan.deadline||i.result==="failed"){
+            clearLoginPlan();say("설치/로그인 대기를 중단했습니다. 서버 상태 확인 후 로그인 정보를 다시 입력하세요.");
+          }else if(account==="logged_in"){
+            clearLoginPlan();say("카카오톡 로그인 확인 완료");
+          }else if(clientReady){
+            const body={username:loginPlan.username,password:loginPlan.password};
+            clearLoginPlan();
+            const receipt=await request("/kakao/login",body);
+            say(receipt.state==="logged_in"?"로그인 확인":"로그인 요청 처리 · 카카오톡 모바일 인증이 필요할 수 있습니다. 상태 확인을 누르세요.");
+            await statusRead();return;
+          }else{
+            const path=installPath||(startable?"/lifecycle":"");
+            if(path&&!loginPlan.sent.has(path)){
+              loginPlan.sent.add(path);
+              await request(path,path==="/lifecycle"?{action:"start",request_id:crypto.randomUUID(),confirm:"KAKAO_CLIENT_ONLY"}:{});
+              say("서버 설치/실행 요청 접수 · 로그인 대기 중");
+            }
+            if(loginPlan)timer=setTimeout(refreshStatus,3500);
+          }
+        }
+        if(account==="logged_in"&&!room&&!rows.length&&!staged&&!uncertain&&!pending&&!pendingBroken)await roomsRead();
+      }
+      function refreshStatus(){if(!session||mode!=="general")return;return run(statusRead);}
+      ui["status-refresh"].addEventListener("click",refreshStatus);
+      ui["login-cancel"].addEventListener("click",()=>{if(!busy){clearLoginPlan();clearCredentials();clearTimeout(timer);say("로그인 대기를 취소했습니다. 이미 시작된 서버 설치는 계속될 수 있습니다.");sync();}});
+      ui["login-form"].addEventListener("submit",e=>{
+        e.preventDefault();return run(async()=>{
+          if(account==="logged_in"||loginPlan)return;
+          const username=ui["login-account"].value.trim(),password=ui["login-password"].value;
+          ui["login-account"].value=ui["login-password"].value="";
+          if(!username||!password)return;
+          if(!clientReady&&!window.confirm("로그인 전에 서버에 필요한 카카오톡 설치 및 실행을 시작할까요?"))return;
+          loginPlan={username,password,deadline:Date.now()+600000,sent:new Set()};
+          credentialTimer=setTimeout(()=>{clearLoginPlan();clearCredentials();clearTimeout(timer);say("10분 로그인 대기가 만료되었습니다. 로그인 정보를 다시 입력하세요.");sync();},600000);
+          await statusRead();
+        });
+      });
+      ui["recover-draft"].addEventListener("click",()=>{
+        if(busy||!uncertain||pending||pendingBroken||staged)return;
+        if(!window.confirm("서버 화면에서 실제 카카오톡 작성란이 비어 있음을 직접 확인하셨습니까? 이전 전송 결과가 미확인된 경우에는 해제하지 마세요."))return;
+        uncertain=false;clearRoom();rows=[];favs=[];renderRooms();draftNote("입력 잠금만 해제했습니다. 방을 다시 선택하면 서버가 빈 작성란과 실제 원문을 다시 검증합니다.");sync();
+      });
+      function renderRooms(){
+        for(const [target,items] of [[ui.recent,rows],[ui.favorites,favs]]){
+          target.replaceChildren();
+          for(const row of items){
+            if(!safeId(row.id)||typeof row.name!=="string")continue;
+            const li=document.createElement("li"),open=document.createElement("button"),star=document.createElement("button");
+            open.type=star.type="button";open.textContent=row.label||row.name;star.textContent=row.favorite?"★":"☆";
+            if(!row.can_open){open.dataset.proven="no";open.textContent+=" · 재확인 필요";}
+            star.setAttribute("aria-label",row.favorite?"즐겨찾기 해제":"즐겨찾기 추가");
+            open.addEventListener("click",()=>run(async()=>{
+              if(staged||uncertain||pending||pendingBroken||row.can_open!==true)return;
+              clearRoom();const d=await request("/rooms",{action:"open",id:row.id});
+              if(d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
+              room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
+            }));
+            star.addEventListener("click",()=>run(async()=>{
+              if(staged||uncertain||pending||pendingBroken)return;
+              await request("/rooms",{action:row.favorite?"unfavorite":"favorite",id:row.id});await roomsRead();
+            }));
+            li.append(open,star);target.append(li);
+          }
+        }
+      }
+      async function roomsRead(){
+        clearRoom();rows=[];favs=[];renderRooms();
+        const d=await request("/rooms");
+        if(d.state!=="recent"||!Array.isArray(d.rooms)||!Array.isArray(d.favorites))throw Error("rooms_unverified");
+        rows=d.rooms.slice(0,5);favs=d.favorites.slice(0,100);renderRooms();
+      }
+      ui["rooms-refresh"].addEventListener("click",()=>{if(!locked())return run(roomsRead);});
+      async function readRoom(){
+        const id=room;
+        if(!id)return;
+        const d=await request("/room?room_id="+encodeURIComponent(id));
+        if(d.state!=="room"||d.room_id!==id||d.name!==ui["room-title"].textContent||!Array.isArray(d.messages))throw Error("room_unverified");
+        ui.messages.replaceChildren();
+        for(const row of d.messages){
+          const bubble=document.createElement("div"),stamp=document.createElement("small"),body=document.createElement("span");
+          bubble.className="app-bubble "+(["incoming","outgoing"].includes(row.direction)?row.direction:"unknown");
+          body.textContent=row.status==="read"&&typeof row.text==="string"?row.text:"읽을 수 없는 메시지";
+          stamp.textContent=[typeof row.date==="string"?row.date:"",typeof row.timestamp==="string"?row.timestamp:""].filter(Boolean).join(" ");
+          bubble.append(body);if(stamp.textContent)bubble.append(stamp);ui.messages.append(bubble);
+        }
+        if(!d.messages.length)ui.messages.textContent="현재 화면에 확인 가능한 메시지가 없습니다.";
+        ui.messages.scrollTop=ui.messages.scrollHeight;
+      }
+      ui["room-refresh"].addEventListener("click",()=>run(readRoom));
+      ui.stage.addEventListener("click",()=>run(async()=>{
+        const text=ui.compose.value;
+        if(!room||staged||uncertain||pending||pendingBroken||!validText(text))return;
+        uncertain=true;draftNote("서버 작성란 확인 중…");
+        const d=await request("/action",{action:"draft",room_id:room,text});
+        if(d.state!=="draft_verified")throw Error("draft_unverified");
+        staged=text;uncertain=false;draftNote("서버 작성란 원문 일치 · 아직 보내지 않았습니다.");
+      }));
+      function remember(id){
+        try{if(id)localStorage.setItem(pendingKey,id);else localStorage.removeItem(pendingKey);pending=id;return true;}
+        catch(_){pendingBroken=true;return false;}
+      }
+      async function reconcile(state){
+        if(state==="outgoing_bubble_verified"){
+          if(!remember(""))return;uncertain=false;draftNote("새 발신 말풍선을 확인했습니다. 수신/읽음 확인은 아닙니다.");await readRoom();
+        }else if(["blocked","not_dispatched","already_present"].includes(state)){
+          if(!remember(""))return;uncertain=true;draftNote("차단 또는 중복 확인. 기존 서버 작성란을 확인한 뒤 사용하세요.");
+        }else{
+          uncertain=true;draftNote(state==="dispatched_unconfirmed"?"전송 동작 실행 · 발신 말풍선 미확인. 다시 보내지 마세요.":"전송 결과 미확인. 조회만 하세요.");
+          if(room)await readRoom();
+        }
+      }
+      ui.send.addEventListener("click",()=>run(async()=>{
+        if(!room||!staged||uncertain||pending||pendingBroken||ui.compose.value!==staged)return;
+        if(!window.confirm("확인된 실제 작성란의 메시지를 전송할까요?"))return;
+        const text=staged,id=crypto.randomUUID();
+        if(!remember(id)){draftNote("전송 요청 기록을 저장할 수 없어 전송하지 않습니다.");return;}
+        staged="";uncertain=true;ui.compose.value="";draftNote("전송 결과 확인 중… 다시 보내지 마세요.");
+        const d=await request("/action",{action:"send",room_id:room,request_id:id,text});
+        await reconcile(d.state);
+      }));
+      ui["check-send"].addEventListener("click",()=>run(async()=>{if(uuid(pending)){const d=await request("/send/"+pending);await reconcile(d.state);}}));
+      ui.compose.addEventListener("input",sync);ui["register-code"].addEventListener("input",sync);
+      for(const n of ["general","screen","developer"])ui["mode-"+n].addEventListener("click",()=>selectMode(n));
+      window.addEventListener("pagehide",()=>{++epoch;clearTimeout(timer);clearTimeout(sessionTimer);clearLoginPlan();clearCredentials();session="";staged="";});
+      if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
+      sync();
+      run(async()=>{
+        const d=await request("/device/check");
+        if(d.registered===true&&Number.isFinite(Number(d.expires_at))&&d.expires_at>Date.now()/1000){
+          device=true;expires=Number(d.expires_at);say("등록된 브라우저입니다. 서버 연결을 눌러 주세요.");
+        }else say("등록 코드를 입력해 주세요.");
+      });
+    })();
+    // End general app controller.
   </script>
   <script>
     (() => {

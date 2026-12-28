@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 from dataclasses import replace
+from contextvars import ContextVar
+import secrets
 
 import asyncio
 import base64
@@ -17,7 +19,7 @@ import time
 from threading import Lock
 from urllib.parse import urlsplit
 
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -50,6 +52,8 @@ from app.handler.web_self_room import WebSelfRoom
 from app.handler.web_chat_send import WebChatSend
 from app.handler.web_steps import ChatSteps, LoginProbe, LoginSteps
 from app.handler.current_chat import CurrentChat
+from app.handler.app_device_auth import authorize_app_device, device_registry
+from app.handler.app_viewer_session import app_viewers
 from app.handler.draft_qa import DraftQa, AttemptStore, LiveBackend
 from app.handler.chat_actions import validate_room_name
 from app.handler.tab_jobs import TabJobs
@@ -82,12 +86,15 @@ from app.install.installer_flow import (
 )
 
 
+_app_viewer_context = ContextVar("app_viewer_context", default=None)
+
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://app.bluewaikiki.top"],
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
+    allow_credentials=True,
     expose_headers=["X-Kakao-Window-Id", "X-Kakao-Window-Region"],
 )
 
@@ -108,8 +115,43 @@ async def strip_public_api_prefix(request, call_next):
     # Legacy synchronous APIs retain their single-attempt deadline. Only
     # explicitly requested, whitelisted background jobs may wait and retry.
     # This also keeps old message-send flows from receiving longer retries.
-    with automated_uia_only(), tab_retry.operation_policy(retry=False):
-        return await call_next(request)
+    path=request.scope.get("path","")
+    is_app=(path.startswith("/v1/desktop-app/") or path in {
+        "/v1/desktop/chat-send/app-rooms","/v1/desktop/chat-send/app-room",
+        "/v1/desktop/chat-send/app-action"})
+    context=None
+    if is_app:
+        browser=request.headers.get("X-Kakao-App-Browser")=="1"
+        if browser and request.headers.get("Origin")!="https://app.bluewaikiki.top":
+            return JSONResponse({"detail":{"code":"app_browser_origin_invalid"}},status_code=403,
+                                headers={"Cache-Control":"no-store"})
+        request.state.app_browser=browser
+    if is_app and path!="/v1/desktop-app/enroll":
+        try:
+            # Browser cookie credentials are accepted only from the trusted
+            # app origin with an explicit CORS preflight-triggering header.
+            cookie=request.cookies.get("__Host-kakao_app_device") if browser else None
+            device=("Bearer "+cookie if cookie else None) if browser else request.headers.get("X-Kakao-Device-Authorization")
+            principal=await asyncio.to_thread(authorize_app_device,device)
+            request.state.app_principal=principal
+            if path not in {"/v1/desktop-app/session","/v1/desktop-app/device/check","/v1/desktop-app/device/forget"}:
+                context=await asyncio.to_thread(app_viewers.get,principal,request.headers.get("Authorization"))
+                request.state.app_owner=context.owner
+                # An app authorization never becomes a generic viewer
+                # credential. Only explicitly allowed app routes set this
+                # context. Existing native UIA guards use it when rechecking
+                # the authorized app session before each operation.
+        except HTTPException as exc:
+            return JSONResponse({"detail":exc.detail},status_code=exc.status_code,headers={"Cache-Control":"no-store"})
+    token=_app_viewer_context.set(context)
+    try:
+        with automated_uia_only(), tab_retry.operation_policy(retry=False):
+            response=await call_next(request)
+            if is_app:
+                response.headers["Cache-Control"]="no-store"
+            return response
+    finally:
+        _app_viewer_context.reset(token)
 
 @app.exception_handler(OcrDisabled)
 async def _ocr_disabled_response(request, exc):
@@ -202,6 +244,10 @@ class KakaoLoginRequest(BaseModel):
 
 def authorize_viewer_session(authorization: str | None) -> None:
     """Validate the browser's short-lived viewer session with the viewer service."""
+    context=_app_viewer_context.get()
+    if context is not None:
+        app_viewers.check(context,authorization)
+        return
     token = (authorization or "")
     if not token.startswith("Bearer ") or len(token) > 512:
         raise HTTPException(status_code=401, detail={"code": "viewer_session_required"})
@@ -1072,6 +1118,8 @@ class ChatObservationRequest(BaseModel):
 @app.exception_handler(RequestValidationError)
 async def _validate_chat_observation(request: Request, exc: RequestValidationError):
     path = request.scope.get("path", "")
+    if path.startswith("/v1/desktop-app/"):
+        return JSONResponse({"detail":{"code":"invalid_app_request"}},status_code=422,headers=NO_STORE)
     if path.rstrip("/") in {"/v1/session/login", "/v1/session/login/step"}:
         # FastAPI's default error payload can echo invalid credential inputs.
         return JSONResponse({"detail": {"code": "invalid_login_fields"}},
@@ -2350,6 +2398,44 @@ def strict_direct_diagnose(body: StrictDirectDiagnosticRequest,authorization: st
         return _named_chat_error(exc)
 
 
+from app.handler.app_rooms import AppRooms
+_app_rooms = AppRooms(_current_chat)
+
+
+class AppRoomRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["open", "favorite", "unfavorite"]
+    id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
+
+
+@app.get("/v1/desktop/chat-send/app-rooms")
+def app_recent_rooms(request: Request, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        owner=getattr(request.state,"app_owner",None)
+        if not isinstance(owner,str) or not owner:
+            raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
+        return JSONResponse(_app_rooms.list(owner,auth),headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/v1/desktop/chat-send/app-rooms")
+def app_room_action(body: AppRoomRequest, request: Request, authorization: str | None = Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        owner=getattr(request.state,"app_owner",None)
+        if not isinstance(owner,str) or not owner:
+            raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
+        return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth),headers=NO_STORE)
+    except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
+        return _named_chat_error(exc)
+
+
 @app.get("/v1/desktop/chat-send/current-room")
 def current_chat_room(authorization: str | None = Header(default=None)):
     """Report the active title and last verified type; never open, read or send."""
@@ -3348,3 +3434,192 @@ def viewer_asset(asset_path: str) -> FileResponse:
     if not asset.is_relative_to(NOVNC_DIR) or not asset.is_file():
         raise HTTPException(status_code=404, detail="Not Found")
     return FileResponse(asset)
+
+
+# Native Qt surface. No generic viewer credential is returned to an app.
+# The regular web API retains its independent viewer authorization policy.
+from uuid import UUID, uuid5
+from app.handler.visual_composer import _digest as _app_text_digest
+
+
+class AppEnrollmentRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    code: StrictStr=Field(min_length=1,max_length=64)
+
+
+class AppSessionRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+
+
+@app.post("/v1/desktop-app/enroll")
+def enroll_app_device(body: AppEnrollmentRequest,request: Request):
+    data=device_registry.exchange(body.code,request.client.host if request.client else "unknown")
+    if request.state.app_browser:
+        token=data.pop("device_token")
+        response=JSONResponse({"registered":True,"expires_at":data["expires_at"]},headers=NO_STORE)
+        response.set_cookie("__Host-kakao_app_device",token,max_age=max(0,data["expires_at"]-int(time.time())),
+                            secure=True,httponly=True,samesite="strict",path="/")
+        return response
+    return JSONResponse(data,headers=NO_STORE)
+
+
+@app.get("/v1/desktop-app/device/check")
+def check_app_device(request: Request):
+    return JSONResponse({"registered":True,"expires_at":request.state.app_principal.expiry},headers=NO_STORE)
+
+
+@app.post("/v1/desktop-app/device/forget")
+def forget_app_device(request: Request):
+    if not request.state.app_browser:
+        raise HTTPException(status_code=422,detail={"code":"app_browser_required"})
+    response=JSONResponse({"state":"device_forgotten"},headers=NO_STORE)
+    response.delete_cookie("__Host-kakao_app_device",secure=True,httponly=True,samesite="strict",path="/")
+    return response
+
+
+@app.post("/v1/desktop-app/session")
+def create_app_viewer(body: AppSessionRequest,request: Request):
+    return JSONResponse(app_viewers.create(request.state.app_principal),headers=NO_STORE)
+
+
+@app.post("/v1/desktop-app/session/logout")
+def logout_app_viewer():
+    context=_app_viewer_context.get()
+    if context is None:
+        raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
+    app_viewers.logout(context)
+    return JSONResponse({"logged_out":True},headers=NO_STORE)
+
+
+# Alias only the narrow non-destructive install/login/start and room APIs.
+# The app-specific middleware validates registered device and purpose-limited
+# session. Generic Viewer/VNC routes retain their existing policy.
+from app.handler.app_account import account_state, logout_account
+
+
+@app.get("/v1/desktop-app/status")
+def native_app_status(authorization: str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    data=health()
+    data["account_state"]=(account_state(_current_chat,auth)
+                           if data.get("installation",{}).get("client_ready") else "unknown")
+    return JSONResponse(data,headers=NO_STORE)
+
+
+class AppKakaoLogoutRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    confirm: StrictBool
+
+
+@app.post("/v1/desktop-app/kakao/logout")
+def native_kakao_logout(body: AppKakaoLogoutRequest,authorization: str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    try:
+        return JSONResponse(logout_account(_current_chat,auth,confirmed=body.confirm),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+app.add_api_route("/v1/desktop-app/lifecycle",get_client_lifecycle,methods=["GET"])
+app.add_api_route("/v1/desktop-app/wine/install",start_wine_install,methods=["POST"],status_code=202)
+app.add_api_route("/v1/desktop-app/kakao/install",start_kakao_install,methods=["POST"],status_code=202)
+app.add_api_route("/v1/desktop-app/kakao/login",login,methods=["POST"])
+app.add_api_route("/v1/desktop-app/rooms",app_recent_rooms,methods=["GET"])
+app.add_api_route("/v1/desktop-app/rooms",app_room_action,methods=["POST"])
+
+
+@app.post("/v1/desktop-app/lifecycle",status_code=202)
+async def start_app_client(body: LifecycleRequest,authorization: str|None=Header(default=None)):
+    if body.action!="start":
+        raise HTTPException(status_code=422,detail={"code":"app_lifecycle_start_only"})
+    return await client_lifecycle_action(body,authorization)
+
+
+class AppChatActionRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    action: Literal["draft","send"]
+    room_id: StrictStr=Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    text: StrictStr=Field(min_length=1,max_length=512)
+    request_id: UUID4|None=None
+
+
+def _app_request_id(principal,user_id):
+    # Same app-request ID can only address that registered device's receipt.
+    return str(uuid5(UUID("cf9bf3d2-f38b-40f0-9175-0f513604efc9"),principal.subject+":"+str(user_id)))
+
+
+@app.get("/v1/desktop-app/room")
+def read_app_room(request: Request,room_id: str=Query(pattern=r"^[A-Za-z0-9_-]{20,80}$"),authorization: str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    try:
+        with desktop_transaction(timeout=5):
+            focus=_app_rooms.guard_room(request.state.app_owner,room_id,auth)
+            result=visible_bubbles.capture(_current_chat.hybrid,focus.title,auth,expected_focus=focus)
+        items=[{key:item[key] for key in ("direction","text","status","timestamp","date") if key in item}
+               for item in result["items"]]
+        return JSONResponse({"state":"room","room_id":room_id,"name":focus.title,
+                             "messages":items,"read_state":result["state"],
+                             "media_count":result.get("media_count",0)},headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.post("/v1/desktop-app/action")
+def native_app_chat_action(body: AppChatActionRequest,request: Request,authorization: str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    if (body.action=="send")!=(body.request_id is not None):
+        return _named_chat_error(NamedChatError("invalid_chat_request",422))
+    try:
+        from app.handler.chat_actions import validate_text
+        owner=request.state.app_owner
+        with desktop_transaction(timeout=5):
+            internal_id=None
+            if body.action=="send":
+                internal_id=_app_request_id(request.state.app_principal,body.request_id)
+                # Initialize the durable ledger before any new dispatch can
+                # be attempted. Existing IDs are status-only, never replay.
+                prior=_web_chat_send.ledger.read(internal_id)
+                if prior is not None:
+                    return JSONResponse({"state":_web_chat_send._visible(prior[1]),"delivery_verified":False},headers=NO_STORE)
+            try:
+                validate_text(body.text)
+                focus=_app_rooms.guard_room(owner,body.room_id,auth)
+                if body.action=="draft":
+                    result=_current_chat.draft(body.text,auth,viewer=owner,expected_focus=focus)
+                else:
+                    result=_current_chat.send(internal_id,auth,viewer=owner,
+                                              app_binding=(focus,_app_text_digest(body.text)))
+            except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError):
+                if internal_id is not None:
+                    # Include failures before CurrentChat.send (room token,
+                    # text validation). Never modify attempted/unknown IDs.
+                    try:
+                        previous=_web_chat_send.ledger.read(internal_id)
+                        if previous is None or previous[1] in {"prepared","blocked"}:
+                            _web_chat_send.ledger.block_unattempted(internal_id)
+                    except (NamedChatError,DesktopError,OSError,ValueError):
+                        pass
+                raise
+        return JSONResponse(result,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.get("/v1/desktop-app/send/{request_id}")
+def native_app_send_status(request: Request,request_id: UUID4,authorization: str|None=Header(default=None)):
+    try:
+        def auth():
+            authorize_viewer_session(authorization)
+        with desktop_transaction(timeout=3):
+            auth()
+            internal_id=_app_request_id(request.state.app_principal,request_id)
+            state=_web_chat_send.status(internal_id)
+            if state=="dispatched_unconfirmed":
+                state=_current_chat.reconcile_app(internal_id,auth,viewer=request.state.app_owner)
+        return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
+    except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)

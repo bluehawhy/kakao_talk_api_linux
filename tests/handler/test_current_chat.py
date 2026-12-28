@@ -521,3 +521,54 @@ class CurrentChatTests(TestCase):
             with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
                 self.current.send("id2",self.auth,viewer="A")
         self.h.desktop.press.assert_not_called()
+
+
+    def test_app_send_staged_exact_anchor(self):
+        from app.handler.visual_composer import _digest
+        self.current.draft("synthetic",self.auth,viewer="app-owner",expected_focus=self.focus)
+        before=self._parent_result("different prior")
+        after={**before,"items":[*before["items"],
+               {"direction":"outgoing","source":"uia","status":"read","text":"synthetic"}]}
+        self.parent_read.side_effect=[before,after]
+        result=self.current.send("app-id",self.auth,viewer="app-owner",app_binding=(self.focus,_digest("synthetic")))
+        self.assertEqual(result["state"],"outgoing_bubble_verified")
+        self.current.send_button.dispatch.assert_called_once()
+        self.service.ledger.change.assert_any_call("app-id","dispatched_unconfirmed","outgoing_bubble_verified")
+        self.assertEqual(self.parent_read.call_count,2)
+
+
+    def test_app_send_no_bound_proof(self):
+        from app.handler.visual_composer import _digest
+        with self.assertRaisesRegex(NamedChatError,"app_draft_binding_unverified"):
+            self.current.send("app-id",self.auth,viewer="app-owner",app_binding=(self.focus,_digest("synthetic")))
+        self.current.send_button.dispatch.assert_not_called()
+        self.current.draft("synthetic",self.auth,viewer="app-owner",expected_focus=self.focus)
+        with self.assertRaisesRegex(NamedChatError,"app_draft_binding_unverified"):
+            self.current.send("app-other",self.auth,viewer="app-owner",app_binding=(self.focus,_digest("wrong")))
+        self.current.send_button.dispatch.assert_not_called()
+
+
+    def test_app_send_unknown_tail_no_retry(self):
+        from app.handler.visual_composer import _digest
+        self.current.draft("synthetic",self.auth,viewer="app-owner",expected_focus=self.focus)
+        self.parent_read.side_effect=[self._parent_result("different prior"),self._parent_result("synthetic")]
+        result=self.current.send("app-id",self.auth,viewer="app-owner",app_binding=(self.focus,_digest("synthetic")))
+        self.assertEqual(result["state"],"dispatched_unconfirmed")
+        self.current.send_button.dispatch.assert_called_once()
+
+
+    def test_app_later_read_only_reconcile_requires_same_owner_and_anchor(self):
+        from app.handler.visual_composer import _digest
+        self.current.draft("synthetic",self.auth,viewer="app-owner",expected_focus=self.focus)
+        before=self._parent_result("different prior")
+        after={**before,"items":[*before["items"],
+               {"direction":"outgoing","source":"uia","status":"read","text":"synthetic"}]}
+        self.parent_read.side_effect=[before,None,after]
+        self.assertEqual(self.current.send("app-id",self.auth,viewer="app-owner",
+            app_binding=(self.focus,_digest("synthetic")))["state"],"dispatched_unconfirmed")
+        self.service.ledger.read.return_value=("fingerprint","dispatched_unconfirmed")
+        self.assertEqual(self.current.reconcile_app("app-id",self.auth,viewer="other"),"dispatched_unconfirmed")
+        self.assertEqual(self.parent_read.call_count,2)
+        self.assertEqual(self.current.reconcile_app("app-id",self.auth,viewer="app-owner"),"outgoing_bubble_verified")
+        self.current.send_button.dispatch.assert_called_once()
+        self.service.ledger.change.assert_any_call("app-id","dispatched_unconfirmed","outgoing_bubble_verified")

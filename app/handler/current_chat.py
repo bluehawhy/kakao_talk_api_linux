@@ -91,6 +91,7 @@ class CurrentChat:
         self._recovery_viewers={}
         self._last_open_kind = None
         self._last_verified_open_focus = None
+        self._app_confirmations = {}
 
     def focus(self, authorize):
         authorize()
@@ -281,7 +282,7 @@ class CurrentChat:
             self._recovery_rooms.discard(focus)
             return {"state":"draft_verified"}
 
-    def _parent_duplicate(self,focus,data,text,authorize):
+    def _parent_duplicate(self,focus,data,text,authorize,*,anchor=None):
         """Compare the last visible outgoing UIA parent row, without OCR."""
         try:
             receipt=visible_bubbles.capture_parent_rows(
@@ -299,15 +300,21 @@ class CurrentChat:
                 last.get("source") not in {"uia","msaa"} or not isinstance(last.get("text"),str)):
             print("KAKAO_CURRENT_SEND parent_duplicate no_outgoing",flush=True)
             raise NamedChatError("send_history_text_unverified")
+        if anchor is not None:
+            anchor[:]=[(_digest(last["text"]),last.get("timestamp"))]
         equal=last["text"]==text
         print("KAKAO_CURRENT_SEND parent_duplicate","same_visible" if equal else "different_visible",flush=True)
         return equal
 
-    def _parent_duplicate_with_fit(self,focus,data,edit,text,authorize):
+    def _parent_duplicate_with_fit(self,focus,data,edit,text,authorize,*,anchor=None):
         """A small viewport may omit the last outgoing; enlarge once and
         prove the exact existing draft again, then repeat the same guard."""
+        def compare(current):
+            if anchor is None:
+                return self._parent_duplicate(focus,current,text,authorize)
+            return self._parent_duplicate(focus,current,text,authorize,anchor=anchor)
         try:
-            return self._parent_duplicate(focus,data,text,authorize),data,edit
+            return compare(data),data,edit
         except NamedChatError as first:
             if first.code!="send_history_text_unverified":
                 raise
@@ -337,7 +344,7 @@ class CurrentChat:
                     raise
                 _reject_send_draft("exact")
             print("KAKAO_CURRENT_SEND draft_exact after_viewport_fit",flush=True)
-            return self._parent_duplicate(focus,final,text,authorize),final,final_edit
+            return compare(final),final,final_edit
 
     def recover_pending(self,request_id,name,text,authorize,*,viewer,confirmed_before_dispatch):
         """Fence an old, explicitly reviewed pre-dispatch ID; never send or type."""
@@ -411,7 +418,7 @@ class CurrentChat:
             print("KAKAO_PENDING_RECOVERY fenced current_draft",draft_state,flush=True)
             return {"state":"pending_recovered","draft_state":draft_state,"delivery_verified":False}
 
-    def _prepare_send(self,request_id,authorize,viewer,ticket_binding):
+    def _prepare_send(self,request_id,authorize,viewer,ticket_binding,*,app_binding=None):
         """All checks before the ledger dispatch reservation; never Invoke."""
         h=self.hybrid
         ledger=self.service.ledger
@@ -423,6 +430,15 @@ class CurrentChat:
         if required_focus is not None and focus!=required_focus:
             raise NamedChatError("strict_direct_room_changed")
         proof=self._drafts.get(focus)
+        # Native app requests must use the independently verified draft
+        # from this exact room and app viewer; manual drafts are never
+        # upgraded to an app send. Keep the usual content-based guard.
+        if app_binding is not None:
+            app_focus,app_digest=app_binding
+            if (ticket_binding is not None or focus!=app_focus or viewer is None or
+                    not isinstance(proof,NativeDraft) or not proof.require_parent_guard or
+                    not hmac.compare_digest(proof.digest,app_digest)):
+                raise NamedChatError("app_draft_binding_unverified")
         if focus in self._recovery_rooms:
             _reject_send_draft("attempt_unresolved")
         if recovery_focus is not None and (not isinstance(proof,NativeDraft) or not proof.require_parent_guard):
@@ -491,9 +507,11 @@ class CurrentChat:
         parent_guard=(ticket_binding is None and isinstance(proof,NativeDraft) and
                       (proof.require_parent_guard or verified.get("exact_focused_composer") is True or
                        focus.title==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")))
+        before=[] if app_binding is not None else None
         if parent_guard:
             fingerprint=self.service._fingerprint("\0parent-row-current:"+focus.title,observed)
-            same,verified,edit=self._parent_duplicate_with_fit(focus,verified,edit,observed,authorize)
+            same,verified,edit=(self._parent_duplicate_with_fit(focus,verified,edit,observed,authorize)
+                if before is None else self._parent_duplicate_with_fit(focus,verified,edit,observed,authorize,anchor=before))
             if same:
                 ledger.begin(request_id,fingerprint)
                 ledger.change(request_id,"prepared","blocked")
@@ -511,9 +529,58 @@ class CurrentChat:
         else:
             fingerprint=bound_fingerprint or self.service._fingerprint(focus.title,"current-composer:"+request_id)
         plan=self.send_button.plan(focus,verified,edit,authorize,uia_only=True)
-        return focus,proof,observed,verified,edit,plan,fingerprint
+        result=(focus,proof,observed,verified,edit,plan,fingerprint)
+        if app_binding is not None:
+            if not before:
+                raise NamedChatError("app_send_tail_unverified")
+            return (*result,before[-1])
+        return result
 
-    def send(self, request_id, authorize, *, viewer=None, ticket_binding=None):
+    def _app_tail(self,focus,data,authorize):
+        """Require actual exact ordered outgoing evidence, not a screen guess."""
+        receipt=visible_bubbles.capture_parent_rows(self.hybrid,focus,authorize,
+            tuple(data["native_geometry"]),time.monotonic()+6)
+        if (not isinstance(receipt,dict) or receipt.get("room_name")!=focus.title or
+            receipt.get("state")!="read" or receipt.get("clipped_or_limited")):
+            return None
+        self.hybrid._guard_room(focus,authorize)
+        outgoing=[]
+        for item in receipt.get("items",[]):
+            if item.get("direction")=="outgoing":
+                if item.get("status")!="read" or item.get("source") not in {"uia","msaa"} or not isinstance(item.get("text"),str):
+                    return None
+                outgoing.append((_digest(item["text"]),item.get("timestamp")))
+        return outgoing
+
+    def reconcile_app(self,request_id,authorize,*,viewer):
+        """One later read-only check of an already known dispatched request."""
+        with desktop_transaction(timeout=5):
+            authorize()
+            ledger=self.service.ledger
+            previous=ledger.read(request_id,existing_only=True)
+            if previous is None:
+                raise NamedChatError("request_not_found",404)
+            state=previous[1]
+            if state!="dispatched_unconfirmed":
+                return self.service._visible(state)
+            now=time.monotonic()
+            self._app_confirmations={key:value for key,value in self._app_confirmations.items() if value[-1]>now}
+            proof=self._app_confirmations.get(request_id)
+            if proof is not None:
+                focus,bound,new_digest,anchor,geometry,_=proof
+                try:
+                    if not hmac.compare_digest(bound,_viewer_digest(viewer) or b"") or self.focus(authorize)!=focus:
+                        return state
+                    after=self._app_tail(focus,{"native_geometry":geometry},authorize)
+                    if (after and len(after)>=2 and after[-2]==anchor and hmac.compare_digest(after[-1][0],new_digest)):
+                        ledger.change(request_id,state,"outgoing_bubble_verified")
+                        self._app_confirmations.pop(request_id,None)
+                        return "outgoing_bubble_verified"
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    pass
+            return state
+
+    def send(self, request_id, authorize, *, viewer=None, ticket_binding=None,app_binding=None):
         """Dispatch an exact native composer once; no visual or OCR fallback."""
         h=self.hybrid
         ledger=self.service.ledger
@@ -523,7 +590,9 @@ class CurrentChat:
             if previous is not None:
                 return {"state":self.service._visible(previous[1]),"delivery_verified":False}
             try:
-                prepared=self._prepare_send(request_id,authorize,viewer,ticket_binding)
+                prepared=(self._prepare_send(request_id,authorize,viewer,ticket_binding)
+                          if app_binding is None else
+                          self._prepare_send(request_id,authorize,viewer,ticket_binding,app_binding=app_binding))
             except (NamedChatError,DesktopError,OSError,ValueError):
                 # The native action is unreachable before this boundary.
                 # Preserve a durable terminal receipt even if the browser
@@ -536,7 +605,10 @@ class CurrentChat:
                 raise
             if isinstance(prepared,dict):
                 return prepared
-            focus,proof,observed,verified,edit,plan,fingerprint=prepared
+            focus,proof,observed,verified,edit,plan,fingerprint=prepared[:7]
+            # Reuse the already required preflight duplicate-check anchor;
+            # do not add another expensive UIA scan or skip any safety gate.
+            before=prepared[7] if app_binding is not None else None
             ledger.begin(request_id,fingerprint)
             ledger.change(request_id,"prepared","dispatching")
             self._drafts[focus]=None
@@ -564,4 +636,27 @@ class CurrentChat:
                 return {"state":"dispatch_unknown","delivery_verified":False}
             ledger.change(request_id,"dispatching","dispatched_unconfirmed")
             self._recovery_viewers.pop(_viewer_digest(viewer),None)
+            if app_binding is not None:
+                # Never re-dispatch following an uncertain result. A fresh
+                # parent row with exact new text plus the old tail anchor is
+                # sufficient to record the visible local outgoing message.
+                self._app_confirmations={key:value for key,value in self._app_confirmations.items()
+                                         if value[-1]>time.monotonic()}
+                if len(self._app_confirmations)<64:
+                    self._app_confirmations[request_id]=(focus,_viewer_digest(viewer),_digest(observed),before,
+                        tuple(final["native_geometry"]),time.monotonic()+180)
+                else:
+                    # The current dispatch is already recorded. A full
+                    # confirmation cache cannot authorize a replay.
+                    pass
+                try:
+                    time.sleep(.35)
+                    after=self._app_tail(focus,final,authorize)
+                    if (after and len(after)>=2 and after[-2]==before and
+                            hmac.compare_digest(after[-1][0],_digest(observed))):
+                        ledger.change(request_id,"dispatched_unconfirmed","outgoing_bubble_verified")
+                        self._app_confirmations.pop(request_id,None)
+                        return {"state":"outgoing_bubble_verified","delivery_verified":False}
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    pass
             return {"state":"dispatched_unconfirmed","delivery_verified":False}
