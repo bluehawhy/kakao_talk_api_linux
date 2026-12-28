@@ -1,0 +1,83 @@
+const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
+const html=fs.readFileSync(new URL("../../index.html",require("node:url").pathToFileURL(__filename)),"utf8");
+const normalize=html.slice(html.indexOf("    // Shared chat message normalization:"),html.indexOf("    // End shared chat message normalization."));
+const general=html.slice(html.indexOf("    // General app controller;"),html.indexOf("    // End general app controller."));
+class Node{
+  constructor(){this.value="";this._text="";this.events={};this.children=[];this.dataset={};}
+  get textContent(){return this._text+this.children.map(n=>n.textContent||"").join("");}
+  set textContent(v){this._text=String(v);this.children=[];}
+  addEventListener(n,f){this.events[n]=f;}
+  fire(n,event={preventDefault(){}}){return this.events[n]?.(event);}
+  append(...x){this.children.push(...x);}
+  replaceChildren(...x){this._text="";this.children=x;}
+  setAttribute(n,v){this[n]=v;}
+  querySelectorAll(){return this.children.flatMap(c=>c.children).filter(x=>x.type==="button");}
+}
+const scope="a".repeat(64),session="T".repeat(43),pending="12345678-1234-4123-8123-123456789abc";
+const validDevice=()=>({registered:true,expires_at:Math.floor(Date.now()/1000)+1800,favorite_scope_id:scope});
+const sessionReceipt=()=>({session_token:session,expires_at:Math.floor(Date.now()/1000)+900,favorite_scope_id:scope});
+const ready=()=>({installation:{client_ready:true,label:"UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"});
+const list=()=>({state:"recent",list_state:"read",favorite_scope:"device",rooms:[{id:"R".repeat(32),name:"합성 방",label:"합성 방, 합성 미리보기, 오전 9:00",can_open:true}],favorites:[]});
+const http=(status,data)=>({httpStatus:status,data});
+const flush=()=>new Promise(resolve=>setImmediate(resolve));
+function fixture(overrides={},initialStorage={},navigatorMock=undefined){
+  const nodes={},calls=[],stored={...initialStorage},get=id=>nodes[id]??=new Node(),el=id=>get("app-"+id);
+  const routes={"/device/check":validDevice,"/session":sessionReceipt,"/status":ready,"/rooms":list,"/session/logout":()=>({logged_out:true}),...overrides};
+  const world={Date,URL,navigator:navigatorMock,token:"",manualRetryButtons:[get("screen-privilege-retry"),get("developer-privilege-retry")],privilegeCleanup:Promise.resolve(),manualStatus(){},validPrivilegeReceipt:()=>false,setSession(){},closePrivileged:()=>Promise.resolve(),queuePrivilegeLogout:()=>Promise.resolve(),destroyViewerFrame(){},connectViewer(){},
+    location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",localStorage:{getItem:k=>stored[k]??null,setItem:(k,v)=>stored[k]=String(v),removeItem:k=>delete stored[k]},document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(){}},crypto:{randomUUID:()=>pending},clearTimeout(){},setTimeout(){},
+    fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;calls.push({path,body,opts,chatHidden:el("chat-layout").hidden});const result=await routes[path]?.(body,opts);const code=result?.httpStatus|| (result?200:404);return {ok:code>=200&&code<300,status:code,json:async()=>result?.data||result||{detail:{code:"not_found"}}};}};
+  vm.createContext(world);vm.runInContext(normalize+general,world);return {el,calls,stored,world};
+}
+const paths=f=>f.calls.map(c=>c.path);
+function assertNoOpenOrSend(f){assert.equal(f.calls.filter(c=>c.body?.action||c.path==="/action").length,0);}
+test("valid registered cookie auto-connects once after load; logged-in layout visible before recent list finishes",async()=>{
+  let complete;const f=fixture({"/rooms":()=>new Promise(resolve=>complete=resolve)});await flush();
+  assert.deepEqual(paths(f),["/device/check","/session","/status","/rooms"]);
+  assert.equal(f.calls.at(-1).chatHidden,false,"verified login reveals chat before the list reply");
+  assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("compose").disabled,true);assert.equal(f.el("recent").dataset.listState,"loading");
+  assert.equal(f.calls[1].opts.credentials,"include");assert.equal(f.calls[1].opts.headers.Authorization,undefined);
+  assert.equal(f.calls[2].opts.headers.Authorization,"Bearer "+session);
+  complete(list());await flush();assert.equal(f.el("recent").children.length,1);assert.equal(f.el("connect").hidden,true);assert.equal(f.el("registration-guide").hidden,true);
+  await f.el("connect").fire("click");assert.equal(f.calls.filter(c=>c.path==="/session").length,1);
+  assertNoOpenOrSend(f);assert.equal(JSON.stringify(f.stored).includes(session),false);
+});
+test("registration check hides code entry while pending, unregistered expired and revoked browser never auto-connect",async()=>{
+  let complete;const pendingCheck=fixture({"/device/check":()=>new Promise(resolve=>complete=resolve)});await flush();
+  assert.equal(pendingCheck.el("register-code").hidden,true);assert.deepEqual(paths(pendingCheck),["/device/check"]);
+  complete(http(401,{detail:{code:"app_device_grant_required"}}));await flush();assert.equal(pendingCheck.el("register-code").hidden,false);assert.equal(pendingCheck.el("chat-layout").hidden,true);assert.deepEqual(paths(pendingCheck),["/device/check"]);
+  for(const receipt of [{registered:false},{registered:true,expires_at:1},http(401,{detail:{code:"app_device_revoked"}})]){
+    const f=fixture({"/device/check":()=>receipt});await flush();assert.deepEqual(paths(f),["/device/check"]);assert.equal(f.el("chat-layout").hidden,true);assert.equal(f.el("registration-guide").hidden,false);assertNoOpenOrSend(f);
+  }
+});
+test("revocation between cookie check and session fails closed without status or chat read",async()=>{
+  const f=fixture({"/session":()=>http(401,{detail:{code:"app_device_grant_required"}})});await flush();
+  assert.deepEqual(paths(f),["/device/check","/session"]);assert.equal(f.el("register-code").hidden,false);assert.equal(f.el("chat-layout").hidden,true);assertNoOpenOrSend(f);
+});
+test("one-time migration rechecks the scoped local state under the browser lock, never restores removed favorites",async()=>{
+  let release,lockName;const key="kakaoGeneralFavorites-v1:"+scope;
+  const legacy={id:"F".repeat(32),name:"합성 이전 즐겨찾기",kind:"self",label:"합성 미리보기 금지"};
+  const f=fixture({"/rooms":()=>({...list(),favorites:[legacy]})},{},{locks:{request:(name,opts,callback)=>new Promise((resolve,reject)=>{
+    lockName=name;assert.equal(opts.mode,"exclusive");release=()=>{try{resolve(callback());}catch(e){reject(e);}};
+  })}});
+  await flush();assert.equal(lockName,key);assert.ok(release);
+  // Another same-registration tab completes its migration then removes the prior favorite.
+  const emptied=JSON.stringify({version:1,migrated:true,items:[]});f.stored[key]=emptied;
+  release();await flush();assert.equal(f.stored[key],emptied);assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children.length,1);assertNoOpenOrSend(f);
+});
+test("changed registration scope between check and session never loads another scope or previous local favorites",async()=>{
+  const oldKey="kakaoGeneralFavorites-v1:"+scope,old=JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"이전 합성 방",kind:"unknown"}]});
+  const f=fixture({"/session":()=>({...sessionReceipt(),favorite_scope_id:"b".repeat(64)})},{[oldKey]:old});await flush();
+  assert.deepEqual(paths(f),["/device/check","/session"]);assert.equal(f.el("chat-layout").hidden,true);assert.equal(f.el("favorites").children.length,0);assert.equal(f.stored[oldKey],old);assert.match(f.el("status").textContent,/등록 정보가 바뀌었어요/);assertNoOpenOrSend(f);
+});
+test("unverified account never opens or lists chat automatically; manual status confirmation reveals ready workspace",async()=>{
+  let loaded=false;const f=fixture({"/status":()=>loaded?ready():{installation:{client_ready:true,label:"대기"},account_state:"login_required",account_state_reason:"uia_verified"}});await flush();
+  assert.deepEqual(paths(f),["/device/check","/session","/status"]);assert.equal(f.el("chat-layout").hidden,true);
+  loaded=true;await f.el("status-refresh").fire("click");assert.deepEqual(paths(f),["/device/check","/session","/status","/status","/rooms"]);assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
+});
+test("explicit disconnect remains effective until a manual connect or the next load",async()=>{
+  const f=fixture();await flush();await f.el("disconnect").fire("click");await flush();assert.equal(f.el("connect").hidden,false);assert.equal(f.el("chat-layout").hidden,true);assert.equal(f.calls.filter(c=>c.path==="/session").length,1);assert.equal(f.calls.filter(c=>c.path==="/session/logout").length,1);
+  await f.el("connect").fire("click");assert.equal(f.calls.filter(c=>c.path==="/session").length,2);assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
+});
+test("reload with previous uncertain send auto-connects only to status; no automatic list/open/send or pending removal",async()=>{
+  const f=fixture({}, {"kakaoGeneralPending-v1":pending});await flush();assert.deepEqual(paths(f),["/device/check","/session","/status"]);assert.equal(f.el("check-send").disabled,false);assert.equal(f.el("send").disabled,true);assert.equal(f.stored["kakaoGeneralPending-v1"],pending);assertNoOpenOrSend(f);
+});

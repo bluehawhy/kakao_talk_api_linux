@@ -250,21 +250,26 @@ class AppRooms:
             print("KAKAO_APP_ROOMS list verified visible_rows",len(entries),"recent_rows",len(recent),flush=True)
             return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"device"}
 
-    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
+    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,persist_favorites=True):
         kind=action if action in {"open","favorite","unfavorite","rebind"} else "unknown"
         try:
-            result=self._action(owner,action,ticket,authorize,principal=principal,favorite_id=favorite_id)
+            result=self._action(owner,action,ticket,authorize,principal=principal,favorite_id=favorite_id,persist_favorites=persist_favorites)
             print("KAKAO_APP_ROOMS action verified",kind,flush=True)
             return result
         except (NamedChatError,DesktopError,OSError,ValueError) as exc:
             print("KAKAO_APP_ROOMS action blocked",kind,_safe_list_reason(exc),flush=True)
             raise
 
-    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
+    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,persist_favorites=True):
         with desktop_transaction(timeout=5):
             authorize()
             session=self._session(owner)
-            durable={r["id"]:r for r in self.registry.list_favorites(principal)}
+            # Browser preferences are writable only in localStorage; this
+            # path requires a current recent-row ticket and never updates
+            # the legacy server favorites retained for Qt/read-only migration.
+            if not persist_favorites and (action!="open" or favorite_id is not None):
+                reject("app_browser_favorites_local")
+            durable={r["id"]:r for r in self.registry.list_favorites(principal)} if persist_favorites else {}
             if action=="unfavorite":
                 fid=favorite_id or ticket
                 if fid not in durable:

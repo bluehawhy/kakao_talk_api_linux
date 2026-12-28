@@ -407,3 +407,35 @@ class AppRoomsTests(unittest.TestCase):
         with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
             service.action("owner","open",fid,auth,principal="device")
         self.assertEqual(service.action("owner","unfavorite",fid,auth,principal="device")["state"],"unfavorite")
+
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    @patch("app.handler.app_rooms._filtered_list_observation")
+    def test_browser_open_only_recent_ticket_and_never_writes_legacy_favorite(self,classify,transaction):
+        current=Mock()
+        registry=Registry()
+        service=AppRooms(current,registry=registry)
+        data=frame()
+        entries=project(data)
+        classify.return_value=tuple((e.geometry,"exact" if i==0 else "different")
+                                    for i,e in enumerate(entries))
+        active=Mock(shell="shell",identity=("hwnd","pid"),geometry=(0,0,400,640))
+        active.snapshot_names.return_value=data
+        active.existing_result.side_effect=lambda *args,**kwargs:data.copy()
+        service._main=Mock(return_value=active)
+        auth=Mock()
+        current.hybrid.select_open.side_effect=lambda shell,frame,row,name,**kwargs:SimpleNamespace(title=name)
+        current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"}
+        before=service.list("owner",auth,principal="device")
+        ticket=before["rooms"][0]["id"]
+        legacy=service.action("owner","favorite",ticket,auth,principal="device")["favorite_id"]
+        self.assertEqual(registry.entries["device"][legacy]["kind"],"unknown")
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            service.action("owner","open",legacy,auth,principal="device",persist_favorites=False)
+        with self.assertRaisesRegex(NamedChatError,"app_browser_favorites_local"):
+            service.action("owner","unfavorite",legacy,auth,principal="device",persist_favorites=False)
+        current.hybrid.select_open.assert_not_called()
+        result=service.action("owner","open",ticket,auth,principal="device",persist_favorites=False)
+        self.assertEqual(result["room_kind"],"group")
+        self.assertEqual(registry.entries["device"][legacy]["kind"],"unknown")
+        current.hybrid.select_open.assert_called_once()
