@@ -2524,6 +2524,33 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         return _named_chat_error(exc)
 
 
+class AppRoomRefreshRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+@app.post("/v1/desktop-app/rooms/refresh")
+def app_refresh_rooms(body: AppRoomRefreshRequest,request: Request,authorization: str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    # Browser mutations require the exact app origin (also checked by the
+    # app-route middleware); native/localhost use their independent grant.
+    def manual_guard():
+        auth()
+        if privileged_viewers.has_live():
+            raise NamedChatError("app_recent_manual_active")
+        if lifecycle_busy() or reinstall_in_progress() or restart_pending:
+            raise NamedChatError("app_recent_lifecycle_busy")
+    try:
+        owner=getattr(request.state,"app_owner",None)
+        if not isinstance(owner,str) or not owner:
+            raise HTTPException(401,detail={"code":"app_device_grant_required"})
+        return JSONResponse(_app_rooms.list(owner,auth,principal=request.state.app_principal,
+                            refresh=True,refresh_guard=manual_guard),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
 @app.get("/v1/desktop/chat-send/current-room")
 def current_chat_room(authorization: str | None = Header(default=None)):
     """Report the active title and last verified type; never open, read or send."""
@@ -3585,7 +3612,13 @@ def create_privileged_viewer(body: AppSessionRequest,request: Request):
     if (authorize_app_device("Bearer "+cookie)!=context.principal
             or request.headers.getlist("authorization")!=[context.app_authorization]):
         raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
-    receipt,screen=privileged_viewers.create(context)
+    # Do not create a manual-control grant during an explicit desktop
+    # transaction. Refresh checks existing grants under the same lock.
+    try:
+        with desktop_transaction(timeout=3):
+            receipt,screen=privileged_viewers.create(context)
+    except DesktopError:
+        raise HTTPException(409,detail={"code":"desktop_blocked"}) from None
     response=JSONResponse(receipt,headers=NO_STORE)
     response.set_cookie(SCREEN_COOKIE,screen,max_age=max(0,receipt["expires_at"]-int(time.time())),
                         secure=True,httponly=True,samesite="strict",path="/")
@@ -3946,8 +3979,28 @@ async def native_app_photo(request: Request, x_kakao_request_id: UUID4=Header(),
                 raise NamedChatError("photo_too_large",413)
             payload.extend(block)
         internal_id=_app_request_id(request.state.app_principal,x_kakao_request_id)
-        state=await asyncio.to_thread(_app_photos.send,request.state.app_owner,
-            x_kakao_room_id,internal_id,payload,request.headers.get("content-type"),auth)
+        def send_photo():
+            with desktop_transaction(timeout=4):
+                owner=request.state.app_owner
+                # Existing IDs are lookup only, never a new navigation block.
+                prior=_web_chat_send.ledger.read(internal_id)
+                if prior is None:
+                    _app_rooms.guard_room(owner,x_kakao_room_id,auth)
+                    _app_rooms.note_send_state(owner,internal_id,"dispatching")
+                try:
+                    state=_app_photos.send(owner,x_kakao_room_id,internal_id,payload,request.headers.get("content-type"),auth)
+                except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError):
+                    # Only an independent durable refusal clears this receipt.
+                    try:
+                        observed=_web_chat_send.ledger.read(internal_id)
+                        if observed:
+                            _app_rooms.note_send_state(owner,internal_id,_web_chat_send._visible(observed[1]),attempt=False)
+                    except (NamedChatError,DesktopError,OSError,ValueError):
+                        pass
+                    raise
+                _app_rooms.note_send_state(owner,internal_id,state,attempt=prior is None)
+                return state
+        state=await asyncio.to_thread(send_photo)
         return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
@@ -3970,15 +4023,20 @@ def native_app_chat_action(body: AppChatActionRequest,request: Request,authoriza
                 # be attempted. Existing IDs are status-only, never replay.
                 prior=_web_chat_send.ledger.read(internal_id)
                 if prior is not None:
-                    return JSONResponse({"state":_web_chat_send._visible(prior[1]),"delivery_verified":False},headers=NO_STORE)
+                    state=_web_chat_send._visible(prior[1])
+                    _app_rooms.note_send_state(owner,internal_id,state,attempt=False)
+                    return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
             try:
                 text=validate_text(body.text)
                 focus=_app_rooms.guard_room(owner,body.room_id,auth)
                 if body.action=="draft":
+                    _app_rooms.note_draft_attempt(owner)
                     result=_current_chat.draft(text,auth,viewer=owner,expected_focus=focus)
                 else:
+                    _app_rooms.note_send_state(owner,internal_id,"dispatching")
                     result=_current_chat.send(internal_id,auth,viewer=owner,
                                               app_binding=(focus,_app_text_digest(text)))
+                    _app_rooms.note_send_state(owner,internal_id,result["state"])
             except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError):
                 if internal_id is not None:
                     # Include failures before CurrentChat.send (room token,
@@ -3987,6 +4045,9 @@ def native_app_chat_action(body: AppChatActionRequest,request: Request,authoriza
                         previous=_web_chat_send.ledger.read(internal_id)
                         if previous is None or previous[1] in {"prepared","blocked"}:
                             _web_chat_send.ledger.block_unattempted(internal_id)
+                        observed=_web_chat_send.ledger.read(internal_id)
+                        if observed:
+                            _app_rooms.note_send_state(owner,internal_id,_web_chat_send._visible(observed[1]),attempt=False)
                     except (NamedChatError,DesktopError,OSError,ValueError):
                         pass
                 raise
@@ -4007,6 +4068,7 @@ def native_app_send_status(request: Request,request_id: UUID4,authorization: str
             state=_app_photos.reconcile(internal_id,auth,request.state.app_owner,state)
             if state=="dispatched_unconfirmed":
                 state=_current_chat.reconcile_app(internal_id,auth,viewer=request.state.app_owner)
+            _app_rooms.note_send_state(request.state.app_owner,internal_id,state,attempt=False)
         return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)

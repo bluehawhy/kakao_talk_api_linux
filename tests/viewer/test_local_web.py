@@ -38,13 +38,19 @@ class LocalWebTests(unittest.TestCase):
         self.assertNotIn('X-Kakao-App-Browser":"1"', self.local)
         self.assertIn('if(path==="/enroll"||path==="/device/forget"||path==="/privileged/session"||path==="/favorites/migrate")', self.local)
         self.assertIn('async function migrateFavorites(){return false;}',self.local)
+        # The audited local copy shares the fixed status diagnostics, while
+        # preserving its own independently proven start-button eligibility.
+        self.assertIn('id="app-account-diagnostic"',self.local)
+        self.assertIn('launching:"창 확인 중 · 계정 확인 대기"',self.local)
+        self.assertIn('localStartProof=null;\n        const d=await readAppStatus()',self.local)
+        self.assertIn('rememberLocalStartStatus(d);',self.local)
         self.assertIn('credentials:"same-origin"', self.local)
         self.assertIn('pendingKey="kakaoGeneralPending-v1"', self.local)
         self.assertIn('photoKey="kakaoPendingPhoto-v1"', self.local)
-        for guard in ('normalizeChatMessage(ui.compose.value)!==staged',
+        for guard in ('request("/rooms/refresh",{})','if(ui.compose.value||photo)', 'normalizeChatMessage(ui.compose.value)!==staged',
                       'roomNeedsReview||!staged||uncertain||pending||pendingBroken',
                       'request("/send/"+pending)', 'request("/photo",file',
-                      'rows=unverified?[]:d.rooms.slice(0,5)'):
+                      'rows=d.rooms.slice(0,5);favs=d.favorites;'):
             self.assertIn(guard, self.local)
 
     def test_no_production_manual_or_build_grant_from_local_copy(self):

@@ -81,6 +81,7 @@ class AppRoomsTests(unittest.TestCase):
         active.geometry=(0,0,400,640)
         active.snapshot_names.side_effect=observations
         service._main=Mock(return_value=active)
+        service._refresh_main=Mock(return_value=active)
         return service,active
 
     @staticmethod
@@ -95,7 +96,7 @@ class AppRoomsTests(unittest.TestCase):
         auth=Mock()
         result=service.list("owner",auth,foreground_only=True)
         service._main.assert_called_once_with(auth,activate=False)
-        active.ensure_tab.assert_called_once_with("chats")
+        active.ensure_tab.assert_not_called()
         self.assertEqual(result["list_state"],"read")
         service._main.reset_mock();active.reset_mock()
         service._main.side_effect=DesktopError("search_client_changed")
@@ -109,7 +110,7 @@ class AppRoomsTests(unittest.TestCase):
     def test_reveal_missing_search_once_and_require_two_fresh_empty_snapshots(self,transaction):
         data=frame(tuple(f"Title-{i}, preview" for i in range(13)),height=800,row_height=50)
         service,active=self._reveal_fixture(self._missing_search(),data,data)
-        result=service.list("owner",Mock())
+        result=service.list("owner",Mock(),refresh=True)
         self.assertEqual(result["list_state"],"read")
         self.assertEqual([row["name"] for row in result["rooms"]],[f"Title-{i}" for i in range(5)])
         active._request_search_focus.assert_called_once_with()
@@ -129,7 +130,7 @@ class AppRoomsTests(unittest.TestCase):
                              (unknown,"app_search_value_unverified")]:
             with self.subTest(reason=reason):
                 service,active=self._reveal_fixture(self._missing_search(),after)
-                result=service.list("owner",Mock())
+                result=service.list("owner",Mock(),refresh=True)
                 self.assertEqual(result["list_reason"],reason)
                 self.assertEqual(result["rooms"],[])
                 self.assertFalse(service._session("owner").ready)
@@ -155,7 +156,7 @@ class AppRoomsTests(unittest.TestCase):
                                 (DesktopError("navigation_window_changed"),"navigation_window_changed")]:
             with self.subTest(reason=reason):
                 service,active=self._reveal_fixture(observed)
-                result=service.list("owner",Mock())
+                result=service.list("owner",Mock(),refresh=True)
                 self.assertEqual(result["list_reason"],reason)
                 self.assertEqual(result["rooms"],[])
                 active._request_search_focus.assert_not_called()
@@ -164,11 +165,11 @@ class AppRoomsTests(unittest.TestCase):
     def test_reveal_identity_change_or_second_snapshot_mismatch_blocks(self,transaction):
         service,active=self._reveal_fixture(self._missing_search(),frame())
         active._request_search_focus.side_effect=lambda: setattr(active,"identity",("other","pid"))
-        result=service.list("owner",Mock())
+        result=service.list("owner",Mock(),refresh=True)
         self.assertEqual(result["list_reason"],"app_room_list_changed")
         self.assertEqual(result["rooms"],[])
         service,active=self._reveal_fixture(self._missing_search(),frame(),frame(("Other, preview",)))
-        result=service.list("owner",Mock())
+        result=service.list("owner",Mock(),refresh=True)
         self.assertEqual(result["list_reason"],"app_room_list_changed")
         self.assertEqual(result["rooms"],[])
         active._request_search_focus.assert_called_once_with()
@@ -186,7 +187,7 @@ class AppRoomsTests(unittest.TestCase):
                 if changed=="focus":
                     active.guard.side_effect=DesktopError("navigation_window_changed")
                 active._request_search_focus.side_effect=lambda: ActiveMain._request_search_focus(active)
-                result=service.list("owner",Mock())
+                result=service.list("owner",Mock(),refresh=True)
                 self.assertEqual(result["list_reason"],reason)
                 self.assertEqual(result["rooms"],[])
                 native.assert_not_called()
@@ -200,13 +201,112 @@ class AppRoomsTests(unittest.TestCase):
         active.search_shortcut_used=False
         active.view.return_value="chats"
         active._request_search_focus.side_effect=lambda: ActiveMain._request_search_focus(active)
-        result=service.list("owner",Mock())
+        result=service.list("owner",Mock(),refresh=True)
         self.assertEqual(result["list_state"],"read")
         native.return_value.shortcut.assert_called_once_with("shell")
         self.assertTrue(active.search_shortcut_used)
         with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
             ActiveMain._request_search_focus(active)
         native.return_value.shortcut.assert_called_once_with("shell")
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_read_only_get_never_reveals_search_or_invalidates_active_room(self,transaction):
+        service,active=self._reveal_fixture(self._missing_search())
+        session=service._session("owner")
+        session.active=("existing-room","focus")
+        result=service.list("owner",Mock())
+        self.assertEqual(result["list_reason"],"app_search_edit_missing")
+        self.assertEqual(session.active,("existing-room","focus"))
+        self.assertFalse(session.ready)
+        active._request_search_focus.assert_not_called()
+        active.ensure_tab.assert_not_called()
+        service._refresh_main.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_manual_refresh_pending_and_draft_guards_keep_active_room(self,transaction):
+        service,active=self._reveal_fixture(frame(),frame())
+        session=service._session("owner");session.active=("room","focus")
+        service.note_draft_attempt("owner")
+        service.note_send_state("owner","pending","dispatch_unknown")
+        with self.assertRaisesRegex(NamedChatError,"app_recent_send_pending"):
+            service.list("owner",Mock(),refresh=True)
+        self.assertEqual(session.active,("room","focus"))
+        service.note_send_state("owner","unrelated","outgoing_bubble_verified",attempt=False)
+        self.assertEqual(session.pending_request,"pending")
+        service.note_send_state("owner","pending","blocked",attempt=False)
+        service.current.focus.return_value="other"
+        with self.assertRaisesRegex(NamedChatError,"app_recent_draft_pending"):
+            service.list("owner",Mock(),refresh=True)
+        service.current.focus.return_value="focus"
+        service.current.hybrid._snapshot_native_composer.side_effect=DesktopError("unavailable")
+        with self.assertRaisesRegex(NamedChatError,"app_recent_draft_pending"):
+            service.list("owner",Mock(),refresh=True)
+        service._refresh_main.assert_not_called()
+        self.assertEqual(session.active,("room","focus"))
+        service.current.hybrid._snapshot_native_composer.side_effect=None
+        result=service.list("owner",Mock(),refresh=True)
+        self.assertEqual(result["list_state"],"read")
+        self.assertFalse(session.draft_pending)
+        self.assertIsNone(session.active)
+        self.assertEqual(service.current.hybrid._snapshot_native_composer.call_args.kwargs,
+                         {"require":"empty","max_attempts":1,"allow_focus_recovery":False})
+        service.current.draft.assert_not_called();service.current.send.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_other_session_navigation_pending_and_live_grant_block_before_activation(self,transaction):
+        service,active=self._reveal_fixture(frame(),frame())
+        other=service._session("other")
+        service.note_send_state("other","prior","dispatch_unknown")
+        with self.assertRaisesRegex(NamedChatError,"app_recent_send_pending"):
+            service.list("owner",Mock(),refresh=True)
+        service.note_send_state("new-owner","prior","outgoing_bubble_verified",attempt=False)
+        self.assertIsNone(other.pending_request)
+        other.active=("old-room",SimpleNamespace(window=77));other.draft_pending=True
+        with patch("app.handler.app_rooms._x11_foreground",return_value=77):
+            with self.assertRaisesRegex(NamedChatError,"app_recent_draft_pending"):
+                service.list("owner",Mock(),refresh=True)
+        with patch("app.handler.app_rooms._x11_foreground",side_effect=DesktopError("unknown")):
+            with self.assertRaisesRegex(NamedChatError,"app_recent_draft_pending"):
+                service.list("owner",Mock(),refresh=True)
+        service.current.hybrid._snapshot_native_composer.assert_not_called()
+        service.current.focus.assert_not_called()
+        with self.assertRaisesRegex(NamedChatError,"app_recent_manual_active"):
+            service.list("owner",Mock(),refresh=True,refresh_guard=Mock(side_effect=NamedChatError("app_recent_manual_active")))
+        service._refresh_main.assert_not_called()
+
+    def test_manual_main_activation_requires_exact_native_and_mapped_identity(self):
+        from dataclasses import replace
+        from app.desktop.window_switch import Native,Target
+        from app.handler.internal_draft import Focus
+        from app.handler.closed_room_target import Shell
+        service=AppRooms(Mock(),registry=Registry())
+        focus=Focus(10,10,"KakaoTalk",20,"start")
+        native=Native(30,40,"win-start",(0,0,400,640),False)
+        chosen=Target("main",focus,native,(0,0,400,640))
+        foreground=replace(chosen,native=replace(native,foreground=True))
+        auth=Mock()
+        with patch("app.handler.app_rooms._measure",side_effect=[chosen,chosen,foreground,foreground,foreground,foreground]) as measure, \
+             patch("app.handler.app_rooms._x11_foreground",side_effect=[99,99,10,10,10,10]), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True), \
+             patch("app.handler.app_rooms._stacking",return_value=(99,10)), \
+             patch("app.handler.app_rooms.shell_identity",return_value=Shell(10,20,"start","KakaoTalk",400,640)), \
+             patch("app.handler.app_rooms.ActiveMain") as active, patch("app.handler.app_rooms._run") as run:
+            active.return_value.view.return_value="chats"
+            def raise_window(xid,guard):
+                guard()
+                return True
+            service.current.hybrid.desktop.raise_active_window.side_effect=raise_window
+            self.assertEqual(service._refresh_main(auth),active.return_value)
+            run.assert_called_once_with("xdotool","windowactivate","--sync","10",timeout=3)
+            active.return_value._check_identity.assert_called_once_with((30,40))
+            active.return_value.ensure_tab.assert_called_once_with("chats")
+        with patch("app.handler.app_rooms._measure",return_value=chosen), \
+             patch("app.handler.app_rooms._x11_foreground",return_value=99), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=False), \
+             patch("app.handler.app_rooms._run") as run:
+            with self.assertRaisesRegex(NamedChatError,"app_main_activation_unverified"):
+                service._refresh_main(auth)
+            run.assert_not_called()
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_recent_limit_session_favorites_and_stale(self,transaction):
@@ -503,7 +603,7 @@ class AppRoomsTests(unittest.TestCase):
                 data=frame(tuple(f"Room-{i}, synthetic preview, now" for i in range(count)),height=1000,row_height=50)
                 service,active=self._reveal_fixture(data,data)
                 result=service.list("owner",Mock(),foreground_only=True)
-                active.ensure_tab.assert_called_once_with("chats")
+                active.ensure_tab.assert_not_called()
                 service._main.assert_called_once()
                 self.assertEqual(service._main.call_args.kwargs["activate"],False)
                 self.assertEqual(len(result["rooms"]),min(5,count) if count<=16 else 0)

@@ -27,7 +27,8 @@
 | GET/POST | /lifecycle | 조회 또는 action:start 요청만 지원; 종료·재시작은 이 앱 경로에서 거부 |
 | POST | /wine/install, /kakao/install | 등록 앱의 기존 설치 요청 별칭, 현재 설치 단계·실행 환경·작업 충돌 검증; 202는 접수. 일반 웹은 독립 개발자 설치 도구 제공 |
 | POST | /kakao/logout | {confirm:boolean}의 명시 확인 경로가 존재하나 검증된 실제 로그아웃 동작이 없어 차단 |
-| GET | /rooms | 현재 검증된 최근 5개와 공유 즐겨찾기. foreground_only=true이면 가려진 창을 자동 재활성화하지 않음 |
+| GET | /rooms | 읽기 전용: 이미 활성화된 정확한 메인 채팅 목록의 최근 최대5개와 공유 즐겨찾기. `foreground_only=true` 호환 query 포함 모두 창 활성화/탭 변경/검색창 펼침 없음. |
+| POST | /rooms/refresh | JSON `{}`. 등록 기기+앱 세션의 **명시적 목록 새로고침**만 실행: 정확한 메인 창을 검증해 상단 활성화·필요한 채팅 탭/검색 구조 확인 후 최근 목록을 갱신. `/rooms`와 같은 목록 응답. |
 | POST | /rooms | {action:"open" 또는 "favorite" 또는 "unfavorite",id}; 재연결만 {action:"rebind",id,favorite_id}. action에 따른 검증된 결과 |
 | POST | /favorites/migrate | 등록 웹 전용 {scope_id,items:[{id,name,kind}]} 최대 20개, 기존 로컬 자료 이전. 결과 state:migrated, imported, already_handled. 로컬 ID는 이전 수신 확인 전용 |
 | GET | /room?room_id=… | 해당 세션의 실제 활성 방에서 가시 말풍선 조회. messages, read_state, media_count 등 |
@@ -43,8 +44,9 @@
 
 ### 최근 목록과 즐겨찾기
 
-- 정상 채팅 탭/검색 상태 및 두 번의 일치된 UIA 목록을 검증합니다. 최근 최대 5개만 반환합니다. 좁은 일반 패널 또는 명시적 검색창이 필요한 경우 검증된 범위만 사용합니다. 닫힌 검색창을 공개 단축키로 한 번 펼쳐 확인하는 경우에도 텍스트 입력·삭제·전송은 하지 않습니다.
-- /rooms 응답 state:recent, list_state:read 또는 unverified, rooms, favorites, favorite_scope:shared. unverified일 때 list_reason을 구분하고 최근 배열은 비워 반환하며 즐겨찾기 메타데이터는 재확인 필요(can_open:false)로 표시합니다.
+- 일반 웹/Qt에서 자동 등록 연결과 로그인 상태 조회는 목록 활성화/갱신을 요청하지 않습니다. 사용자가 **목록 새로고침**을 누르면 `POST /v1/desktop-app/rooms/refresh`에 빈 객체 `{}`를 보내고, 정확한 메인 X11 XID·설치 PE 프로세스/PID/시작시각·네이티브 HWND/PID/기하/foreground와 실제 top-level 창 증거를 전후 검증합니다. 정상 채팅 탭/검색 상태 및 두 번의 일치된 UIA 목록만 최근 최대5개를 반환합니다. 명시 refresh에서만 필요한 채팅 탭 이동이나 닫힌 검색창을 공개 단축키로 한 번 펼칠 수 있으며 검색어 입력·삭제·기존 대화창 닫기·전송은 하지 않습니다. `GET /rooms`는 활성 메인에서의 읽기 전용 관측(기존 foreground_only query 무관), 다른 창 활성화나 탭/검색 상태 변경 없음.
+- `GET /rooms`, `POST /rooms/refresh`의 목록 응답은 `state:recent,list_state:read/unverified,rooms,favorites,favorite_scope:shared`. unverified일 때 `list_reason` 구분, 서버는 최근 배열을 비워 반환하고 공유 즐겨찾기 메타데이터는 can_open:false입니다. 클라이언트는 현재 연결 세션의 이전 성공 목록/대화 표시를 보존하되 이전 행의 조작을 잠그고 사용자 명시 새로고침으로 새 증거를 확인합니다. 연결 해제·기기/세션 무효화·재등록 시 이전 목록을 지웁니다.
+- 새 명시 refresh는 서버의 실제 desktop transaction을 사용하며 활성 설치/재시작 및 live 개발자·화면 grant, 알려진 미해결 전송/현재 작성란 상태가 충돌하면 차단합니다. 주요 오류: `app_recent_manual_active`, `app_recent_lifecycle_busy`, `app_recent_send_pending`, `app_recent_draft_pending`, `app_main_activation_unverified`. 실제 이전 초안/연결 증거를 임의 삭제하거나 전송하지 않습니다. 이런 차단 시 HTTP409 또는 unverified 목록 응답으로 판단; 기존 UI를 유지하며 사용자가 원인을 해소 후 명시 refresh. 서버 재시작 뒤 메모리의 과거 방/초안 티켓을 자동 복원하는 기능은 아니며 기존 영속 전송 원장과 실제 작성란 가드는 유지합니다.
 - recent의 id는 현재 등록 기기+세션의 정확한 행 티켓입니다. name/label/favorite/can_open 및 필요 시 favorite_id를 반환합니다. 공유 favorite ID는 영구 저장된 설정 ID이며 새 세션에서 자동 연결되지 않습니다.
 - open 동작은 정확한 현재 행·원문·유일한 실제 이름·동일 네이티브 창·실제 포인터 소유권을 다시 확인합니다. 이미 유효한 즐겨찾기 티켓이 있으면 최신 실제 증거로 선택 행을 재검증하며, 관련 없는 목록 미리보기 변화만으로 행을 추측하지 않습니다.
 - rebind는 사용자가 지정한 정확한 현재 행과 공유 즐겨찾기의 동일성 확인입니다. 알려진 방 종류가 있다면 실제 열어서 독립 UIA/MSAA 종류까지 일치해야 합니다. 동명, 선택 행의 검증되지 않은 변화, 저장 종류에 대한 현시점 확인 실패 및 선택 증거 부재 시 차단합니다. 최근 목록 밖 이름만으로 자동 검색·열기하는 기능은 구현되어 있지 않습니다.

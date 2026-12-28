@@ -131,6 +131,10 @@ class HostTests(TestCase):
         self.connect()
         self.assertEqual(self.client.get(P+"status",headers=self.auth).status_code,200)
         self.assertEqual(self.client.get(P+"rooms?foreground_only=true",headers=self.auth).status_code,200)
+        self.assertEqual(self.client.post(P+"rooms/refresh",headers=self.auth,json={}).status_code,200)
+        self.assertEqual(self.backend.calls[-1][:2],("POST","rooms/refresh"))
+        self.assertEqual(self.client.get(P+"rooms/refresh",headers=self.auth).status_code,404)
+        self.assertEqual(self.client.post(P+"rooms/refresh",headers={LOCAL_HEADER:"1","Authorization":"Bearer "+self.token},json={}).status_code,403)
         self.assertEqual(self.client.get(P+"room?room_id="+ROOM,headers=self.auth).status_code,200)
         self.assertEqual(self.client.get(P+"send/"+UUID,headers=self.auth).status_code,200)
         self.assertEqual(self.client.post(P+"action",headers=self.auth,json={
@@ -186,6 +190,7 @@ class HostTests(TestCase):
         r=self.client.post("/local/screen/start",headers=self.auth,json={})
         self.assertEqual(r.json(),{"state":"started","expires_at":NOW+900})
         self.assertEqual(self.client.get(P+"rooms",headers=self.auth).status_code,409)
+        self.assertEqual(self.client.post(P+"rooms/refresh",headers=self.auth,json={}).status_code,409)
         self.assertEqual(self.client.post(P+"action",headers=self.auth,json={}).status_code,409)
         self.assertIn("frame-ancestors 'self'", self.client.get("/local/screen").headers["content-security-policy"])
         self.assertEqual(self.client.get("/local/assets/core/rfb.js").status_code,200)

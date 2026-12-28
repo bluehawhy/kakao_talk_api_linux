@@ -10,7 +10,7 @@ import hashlib
 LOCAL_ORIGIN = "http://127.0.0.1:8080"
 LOCAL_API_BASE = LOCAL_ORIGIN + "/local/api"
 # Re-audit every production frontend change before accepting its rendered copy.
-SOURCE_SHA256 = "6c43412151c6a3168c572333e78ec7bad6aafbb1e932e78a59934ca9c0c0f04f"
+SOURCE_SHA256 = "fe7256d875b5f51c55e1545df3230cc109386a3d2b16a3c2ebb32c1815123fae"
 
 
 def _once(source: str, anchor: str, replacement: str) -> str:
@@ -207,8 +207,12 @@ def render_local_web(source: str) -> str:
                    '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"same-origin"});}')
     source = _block(source, "      async function migrateFavorites(){", "      function renderRooms(){",
                     "      async function migrateFavorites(){return false;}\n")
-    source = _once(source, '        const d=await request("/status"),i=d.installation||{},reason=d.account_state_reason;',
-                   '        localStartProof=null;\n        const d=await request("/status"),i=d.installation||{},reason=d.account_state_reason;\n        rememberLocalStartStatus(d);')
+    status_anchor = ('        const d=await readAppStatus().catch(error=>{\n'
+                     '          if(session){account="unknown";windowOnly=false;markAccountUnverified();}\n'
+                     '          throw error;\n'
+                     '        }),i=d.installation||{},reason=d.account_state_reason;')
+    source = _once(source, status_anchor,
+                   '        localStartProof=null;\n'+status_anchor+'\n        rememberLocalStartStatus(d);')
     source = _once(source, '      if(typeof createWindowsBuildPanel==="function"){',
                    '      if(false&&typeof createWindowsBuildPanel==="function"){')
     source = _once(source, '      ui.compose.addEventListener("input",sync);',

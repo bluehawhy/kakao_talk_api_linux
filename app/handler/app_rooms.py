@@ -9,6 +9,8 @@ from app.handler.auto_self_room import _main_shell
 from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
+from app.desktop.window_switch import _measure, _x11_foreground, _stacking
+from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
 from app.uia.search_row_names import list_room_title, _NAME_SOURCES
@@ -41,6 +43,7 @@ _SAFE_LIST_REASONS=frozenset({
     "tab_native_context_unverified","tab_native_state_conflict","tab_native_state_changed",
     "tab_native_transition_unconfirmed","chat_view_unverified","search_client_changed",
     "render_resize_unconfirmed","render_restore_unconfirmed",
+    "app_main_activation_unverified","app_recent_draft_pending","app_recent_send_pending","app_recent_manual_active","app_recent_lifecycle_busy",
 })
 
 
@@ -161,6 +164,8 @@ class Session:
     active: tuple | None = None
     ready: bool = False
     previews: set = field(default_factory=set)
+    draft_pending: bool = False
+    pending_request: str | None = None
 
 
 class AppRooms:
@@ -198,6 +203,109 @@ class AppRooms:
             active.ensure_tab("chats")
         return active
 
+    def note_draft_attempt(self,owner):
+        self._session(owner).draft_pending=True
+
+    def note_send_state(self,owner,request_id,state,*,attempt=True):
+        session=self._session(owner)
+        if not attempt and session.pending_request!=request_id:
+            # Request IDs are device-namespaced by the authenticated API;
+            # a later session can resolve the identical previously known ID.
+            sessions=[other for other in self.sessions.values() if other.pending_request==request_id]
+            if not sessions:
+                return
+            for other in sessions:
+                if state=="outgoing_bubble_verified":
+                    other.pending_request=None
+                    other.draft_pending=False
+                elif state in {"blocked","not_dispatched","already_present"}:
+                    other.pending_request=None
+            return
+        if session.pending_request not in (None,request_id):
+            return
+        if state in {"dispatching","dispatch_unknown","dispatched_unconfirmed","photo_review"}:
+            session.pending_request=request_id
+        elif state=="outgoing_bubble_verified":
+            if session.pending_request in (None,request_id):
+                session.pending_request=None
+                session.draft_pending=False
+        elif state in {"blocked","not_dispatched","already_present"} and session.pending_request==request_id:
+            session.pending_request=None
+
+    def _guard_recent_refresh(self,session,authorize):
+        if session.pending_request is not None or any(
+                other is not session and other.pending_request is not None for other in self.sessions.values()):
+            reject("app_recent_send_pending")
+        # A different active app session may be typing in the same shared
+        # native desktop. Compare only its already-known foreground identity;
+        # never inspect another room's contents or change its draft.
+        other_drafts=[other.active[1] for other in self.sessions.values()
+                      if other is not session and other.draft_pending and other.active is not None]
+        if other_drafts:
+            # Even if the current room's UIA provider is unavailable, the
+            # exact known XID may still contain the other session's draft.
+            try:
+                foreground=_x11_foreground()
+            except (DesktopError,OSError,ValueError):
+                reject("app_recent_draft_pending")
+            if any(focus.window==foreground for focus in other_drafts):
+                reject("app_recent_draft_pending")
+        if session.draft_pending:
+            # Explicit navigation must not discard the only app binding for an
+            # uncertain/staged draft. A manual clear can release this guard
+            # only after the exact active native Edit is proven empty.
+            if session.active is None:
+                reject("app_recent_draft_pending")
+            focus=session.active[1]
+            try:
+                if self.current.focus(authorize)!=focus:
+                    reject("app_recent_draft_pending")
+                self.current.hybrid._snapshot_native_composer(
+                    focus,authorize,require="empty",max_attempts=1,allow_focus_recovery=False)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                reject("app_recent_draft_pending")
+            session.draft_pending=False
+
+    def _refresh_main(self,authorize):
+        """Positive inactive main identity, then one guarded activation/raise."""
+        desktop=self.current.hybrid.desktop
+        authorize()
+        source=_x11_foreground()
+        chosen=_measure("main",None,desktop)
+        if not _installed_main_mapping(chosen) or _measure("main",None,desktop)!=chosen or _x11_foreground()!=source:
+            reject("app_main_activation_unverified")
+        xid=chosen.focus.window
+        if source!=xid:
+            authorize()
+            _run("xdotool","windowactivate","--sync",str(xid),timeout=3)
+        def guard():
+            authorize()
+            observed=_measure("main",None,desktop)
+            if (observed.identity()!=chosen.identity() or observed.rect!=chosen.rect or
+                    observed.native.rect!=chosen.native.rect or not observed.native.foreground or
+                    _x11_foreground()!=xid or not _installed_main_mapping(observed)):
+                reject("app_main_activation_unverified")
+        guard()
+        if not desktop.raise_active_window(xid,guard=guard):
+            reject("app_main_activation_unverified")
+        guard()
+        stack=_stacking()
+        if xid not in stack or (source!=xid and source in stack and stack.index(xid)<=stack.index(source)):
+            reject("app_main_activation_unverified")
+        shell=shell_identity(xid,focused=True)
+        if (shell.id,shell.pid,shell.process_start,shell.title)!=(xid,chosen.focus.pid,chosen.focus.process_start,chosen.focus.title):
+            reject("app_main_activation_unverified")
+        active=ActiveMain(shell,authorize,desktop)
+        active._check_identity((chosen.native.hwnd,chosen.native.pid))
+        # No resize recovery on a manual list refresh. Use the existing
+        # authenticated one-gesture Chats navigation only if positively signed in.
+        active.resizes=2
+        if active.view() not in {"friends","chats"}:
+            reject("app_chat_list_required")
+        active.ensure_tab("chats")
+        guard()
+        return active
+
     @staticmethod
     def _snapshot(active):
         frame=active.snapshot_names()
@@ -211,26 +319,41 @@ class AppRooms:
         return {"id":ticket,"name":entry.name,"label":entry.label,"favorite":favorite,
                 "can_open":valid and sum(e.name==entry.name for e in entries)==1}
 
-    def list(self,owner,authorize,*,principal=None,foreground_only=False):
+    def list(self,owner,authorize,*,principal=None,foreground_only=False,refresh=False,refresh_guard=None):
         with desktop_transaction(timeout=5):
             authorize()
-            records=self.registry.list_favorites(principal)
             session=self._session(owner)
-            session.active=None
+            session.ready=False
+            records=self.registry.list_favorites(principal)
+            # Any observation invalidates the old list action proof on failure.
+            # A read-only GET is not a request to leave the selected chat.
+            if refresh:
+                try:
+                    if refresh_guard is not None:
+                        refresh_guard()
+                    self._guard_recent_refresh(session,authorize)
+                except Exception:
+                    # Invalidate only list capabilities, including an
+                    # authorization/backend failure; preserve room and draft.
+                    session.ready=False
+                    session.snapshot=None
+                    session.tickets.clear()
+                    session.favorites.clear()
+                    session.kinds.clear()
+                    raise
+                session.active=None
+                session.previews.clear()
             session.ready=False
             stage="main"
             try:
-                # Automatic list reads must not reactivate an obscured
-                # window after a status observation. An explicit list refresh
-                # keeps its existing guarded activation path.
-                active=self._main(authorize,activate=not foreground_only)
-                if foreground_only:
-                    active.ensure_tab("chats")
+                # GET (including legacy foreground_only flag) is read-only.
+                # Only explicit authenticated POST /rooms/refresh can activate.
+                active=self._refresh_main(authorize) if refresh else self._main(authorize,activate=False)
                 stage="first"
                 try:
                     _,snapshot=self._snapshot(active)
                 except NamedChatError as exc:
-                    if exc.code!="app_search_edit_missing":
+                    if not refresh or exc.code!="app_search_edit_missing":
                         raise
                     # The initial exact-root Name capture positively proved
                     # the Chats panel, but there was no structural search Edit.

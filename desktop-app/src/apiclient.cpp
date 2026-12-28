@@ -33,11 +33,12 @@ bool validPath(const QUrl &path,const QString &method) {
     const QString p=path.path().mid(QStringLiteral("/v1/desktop-app/").size());
     if(method=="GET") {
         if(p=="room")return path.hasQuery();
+        if(p=="rooms"&&path.hasQuery())return path.query()=="foreground_only=true";
         const bool id=QRegularExpression(QStringLiteral("^send/[0-9a-fA-F-]{36}$")).match(p).hasMatch();
-        return !path.hasQuery()&&(id||p=="status"||p=="rooms"||p=="lifecycle");
+        return !path.hasQuery()&&(id||p=="status"||p=="lifecycle");
     }
     return method=="POST"&&!path.hasQuery()&&
-        (p=="enroll"||p=="session"||p=="session/logout"||p=="rooms"||p=="action"||p=="lifecycle"||
+        (p=="enroll"||p=="session"||p=="session/logout"||p=="rooms"||p=="rooms/refresh"||p=="action"||p=="lifecycle"||
          p=="wine/install"||p=="kakao/install");
 }
 ApiResult failure(const QString &code){ApiResult r;r.errorCode=code;return r;}
