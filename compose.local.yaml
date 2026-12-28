@@ -1,0 +1,92 @@
+# Standalone local stack: use -p kakao-local -f compose.local.yaml (never merge
+# with compose.yaml, which pins the deployment Wine volume).
+name: kakao-local
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    init: true
+    restart: 'no'
+    labels:
+      io.bluewaikiki.kakao.local: isolated-v1
+    environment:
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:?local control secret required}
+      KAKAO_DESKTOP_URL: http://fn-kakao-desktop:8100
+      KAKAO_VIEWER_URL: http://fn-kakao-viewer:6080
+      KAKAO_VIEWER_CONTROL_URL: http://fn-kakao-viewer:6080
+    ports:
+      - "127.0.0.1:18000:8000"
+    depends_on:
+      - kakao-desktop
+      - kakao-viewer
+    networks:
+      default:
+        aliases:
+          - fn-api
+
+  kakao-desktop:
+    build:
+      context: .
+      dockerfile: Dockerfile.desktop
+    init: true
+    restart: 'no'
+    labels:
+      io.bluewaikiki.kakao.local: isolated-v1
+    environment:
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:?local control secret required}
+      KAKAO_LOCAL_INSTANCE: isolated-v1
+      KAKAO_LOCAL_BRIDGE_TOKEN: ${KAKAO_LOCAL_BRIDGE_TOKEN:?local bridge secret required}
+      PORT: "8100"
+    expose:
+      - "8100"
+      - "6000"
+    volumes:
+      - kakao-local-wine:/data/wine
+    networks:
+      default:
+        aliases:
+          - fn-kakao-desktop
+
+  kakao-viewer:
+    build:
+      context: .
+      dockerfile: Dockerfile.viewer
+    init: true
+    restart: 'no'
+    command: ["uvicorn", "app.local_mode.viewer:app", "--host", "0.0.0.0", "--port", "6080", "--no-access-log", "--ws-max-size", "1048576"]
+    labels:
+      io.bluewaikiki.kakao.local: isolated-v1
+    environment:
+      KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:?local control secret required}
+      KAKAO_LOCAL_INSTANCE: isolated-v1
+      KAKAO_LOCAL_BRIDGE_TOKEN: ${KAKAO_LOCAL_BRIDGE_TOKEN:?local bridge secret required}
+      KAKAO_SETTINGS_DIR: /data/settings
+      KAKAO_DESKTOP_DISPLAY: fn-kakao-desktop:99
+      KAKAO_DESKTOP_URL: http://fn-kakao-desktop:8100
+    ports:
+      - "127.0.0.1:18080:6080"
+    volumes:
+      - kakao-local-settings:/data/settings
+    depends_on:
+      - kakao-desktop
+    networks:
+      default:
+        aliases:
+          - fn-kakao-viewer
+
+networks:
+  default:
+    name: kakao-local-network
+    labels:
+      io.bluewaikiki.kakao.local: isolated-v1
+
+volumes:
+  kakao-local-wine:
+    name: kakao-local-wine
+    labels:
+      io.bluewaikiki.kakao.local: isolated-v1
+  kakao-local-settings:
+    name: kakao-local-settings
+    labels:
+      io.bluewaikiki.kakao.local: isolated-v1

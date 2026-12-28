@@ -4,7 +4,7 @@
 
 ## 호출 및 인증 경계
 
-공개 웹 origin은 https://app.bluewaikiki.top, API 기준 주소는 https://api.bluewaikiki.top/kakao_talk 입니다. API Gateway는 일반 앱·채팅·명시된 개발자 요청을 Desktop으로 전달하고, 등록 화면은 Viewer와 Desktop에서 독립 검증합니다. 서버 내부 주소·도구를 외부 앱 인증으로 호출할 수 있는 것은 아닙니다. [Caddy 없는 localhost 구성](local-without-caddy.md)은 로컬 HTTP·정적 웹 검수용이며 현재 일반 등록 브라우저 인증은 고정 운영 origin만 허용합니다.
+공개 웹 origin은 https://app.bluewaikiki.top, API 기준 주소는 https://api.bluewaikiki.top/kakao_talk 입니다. API Gateway는 일반 앱·채팅·명시된 개발자 요청을 Desktop으로 전달하고, 등록 화면은 Viewer와 Desktop에서 독립 검증합니다. 서버 내부 주소·도구를 외부 앱 인증으로 호출할 수 있는 것은 아닙니다. [Caddy 없는 localhost 전용 실행기](local-without-caddy.md)는 독립 격리 서버에서 짧은 실제 native 기기 자격을 준비해 같은 머신에서만 코드 입력을 생략합니다. 이 공개 Gateway의 일반/개발자/화면 브라우저 인증은 고정 운영 origin을 그대로 요구합니다.
 
 - 웹: 정확한 origin, X-Kakao-App-Browser: 1, credentials:include. 등록 기기 쿠키 __Host-kakao_app_device (API 호스트 전용 Secure/HttpOnly/SameSite=Strict). 일반 앱 세션 발급 뒤 Authorization: Bearer로 앱 토큰 전달.
 - Qt/native: X-Kakao-Device-Authorization: Bearer로 유효 기기 토큰 전달, 일반 앱 세션 발급 뒤 Authorization: Bearer도 전달. 웹 쿠키 인증과 구분합니다.

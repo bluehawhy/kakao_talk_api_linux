@@ -83,7 +83,7 @@ curl http://127.0.0.1:8000/healthz
 docker compose logs -f kakao-desktop
 ```
 
-로컬 Gateway는 루프백 8000에만 연결됩니다. Caddy 없이 정적 웹을 8080에서 실행하고 local API를 선택할 수 있으나 현재 등록 웹/개발자/화면 인증은 고정 운영 HTTPS origin에 묶이므로 localhost의 실제 일반 채팅은 지원하지 않습니다. 중지 시 `docker compose down`을 사용하고 데이터 볼륨 삭제 옵션은 사용하지 않습니다. **[Caddy 없는 localhost 실행·인증 제한 및 터미널 안내](docs/local-without-caddy.md)**
+로컬 Gateway는 루프백 8000에만 연결됩니다. 새 Caddy 없는 전용 로컬 모드는 격리 Compose 및 같은 머신의 실제 loopback 실행기로 등록 코드 입력을 생략하고 로컬 일반 채팅과 별도 화면 연결을 제공합니다. 기존 공개 웹/Qt의 기기 등록 및 HTTPS 인증은 그대로 유지합니다. 일반 Compose/정적 웹만 실행하는 것은 여전히 검수용입니다. 중지 시 `docker compose down`을 사용하고 데이터 볼륨 삭제 옵션은 사용하지 않습니다. **[Caddy 없는 localhost 실행·인증 제한 및 터미널 안내](docs/local-without-caddy.md)**
 
 ## 5. 소스/검수
 

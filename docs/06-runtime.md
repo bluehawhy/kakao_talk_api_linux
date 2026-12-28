@@ -24,7 +24,7 @@
 1. Windows용 공식 설치 파일을 필요할 때 저장소의 공개 릴리스에 `KakaoTalk_Setup.exe`로 첨부합니다. 기본 다운로드는 최신 공개(published) 릴리스 파일이며 초안은 대상이 아닙니다. `KAKAO_INSTALLER_URL`을 별도로 설정하면 덮어쓸 수 있습니다.
 2. 32~512자의 공백 없는 인쇄 가능한 ASCII 임의 서비스 인증값을 `KAKAO_CONTROL_TOKEN`으로 세 Function **모두 동일하게** 런타임에 설정합니다. 공개 웹/Qt·빌드 로그·저장소에 값을 넣지 않습니다. 이 값은 Gateway/Viewer/Desktop 간 사설 서비스 인증과 서버 관리에 사용하며, 일반 앱·개발자 Bearer를 대신하지 않습니다. 새 Windows 이름 지정 빌드 기능은 별도의 기기별 승인과 Desktop 서버에만 설정하는 `KAKAO_WINDOWS_BUILD_GITHUB_TOKEN`이 필요합니다. 이 선택 기능의 토큰이 없으면 일반 채팅 연결을 막는 대신 빌드 요청만 차단합니다.
 3. 로컬 개발 환경의 일반 Docker Compose는 `docker compose up --build -d`로 실행합니다. 실제 운영에서는 플랫폼의 Function 배포 절차와 영구 볼륨을 유지합니다. 배포 간 볼륨 이름이 바뀌지 않도록 확인하고, 기존 데이터를 삭제하거나 초기화하지 않습니다.
-4. 표준 사설 네트워크 별칭은 `fn-api`, `fn-kakao-desktop`, `fn-kakao-viewer`입니다. Gateway/Viewer가 Desktop의 사설 인증 경로를 사용할 수 있어야 하고, Viewer는 Desktop의 Xvfb 디스플레이에 연결할 수 있어야 합니다. `PUBLIC_API_URL`에 공개 URL의 프로젝트 접두어가 있으면 내부 HTTP 경로로 전달할 때 제거합니다. 등록 브라우저 인증은 현재 운영 App/API HTTPS Origin에 정확히 제한되므로 로컬 Compose를 바로 완전한 등록 웹 운영 환경으로 간주하지 않습니다. [Caddy 없이 localhost에서 실행·검수](local-without-caddy.md)의 포트, 정적 웹 URL 및 인증 지원 범위를 참고하세요.
+4. 표준 사설 네트워크 별칭은 `fn-api`, `fn-kakao-desktop`, `fn-kakao-viewer`입니다. Gateway/Viewer가 Desktop의 사설 인증 경로를 사용할 수 있어야 하고, Viewer는 Desktop의 Xvfb 디스플레이에 연결할 수 있어야 합니다. `PUBLIC_API_URL`에 공개 URL의 프로젝트 접두어가 있으면 내부 HTTP 경로로 전달할 때 제거합니다. 등록 브라우저 인증은 현재 운영 App/API HTTPS Origin에 정확히 제한되므로 로컬 Compose를 바로 완전한 등록 웹 운영 환경으로 간주하지 않습니다. [Caddy 없이 localhost에서 실행](local-without-caddy.md)의 독립 Compose 및 루프백 실행기, 일반 기능/화면 권한과 운영 인증 분리를 참고하세요. 기존 Compose와 병합하지 않습니다.
 
 로컬 Compose의 비민감한 읽기 진단 예:
 
