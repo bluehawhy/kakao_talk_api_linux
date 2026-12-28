@@ -218,7 +218,7 @@ class CurrentChat:
                 print("KAKAO_CURRENT_DRAFT value_unverified",flush=True)
                 raise
             self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180,
-                                            focus in self._recovery_rooms)
+                                            viewer is not None or focus in self._recovery_rooms)
             self._recovery_rooms.discard(focus)
             print("KAKAO_CURRENT_DRAFT exact_verified",flush=True)
             return {"state":"draft_verified"}
@@ -277,7 +277,7 @@ class CurrentChat:
             except (NamedChatError,DesktopError,OSError,ValueError):
                 raise NamedChatError("hybrid_draft_unverified") from None
             self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180,
-                                            focus in self._recovery_rooms)
+                                            viewer is not None or focus in self._recovery_rooms)
             self._recovery_rooms.discard(focus)
             return {"state":"draft_verified"}
 
@@ -484,11 +484,10 @@ class CurrentChat:
         if not h._same_native_composer(data, row, verified, edit):
             _reject_send_draft("target_changed")
         print("KAKAO_CURRENT_SEND draft_exact verified",flush=True)
-        # The new actual-keyboard recovery and the configured self-room
-        # staged workflow use the independently visible parent Name for
-        # duplicate checks. A missing/partial last outgoing is not proof
-        # of different content. Strict-direct retains its additional
-        # independent bottom-of-history and direct-room proof.
+        # Every web-staged exact draft (not just the keyboard fallback or
+        # self-room) requires content-based duplicate evidence. A missing/
+        # partial last outgoing is not proof of different content.
+        # Strict-direct retains its independent bottom/direct-room guard.
         parent_guard=(ticket_binding is None and isinstance(proof,NativeDraft) and
                       (proof.require_parent_guard or verified.get("exact_focused_composer") is True or
                        focus.title==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")))

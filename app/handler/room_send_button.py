@@ -23,9 +23,18 @@ class SendPlan:
     pixels: Image.Image | None
 
 
+_UIA_MODES={"uia":"invoke_room_send_button","uia_legacy":"legacy_room_send_button",
+            "uia_point":"click_uia_room_send_button"}
+_BUTTON_REASONS={"uia_button_name_unavailable","uia_button_enabled_unavailable",
+                 "uia_button_name_conflict","uia_button_zone_missing","uia_point_unverified",
+                 "uia_transport_changed","uia_point_root_unverified","uia_point_competing_button",
+                 "uia_point_relation_unverified","uia_point_input_busy"}
+
+
 def _reject(reason):
     print("KAKAO_CURRENT_SEND button_blocked",reason,flush=True)
-    raise NamedChatError("current_send_button_unverified")
+    suffix="_"+reason if reason in _BUTTON_REASONS else ""
+    raise NamedChatError("current_send_button_unverified"+suffix)
 
 
 def _rect_at(data,row):
@@ -101,6 +110,11 @@ def _failure(exc):
     return {
         80:"uia_not_exposed",81:"ambiguous",82:"inactive",
         83:"target_changed",84:"action_unknown",85:"composer_focus",
+        86:"uia_button_name_unavailable",87:"uia_button_enabled_unavailable",
+        89:"uia_button_name_conflict",97:"uia_button_zone_missing",
+        98:"uia_point_unverified",99:"uia_transport_changed",
+        100:"uia_point_root_unverified",101:"uia_point_competing_button",
+        102:"uia_point_relation_unverified",103:"uia_point_input_busy",
     }.get(exc.returncode,"helper")
 
 
@@ -131,16 +145,19 @@ class RoomSendButton:
         except (DesktopError,OSError):
             _reject("helper")
         else:
-            if not re.fullmatch(rb"uia -?\d+,-?\d+,-?\d+,-?\d+",receipt):
+            matched=re.fullmatch(rb"(uia|uia_legacy|uia_point) (-?\d+,-?\d+,-?\d+,-?\d+)",receipt)
+            if matched is None:
                 _reject("receipt")
-            button=tuple(map(int,receipt[4:].split(b",")))
+            mode=matched.group(1).decode("ascii")
+            button=tuple(map(int,matched.group(2).split(b",")))
             l,t,r,b=_local(button,geometry)
             if not (0<=l<r<=geometry[2] and 0<=t<b<=geometry[3]):
                 _reject("bounds")
+            print("KAKAO_CURRENT_SEND button_plan",mode,flush=True)
             if uia_only:
-                return SendPlan("uia",editor,button,geometry,None)
+                return SendPlan(mode,editor,button,geometry,None)
             frame=self._capture(focus,data,authorize)
-            return SendPlan("uia",editor,button,geometry,frame.crop((l,t,r,b)))
+            return SendPlan(mode,editor,button,geometry,frame.crop((l,t,r,b)))
         first=self._capture(focus,data,authorize)
         local_editor=_local(editor,geometry)
         boxes=_yellow_boxes(first,local_editor)
@@ -166,7 +183,7 @@ class RoomSendButton:
         # Native Invoke revalidates fresh exact button Name, role, enabled,
         # composer focus and hit. No screenshot inference on UIA-only plan.
         if plan.pixels is None:
-            if plan.mode!="uia":
+            if plan.mode not in _UIA_MODES:
                 _reject("mode")
         else:
             frame=self._capture(focus,data,authorize)
@@ -176,8 +193,8 @@ class RoomSendButton:
             if _yellow_boxes(frame,_local(plan.editor,plan.geometry))!=[local]:
                 _reject("visual_changed")
             mode="click_room_send_button"
-        elif plan.mode=="uia":
-            mode="invoke_room_send_button"
+        elif plan.mode in _UIA_MODES:
+            mode=_UIA_MODES[plan.mode]
         else:
             _reject("mode")
         print("KAKAO_CURRENT_SEND button_attempt",plan.mode,flush=True)

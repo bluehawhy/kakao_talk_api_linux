@@ -82,3 +82,51 @@ class RoomSendButtonTests(TestCase):
         self.assertEqual([c.args[1] for c in bridge.call_args_list],[
             "probe_room_send_button","invoke_room_send_button"])
         self.hybrid.desktop.press.assert_not_called()
+
+    def test_uia_only_plan_can_select_explicit_legacy_or_exact_point_without_ocr(self):
+        for transport,command in (("uia","invoke_room_send_button"),
+                                  ("uia_legacy","legacy_room_send_button"),
+                                  ("uia_point","click_uia_room_send_button")):
+            with self.subTest(transport=transport),patch.object(self.button,"_call",
+                 side_effect=[(transport+" 1238,798,1285,827").encode(),b"send_attempted"]) as bridge, \
+                 patch.object(self.button,"_capture") as frame,patch.object(b,"_ocr") as ocr:
+                plan=self.button.plan(self.focus,self.data,self.row,self.auth,uia_only=True)
+                self.assertEqual(plan.mode,transport)
+                self.assertIsNone(plan.pixels)
+                self.button.dispatch(self.focus,self.data,self.row,plan,self.auth)
+                self.assertEqual([c.args[1] for c in bridge.call_args_list],["probe_room_send_button",command])
+                self.assertEqual(bridge.call_args.args[2:],(plan.editor,plan.button))
+                frame.assert_not_called();ocr.assert_not_called()
+        self.hybrid.desktop.press.assert_not_called()
+        self.hybrid.desktop.click.assert_not_called()
+
+    def test_exact_point_and_legacy_failures_never_trigger_second_action(self):
+        for transport,command in (("uia_legacy","legacy_room_send_button"),("uia_point","click_uia_room_send_button")):
+            with self.subTest(transport=transport),patch.object(self.button,"_call",side_effect=[
+                 (transport+" 1238,798,1285,827").encode(),
+                 b.DesktopCommandError("uncertain",kind="exit",returncode=84)]) as bridge, \
+                 patch.object(b,"_ocr") as ocr:
+                plan=self.button.plan(self.focus,self.data,self.row,self.auth,uia_only=True)
+                with self.assertRaisesRegex(NamedChatError,"current_send_button_unverified"):
+                    self.button.dispatch(self.focus,self.data,self.row,plan,self.auth)
+                self.assertEqual([c.args[1] for c in bridge.call_args_list],["probe_room_send_button",command])
+                ocr.assert_not_called()
+
+    def test_distinct_native_refusals_and_invalid_receipts_never_bypass_verification(self):
+        cases=((86,"uia_button_name_unavailable"),(87,"uia_button_enabled_unavailable"),
+               (89,"uia_button_name_conflict"),(97,"uia_button_zone_missing"),
+               (98,"uia_point_unverified"),(99,"uia_transport_changed"),
+               (100,"uia_point_root_unverified"),(101,"uia_point_competing_button"),
+               (102,"uia_point_relation_unverified"),(103,"uia_point_input_busy"))
+        for rc,reason in cases:
+            with self.subTest(rc=rc),patch.object(self.button,"_call",side_effect=b.DesktopCommandError(
+                "fixture",kind="exit",returncode=rc)) as bridge,patch.object(self.button,"_capture") as frame, \
+                self.assertRaises(NamedChatError) as caught:
+                self.button.plan(self.focus,self.data,self.row,self.auth,uia_only=True)
+            self.assertEqual(caught.exception.code,"current_send_button_unverified_"+reason)
+            bridge.assert_called_once();frame.assert_not_called()
+        for receipt in (b"uia_click 1238,798,1285,827",b"uia_point 1238,798,1295,827",b"uia 1238,798,1237,827"):
+            with self.subTest(receipt=receipt),patch.object(self.button,"_call",return_value=receipt) as bridge, \
+                 self.assertRaisesRegex(NamedChatError,"current_send_button_unverified"):
+                self.button.plan(self.focus,self.data,self.row,self.auth,uia_only=True)
+            bridge.assert_called_once()

@@ -17,6 +17,7 @@ class CurrentChatTests(TestCase):
         self.auth = Mock()
         self.service = Mock()
         self.service.ledger.read.return_value = None
+        self.service.ledger.unresolved_fingerprint.return_value=False
         self.h = self.service.hybrid
         self.focus = Focus(10, 10, "synthetic room", 20, "start")
         self.image = Image.new("RGB", (8, 8), "white")
@@ -29,6 +30,8 @@ class CurrentChatTests(TestCase):
         self.h.desktop.screenshot_png.return_value = b"test"
         self.current = CurrentChat(self.service)
         self.current.send_button=Mock()
+        self.parent_read=self.enterContext(patch("app.history.visible_bubbles.capture_parent_rows",
+                                                return_value=self._parent_result("different prior")))
         self.resize=self.enterContext(patch.object(window_maximize,"repaint_shortcut"))
         self.room_render=self.enterContext(patch("app.handler.current_chat.room_render_evidence",return_value="rendered"))
         self.redraw_receipt={"resize_confirmed":True,"before":[380,640],"after":[1280,800],
@@ -106,9 +109,26 @@ class CurrentChatTests(TestCase):
         with patch("app.history.visible_bubbles.capture_parent_rows",return_value=self._parent_result("different")):
             with self.assertRaisesRegex(NamedChatError,"current_send_button_unverified"):
                 self.current.send("id",self.auth,viewer="viewer")
-        self.service._fingerprint.assert_called_once_with("\0parent-row-current:"+self.focus.title,"synthetic")
+        self.assertEqual([c.args for c in self.service._fingerprint.call_args_list],[
+            ("\0parent-row-current:"+self.focus.title,"synthetic"),
+            (self.focus.title,"synthetic"),("\0strict-direct:"+self.focus.title,"synthetic")])
         self.current.send_button.dispatch.assert_not_called()
         self.service.ledger.begin.assert_not_called()
+
+    def test_plain_web_native_draft_cannot_skip_content_duplicate_guard(self):
+        # This is the ordinary UIA path: neither keyboard fallback nor a
+        # recovered draft/self-room flag is needed for duplicate protection.
+        self.assertNotIn("exact_focused_composer",self.data)
+        self.current.draft("synthetic",self.auth,viewer="viewer")
+        self.assertTrue(self.current._drafts[self.focus].require_parent_guard)
+        self.parent_read.return_value=self._parent_result("synthetic")
+        self.assertEqual(self.current.send("id1",self.auth,viewer="viewer")["state"],"already_present")
+        self.current.send_button.plan.assert_not_called()
+        self.parent_read.return_value=self._parent_result("different")
+        self.service.ledger.unresolved_fingerprint.return_value=True
+        with self.assertRaisesRegex(NamedChatError,"strict_direct_previous_send_unknown"):
+            self.current.send("id2",self.auth,viewer="viewer")
+        self.current.send_button.dispatch.assert_not_called()
 
     def test_no_outgoing_retries_fresh_draft_and_same_strict_duplicate_in_large_room(self):
         small={"bounds":(213,100,853,600),"native_geometry":(213,100,853,600)}

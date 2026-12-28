@@ -6433,6 +6433,41 @@ static bool send_surface(const Client &c,const RECT &r,bool uia) {
     return xid && xid!=c.expected_xid && WindowFromPoint(point)==hit && c.guard();
 }
 
+// Check the three independent UIA Name representations. A different
+// nonempty provider Name must not turn an adjacent split/option control
+// into Send. Never print provider content.
+enum class SendName { missing, other, exact, conflict };
+static SendName send_name_evidence(IUIAutomationElement *e) {
+    bool known=false,other=false;
+    auto consider=[&](BSTR label) {
+        if(!label || !SysStringLen(label)) return;
+        if(same(label,L"전송") || same(label,L"Send")) known=true;
+        else other=true;
+    };
+    BSTR raw=nullptr;
+    if(e->get_CurrentName(&raw)==S_OK) consider(raw);
+    SysFreeString(raw);
+    VARIANT value; VariantInit(&value);
+    if(e->GetCurrentPropertyValueEx(UIA_NamePropertyId,TRUE,&value)==S_OK &&
+       V_VT(&value)==VT_BSTR) consider(V_BSTR(&value));
+    VariantClear(&value);
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(
+        e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    raw=nullptr;
+    if(legacy && legacy->get_CurrentName(&raw)==S_OK) consider(raw);
+    SysFreeString(raw);
+    return known?(other?SendName::conflict:SendName::exact):
+                 other?SendName::other:SendName::missing;
+}
+
+static bool send_legacy_state_safe(IUIAutomationElement *e) {
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(
+        e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    return !legacy || legacy->get_CurrentState(&state)!=S_OK ||
+        !(state&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE));
+}
+
 static bool send_button_hit(const Client &c,const RECT &r,IUIAutomationElement *e=nullptr) {
     if(!c.guard()) return false;
     if(e) {
@@ -6441,14 +6476,115 @@ static bool send_button_hit(const Client &c,const RECT &r,IUIAutomationElement *
         if(!scoped_diagnostic_name_member(c,e,r) ||
            FAILED(e->get_CurrentBoundingRectangle(&now)) || !EqualRect(&now,&r) ||
            FAILED(e->get_CurrentControlType(&type)) || type!=UIA_ButtonControlTypeId ||
-           !exact_send_name(e) || explicit_bool(e,UIA_IsEnabledPropertyId)!=1) return false;
+           send_name_evidence(e)!=SendName::exact || explicit_bool(e,UIA_IsEnabledPropertyId)!=1 ||
+           !send_legacy_state_safe(e)) return false;
     }
     return send_surface(c,r,e!=nullptr);
+}
+
+static Ptr<IUIAutomationLegacyIAccessiblePattern> send_legacy_action(IUIAutomationElement *e) {
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(
+        e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD role=0,state=0;
+    if(!legacy || legacy->get_CurrentRole(&role)!=S_OK || role!=ROLE_SYSTEM_PUSHBUTTON ||
+       legacy->get_CurrentState(&state)!=S_OK ||
+       (state&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE))) return {};
+    BSTR raw=nullptr;
+    const auto nh=legacy->get_CurrentName(&raw);
+    String label(raw);
+    if(nh!=S_OK || !(same(label.get(),L"전송")||same(label.get(),L"Send"))) return {};
+    raw=nullptr;
+    const auto dh=legacy->get_CurrentDefaultAction(&raw);
+    String action(raw);
+    if(dh!=S_OK || !(same(action.get(),L"Press")||same(action.get(),L"Click")||
+       same(action.get(),L"누르기")||same(action.get(),L"클릭")||
+       same(action.get(),L"전송")||same(action.get(),L"Send"))) return {};
+    return legacy;
+}
+
+// A point action is narrower than Invoke: its actual HWND must belong to
+// this room, never the same-PID background. A unique, exactly named UIA
+// push button owns the point; another button (including the split menu)
+// overlapping that point or a positive contradictory UIA hit vetoes it.
+static bool send_button_point(const Client &c,IUIAutomationElement *button,const RECT &r,
+                              IUIAutomationElementArray *tree,int *reason=nullptr) {
+    const auto reject=[&](int code) { if(reason) *reason=code; return false; };
+    if(!send_button_hit(c,r,button)) return reject(98);
+    if(!send_surface(c,r,false)) return reject(100);
+    if(!physical_modifiers_idle()) return reject(103);
+    if(GetAsyncKeyState(VK_LBUTTON)<0 || GetAsyncKeyState(VK_RBUTTON)<0 || GetAsyncKeyState(VK_MBUTTON)<0)
+        return reject(103);
+    POINT p{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    int at_point=0;
+    const int n=count(tree);
+    if(n<1) return reject(101);
+    for(int i=0;i<n;++i) {
+        auto e=at(tree,i); RECT box{}; CONTROLTYPEID role=0;
+        if(e && e->get_CurrentControlType(&role)==S_OK && role==UIA_ButtonControlTypeId &&
+           e->get_CurrentBoundingRectangle(&box)==S_OK && PtInRect(&box,p))
+            ++at_point;
+    }
+    if(at_point!=1) return reject(101);
+    IUIAutomationElement *raw=nullptr;
+    if(c.uia->ElementFromPoint(p,&raw)==S_OK && raw) {
+        Ptr<IUIAutomationElement> hit(raw);
+        UIA_HWND native=nullptr;
+        if(hit->get_CurrentNativeWindowHandle(&native)==S_OK && native &&
+           !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) return reject(102);
+        BOOL identical=FALSE;
+        HRESULT compared=c.uia->CompareElements(button,hit.get(),&identical);
+        if(compared==S_OK && !identical) {
+            // A child text label of the very same button may own this
+            // coordinate; require independently proved ancestry, not just
+            // rectangle overlap. Never accept a different sibling.
+            IUIAutomationTreeWalker *walker_raw=nullptr;
+            if(c.uia->get_RawViewWalker(&walker_raw)!=S_OK || !walker_raw) return reject(102);
+            Ptr<IUIAutomationTreeWalker> walker(walker_raw);
+            auto ancestor_of=[&](IUIAutomationElement *ancestor,IUIAutomationElement *child) {
+                child->AddRef();
+                Ptr<IUIAutomationElement> current(child);
+                for(int depth=0;depth<8;++depth) {
+                    IUIAutomationElement *parent=nullptr;
+                    if(walker->GetParentElement(current.get(),&parent)!=S_OK || !parent) break;
+                    current.reset(parent);
+                    BOOL equal=FALSE;
+                    if(c.uia->CompareElements(ancestor,current.get(),&equal)==S_OK && equal)
+                        return true;
+                }
+                return false;
+            };
+            if(!ancestor_of(button,hit.get())) {
+                // Wine may report the containing window/pane rather than
+                // a virtual button. Accept only a positively proved
+                // ancestor whose rectangle contains this exact button.
+                // A sibling or another button is always a veto.
+                CONTROLTYPEID role=0; RECT wrapper{};
+                if(hit->get_CurrentControlType(&role)!=S_OK ||
+                   (role!=UIA_WindowControlTypeId && role!=UIA_PaneControlTypeId &&
+                    role!=UIA_GroupControlTypeId && role!=UIA_CustomControlTypeId) ||
+                   hit->get_CurrentBoundingRectangle(&wrapper)!=S_OK ||
+                   wrapper.left>r.left || wrapper.top>r.top ||
+                   wrapper.right<r.right || wrapper.bottom<r.bottom ||
+                   !ancestor_of(hit.get(),button)) return reject(102);
+            }
+        } else if(compared!=S_OK) {
+            // An unavailable comparison can never corroborate a different
+            // button rectangle; allow only the exact target rectangle or
+            // a contained hit label with independent native room ownership.
+            RECT actual{};
+            if(hit->get_CurrentBoundingRectangle(&actual)!=S_OK || !PtInRect(&actual,p) ||
+               actual.left<r.left || actual.top<r.top || actual.right>r.right || actual.bottom>r.bottom)
+                return reject(102);
+        }
+    } else if(raw) raw->Release();
+    return (send_button_hit(c,r,button) && send_surface(c,r,false) && c.guard()) || reject(98);
 }
 
 static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
     const bool probe=!wcscmp(mode,L"probe_room_send_button");
     const bool visual=!wcscmp(mode,L"click_room_send_button");
+    const bool legacy_request=!wcscmp(mode,L"legacy_room_send_button");
+    const bool point_request=!wcscmp(mode,L"click_uia_room_send_button");
     RECT editor{},quoted{};
     if(!decode_send_rects(encoded,editor,quoted,!probe) || editor.left<c.bounds.left ||
        editor.top<c.bounds.top+(c.bounds.bottom-c.bounds.top)*65/100 ||
@@ -6461,6 +6597,8 @@ static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *e
     Ptr<IUIAutomationElement> composition,button;
     RECT observed{};
     bool visual_disabled=false;
+    int zone_buttons=0;
+    bool conflicting_name=false;
     for(int i=0;i<n;++i) {
         auto e=at(list.get(),i);
         RECT r{};
@@ -6470,12 +6608,15 @@ static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *e
             if(composition) return 81;
             composition=std::move(e);
         } else if(role==UIA_ButtonControlTypeId && room_send_zone(c,editor,r)) {
+            ++zone_buttons;
             if(visual && explicit_bool(e.get(),UIA_IsEnabledPropertyId)==0 &&
                r.left<=quoted.left+(quoted.right-quoted.left)/2 &&
                r.right>quoted.left+(quoted.right-quoted.left)/2 &&
                r.top<=quoted.top+(quoted.bottom-quoted.top)/2 &&
                r.bottom>quoted.top+(quoted.bottom-quoted.top)/2) visual_disabled=true;
-            if(!exact_send_name(e.get())) continue;
+            const auto name=send_name_evidence(e.get());
+            if(name==SendName::conflict) conflicting_name=true;
+            if(name!=SendName::exact) continue;
             if(button) return 81;
             button=std::move(e);
             observed=r;
@@ -6512,21 +6653,45 @@ static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *e
         return send_surface(c,editor,true) && focused.guard();
     };
     if(!editor_ready()) return 85;
-    if(!button) return 80;
+    if(conflicting_name) return 89;
+    if(!button) return zone_buttons?86:97;
     const int active=explicit_bool(button.get(),UIA_IsEnabledPropertyId);
-    if(active==0) return 82;
-    if(active!=1) return 80;
+    if(active==0 || !send_legacy_state_safe(button.get())) return 82;
+    if(active!=1) return 87;
     if(!send_button_hit(c,observed,button.get())) return 83;
     auto invocation=pattern<IUIAutomationInvokePattern>(button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
-    if(!invocation) return 80;
+    auto legacy=invocation?Ptr<IUIAutomationLegacyIAccessiblePattern>{}:send_legacy_action(button.get());
+    int point_failure=98;
+    const bool point=!invocation && !legacy && send_button_point(c,button.get(),observed,list.get(),&point_failure);
+    if(!invocation && !legacy && !point) return point_failure;
+    const char *transport=invocation?"uia":legacy?"uia_legacy":"uia_point";
     if(!probe && !EqualRect(&quoted,&observed)) return 83;
+    if(!probe && (legacy_request!=bool(legacy) || point_request!=point)) return 99;
     if(!editor_ready()) return 85;
     if(!send_button_hit(c,observed,button.get()) || !physical_modifiers_idle()) return 83;
     if(probe) {
-        std::printf("uia %ld,%ld,%ld,%ld\n",observed.left,observed.top,observed.right,observed.bottom);
+        std::printf("%s %ld,%ld,%ld,%ld\n",transport,observed.left,observed.top,observed.right,observed.bottom);
         return 0;
     }
-    if(FAILED(invocation->Invoke())) return 84;
+    if(invocation) {
+        if(FAILED(invocation->Invoke())) return 84;
+    } else if(legacy) {
+        // Do not switch to a click if a semantic dispatch is attempted.
+        auto fresh_legacy=send_legacy_action(button.get());
+        if(!fresh_legacy) return 99;
+        if(FAILED(fresh_legacy->DoDefaultAction())) return 84;
+    } else {
+        // Actual keyboard ownership is required immediately before the
+        // single targeted click. The button itself may take focus on down;
+        // only its exact same ownership/Name/geometry is required for up.
+        if(!editor_ready() || !send_button_point(c,button.get(),observed,list.get())) return 98;
+        POINT center{observed.left+(observed.right-observed.left)/2,
+                     observed.top+(observed.bottom-observed.top)/2};
+        int rc=click_room_native_point(c,center,[&] {
+            return send_button_point(c,button.get(),observed,list.get());
+        });
+        if(rc) return rc==76?98:84;
+    }
     puts("send_attempted");
     return 0;
 }
@@ -7585,6 +7750,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"check_room_composer_focus")) return check_room_keyboard_focus(c,expected_text);
     if(!wcscmp(mode,L"probe_room_composer_focus_facts")) return probe_room_composer_focus_facts(c,expected_text);
     if(!wcscmp(mode,L"probe_room_send_button") || !wcscmp(mode,L"invoke_room_send_button") ||
+       !wcscmp(mode,L"legacy_room_send_button") || !wcscmp(mode,L"click_uia_room_send_button") ||
        !wcscmp(mode,L"click_room_send_button")) return room_send_button(c,mode,expected_text);
     if(!wcscmp(mode,L"tab")) {
         if(chat_view(c)) return 0;
@@ -7837,7 +8003,8 @@ int wmain(int argc,wchar_t **argv) {
     const bool direct_room_mode=draft_qa_mode || self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
-        !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"click_room_send_button");
+        !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"legacy_room_send_button") ||
+        !wcscmp(mode,L"click_uia_room_send_button") || !wcscmp(mode,L"click_room_send_button");
     const bool accepts_extra=input_compare||diagnostic_action||public_tab_probe||visible_bubbles_mode||history_bottom_mode||keyboard_tab||message_mode||edit_focus_mode||send_button_mode||replace_search_mode||
                              result_title_mode||main_search_focus||direct_open_mode||clip_mode;
     if(accepts_extra!=(argc==4)) return 30;
