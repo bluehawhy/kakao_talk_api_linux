@@ -10,7 +10,7 @@ import hashlib
 LOCAL_ORIGIN = "http://127.0.0.1:8080"
 LOCAL_API_BASE = LOCAL_ORIGIN + "/local/api"
 # Re-audit every production frontend change before accepting its rendered copy.
-SOURCE_SHA256 = "28c1007afea13e413474c87ce004c59c693c79b03de8e5ea77826bff40f9b112"
+SOURCE_SHA256 = "ff9c00e7fb5c9d15657178bbe88c6fb4e0f730dbd88a74beeff91eb1a8e4f6d2"
 
 
 def _once(source: str, anchor: str, replacement: str) -> str:
@@ -205,7 +205,7 @@ def render_local_web(source: str) -> str:
                    'credentials:"same-origin",cache:"no-store",redirect:"error"});\n        if(!response.ok)throw Error("media_missing");')
     source = _once(source, '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"include"});}',
                    '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"same-origin"});}')
-    source = _block(source, "      async function migrateFavorites(){", "      function renderRooms(){",
+    source = _block(source, "      async function migrateFavorites(){", "      function favoritePartialHint(data){",
                     "      async function migrateFavorites(){return false;}\n")
     status_anchor = ('        const d=await readAppStatus().catch(error=>{\n'
                      '          if(session){account="unknown";windowOnly=false;markAccountUnverified();}\n'

@@ -31,6 +31,7 @@
 | `window_activate_exact` | 실제 유일한 대상 XID와 정확한 HWND/PID/start/rect, source foreground 일치, 설치 PE 및 실제 visible 증명. ACK 이후 SetForegroundWindow 한 번. 실제 Win32·X11 foreground와 대상 확인. |
 | `window_raise_exact` | 같은 검증된 active target을 SetWindowPos(HWND_TOP, 크기·위치 변경 없음, 영구 topmost 아님) 한 번. 이후 Win32 target 및 X11 stack/foreground 증명. |
 | 기존 `window_close` | 검증된 현재 창에 WM_CLOSE 한 번; 닫기와 프로세스 kill 구분. |
+| favorite 검색 read/write/clear/complete | 동일 Chats의 exact non-password 검색 Edit, 실제 ValuePattern의 빈/소유 검색어 CAS, native READY/ACK 후 한 번 SetValue. 완전한 검색 목록은 실제 ScrollPattern 양축 비스크롤 및 Grid/소유 MSAA 행 수·기하로 검증. 미제공 시 차단. [검색 흐름](favorite-search.md). |
 | 기존 일반 메시지 writer와 one-tap send | exact UIA/Win32 직접 Unicode 및 멀티라인 writer/전송 버튼. 일반 웹의 서버 원클릭은 이벤트 직전 STDIN의 정확 원문과 실제 Edit 재비교, 전송 후 빈 작성란+새 마지막 발신 원문을 모두 검증. [서버 전송](22-server-send-flow.md). |
 
 실제 최소화(SW_MINIMIZE)는 이 변경에서 구현하지 않았습니다. 현재 공개 `window-mode`는 maximize/restore만 지원하며, restore는 최소화된 비가시 창을 임의로 선택하는 동작이 아닙니다. hidden/iconic 창의 고유한 안전한 목록·복원 신원 증거가 확보된 후 별도 확장할 수 있습니다.

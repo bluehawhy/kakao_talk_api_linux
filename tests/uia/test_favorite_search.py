@@ -1,0 +1,96 @@
+"""Synthetic receipts; no actual native helper or live search is executed."""
+from dataclasses import replace
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from pathlib import Path
+from app.uia import favorite_search as f
+
+
+class FavoriteSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.active=Mock(); self.active.shell=SimpleNamespace(id=12,pid=20,title='KakaoTalk',process_start='42')
+        self.active.identity=(100,200); self.active.geometry=(0,0,800,600)
+        self.native=SimpleNamespace(hwnd=100,pid=200,foreground=True)
+        self.edit=[1,80,65,250,25,50004,0,1,0,0,512]
+        self.row=[2,80,110,300,65,50007,0,1,0,0,65536]
+        self.frame={'bounds':[0,0,800,600],'rows':[self.edit,self.row],'_native_view':'chats',
+                    'names':[{'id':2,'status':'read','source':'uia_current_name','name':'Alpha, synthetic preview, 10:20'}]}
+        self.active.snapshot_names.return_value=self.frame
+        self.active._structural_search_edit.return_value=self.edit
+        self.entries=((tuple(self.row[1:6]),'exact'),)
+        self.before=((tuple(self.row[1:6]),'different'),)
+        self.active._named_search.return_value=(self.frame,self.edit,self.before)
+        self.receipt=f.SearchReceipt(self.active.shell,self.active.identity,self.native,self.active.geometry,'Alpha',None,'Alpha',tuple(self.edit[1:6]))
+
+    def test_nonempty_never_writes(self):
+        self.edit[10]=1024
+        with patch.object(f,'_write') as write,self.assertRaisesRegex(f.SearchBlocked,'empty_unverified'):
+            f.begin_search(self.active,None,'Alpha')
+        write.assert_not_called()
+
+    def test_exact_write_but_incomplete_result_is_cancel_only(self):
+        with patch.object(f,'_native',return_value=self.native),patch.object(f,'_write') as write,patch.object(f,'_result',side_effect=f.SearchBlocked('favorite_search_complete_unverified')),patch.object(f.time,'sleep'):
+            with self.assertRaises(f.SearchBlocked) as exc:
+                f.begin_search(self.active,None,'Alpha')
+        self.assertIsNone(exc.exception.receipt.candidate)
+        write.assert_called_once()
+
+    def test_uncertain_write_has_no_cancel_token(self):
+        with patch.object(f,'_native',return_value=self.native),patch.object(f,'_write',side_effect=f.SearchBlocked('favorite_search_native_unconfirmed')):
+            with self.assertRaises(f.SearchBlocked) as exc: f.begin_search(self.active,None,'Alpha')
+        self.assertIsNone(exc.exception.receipt)
+
+    def test_actual_label_and_exact_reverification(self):
+        with patch.object(f,'_filtered_list_observation',return_value=self.entries):
+            _,_,entries,label=f._named(self.active,self.receipt)
+        self.assertEqual(label,'Alpha, synthetic preview, 10:20')
+        self.assertEqual(entries,self.entries)
+        proven=replace(self.receipt,candidate=tuple(self.row[1:6]),entries=self.entries,label=label)
+        with patch.object(f,'_result',return_value=({},self.row,self.entries,'Alpha, changed, 10:20')):
+            with self.assertRaisesRegex(f.SearchBlocked,'results_changed'): f.verify_search(self.active,None,proven)
+
+    def test_stale_value_only_is_not_a_filtered_result(self):
+        # A successful UIA Value setter may leave the old recent list
+        # visible. No semantic transition => even a complete pane cannot open.
+        stale=replace(self.receipt,baseline=self.entries)
+        with patch.object(f,'_own_value'),patch.object(f,'_named',return_value=(self.frame,self.edit,self.entries,'Alpha, synthetic')),patch.object(f,'_complete') as complete:
+            with self.assertRaisesRegex(f.SearchBlocked,'filter_unverified'):
+                f._result(self.active,None,stale)
+            complete.assert_not_called()
+
+    def test_baseline_requires_two_stable_known_empty_frames(self):
+        with patch.object(f,'_native',return_value=self.native):
+            self.assertEqual(f._baseline(self.active,self.receipt),self.before)
+            self.active._named_search.side_effect=[(self.frame,self.edit,self.before),(self.frame,self.edit,self.entries)]
+            with self.assertRaisesRegex(f.SearchBlocked,'baseline_unverified'):
+                f._baseline(self.active,self.receipt)
+
+    def test_native_complete_requires_exact_all_geometry(self):
+        with patch.object(f,'_command',return_value=b'favorite_search_complete_verified\n80,110,300,65,50007'):
+            f._complete(self.active,self.receipt,self.frame,self.edit,self.entries)
+        for bad in [b'favorite_search_unverified',b'favorite_search_complete_verified\n80,110,300,65,50007\n80,200,300,65,50007',b'favorite_search_complete_verified\n81,110,300,65,50007']:
+            with patch.object(f,'_command',return_value=bad),self.assertRaisesRegex(f.SearchBlocked,'complete_unverified'):
+                f._complete(self.active,self.receipt,self.frame,self.edit,self.entries)
+
+    def test_clear_requires_owned_query_and_exact_empty_post(self):
+        with patch.object(f,'_own_value',side_effect=f.SearchBlocked('favorite_search_query_changed')),patch.object(f,'_write') as write:
+            with self.assertRaises(f.SearchBlocked): f.clear_search(self.active,None,self.receipt)
+        write.assert_not_called()
+        self.edit[10]=1024
+        with patch.object(f,'_bind'),patch.object(f,'_own_value',return_value=(self.frame,self.edit)),patch.object(f,'_write') as write:
+            with self.assertRaisesRegex(f.SearchBlocked,'clear_unconfirmed'): f.clear_search(self.active,None,self.receipt)
+        write.assert_called_once()
+
+    def test_native_contract_no_retry_and_complete_provider(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        self.assertIn('clear?query:L""',native)
+        self.assertLess(native.index('typed_control_reply("ready")'),native.index('std::getchar()'))
+        self.assertLess(native.index('std::getchar()'),native.index('value->SetValue('))
+        self.assertEqual(native.count('value->SetValue('),1)
+        self.assertIn('get_CurrentVerticalScrollPercent',native)
+        self.assertIn('get_CurrentRowCount',native)
+        self.assertIn('get_accChildCount',native)
+        self.assertIn('accLocation',native)
+        for prohibited in ('SendInput(', 'SetFocus(', 'Clipboard', 'Invoke('): self.assertNotIn(prohibited,native)

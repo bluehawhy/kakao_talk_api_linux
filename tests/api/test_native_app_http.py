@@ -37,6 +37,7 @@ class NativeAppHttpTests(TestCase):
         self.rooms.guard_room.return_value=self.focus
         self.rooms.list.return_value={"state":"recent","rooms":[],"favorites":[],"favorite_scope":"shared"}
         self.rooms.action.return_value={"state":"rebind","favorite_id":"F"*32}
+        self.rooms.favorite_search_active.return_value=False
         self.ledger=self.stack.enter_context(patch.object(main._web_chat_send,"ledger"))
         self.ledger.read.return_value=None
         self.current.draft.return_value={"state":"draft_verified"}
@@ -481,6 +482,64 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(kwargs["favorite_id"],favorite)
         self.assertEqual(kwargs["principal"],self.registry.authorize(headers["X-Kakao-Device-Authorization"]))
 
+
+
+    def test_favorite_search_actions_binding_and_repeated_navigation_guards(self):
+        headers=self.native()
+        f="F"*32
+        nonce="N"*32
+        path=P+"/rooms"
+        begin={"action":"favorite_open","id":f}
+        confirm={"action":"favorite_confirm","id":nonce,"favorite_id":f}
+        cancel={"action":"favorite_cancel","id":nonce,"favorite_id":f}
+        self.assertEqual(self.client.post(path,json=begin).status_code,401)
+        for bad in ({**begin,"favorite_id":f},
+                    {"action":"favorite_confirm","id":nonce},
+                    {"action":"favorite_cancel","id":nonce},
+                    {**confirm,"query":"synthetic"},
+                    {**confirm,"hwnd":99}):
+            self.assertEqual(self.client.post(path,headers=headers,json=bad).status_code,422)
+        self.rooms.action.assert_not_called()
+        with patch.object(main.privileged_viewers,"has_live",return_value=False), \
+                patch.object(main._server_send_flow,"busy",return_value=False), \
+                patch.object(main,"lifecycle_busy",return_value=False), \
+                patch.object(main,"reinstall_in_progress",return_value=False), \
+                patch.object(main,"restart_pending",False):
+            def stage(*args,refresh_guard,**kwargs):
+                self.assertEqual(kwargs["principal"],self.registry.authorize(headers["X-Kakao-Device-Authorization"]))
+                args[3]()
+                refresh_guard()
+                return {"state":"favorite_candidate","favorite_id":f,"confirmation_id":nonce}
+            self.rooms.action.side_effect=stage
+            for body in (begin,confirm,cancel):
+                self.assertEqual(self.client.post(path,headers=headers,json=body).status_code,200)
+                args,kwargs=self.rooms.action.call_args
+                self.assertEqual(args[1:3],(body["action"],body["id"]))
+                self.assertEqual(kwargs["favorite_id"],body.get("favorite_id"))
+            self.rooms.action.reset_mock()
+            # The guard rechecks after entry and is passed into every native
+            # step. A new manual lease during action must stop native work.
+            with patch.object(main.privileged_viewers,"has_live",side_effect=[False,True]):
+                res=self.client.post(path,headers=headers,json=confirm)
+                self.assertEqual(res.status_code,409)
+                self.assertEqual(res.json()["detail"]["code"],"app_recent_manual_active")
+            self.rooms.action.assert_called_once()
+            self.rooms.action.reset_mock()
+            with patch.object(main._server_send_flow,"busy",return_value=True):
+                res=self.client.post(path,headers=headers,json=begin)
+                self.assertEqual(res.status_code,409)
+                self.assertEqual(res.json()["detail"]["code"],"app_recent_send_pending")
+            self.rooms.action.assert_not_called()
+            with patch.object(main,"_favorite_clock",side_effect=[0.,0.,106.]):
+                res=self.client.post(path,headers=headers,json=confirm)
+                self.assertEqual(res.status_code,409)
+                self.assertEqual(res.json()["detail"]["code"],"app_favorite_deadline")
+            self.rooms.action.reset_mock()
+            with patch.object(main,"lifecycle_busy",return_value=True):
+                res=self.client.post(path,headers=headers,json=begin)
+                self.assertEqual(res.status_code,409)
+                self.assertEqual(res.json()["detail"]["code"],"app_recent_lifecycle_busy")
+            self.rooms.action.assert_not_called()
 
     def test_browser_favorite_scope_is_stable_noncredential_and_shared_mutations(self):
         enrolled=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})

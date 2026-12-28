@@ -1,0 +1,247 @@
+"""Private one-use favorite search evidence; never a visible-count guess."""
+from dataclasses import dataclass, replace
+import re
+import time
+import subprocess
+
+from app.desktop.desktop_control import DesktopError, _run, native_context_env
+from app.desktop.window_switch import _native_probe
+from app.handler.internal_draft import Focus
+from app.handler.hybrid_room import _uia_result_choice
+from app.uia.automatic_navigation import (search_text_for_room, _filtered_list_observation,
+                                          _without_literal_result_flags, _fresh_filtered_list)
+from app.uia.tab_keyboard import _line
+
+
+@dataclass(frozen=True)
+class SearchReceipt:
+    shell: object
+    identity: tuple
+    native: object
+    geometry: tuple
+    name: str
+    label: str | None
+    query: str
+    edit: tuple
+    baseline: tuple = ()
+    entries: tuple = ()
+    candidate: tuple | None = None
+
+
+class SearchBlocked(DesktopError):
+    def __init__(self, code, receipt=None):
+        self.code, self.receipt = code, receipt
+        super().__init__(code)
+
+
+def _native(active):
+    active.guard()
+    s=active.shell
+    try:
+        receipt=_native_probe(Focus(s.id,s.id,s.title,s.pid,s.process_start))
+    except (DesktopError,OSError,ValueError) as exc:
+        raise SearchBlocked('favorite_search_window_unverified') from exc
+    active.guard()
+    if not receipt.foreground or (receipt.hwnd,receipt.pid)!=active.identity:
+        raise SearchBlocked('favorite_search_window_unverified')
+    return receipt
+
+
+def _bind(active, receipt):
+    active.guard()
+    if active.shell!=receipt.shell or active.geometry!=receipt.geometry:
+        raise SearchBlocked('favorite_search_window_changed')
+    active._check_identity(receipt.identity)
+    if _native(active)!=receipt.native:
+        raise SearchBlocked('favorite_search_window_changed')
+
+
+def _rect(data, row):
+    ox,oy=data['bounds'][:2]
+    x,y,w,h=row[1:5]
+    return ox+x,oy+y,ox+x+w,oy+y+h
+
+
+def _command(active, mode, query, data, row):
+    active.guard()
+    spec=','.join(map(str,_rect(data,row)))
+    try:
+        result=_run('wine','/opt/kakao/kakao-accessibility.exe',mode,query,spec,
+                    timeout=8,expected_xid=active.shell.id)
+    except (DesktopError,OSError,ValueError) as exc:
+        raise SearchBlocked('favorite_search_native_unconfirmed') from exc
+    active.guard()
+    return result.strip()
+
+
+def _edit(active, query=None):
+    data=active.snapshot_names()
+    row=active._structural_search_edit(data,recent=True)
+    if data.get('_native_view')!='chats' or row is None:
+        raise SearchBlocked('favorite_search_edit_unverified')
+    return data,row
+
+
+def _write(active, mode, receipt, data, row):
+    _bind(active,receipt)
+    deadline=time.monotonic_ns()+8_000_000_000
+    child=None
+    try:
+        child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe',mode,receipt.query,
+                                ','.join(map(str,_rect(data,row)))],stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
+                               env=native_context_env(active.shell.id))
+        if _line(child.stdout,deadline,time.monotonic_ns)!='ready':
+            raise SearchBlocked('favorite_search_native_unverified')
+        _bind(active,receipt)  # live authorization after expensive native proof
+        if time.monotonic_ns()>=deadline or child.stdin.write(b'1')!=1:
+            raise SearchBlocked('favorite_search_native_unconfirmed')
+        child.stdin.close()
+        if _line(child.stdout,deadline,time.monotonic_ns)!='favorite_search_value_verified':
+            raise SearchBlocked('favorite_search_native_unconfirmed')
+        _bind(active,receipt)
+    except (OSError,ValueError) as exc:
+        raise SearchBlocked('favorite_search_native_unconfirmed') from exc
+    finally:
+        if child is not None:
+            child.stdin.close()
+            try: child.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                if child.poll() is None: child.kill()
+                child.wait()
+            child.stdout.close()
+
+
+def _own_value(active, hybrid, receipt):
+    _bind(active,receipt)
+    data,row=_edit(active)
+    if tuple(row[1:6])!=receipt.edit or row[10]&1536==512:
+        raise SearchBlocked('favorite_search_query_changed')
+    if _command(active,'favorite_search_read',receipt.query,data,row)!=b'favorite_search_value_verified':
+        raise SearchBlocked('favorite_search_query_unverified')
+    return data,row
+
+
+def _complete(active, receipt, data, row, entries):
+    raw=_command(active,'favorite_search_complete',receipt.query,data,row)
+    lines=raw.splitlines()
+    if not lines or lines[0]!=b'favorite_search_complete_verified' or not 1<=len(lines)-1<=12:
+        raise SearchBlocked('favorite_search_complete_unverified')
+    absolute=[]
+    for line in lines[1:]:
+        if not re.fullmatch(rb'-?\d{1,6},-?\d{1,6},\d{1,5},\d{1,5},500(?:07|29)',line):
+            raise SearchBlocked('favorite_search_complete_unverified')
+        absolute.append(tuple(map(int,line.split(b','))))
+    ox,oy=data['bounds'][:2]
+    expected=tuple((ox+key[0],oy+key[1],*key[2:]) for key,_ in entries)
+    if tuple(absolute)!=expected or len(set(absolute))!=len(absolute):
+        raise SearchBlocked('favorite_search_complete_unverified')
+
+
+def _named(active, receipt):
+    raw=active.snapshot_names(receipt.name)
+    row=active._structural_search_edit(raw,recent=True)
+    if row is None or tuple(row[1:6])!=receipt.edit or raw.get('_native_view')!='chats':
+        raise SearchBlocked('favorite_search_edit_unverified')
+    raw=_without_literal_result_flags(raw,receipt.name,receipt.query)
+    entries=_filtered_list_observation(raw,receipt.name)
+    if not entries or any(v not in {'exact','different'} for _,v in entries) or sum(v=='exact' for _,v in entries)!=1:
+        raise SearchBlocked('favorite_search_results_ambiguous')
+    candidate=next(key for key,state in entries if state=='exact')
+    rows=[r for r in raw['rows'] if tuple(r[1:6])==candidate]
+    if len(rows)!=1:
+        raise SearchBlocked('favorite_search_results_unverified')
+    names=[e for e in raw['names'] if e.get('id')==rows[0][0]]
+    if (len(names)!=1 or names[0].get('status')!='read' or
+        names[0].get('source') not in {'uia_current_name','uia_name_property','legacy_iaccessible','msaa_name'} or
+        not isinstance(names[0].get('name'),str) or not names[0]['name']):
+        raise SearchBlocked('favorite_search_label_unverified')
+    label=names[0]['name']
+    data={k:v for k,v in raw.items() if k not in {'names','actionable','action_notes','list_names_read_only','title_labels','list_name_provider'}}
+    return data,row,entries,label
+
+
+def _baseline(active,receipt):
+    """Two stable known empty-query observations, never visible-count guess."""
+    def sample():
+        _bind(active,receipt)
+        named=active._named_search(receipt.name,recent=True)
+        if named is None:
+            raise SearchBlocked('favorite_search_baseline_unverified')
+        _,row,entries=named
+        if (row is None or tuple(row[1:6])!=receipt.edit or row[10]&1536!=512 or
+                not entries or any(state not in {'exact','different'} for _,state in entries)):
+            raise SearchBlocked('favorite_search_baseline_unverified')
+        return entries
+    first=sample()
+    if sample()!=first:
+        raise SearchBlocked('favorite_search_baseline_unverified')
+    return first
+
+
+def _result(active,hybrid,receipt):
+    _own_value(active,hybrid,receipt)
+    data,row,entries,label=_named(active,receipt)
+    # A ValuePattern setter can update the Edit without applying the filter
+    # in Wine. Complete geometry of a stale recent pane is not complete
+    # SEARCH results. Require independently witnessed semantic transition:
+    # on this identical viewport a contraction or a newly exact known match.
+    if not _fresh_filtered_list(receipt.baseline,entries):
+        raise SearchBlocked('favorite_search_filter_unverified')
+    _complete(active,receipt,data,row,entries)
+    # Bracket complete enumeration with the same actual visible label and list.
+    fresh=_named(active,receipt)
+    if fresh[2]!=entries or fresh[3]!=label:
+        raise SearchBlocked('favorite_search_results_changed')
+    selected=active.existing_result(receipt.name,fresh[:3])
+    row=_uia_result_choice(selected) if selected is not None else None
+    if row is None:
+        raise SearchBlocked('favorite_search_results_unverified')
+    _own_value(active,hybrid,receipt)
+    return {**selected,'_uia_exact_result':tuple(row[1:6])},row,entries,label
+
+
+def begin_search(active, hybrid, name):
+    query=search_text_for_room(name)
+    try:
+        data,row=_edit(active)
+    except SearchBlocked as exc:
+        if exc.code!='favorite_search_edit_unverified': raise
+        frame=active.snapshot_names()
+        if frame.get('_native_view')!='chats' or active._structural_search_edit(frame,recent=True) is not None:
+            raise
+        active._request_search_focus()  # exactly one typed guarded reveal
+        data,row=_edit(active)
+    if row[10]&1536!=512:
+        raise SearchBlocked('favorite_search_empty_unverified')
+    receipt=SearchReceipt(active.shell,active.identity,_native(active),active.geometry,name,None,query,tuple(row[1:6]))
+    _bind(active,receipt)
+    receipt=replace(receipt,baseline=_baseline(active,receipt))
+    _write(active,'favorite_search_write',receipt,data,row)  # uncertain writes never yield cancel authority
+    try:
+        time.sleep(.35)
+        data,row,entries,label=_result(active,hybrid,receipt)
+        return replace(receipt,entries=entries,candidate=tuple(row[1:6]),label=label)
+    except (DesktopError,OSError,ValueError) as exc:
+        raise SearchBlocked(getattr(exc,'code','favorite_search_results_unverified'),receipt) from None
+
+
+def verify_search(active, hybrid, receipt):
+    if not isinstance(receipt,SearchReceipt) or receipt.candidate is None:
+        raise SearchBlocked('favorite_search_results_unverified')
+    data,row,entries,label=_result(active,hybrid,receipt)
+    if entries!=receipt.entries or label!=receipt.label or tuple(row[1:6])!=receipt.candidate:
+        raise SearchBlocked('favorite_search_results_changed')
+    return data,row
+
+
+def clear_search(active, hybrid, receipt):
+    if not isinstance(receipt,SearchReceipt):
+        raise SearchBlocked('favorite_search_query_unverified')
+    data,row=_own_value(active,hybrid,receipt)
+    _write(active,'favorite_search_clear',receipt,data,row)
+    _bind(active,receipt)
+    fresh,edit=_edit(active)
+    if tuple(edit[1:6])!=receipt.edit or edit[10]&1536!=512:
+        raise SearchBlocked('favorite_search_clear_unconfirmed')
+    _bind(active,receipt)

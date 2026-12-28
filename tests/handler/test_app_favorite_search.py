@@ -1,0 +1,303 @@
+"""Favorite title search orchestration: synthetic owned candidate, never blind open."""
+from contextlib import nullcontext
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock,patch
+
+from app.handler.app_rooms import AppRooms
+from app.handler.named_chat import NamedChatError
+from app.desktop.desktop_control import DesktopError
+from tests.handler.test_app_rooms import Registry,frame
+
+
+class FavoriteSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.registry=Registry()
+        self.record=self.registry.add_favorite("device","Alpha","group")
+        self.fid=self.record["id"]
+        self.current=Mock()
+        self.current._drafts={}
+        self.current._recovery_rooms=set()
+        self.service=AppRooms(self.current,registry=self.registry)
+        self.auth=Mock()
+        self.guard=Mock()
+        self.focus=SimpleNamespace(window=11,title="Alpha")
+        self.target=SimpleNamespace(focus=self.focus,native=SimpleNamespace(foreground=True))
+        self.active=Mock()
+        self.active.shell="synthetic-main"
+        self.active.view.return_value="chats"
+        self.active.ensure_tab.return_value=1
+        self.service._refresh_main=Mock(return_value=self.active)
+        self.service._main=Mock(return_value=self.active)
+        self.service._empty_foreground=Mock()
+        self.service._favorite_reactivate=Mock()
+        self.current.hybrid.select_open.side_effect=self.select
+        self.current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.receipt=SimpleNamespace(label="Alpha, preview",name="Alpha",candidate=object())
+        self.row=[1,70,100,300,55,50007]
+        self.enterContext(patch("app.handler.app_rooms.desktop_transaction",return_value=nullcontext()))
+        self.enterContext(patch("app.handler.app_rooms._measure",return_value=self.target))
+        self.begin=self.enterContext(patch("app.uia.favorite_search.begin_search",return_value=self.receipt))
+        self.verify=self.enterContext(patch("app.uia.favorite_search.verify_search",return_value=({},self.row)))
+        self.clear=self.enterContext(patch("app.uia.favorite_search.clear_search"))
+        snap=("shell","native","geometry",tuple(__import__("app.handler.app_rooms",fromlist=["project"]).project(frame())))
+        self.service._snapshot=Mock(return_value=(frame(),snap))
+
+    def select(self,*args,**kw):
+        kw["selection_guard"]()
+        return self.focus
+
+    def action(self,action,ticket,*,fid=None,owner="owner"):
+        return self.service.action(owner,action,ticket,self.auth,principal="device",favorite_id=fid,refresh_guard=self.guard)
+
+    def candidate(self):
+        return self.action("favorite_open",self.fid)["confirmation_id"]
+
+    def test_confirm_only_after_candidate_then_clear_refresh_and_reactivate(self):
+        nonce=self.candidate()
+        self.current.hybrid.select_open.assert_not_called()
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual(result["state"],"opened")
+        self.assertEqual(result["favorite_id"],self.fid)
+        self.assertEqual(result["recent"]["list_state"],"read")
+        self.assertEqual(self.current.hybrid.select_open.call_count,1)
+        self.clear.assert_called_once_with(self.active,self.current.hybrid,self.receipt)
+        self.assertEqual(self.active.ensure_tab.call_args_list[0].args,("friends",))
+        self.assertEqual(self.active.ensure_tab.call_args_list[1].args,("chats",))
+        self.service._favorite_reactivate.assert_called_once_with(self.target,self.auth)
+        self.assertEqual(self.service._session("owner").active,(result["room_id"],self.focus))
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual(self.current.hybrid.select_open.call_count,1)
+
+    def test_cross_session_and_wrong_nonce_are_not_authorized(self):
+        nonce=self.candidate()
+        for owner,token in [("other",nonce),("owner","other")]:
+            with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+                self.action("favorite_confirm",token,fid=self.fid,owner=owner)
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
+            self.action("favorite_open",self.fid,owner="other")
+        self.current.hybrid.select_open.assert_not_called()
+
+    def test_partial_clear_failure_does_not_publish_room_or_recent(self):
+        nonce=self.candidate()
+        self.clear.side_effect=DesktopError("fixture")
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"]),("favorite_partial","clear_search"))
+        self.assertNotIn("room_id",result)
+        self.assertNotIn("recent",result)
+        self.service._favorite_reactivate.assert_not_called()
+        self.assertFalse(self.service._session("owner").ready)
+        self.current.hybrid.select_open.assert_called_once()
+
+    def test_mismatch_kind_never_clears_or_reactivates(self):
+        nonce=self.candidate()
+        self.current._finish_open.return_value={"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual(result["state"],"favorite_partial")
+        self.clear.assert_not_called()
+        self.service._favorite_reactivate.assert_not_called()
+
+    def test_cancel_is_exact_owned_clear_only(self):
+        nonce=self.candidate()
+        result=self.action("favorite_cancel",nonce,fid=self.fid)
+        self.assertEqual(result["state"],"favorite_cancelled")
+        self.clear.assert_called_once()
+        self.current.hybrid.select_open.assert_not_called()
+
+    def test_any_pending_draft_prevents_begin(self):
+        self.service._session("other").draft_pending=True
+        with self.assertRaisesRegex(NamedChatError,"app_recent_draft_pending"):
+            self.candidate()
+        self.begin.assert_not_called()
+
+    def test_unknown_kind_even_saved_unknown_is_partial(self):
+        self.record["kind"]="unknown"
+        nonce=self.candidate()
+        self.current._finish_open.return_value={"state":"opened","room_kind":"unknown"}
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["reason"]),("favorite_partial","app_favorite_rebind_unverified"))
+        self.clear.assert_not_called()
+
+    def test_cancel_only_receipt_cannot_confirm(self):
+        from app.uia.favorite_search import SearchBlocked
+        receipt=SimpleNamespace(candidate=None)
+        self.begin.side_effect=SearchBlocked("fixture",receipt)
+        result=self.action("favorite_open",self.fid)
+        self.assertTrue(result["can_cancel"])
+        self.assertTrue(self.service.favorite_search_active())
+        rejected=self.action("favorite_confirm",result["confirmation_id"],fid=self.fid)
+        self.assertEqual(rejected["state"],"favorite_blocked")
+        self.current.hybrid.select_open.assert_not_called()
+        self.clear.assert_not_called()
+        self.assertTrue(rejected["can_cancel"])
+        self.action("favorite_cancel",result["confirmation_id"],fid=self.fid)
+        self.clear.assert_called_once()
+
+    def test_known_candidate_blocks_other_room_actions(self):
+        nonce=self.candidate()
+        self.assertTrue(self.service.favorite_search_active())
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_search_pending"):
+            self.service.guard_room("owner","old-token",self.auth)
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_search_pending"):
+            self.service.list("other",self.auth,principal="device")
+        self.action("favorite_cancel",nonce,fid=self.fid)
+        self.assertFalse(self.service.favorite_search_active())
+
+    def test_native_inflight_busy_receipt_survives_before_and_after_nonce(self):
+        seen=[]
+        def begin(*args):
+            seen.append(self.service.favorite_search_active())
+            self.assertIsNone(self.service._session("owner").favorite_search)
+            return self.receipt
+        self.begin.side_effect=begin
+        nonce=self.candidate()
+        def clear(*args):
+            seen.append(self.service.favorite_search_active())
+            self.assertIsNone(self.service._session("owner").favorite_search)
+        self.clear.side_effect=clear
+        self.assertEqual(self.action("favorite_cancel",nonce,fid=self.fid)["state"],"favorite_cancelled")
+        self.assertEqual(seen,[True,True])
+        self.assertFalse(self.service.favorite_search_active())
+
+    def test_changed_recent_snapshot_never_reactivates_or_publishes(self):
+        nonce=self.candidate()
+        self.service._snapshot.side_effect=[({},("first",)),({},("second",))]
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"]),("favorite_partial","recent"))
+        self.assertNotIn("recent",result)
+        self.service._favorite_reactivate.assert_not_called()
+
+    def test_tab_transition_failed_stops_without_retry(self):
+        nonce=self.candidate()
+        self.active.ensure_tab.side_effect=[1,0]
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"]),("favorite_partial","refresh_tabs"))
+        self.assertNotIn("room_id",result)
+        self.service._snapshot.assert_not_called()
+        self.service._favorite_reactivate.assert_not_called()
+        self.assertEqual(self.active.ensure_tab.call_count,2)
+        self.current.hybrid.select_open.assert_called_once()
+
+    def test_original_opened_window_vanished_stops_no_reopen(self):
+        nonce=self.candidate()
+        self.service._favorite_reactivate.side_effect=NamedChatError("app_favorite_room_changed")
+        result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"],result["reason"]),
+                         ("favorite_partial","reactivate","app_favorite_room_changed"))
+        self.assertNotIn("room_id",result)
+        self.assertNotIn("recent",result)
+        self.current.hybrid.select_open.assert_called_once()
+
+    def test_two_existing_favorites_switch_a_b_a_b_without_close_or_send(self):
+        # Actual Python reactivation/stack proof executes; only the Wine/X11
+        # observation and event boundary is synthetic. Both windows exist
+        # throughout all four cycles and retain their independent identities.
+        from dataclasses import replace
+        from app.desktop.window_switch import Target,Native
+        from app.handler.internal_draft import Focus
+        from app.handler.app_rooms import project
+        other=self.registry.add_favorite("device","Beta","group")
+        ids={"Alpha":self.fid,"Beta":other["id"]}
+        targets={name:Target("room",Focus(xid,xid,name,20,"synthetic-pid-start"),
+                    Native(hwnd,200,"synthetic-native-start",(0,0,400,640),True),(0,0,400,640))
+                 for name,xid,hwnd in (("Alpha",11,101),("Beta",12,102))}
+        foreground=[100]
+        query=[""]
+        selected=[None]
+        log=[]
+        windows={100,11,12}
+        def main(*a,**kw):
+            foreground[0]=100
+            return self.active
+        self.service._refresh_main.side_effect=main
+        self.service._favorite_reactivate=AppRooms._favorite_reactivate.__get__(self.service)
+        def begin(active,hybrid,name):
+            self.assertEqual(query[0],"")
+            query[0]=name
+            log.append(("search",name))
+            return SimpleNamespace(name=name,label=name+", synthetic result",candidate=object())
+        def verify(active,hybrid,receipt):
+            self.assertEqual(query[0],receipt.name)
+            return {},self.row
+        def select(shell,data,row,name,**kw):
+            kw["selection_guard"]()
+            foreground[0]=targets[name].focus.window
+            self.assertIn(foreground[0],windows)
+            selected[0]=name
+            log.append(("open",name))
+            return targets[name].focus
+        def clear(active,hybrid,receipt):
+            self.assertEqual(foreground[0],100)
+            self.assertEqual(query[0],receipt.name)
+            query[0]=""
+            log.append(("clear",receipt.name))
+        def tab(name):
+            self.assertEqual(query[0],"")
+            log.append(("tab",name))
+            return 1
+        def snapshot(active):
+            self.assertEqual(foreground[0],100)
+            self.assertEqual(query[0],"")
+            names=[selected[0],"Beta" if selected[0]=="Alpha" else "Alpha","Gamma","Delta","Epsilon"]
+            data=frame(tuple(name+", synthetic current preview" for name in names))
+            log.append(("snapshot",selected[0]))
+            return data,("main","native-main",(0,0,400,640),project(data))
+        def measure(scope,name,desktop):
+            self.assertEqual(scope,"room")
+            target=targets[name]
+            self.assertIn(target.focus.window,windows)
+            return replace(target,native=replace(target.native,foreground=foreground[0]==target.focus.window))
+        def control(action,target,source,guard):
+            guard()
+            self.assertIn(action,{"activate","raise"})
+            self.assertEqual(source,foreground[0])
+            self.assertEqual(target.identity(),targets[selected[0]].identity())
+            self.assertIn(target.focus.window,windows)
+            if action=="activate": foreground[0]=target.focus.window
+            log.append((action,selected[0]))
+            return True
+        self.begin.side_effect=begin;self.verify.side_effect=verify
+        self.current.hybrid.select_open.side_effect=select
+        self.clear.side_effect=clear
+        self.active.ensure_tab.side_effect=tab
+        self.service._snapshot.side_effect=snapshot
+        room_ids=set()
+        with patch("app.handler.app_rooms._measure",side_effect=measure), \
+                patch("app.handler.app_rooms._x11_foreground",side_effect=lambda:foreground[0]), \
+                patch("app.handler.app_rooms._require_control",side_effect=control), \
+                patch("app.handler.app_rooms._installed_main_mapping",return_value=True), \
+                patch("app.handler.app_rooms._stacking",side_effect=lambda:[v for v in sorted(windows) if v!=foreground[0]]+[foreground[0]]):
+            for name in ("Alpha","Beta","Alpha","Beta"):
+                start=len(log)
+                result=self.action("favorite_open",ids[name])
+                self.assertEqual(result["state"],"favorite_candidate")
+                opened=self.action("favorite_confirm",result["confirmation_id"],fid=ids[name])
+                self.assertEqual(opened["state"],"opened")
+                self.assertEqual(opened["name"],name)
+                self.assertEqual(opened["recent"]["rooms"][0]["name"],name)
+                self.assertEqual(len(opened["recent"]["rooms"]),5)
+                self.assertEqual(self.service._session("owner").active[1],targets[name].focus)
+                self.assertEqual(foreground[0],targets[name].focus.window)
+                self.assertEqual(query[0],"")
+                self.assertEqual(log[start:],[("search",name),("open",name),("clear",name),
+                    ("tab","friends"),("tab","chats"),("snapshot",name),("snapshot",name),
+                    ("activate",name),("raise",name)])
+                room_ids.add(opened["room_id"])
+        self.assertEqual(len(room_ids),4)
+        self.assertEqual(windows,{100,11,12})
+        self.current.hybrid.desktop.close.assert_not_called()
+        self.current.hybrid.desktop.close_window.assert_not_called()
+        self.current.send.assert_not_called()
+        self.current.draft.assert_not_called()
+        self.assertEqual(self.current.hybrid.select_open.call_count,4)
+        self.assertEqual(self.clear.call_count,4)
+
+    def test_expired_confirmation_does_not_clear_or_open(self):
+        nonce=self.candidate()
+        self.service.clock=lambda:10**12
+        self.assertFalse(self.service.favorite_search_active())
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("favorite_confirm",nonce,fid=self.fid)
+        self.clear.assert_not_called()
+        self.current.hybrid.select_open.assert_not_called()

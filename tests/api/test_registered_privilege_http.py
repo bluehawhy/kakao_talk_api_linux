@@ -77,6 +77,16 @@ class RegisteredPrivilegeHttpTests(TestCase):
         self.assertEqual(self.client.get("/internal/registered-screen/validate",headers=SCREEN).status_code,401)
         self.generic.assert_not_called()
 
+    def test_owned_favorite_candidate_fences_privileged_screen_issue(self):
+        headers=self.enroll()
+        with patch.object(main._app_rooms,"favorite_search_active",return_value=True):
+            result=self.client.post(APP+"/privileged/session",headers=headers,json={})
+            self.assertEqual(result.status_code,409)
+            self.assertEqual(result.json()["detail"]["code"],"app_favorite_search_pending")
+            self.assertIsNone(self.client.cookies.get(SCREEN_COOKIE))
+        with patch.object(main._app_rooms,"favorite_search_active",return_value=False):
+            self.privilege(headers)
+
     def test_device_cross_session_replacement_revocation_and_native_rejected(self):
         first=self.enroll(); dev1=self.privilege(first)
         old_cookie=self.client.cookies.get(DEVICE_COOKIE)
@@ -214,6 +224,32 @@ class RegisteredPrivilegeHttpTests(TestCase):
             self.assertEqual(result.status_code,503)
             self.assertEqual(result.json()["detail"]["code"],"privileged_validation_unavailable")
         self.generic.assert_not_called()
+
+    def test_gateway_favorite_only_receives_multiwindow_timeout(self):
+        proxy=TestClient(gateway.app,base_url="https://api.bluewaikiki.top")
+        self.addCleanup(proxy.close)
+        original=httpx.AsyncClient
+        seen=[]
+        async def respond(request):
+            return httpx.Response(200,json={"state":"fixture"})
+        transport=httpx.MockTransport(respond)
+        def client(**kw):
+            seen.append(kw["timeout"])
+            return original(transport=transport,**kw)
+        with patch.object(gateway.httpx,"AsyncClient",side_effect=client):
+            path=APP+"/rooms"
+            for method,route,body,expected in [
+                ("POST",path,{"action":"favorite_open","id":"F"*32},120.0),
+                ("POST",path,{"action":"favorite_confirm","id":"C"*32,"favorite_id":"F"*32},120.0),
+                ("POST",path,{"action":"favorite_cancel","id":"C"*32,"favorite_id":"F"*32},120.0),
+                ("POST",path,{"action":"open","id":"F"*32},30.0),
+                ("POST",path,{"action":"favorite_open","id":"F"*32,"query":"synthetic"},30.0),
+                ("POST",APP+"/rooms/refresh",{},30.0),
+                ("GET",path,None,30.0)
+            ]:
+                response=proxy.request(method,route,**({"json":body} if body is not None else {}))
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(seen[-1],expected)
 
     def test_private_http_prefixes_never_proxy_even_with_service_header(self):
         proxy=TestClient(gateway.app,base_url="https://api.bluewaikiki.top")

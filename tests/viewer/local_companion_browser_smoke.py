@@ -17,6 +17,7 @@ from tests.api.test_native_app_http import NativeAppHttpTests
 from tests.api.test_local_host import FakeRemote
 from app import main
 from app.handler.local_app_grant import issue, revoke
+from app.handler.internal_draft import Focus
 from app.local_mode.host import Grant, Reply, create_app, ORIGIN
 from app.local_mode.launcher import listener
 
@@ -64,8 +65,28 @@ def smoke(executable):
                 "rooms":[{"id":f"{i:032d}","name":"synthetic room" if i==1 else f"synthetic {i}",
                           "label":"synthetic room, preview" if i==1 else f"synthetic {i}, preview",
                           "can_open":True,"favorite":False} for i in range(1,6)],
-                "favorites":[]}
-            case.rooms.action.return_value={"state":"opened","room_id":"R"*32,"name":"synthetic room"}
+                "favorites":[{"id":"F"*32,"name":"synthetic favorite","label":"synthetic favorite",
+                              "favorite":True,"kind":"one_to_one","can_open":False}]}
+            favorite_calls=[]
+            def action(owner,kind,token,auth,**kw):
+                auth()
+                if kind=="open":
+                    return {"state":"opened","room_id":"R"*32,"name":"synthetic room"}
+                kw["refresh_guard"]()
+                favorite_calls.append((kind,token,kw["favorite_id"]))
+                if kind=="favorite_open":
+                    return {"state":"favorite_candidate","favorite_id":"F"*32,
+                            "confirmation_id":"C"*32,"name":"synthetic favorite",
+                            "label":"synthetic favorite, literal <b> preview"}
+                assert kind=="favorite_confirm" and token=="C"*32 and kw["favorite_id"]=="F"*32
+                case.rooms.guard_room.return_value=Focus(11,11,"synthetic favorite",20,"synthetic start")
+                refreshed={**case.rooms.list.return_value,"rooms":[
+                    {"id":"T"*32,"name":"synthetic favorite","label":"synthetic favorite, fresh preview",
+                     "can_open":True,"favorite":True,"favorite_id":"F"*32},
+                    *case.rooms.list.return_value["rooms"][:4]]}
+                return {"state":"opened","room_id":"Q"*32,"favorite_id":"F"*32,
+                        "name":"synthetic favorite","room_kind":"one_to_one","recent":refreshed}
+            case.rooms.action.side_effect=action
             es.enter_context(patch.object(main.visible_bubbles,"capture",return_value={
                 "items":[{"direction":"incoming","text":"synthetic UIA body","status":"read",
                           "timestamp":"오전 9:00"}],"state":"read"}))
@@ -104,6 +125,19 @@ def smoke(executable):
                     expect(page.locator("#app-compose")).to_be_enabled()
                     expect(page.locator("#app-send")).to_be_disabled()
                     assert calls.count(("POST","session"))==1
+                    received=[]
+                    def choose(dialog):
+                        received.append(dialog.message)
+                        dialog.accept()
+                    page.once("dialog",choose)
+                    page.locator("#app-favorites button[title='synthetic favorite']").click()
+                    expect(page.locator("#app-room-title")).to_have_text("synthetic favorite",timeout=12000)
+                    expect(page.locator("#app-messages")).to_contain_text("synthetic UIA body",timeout=12000)
+                    expect(page.locator("#app-recent > li")).to_have_count(5)
+                    expect(page.locator("#app-recent button[title='synthetic favorite']")).to_have_count(1)
+                    assert len(received)==1 and "literal <b> preview" in received[0],received
+                    assert favorite_calls==[("favorite_open","F"*32,None),("favorite_confirm","C"*32,"F"*32)]
+                    assert calls.count(("POST","rooms/refresh"))==1
                     page.locator("#local-screen-start").click()
                     expect(page.locator("#local-screen-frame iframe")).to_have_count(1,timeout=10000)
                     frame=page.frame_locator("#local-screen-frame iframe")
@@ -126,7 +160,7 @@ def smoke(executable):
                     assert not offsite and not errors,(len(offsite),errors)
                     assert case.current.draft.call_count==0 and case.current.send.call_count==0
                     assert not any(path in {"enroll","action","photo"} for method,path in calls)
-                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; room_read=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
+                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; room_read=2; explicit_favorite_search_confirm=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
                 finally:b.close()
             revoke(BRIDGE,data["device_id"],data["device_token"],registry=case.registry)
     finally:

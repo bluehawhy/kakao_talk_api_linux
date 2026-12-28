@@ -1,4 +1,5 @@
 """Session-bound recent chat rows; no durable Kakao room ID is exposed by UIA."""
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import secrets
@@ -43,13 +44,29 @@ _SAFE_LIST_REASONS=frozenset({
     "tab_native_context_unverified","tab_native_state_conflict","tab_native_state_changed",
     "tab_native_transition_unconfirmed","chat_view_unverified","search_client_changed",
     "render_resize_unconfirmed","render_restore_unconfirmed",
-    "app_main_activation_unverified","app_recent_draft_pending","app_recent_send_pending","app_recent_manual_active","app_recent_lifecycle_busy",
+    "app_favorite_search_pending","app_favorite_deadline","app_main_activation_unverified","app_recent_draft_pending","app_recent_send_pending","app_recent_manual_active","app_recent_lifecycle_busy",
 })
 
 
 def _safe_list_reason(exc):
     code=getattr(exc,"code",str(exc))
     return code if isinstance(code,str) and code in _SAFE_LIST_REASONS else "app_recent_unverified"
+
+_FAVORITE_NATIVE_CAUSES=frozenset({
+    "favorite_search_empty_unverified","favorite_search_baseline_unverified",
+    "favorite_search_filter_unverified","favorite_search_complete_unverified",
+    "favorite_search_results_unverified","favorite_search_results_ambiguous",
+    "favorite_search_results_changed","favorite_search_label_unverified",
+    "favorite_search_window_unverified","favorite_search_window_changed",
+    "favorite_search_edit_unverified","favorite_search_native_unverified",
+    "favorite_search_native_unconfirmed","favorite_search_query_changed",
+    "favorite_search_query_unverified","favorite_search_clear_unconfirmed",
+})
+
+def _favorite_native_cause(stage,exc):
+    code=getattr(exc,"code",None)
+    reason=code if isinstance(code,str) and code in _FAVORITE_NATIVE_CAUSES else "favorite_search_unverified"
+    print("KAKAO_APP_FAVORITE native_blocked",stage,reason,flush=True)
 
 
 def project(frame):
@@ -167,6 +184,7 @@ class Session:
     draft_pending: bool = False
     pending_request: str | None = None
     server_flow_request: str | None = None
+    favorite_search: tuple | None = None
 
 
 class AppRooms:
@@ -174,6 +192,7 @@ class AppRooms:
         self.current=current
         self.clock=clock
         self.sessions={}
+        self._favorite_running=False
         self.registry=device_registry if registry is None else registry
 
     def _session(self, owner):
@@ -185,6 +204,27 @@ class AppRooms:
                 reject("app_rooms_busy")
             self.sessions[key]=Session(now+3600)
         return self.sessions[key]
+
+    def favorite_search_active(self):
+        """Read-only busy/owned candidate receipt, including native phases."""
+        if self._favorite_running:
+            return True
+        now=self.clock()
+        return any(s.expiry>=now and s.favorite_search is not None and now<=s.favorite_search[-1]
+                   for s in tuple(self.sessions.values()))
+
+    @contextmanager
+    def _favorite_operation(self):
+        # Called only under the shared desktop transaction. Retain the busy
+        # receipt even before issuing a candidate or after consuming its
+        # nonce, so a restarted local host cannot grant a manual screen mid-work.
+        if self._favorite_running:
+            reject("app_favorite_search_pending")
+        self._favorite_running=True
+        try:
+            yield
+        finally:
+            self._favorite_running=False
 
     def _main(self, authorize, *, activate=False):
         shell=_main_shell(adaptive=True)
@@ -221,6 +261,8 @@ class AppRooms:
     def begin_server_send(self,owner,request_id,focus):
         """Caller holds the desktop transaction and verified room identity."""
         session=self._session(owner)
+        if self.favorite_search_active():
+            reject("app_favorite_search_pending")
         if any(other.pending_request not in (None,request_id) for other in self.sessions.values()):
             reject("app_recent_send_pending")
         if any(other is not session and other.draft_pending and other.active is not None
@@ -269,6 +311,8 @@ class AppRooms:
             session.pending_request=None
 
     def _guard_recent_refresh(self,session,authorize):
+        if self.favorite_search_active():
+            reject("app_favorite_search_pending")
         if session.pending_request is not None or any(
                 other is not session and other.pending_request is not None for other in self.sessions.values()):
             reject("app_recent_send_pending")
@@ -370,6 +414,8 @@ class AppRooms:
             session=self._session(owner)
             session.ready=False
             records=self.registry.list_favorites(principal)
+            if self.favorite_search_active():
+                reject("app_favorite_search_pending")
             # Any observation invalidates the old list action proof on failure.
             # A read-only GET is not a request to leave the selected chat.
             if refresh:
@@ -434,60 +480,75 @@ class AppRooms:
                         "label":r["name"],"kind":r["kind"],"favorite":True,"can_open":False} for r in records]
                 return {"state":"recent","list_state":"unverified","list_reason":reason,
                         "rooms":[],"favorites":stale,"favorite_scope":"shared"}
-            if session.snapshot!=snapshot:
-                # Preserve exact transient bindings across unrelated list
-                # changes. A previously bound favorite can remain outside
-                # the displayed five ONLY while its same complete row is visible.
-                # A vanished, changed or duplicate row still needs rebind.
-                prior=session.snapshot
-                kept={}
-                durable_ids={r["id"] for r in records}
-                bound={ticket for fid,ticket in session.favorites.items() if fid in durable_ids}
-                if prior is not None and prior[:3]==snapshot[:3]:
-                    for ticket,entry in session.tickets.items():
-                        try:
-                            candidate=refreshed_target(prior,snapshot,entry)
-                        except NamedChatError:
-                            continue
-                        if candidate in snapshot[-1][:RECENT_VISIBLE_LIMIT] or ticket in bound:
-                            kept[ticket]=candidate
-                session.tickets=kept
-                session.favorites={fid:ticket for fid,ticket in session.favorites.items() if ticket in kept}
-                session.kinds={ticket:kind for ticket,kind in session.kinds.items() if ticket in kept}
-                session.snapshot=snapshot
-            entries=snapshot[-1]
-            session.ready=True
-            for entry in entries[:RECENT_VISIBLE_LIMIT]:
-                if entry not in session.tickets.values():
-                    session.tickets[secrets.token_urlsafe(24)]=entry
-            durable={record["id"]:record for record in records}
-            # Drop bindings if another request removed a durable preference.
-            session.favorites={fid:ticket for fid,ticket in session.favorites.items()
-                               if fid in durable and ticket in session.tickets}
-            by_ticket={ticket:fid for fid,ticket in session.favorites.items()}
-            recent=[]
-            for entry in entries[:RECENT_VISIBLE_LIMIT]:
-                for ticket,value in session.tickets.items():
-                    if value==entry:
-                        fid=by_ticket.get(ticket)
-                        recent.append({**self._wire(ticket,entry,entries,fid is not None),
-                                       **({"favorite_id":fid} if fid is not None else {})})
-            favorites=[]
-            for fid,record in durable.items():
-                ticket=session.favorites.get(fid)
-                entry=session.tickets.get(ticket)
-                valid=(entry is not None and entry.name==record["name"] and
-                       sum(e.name==entry.name for e in entries)==1)
-                # Do not preserve or return a stale private preview. The
-                # durable entry is only the user's explicitly saved label.
-                favorites.append({"id":fid,"favorite_id":fid,"name":record["name"],
-                                  "label":record["name"],"kind":record["kind"],
-                                  "favorite":True,"can_open":valid})
-            authorize()
-            print("KAKAO_APP_ROOMS list verified visible_rows",len(entries),"recent_rows",len(recent),flush=True)
-            return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
+            return self._publish_recent(session,snapshot,records,authorize)
 
-    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
+    def _publish_recent(self,session,snapshot,records,authorize):
+        if session.snapshot!=snapshot:
+            # Preserve exact transient bindings across unrelated list
+            # changes. A previously bound favorite can remain outside
+            # the displayed five ONLY while its same complete row is visible.
+            # A vanished, changed or duplicate row still needs rebind.
+            prior=session.snapshot
+            kept={}
+            durable_ids={r["id"] for r in records}
+            bound={ticket for fid,ticket in session.favorites.items() if fid in durable_ids}
+            if prior is not None and prior[:3]==snapshot[:3]:
+                for ticket,entry in session.tickets.items():
+                    try:
+                        candidate=refreshed_target(prior,snapshot,entry)
+                    except NamedChatError:
+                        continue
+                    if candidate in snapshot[-1][:RECENT_VISIBLE_LIMIT] or ticket in bound:
+                        kept[ticket]=candidate
+            session.tickets=kept
+            session.favorites={fid:ticket for fid,ticket in session.favorites.items() if ticket in kept}
+            session.kinds={ticket:kind for ticket,kind in session.kinds.items() if ticket in kept}
+            session.snapshot=snapshot
+        entries=snapshot[-1]
+        session.ready=True
+        for entry in entries[:RECENT_VISIBLE_LIMIT]:
+            if entry not in session.tickets.values():
+                session.tickets[secrets.token_urlsafe(24)]=entry
+        durable={record["id"]:record for record in records}
+        # Drop bindings if another request removed a durable preference.
+        session.favorites={fid:ticket for fid,ticket in session.favorites.items()
+                           if fid in durable and ticket in session.tickets}
+        by_ticket={ticket:fid for fid,ticket in session.favorites.items()}
+        recent=[]
+        for entry in entries[:RECENT_VISIBLE_LIMIT]:
+            for ticket,value in session.tickets.items():
+                if value==entry:
+                    fid=by_ticket.get(ticket)
+                    recent.append({**self._wire(ticket,entry,entries,fid is not None),
+                                   **({"favorite_id":fid} if fid is not None else {})})
+        favorites=[]
+        for fid,record in durable.items():
+            ticket=session.favorites.get(fid)
+            entry=session.tickets.get(ticket)
+            valid=(entry is not None and entry.name==record["name"] and
+                   sum(e.name==entry.name for e in entries)==1)
+            # Do not preserve or return a stale private preview. The
+            # durable entry is only the user's explicitly saved label.
+            favorites.append({"id":fid,"favorite_id":fid,"name":record["name"],
+                              "label":record["name"],"kind":record["kind"],
+                              "favorite":True,"can_open":valid})
+        authorize()
+        print("KAKAO_APP_ROOMS list verified visible_rows",len(entries),"recent_rows",len(recent),flush=True)
+        return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
+
+    def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
+        if action in {"favorite_open","favorite_confirm","favorite_cancel"}:
+            try:
+                result=self._favorite_action(owner,action,ticket,authorize,principal=principal,
+                                             favorite_id=favorite_id,refresh_guard=refresh_guard)
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                print("KAKAO_APP_FAVORITE blocked",action,_safe_list_reason(exc),flush=True)
+                raise
+            # All these values are fixed server state/phase/reason enums.
+            # Never emit titles, raw provider labels, nonce, room_id or query.
+            print("KAKAO_APP_FAVORITE result",action,result["state"],
+                  result.get("stage","complete"),result.get("reason","verified"),flush=True)
+            return result
         kind=action if action in {"open","favorite","unfavorite","rebind"} else "unknown"
         try:
             result=self._action(owner,action,ticket,authorize,principal=principal,favorite_id=favorite_id)
@@ -497,6 +558,221 @@ class AppRooms:
             print("KAKAO_APP_ROOMS action blocked",kind,_safe_list_reason(exc),flush=True)
             raise
 
+    def _invalidate_list(self,session):
+        session.ready=False
+        session.snapshot=None
+        session.tickets.clear()
+        session.kinds.clear()
+        session.favorites.clear()
+
+    def _favorite_guard(self,session,authorize,refresh_guard):
+        authorize()
+        if refresh_guard is None:
+            reject("app_recent_manual_active")
+        refresh_guard()
+        # Unlike ordinary recent refresh, a multi-window favorite operation
+        # must not leave any outstanding draft from any registered session.
+        if any(s.pending_request is not None for s in self.sessions.values()):
+            reject("app_recent_send_pending")
+        if any(s.draft_pending for s in self.sessions.values()):
+            reject("app_recent_draft_pending")
+        if isinstance(getattr(self.current,"_recovery_rooms",None),set) and self.current._recovery_rooms:
+            reject("app_recent_draft_pending")
+        drafts=getattr(self.current,"_drafts",{})
+        if isinstance(drafts,dict) and any(value is not None for value in drafts.values()):
+            # A staged developer/native draft may be in a background room;
+            # do not inspect or leave it on a multi-window operation.
+            reject("app_recent_draft_pending")
+
+    def _empty_foreground(self,authorize):
+        desktop=self.current.hybrid.desktop
+        source=_x11_foreground()
+        main=_measure("main",None,desktop)
+        if source==main.focus.window:
+            if not main.native.foreground:
+                reject("app_main_activation_unverified")
+            return
+        focus=self.current.focus(authorize)
+        if focus.window!=source:
+            reject("app_recent_draft_pending")
+        self.current.hybrid._snapshot_native_composer(
+            focus,authorize,require="empty",max_attempts=1,allow_focus_recovery=False)
+
+    def _favorite_reactivate(self,target,authorize):
+        desktop=self.current.hybrid.desktop
+        source=_x11_foreground()
+        def sample():
+            authorize()
+            observed=_measure("room",target.focus.title,desktop)
+            if (observed.identity()!=target.identity() or observed.rect!=target.rect or
+                    observed.native.rect!=target.native.rect or not _installed_main_mapping(observed)):
+                reject("app_favorite_room_changed")
+            return observed
+        before=sample()
+        if source!=target.focus.window:
+            def preactivate():
+                if sample()!=before or _x11_foreground()!=source:
+                    reject("app_favorite_room_changed")
+            _require_control("activate",before,source,preactivate)
+        active=sample()
+        def guard():
+            if sample()!=active or not active.native.foreground or _x11_foreground()!=target.focus.window:
+                reject("app_favorite_room_changed")
+        guard()
+        _require_control("raise",active,target.focus.window,guard)
+        guard()
+        stack=_stacking()
+        if target.focus.window not in stack or (source!=target.focus.window and
+                (source not in stack or stack.index(target.focus.window)<=stack.index(source))):
+            reject("app_favorite_room_changed")
+        self.current.hybrid._guard_room(target.focus,authorize)
+
+    def _favorite_action(self,owner,action,ticket,authorize,*,principal,favorite_id,refresh_guard):
+        from app.uia.favorite_search import begin_search,verify_search,clear_search,SearchBlocked
+        from app.uia import tab_retry
+        with desktop_transaction(timeout=5), self._favorite_operation():
+            authorize()
+            session=self._session(owner)
+            self._favorite_guard(session,authorize,refresh_guard)
+            records={r["id"]:r for r in self.registry.list_favorites(principal)}
+            if action=="favorite_open":
+                for other in self.sessions.values():
+                    if other.favorite_search is not None and self.clock()>other.favorite_search[-1]:
+                        other.favorite_search=None
+                if (favorite_id is not None or ticket not in records or
+                        any(other.favorite_search is not None for other in self.sessions.values())):
+                    reject("app_favorite_rebind_unverified")
+                record=records[ticket]
+                if sum(r["name"]==record["name"] for r in records.values())!=1:
+                    reject("app_favorite_rebind_unverified")
+                self._empty_foreground(authorize)
+                for s in self.sessions.values():
+                    self._invalidate_list(s)
+                    s.active=None
+                    s.previews.clear()
+                try:
+                    active=self._refresh_main(authorize)
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    authorize()
+                    return {"state":"favorite_blocked","stage":"search","reason":"app_main_activation_unverified","favorite_id":ticket}
+                try:
+                    receipt=begin_search(active,self.current.hybrid,record["name"])
+                except SearchBlocked as exc:
+                    _favorite_native_cause("search",exc)
+                    if exc.receipt is None:
+                        return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified","favorite_id":ticket}
+                    nonce=secrets.token_urlsafe(24)
+                    session.favorite_search=(nonce,ticket,record.copy(),exc.receipt,self.clock()+120)
+                    return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified",
+                            "favorite_id":ticket,"confirmation_id":nonce,"can_cancel":True}
+                nonce=secrets.token_urlsafe(24)
+                session.favorite_search=(nonce,ticket,record.copy(),receipt,self.clock()+120)
+                return {"state":"favorite_candidate","favorite_id":ticket,"confirmation_id":nonce,
+                        "name":record["name"],"label":receipt.label}
+            previous=session.favorite_search
+            if previous is None or not secrets.compare_digest(ticket,previous[0]) or favorite_id!=previous[1]:
+                reject("app_room_ticket_expired")
+            _,fid,record,receipt,expiry=previous
+            if self.clock()>expiry or records.get(fid)!=record:
+                session.favorite_search=None
+                reject("app_room_ticket_expired")
+            # A cancel-only proof cannot authorize open; preserve its sole
+            # cleanup option until explicit cancellation/expiry.
+            if action=="favorite_confirm" and receipt.candidate is None:
+                return {"state":"favorite_blocked","stage":"search_recheck",
+                        "reason":"app_favorite_search_unverified","favorite_id":fid,
+                        "confirmation_id":ticket,"can_cancel":True}
+            # Consume before any possible native mutation; no second dispatch.
+            session.favorite_search=None
+            stage="search_recheck"
+            opened=False
+            try:
+                active=self._main(authorize,activate=False)
+                active.resizes=2
+                if action=="favorite_cancel":
+                    clear_search(active,self.current.hybrid,receipt)
+                    return {"state":"favorite_cancelled","favorite_id":fid}
+                data,row=verify_search(active,self.current.hybrid,receipt)
+                def check():
+                    self._favorite_guard(session,authorize,refresh_guard)
+                    if {r["id"]:r for r in self.registry.list_favorites(principal)}.get(fid)!=record:
+                        reject("app_favorite_rebind_unverified")
+                    verify_search(active,self.current.hybrid,receipt)
+                stage="open"
+                data["_uia_exact_result"]=tuple(row[1:6])
+                focus=self.current.hybrid.select_open(active.shell,data,row,record["name"],
+                    authorize=authorize,selection_guard=check)
+                opened=True
+                result=self.current._finish_open(focus,authorize)
+                if result.get("state")!="opened":
+                    reject("app_room_open_unconfirmed")
+                kind,source=result.get("room_kind"),result.get("room_kind_source")
+                verified_kind=kind if (kind,source) in {
+                    ("one_to_one","uia_type"),("one_to_one","msaa_type"),
+                    ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),
+                    ("self","uia_type"),("self","msaa_type")} else "unknown"
+                if verified_kind=="unknown" or (record["kind"]!="unknown" and verified_kind!=record["kind"]):
+                    reject("app_favorite_rebind_unverified")
+                target=_measure("room",focus.title,self.current.hybrid.desktop)
+                if target.focus!=focus or not target.native.foreground:
+                    reject("app_favorite_room_changed")
+                self._favorite_guard(session,authorize,refresh_guard)
+                self._empty_foreground(authorize)
+                stage="clear_search"
+                main=self._refresh_main(authorize)
+                clear_search(main,self.current.hybrid,receipt)
+                stage="refresh_tabs"
+                with tab_retry.operation_policy(retry=False):
+                    if main.view()!="chats" or main.ensure_tab("friends")!=1 or main.ensure_tab("chats")!=1:
+                        reject("app_room_list_changed")
+                stage="recent"
+                _,snapshot=self._snapshot(main)
+                _,second=self._snapshot(main)
+                if snapshot!=second:
+                    reject("app_room_list_changed")
+                stage="reactivate"
+                self._favorite_guard(session,authorize,refresh_guard)
+                self._favorite_reactivate(target,authorize)
+                # Publication takes place only after the same exact room is
+                # foreground again, never from a partial cleanup or reload.
+                current_records={r["id"]:r for r in self.registry.list_favorites(principal)}
+                if current_records.get(fid)!=record:
+                    reject("app_favorite_rebind_unverified")
+                if record["kind"]=="unknown" and verified_kind!="unknown":
+                    self.registry.update_favorite_kind(principal,fid,verified_kind)
+                records=list(self.registry.list_favorites(principal))
+                staged=Session(session.expiry)
+                listing=self._publish_recent(staged,snapshot,records,authorize)
+                # Publish only after all guards succeed; a changed preview
+                # never grants a title-only favorite binding.
+                authorize()
+                self.current.hybrid._guard_room(focus,authorize)
+                session.snapshot,session.tickets,session.kinds,session.favorites,session.ready=(
+                    staged.snapshot,staged.tickets,staged.kinds,staged.favorites,staged.ready)
+                room_id=secrets.token_urlsafe(24)
+                session.active=(room_id,focus)
+                return {"state":"opened","room_id":room_id,"name":focus.title,
+                        "room_kind":verified_kind,"favorite_id":fid,"recent":listing}
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                if isinstance(exc,SearchBlocked):
+                    _favorite_native_cause(stage,exc)
+                self._invalidate_list(session)
+                session.active=None
+                session.previews.clear()
+                # Selection may have dispatched even if immediate open
+                # verification failed; never repeat or report a room token.
+                authorize()
+                reason={"search_recheck":"app_favorite_search_unverified",
+                        "open":"app_favorite_open_unconfirmed",
+                        "clear_search":"app_favorite_clear_unverified",
+                        "refresh_tabs":"app_favorite_refresh_unverified",
+                        "recent":"app_favorite_refresh_unverified",
+                        "reactivate":"app_favorite_room_changed"}[stage]
+                if getattr(exc,"code",None)=="app_favorite_rebind_unverified":
+                    reason="app_favorite_rebind_unverified"
+                return {"state":"favorite_partial" if opened or stage!="search_recheck" else "favorite_blocked",
+                        "stage":stage,"reason":reason,"favorite_id":fid}
+
     def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
         with desktop_transaction(timeout=5):
             authorize()
@@ -504,6 +780,8 @@ class AppRooms:
             # Browser and native apps share the authenticated owner's durable
             # metadata, never the per-viewer exact row or active-room receipt.
             durable={r["id"]:r for r in self.registry.list_favorites(principal)}
+            if self.favorite_search_active():
+                reject("app_favorite_search_pending")
             if action=="unfavorite":
                 fid=favorite_id or ticket
                 if fid not in durable:
@@ -697,6 +975,8 @@ class AppRooms:
         """Caller holds desktop transaction; verify opaque token and actual Focus."""
         authorize()
         session=self._session(owner)
+        if self.favorite_search_active():
+            reject("app_favorite_search_pending")
         if session.active is None or not secrets.compare_digest(room_id,session.active[0]):
             reject("app_room_ticket_expired")
         expected=session.active[1]

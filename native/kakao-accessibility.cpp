@@ -8078,8 +8078,164 @@ static int inspect_active_window_names(const Client &c) {
 
 #include "kakao-photo.inc"
 
+// Scoped favorite search: one ValuePattern CAS, or one read-only complete
+// result proof. Never use stale search contents, clipboard, focus or retry.
+static bool favorite_search_mode(const wchar_t *mode) {
+    return !wcscmp(mode,L"favorite_search_write") || !wcscmp(mode,L"favorite_search_clear") ||
+           !wcscmp(mode,L"favorite_search_complete") || !wcscmp(mode,L"favorite_search_read");
+}
+static int favorite_search_operation(const Client &c,const wchar_t *mode,const wchar_t *query,const wchar_t *encoded) {
+    const auto blocked=[] { puts("favorite_search_unverified"); return 0; };
+    RECT rect{}; wchar_t extra=0;
+    if(!c.expected_xid || !c.guard() || !valid_search_query(query) || !encoded || wcslen(encoded)>63 ||
+       swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4) return blocked();
+    const bool clear=!wcscmp(mode,L"favorite_search_clear"),complete=!wcscmp(mode,L"favorite_search_complete");
+    auto tree=all_controls(c);
+    const auto scope=semantic_main_name_scope(c,tree.get());
+    if(!scope.verified() || scope.kind!=2 || count(tree.get())<1 || count(tree.get())>4096) return blocked();
+    const LONG width=c.bounds.right-c.bounds.left;
+    Ptr<IUIAutomationElement> edit,pane;
+    RECT pane_rect{};
+    for(int i=0;i<count(tree.get());++i) {
+        auto e=at(tree.get(),i); CONTROLTYPEID role=0; RECT r{};
+        if(!e || e->get_CurrentControlType(&role)!=S_OK) return blocked();
+        if(role==UIA_EditControlTypeId) {
+            if(login_password_kind(e.get())!=0) return blocked();
+            const int off=explicit_bool(e.get(),UIA_IsOffscreenPropertyId);
+            if(off==1) continue;
+            if(off!=0 || e->get_CurrentBoundingRectangle(&r)!=S_OK || !EqualRect(&r,&rect) || edit ||
+               !scoped_diagnostic_name_member(c,e.get(),r) || r.left<c.bounds.left+chat_rail(width) ||
+               r.top<c.bounds.top+25 || r.top>c.bounds.top+125 || r.bottom-r.top<12 || r.bottom-r.top>48 ||
+               r.right-r.left<(width/8<120?width/8:120) || positive_secure_edit(c,e.get(),r)) return blocked();
+            edit=std::move(e);
+        } else if(complete && (role==UIA_ListControlTypeId || role==UIA_DataGridControlTypeId) &&
+                  e->get_CurrentBoundingRectangle(&r)==S_OK && scoped_diagnostic_name_member(c,e.get(),r) &&
+                  r.left>=c.bounds.left+chat_rail(width) && r.right-r.left>=width/3 && r.top>=rect.bottom) {
+            if(pane) return blocked();
+            pane_rect=r; pane=std::move(e);
+        }
+    }
+    if(!edit) return blocked();
+    auto value=pattern<IUIAutomationValuePattern>(edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+    if(!value) return blocked();
+    auto same_edit=[&] {
+        RECT r{}; CONTROLTYPEID role=0;
+        return c.guard() && edit->get_CurrentBoundingRectangle(&r)==S_OK && EqualRect(&r,&rect) &&
+               edit->get_CurrentControlType(&role)==S_OK && role==UIA_EditControlTypeId &&
+               scoped_diagnostic_name_member(c,edit.get(),r) && explicit_bool(edit.get(),UIA_IsPasswordPropertyId)==0 &&
+               explicit_bool(edit.get(),UIA_IsOffscreenPropertyId)==0;
+    };
+    auto exact_value=[&](const wchar_t *expected) {
+        BSTR raw=nullptr;
+        if(!same_edit() || value->get_CurrentValue(&raw)!=S_OK || !raw) { SysFreeString(raw); return false; }
+        String actual(raw); auto independent=accessible_value(edit.get());
+        return same(actual.get(),expected) && (!independent || same(independent.get(),expected)) && same_edit();
+    };
+    if(!wcscmp(mode,L"favorite_search_read")) {
+        if(!exact_value(query)) return blocked();
+        puts("favorite_search_value_verified"); return 0;
+    }
+    if(!complete) {
+        BOOL ro=TRUE;
+        const wchar_t *previous=clear?query:L"",*next=clear?L"":query;
+        if(explicit_bool(edit.get(),UIA_IsEnabledPropertyId)!=1 || !writable_composer(edit.get()) ||
+           value->get_CurrentIsReadOnly(&ro)!=S_OK || ro || !exact_value(previous) || !typed_input_idle()) return blocked();
+        String requested(SysAllocString(next));
+        if(!requested) return blocked();
+        typed_control_reply("ready");
+        if(std::getchar()!='1' || value->get_CurrentIsReadOnly(&ro)!=S_OK || ro ||
+           explicit_bool(edit.get(),UIA_IsEnabledPropertyId)!=1 || !writable_composer(edit.get()) || !exact_value(previous) || !typed_input_idle() || !same_edit()) return blocked();
+        // Only one provider setter, and no fallback after any possible write.
+        if(value->SetValue(requested.get())!=S_OK) { puts("favorite_search_write_uncertain"); return 0; }
+        for(int i=0;i<4;++i) {
+            if(exact_value(next)) { puts("favorite_search_value_verified"); return 0; }
+            Sleep(50);
+        }
+        puts("favorite_search_write_uncertain"); return 0;
+    }
+    if(!pane || !exact_value(query)) return blocked();
+    auto scroll=pattern<IUIAutomationScrollPattern>(pane.get(),UIA_ScrollPatternId,IID_IUIAutomationScrollPattern);
+    auto fully_visible=[&] {
+        BOOL vertical=TRUE,horizontal=TRUE; double vsize=0,hsize=0,vpercent=0,hpercent=0;
+        RECT r{};
+        return scroll && c.guard() && pane->get_CurrentBoundingRectangle(&r)==S_OK && EqualRect(&r,&pane_rect) &&
+            scroll->get_CurrentVerticallyScrollable(&vertical)==S_OK && !vertical &&
+            scroll->get_CurrentHorizontallyScrollable(&horizontal)==S_OK && !horizontal &&
+            scroll->get_CurrentVerticalViewSize(&vsize)==S_OK && vsize==100.0 &&
+            scroll->get_CurrentHorizontalViewSize(&hsize)==S_OK && hsize==100.0 &&
+            scroll->get_CurrentVerticalScrollPercent(&vpercent)==S_OK && vpercent==-1.0 &&
+            scroll->get_CurrentHorizontalScrollPercent(&hpercent)==S_OK && hpercent==-1.0;
+    };
+    if(!fully_visible()) return blocked();
+    IUIAutomationTreeWalker *raw_walker=nullptr;
+    if(c.uia->get_RawViewWalker(&raw_walker)!=S_OK || !raw_walker) return blocked();
+    Ptr<IUIAutomationTreeWalker> walker(raw_walker);
+    auto ancestor_of=[&](IUIAutomationElement *ancestor,IUIAutomationElement *child) {
+        child->AddRef(); Ptr<IUIAutomationElement> current(child);
+        for(int i=0;i<32;++i) {
+            IUIAutomationElement *parent=nullptr;
+            if(walker->GetParentElement(current.get(),&parent)!=S_OK || !parent) return false;
+            current.reset(parent); BOOL same=FALSE;
+            if(c.uia->CompareElements(current.get(),ancestor,&same)!=S_OK) return false;
+            if(same) return true;
+        }
+        return false;
+    };
+    std::vector<std::pair<RECT,CONTROLTYPEID>> rows;
+    for(int i=0;i<count(tree.get());++i) {
+        auto e=at(tree.get(),i); CONTROLTYPEID role=0; RECT r{};
+        if(!e || e->get_CurrentControlType(&role)!=S_OK) return blocked();
+        if(role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) continue;
+        // Every match must be fully exposed, nonvirtual or hidden item veto.
+        if(e->get_CurrentBoundingRectangle(&r)!=S_OK || !ancestor_of(pane.get(),e.get()) ||
+           explicit_bool(e.get(),UIA_IsOffscreenPropertyId)!=0 || !scoped_diagnostic_name_member(c,e.get(),r) ||
+           r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom ||
+           rows.size()>=12) return blocked();
+        for(const auto &old:rows) if(r.top<old.first.bottom && old.first.top<r.bottom) return blocked();
+        rows.emplace_back(r,role);
+    }
+    if(rows.empty()) return blocked();
+    // The visual/provider tree alone does not prove there are no hidden
+    // duplicate results. Require an authoritative Grid row count, or the
+    // actual owned MSAA list child count AND each child's exact rectangle.
+    bool count_proved=false;
+    auto grid=pattern<IUIAutomationGridPattern>(pane.get(),UIA_GridPatternId,IID_IUIAutomationGridPattern);
+    int grid_rows=0,grid_cols=0;
+    if(grid) {
+        if(grid->get_CurrentRowCount(&grid_rows)!=S_OK || grid->get_CurrentColumnCount(&grid_cols)!=S_OK ||
+           grid_cols!=1 || grid_rows!=int(rows.size())) return blocked();
+        count_proved=true;
+    }
+    if(!count_proved) {
+        auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(pane.get(),UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+        IAccessible *raw=nullptr; int child_id=-1;
+        if(!legacy || legacy->GetIAccessible(&raw)!=S_OK || !raw) { if(raw) raw->Release(); return blocked(); }
+        Ptr<IAccessible> acc(raw); HWND owner=nullptr; LONG children=0;
+        if(legacy->get_CurrentChildId(&child_id)!=S_OK || child_id!=CHILDID_SELF ||
+           WindowFromAccessibleObject(acc.get(),&owner)!=S_OK || !room_owns_hwnd(c,owner) ||
+           acc->get_accChildCount(&children)!=S_OK || children!=LONG(rows.size())) return blocked();
+        std::vector<bool> matched(rows.size(),false);
+        for(LONG id=1;id<=children;++id) {
+            VARIANT child; VariantInit(&child); V_VT(&child)=VT_I4; V_I4(&child)=id;
+            LONG x=0,y=0,w=0,h=0;
+            if(acc->accLocation(&x,&y,&w,&h,child)!=S_OK) return blocked();
+            RECT r{x,y,x+w,y+h}; int index=-1;
+            for(size_t i=0;i<rows.size();++i) if(EqualRect(&r,&rows[i].first)) { if(index!=-1) return blocked(); index=int(i); }
+            if(index<0 || matched[size_t(index)]) return blocked();
+            matched[size_t(index)]=true;
+        }
+        count_proved=true;
+    }
+    if(!count_proved || !fully_visible() || !exact_value(query) || !c.guard()) return blocked();
+    std::sort(rows.begin(),rows.end(),[](const auto &a,const auto &b){return a.first.top<b.first.top;});
+    puts("favorite_search_complete_verified");
+    for(const auto &item:rows) { const auto &r=item.first; std::printf("%ld,%ld,%ld,%ld,%d\n",r.left,r.top,r.right-r.left,r.bottom-r.top,int(item.second)); }
+    return 0;
+}
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
+    if(favorite_search_mode(mode)) return favorite_search_operation(c,mode,name,expected_text);
     if(!wcscmp(mode,L"attach_room_photo")) return attach_photo(c,expected_text);
     if(!wcscmp(mode,L"diagnose_input_compare")) {
         search_clip_quiet=true;
@@ -8679,7 +8835,7 @@ int wmain(int argc,wchar_t **argv) {
     const bool clip_mode=clip_room || clip_main;
     const bool search_clipboard_mode=!wcscmp(mode,L"staged_search_clipboard");
     const bool direct_search_mode=!wcscmp(mode,L"direct_search_keys");
-    const bool replace_search_mode=direct_search_mode || !wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query") ||
+    const bool replace_search_mode=favorite_search_mode(mode) || direct_search_mode || !wcscmp(mode,L"replace_search_query") || !wcscmp(mode,L"staged_search_query") ||
                                    search_clipboard_mode || !wcscmp(mode,L"staged_search_motion") ||
                                    !wcscmp(mode,L"staged_search_focus_probe") ||
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
@@ -8745,7 +8901,7 @@ int wmain(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || search_shortcut || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
+       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || search_shortcut || favorite_search_mode(mode) || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard()) return 32;
     if(native_window) return native_window_action(c,mode);
