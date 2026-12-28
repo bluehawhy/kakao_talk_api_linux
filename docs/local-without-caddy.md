@@ -8,9 +8,11 @@
 
 같은 기기의 Linux 호스트에 Docker Compose v2, Python 3.12, 브라우저가 필요합니다. 다른 서버나 휴대전화에서 접속하는 방식이 아닙니다. Docker 접근 권한은 운영자 승인 범위에서만 사용합니다.
 
-저장소 루트에서, 새 로컬 전용 환경을 처음 준비할 때:
+GitHub에서 새로 클론하거나 이미 내려받은 호환 저장소의 루트로 이동한 다음, 새 로컬 전용 환경을 처음 준비합니다.
 
 ```bash
+git clone https://github.com/bluehawhy/kakao_talk_api_linux.git
+cd kakao_talk_api_linux
 python3 -m venv .venv-local
 source .venv-local/bin/activate
 python -m pip install -r requirements.txt
@@ -69,6 +71,6 @@ python3 -m http.server 8080 --bind 127.0.0.1 --directory dist
 
 기존 기본 Compose Gateway는 `127.0.0.1:8000`에 바인딩합니다. 정적 페이지 [http://127.0.0.1:8080/?api=http%3A%2F%2F127.0.0.1%3A8000](http://127.0.0.1:8080/?api=http%3A%2F%2F127.0.0.1%3A8000)는 API 주소 선택/화면 검수용입니다. 인자 없이 사용하면 운영 API가 기본값이며 이 구형 페이지의 등록 웹/개발자/화면 인증은 여전히 고정 운영 HTTPS에 제한됩니다. **로컬 등록 생략을 사용하는 경우 위 정적 서버와 기본 Compose 대신 1절의 단독 로컬 실행기만 실행하세요.**
 
-로컬 앱의 실제 일반 채팅/화면 검수는 사용자의 명시 동의 범위 안에서 진행합니다. 이번 코드 검수에는 로컬 Docker 실제 기동과 로그인, VNC 실환경 또는 실전송이 포함되지 않습니다.
+일반 등록 서버를 관리할 때는 [GitHub 클론 경로 또는 실제 Docker Compose 파일 경로의 두 방식](qt-desktop-device-registration.md)을 이용합니다. 이 로컬 전용 실행기 자체는 짧은 grant를 자동 준비하므로 수동 등록 코드 발급이 필요하지 않습니다. 로컬 앱의 실제 일반 채팅/화면 검수는 사용자의 명시 동의 범위 안에서 진행합니다. 이번 코드 검수에는 로컬 Docker 실제 기동과 로그인, VNC 실환경 또는 실전송이 포함되지 않습니다.
 
 [운영 방식](06-runtime.md) · [API 인증](02-api.md) · [Qt 빌드](qt-desktop-build.md) · [일반 검수](05-testing.md)

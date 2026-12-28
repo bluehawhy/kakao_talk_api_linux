@@ -1,6 +1,6 @@
 # 실행 기반과 운영
 
-> 기준: main `7a38dd9` (2026-12-29 KST). 서버 설치, 등록 기기 인증, UIA 기반 상태 확인과 가상 화면 제공은 구현 상태입니다. 운영 배포와 특정 기능의 실제 검수는 구분합니다.
+> 운영 조회 기준: main `7a38dd9` (2026-12-29 KST); 계정 상태 판정 소스는 후속 `bfd5c531` 포함. 서버 설치, 등록 기기 인증, UIA 기반 상태 확인과 가상 화면 제공은 구현 상태입니다. 운영 배포와 특정 기능의 실제 검수는 구분합니다.
 
 ## 1. 현재 실행 구조
 
@@ -64,14 +64,28 @@ docker compose exec -T kakao-desktop env -u TZ WINEDEBUG=-all timeout --foregrou
 
 ## 4. 등록 기기와 화면 연결
 
-일반 사용자는 웹의 등록 코드 발급 안내에서 `kakao-device-manager.sh`를 다운로드하거나 Compose 터미널에서 관리자가 기기 관리 메뉴를 엽니다. 스크립트는 다운로드만으로 실행되지 않습니다. 운영자는 파일 내용을 확인하고 인증된 서버 터미널에서만 직접 실행합니다.
+권한 있는 서버 관리자는 두 방법 중 실제 배포 방식에 맞게 기기 관리자 메뉴를 엽니다. 코드 발급은 승인된 서버 터미널에서만 진행합니다.
+
+**방법 A: GitHub 저장소의 스크립트**
 
 ```sh
-# 운영 서버의 다운로드한 스크립트
-bash kakao-device-manager.sh
-# 일반 Compose 프로젝트 폴더
-bash kakao-device-manager.sh --compose
+git clone https://github.com/bluehawhy/kakao_talk_api_linux.git
+cd kakao_talk_api_linux
+bash scripts/kakao-device-manager.sh
 ```
+
+이미 클론된 호환 소스가 있으면 해당 저장소 루트로 이동해 스크립트를 실행합니다.
+
+**방법 B: Docker Compose 직접 실행**
+
+```sh
+cd "<Compose 파일이 있는 디렉터리>"
+docker compose config --services
+docker compose ps
+docker compose exec kakao-desktop python -m app.handler.app_device_auth
+```
+
+기본 저장소의 서비스명은 `kakao-desktop`입니다. 플랫폼이 생성한 Compose라면 실제 Desktop Function의 프로젝트·Compose 파일·서비스명을 확인해 명시적으로 사용합니다. 기본 소스의 `bash scripts/kakao-device-manager.sh --compose`도 동일한 기능입니다. 별도 Caddy 없는 로컬 전용 실행기는 등록 코드를 수동 입력하지 않는 방식이므로 [로컬 전용 안내](local-without-caddy.md)를 사용합니다.
 
 운영 모드는 실행 중인 Desktop 컨테이너를 프로젝트 slug, Function 이름, Compose 서비스 라벨과 **전체 64자리 컨테이너 ID**로 검색합니다. 컨테이너가 정확히 하나이고 재검사한 상태·라벨이 일치할 때만 기존 `python -m app.handler.app_device_auth` 메뉴를 엽니다. 컨테이너 이름을 임의로 고정하지 않습니다. 메뉴는 등록 코드 발급, 활성 기기 목록, 명시적 재확인 후 등록 기기 삭제, 종료를 제공합니다. 코드(5분·일회용), 기기 토큰(최대 30일)과 세션 인증값은 다른 사람이나 로그·스크린샷에 공유하지 않습니다. 상세는 [등록 일반 앱](desktop-app.md)을 참고하세요.
 
