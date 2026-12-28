@@ -38,7 +38,7 @@ class WebChatSend:
         return state
 
     def status(self, request_id):
-        row = self.ledger.read(request_id)
+        row = self.ledger.read(request_id,existing_only=True)
         if row is None:
             raise NamedChatError("request_not_found",404)
         return self._visible(row[1])

@@ -26,6 +26,7 @@ class NativeDraft:
     viewer: bytes | None
     digest: bytes
     expires: float
+    require_parent_guard: bool=False
 
 
 def _viewer_digest(viewer):
@@ -86,6 +87,8 @@ class CurrentChat:
         # input or dispatch was attempted but there is no consumable proof.
         # Never treat that draft as a manually composed native draft.
         self._drafts = {}
+        self._recovery_rooms=set()
+        self._recovery_viewers={}
         self._last_open_kind = None
         self._last_verified_open_focus = None
 
@@ -192,6 +195,9 @@ class CurrentChat:
             focus=self.focus(authorize)
             if expected_focus is not None and focus!=expected_focus:
                 raise NamedChatError("strict_direct_room_changed")
+            bound=self._recovery_viewers.get(_viewer_digest(viewer))
+            if bound is not None and focus!=bound:
+                raise NamedChatError("pending_recovery_room_changed")
             untracked=object()
             prior=self._drafts.get(focus,untracked)
             self._drafts[focus]=None
@@ -211,7 +217,9 @@ class CurrentChat:
             except (NamedChatError,DesktopError,OSError,ValueError):
                 print("KAKAO_CURRENT_DRAFT value_unverified",flush=True)
                 raise
-            self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
+            self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180,
+                                            focus in self._recovery_rooms)
+            self._recovery_rooms.discard(focus)
             print("KAKAO_CURRENT_DRAFT exact_verified",flush=True)
             return {"state":"draft_verified"}
 
@@ -268,7 +276,9 @@ class CurrentChat:
                 h._guard_composer_geometry(focus,after,authorize)
             except (NamedChatError,DesktopError,OSError,ValueError):
                 raise NamedChatError("hybrid_draft_unverified") from None
-            self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
+            self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180,
+                                            focus in self._recovery_rooms)
+            self._recovery_rooms.discard(focus)
             return {"state":"draft_verified"}
 
     def _parent_duplicate(self,focus,data,text,authorize):
@@ -293,6 +303,180 @@ class CurrentChat:
         print("KAKAO_CURRENT_SEND parent_duplicate","same_visible" if equal else "different_visible",flush=True)
         return equal
 
+    def recover_pending(self,request_id,name,text,authorize,*,viewer,confirmed_before_dispatch):
+        """Fence an old, explicitly reviewed pre-dispatch ID; never send or type."""
+        chat_actions.validate_room_name(name)
+        chat_actions.validate_text(text)
+        if viewer is None or confirmed_before_dispatch is not True:
+            raise NamedChatError("pending_recovery_confirmation_required",422)
+        h=self.hybrid
+        ledger=self.service.ledger
+        with desktop_transaction(timeout=5):
+            authorize()
+            old=ledger.read(request_id,existing_only=True)
+            if old is not None and old[1] not in {"prepared","blocked"}:
+                raise NamedChatError("pending_send_outcome_unknown")
+            focus=self.focus(authorize)
+            if focus.title!=name:
+                raise NamedChatError("pending_recovery_room_changed")
+            proof=self._drafts.get(focus)
+            if focus in self._drafts and not isinstance(proof,NativeDraft):
+                raise NamedChatError("pending_recovery_draft_unresolved")
+            if isinstance(proof,NativeDraft) and (
+                    proof.viewer is None or not hmac.compare_digest(proof.viewer,_viewer_digest(viewer)) or
+                    not hmac.compare_digest(proof.digest,_digest(text))):
+                raise NamedChatError("pending_recovery_draft_changed")
+            # Observe a fresh exact native Edit in the already active room.
+            # No focus setting, click, input, OCR, resize or replay.
+            try:
+                data,row,_=h._snapshot_native_composer(focus,authorize,require="known",max_attempts=1)
+                empty,nonempty=bool(row[10]&512),bool(row[10]&1024)
+                if empty==nonempty:
+                    raise NamedChatError("pending_recovery_draft_unverified")
+                h._native_composer_focus(focus,data,row,authorize,native_timeout=3)
+                observed=read_focused_draft(focus,rect=composer_rect(data,row))
+                if empty and observed=="":
+                    final,edit,_=h._snapshot_native_composer(focus,authorize,require="empty",max_attempts=1)
+                    if not edit[10]&512 or edit[10]&(1024|16384):
+                        raise NamedChatError("pending_recovery_draft_unverified")
+                    draft_state="empty"
+                elif nonempty and observed==text:
+                    final,edit,_=h.verify_accessibility(focus,text,authorize=authorize,max_attempts=1)
+                    if not edit[10]&16384 or edit[10]&512:
+                        raise NamedChatError("pending_recovery_draft_unverified")
+                    draft_state="exact"
+                else:
+                    raise NamedChatError("pending_recovery_draft_changed")
+                if not h._same_native_composer(data,row,final,edit):
+                    raise NamedChatError("pending_recovery_draft_changed")
+                h._native_composer_focus(focus,final,edit,authorize,native_timeout=3)
+                h._guard_composer_geometry(focus,final,authorize)
+            except NamedChatError as exc:
+                if exc.code in {"pending_recovery_draft_changed","pending_recovery_draft_unverified"}:
+                    raise
+                raise NamedChatError("pending_recovery_draft_unverified") from None
+            except (DesktopError,OSError,ValueError):
+                raise NamedChatError("pending_recovery_draft_unverified") from None
+            # Do not infer a previous message from a missing ID. The operator
+            # has explicitly confirmed the previous pre-dispatch refusal.
+            # Fence that ID before exposing any new draft proof.
+            authorize()
+            ledger.block_unattempted(request_id)
+            h._guard_composer_geometry(focus,final,authorize)
+            if draft_state=="exact":
+                self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),
+                                                time.monotonic()+180,True)
+                self._recovery_rooms.discard(focus)
+            else:
+                # Require the subsequent explicit input workflow (and the
+                # same conservative duplicate guard) for this empty room.
+                self._recovery_rooms.add(focus)
+            self._recovery_viewers[_viewer_digest(viewer)]=focus
+            print("KAKAO_PENDING_RECOVERY fenced current_draft",draft_state,flush=True)
+            return {"state":"pending_recovered","draft_state":draft_state,"delivery_verified":False}
+
+    def _prepare_send(self,request_id,authorize,viewer,ticket_binding):
+        """All checks before the ledger dispatch reservation; never Invoke."""
+        h=self.hybrid
+        ledger=self.service.ledger
+        required_focus,required_digest,bound_fingerprint=(None,None,None) if ticket_binding is None else ticket_binding
+        focus=self.focus(authorize)
+        recovery_focus=self._recovery_viewers.get(_viewer_digest(viewer))
+        if recovery_focus is not None and focus!=recovery_focus:
+            _reject_send_draft("target_changed")
+        if required_focus is not None and focus!=required_focus:
+            raise NamedChatError("strict_direct_room_changed")
+        proof=self._drafts.get(focus)
+        if focus in self._recovery_rooms:
+            _reject_send_draft("attempt_unresolved")
+        if recovery_focus is not None and (not isinstance(proof,NativeDraft) or not proof.require_parent_guard):
+            _reject_send_draft("attempt_unresolved")
+        if ticket_binding is not None and (
+                required_focus is None or not isinstance(proof,NativeDraft) or
+                not hmac.compare_digest(proof.digest,required_digest) or not _is_direct_kind(focus)):
+            raise NamedChatError("strict_direct_draft_unverified")
+        if focus in self._drafts and not isinstance(proof,NativeDraft):
+            _reject_send_draft("attempt_unresolved")
+        if isinstance(proof,NativeDraft):
+            actual=_viewer_digest(viewer)
+            if time.monotonic()>=proof.expires:
+                _reject_send_draft("expired")
+            if (((actual is None)!=(proof.viewer is None)) or
+                    (actual is not None and not hmac.compare_digest(actual,proof.viewer))):
+                _reject_send_draft("viewer_changed")
+        try:
+            data,row,_=h._snapshot_native_composer(focus,authorize)
+        except NamedChatError as exc:
+            if exc.code=="hybrid_composer_unverified":
+                reason=getattr(exc,"reason",None)
+                _reject_send_draft(reason if reason in {"value_unavailable","edit_missing","edit_ambiguous"} else "snapshot")
+            # Keep specific target/ownership/geometry refusals intact.
+            print("KAKAO_CURRENT_SEND draft_blocked snapshot_guard",flush=True)
+            raise
+        except (DesktopError,OSError,ValueError):
+            _reject_send_draft("snapshot")
+        empty,nonempty=bool(row[10]&512),bool(row[10]&1024)
+        if empty and not nonempty:
+            _reject_send_draft("empty")
+        if empty or not nonempty:
+            _reject_send_draft("value_unavailable")
+        print("KAKAO_CURRENT_SEND draft_snapshot nonempty",flush=True)
+        try:
+            h._focus_native_composer(focus,data,row,authorize)
+        except (DesktopError,NamedChatError,OSError,ValueError):
+            _reject_send_draft("focus")
+        print("KAKAO_CURRENT_SEND draft_focus verified",flush=True)
+        # Read only the exact focused composer via native UIA/Win32.
+        # A fresh exact UIA/MSAA value still independently matches it.
+        try:
+            observed=read_focused_draft(focus,rect=composer_rect(data,row))
+        except (DesktopError,NamedChatError,OSError,ValueError):
+            _reject_send_draft("read")
+        if observed=="":
+            _reject_send_draft("empty")
+        try:
+            chat_actions.validate_text(observed)
+        except NamedChatError:
+            _reject_send_draft("invalid_text")
+        if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
+            _reject_send_draft("mismatch")
+        print("KAKAO_CURRENT_SEND draft_read verified",flush=True)
+        try:
+            verified,edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
+        except (DesktopError,NamedChatError,OSError,ValueError):
+            _reject_send_draft("exact")
+        if not h._same_native_composer(data, row, verified, edit):
+            _reject_send_draft("target_changed")
+        print("KAKAO_CURRENT_SEND draft_exact verified",flush=True)
+        # The new actual-keyboard recovery and the configured self-room
+        # staged workflow use the independently visible parent Name for
+        # duplicate checks. A missing/partial last outgoing is not proof
+        # of different content. Strict-direct retains its additional
+        # independent bottom-of-history and direct-room proof.
+        parent_guard=(ticket_binding is None and isinstance(proof,NativeDraft) and
+                      (proof.require_parent_guard or verified.get("exact_focused_composer") is True or
+                       focus.title==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")))
+        if parent_guard:
+            fingerprint=self.service._fingerprint("\0parent-row-current:"+focus.title,observed)
+            if self._parent_duplicate(focus,verified,observed,authorize):
+                ledger.begin(request_id,fingerprint)
+                ledger.change(request_id,"prepared","blocked")
+                self._recovery_viewers.pop(_viewer_digest(viewer),None)
+                return {"state":"already_present","delivery_verified":False}
+            # A recovered draft is new and independently verified; don't
+            # route around an unresolved identical message recorded under
+            # another content-bound web/strict-direct fingerprint.
+            fingerprints=[fingerprint]
+            if proof.require_parent_guard:
+                fingerprints.extend(self.service._fingerprint(scope+focus.title,observed)
+                                    for scope in ("","\0strict-direct:"))
+            if any(ledger.unresolved_fingerprint(value) for value in fingerprints):
+                raise NamedChatError("strict_direct_previous_send_unknown")
+        else:
+            fingerprint=bound_fingerprint or self.service._fingerprint(focus.title,"current-composer:"+request_id)
+        plan=self.send_button.plan(focus,verified,edit,authorize,uia_only=True)
+        return focus,proof,observed,verified,edit,plan,fingerprint
+
     def send(self, request_id, authorize, *, viewer=None, ticket_binding=None):
         """Dispatch an exact native composer once; no visual or OCR fallback."""
         h=self.hybrid
@@ -302,87 +486,21 @@ class CurrentChat:
             previous=ledger.read(request_id)
             if previous is not None:
                 return {"state":self.service._visible(previous[1]),"delivery_verified":False}
-            required_focus,required_digest,bound_fingerprint=(None,None,None) if ticket_binding is None else ticket_binding
-            focus=self.focus(authorize)
-            if required_focus is not None and focus!=required_focus:
-                raise NamedChatError("strict_direct_room_changed")
-            proof=self._drafts.get(focus)
-            if ticket_binding is not None and (
-                    required_focus is None or not isinstance(proof,NativeDraft) or
-                    not hmac.compare_digest(proof.digest,required_digest) or not _is_direct_kind(focus)):
-                raise NamedChatError("strict_direct_draft_unverified")
-            if focus in self._drafts and not isinstance(proof,NativeDraft):
-                _reject_send_draft("attempt_unresolved")
-            if isinstance(proof,NativeDraft):
-                actual=_viewer_digest(viewer)
-                if time.monotonic()>=proof.expires:
-                    _reject_send_draft("expired")
-                if (((actual is None)!=(proof.viewer is None)) or
-                        (actual is not None and not hmac.compare_digest(actual,proof.viewer))):
-                    _reject_send_draft("viewer_changed")
             try:
-                data,row,_=h._snapshot_native_composer(focus,authorize)
-            except NamedChatError as exc:
-                if exc.code=="hybrid_composer_unverified":
-                    reason=getattr(exc,"reason",None)
-                    _reject_send_draft(reason if reason in {"value_unavailable","edit_missing","edit_ambiguous"} else "snapshot")
-                # Keep specific target/ownership/geometry refusals intact.
-                print("KAKAO_CURRENT_SEND draft_blocked snapshot_guard",flush=True)
+                prepared=self._prepare_send(request_id,authorize,viewer,ticket_binding)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                # The native action is unreachable before this boundary.
+                # Preserve a durable terminal receipt even if the browser
+                # never receives the rejection. Do not touch attempted IDs.
+                try:
+                    ledger.block_unattempted(request_id)
+                    print("KAKAO_CURRENT_SEND pre_dispatch_blocked recorded",flush=True)
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    print("KAKAO_CURRENT_SEND pre_dispatch_receipt_unavailable",flush=True)
                 raise
-            except (DesktopError,OSError,ValueError):
-                _reject_send_draft("snapshot")
-            empty,nonempty=bool(row[10]&512),bool(row[10]&1024)
-            if empty and not nonempty:
-                _reject_send_draft("empty")
-            if empty or not nonempty:
-                _reject_send_draft("value_unavailable")
-            print("KAKAO_CURRENT_SEND draft_snapshot nonempty",flush=True)
-            try:
-                h._focus_native_composer(focus,data,row,authorize)
-            except (DesktopError,NamedChatError,OSError,ValueError):
-                _reject_send_draft("focus")
-            print("KAKAO_CURRENT_SEND draft_focus verified",flush=True)
-            # Read only the exact focused composer via native UIA/Win32.
-            # A fresh exact UIA/MSAA value still independently matches it.
-            try:
-                observed=read_focused_draft(focus,rect=composer_rect(data,row))
-            except (DesktopError,NamedChatError,OSError,ValueError):
-                _reject_send_draft("read")
-            if observed=="":
-                _reject_send_draft("empty")
-            try:
-                chat_actions.validate_text(observed)
-            except NamedChatError:
-                _reject_send_draft("invalid_text")
-            if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
-                _reject_send_draft("mismatch")
-            print("KAKAO_CURRENT_SEND draft_read verified",flush=True)
-            try:
-                verified,edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
-            except (DesktopError,NamedChatError,OSError,ValueError):
-                _reject_send_draft("exact")
-            if not h._same_native_composer(data, row, verified, edit):
-                _reject_send_draft("target_changed")
-            print("KAKAO_CURRENT_SEND draft_exact verified",flush=True)
-            # The new actual-keyboard recovery and the configured self-room
-            # staged workflow use the independently visible parent Name for
-            # duplicate checks. A missing/partial last outgoing is not proof
-            # of different content. Strict-direct retains its additional
-            # independent bottom-of-history and direct-room proof.
-            parent_guard=(ticket_binding is None and isinstance(proof,NativeDraft) and
-                          (verified.get("exact_focused_composer") is True or
-                           focus.title==os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")))
-            if parent_guard:
-                fingerprint=self.service._fingerprint("\0parent-row-current:"+focus.title,observed)
-                if self._parent_duplicate(focus,verified,observed,authorize):
-                    ledger.begin(request_id,fingerprint)
-                    ledger.change(request_id,"prepared","blocked")
-                    return {"state":"already_present","delivery_verified":False}
-                if ledger.unresolved_fingerprint(fingerprint):
-                    raise NamedChatError("strict_direct_previous_send_unknown")
-            else:
-                fingerprint=bound_fingerprint or self.service._fingerprint(focus.title,"current-composer:"+request_id)
-            plan=self.send_button.plan(focus,verified,edit,authorize,uia_only=True)
+            if isinstance(prepared,dict):
+                return prepared
+            focus,proof,observed,verified,edit,plan,fingerprint=prepared
             ledger.begin(request_id,fingerprint)
             ledger.change(request_id,"prepared","dispatching")
             self._drafts[focus]=None
@@ -409,4 +527,5 @@ class CurrentChat:
                 ledger.change(request_id,"dispatching","dispatch_unknown")
                 return {"state":"dispatch_unknown","delivery_verified":False}
             ledger.change(request_id,"dispatching","dispatched_unconfirmed")
+            self._recovery_viewers.pop(_viewer_digest(viewer),None)
             return {"state":"dispatched_unconfirmed","delivery_verified":False}

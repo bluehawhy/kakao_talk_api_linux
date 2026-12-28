@@ -2279,6 +2279,30 @@ class CurrentChatRequest(BaseModel):
     request_id: UUID4 | None = None
 
 
+class PendingRecoveryRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    request_id: UUID4
+    name: StrictStr=Field(min_length=1,max_length=120)
+    text: StrictStr=Field(min_length=1,max_length=512)
+    confirmed_before_dispatch: StrictBool
+
+
+@app.post("/v1/desktop/chat-send/recover-pending")
+def recover_pending_web_send(body: PendingRecoveryRequest,authorization: str | None=Header(default=None)):
+    """Explicit operator-confirmed old-ID fencing; no typing or transmission."""
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        result=_current_chat.recover_pending(str(body.request_id),body.name,body.text,auth,
+            viewer=authorization,confirmed_before_dispatch=body.confirmed_before_dispatch)
+    except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+        response=_named_chat_error(exc)
+        print("KAKAO_PENDING_RECOVERY blocked",json.loads(response.body)["detail"]["code"],flush=True)
+        return response
+    return JSONResponse(result,headers=NO_STORE)
+
+
 class StrictDirectRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
     stage: Literal["check","draft","send"]
@@ -2881,7 +2905,11 @@ def review_hybrid_named_chat(body: HybridReviewRequest, authorization: str | Non
 def status_web_named_chat(request_id: UUID4, authorization: str | None = Header(default=None)):
     authorize_viewer_session(authorization)
     try:
-        state = _web_chat_send.status(str(request_id))
+        # A prepared row must not be reported as terminal while a live
+        # sender still owns the desktop transaction and can reserve Invoke.
+        with desktop_transaction(timeout=3):
+            authorize_viewer_session(authorization)
+            state = _web_chat_send.status(str(request_id))
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
     return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)

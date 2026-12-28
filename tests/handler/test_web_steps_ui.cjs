@@ -14,17 +14,18 @@ class N{
   dispatchEvent(e){return this.fire(e.type,e);}
   reportValidity(){return true;}
 }
-function fixture(script,reply) {
+function fixture(script,reply,pending=null) {
   const nodes={},get=id=>nodes[id]??=new N(),requests=[];
+  const storage=new Map(pending?[["kakao-web-send-pending-v1",pending]]:[]);
   const world={window:new N(),Event:class{constructor(type){this.type=type;}},document:{getElementById:get},
-    sessionStorage:{getItem:()=>null,setItem(){},removeItem(){}},
+    sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
     crypto:{randomUUID:()=>"a7ce1884-351b-45ba-a884-d28668e7542f"},
     token:"fixture",api:async (path,options)=>{const body=options?.body?JSON.parse(options.body):null;requests.push({path,body});return reply(body);},
     kakaoLoginButton:get("kakao-login-button"),kakaoAccountInput:get("kakao-account"),
     kakaoPasswordInput:get("kakao-password"),kakaoLoginNotice:get("kakao-login-notice")};
   vm.runInNewContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);
   vm.runInNewContext(script,world);
-  return {get,requests,window:world.window};
+  return {get,requests,window:world.window,storage};
 }
 test("login fields use three disjoint actions and Enter does not submit",async()=>{
   // 목적/방법: 각 버튼의 정확한 요청 본문과 비밀번호 입력 후에도 명시적 클릭 없이는 미제출임을 확인한다.
@@ -108,6 +109,74 @@ test("native empty and value unavailable are shown separately; draft failure kee
   assert.equal(f.requests.length,before);
 });
 
+test("missing pending ID requires explicit recovery and no typing or send before verified response",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const prior="11111111-1111-4111-8111-111111111111",key="kakao-web-send-pending-v1";
+  for(const state of ["exact","empty"]){
+    const f=fixture(s.slice(a),packet=>{
+      if(packet===null)throw Object.assign(Error("missing"),{code:"request_not_found"});
+      if(packet.confirmed_before_dispatch)return {state:"pending_recovered",draft_state:state,delivery_verified:false};
+      if(packet.action==="draft")return {state:"draft_verified"};
+      if(packet.action==="send")return {state:"dispatched_unconfirmed"};
+      assert.fail("unexpected operation");
+    },prior);
+    const e=id=>f.get("web-chat-send-"+id);
+    assert.equal(e("button").disabled,true);
+    await e("status-button").fire("click");
+    assert.equal(e("recovery").hidden,false);
+    assert.equal(e("button").disabled,true);
+    assert.equal(f.storage.get(key),prior);
+    e("room").value="synthetic-room";e("text").value="synthetic new draft";
+    e("room").fire("input");e("text").fire("input");
+    await e("recovery-button").fire("click");
+    await e("draft").fire("click");
+    await e("button").fire("click");
+    assert.equal(f.requests.length,1);
+    e("recovery-agree").checked=true;e("recovery-agree").fire("change");
+    assert.equal(e("recovery-button").disabled,false);
+    await e("recovery-button").fire("click");
+    assert.deepEqual(f.requests[1],{path:"/v1/desktop/chat-send/recover-pending",body:{
+      request_id:prior,name:"synthetic-room",text:"synthetic new draft",confirmed_before_dispatch:true}});
+    assert.equal(f.storage.has(key),false);
+    assert.equal(e("recovery").hidden,true);
+    assert.match(e("status").textContent,/아직 보내지 않았어요/);
+    assert.equal(f.requests.length,2);
+    if(state==="empty"){
+      assert.equal(e("text").value,"synthetic new draft");
+      assert.equal(e("button").disabled,true);
+      await e("draft").fire("click");
+      assert.deepEqual(f.requests[2].body,{action:"draft",text:"synthetic new draft"});
+    }
+    assert.equal(e("text").value,"");
+    assert.equal(e("button").disabled,false);
+    await e("button").fire("click");
+    assert.equal(f.requests.at(-1).body.action,"send");
+    assert.notEqual(f.requests.at(-1).body.request_id,prior);
+  }
+});
+
+test("unknown attempt or recovery failure never clears the pending ID",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const prior="11111111-1111-4111-8111-111111111111",key="kakao-web-send-pending-v1";
+  for(const missing of [false,true]){
+    const f=fixture(s.slice(a),packet=>{
+      if(packet===null&&!missing)return {state:"dispatch_unknown",delivery_verified:false};
+      if(packet===null)throw Object.assign(Error("missing"),{code:"request_not_found"});
+      throw Object.assign(Error("attempted"),{code:"pending_send_outcome_unknown"});
+    },prior);
+    const e=id=>f.get("web-chat-send-"+id);
+    await e("status-button").fire("click");
+    assert.equal(e("recovery").hidden,!missing);
+    e("room").value="synthetic-room";e("text").value="synthetic";
+    e("recovery-agree").checked=true;
+    await e("recovery-button").fire("click");
+    assert.equal(f.requests.length,missing?2:1);
+    assert.equal(f.storage.get(key),prior);
+    assert.equal(e("button").disabled,true);
+  }
+});
 test("an opened but unpainted room is not reported as a successful render",async()=>{
   const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
   const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');

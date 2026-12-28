@@ -40,22 +40,31 @@ class Ledger:
     def __init__(self, path: Path):
         self.path = path
 
-    def _connect(self):
+    def _connect(self, *, existing_only=False):
         if not self.path.parent.is_dir():
             raise NamedChatError("request_store_unavailable", 503)
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            flags=os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            if not existing_only:
+                flags|=os.O_CREAT
+            fd = os.open(self.path, flags, 0o600)
             try:
                 s = os.fstat(fd)
                 if not stat.S_ISREG(s.st_mode) or s.st_uid != os.geteuid() or stat.S_IMODE(s.st_mode) != 0o600:
                     raise NamedChatError("request_store_unavailable", 503)
             finally:
                 os.close(fd)
-            c = sqlite3.connect(self.path, timeout=2, isolation_level=None)
+            c = sqlite3.connect(self.path.absolute().as_uri()+"?mode=rw" if existing_only else self.path,
+                                uri=existing_only,timeout=2,isolation_level=None)
             try:
                 c.execute("PRAGMA synchronous=FULL")
-                c.execute("CREATE TABLE IF NOT EXISTS requests ("
-                          "id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL)")
+                if existing_only:
+                    # Absence in a freshly created ledger is not evidence
+                    # about an earlier request. Do not create a store here.
+                    c.execute("SELECT id,fingerprint,state FROM requests LIMIT 0")
+                else:
+                    c.execute("CREATE TABLE IF NOT EXISTS requests ("
+                              "id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, state TEXT NOT NULL)")
             except sqlite3.Error:
                 c.close()
                 raise
@@ -63,12 +72,37 @@ class Ledger:
         except (OSError, sqlite3.Error):
             raise NamedChatError("request_store_unavailable", 503) from None
 
-    def read(self, request_id: str):
+    def read(self, request_id: str, *, existing_only=False):
         try:
-            with closing(self._connect()) as c:
+            with closing(self._connect(existing_only=existing_only)) as c:
                 return c.execute("SELECT fingerprint, state FROM requests WHERE id = ?", (request_id,)).fetchone()
         except sqlite3.Error:
             raise NamedChatError("request_store_unavailable", 503) from None
+
+    def block_unattempted(self, request_id: str):
+        """Permanently fence an ID without deleting or changing attempted sends.
+
+        The caller must hold the desktop transaction. Missing IDs may only
+        be fenced after a known pre-dispatch refusal or explicit operator
+        confirmation and independent current-draft verification.
+        """
+        try:
+            with closing(self._connect(existing_only=True)) as c:
+                c.execute("BEGIN IMMEDIATE")
+                row=c.execute("SELECT state FROM requests WHERE id=?",(request_id,)).fetchone()
+                if row is None:
+                    # Fixed sentinel, not an invented fingerprint of the
+                    # previous (unknown) room or message.
+                    c.execute("INSERT INTO requests VALUES (?, ?, 'blocked')",
+                              (request_id,"pre_dispatch_fenced"))
+                elif row[0]=="prepared":
+                    c.execute("UPDATE requests SET state='blocked' WHERE id=? AND state='prepared'",(request_id,))
+                elif row[0]!="blocked":
+                    c.rollback()
+                    raise NamedChatError("pending_send_outcome_unknown")
+                c.commit()
+        except sqlite3.Error:
+            raise NamedChatError("request_store_unavailable",503) from None
 
     def unresolved_fingerprint(self, fingerprint: str):
         """Keep a strict repeat blocked across process restarts, without plaintext."""
