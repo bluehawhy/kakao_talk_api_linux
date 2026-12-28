@@ -18,7 +18,7 @@ function fixture(registered=false,reply={}){
     "/enroll":()=>({registered:true,expires_at:expiry()}),
     "/session":()=>({session_token:session,expires_at:expiry()}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
-    "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"device",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
+    "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
     ["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",messages:[{status:"read",direction:"incoming",text:"<test>",timestamp:"오후 1:00"}]}),
     "/action":body=>body.action==="draft"?{state:"draft_verified"}:{state:"dispatched_unconfirmed"},
     ["/send/"+req]:()=>({state:"outgoing_bubble_verified"}),...reply};
@@ -72,7 +72,7 @@ test("device favorite stale rows explicitly rebind and remove by durable ID only
   const f=fixture(true,{"/rooms":body=>{
     if(body?.action==="rebind"){assert.deepEqual(body,{action:"rebind",id:fresh,favorite_id:favorite});rebound=true;return {state:"rebound"};}
     if(body?.action==="unfavorite"){assert.equal(body.id,favorite);removed=true;return {state:"unfavorited"};}
-    return {state:"recent",favorite_scope:"device",rooms:[{id:fresh,name:"테스트",label:"테스트 · 최신 미리보기",can_open:true,favorite:rebound,favorite_id:rebound?favorite:undefined},{id:other,name:"다른 방",can_open:true}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:rebound,favorite:true}]};}});
+    return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:fresh,name:"테스트",label:"테스트 · 최신 미리보기",can_open:true,favorite:rebound,favorite_id:rebound?favorite:undefined},{id:other,name:"다른 방",can_open:true}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:rebound,favorite:true}]};}});
   await flush();await f.el("connect").fire("click");
   assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
   let li=f.el("favorites").children[0];
@@ -88,7 +88,7 @@ test("ambiguous same-name recent rows never offer stale favorite rebind and stal
   const favorite="F".repeat(32),other="G".repeat(32);let removed=false;
   const f=fixture(true,{"/rooms":body=>{
     if(body?.action==="unfavorite"){assert.equal(body.id,favorite);removed=true;return {state:"unfavorited"};}
-    return {state:"recent",favorite_scope:"device",rooms:[{id:row,name:"테스트",can_open:true},{id:other,name:"테스트",can_open:false}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:false,favorite:true}]};
+    return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트",can_open:true},{id:other,name:"테스트",can_open:false}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:false,favorite:true}]};
   }});
   await flush();await f.el("connect").fire("click");
   const li=f.el("favorites").children[0];assert.match(li.children[2].textContent,/유일하게 확인된 방이 없습니다/);
@@ -185,4 +185,60 @@ test("status uncertainty preserves a typed unsent draft; fresh login still requi
   await f.el("status-refresh").fire("click");
   assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("stage").disabled,true);
   await f.el("room-refresh").fire("click");assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("stage").disabled,false);
+});
+test("unverified recent reason is precise; only proven nonempty asks to clear search and never retries",async()=>{
+  const cases=[
+    ["app_chat_list_required",/일반 채팅 목록/],
+    ["app_search_edit_missing",/검색 입력칸을 찾지 못했어요/],
+    ["app_search_edit_ambiguous",/하나로 특정하지 못했어요/],
+    ["app_search_value_unverified",/검색어가 있는지 또는 비어 있는지 확인하지 못했습니다/],
+    ["app_clear_chat_search",/검색어가 입력된 상태를 확인했어요.*검색어를 지운 뒤/],
+    ["app_recent_rows_unverified",/목록의 항목을 확인하지 못했어요/],
+    ["app_recent_geometry_unverified",/항목 위치를 확인하지 못했어요/],
+    ["app_recent_name_unverified",/방 이름을 확인하지 못했어요/],
+    ["app_room_list_changed",/확인 도중 채팅 목록이 바뀌었어요/],
+    ["navigation_uia_unavailable",/화면의 상태 또는 이동 결과를 확인하지 못했어요/],
+    ["private provider detail",/최근 채팅 목록을 확인하지 못했어요/]
+  ];
+  for(const [list_reason,expected] of cases){
+    const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",list_reason,rooms:[],favorites:[]})});
+    await flush();await f.el("connect").fire("click");
+    const text=f.el("rooms-status").textContent;
+    assert.match(text,expected,list_reason);
+    if(list_reason!=="app_clear_chat_search")assert.doesNotMatch(text,/검색어를 지운/);
+    assert.doesNotMatch(text,/private provider detail/);
+    assert.equal(f.el("recent").dataset.listState,"unverified");
+    assert.equal(f.calls.filter(c=>c.path==="/rooms").length,1);
+    assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session"]);
+  }
+});
+test("unverified recent cannot open returned stale rows; durable favorite metadata remains without rebind",async()=>{
+  const favorite="F".repeat(32);
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",list_reason:"app_search_value_unverified",rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:favorite,name:"즐겨찾기",can_open:true,favorite:true}]})});
+  await flush();await f.el("connect").fire("click");
+  assert.equal(f.el("recent").children.length,0);
+  const li=f.el("favorites").children[0];
+  assert.match(li.children[0].textContent,/재확인 필요/);assert.equal(li.children[0].disabled,true);
+  assert.equal(li.children.some(c=>c.textContent==="재연결"),false);
+  await li.children[0].fire("click");assert.equal(f.calls.filter(c=>c.body?.action==="open"||c.body?.action==="rebind").length,0);
+});
+test("verified recent still caps at five and clears previous unverified explanation",async()=>{
+  let verified=false;
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:verified?"read":"unverified",list_reason:"app_recent_unverified",rooms:verified?Array.from({length:7},(_,i)=>({id:String(i).repeat(32),name:"채팅 "+i,can_open:true,favorite:false})):[],favorites:[]})});
+  await flush();await f.el("connect").fire("click");assert.notEqual(f.el("rooms-status").textContent,"");
+  verified=true;await f.el("rooms-refresh").fire("click");
+  assert.equal(f.el("recent").children.length,5);assert.equal(f.el("recent").dataset.listState,"verified");assert.equal(f.el("rooms-status").textContent,"");
+});
+
+test("missing or unexpected list_state never exposes native room actions, even with purported rows",async()=>{
+  for(const value of [undefined,null,"unknown","verified","READ"]){
+    const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:value,rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:"F".repeat(32),name:"보존된 즐겨찾기",can_open:true,favorite:true}]})});
+    await flush();await f.el("connect").fire("click");
+    assert.equal(f.el("recent").dataset.listState,"unverified");
+    assert.equal(f.el("recent").children.length,0);
+    const stale=f.el("favorites").children[0].children[0];
+    assert.equal(stale.disabled,true);await stale.fire("click");
+    assert.equal(f.calls.filter(c=>c.body?.action==="open").length,0);
+    assert.match(f.el("rooms-status").textContent,/최근 채팅 목록을 확인하지 못했어요/);
+  }
 });

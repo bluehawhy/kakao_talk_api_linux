@@ -46,8 +46,27 @@ class AppRoomsTests(unittest.TestCase):
             project(observed)
         observed=frame()
         observed["names"].pop()
-        with self.assertRaisesRegex(NamedChatError,"app_recent_unverified"):
+        with self.assertRaisesRegex(NamedChatError,"app_recent_name_unverified"):
             project(observed)
+
+    def test_distinct_search_and_row_failures(self):
+        def checked(observed,reason):
+            with self.assertRaisesRegex(NamedChatError,reason):
+                project(observed)
+        observed=frame()
+        observed["rows"][0][10]=0  # previous real native Name mode
+        checked(observed,"app_search_value_unverified")
+        observed=frame()
+        observed["rows"].pop(0)
+        checked(observed,"app_search_edit_missing")
+        observed=frame()
+        observed["rows"].append([100,70,70,300,25,50004,0,1,0,0,0])
+        checked(observed,"app_search_edit_ambiguous")
+        observed=frame(())
+        checked(observed,"app_recent_rows_unverified")
+        observed=frame()
+        observed["rows"][2][2]=115
+        checked(observed,"app_recent_geometry_unverified")
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_recent_limit_session_favorites_and_stale(self,transaction):
@@ -260,6 +279,7 @@ class AppRoomsTests(unittest.TestCase):
         auth=Mock()
         result=service.list("owner",auth,principal="device")
         self.assertEqual(result["list_state"],"unverified")
+        self.assertEqual(result["list_reason"],"app_recent_unverified")
         self.assertEqual(result["rooms"],[])
         self.assertEqual(result["favorites"][0]["id"],fid)
         self.assertFalse(result["favorites"][0]["can_open"])

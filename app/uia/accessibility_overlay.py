@@ -498,6 +498,26 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
         scope=data["name_scope"]
         if scope not in ("signed_in_main","main_unverified"):
             raise ValueError("invalid UIA Name scope")
+        state_rows=[r for r in rows if r[10]&1536]
+        if state_rows:
+            # The internal signed-in Chats Name panel is the ONLY Name
+            # mode that may carry one boolean search Edit state. No raw
+            # search text, widened reading scope or action ticket.
+            width,height=bounds[2:]
+            rail=min(width/7,68)
+            search_top=max(108,min(156,height*.18))
+            structural=[r for r in rows if r[5]==50004 and r[7] and
+                        r[1]>=rail and 58<=r[2]<=search_top and 12<=r[4]<=48 and
+                        r[3]>=min(width/8,120)]
+            panel=data.get("panel",{})
+            nodes=panel.get("nodes",[])
+            if (not include_panel or scope!="signed_in_main" or "context_binding" not in data or
+                    len(state_rows)!=1 or len(structural)!=1 or state_rows[0]!=structural[0] or
+                    sum(k==2 for _,k in nodes)!=1 or any(k==1 for _,k in nodes) or
+                    not any(k==3 for _,k in nodes) or
+                    state_rows[0][10]&1 and state_rows[0][10]&6!=6 or
+                    state_rows[0][10]&16384):
+                raise ValueError("invalid scoped search state")
         eligible=set()
         list_rows=set()
         width=bounds[2]

@@ -167,6 +167,34 @@ class NativeAppHttpTests(TestCase):
         headers["Authorization"]="Bearer "+session.json()["session_token"]
         return headers
 
+    def test_recent_room_http_reports_exact_search_state_without_guessed_rooms(self):
+        from types import SimpleNamespace
+        from app.handler.app_rooms import AppRooms
+        from tests.handler.test_app_rooms import frame
+        headers=self.native()
+        principal=self.registry.authorize(headers["X-Kakao-Device-Authorization"])
+        durable=self.registry.add_favorite(principal,"Alpha")
+        service=AppRooms(self.current,registry=self.registry)
+        observed=frame()
+        observed["rows"][0][10]=0
+        active=SimpleNamespace(shell="shell",identity=("hwnd","pid"),geometry=(0,0,400,640),
+                               snapshot_names=lambda *args:observed)
+        service._main=Mock(return_value=active)
+        with patch.object(main,"_app_rooms",service),patch("app.handler.app_rooms.desktop_transaction",return_value=nullcontext()):
+            rejected=self.client.get(P+"/rooms",headers=headers)
+            self.assertEqual(rejected.status_code,200,rejected.text)
+            data=rejected.json()
+            self.assertEqual(data["list_reason"],"app_search_value_unverified")
+            self.assertEqual(data["rooms"],[])
+            self.assertEqual(data["favorites"][0]["id"],durable["id"])
+            self.assertFalse(data["favorites"][0]["can_open"])
+            observed["rows"][0][10]=512
+            result=self.client.get(P+"/rooms",headers=headers)
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()["list_state"],"read")
+            self.assertEqual(len(result.json()["rooms"]),2)
+            self.assertFalse(result.json()["favorites"][0]["can_open"])
+
     def test_route_protection_and_generic_auth_separation(self):
         self.assertEqual(upstream_for("v1/desktop-app/rooms"),DESKTOP_URL)
         self.assertEqual(self.client.get(P+"/rooms").status_code,401)

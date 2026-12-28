@@ -25,34 +25,70 @@ class Entry:
     label: str
 
 
+_SAFE_LIST_REASONS=frozenset({
+    "app_chat_list_required","app_search_edit_missing","app_search_edit_ambiguous",
+    "app_search_value_unverified","app_clear_chat_search","app_recent_rows_unverified",
+    "app_recent_geometry_unverified","app_recent_name_unverified","app_room_list_changed",
+    "app_recent_unverified","app_room_ticket_expired","room_ambiguous",
+    "app_favorite_rebind_unverified","app_room_open_unconfirmed","invalid_app_room_request",
+    "self_chat_window_unverified","navigation_uia_unavailable","navigation_window_changed",
+    "navigation_native_frame_invalid","navigation_native_probe_failed",
+    "navigation_target_unverified","navigation_target_ambiguous","navigation_pointer_unverified",
+    "tab_native_context_unverified","tab_native_state_conflict","tab_native_state_changed",
+    "tab_native_transition_unconfirmed","chat_view_unverified","search_client_changed",
+    "render_resize_unconfirmed","render_restore_unconfirmed",
+})
+
+
+def _safe_list_reason(exc):
+    code=getattr(exc,"code",str(exc))
+    return code if isinstance(code,str) and code in _SAFE_LIST_REASONS else "app_recent_unverified"
+
+
 def project(frame):
     """Exact-root UIA Name and row geometry only; never skip an unread row."""
+    row_count=0
+    def fail(code):
+        print("KAKAO_APP_ROOMS projection blocked",code,"candidate_rows",row_count,flush=True)
+        reject(code)
     if frame.get("_native_view") != "chats":
-        reject("app_chat_list_required")
-    edit = ActiveMain._structural_search_edit(frame)
-    if edit is None or not edit[10] & 512 or edit[10] & 1024:
-        reject("app_clear_chat_search")
+        fail("app_chat_list_required")
+    try:
+        edit = ActiveMain._structural_search_edit(frame)
+    except DesktopError as exc:
+        if str(exc)=="search_field_ambiguous":
+            fail("app_search_edit_ambiguous")
+        raise
+    if edit is None:
+        fail("app_search_edit_missing")
+    state=edit[10]&1536
+    if state==1024:
+        fail("app_clear_chat_search")
+    if state!=512:
+        fail("app_search_value_unverified")
     rows = sorted(candidate_result_rows(frame), key=lambda r: (r[2], r[1]))
+    row_count=len(rows)
     if not rows or len(rows) > 12:
-        reject("app_recent_unverified")
+        fail("app_recent_rows_unverified")
     names = {v["id"]: v for v in frame.get("names", [])}
     if len(names) != len(frame.get("names", [])):
-        reject("app_recent_unverified")
+        fail("app_recent_name_unverified")
     entries = []
     previous_bottom = -1
     for row in rows:
         if row[2] < previous_bottom:
-            reject("app_recent_unverified")
+            fail("app_recent_geometry_unverified")
         previous_bottom = row[2]+row[4]
         evidence=names.get(row[0], {})
         label=evidence.get("name")
         if (evidence.get("status")!="read" or evidence.get("source") not in _NAME_SOURCES
                 or not _bounded_name(label)):
-            reject("app_recent_unverified")
+            fail("app_recent_name_unverified")
         name=label.partition(", ")[0]
         if not _title_text(name) or name.strip()!=name or len(name)>120:
-            reject("app_recent_unverified")
+            fail("app_recent_name_unverified")
         entries.append(Entry(tuple(row[1:6]), name, label))
+    print("KAKAO_APP_ROOMS projection verified candidate_rows",row_count,flush=True)
     return tuple(entries)
 
 
@@ -122,13 +158,19 @@ class AppRooms:
             session=self._session(owner)
             session.active=None
             session.ready=False
+            stage="main"
             try:
                 active=self._main(authorize,activate=True)
+                stage="first"
                 _,snapshot=self._snapshot(active)
+                stage="second"
                 _,second=self._snapshot(active)
+                stage="compare"
                 if snapshot!=second:
                     reject("app_room_list_changed")
-            except (NamedChatError,DesktopError,OSError,ValueError):
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                reason=_safe_list_reason(exc)
+                print("KAKAO_APP_ROOMS list blocked",stage,reason,flush=True)
                 # A registered device's saved preferences remain available
                 # for deletion when native list evidence is unavailable.
                 # No old ticket, inferred name, or guessed room is actionable.
@@ -139,7 +181,8 @@ class AppRooms:
                 session.kinds={}
                 stale=[{"id":r["id"],"favorite_id":r["id"],"name":r["name"],
                         "label":r["name"],"kind":r["kind"],"favorite":True,"can_open":False} for r in records]
-                return {"state":"recent","list_state":"unverified","rooms":[],"favorites":stale,"favorite_scope":"device"}
+                return {"state":"recent","list_state":"unverified","list_reason":reason,
+                        "rooms":[],"favorites":stale,"favorite_scope":"device"}
             if session.snapshot!=snapshot:
                 # Explicit refresh may preserve an unchanged *exact* row
                 # while unrelated previews redraw. Same root/process/geometry
@@ -186,9 +229,20 @@ class AppRooms:
                                   "label":record["name"],"kind":record["kind"],
                                   "favorite":True,"can_open":valid})
             authorize()
+            print("KAKAO_APP_ROOMS list verified visible_rows",len(entries),"recent_rows",len(recent),flush=True)
             return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"device"}
 
     def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
+        kind=action if action in {"open","favorite","unfavorite","rebind"} else "unknown"
+        try:
+            result=self._action(owner,action,ticket,authorize,principal=principal,favorite_id=favorite_id)
+            print("KAKAO_APP_ROOMS action verified",kind,flush=True)
+            return result
+        except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+            print("KAKAO_APP_ROOMS action blocked",kind,_safe_list_reason(exc),flush=True)
+            raise
+
+    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
         with desktop_transaction(timeout=5):
             authorize()
             session=self._session(owner)

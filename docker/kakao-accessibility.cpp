@@ -2976,6 +2976,79 @@ struct RoomBubbleDiagnostics {
 };
 
 
+
+// Internal signed-in Chats Name panel only. Report search empty/nonempty
+// bits, not raw Value, Text, equality, or an input/action capability.
+struct NamedPanelSearchState {
+    int index=-1;
+    RECT rect{};
+    int flags=0;
+};
+
+static bool named_panel_search_geometry(const Client &c,const RECT &r) {
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    const LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
+    const double rail=std::min(width/7.0,68.0);
+    const double search_top=std::max(108.0,std::min(156.0,height*.18));
+    return x>=rail && y>=58 && y<=search_top && h>=12 && h<=48 &&
+           w>=std::min(width/8.0,120.0) && x+w<=width && y+h<=height;
+}
+
+static bool named_panel_search_safe(const Client &c,IUIAutomationElement *e,const RECT &r) {
+    RECT current{}; CONTROLTYPEID role=0;
+    if(!scoped_diagnostic_name_member(c,e,r) || !named_panel_search_geometry(c,r) ||
+       FAILED(e->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId ||
+       FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&r) ||
+       explicit_bool(e,UIA_IsPasswordPropertyId)!=0 ||
+       explicit_bool(e,UIA_ValueIsReadOnlyPropertyId)==1 || positive_secure_edit(c,e,r)) return false;
+    BOOL password=FALSE,off=FALSE,enabled=FALSE;
+    const int explicit_enabled=explicit_bool(e,UIA_IsEnabledPropertyId);
+    const HRESULT enabled_status=e->get_CurrentIsEnabled(&enabled);
+    if((e->get_CurrentIsPassword(&password)==S_OK && password) ||
+       (e->get_CurrentIsOffscreen(&off)==S_OK && off) || explicit_enabled==0 ||
+       (enabled_status==S_OK && !enabled) ||
+       (explicit_enabled!=1 && !(enabled_status==S_OK && enabled))) return false;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && legacy->get_CurrentState(&state)==S_OK &&
+       (state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|
+               STATE_SYSTEM_UNAVAILABLE|STATE_SYSTEM_READONLY))) return false;
+    return c.guard();
+}
+
+static NamedPanelSearchState named_panel_search_state(const Client &c,IUIAutomationElementArray *controls,
+                                                       const MainNameScope &scope) {
+    NamedPanelSearchState result;
+    if(!scope.verified() || scope.kind!=2 || !c.expected_xid || !c.guard()) return result;
+    Ptr<IUIAutomationElement> chosen;
+    for(int i=0;i<count(controls);++i) {
+        auto item=at(controls,i); RECT r{}; CONTROLTYPEID role=0;
+        if(!item || FAILED(item->get_CurrentControlType(&role)) ||
+           role!=UIA_EditControlTypeId || FAILED(item->get_CurrentBoundingRectangle(&r)) ||
+           !named_panel_search_geometry(c,r)) continue;
+        // Count all structural candidates before attempting a Value read;
+        // an unproven or protected second candidate cannot be ignored.
+        if(chosen) return {};
+        chosen=std::move(item); result.index=i; result.rect=r;
+    }
+    if(!chosen || !named_panel_search_safe(c,chosen.get(),result.rect)) return result;
+    auto value=accessible_value(chosen.get());
+    if(!value) value=msaa_read_at(c,result.rect,false);
+    auto document=edit_document(chosen.get());
+    // Only an explicit BSTR proves empty/nonempty. A contradictory
+    // independent Text provider cannot certify an empty filter.
+    if(value && document && ((SysStringLen(value.get())==0)!=(SysStringLen(document.get())==0))) {
+        result.flags=0;
+    } else if(value || document) {
+        const auto length=SysStringLen(value?value.get():document.get());
+        result.flags=length?1024:512;
+    }
+    for(auto *text:{&value,&document}) if(*text)
+        SecureZeroMemory(text->get(),SysStringLen(text->get())*sizeof(wchar_t));
+    if(!named_panel_search_safe(c,chosen.get(),result.rect)) result.flags=0;
+    return result;
+}
+
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
                    bool include_names=false,bool include_bubbles=false,bool panel=false,bool panel_only=false,
@@ -3004,6 +3077,10 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     const MainNameScope semantic_scope=include_names && !room?
         semantic_main_name_scope(c,controls.get()):MainNameScope{};
     const bool signed_in=semantic_scope.verified() || action_signed_in;
+    const bool named_chat_panel=include_names && panel && !panel_only && !room &&
+        semantic_scope.verified() && semantic_scope.kind==2;
+    const auto before_search=named_chat_panel?
+        named_panel_search_state(c,controls.get(),semantic_scope):NamedPanelSearchState{};
     int scoped_rows=0,blocked_rows=0,readable_rows=0;
     std::vector<DiagnosticName> names;
     RoomBubbleDiagnostics bubbles;
@@ -3107,7 +3184,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         // Inspect labels/actions only on small public navigation candidates.
         bool top_edit=type==UIA_EditControlTypeId &&
             ((!room && y>=25 && y<=108 && h<=100) ||
-             (room && y>=height*65/100 && w>=width/3));
+             (room && y>=height*65/100 && w>=width/3) ||
+             (named_chat_panel && named_panel_search_geometry(c,r)));
         bool self_candidate=false, self_badge=false, structural_self=false, full_name=false;
         int direct_shape=0, legacy_shape=0, exact_children=-1;
         bool direct_badge=false, legacy_badge=false, title_child_exact=false;
@@ -3404,6 +3482,21 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         if(!owned_uia && native_composer_row(c,expected_text,n+1,rows[emitted])) {
             ++emitted;
             ++n;
+        }
+    }
+    if(named_chat_panel && before_search.index>=0 && before_search.flags) {
+        // Re-prove the same unique search Edit before publishing flags.
+        // The initial and terminal samples bracket every row Name read.
+        auto after_scope=semantic_main_name_scope(c,controls.get());
+        const auto after=named_panel_search_state(c,controls.get(),after_scope);
+        if(same_semantic_main_scope(semantic_scope,after_scope) &&
+           before_search.index==after.index && EqualRect(&before_search.rect,&after.rect) &&
+           before_search.flags==after.flags) {
+            for(int i=0;i<emitted;++i)
+                if(rows[i][0]==before_search.index+1 && rows[i][5]==50004 && rows[i][7]) {
+                    rows[i][10]|=before_search.flags;
+                    break;
+                }
         }
     }
     if(include_names && !room) {

@@ -259,6 +259,12 @@
     #general-app .app-rooms li button[aria-label="즐겨찾기 해제"] { color:#996900;border-color:#e2d39a;background:#fff5d4; }
     #general-app .app-rooms li small,#general-app .app-sidebar > small { color:#52677f;font-size:12px;line-height:1.55; }
     #general-app .app-rooms:empty::after { content:"표시할 항목이 없습니다";color:#667b90;font-size:12px;padding:10px 2px; }
+    #general-app #app-recent[data-list-state="unverified"]:empty::after { content:"확인된 최근 채팅만 표시합니다."; }
+    #general-app #app-recent[data-list-state="loading"]:empty::after { content:"목록 확인 중…"; }
+    #general-app #app-rooms-status { color:#4d627a;font-size:12px;line-height:1.6;margin:10px 0 0;overflow-wrap:anywhere; }
+    #general-app #app-rooms-status:not(:empty) { background:#e7f0fa;border:1px solid #d2e1ef;border-radius:10px;padding:9px 10px; }
+    #general-app #app-rooms-status:empty { display:none; }
+
     #general-app .app-conversation { display:flex;flex-direction:column; }
     #general-app #app-messages { min-height:320px;max-height:58vh;overflow:auto;display:flex;flex-direction:column;
       gap:13px;margin-top:16px;padding:18px;background:linear-gradient(140deg,#e2eaf5,#edf3fb 65%,#e4ecf3);
@@ -403,6 +409,7 @@
     <div id="app-chat-layout" class="app-layout" hidden>
       <section class="card app-card app-sidebar" aria-label="채팅 목록">
         <div class="controls"><h2>최근 채팅 5개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
+        <p id="app-rooms-status" role="status" aria-live="polite"></p>
         <ul id="app-recent" class="app-rooms"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
         <small>즐겨찾기는 등록 기기별로 서버에 저장됩니다. 다시 연결할 방을 확인할 수 없다면 최근 채팅 목록을 새로고침하세요. 이름만으로 자동 연결하지 않습니다.</small>
@@ -4117,7 +4124,7 @@
     // General app controller; device grant and scoped session are separate.
     (() => {
       const get=id=>document.getElementById("app-"+id),registrationGuide=get("registration-guide"),app=document.getElementById("general-app"),dev=document.getElementById("developer-app"),developerDisclosure=document.getElementById("app-developer-disclosure"),developerSummary=document.getElementById("app-developer-summary"),screenDisclosure=document.getElementById("app-screen-disclosure"),screenSummary=document.getElementById("app-screen-summary");
-      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","account-help","status-refresh","chat-layout","rooms-refresh","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
+      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","account-help","status-refresh","chat-layout","rooms-refresh","rooms-status","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
       const prefix="/v1/desktop-app",pendingKey="kakaoGeneralPending-v1";
       let windowsBuildPanel=null;
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
@@ -4129,7 +4136,7 @@
       function clearRoom(){room="";roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;}
-      function disconnectLocal(){session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];renderRooms();sync();}
+      function disconnectLocal(){session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function validText(text){return typeof text==="string"&&text.trim().length>0&&[...text].length<=512&&!/[\x00-\x1f\x7f]/.test(text);}
       function sync(){
@@ -4347,13 +4354,43 @@
           }
         }
       }
+      function recentListHint(reason){
+        const refresh="아래 화면 연결에서 카카오톡 채팅 탭을 확인한 뒤 목록을 새로고침해 주세요.";
+        const details={
+          app_chat_list_required:"일반 채팅 목록을 확인하지 못했어요. "+refresh,
+          app_search_edit_missing:"검색 입력칸을 찾지 못했어요. 검색어가 있는지 확인하지 못했습니다. "+refresh,
+          app_search_edit_ambiguous:"검색 입력칸을 하나로 특정하지 못했어요. 검색어가 있는지 확인하지 못했습니다. "+refresh,
+          app_search_value_unverified:"검색 입력칸의 값을 읽지 못했어요. 검색어가 있는지 또는 비어 있는지 확인하지 못했습니다. "+refresh,
+          app_clear_chat_search:"검색어가 입력된 상태를 확인했어요. 아래 화면 연결에서 검색어를 지운 뒤 목록을 새로고침해 주세요.",
+          app_recent_rows_unverified:"최근 채팅 목록의 항목을 확인하지 못했어요. "+refresh,
+          app_recent_geometry_unverified:"최근 채팅의 항목 위치를 확인하지 못했어요. "+refresh,
+          app_recent_name_unverified:"최근 채팅의 방 이름을 확인하지 못했어요. "+refresh,
+          app_room_list_changed:"확인 도중 채팅 목록이 바뀌었어요. "+refresh,
+          app_recent_unverified:"최근 채팅 목록을 확인하지 못했어요. "+refresh
+        };
+        if(typeof reason==="string"&&Object.hasOwn(details,reason))return details[reason];
+        const navigation=new Set(["self_chat_window_unverified","navigation_uia_unavailable","navigation_window_changed","navigation_native_frame_invalid","navigation_native_probe_failed","navigation_target_unverified","navigation_target_ambiguous","navigation_pointer_unverified","tab_native_context_unverified","tab_native_state_conflict","tab_native_state_changed","tab_native_transition_unconfirmed","chat_view_unverified","search_client_changed","render_resize_unconfirmed","render_restore_unconfirmed"]);
+        if(navigation.has(reason))return "카카오톡 채팅 화면의 상태 또는 이동 결과를 확인하지 못했어요. "+refresh;
+        return details.app_recent_unverified;
+      }
       async function roomsRead(){
         if(account!=="logged_in")return;
-        clearRoom();rows=[];favs=[];renderRooms();
-        const d=await request("/rooms");
-        if(d.state!=="recent"||d.favorite_scope!=="device"||!Array.isArray(d.rooms)||!Array.isArray(d.favorites))throw Error("rooms_unverified");
-        rows=d.rooms.slice(0,5);favs=d.favorites.slice(0,20);renderRooms();
-        if(d.list_state==="unverified")say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
+        clearRoom();rows=[];favs=[];ui.recent.dataset.listState="loading";ui["rooms-status"].textContent="최근 채팅 목록 확인 중…";renderRooms();
+        try{
+          const d=await request("/rooms");
+          if(d.state!=="recent"||d.favorite_scope!=="device"||!Array.isArray(d.rooms)||!Array.isArray(d.favorites))throw Error("rooms_unverified");
+          const unverified=d.list_state!=="read";
+          ui.recent.dataset.listState=unverified?"unverified":"verified";
+          // An unverified list is not an empty chat history. Durable favorites
+          // remain available as metadata; no row can be opened or rebound.
+          rows=unverified?[]:d.rooms.slice(0,5);
+          favs=d.favorites.slice(0,20).map(row=>unverified?{...row,can_open:false}:row);
+          renderRooms();
+          ui["rooms-status"].textContent=unverified?recentListHint(d.list_reason):"";
+          if(unverified)say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
+        }catch(error){
+          ui.recent.dataset.listState="unverified";ui["rooms-status"].textContent=recentListHint(error?.message);throw error;
+        }
       }
       ui["rooms-refresh"].addEventListener("click",()=>{if(account==="logged_in"&&!locked())return run(roomsRead);});
       async function readRoom(){
