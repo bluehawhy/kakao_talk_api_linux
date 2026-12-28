@@ -73,6 +73,45 @@ class NativeControlTests(unittest.TestCase):
                          control.ControlReceipt("precondition_unverified",False,"invalid_receipt"))
         self.child.stdin.write.assert_not_called()
 
+    def test_native_button_point_approval_only_closed_and_one_ack(self):
+        ready="ready_button_point,290,50,274,34,306,66"
+        self.line.side_effect=[ready,"search_button_clicked"]
+        result=control.main_search_shortcut(20,None,self.auth)
+        self.assertEqual(result,control.ControlReceipt("search_button_clicked",True))
+        self.auth.assert_called_once_with(control.SearchButtonPoint((290,50),(274,34,306,66)))
+        self.child.stdin.write.assert_called_once_with(b"1")
+        for bad in ("ready_button_point,291,50,274,34,306,66",ready+",x",
+                    "ready_button_point,0,0,-400,-400,400,400"):
+            self.child.reset_mock();self.auth.reset_mock();self.line.side_effect=[bad]
+            self.assertFalse(control.main_search_shortcut(20,None,self.auth).attempted)
+            self.auth.assert_not_called();self.child.stdin.write.assert_not_called()
+        self.child.reset_mock();self.auth.reset_mock();self.line.side_effect=[ready]
+        self.assertFalse(control.main_search_shortcut(20,(70,80,330,110),self.auth).attempted)
+        self.auth.assert_not_called();self.child.stdin.write.assert_not_called()
+
+    def test_native_point_guard_rejection_and_mismatched_success_never_replay(self):
+        ready="ready_button_point,290,50,274,34,306,66"
+        self.line.side_effect=[ready]
+        self.auth.side_effect=DesktopError("navigation_pointer_unverified")
+        with self.assertRaises(DesktopError):
+            control.main_search_shortcut(20,None,self.auth)
+        self.child.stdin.write.assert_not_called()
+        self.auth.side_effect=None
+        for first,last in [(ready,"shortcut_sent"),("ready","search_button_clicked"),(ready,"timeout")]:
+            self.child.reset_mock();self.line.side_effect=[first,last]
+            result=control.main_search_shortcut(20,None,self.auth)
+            self.assertEqual(result.outcome,"dispatch_unconfirmed")
+            self.assertTrue(result.attempted)
+            self.child.stdin.write.assert_called_once_with(b"1")
+
+    def test_search_pointer_approval_deadline_cannot_send_ack(self):
+        self.line.side_effect=["ready_button_point,290,50,274,34,306,66"]
+        clock=Mock(side_effect=[0,1,22_000_000_001])
+        result=control._dispatch("main_search_shortcut","채팅","closed",20,self.auth,clock=clock)
+        self.assertEqual(result,control.ControlReceipt("precondition_unverified",False,"approval_deadline"))
+        self.auth.assert_called_once()
+        self.child.stdin.write.assert_not_called()
+
     def test_window_command_receipt_exact_and_no_generic_native_key(self):
         self.line.side_effect=["ready","window_action_sent"]
         self.assertEqual(control.window_action("activate",self.target,99,self.auth),control.ControlReceipt("window_action_sent",True))

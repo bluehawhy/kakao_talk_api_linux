@@ -280,6 +280,19 @@ class RawNameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"invalid schema"):
             overlay.parse(json.dumps(self.data).encode())
 
+    def test_actual_integrated_search_button_public_name_not_generic_neighbor(self):
+        # Live shape reproduced without account/room data: only the measured
+        # fixed Search+shortcut Name authorizes the 32px header button.
+        self.data["total"]=7
+        self.data["rows"] += [[6,280,32,32,32,50000,0,1,0,0,48],
+                              [7,334,30,60,24,50000,0,1,0,0,48]]
+        self.data["names"] += [{"id":6,"status":"read","source":"uia_current_name","name":"통합검색 Ctrl+F"},
+                               {"id":7,"status":"blocked_policy","source":None,"name":None}]
+        self.data["actionable"]=[{"id":6,"kind":"search_button"},{"id":7,"kind":"search_button"}]
+        parsed=self.parse()
+        self.assertEqual(parsed["actionable"],[{"id":6,"kind":"search_button"}])
+        self.assertNotIn("통합검색",overlay.PUBLIC_MAIN_NAMES)
+
     def test_prune_names_with_geometry_and_block_wrong_view_or_content_role(self):
         # 목적/방법: 같은 좌표 검증 후 제거된 행의 원문도 제거하고 방 본문과 로그인 뷰는 비공개.
         snapshot=overlay.align_snapshot(self.parse(),(10,20,368,640))

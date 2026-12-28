@@ -15,6 +15,12 @@ from app.uia.accessibility_overlay import align_snapshot, parse, _crop
 from app.uia.ownership_probe import ClipRecovery
 
 _GOOD = {"uia_value", "msaa_value", "win32_value"}
+# Existing exact public interface labels only; no guessed toolbar position.
+_SEARCH_BUTTON_NAMES = frozenset({
+    "검색","검색하기","검색 버튼","채팅 검색","채팅방 검색","채팅방검색","채팅방 검색하기",
+    "채팅 검색하기","채팅방 찾기","대화 검색","채팅방 참여자 검색","Search","Search chats","Find chat",
+    "통합검색 Ctrl+F",
+})
 # Registered app recent list only: permit a bounded taller viewport while
 # still proving *all* visible rows, including rows after the displayed five.
 RECENT_CANDIDATE_LIMIT=16
@@ -71,6 +77,8 @@ class FilteredListProof:
     # classified. Never use for a search write or a message/send proof.
     recent_target: tuple | None = None
     recent_panel: bool = False
+    # Private favorite-only receipt, issued after actual query and complete list proof.
+    favorite_filtered: bool = False
 
 
 @dataclass(frozen=True)
@@ -458,6 +466,57 @@ class ActiveMain:
             return self.read(read_edit)
         return data,row
 
+    def _approve_search_button_point(self,proposal):
+        """ACK only a current public UIA action and independent X11 point.
+
+        Native has proposed its exact semantic button, not a guessed header
+        coordinate. Fresh public-action metadata must match it before and
+        after any pointer move. The caller's native helper performs the only
+        mouse button event after this approval; moving is not clicking.
+        """
+        if not isinstance(proposal,native_control.SearchButtonPoint):
+            raise DesktopError("search_focus_unverified")
+        baseline=(self.shell,self.identity,self.geometry)
+        def observe():
+            self.guard()
+            data=self.snapshot_names()
+            if ((self.shell,self.identity,self.geometry)!=baseline or
+                data.get("name_scope")!="signed_in_main" or data.get("_native_view")!="chats" or
+                self._structural_search_edit(data,recent=True) is not None):
+                raise DesktopError("search_focus_unverified")
+            candidates=[a["id"] for a in data.get("actionable",[]) if a.get("kind")=="search_button"]
+            if len(candidates)!=1:
+                raise DesktopError("navigation_target_unverified")
+            idx=candidates[0]
+            rows=[r for r in data["rows"] if r[0]==idx]
+            labels=[n for n in data.get("names",[]) if n.get("id")==idx]
+            if (len(rows)!=1 or len(labels)!=1 or rows[0][5]!=50000 or
+                labels[0].get("status")!="read" or labels[0].get("name") not in _SEARCH_BUTTON_NAMES or
+                labels[0].get("source") not in {"uia_current_name","uia_name_property"}):
+                raise DesktopError("navigation_target_unverified")
+            x,y,w,h=rows[0][1:5]
+            ox,oy=data["bounds"][:2]
+            if (ox+x,oy+y,ox+x+w,oy+y+h)!=proposal.rect:
+                raise DesktopError("navigation_target_unverified")
+            gx,gy,gw,gh=self.geometry
+            px,py=proposal.point
+            if not (gx<=px<gx+gw and gy<=py<gy+gh):
+                raise DesktopError("navigation_target_unverified")
+            return (tuple(rows[0][1:6]),labels[0]["name"],labels[0]["source"])
+        proof=observe()
+        def idle():
+            self.guard()
+            return _pointer_path(require_idle=True)
+        def move(*args,**kwargs):
+            self.guard()
+            idle()
+            _run(*args,**kwargs)
+        if settle_pointer(proposal.point,self.shell.id,move=move,observe=idle) is not None:
+            raise DesktopError("navigation_pointer_unverified")
+        if observe()!=proof or confirm_pointer(proposal.point,self.shell.id,observe=idle) is not None:
+            raise DesktopError("navigation_pointer_unverified")
+        self.guard()
+
     def _request_search_focus(self,*,recovery=False):
         """Use the public Search shortcut, not stale native cursor geometry.
 
@@ -492,23 +551,32 @@ class ActiveMain:
             left,top=frame["bounds"][:2]
             return (left+x,top+y,left+x+w,top+y+h)
         expected=observation()
-        def approve():
+        def approve(proposal=None):
             if observation()!=expected:
                 raise DesktopError("search_focus_unverified")
+            if proposal is not None:
+                if expected is not None or recovery:
+                    raise DesktopError("search_focus_unverified")
+                self._approve_search_button_point(proposal)
             self.guard()
         print("KAKAO_SEARCH_FOCUS shortcut_requested",flush=True)
         try:
             receipt=native_control.main_search_shortcut(self.shell.id,expected,approve)
-        except DesktopError:
+        except DesktopError as exc:
             # Python rejected the fresh session/window/panel approval. No
-            # native ACK can have been sent through this path.
-            print("KAKAO_SEARCH_FOCUS shortcut_approval_blocked",flush=True)
+            # native ACK can have been sent through this path; emit only a
+            # fixed reason, not native stdout, labels or coordinates.
+            fixed={"navigation_target_unverified","navigation_pointer_unverified",
+                   "search_focus_unverified","navigation_window_changed","navigation_uia_unavailable",
+                   "pointer_button_held"}
+            reason=str(exc) if str(exc) in fixed else "approval_unverified"
+            print("KAKAO_SEARCH_FOCUS shortcut_approval_blocked",reason,flush=True)
             raise
         print("KAKAO_SEARCH_FOCUS native_receipt",receipt.outcome,
               "ack",int(receipt.attempted),"reason",receipt.reason or "none",flush=True)
         self.guard()
         if (not receipt.attempted or (receipt.outcome!="shortcut_sent" and
-                not (expected is None and not recovery and receipt.outcome=="search_button_invoked"))):
+                not (expected is None and not recovery and receipt.outcome in {"search_button_invoked","search_button_clicked"}))):
             raise DesktopError("search_focus_unverified")
         # This is only an action receipt. The caller must still observe the
         # actual revealed Edit independently; never re-issue the gesture.
@@ -571,7 +639,7 @@ class ActiveMain:
         row=self._structural_search_edit(data)
         return compare_edit_paint(before,self._edit_paint(data,row))
 
-    def _named_search(self,name,*,title_labels=True,recent=False,recent_target=None,recent_panel=False):
+    def _named_search(self,name,*,title_labels=True,recent=False,recent_target=None,recent_panel=False,favorite_filtered=False):
         """Read exact ListItem Names and the Edit geometry in one capture."""
         try:
             data=self.snapshot_names(name) if title_labels else self.snapshot_names()
@@ -584,7 +652,13 @@ class ActiveMain:
             return None
         if data["_native_view"]!="chats":
             raise DesktopError("chat_view_unverified")
-        row=self._structural_search_edit(data,recent=recent)
+        if favorite_filtered and (recent or recent_panel or recent_target is not None or not title_labels):
+            raise DesktopError("search_query_changed")
+        row=self._structural_search_edit(data,recent=recent or favorite_filtered)
+        if favorite_filtered:
+            if (data.get("name_scope")!="signed_in_main" or row is None or row[10]&1536!=1024):
+                raise DesktopError("search_query_changed")
+            data={**data,"_favorite_search_edit":tuple(row[1:6])}
         if recent and (row is None or row[10]&1536!=512):
             raise DesktopError("search_query_changed")
         if row is None:
@@ -676,7 +750,12 @@ class ActiveMain:
             # Exact Value-only legacy receipts still have a narrow Edit probe.
             if before is not None or list_proof is not None:
                 target=list_proof.recent_target if list_proof is not None else None
-                if list_proof is not None and list_proof.recent_panel:
+                if list_proof is not None and list_proof.favorite_filtered:
+                    if (not list_proof.existing or list_proof.recent_panel or target is not None or
+                            list_proof.unread_candidates):
+                        raise DesktopError("search_query_changed")
+                    observed=self._named_search(name,favorite_filtered=True)
+                elif list_proof is not None and list_proof.recent_panel:
                     if (not list_proof.existing or list_proof.unread_candidates or
                             (target is not None and not _only_exact_recent(list_proof.entries,target[0]))):
                         raise DesktopError("search_query_changed")
@@ -684,6 +763,9 @@ class ActiveMain:
                 else:
                     if target is not None:
                         raise DesktopError("search_query_changed")
+                    # Keep the legacy compact empty-query observation for
+                    # non-favorite receipts. Only favorite_filtered uses a
+                    # compact NONEMPTY query and its extra selection guard.
                     compact=list_proof is not None and list_proof.existing and list_proof.edit[1]<58
                     observed=self._named_search(name,recent=True) if compact else self._named_search(name)
                 if observed is None:

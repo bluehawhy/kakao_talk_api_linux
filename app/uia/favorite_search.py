@@ -13,6 +13,22 @@ from app.uia.automatic_navigation import (search_text_for_room, _filtered_list_o
 from app.uia.tab_keyboard import _line
 
 
+_NATIVE_REASONS=frozenset({
+    "favorite_search_window_unverified","favorite_search_edit_unverified",
+    "favorite_search_query_unverified","favorite_search_writer_unverified",
+    "favorite_search_focus_unverified","favorite_search_predispatch_changed",
+    "favorite_search_write_uncertain","favorite_search_complete_unverified",
+    "favorite_search_complete_pane_unverified","favorite_search_complete_scroll_unverified",
+    "favorite_search_complete_rows_unverified","favorite_search_complete_count_unverified",
+})
+
+def _native_reason(value,default):
+    if isinstance(value,bytes):
+        try: value=value.decode("ascii")
+        except UnicodeError: return default
+    return value if isinstance(value,str) and value in _NATIVE_REASONS else default
+
+
 @dataclass(frozen=True)
 class SearchReceipt:
     shell: object
@@ -84,21 +100,23 @@ def _edit(active, query=None):
 
 def _write(active, mode, receipt, data, row):
     _bind(active,receipt)
-    deadline=time.monotonic_ns()+8_000_000_000
+    deadline=time.monotonic_ns()+15_000_000_000
     child=None
     try:
         child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe',mode,receipt.query,
                                 ','.join(map(str,_rect(data,row)))],stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
                                env=native_context_env(active.shell.id))
-        if _line(child.stdout,deadline,time.monotonic_ns)!='ready':
-            raise SearchBlocked('favorite_search_native_unverified')
+        ready=_line(child.stdout,deadline,time.monotonic_ns)
+        if ready!='ready':
+            raise SearchBlocked(_native_reason(ready,'favorite_search_native_unverified'))
         _bind(active,receipt)  # live authorization after expensive native proof
         if time.monotonic_ns()>=deadline or child.stdin.write(b'1')!=1:
             raise SearchBlocked('favorite_search_native_unconfirmed')
         child.stdin.close()
-        if _line(child.stdout,deadline,time.monotonic_ns)!='favorite_search_value_verified':
-            raise SearchBlocked('favorite_search_native_unconfirmed')
+        result=_line(child.stdout,deadline,time.monotonic_ns)
+        if result!='favorite_search_value_verified':
+            raise SearchBlocked(_native_reason(result,'favorite_search_native_unconfirmed'))
         _bind(active,receipt)
     except (OSError,ValueError) as exc:
         raise SearchBlocked('favorite_search_native_unconfirmed') from exc
@@ -117,8 +135,9 @@ def _own_value(active, hybrid, receipt):
     data,row=_edit(active)
     if tuple(row[1:6])!=receipt.edit or row[10]&1536==512:
         raise SearchBlocked('favorite_search_query_changed')
-    if _command(active,'favorite_search_read',receipt.query,data,row)!=b'favorite_search_value_verified':
-        raise SearchBlocked('favorite_search_query_unverified')
+    value=_command(active,'favorite_search_read',receipt.query,data,row)
+    if value!=b'favorite_search_value_verified':
+        raise SearchBlocked(_native_reason(value,'favorite_search_query_unverified'))
     return data,row
 
 
@@ -126,7 +145,7 @@ def _complete(active, receipt, data, row, entries):
     raw=_command(active,'favorite_search_complete',receipt.query,data,row)
     lines=raw.splitlines()
     if not lines or lines[0]!=b'favorite_search_complete_verified' or not 1<=len(lines)-1<=12:
-        raise SearchBlocked('favorite_search_complete_unverified')
+        raise SearchBlocked(_native_reason(raw,'favorite_search_complete_unverified'))
     absolute=[]
     for line in lines[1:]:
         if not re.fullmatch(rb'-?\d{1,6},-?\d{1,6},\d{1,5},\d{1,5},500(?:07|29)',line):
@@ -143,7 +162,10 @@ def _named(active, receipt):
     row=active._structural_search_edit(raw,recent=True)
     if row is None or tuple(row[1:6])!=receipt.edit or raw.get('_native_view')!='chats':
         raise SearchBlocked('favorite_search_edit_unverified')
+    if raw.get('name_scope')!='signed_in_main' or row[10]&1536!=1024:
+        raise SearchBlocked('favorite_search_query_unverified')
     raw=_without_literal_result_flags(raw,receipt.name,receipt.query)
+    raw={**raw,'_favorite_search_edit':tuple(row[1:6])}
     entries=_filtered_list_observation(raw,receipt.name)
     if not entries or any(v not in {'exact','different'} for _,v in entries) or sum(v=='exact' for _,v in entries)!=1:
         raise SearchBlocked('favorite_search_results_ambiguous')
@@ -198,6 +220,10 @@ def _result(active,hybrid,receipt):
     if row is None:
         raise SearchBlocked('favorite_search_results_unverified')
     _own_value(active,hybrid,receipt)
+    proof=selected.get('_query_list_proof')
+    if proof is None:
+        raise SearchBlocked('favorite_search_results_unverified')
+    selected={**selected,'_query_list_proof':replace(proof,favorite_filtered=True)}
     return {**selected,'_uia_exact_result':tuple(row[1:6])},row,entries,label
 
 

@@ -137,6 +137,16 @@ def candidate_result_rows(data):
     # Search results must be below the currently observed search field.
     # A fixed list row height is inappropriate on scaled displays.
     result_top=max(100,edits[0][2]+edits[0][4]) if len(edits)==1 else 110
+    if "_favorite_search_edit" in data:
+        # Not a general search geometry exception: the server-issued exact
+        # favorite query receipt must bind the unique compact nonempty Edit.
+        from app.uia.automatic_navigation import ActiveMain
+        edit=ActiveMain._structural_search_edit(data,recent=True)
+        if (data.get("name_scope")!="signed_in_main" or data.get("_native_view")!="chats" or
+                edit is None or tuple(edit[1:6])!=data["_favorite_search_edit"] or edit[10]&1536!=1024):
+            _reject("hybrid_result_unverified")
+        if edit[2]<58:
+            result_top=edit[2]+edit[4]
     rows=[r for r in data["rows"] if r[5] in {50007,50029}
           and r[1]>=rail and r[2]>=result_top and r[3]>=width/3
           and r[4]<=max(110,min(160,height*.18))]
@@ -185,7 +195,8 @@ def _uia_result_choice(data):
     if len(set(geometries))!=len(rows):
         _reject("room_ambiguous")
     names=data.get("_open_result_names",{})
-    if recent and (dict(proof.entries)!=names or set(names)!=set(geometries) or
+    favorite=isinstance(proof,FilteredListProof) and proof.favorite_filtered
+    if (recent or favorite) and (dict(proof.entries)!=names or set(names)!=set(geometries) or
                    sum(value=="exact" for value in names.values())!=1 or
                    any(value not in {"exact","different"} for value in names.values())):
         _reject("room_ambiguous")
@@ -1980,6 +1991,12 @@ class HybridRoom:
         return self.select_open(shell,data,row,name,authorize=authorize)
 
     def select_open(self,shell,data,row,name,*,authorize,direct_only=False,selection_guard=None):
+        from app.uia.automatic_navigation import FilteredListProof
+        proof=data.get("_query_list_proof")
+        favorite=isinstance(proof,FilteredListProof) and proof.favorite_filtered
+        if (("_favorite_search_edit" in data and not favorite) or
+                (favorite and (direct_only or not callable(selection_guard)))):
+            _reject("hybrid_result_unverified")
         with phase(Phase.SELECT_ROOM):
             if row not in result_rows(data):
                 _reject("hybrid_result_unverified")

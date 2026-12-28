@@ -20,7 +20,7 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertLess(self.search.index('typed_control_reply("ready")'),self.search.index("std::getchar()!='1'"))
         self.assertLess(self.search.index('!observe(false)'),self.search.index('const UINT delivered=SendInput'))
         self.assertIn("INPUT events[]={search_key(VK_CONTROL),search_key('F'),search_key('F',0,KEYEVENTF_KEYUP),search_key(VK_CONTROL,0,KEYEVENTF_KEYUP)}",self.search)
-        self.assertEqual(self.search.count('const UINT delivered=SendInput'),1)
+        self.assertEqual(self.search.count('const UINT delivered=SendInput(ARRAYSIZE(events)'),1)
         for forbidden in ('SetFocus(', 'SetValue(', 'DoDefaultAction(', 'SetCursorPos(', 'PostMessageW(', 'mouse_event('):
             self.assertNotIn(forbidden,self.search)
 
@@ -28,21 +28,56 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('root_focus=closed && !gui.hwndCaret && ordinary_native && gui.hwndFocus==c.hwnd && gui.hwndActive==c.hwnd',self.search)
         self.assertIn('if(selected || !closed || !ordinary_native || gui.hwndCaret)',self.search)
         self.assertIn('c.uia->CompareElements(c.root.get(),selected.get(),&same_root)==S_OK && same_root',self.search)
-        self.assertIn('password==1 || explicit_bool(selected.get(),UIA_IsOffscreenPropertyId)==1',self.search)
+        self.assertIn('if(password==1 || (selected->get_CurrentIsPassword(&protected_property)==S_OK && protected_property)) return fail("focus_password")',self.search)
+        self.assertIn('explicit_bool(selected.get(),UIA_IsOffscreenPropertyId)==1',self.search)
         self.assertIn('root_focus && ordinary_role && password<0',self.search)
-        self.assertIn('rect_status!=S_OK || !scoped_diagnostic_name_member(c,selected.get(),selected_rect)',self.search)
+        self.assertIn('rooted && rect_available && scoped_diagnostic_name_member(c,selected.get(),selected_rect)',self.search)
+        self.assertIn('if(matches>1) return fail("focus_scope")',self.search)
         self.assertIn('method==Method::root_shortcut?"shortcut_sent:root_focus_verified":"shortcut_sent"',self.search)
         self.assertIn('!room_owns_hwnd(c,reinterpret_cast<HWND>(concrete))',self.search)
-        self.assertIn('if(!search || !win32_owned_search_hit(c,current,expected)',self.search)
+        self.assertIn('!search || !win32_owned_search_hit(c,current,expected)',self.search)
         self.assertIn('method!=chosen',self.search)
         self.assertIn('if(method==Method::button)',self.search)
         self.assertIn('!exact_diagnostic_hit(c,e,r)',self.search)
-        self.assertIn('!name_is(e,L"검색")',self.search)
+        self.assertIn('search_name(expected_name)',self.search)
+        aliases=SOURCE.split('static bool search_name(BSTR n)',1)[1].split('// Do not confuse',1)[0]
+        self.assertIn('same(n,L"통합검색 Ctrl+F")',aliases)
+        self.assertNotIn('same(n,L"통합검색")',aliases)
         self.assertEqual(self.search.count('invocation->Invoke()'),1)
         self.assertLess(self.search.index('!observe(false)'),self.search.index('invocation->Invoke()'))
         self.assertIn('if(invocation->Invoke()!=S_OK) return report("dispatch_unconfirmed","invoke_transport")',self.search)
         self.assertIn('return typed_control_reply("search_button_invoked")',self.search)
         self.assertIn('std::printf("%s:%s\\n",stage,reason)',self.search)
+
+    def test_point_plan_requires_positive_benign_rooted_focus_and_x11_handshake(self):
+        self.assertIn('const bool rooted=concrete || root_member || matches==1',self.search)
+        self.assertIn('if(!selected) return fail("button_invoke_unavailable")',self.search)
+        self.assertIn('if(!closed || !ordinary_native || gui.hwndCaret || !no_modal())',self.search)
+        self.assertIn('ready_button_point,%ld,%ld,%ld,%ld,%ld,%ld',self.search)
+        self.assertIn('method!=chosen',self.search)
+        self.assertIn('::same(prior_button_name.get(),button_name.get())',self.search)
+        click=self.search.split('if(method==Method::button_point) {',2)[2]
+        self.assertIn('point_safe(prior_button.get(),prior_button_rect,true)',click)
+        self.assertIn('GetCursorPos(&cursor)',click)
+        self.assertIn('room_owns_hwnd(c,WindowFromPoint(point))',click)
+        self.assertIn('MOUSEEVENTF_LEFTDOWN',click)
+        self.assertIn('MOUSEEVENTF_LEFTUP',click)
+        self.assertEqual(click.count('SendInput(ARRAYSIZE(click),click,sizeof(INPUT))'),1)
+        self.assertIn('return typed_control_reply("search_button_clicked")',click)
+        self.assertLess(self.search.index('!observe(false)'),self.search.index('const UINT delivered=SendInput(ARRAYSIZE(click)'))
+
+    def test_hidden_or_clipped_rooted_nonedit_can_only_choose_button(self):
+        self.assertIn('benign_button=closed && ordinary_native && ordinary_role && rooted && !gui.hwndCaret',self.search)
+        branch=self.search.split('if(focus_offscreen || focus_clipped || !rect_available) {',1)[1].split('} else if(root_focus',1)[0]
+        self.assertIn('if(!benign_button)',branch)
+        self.assertIn('choose_button=true',branch)
+        self.assertNotIn('Method::root_shortcut',branch)
+        self.assertIn('return fail("focus_editable")',self.search)
+        guard=self.search.split('const auto button_safe=',1)[1].split('const auto point_safe=',1)[0]
+        self.assertIn('login_password_kind(e)',guard)
+        self.assertIn('get_CurrentIsPassword(&protected_property)',guard)
+        self.assertIn('native_composer_control_safe(hit)',guard)
+        self.assertIn('CompareElements(e,point_element.get(),&equal)!=S_OK',guard)
 
     def test_window_exact_identity_source_and_ack_before_single_action(self):
         for proof in ('read_window_context(xid,title,observed)', 'r.hwnd==target && r.pid==pid && r.process_start==start',

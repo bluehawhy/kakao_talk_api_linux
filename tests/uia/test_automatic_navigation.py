@@ -406,6 +406,52 @@ class AutomaticNavigationTests(unittest.TestCase):
                     self.active.verify_query(room,"Alpha",recover=False,list_proof=proof)
         room._native_direct_search.assert_not_called();room._native_read_search_value.assert_not_called()
 
+    def test_compact_nonempty_favorite_final_proof_and_recent_empty_separation(self):
+        from tests.handler.test_app_rooms import frame
+        from app.handler.hybrid_room import HybridRoom, _uia_result_choice, candidate_result_rows
+        from app.handler.named_chat import NamedChatError
+        self.active.identity=(12,34)
+        data=frame(("Alpha, exact preview, now","Beta, synthetic, now"))
+        data["name_scope"]="signed_in_main"
+        data["rows"][0][2]=33;data["rows"][0][10]=1024
+        data["rows"][1][2]=78;data["rows"][2][2]=138
+        self.assertEqual(len(candidate_result_rows(data)),1)  # no generic compact relaxation
+        with patch.object(self.active,"snapshot_names",return_value=data):
+            with self.assertRaisesRegex(DesktopError,"search_query_changed"):
+                self.active._named_search("Alpha",recent=True)
+            observed=self.active._named_search("Alpha",favorite_filtered=True)
+            selected=self.active.existing_result("Alpha",observed)
+            proof=replace(selected["_query_list_proof"],favorite_filtered=True)
+            selected["_query_list_proof"]=proof
+            fresh=self.active.verify_query(Mock(),"Alpha",recover=False,list_proof=proof)
+            row=_uia_result_choice(fresh)
+            self.assertEqual(row[2],78)
+            self.assertEqual(len(candidate_result_rows(fresh)),2)
+            self.assertTrue(fresh["_query_list_proof"].favorite_filtered)
+        # The private proof alone cannot authorize selection; only the owner
+        # workflow supplies a separate exact-query+full-completeness guard.
+        room=HybridRoom(desktop=Mock(),native=Mock())
+        with patch.object(room,"_click_verified_result") as click:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                room.select_open(self.shell,fresh,row,"Alpha",authorize=Mock())
+            click.assert_not_called()
+        from app.handler.internal_draft import Focus
+        focus=Focus(4567,4567,"Alpha",self.shell.pid,self.shell.process_start)
+        guard=Mock()
+        action={**fresh,"_uia_exact_result":tuple(row[1:6])}
+        def guarded_click(shell,data,row,authorize,**kwargs):
+            kwargs["selection_guard"]()
+        with patch("app.handler.hybrid_room._unique_candidate",return_value=focus), \
+                patch("app.handler.hybrid_room.verified_new_foreground",return_value=focus), \
+                patch.object(room,"_guard_room"), \
+                patch.object(room,"_click_verified_result",side_effect=guarded_click) as click:
+            self.assertEqual(room.select_open(self.shell,action,row,"Alpha",authorize=Mock(),selection_guard=guard),focus)
+        guard.assert_called_once();click.assert_called_once()
+        for flags in (0,512,1536):
+            bad={**data,"rows":[[*data["rows"][0][:10],flags],*data["rows"][1:]]}
+            with patch.object(self.active,"snapshot_names",return_value=bad),self.assertRaisesRegex(DesktopError,"search_query_changed"):
+                self.active.verify_query(Mock(),"Alpha",recover=False,list_proof=proof)
+
     def test_taller_verified_recent_panel_cap_is_not_general_search_cap(self):
         from tests.handler.test_app_rooms import frame
         from app.handler.app_rooms import project
@@ -791,6 +837,44 @@ class AutomaticNavigationTests(unittest.TestCase):
                 self.active._request_search_focus()
             native.assert_called_once()
             self.assertIsNotNone(native.call_args.args[1])
+
+    def test_search_button_point_public_exact_candidate_and_x11_owner(self):
+        from app.desktop.native_control import SearchButtonPoint
+        proposal=SearchButtonPoint((290,50),(274,34,306,66))
+        frame={"bounds":list(self.geo),"rows":[[16,274,34,32,32,50000,0,1,0,0,48]],
+               "_native_view":"chats","name_scope":"signed_in_main",
+               "names":[{"id":16,"status":"read","source":"uia_current_name","name":"통합검색 Ctrl+F"}],
+               "actionable":[{"kind":"search_button","id":16}]}
+        with patch.object(self.active,"snapshot_names",return_value=frame), \
+                patch("app.uia.automatic_navigation._pointer_path",
+                      side_effect=[((0,0),(1,)),((0,0),(1,)),((290,50),(1,self.shell.id)),((290,50),(1,self.shell.id))]), \
+                patch("app.uia.automatic_navigation._run") as move:
+            self.active._approve_search_button_point(proposal)
+        move.assert_called_once_with("xdotool","mousemove","290","50",timeout=1)
+
+    def test_search_button_point_ambiguous_missing_or_foreign_aborts_no_click(self):
+        from app.desktop.native_control import SearchButtonPoint
+        proposal=SearchButtonPoint((290,50),(274,34,306,66))
+        good={"bounds":list(self.geo),"rows":[[16,274,34,32,32,50000,0,1,0,0,48]],
+              "_native_view":"chats","name_scope":"signed_in_main",
+              "names":[{"id":16,"status":"read","source":"uia_current_name","name":"검색"}],
+              "actionable":[{"kind":"search_button","id":16}]}
+        for frame in ({**good,"actionable":[]},
+                      {**good,"actionable":[{"kind":"search_button","id":16},{"kind":"search_button","id":17}]},
+                      {**good,"names":[{"id":16,"status":"read","source":"uia_current_name","name":"새 채팅"}]},
+                      {**good,"names":[{"id":16,"status":"read","source":"uia_current_name","name":"통합검색"}]},
+                      {**good,"rows":[[16,275,34,32,32,50000,0,1,0,0,48]]}):
+            with patch.object(self.active,"snapshot_names",return_value=frame), \
+                    patch("app.uia.automatic_navigation.settle_pointer") as move:
+                with self.assertRaises(DesktopError):
+                    self.active._approve_search_button_point(proposal)
+                move.assert_not_called()
+        with patch.object(self.active,"snapshot_names",return_value=good), \
+                patch("app.uia.automatic_navigation.settle_pointer",return_value="owner"), \
+                patch("app.uia.automatic_navigation.confirm_pointer") as confirm:
+            with self.assertRaisesRegex(DesktopError,"navigation_pointer_unverified"):
+                self.active._approve_search_button_point(proposal)
+            confirm.assert_not_called()
 
     def test_search_shortcut_uses_aligned_viewport_origin_for_native_rect(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]

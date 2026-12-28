@@ -61,7 +61,7 @@
 {"action":"favorite_open","id":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"}
 ```
 
-등록 서버의 저장 제목만 사용하여 정확한 메인 창의 빈 검색란을 확인한 뒤 한 번 입력합니다. 완전히 확인된 유일한 실제 결과는 다음처럼 반환하며 아직 방을 열지 않았습니다.
+등록 서버의 저장 제목만 사용하여 정확한 메인 창의 빈 검색란을 확인한 뒤 native setter 또는 정확한 focused Edit를 대상으로 제한된 직접 입력을 한 번 수행합니다. 실제 UIA Value/문서/MSAA가 일치해야 하고 작업 검색어만 정확히 정리할 수 있어야 합니다. 완전히 확인된 유일한 실제 결과는 다음처럼 반환하며 아직 방을 열지 않았습니다.
 
 ```json
 {"state":"favorite_candidate","favorite_id":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","confirmation_id":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","name":"합성 대화방","label":"합성 대화방, 합성 미리보기"}
