@@ -228,6 +228,102 @@ class NativeAppHttpTests(TestCase):
         headers["Authorization"]="Bearer "+session.json()["session_token"]
         return headers
 
+    def test_one_tap_send_flow_real_http_auth_and_device_namespace(self):
+        route=P+"/send-flow"
+        request_id=str(uuid4())
+        payload={"room_id":"R"*32,"text":"합성\r\n내용","request_id":request_id}
+        initial={"state":"queued","stage":"queued","reason":None,"composer_empty_verified":False,
+                 "outgoing_verified":False,"delivery_verified":False}
+        with patch.object(main,"_server_send_flow") as flow:
+            self.assertEqual(self.client.post(route,json=payload).status_code,401)
+            self.assertEqual(self.client.get(route+"/"+request_id).status_code,401)
+            flow.submit.assert_not_called()
+            flow.status.assert_not_called()
+            headers=self.native()
+            principal=self.registry.authorize(headers["X-Kakao-Device-Authorization"])
+            context=self.views.get(principal,headers["Authorization"])
+            flow.submit.return_value=initial
+            flow.status.return_value=initial
+            response=self.client.post(route,json=payload,headers=headers)
+            self.assertEqual(response.status_code,202,response.text)
+            self.assertEqual(response.json(),initial)
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+            args=flow.submit.call_args.args
+            self.assertEqual(args[:4],(main._app_request_id(principal,request_id),context.owner,"R"*32,"합성\n내용"))
+            args[4]()  # captured exact live app context, no native action
+            response=self.client.get(route+"/"+request_id,headers=headers)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(flow.status.call_args.args[:2],args[:2])
+            self.assertEqual(self.client.post(route,json={**payload,"unexpected":True},headers=headers).status_code,422)
+            headers2=self.native()
+            self.client.post(route,json=payload,headers=headers2)
+            self.assertNotEqual(flow.submit.call_args.args[0],args[0])
+            self.registry.revoke(principal.subject)
+            with self.assertRaises(Exception):
+                args[4]()
+            self.assertEqual(self.client.get(route+"/"+request_id,headers=headers).status_code,401)
+
+    def test_one_tap_http_drives_real_durable_worker_with_synthetic_native(self):
+        from pathlib import Path
+        import time
+        from app.handler.current_chat import NativeDraft, _viewer_digest
+        from app.handler.named_chat import Ledger
+        from app.handler.server_send_flow import ServerSendFlow
+        from app.handler.visual_composer import _digest
+        from app.handler.web_chat_send import WebChatSend
+        headers=self.native()
+        principal=self.registry.authorize(headers["X-Kakao-Device-Authorization"])
+        context=self.views.get(principal,headers["Authorization"])
+        req=str(uuid4());internal=main._app_request_id(principal,req)
+        text="합성\n\n본문\n";room="R"*32
+        temp=self.enterContext(TemporaryDirectory())
+        ledger=Ledger(Path(temp)/"receipt.sqlite")
+        self.current.service=WebChatSend(ledger=ledger,hybrid=Mock())
+        self.current._drafts={};self.current._recovery_viewers={}
+        hybrid=self.current.hybrid
+        data={"native_geometry":(0,0,1280,800),"bounds":(0,0,1280,800)}
+        edit=[1,100,700,1000,760,50004,0,0,0,0,1024|16384]
+        empty=list(edit);empty[10]=512
+        hybrid._snapshot_native_composer.return_value=(data,empty,None)
+        hybrid.verify_accessibility.return_value=(data,edit,None)
+        hybrid._same_native_composer.side_effect=lambda a,b,c,d:a==c and b[1:6]==d[1:6]
+        anchor=(_digest("synthetic previous"),"09:11")
+        before=[anchor];after=before+[(_digest(text),"09:12")]
+        self.current._app_tail.side_effect=lambda *a,**k: after if self.current.send_button.dispatch.called else before
+        proof=NativeDraft(_viewer_digest(context.owner),_digest(text),time.monotonic()+180,True)
+        self.current.draft.side_effect=lambda *a,**k:self.current._drafts.update({self.focus:proof})
+        self.current._prepare_send.return_value=(self.focus,proof,text,data,edit,object(),"canonical",anchor)
+        def dispatch(*args,**kw):
+            self.assertEqual(ledger.read(internal),("canonical","dispatching"))
+            self.assertEqual(kw["expected_text"],text)
+            args[4]()  # actual live app registry authorization from worker
+        self.current.send_button.dispatch.side_effect=dispatch
+        flow=ServerSendFlow(self.current,self.rooms)
+        route=P+"/send-flow"
+        payload={"room_id":room,"text":text,"request_id":req}
+        with patch.object(main,"_server_send_flow",flow), \
+                patch("app.handler.server_send_flow.desktop_transaction",return_value=nullcontext()), \
+                patch("app.handler.server_send_flow.read_native_draft",return_value=""):
+            received=self.client.post(route,json=payload,headers=headers)
+            self.assertEqual(received.status_code,202,received.text)
+            self.assertTrue(ledger.read(internal))
+            # Repeated submission is status-only during or after the worker.
+            self.assertEqual(self.client.post(route,json=payload,headers=headers).status_code,202)
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                response=self.client.get(route+"/"+req,headers=headers)
+                self.assertEqual(response.status_code,200,response.text)
+                body=response.json()
+                if body["state"] not in {"queued","running","verifying"}: break
+                time.sleep(.03)
+            self.assertEqual(body["state"],"outgoing_bubble_verified",body)
+            self.assertTrue(body["composer_empty_verified"] and body["outgoing_verified"])
+            self.assertFalse(body["delivery_verified"])
+        self.current.draft.assert_called_once()
+        self.current.send_button.dispatch.assert_called_once()
+        self.assertEqual(ledger.read(internal)[1],"outgoing_bubble_verified")
+        self.assertNotIn(text.encode(),ledger.path.read_bytes())
+
     def test_recent_room_http_reports_exact_search_state_without_guessed_rooms(self):
         from types import SimpleNamespace
         from app.handler.app_rooms import AppRooms

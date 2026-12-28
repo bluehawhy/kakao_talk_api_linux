@@ -38,6 +38,28 @@ class Registry:
 
 
 class AppRoomsTests(unittest.TestCase):
+    def test_one_tap_marker_blocks_other_operations_and_old_recovery(self):
+        service=AppRooms(Mock(),registry=Registry())
+        focus=object()
+        session=service._session("owner")
+        service.begin_server_send("owner","flow1",focus)
+        self.assertTrue(session.draft_pending)
+        self.assertEqual(session.pending_request,"flow1")
+        with self.assertRaisesRegex(NamedChatError,"app_recent_send_pending"):
+            service.begin_server_send("other","flow2",focus)
+        service.note_server_send_result("owner","flow1","dispatched_unconfirmed")
+        self.assertEqual(session.pending_request,"flow1")
+        service.note_server_send_result("owner","flow1","outgoing_bubble_verified",cleared=True)
+        self.assertFalse(session.draft_pending)
+        self.assertIsNone(session.pending_request)
+        service.begin_server_send("owner","flow3",focus)
+        service.note_server_send_result("owner","flow3","blocked")
+        self.assertTrue(session.draft_pending)
+        self.assertIsNone(session.pending_request)
+        service.note_draft_attempt("owner")  # a later explicitly staged draft
+        service.note_server_send_result("owner","flow3","blocked",cleared=True)
+        self.assertTrue(session.draft_pending)
+
     def test_project_order_and_duplicate(self):
         entries=project(frame(("Alpha, text, yesterday","Alpha, another, now")))
         self.assertEqual([e.name for e in entries],["Alpha","Alpha"])

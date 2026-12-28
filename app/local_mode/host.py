@@ -44,7 +44,7 @@ PHOTO_LIMIT = 10 * 1024**2
 SCREEN_TTL = 900
 BOOTSTRAP_TTL = 120
 FIXED_GET = {"device/check", "status", "rooms", "room", "media", "lifecycle"}
-FIXED_POST = {"session", "session/logout", "rooms", "rooms/refresh", "action", "photo",
+FIXED_POST = {"session", "session/logout", "rooms", "rooms/refresh", "action", "photo", "send-flow",
               "media", "lifecycle", "wine/install", "kakao/install"}
 BINARY_TYPES = ("image/", "video/", "audio/", "application/octet-stream")
 
@@ -226,6 +226,7 @@ class State:
         self.screen_id=None
         self.screen_until=0
         self.screen_socket=None
+        self.flow_request=None
         self.now=now
         self.lock=asyncio.Lock()
 
@@ -302,7 +303,8 @@ async def _empty_json(request):
 def _api_path(request, path):
     method=request.method
     binary=method=="GET" and path.startswith("media/") and MEDIA_ID.fullmatch(path[6:])
-    send_lookup=method=="GET" and path.startswith("send/") and UUID.fullmatch(path[5:])
+    send_lookup=method=="GET" and ((path.startswith("send/") and UUID.fullmatch(path[5:]))
+            or (path.startswith("send-flow/") and UUID.fullmatch(path[10:])))
     if not ((method=="GET" and path in FIXED_GET) or binary or send_lookup
             or (method=="POST" and path in FIXED_POST)):
         raise LocalDenied("local_route_not_allowed",404)
@@ -435,6 +437,12 @@ def create_app(*, grant, bootstrap, backend, source=None, now=time.time):
             if screen_on and path not in {"device/check","session/logout"}:
                 raise LocalDenied("local_screen_active",409)
             headers=_native_headers(state,request,full)
+            # A deferred native send outlives this HTTP lock. Until an exact
+            # receipt proves the worker terminal, keep screen/manual mutations
+            # fenced, including a lost response or failed result lookup.
+            if state.flow_request is not None and request.method=="POST" and path not in {"send-flow","session/logout"}:
+                if not (path=="session" and (state.native_token is None or state.app_expiry<=state.now())):
+                    raise LocalDenied("local_send_flow_pending",409)
             if path=="device/check":
                 reply=await backend.api("GET",full,{DEVICE_HEADER:"Bearer "+grant.token},None)
                 if reply.status!=200:
@@ -475,9 +483,53 @@ def create_app(*, grant, bootstrap, backend, source=None, now=time.time):
                         raise ValueError
                 except (UnicodeError,ValueError):
                     raise LocalDenied("invalid_app_request",422) from None
+            flow_id=None
+            new_flow=False
+            if path=="send-flow":
+                try:
+                    args=json.loads(body)
+                    if (not isinstance(args,dict) or set(args)!={"room_id","text","request_id"}
+                            or not isinstance(args["room_id"],str) or not ID.fullmatch(args["room_id"])
+                            or not isinstance(args["request_id"],str) or not UUID.fullmatch(args["request_id"])
+                            or not isinstance(args["text"],str) or not 1<=len(args["text"].replace("\r\n","\n"))<=512):
+                        raise ValueError
+                    flow_id=args["request_id"].lower()
+                except (UnicodeError,ValueError):
+                    raise LocalDenied("invalid_app_request",422) from None
+                if state.flow_request not in (None,flow_id):
+                    raise LocalDenied("local_send_flow_pending",409)
+                new_flow=state.flow_request is None
+                state.flow_request=flow_id
+            elif request.method=="GET" and path.startswith("send-flow/"):
+                flow_id=path[10:].lower()
             try:
                 reply=await backend.api(request.method,full,headers,body,
                                         MEDIA_LIMIT if binary else JSON_LIMIT)
+                if flow_id is not None:
+                    try:
+                        receipt=reply.json()
+                    except (ValueError,UnicodeError):
+                        raise LocalDenied("local_response_invalid",502) from None
+                    if reply.status in {200,202}:
+                        stage=receipt.get("state")
+                        active={"queued","running","verifying"}
+                        terminal={"blocked","already_present","dispatched_unconfirmed","dispatch_unknown","outgoing_bubble_verified"}
+                        if (stage not in active|terminal or not isinstance(receipt.get("stage"),str)
+                                or type(receipt.get("composer_empty_verified")) is not bool
+                                or type(receipt.get("outgoing_verified")) is not bool
+                                or receipt.get("delivery_verified") is not False):
+                            raise LocalDenied("local_response_invalid",502)
+                        # An old request lookup must never unlock another job.
+                        if stage in terminal and state.flow_request==flow_id:
+                            state.flow_request=None
+                        elif stage in active and state.flow_request is None:
+                            state.flow_request=flow_id
+                    elif new_flow and reply.status==409 and receipt.get("detail")=={"code":"server_send_busy"}:
+                        # Explicit refusal before reservation; no native event.
+                        state.flow_request=None
+                    elif new_flow and reply.status==422:
+                        # Request schema validation before native job creation.
+                        state.flow_request=None
                 return _response(reply,binary=binary)
             finally:
                 if path=="session/logout":
@@ -492,6 +544,8 @@ def create_app(*, grant, bootstrap, backend, source=None, now=time.time):
         async with state.lock:
             if state.screen_blocking():
                 raise LocalDenied("local_screen_active",409)
+            if state.flow_request is not None:
+                raise LocalDenied("local_send_flow_pending",409)
             _client_header(request,state,app=True,mutate=True)
             # Read-only native authorization/status proves the actual app
             # binding; account unknown/login_required does not prevent login by screen.
@@ -500,8 +554,12 @@ def create_app(*, grant, bootstrap, backend, source=None, now=time.time):
                 "Authorization":"Bearer "+state.native_token},None)
             if reply.status!=200:
                 raise LocalDenied("local_app_session_expired",401)
-            try: reply.json()
+            try: status=reply.json()
             except (UnicodeError,ValueError): raise LocalDenied("local_response_invalid",502) from None
+            # Also fence a worker surviving a host launcher restart. Missing
+            # status proof (older server release) cannot authorize screen.
+            if status.get("server_send_active") is not False:
+                raise LocalDenied("local_send_flow_pending",409)
             state.screen_id=secrets.token_urlsafe(32)
             state.screen_until=min(int(state.now())+SCREEN_TTL,state.app_expiry,grant.expires)
             return JSONResponse({"state":"started","expires_at":state.screen_until})

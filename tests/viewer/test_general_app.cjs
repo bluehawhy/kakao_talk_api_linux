@@ -14,6 +14,8 @@ class Node{
 }
 const room="R".repeat(32),row="S".repeat(32),session="T".repeat(32),privilege="P".repeat(43),req="12345678-1234-4123-8123-123456789abc";
 const expiry=()=>Math.floor(Date.now()/1000)+300;
+const flowReceipt=(state,empty=false,outgoing=false)=>({state,stage:state,delivery_verified:false,composer_empty_verified:empty,outgoing_verified:outgoing});
+const flowKey="kakaoPendingSendFlow-v1";
 const scope="a".repeat(64),favoriteKey="kakaoGeneralFavorites-v1:"+scope;
 function fixture(registered=false,reply={},stored={}){
   const nodes={},calls=[],manual=[],events={},get=id=>nodes[id]??=new Node();
@@ -26,6 +28,8 @@ function fixture(registered=false,reply={},stored={}){
     "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"shared",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
     ["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",messages:[{status:"read",direction:"incoming",text:"<test>",timestamp:"오후 1:00"}]}),
     "/action":body=>body.action==="draft"?{state:"draft_verified"}:{state:"dispatched_unconfirmed"},
+    "/send-flow":()=>flowReceipt("outgoing_bubble_verified",true,true),
+    ["/send-flow/"+req]:()=>flowReceipt("outgoing_bubble_verified",true,true),
     ["/send/"+req]:()=>({state:"outgoing_bubble_verified"}),...reply};
   const world={Date,URL,token:"",manualRetryButtons:[get("screen-privilege-retry"),get("developer-privilege-retry")],privilegeCleanup:Promise.resolve(),
     manualStatus:t=>manual.push(["status",t]),validPrivilegeReceipt:d=>typeof d?.session_token==="string"&&/^[A-Za-z0-9_-]{43}$/.test(d.session_token)&&d.expires_at>Math.floor(Date.now()/1000),
@@ -36,7 +40,7 @@ function fixture(registered=false,reply={},stored={}){
     location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",
     localStorage:{getItem:k=>stored[k]||null,setItem:(k,v)=>stored[k]=v,removeItem:k=>delete stored[k]},
     document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(n,f){events[n]=f;}},
-    crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
+    crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(fn,ms){if(ms===1200)Promise.resolve().then(fn);},
     fetch:async(url,opts)=>{const rawPath=url.split("/v1/desktop-app")[1],path=rawPath==="/rooms?foreground_only=true"?"/rooms":rawPath,body=opts.body?JSON.parse(opts.body):undefined;
       calls.push({path,rawPath,body,opts});const d=path==="/rooms/refresh"?(routes[path]?.(body)??routes["/rooms"]?.()):routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
   vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual,events};
@@ -52,19 +56,23 @@ test("general starts default, cookie-only device check then enroll and scoped se
   assert.deepEqual(f.calls[2].body,{});assert.match(f.el("install-status").textContent,/로그인 확인/);
   assert.equal(f.el("register-code").value,"");assert.equal(f.el("registration-guide").hidden,true);assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
 });
-test("room selection, exact staging then one send, receipt query only, no guessed date",async()=>{
-  const f=fixture(true);await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
+test("room selection, one explicit send, exact server receipt clears composer and no guessed date",async()=>{
+  let state=flowReceipt("queued"),polls=0;
+  const f=fixture(true,{"/send-flow":()=>state,["/send-flow/"+req]:()=>{
+    polls++;return polls===1?flowReceipt("running"):flowReceipt("outgoing_bubble_verified",true,true);
+  }});await flush();await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   assert.equal(f.el("messages").children[0].children[0].textContent,"<test>");
   assert.equal(f.el("messages").children[0].children[1].textContent,"오후 1:00");
-  f.el("compose").value="test\ttext";await f.el("stage").fire("click");
-  assert.equal(f.calls.filter(x=>x.path==="/action").length,0);
-  f.el("compose").value="test";await f.el("stage").fire("click");
-  assert.equal(f.calls.at(-1).body.action,"draft");assert.equal(f.el("send").disabled,false);
-  await f.el("send").fire("click");assert.deepEqual(f.calls.find(x=>x.body?.action==="send").body,{action:"send",room_id:room,request_id:req,text:"test"});
-  assert.equal(f.el("send").disabled,true);assert.equal(f.stored["kakaoGeneralPending-v1"],req);
-  await f.el("send").fire("click");assert.equal(f.calls.filter(x=>x.body?.action==="send").length,1);
-  await f.el("check-send").fire("click");assert.equal(f.calls.filter(x=>x.path==="/send/"+req).length,1);assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
+  f.el("compose").value="test\ttext";await f.el("send").fire("click");
+  assert.equal(f.calls.filter(x=>x.path==="/send-flow").length,0);
+  f.el("compose").value="test";f.el("compose").fire("input");
+  assert.equal(f.el("stage").hidden,true);assert.equal(f.el("send").disabled,false);
+  await f.el("send").fire("click");
+  assert.deepEqual(f.calls.find(x=>x.path==="/send-flow").body,{room_id:room,request_id:req,text:"test"});
+  assert.equal(f.calls.filter(x=>x.path==="/action").length,0);assert.equal(polls,2);
+  assert.equal(f.el("compose").value,"");assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);assert.equal(f.stored[flowKey],undefined);
+  assert.equal(f.calls.filter(x=>x.path.startsWith("/room?")).length,2);
 });
 test("general room shows literal repeated UIA parent Name separately from an unread parsed body",async()=>{
   const raw="합성 발신자, <b>합성 카드</b>\n오전 9:08";
@@ -157,7 +165,7 @@ test("ambiguous recent names cannot rebind; stale favorite can be explicitly rem
   const li=f.el("favorites").children[0];assert.equal(li.children.length,2);await li.children[0].fire("click");assert.match(f.el("status").textContent,/하나로 확인하지 못했어요/);assert.equal(f.calls.filter(c=>c.body?.action==="rebind"||c.body?.action==="open").length,0);
   await li.children[1].fire("click");assert.equal(f.el("favorites").children.length,0);
 });
-test("developer disclosure starts collapsed; opening invalidates staged room and disables normal workspace",async()=>{
+test("developer disclosure starts collapsed; opening invalidates unsent room and disables normal workspace",async()=>{
   assert.match(html,/<details id="app-developer-disclosure" class="app-dev-disclosure">/);
   assert.match(html,/id="app-developer-summary"[^>]*aria-expanded="false"/);
   assert.match(html,/<details id="app-screen-disclosure" class="app-dev-disclosure">/);
@@ -166,7 +174,7 @@ test("developer disclosure starts collapsed; opening invalidates staged room and
   assert.match(html,/backdrop-filter:blur\(24px\)/);
   const f=fixture(true);await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
-  f.el("compose").value="safe synthetic draft";await f.el("stage").fire("click");
+  f.el("compose").value="safe synthetic draft";f.el("compose").fire("input");
   assert.equal(f.el("send").disabled,false);
   const panel=f.el("developer-disclosure");panel.open=true;await panel.fire("toggle");
   assert.equal(f.get("general-app").inert,true);
@@ -240,12 +248,12 @@ test("busy lifecycle, absent package and actual stopped process use distinct rea
   assert.match(f.el("install-status").textContent,/실행되지 않았습니다/);
   assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session"]);
 });
-test("loss of fresh account proof invalidates staged local room without dispatch or retry",async()=>{
+test("loss of fresh account proof invalidates unsent local room without dispatch or retry",async()=>{
   let observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
   const f=fixture(true,{"/status":()=>observation});
   await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
-  f.el("compose").value="synthetic draft";await f.el("stage").fire("click");
+  f.el("compose").value="synthetic draft";f.el("compose").fire("input");
   assert.equal(f.el("send").disabled,false);
   observation={installation:{client_ready:false,label:"확인 실패"},account_state:"logged_in",account_state_reason:"uia_unverified"}; // contradictory stale account
   await f.el("status-refresh").fire("click");
@@ -261,19 +269,19 @@ test("status uncertainty preserves a typed unsent draft; fresh login still requi
   await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="local unsent text";f.el("compose").fire("input");
-  assert.equal(f.el("stage").disabled,false);
+  assert.equal(f.el("send").disabled,false);
   observation={installation:{client_ready:false,label:"상태 확인"},account_state:"unknown",account_state_reason:"lifecycle_changed"};
   await f.el("status-refresh").fire("click");
   assert.match(f.el("install-status").textContent,/상태가 바뀌어 다시 확인 필요/);
   assert.equal(f.el("compose").value,"local unsent text");
-  const before=f.calls.length;await f.el("stage").fire("click");await f.el("room-refresh").fire("click");
+  const before=f.calls.length;await f.el("send").fire("click");await f.el("room-refresh").fire("click");
   assert.equal(f.calls.length,before);
   observation={installation:{client_ready:false,label:"설치 준비"},account_state:"unknown",account_state_reason:"lifecycle_unverified"};
   await f.el("status-refresh").fire("click");assert.match(f.el("install-status").textContent,/설치\/실행 상태 확인 필요/);
   observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
   await f.el("status-refresh").fire("click");
-  assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("stage").disabled,true);
-  await f.el("room-refresh").fire("click");assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("stage").disabled,false);
+  assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("send").disabled,true);
+  await f.el("room-refresh").fire("click");assert.equal(f.el("compose").value,"local unsent text");assert.equal(f.el("send").disabled,false);
 });
 test("unverified recent reason is precise; only proven nonempty asks to clear search and never retries",async()=>{
   const cases=[
@@ -341,38 +349,30 @@ test("shared normalizer preserves Unicode, whitespace and blank lines, rejects i
   assert.equal(norm("😀".repeat(510)+"\r\n끝"),"😀".repeat(510)+"\n끝");
   for(const invalid of ["", " \n ","가\r나","가\t나","가\x00나","가\x7f나","가\u0085나","가\u200b나","가\ud800나","가\udfff나"])assert.equal(norm(invalid),null);
 });
-test("general multiline textarea preserves exact LF/blank lines; only explicit verified send can dispatch",async()=>{
+test("general multiline textarea preserves exact LF/blank lines; only explicit Send posts",async()=>{
   assert.match(html,/<textarea id="app-compose"[^>]*>/);
   assert.doesNotMatch(html,/<textarea id="app-compose"[^>]*maxlength=/);
-  const f=fixture(true);await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
+  const f=fixture(true);await flush();await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="  한글👩‍💻\r\n\r\n끝\n ";
   f.el("compose").fire("input");
-  assert.equal(f.el("stage").disabled,false);
-  assert.equal(f.el("send").disabled,true);
+  assert.equal(f.el("stage").hidden,true);assert.equal(f.el("send").disabled,false);
   await f.el("compose").fire("keydown",{key:"Enter"});
-  await f.el("send").fire("click");
-  assert.equal(f.calls.filter(c=>c.path==="/action").length,0);
-  await f.el("stage").fire("click");
+  assert.equal(f.calls.filter(c=>c.path==="/send-flow").length,0);
   const exact="  한글👩‍💻\n\n끝\n ";
-  assert.equal(f.calls.at(-1).body.text,exact);
-  assert.equal(f.el("send").disabled,false);
-  f.el("compose").value=exact+"x";f.el("compose").fire("input");
-  assert.equal(f.el("send").disabled,true);await f.el("send").fire("click");
-  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
-  f.el("compose").value=exact;f.el("compose").fire("input");
   await f.el("send").fire("click");
-  assert.equal(f.calls.find(c=>c.body?.action==="send").body.text,exact);
+  assert.equal(f.calls.find(c=>c.path==="/send-flow").body.text,exact);
+  assert.equal(f.calls.filter(c=>c.path==="/action").length,0);
   await f.el("send").fire("click");
-  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,1);
+  assert.equal(f.calls.filter(c=>c.path==="/send-flow").length,1);
 });
-test("native multiline draft not verified stays protected; local text remains and send cannot run",async()=>{
-  const f=fixture(true,{"/action":()=>null});await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
+test("native multiline flow not verified stays protected; local text remains and another send cannot run",async()=>{
+  const f=fixture(true,{"/send-flow":()=>null});await flush();await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
-  f.el("compose").value="첫 줄\n둘째 줄";await f.el("stage").fire("click");
-  assert.equal(f.el("compose").value,"첫 줄\n둘째 줄");
+  f.el("compose").value="첫 줄\n둘째 줄";await f.el("send").fire("click");
+  assert.equal(f.el("compose").value,"첫 줄\n둘째 줄");assert.equal(f.el("compose").disabled,true);
   assert.equal(f.el("send").disabled,true);await f.el("send").fire("click");
-  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
+  assert.equal(f.calls.filter(c=>c.path==="/send-flow").length,1);
 });
 test("unregistered manual panel never requests a privilege or iframe",async()=>{
   const f=fixture(false);await flush();const screen=f.el("screen-disclosure");
@@ -504,4 +504,71 @@ test("manual recent refresh never discards local draft and failure retains conve
   assert.equal(f.el("compose").disabled,true);assert.equal(f.el("stage").disabled,true);
   verified=true;await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("room-title").textContent,"채팅방 선택");
+});
+
+test("pending flow retains typed text on uncertain receipt; same ID manual check only, no duplicate POST",async()=>{
+  let status=flowReceipt("dispatch_unknown"),polls=0;
+  const f=fixture(true,{"/send-flow":()=>flowReceipt("dispatch_unknown"),["/send-flow/"+req]:()=>{polls++;return status;}});
+  await flush();await f.el("rooms-refresh").fire("click");await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="합성 입력";await f.el("send").fire("click");
+  assert.equal(polls,8);assert.equal(f.el("compose").value,"합성 입력");assert.equal(f.el("compose").disabled,true);
+  assert.equal(f.stored["kakaoGeneralPending-v1"],req);assert.equal(f.stored[flowKey],req);
+  assert.ok(!Object.values(f.stored).includes("합성 입력"));await f.el("send").fire("click");
+  status=flowReceipt("outgoing_bubble_verified",false,true);await f.el("check-send").fire("click");
+  assert.equal(f.stored[flowKey],req);assert.equal(f.el("compose").value,"합성 입력");
+  status=flowReceipt("outgoing_bubble_verified",true,true);await f.el("check-send").fire("click");
+  assert.equal(f.stored[flowKey],undefined);assert.equal(f.el("compose").value,"");
+  assert.equal(f.calls.filter(c=>c.path==="/send-flow").length,1);
+});
+test("blocked flow unlocks only on positive empty proof, retains typed text and never auto re-sends",async()=>{
+  let proof=false;
+  const f=fixture(true,{"/send-flow":()=>flowReceipt("blocked"),["/send-flow/"+req]:()=>flowReceipt("blocked",proof,false)});
+  await flush();await f.el("rooms-refresh").fire("click");await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="합성 보존 문구";await f.el("send").fire("click");
+  await f.el("check-send").fire("click");assert.equal(f.stored[flowKey],req);assert.equal(f.el("send").disabled,true);
+  proof=true;await f.el("check-send").fire("click");
+  assert.equal(f.stored[flowKey],undefined);assert.equal(f.el("compose").value,"합성 보존 문구");assert.equal(f.el("send").disabled,false);
+  assert.equal(f.calls.filter(c=>c.path==="/send-flow").length,1);assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,1);
+});
+test("flow marker reload chooses status-only GET, legacy UUID remains old receipt, mismatched markers never clear",async()=>{
+  for(const [stored,path,expectedClear] of [
+    [{"kakaoGeneralPending-v1":req,[flowKey]:req},"/send-flow/"+req,true],
+    [{[flowKey]:req},"/send-flow/"+req,true],
+    [{"kakaoGeneralPending-v1":req},"/send/"+req,true],
+    [{"kakaoGeneralPending-v1":req,[flowKey]:"22345678-1234-4123-8123-123456789abc"},"/send/"+req,false]
+  ]){
+    const f=fixture(true,{},stored);await flush();
+    assert.equal(f.calls.filter(c=>c.path.startsWith("/send")).length,0);
+    await f.el("check-send").fire("click");assert.equal(f.calls.filter(c=>c.path===path).length,1);
+    assert.equal(f.calls.filter(c=>c.path==="/send-flow").length,0);
+    assert.equal(f.stored["kakaoGeneralPending-v1"]===undefined,expectedClear);
+  }
+});
+test("flow receipt missing flags, 404, storage failure, and manual mode retain request without unsafe resend",async()=>{
+  const f=fixture(true,{"/send-flow":()=>({state:"outgoing_bubble_verified"}),["/send-flow/"+req]:()=>null});
+  await flush();await f.el("rooms-refresh").fire("click");await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="합성 문구";await f.el("send").fire("click");
+  assert.equal(f.stored[flowKey],req);await f.el("check-send").fire("click");assert.equal(f.stored[flowKey],req);
+  const panel=f.el("screen-disclosure");panel.open=true;await panel.fire("toggle");
+  assert.equal(f.el("compose").value,"합성 문구");assert.equal(f.get("general-app").inert,true);
+  panel.open=false;await panel.fire("toggle");
+  assert.equal(f.stored[flowKey],req);assert.equal(f.el("compose").value,"합성 문구");
+  const broken=fixture(true);await flush();await broken.el("rooms-refresh").fire("click");await broken.el("recent").children[0].children[0].fire("click");
+  broken.world.localStorage.setItem=(k,v)=>{if(k==="kakaoGeneralPending-v1")throw Error("full");broken.stored[k]=v;};
+  broken.el("compose").value="합성 저장 실패";await broken.el("send").fire("click");
+  assert.equal(broken.calls.filter(c=>c.path==="/send-flow").length,0);assert.equal(broken.stored[flowKey],undefined);
+});
+
+test("conflicting flow and attachment markers are status-only; orphan photo receipt stays legacy",async()=>{
+  const stores=[
+    {"kakaoGeneralPending-v1":req,[flowKey]:req,"kakaoPendingPhoto-v1":req},
+    {"kakaoGeneralPending-v1":req,[flowKey]:req,"kakaoPendingPhoto-v1":"22345678-1234-4123-8123-123456789abc"}
+  ];
+  for(const stored of stores){
+    const f=fixture(true,{},stored);await flush();await f.el("check-send").fire("click");
+    assert.equal(f.calls.filter(c=>c.path==="/send-flow/"+req).length,1);assert.equal(stored[flowKey],req);assert.equal(f.el("send").disabled,true);
+    await f.el("photo-resolve").fire("click");assert.equal(stored["kakaoGeneralPending-v1"],req);
+  }
+  const orphan={"kakaoPendingPhoto-v1":req},f=fixture(true,{},orphan);await flush();await f.el("check-send").fire("click");
+  assert.equal(f.calls.filter(c=>c.path==="/send/"+req).length,1);assert.equal(orphan["kakaoPendingPhoto-v1"],undefined);
 });

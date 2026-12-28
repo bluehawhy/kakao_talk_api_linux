@@ -660,6 +660,8 @@ async def start_wine_install(authorization: str | None = Header(default=None)) -
     global restart_pending
     with phase(Phase.AUTHORIZE):
         authorize_viewer_session(authorization)
+    if _server_send_flow.busy():
+        raise HTTPException(409,detail={"code":"server_send_busy"})
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
         raise HTTPException(status_code=503, detail={"code": "restart_not_managed"})
     if lifecycle_busy():
@@ -700,6 +702,8 @@ def start_kakao_install(authorization: str | None = Header(default=None)) -> dic
     """Continue with KakaoTalk only after Wine is ready."""
     with phase(Phase.AUTHORIZE):
         authorize_viewer_session(authorization)
+    if _server_send_flow.busy():
+        raise HTTPException(409,detail={"code":"server_send_busy"})
     if lifecycle_busy():
         raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if reinstall_in_progress():
@@ -947,6 +951,8 @@ async def start_kakao_reinstall(
     global reinstall_task
     with phase(Phase.AUTHORIZE):
         authorize_viewer_session(authorization)
+    if _server_send_flow.busy():
+        raise HTTPException(409,detail={"code":"server_send_busy"})
     if lifecycle_busy():
         raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if os.environ.get("KAKAO_CONTAINER_MANAGED") != "1":
@@ -1069,7 +1075,7 @@ def lifecycle_allowed() -> bool:
 def lifecycle_guard(authorization):
     authorize_viewer_session(authorization)
     # After a successful stop during restart, the stage is stopped.
-    if not lifecycle_allowed():
+    if _server_send_flow.busy() or not lifecycle_allowed():
         raise reinstall.ReinstallError("client_lifecycle_unavailable")
 
 
@@ -1111,7 +1117,7 @@ async def client_lifecycle_action(body: LifecycleRequest, authorization: str | N
         if lifecycle_result["action"] != body.action:
             raise HTTPException(status_code=409, detail={"code": "client_lifecycle_conflict"})
         return lifecycle_result
-    if lifecycle_busy():
+    if lifecycle_busy() or _server_send_flow.busy():
         raise HTTPException(status_code=409, detail={"code": "client_lifecycle_busy"})
     if not lifecycle_allowed():
         raise HTTPException(status_code=409, detail={"code": "client_lifecycle_unavailable"})
@@ -2537,6 +2543,8 @@ def app_refresh_rooms(body: AppRoomRefreshRequest,request: Request,authorization
     # app-route middleware); native/localhost use their independent grant.
     def manual_guard():
         auth()
+        if _server_send_flow.busy():
+            raise NamedChatError("app_recent_send_pending")
         if privileged_viewers.has_live():
             raise NamedChatError("app_recent_manual_active")
         if lifecycle_busy() or reinstall_in_progress() or restart_pending:
@@ -3616,6 +3624,8 @@ def create_privileged_viewer(body: AppSessionRequest,request: Request):
     # transaction. Refresh checks existing grants under the same lock.
     try:
         with desktop_transaction(timeout=3):
+            if _server_send_flow.busy():
+                raise HTTPException(409,detail={"code":"server_send_busy"})
             receipt,screen=privileged_viewers.create(context)
     except DesktopError:
         raise HTTPException(409,detail={"code":"desktop_blocked"}) from None
@@ -3837,7 +3847,7 @@ def native_app_status(authorization: str|None=Header(default=None)):
                                         label="설치 파일 있음 · 카카오톡 실행 상태 미확인")
     data.update(account_state=observed,account_state_reason=reason,
                 account_state_source=account_source,client_process_state=process,
-                client_window_state=window)
+                client_window_state=window,server_send_active=_server_send_flow.busy())
     return JSONResponse(data,headers=NO_STORE)
 
 
@@ -4071,6 +4081,59 @@ def native_app_send_status(request: Request,request_id: UUID4,authorization: str
             _app_rooms.note_send_state(request.state.app_owner,internal_id,state,attempt=False)
         return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+# One-tap web send has a separate authenticated asynchronous receipt. Legacy
+# staged app/action, photo and /send remain unchanged; the underlying UUID
+# ledger namespace is shared to prevent cross-route replay.
+from app.handler.server_send_flow import ServerSendFlow
+
+def _server_send_work_guard():
+    if privileged_viewers.has_live():
+        raise NamedChatError("server_send_manual_active")
+    if lifecycle_busy() or reinstall_in_progress() or restart_pending:
+        raise NamedChatError("server_send_lifecycle_busy")
+
+
+_server_send_flow=ServerSendFlow(_current_chat,_app_rooms,work_guard=_server_send_work_guard)
+
+
+class AppSendFlowRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    room_id: StrictStr=Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
+    text: RoomMessageText=Field(min_length=1,max_length=512)
+    request_id: UUID4
+
+
+@app.post("/v1/desktop-app/send-flow",status_code=202)
+def start_app_send_flow(body: AppSendFlowRequest,request: Request,authorization: str|None=Header(default=None)):
+    context=_app_viewer_context.get()
+    if context is None:
+        raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
+    def auth():
+        # Explicit immutable authenticated context, not the request thread's
+        # ContextVar (the deferred desktop operation runs in a new thread).
+        app_viewers.check(context,authorization)
+    try:
+        internal_id=_app_request_id(context.principal,body.request_id)
+        receipt=_server_send_flow.submit(internal_id,context.owner,body.room_id,body.text,auth)
+        return JSONResponse(receipt,status_code=202,headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+@app.get("/v1/desktop-app/send-flow/{request_id}")
+def app_send_flow_status(request: Request,request_id: UUID4,authorization: str|None=Header(default=None)):
+    context=_app_viewer_context.get()
+    if context is None:
+        raise HTTPException(status_code=401,detail={"code":"app_viewer_session_expired"})
+    def auth():
+        app_viewers.check(context,authorization)
+    try:
+        internal_id=_app_request_id(context.principal,request_id)
+        return JSONResponse(_server_send_flow.status(internal_id,context.owner,auth),headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
 

@@ -675,8 +675,8 @@
         </div>
         <label class="sr-only" for="app-compose">메시지</label>
         <textarea id="app-compose" aria-describedby="app-compose-limit" placeholder="메시지 입력 · Enter로 줄바꿈" disabled></textarea>
-        <p id="app-compose-limit" class="subtitle">줄바꿈 포함 최대 512자 · 전송은 버튼으로만 실행합니다.</p>
-        <div class="controls app-action-row"><button id="app-stage" type="button" disabled>입력 확인</button><button id="app-send" type="button" disabled>전송</button><button id="app-check-send" type="button" disabled>전송 결과 확인</button><button id="app-recover-draft" type="button" hidden disabled>서버 빈 작성란 확인 후 입력 잠금 해제</button></div>
+        <p id="app-compose-limit" class="subtitle">줄바꿈 포함 최대 512자 · 전송 버튼을 누르면 서버가 작성란을 확인하고 한 번만 전송을 요청합니다.</p>
+        <div class="controls app-action-row"><button id="app-stage" type="button" hidden disabled>입력 확인</button><button id="app-send" type="button" disabled>전송</button><button id="app-check-send" type="button" disabled>전송 결과 확인</button><button id="app-recover-draft" type="button" hidden disabled>서버 빈 작성란 확인 후 입력 잠금 해제</button></div>
         <button type="button" id="app-photo-resolve" hidden>실제 사진 전송 결과 직접 확인 완료</button>
         <p id="app-draft-status" role="status" aria-live="polite"></p>
       </section>
@@ -4387,9 +4387,22 @@
       // through authenticated fetches and displayed via short-lived blob URLs.
       const mediaId=id=>typeof id==="string"&&/^[a-f0-9]{32}$/.test(id);
       const library=get("library"), lightbox=get("lightbox"), previews=new Set();
-      const photoKey="kakaoPendingPhoto-v1";
-      let photo=null,pendingPhoto=false,viewerURL="",nextPage=null,mediaRevision=0;
-      try{pendingPhoto=!!pending&&localStorage.getItem(photoKey)===pending;}catch{}
+      const photoKey="kakaoPendingPhoto-v1",flowKey="kakaoPendingSendFlow-v1";
+      let photo=null,pendingPhoto=false,pendingFlow=false,flowRoom="",flowSession="",flowText="",viewerURL="",nextPage=null,mediaRevision=0;
+      try{
+        const photoMarker=localStorage.getItem(photoKey),flowMarker=localStorage.getItem(flowKey);
+        if(flowMarker!==null){
+          // An orphan flow marker is still status-only; a crash may have
+          // occurred between the two durable writes or after dispatch.
+          if(!pending&&uuid(flowMarker))pending=flowMarker;
+          if(uuid(flowMarker)&&pending===flowMarker)pendingFlow=true;
+          if(!uuid(flowMarker)||pending!==flowMarker||photoMarker!==null)pendingBroken=true;
+        }else if(photoMarker!==null){
+          if(!pending&&uuid(photoMarker))pending=photoMarker;
+          if(!uuid(photoMarker)||pending!==photoMarker)pendingBroken=true;
+        }
+        pendingPhoto=!!pending&&photoMarker===pending&&!pendingFlow;
+      }catch{pendingBroken=true;}
       const sizeText=n=>n>=1048576?(n/1048576).toFixed(1)+" MB":Math.ceil(n/1024)+" KB";
       function clearPhoto(){
         if(!photo)return;
@@ -4538,10 +4551,15 @@
       conversation.addEventListener("drop",e=>{e.preventDefault();conversation.classList.remove("dragging");pickPhoto(e.dataTransfer.files);});
       ui.compose.addEventListener("paste",e=>{if(e.clipboardData?.files.length){e.preventDefault();pickPhoto(e.clipboardData.files);}});
       function finishPhoto(){
-        if(!remember(""))return false;
-        pendingPhoto=false;uncertain=false;
-        try{localStorage.removeItem(photoKey);}catch{}
-        return true;
+        if(pendingBroken||!pendingPhoto||!uuid(pending))return false;
+        const id=pending;
+        try{
+          const stored=localStorage.getItem(pendingKey);
+          if((stored!==null&&stored!==id)||localStorage.getItem(photoKey)!==id||localStorage.getItem(flowKey)!==null)throw Error("pending_storage_unverified");
+          if(stored===id)localStorage.removeItem(pendingKey);
+          localStorage.removeItem(photoKey);
+          pending="";pendingPhoto=false;uncertain=false;return true;
+        }catch(_){pendingBroken=true;return false;}
       }
       async function photoResult(state){
         if(state==="outgoing_bubble_verified"){
@@ -4558,8 +4576,16 @@
         if(!photo||photo.room!==room||ui.compose.value||account!=="logged_in"||roomNeedsReview||staged||uncertain||pending||pendingBroken)return;
         if(!window.confirm(ui["room-title"].textContent+" 방에 선택한 사진 한 장을 전송하고 원본을 서버에 보관할까요?"))return;
         const id=crypto.randomUUID(),file=photo.file;
-        try{localStorage.setItem(photoKey,id);}catch{draftNote("요청 번호를 기록할 수 없어 중단했어요.");return;}
-        if(!remember(id)){draftNote("요청 번호를 저장할 수 없어 사진 전송을 중단했어요.");return;}
+        try{
+          const reserved=await withFlowStorage(()=>{
+            if(pending||pendingBroken||localStorage.getItem(pendingKey)||localStorage.getItem(flowKey)||localStorage.getItem(photoKey))return false;
+            localStorage.setItem(photoKey,id);
+            if(remember(id))return true;
+            if(localStorage.getItem(photoKey)===id)localStorage.removeItem(photoKey);
+            return false;
+          });
+          if(!reserved){draftNote("이전 요청 기록을 확인하거나 요청 번호를 저장할 수 없어 사진 전송을 중단했어요.");return;}
+        }catch{draftNote("요청 번호를 기록할 수 없어 중단했어요.");return;}
         pendingPhoto=true;uncertain=true;clearPhoto();draftNote("사진과 대상 방 확인 중…");
         let d;
         try{d=await request("/photo",file,{"Content-Type":file.type,"X-Kakao-Request-Id":id,"X-Kakao-Room-Id":room});}
@@ -4572,14 +4598,14 @@
         await photoResult(d.state);
       }));
       get("photo-resolve").addEventListener("click",()=>run(async()=>{
-        if(!pendingPhoto||!pending||!window.confirm("실제 채팅방에서 전송 또는 취소 결과를 확인했나요? 이 기기의 전송 잠금만 해제합니다. 사진은 다시 보내지 않습니다."))return;
+        if(!pendingPhoto||!pending||pendingBroken||!window.confirm("실제 채팅방에서 전송 또는 취소 결과를 확인했나요? 이 기기의 전송 잠금만 해제합니다. 사진은 다시 보내지 않습니다."))return;
         if(finishPhoto()){draftNote("확인 잠금을 해제했어요. 사진을 다시 전송하지 않았습니다.");if(!room)await statusRead();}
       }));
       function draftNote(t){ui["draft-status"].textContent=t;}
       function clearRoom(){clearPhoto();clearMedia();room="";roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
-      function disconnectLocal(){setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
+      function disconnectLocal(){flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function sync(){
         const connected=!!session&&sessionExpiry>Date.now()/1000&&!!device&&expires>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
@@ -4604,14 +4630,14 @@
         get("photo-send").disabled=!photo||photo.room!==room||!accountReady||roomNeedsReview||locked();
         get("photo-remove").disabled=busy;
         get("photo-resolve").hidden=!pendingPhoto||!pending;
-        get("photo-resolve").disabled=busy;
+        get("photo-resolve").disabled=busy||pendingBroken;
         for(const key of ["library-add","library-refresh","library-more"])get(key).disabled=busy;
         const normalized=normalizeChatMessage(ui.compose.value);
         ui["compose-limit"].textContent=ui.compose.value.length&&normalized===null?
           "메시지는 공백만 입력할 수 없으며, 줄바꿈 포함 512자 이내로 작성해 주세요. 지원하지 않는 제어 문자는 입력하지 않습니다.":
           ((normalized===null?0:[...normalized].length)+"/512자 · Enter로 줄바꿈 · 전송은 버튼으로만 실행");
-        ui.stage.disabled=!accountReady||!room||roomNeedsReview||locked()||normalized===null;
-        ui.send.disabled=!accountReady||!room||roomNeedsReview||busy||!staged||uncertain||!!pending||pendingBroken||normalized!==staged;
+        ui.stage.hidden=true;ui.stage.disabled=true;
+        ui.send.disabled=!accountReady||!room||roomNeedsReview||locked()||!!photo||normalized===null;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
         for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=!accountReady||!connected||locked()||ui.recent.dataset.listState==="stale"||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
@@ -4653,7 +4679,12 @@
         if(screenDisclosure.open)document.getElementById("screen-panel").open=true;
         if(open&&!wasManual){
           ++manualGeneration;clearCredentials();clearTimeout(timer);
-          if(staged||room||rows.length||favs.length){uncertain=uncertain||!!staged;clearRoom();markListStale("수동 화면을 열었습니다. 목록 새로고침으로 다시 확인해 주세요.");draftNote("수동 화면을 열었습니다. 기존 작성란이 남아 있는지 확인하세요.");}
+          if(staged||room||rows.length||favs.length){
+            uncertain=uncertain||!!staged;
+            if(pendingFlow&&pending){if(room)roomNeedsReview=true;}else clearRoom();
+            markListStale("수동 화면을 열었습니다. 목록 새로고침으로 다시 확인해 주세요.");
+            draftNote("수동 화면을 열었습니다. 기존 작성란이 남아 있는지 확인하세요.");
+          }
         }
         mode=open?"manual":"general";app.hidden=false;app.inert=!!open;
         if(!screenDisclosure.open)destroyViewerFrame();
@@ -4692,12 +4723,12 @@
         if(!session||sessionExpiry<=Date.now()/1000){disconnectLocal();connectionPhase="error";sync();throw Error("session_expired");}
         return {...browser,Authorization:"Bearer "+session};
       }
-      async function request(path,body,binaryHeaders=null){
+      async function request(path,body,binaryHeaders=null,signal=null){
         const headers=authHeaders(path),requestEpoch=epoch;
         const connectionRoute=["/device/check","/session","/session/logout","/device/forget","/enroll"].includes(path);
         let res;
         try{res=await fetch(apiBase+prefix+path,{method:body===undefined?"GET":"POST",headers:{...headers,...(binaryHeaders||(body!==undefined?{"Content-Type":"application/json"}:{}))},
-          ...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"include"});}
+          ...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"include"});}
         catch(error){if((connectionRoute||path==="/status")&&requestEpoch===epoch)connectionPhase="error";throw error;}
         const data=await res.json().catch(()=>({}));
         if(requestEpoch!==epoch)throw Error("page_changed");
@@ -5094,14 +5125,6 @@
         ui.messages.scrollTop=ui.messages.scrollHeight;
       }
       ui["room-refresh"].addEventListener("click",()=>run(readRoom));
-      ui.stage.addEventListener("click",()=>run(async()=>{
-        const text=normalizeChatMessage(ui.compose.value);
-        if(account!=="logged_in"||!room||roomNeedsReview||staged||uncertain||pending||pendingBroken||text===null)return;
-        uncertain=true;draftNote("서버 작성란 확인 중…");
-        const d=await request("/action",{action:"draft",room_id:room,text});
-        if(d.state!=="draft_verified")throw Error("draft_unverified");
-        staged=text;uncertain=false;draftNote("서버 작성란 원문 일치 · 아직 보내지 않았습니다.");
-      }));
       function remember(id){
         try{if(id)localStorage.setItem(pendingKey,id);else localStorage.removeItem(pendingKey);pending=id;return true;}
         catch(_){pendingBroken=true;return false;}
@@ -5117,16 +5140,137 @@
           if(room)await readRoom();
         }
       }
+      // Ordinary text send: one durable UUID, one POST. All subsequent
+      // network operations for this request use its authenticated GET receipt.
+      const flowLabels=Object.freeze({
+        queued:"전송 요청 접수 · 서버 작성란 확인 대기",running:"서버 작성란 확인 및 전송 처리 중",
+        verifying:"발신 말풍선과 빈 작성란 확인 중",
+        outgoing_bubble_verified:"발신 말풍선 확인 · 빈 작성란 결과 확인 대기",
+        dispatched_unconfirmed:"전송 동작 실행 · 최종 확인 중. 다시 보내지 마세요.",
+        dispatch_unknown:"전송 결과 미확인. 다시 보내지 마세요.",
+        blocked:"전송 차단 · 작성란 확인 필요",already_present:"같은 발신 내용이 확인되어 전송하지 않았습니다."
+      });
+      const flowWaitStates=new Set(["queued","running","verifying","dispatched_unconfirmed","dispatch_unknown"]);
+      async function withFlowStorage(work){
+        if(typeof navigator!=="undefined"&&typeof navigator.locks?.request==="function")
+          return navigator.locks.request(pendingKey,{mode:"exclusive"},work);
+        return work();
+      }
+      async function reserveFlow(id){
+        try{return await withFlowStorage(()=>{
+          if(pending||pendingBroken||localStorage.getItem(pendingKey)||localStorage.getItem(flowKey)||localStorage.getItem(photoKey)){
+            pendingBroken=true;return false;
+          }
+          localStorage.setItem(flowKey,id);
+          try{
+            if(localStorage.getItem(flowKey)!==id||localStorage.getItem(pendingKey)||!remember(id)||
+               localStorage.getItem(pendingKey)!==id||localStorage.getItem(flowKey)!==id)throw Error("pending_storage_unverified");
+          }catch(_){
+            // No POST has occurred. Remove only our own marker/UUID; never
+            // remove another tab's request or let the same click retry.
+            try{if(localStorage.getItem(flowKey)===id)localStorage.removeItem(flowKey);
+                if(localStorage.getItem(pendingKey)===id)localStorage.removeItem(pendingKey);}catch{}
+            pendingBroken=true;return false;
+          }
+          pendingFlow=true;return true;
+        });}catch(_){
+          try{if(localStorage.getItem(flowKey)===id)localStorage.removeItem(flowKey);}catch{}
+          pendingBroken=true;return false;
+        }
+      }
+      async function finishFlow(ctx){
+        const id=ctx.id;
+        if(pendingBroken||!ctx.current())return false;
+        try{return await withFlowStorage(()=>{
+          if(!ctx.current())return false;
+          const stored=localStorage.getItem(pendingKey),marker=localStorage.getItem(flowKey);
+          if(marker!==id||(stored!==null&&stored!==id)||localStorage.getItem(photoKey)===id)throw Error("pending_storage_unverified");
+          if(stored===id)localStorage.removeItem(pendingKey);
+          // If removal fails the retained marker is status-only on reload.
+          localStorage.removeItem(flowKey);
+          pending="";pendingFlow=false;pendingBroken=false;return true;
+        });}catch(_){pendingBroken=true;return false;}
+      }
+      function flowContext(id){
+        const at=session,rev=epoch,selected=room;
+        return {id,at,rev,selected,current:()=>pending===id&&pendingFlow&&session===at&&epoch===rev&&mode==="general"};
+      }
+      function validFlowReceipt(d,id){
+        return d&&typeof d==="object"&&Object.hasOwn(flowLabels,d.state)&&d.delivery_verified===false&&
+          typeof d.composer_empty_verified==="boolean"&&typeof d.outgoing_verified==="boolean"&&
+          (d.request_id===undefined||d.request_id===id);
+      }
+      async function requestFlow(path,body,timeout=12000){
+        // A timed-out POST may already be accepted. Abort only transport,
+        // keep the durable pending ID, and never issue the POST again.
+        const controller=typeof AbortController==="function"?new AbortController():null;
+        const abortTimer=controller?setTimeout(()=>controller.abort(),timeout):null;
+        try{return await request(path,body,null,controller?.signal);}
+        finally{if(abortTimer!==null)clearTimeout(abortTimer);}
+      }
+      async function observeFlow(data,ctx,poll=false){
+        const deadline=Date.now()+30000;
+        for(let n=0;;n++){
+          if(!ctx.current())return;
+          if(!validFlowReceipt(data,ctx.id))throw Error("send_flow_receipt_unverified");
+          draftNote(flowLabels[data.state]);
+          const success=data.state==="outgoing_bubble_verified"&&data.outgoing_verified===true&&data.composer_empty_verified===true;
+          const safeBlocked=["blocked","already_present"].includes(data.state)&&data.outgoing_verified===false&&data.composer_empty_verified===true;
+          if(success||safeBlocked){
+            // A conflicting persisted marker is status-only: do not clear a
+            // potentially different request even if this GET says complete.
+            if(pendingBroken){draftNote(flowLabels[data.state]+" · 요청 기록 충돌. 실행기를 새로 확인해 주세요.");return;}
+            const exactView=!!flowRoom&&ctx.selected===flowRoom&&room===flowRoom&&ctx.at===flowSession&&
+              normalizeChatMessage(ui.compose.value)===flowText;
+            if(!await finishFlow(ctx)){draftNote("전송 결과는 확인했지만 요청 기록을 정리하지 못했습니다. 다시 보내지 마세요.");return;}
+            uncertain=false;
+            flowRoom=flowSession=flowText="";
+            if(success){
+              if(exactView&&session===ctx.at&&epoch===ctx.rev&&room===ctx.selected){
+                ui.compose.value="";roomNeedsReview=true;
+                if(account==="logged_in"){
+                  try{await readRoom();}catch(_){draftNote("새 발신 말풍선을 확인했습니다. 대화 목록은 다시 확인해 주세요. 수신/읽음 확인은 아닙니다.");return;}
+                }
+              }
+              draftNote("새 발신 말풍선과 빈 작성란을 확인했습니다. 수신/읽음 확인은 아닙니다.");
+            }else{
+              draftNote(data.state==="already_present"?"같은 발신 내용이 확인되어 전송하지 않았습니다. 작성 문구는 남겨 두었습니다.":"전송하지 않았고 빈 작성란을 확인했습니다. 작성 문구는 남겨 두었습니다.");
+            }
+            return;
+          }
+          // A blocked or uncertain native draft must not be overwritten.
+          uncertain=true;
+          if(!poll||!flowWaitStates.has(data.state)||n>=8||Date.now()>=deadline){
+            draftNote(flowLabels[data.state]+" · 전송 결과 확인을 이용하세요.");return;
+          }
+          await new Promise(resolve=>setTimeout(resolve,1200));
+          if(!ctx.current()||Date.now()>=deadline)return;
+          data=await requestFlow("/send-flow/"+ctx.id,undefined,Math.max(1,Math.min(5000,deadline-Date.now())));
+        }
+      }
       ui.send.addEventListener("click",()=>run(async()=>{
-        if(account!=="logged_in"||!room||roomNeedsReview||!staged||uncertain||pending||pendingBroken||normalizeChatMessage(ui.compose.value)!==staged)return;
-        if(!window.confirm("확인된 실제 작성란의 메시지를 전송할까요?"))return;
-        const text=staged,id=crypto.randomUUID();
-        if(!remember(id)){draftNote("전송 요청 기록을 저장할 수 없어 전송하지 않습니다.");return;}
-        staged="";uncertain=true;ui.compose.value="";draftNote("전송 결과 확인 중… 다시 보내지 마세요.");
-        const d=await request("/action",{action:"send",room_id:room,request_id:id,text});
-        await reconcile(d.state);
+        const text=normalizeChatMessage(ui.compose.value),selected=room,at=session,rev=epoch;
+        if(account!=="logged_in"||!selected||roomNeedsReview||staged||uncertain||pending||pendingBroken||photo||text===null)return;
+        const id=crypto.randomUUID();
+        if(!await reserveFlow(id)){draftNote("요청 기록을 안전하게 저장하지 못했습니다. 전송하지 않았습니다.");return;}
+        if(session!==at||epoch!==rev||room!==selected||account!=="logged_in")return;
+        flowRoom=selected;flowSession=at;flowText=text;uncertain=true;draftNote("전송 요청 중 · 작성 문구는 결과 확인 전까지 잠겨 있습니다.");sync();
+        const ctx=flowContext(id);
+        try{const d=await requestFlow("/send-flow",{room_id:selected,text,request_id:id});await observeFlow(d,ctx,true);}
+        catch(_){if(ctx.current())draftNote("전송 결과를 확인하지 못했습니다. 작성 문구를 유지합니다. 다시 보내지 말고 전송 결과 확인을 이용하세요.");}
       }));
-      ui["check-send"].addEventListener("click",()=>run(async()=>{if(uuid(pending)){const d=await request("/send/"+pending);await reconcile(d.state);}}));
+      ui["check-send"].addEventListener("click",()=>run(async()=>{
+        if(!uuid(pending))return;
+        if(pendingFlow){
+          const ctx=flowContext(pending);
+          try{const d=await requestFlow("/send-flow/"+ctx.id,undefined,5000);await observeFlow(d,ctx);}
+          catch(_){if(ctx.current())draftNote("전송 결과를 확인하지 못했습니다. 다시 보내지 말고 화면 연결 또는 전송 결과 확인을 이용하세요.");}
+        }else{
+          const d=await request("/send/"+pending);
+          if(pendingBroken){draftNote("요청 기록이 일치하지 않습니다. 상태 조회만 허용하며 다시 보내지 않습니다.");return;}
+          await reconcile(d.state);
+        }
+      }));
       ui.compose.addEventListener("input",sync);ui["register-code"].addEventListener("input",sync);
       for(const summary of [developerSummary,screenSummary])summary.addEventListener("click",event=>{if(busy)event.preventDefault();});
       for(const disclosure of [developerDisclosure,screenDisclosure])disclosure.addEventListener("toggle",syncManualMode);
@@ -5143,7 +5287,7 @@
           download:id=>buildFetch(buildPath+"/"+encodeURIComponent(id)+"/download",undefined,true,true)
         });
       }
-      window.addEventListener("pagehide",()=>{clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
+      window.addEventListener("pagehide",()=>{flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
       if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
       say("브라우저 등록 상태 확인 중…");sync();
       run(async()=>{

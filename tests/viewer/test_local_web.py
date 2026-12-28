@@ -47,9 +47,9 @@ class LocalWebTests(unittest.TestCase):
         self.assertIn('credentials:"same-origin"', self.local)
         self.assertIn('pendingKey="kakaoGeneralPending-v1"', self.local)
         self.assertIn('photoKey="kakaoPendingPhoto-v1"', self.local)
-        for guard in ('request("/rooms/refresh",{})','if(ui.compose.value||photo)', 'normalizeChatMessage(ui.compose.value)!==staged',
-                      'roomNeedsReview||!staged||uncertain||pending||pendingBroken',
-                      'request("/send/"+pending)', 'request("/photo",file',
+        for guard in ('request("/rooms/refresh",{})','if(ui.compose.value||photo)', 'normalizeChatMessage(ui.compose.value)===flowText',
+                      'roomNeedsReview||staged||uncertain||pending||pendingBroken||photo',
+                      'request("/send/"+pending)', 'requestFlow("/send-flow",{room_id:selected,text,request_id:id})','request("/photo",file',
                       'rows=d.rooms.slice(0,5);favs=d.favorites;'):
             self.assertIn(guard, self.local)
 

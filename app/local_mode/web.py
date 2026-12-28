@@ -10,7 +10,7 @@ import hashlib
 LOCAL_ORIGIN = "http://127.0.0.1:8080"
 LOCAL_API_BASE = LOCAL_ORIGIN + "/local/api"
 # Re-audit every production frontend change before accepting its rendered copy.
-SOURCE_SHA256 = "fe7256d875b5f51c55e1545df3230cc109386a3d2b16a3c2ebb32c1815123fae"
+SOURCE_SHA256 = "28c1007afea13e413474c87ce004c59c693c79b03de8e5ea77826bff40f9b112"
 
 
 def _once(source: str, anchor: str, replacement: str) -> str:
@@ -187,7 +187,7 @@ def render_local_web(source: str) -> str:
                     '      function syncManualMode(){developerDisclosure.open=false;screenDisclosure.open=false;}\n')
     source = _block(source, "      function safeBuildOrigin(){", "      async function buildFetch(",
                     '      function safeBuildOrigin(){throw Error("local_remote_build_disabled");}\n')
-    source = _block(source, "      function authHeaders(path){", "      async function request(path,body,binaryHeaders=null){", """
+    source = _block(source, "      function authHeaders(path){", "      async function request(path,body,binaryHeaders=null,signal=null){", """
       function authHeaders(path){
         if(location.origin!=="http://127.0.0.1:8080"||apiBase!==location.origin+"/local/api")
           throw Error("local_origin_required");
@@ -203,8 +203,8 @@ def render_local_web(source: str) -> str:
 """)
     source = _once(source, 'credentials:"include",cache:"no-store",redirect:"error"});\n        if(!response.ok)throw Error("media_missing");',
                    'credentials:"same-origin",cache:"no-store",redirect:"error"});\n        if(!response.ok)throw Error("media_missing");')
-    source = _once(source, '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"include"});}',
-                   '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:"same-origin"});}')
+    source = _once(source, '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"include"});}',
+                   '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"same-origin"});}')
     source = _block(source, "      async function migrateFavorites(){", "      function renderRooms(){",
                     "      async function migrateFavorites(){return false;}\n")
     status_anchor = ('        const d=await readAppStatus().catch(error=>{\n'
