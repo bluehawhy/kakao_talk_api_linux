@@ -11,7 +11,7 @@ SOURCE = (Path(__file__).parents[2] / "docker/entrypoint.sh").read_text()
 # Omit the top-level X server/API startup and production process monitor.
 BOOTSTRAP = (
     SOURCE[SOURCE.index("set_state() {"):SOURCE.index("cleanup() {")]
-    + SOURCE[SOURCE.index("launch_kakao() {"):SOURCE.index("# Reconcile persistent")]
+    + SOURCE[SOURCE.index("log_wine_clock() {"):SOURCE.index("# Reconcile persistent")]
 ).replace("/opt/installer", "$TEST_ROOT/installer").replace("/tmp/kakao-", "$TEST_ROOT/kakao-")
 
 STUBS = r"""

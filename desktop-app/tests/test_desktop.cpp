@@ -315,17 +315,17 @@ private slots:
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QCOMPARE(favorites->count(),21);
         QCOMPARE(favorites->item(20)->text(),QStringLiteral("★ Saved 20"));
-        QCOMPARE(recent->count(),6);
+        QCOMPARE(recent->count(),5);
         QVERIFY(!favorites->item(20)->data(Qt::UserRole).toJsonObject().value("can_open").toBool());
         QCOMPARE(api.openCalls,0);
     }
-    void recentMaximumTenAndIndependentScroll(){
+    void recentMaximumFiveAndIndependentScroll(){
         FakeApi api;
         api.loggedIn=true;
         api.recentCount=12;
         api.migratedFavoriteCount=21;
         MainWindow window(&api);window.show();
-        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/recent-ten");
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/recent-five");
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
         window.findChild<QPushButton*>("enrollDevice")->click();
         window.findChild<QPushButton*>("connectServer")->click();
@@ -335,16 +335,16 @@ private slots:
         auto *status=window.findChild<QLabel*>("connectionStatus");
         refresh->click();
         QCoreApplication::processEvents();
-        QCOMPARE(recent->count(),10);
+        QCOMPARE(recent->count(),5);
         QCOMPARE(favorites->count(),21);
-        QVERIFY(status->text().contains(QStringLiteral("10개 확인")));
+        QVERIFY(status->text().contains(QStringLiteral("5개 확인")));
         QVERIFY(recent->height()<=230);
-        QVERIFY(recent->verticalScrollBar()->maximum()>0);
+        QCOMPARE(recent->verticalScrollBarPolicy(),Qt::ScrollBarAsNeeded);
         const auto windowSize=window.size();
         const auto listHeight=recent->height();
-        recent->scrollToItem(recent->item(9),QAbstractItemView::PositionAtBottom);
-        QVERIFY(recent->verticalScrollBar()->value()>0);
-        QCOMPARE(recent->item(9)->data(Qt::UserRole).toJsonObject().value("id").toString(),QString("9"));
+        recent->scrollToItem(recent->item(4),QAbstractItemView::PositionAtBottom);
+        QVERIFY(recent->viewport()->rect().intersects(recent->visualItemRect(recent->item(4))));
+        QCOMPARE(recent->item(4)->data(Qt::UserRole).toJsonObject().value("id").toString(),QString("4"));
         QCOMPARE(window.size(),windowSize);
         QCOMPARE(recent->height(),listHeight);
         QCOMPARE(api.openCalls,0);
@@ -382,7 +382,7 @@ private slots:
         QVERIFY(api.sessionBodyEmpty);
         btn("refreshRooms")->click();
         auto *rooms=window.findChild<QListWidget*>("recentRooms");
-        QVERIFY(rooms);QCOMPARE(rooms->count(),6);
+        QVERIFY(rooms);QCOMPARE(rooms->count(),5);
         // All rows share the same label. Only the opaque selected row ID may be sent.
         QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(2)).center());
         QVERIFY(!btn("openRoom"));

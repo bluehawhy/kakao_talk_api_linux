@@ -1,6 +1,42 @@
 #!/bin/sh
 set -eu
 
+# The container image owns /etc/localtime (Asia/Seoul). Wine 11.8's
+# Windows CRT cannot interpret the Linux IANA string TZ=Asia/Seoul;
+# it can calculate a zero offset even while the Linux clock is +0900.
+# Let both Win32 and CRT use the image's real system zone, not a TZ override.
+# A Korean POSIX fallback is needed only if an external mount replaced the
+# expected localtime link. Preserve other explicitly configured TZ values.
+configure_timezone() {
+  case "${TZ:-}" in
+    ""|Asia/Seoul|:Asia/Seoul|ROK|:ROK)
+      localtime_target=$(readlink -f /etc/localtime 2>/dev/null || true)
+      seoul_target=$(readlink -f /usr/share/zoneinfo/Asia/Seoul 2>/dev/null || true)
+      if [ -n "$seoul_target" ] && [ "$localtime_target" = "$seoul_target" ]; then
+        unset TZ
+        KAKAO_TIMEZONE_MODE=korea_localtime
+      else
+        TZ=KST-9
+        export TZ
+        KAKAO_TIMEZONE_MODE=korea_posix
+      fi ;;
+    KST-9)
+      KAKAO_TIMEZONE_MODE=korea_posix ;;
+    *)
+      KAKAO_TIMEZONE_MODE=admin_override ;;
+  esac
+  linux_offset=$(date '+%z' 2>/dev/null || true)
+  case "$linux_offset" in
+    [+-][0-9][0-9][0-9][0-9]) ;;
+    *) linux_offset=unknown ;;
+  esac
+  printf 'KAKAO_TIMEZONE mode=%s linux_offset=%s\n' "$KAKAO_TIMEZONE_MODE" "$linux_offset"
+  if [ "$KAKAO_TIMEZONE_MODE" != admin_override ] && [ "$linux_offset" != +0900 ]; then
+    echo 'KAKAO_TIMEZONE warning=linux_kst_unverified' >&2
+  fi
+}
+configure_timezone
+
 # Dashboard runtime variables can override the Docker image PATH. Keep every
 # Wine command on the pinned staging build used to create this image.
 WINE_RUNTIME_BIN=/opt/wine-11.8-staging-amd64-wow64/bin
@@ -260,12 +296,32 @@ if seen == 0:
 PY
 }
 
+# Run once on the existing ready Wine prefix before the ordinary launch.
+# A diagnostic failure does not block the application, change a registry
+# value, reset the prefix, or dispatch any GUI action.
+log_wine_clock() {
+  if [ ! -r /opt/kakao/kakao-clock-probe.exe ]; then
+    echo 'KAKAO_WINE_CLOCK probe=unavailable'
+    return
+  fi
+  set --
+  if [ "${KAKAO_TIMEZONE_MODE:-admin_override}" != admin_override ]; then
+    set -- --expect-kst
+  fi
+  if timeout --foreground --signal=TERM --kill-after=2s 8s wine /opt/kakao/kakao-clock-probe.exe "$@"; then
+    echo 'KAKAO_WINE_CLOCK probe=complete'
+  else
+    echo 'KAKAO_WINE_CLOCK probe=unverified'
+  fi
+}
+
 launch_kakao() {
   exe="$1"
   set_install_mode installed
   executable_size=$(wc -c < "$exe" | tr -d '[:space:]')
   echo "KAKAO_INSTALL_RESULT=success executable=${exe##*/} bytes=$executable_size installer_exit=${installer_status:-not_run}"
   echo "KakaoTalk executable confirmed as a non-empty file in the Wine prefix."
+  log_wine_clock
   if kakao_client_visible; then
     echo "KakaoTalk window is already open; skipping a duplicate launch."
     set_state launching
