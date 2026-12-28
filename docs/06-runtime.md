@@ -18,6 +18,18 @@
 
 ## 설치 진행 단계와 Wine Mono 창
 
+### 카카오톡 화면 시간대 (한국 표준시)
+
+Desktop 컨테이너 이미지 자체의 `/etc/localtime`을 `/usr/share/zoneinfo/Asia/Seoul`로 연결하고 `/etc/timezone`도 맞춥니다. 호스트 시간·시간대, 기존 Wine 데이터/계정, 보낸 메시지 시간 원문은 바꾸지 않습니다. Wine 11.8의 Windows CRT는 Linux IANA 형식 `TZ=Asia/Seoul`을 숫자 offset으로 잘못 해석할 수 있기 때문에, 기본 한국 환경의 해당 변수를 제거해 Win32의 시스템 시간대를 따르게 합니다. 외부 마운트로 localtime 링크가 다르면 한국 고정 POSIX `KST-9`로 fallback합니다. 다른 명시적인 관리자 TZ override는 보존합니다(Windows CRT와 호환되는 POSIX 형식이어야 하며 다른 IANA override의 CRT 호환성을 보장하지 않습니다).
+
+새 부팅 때 `KAKAO_TIMEZONE` 로그의 `linux_offset=+0900` 및 `KAKAO_WINE_CLOCK`의 `win32_offset_min=540`, `win32_bias_min=-540`, `msvcrt_now_min=540`, `ucrt_now_min=540`, 겨울·여름 offset 540 및 `kst_verified=1`을 확인합니다. `korea_key=1`은 Win32의 Korea Standard Time 매핑을 뜻합니다. Clock probe는 로그인/창 활성화/레지스트리 변경 없이 읽기만 하며, 제한 시간 8초 및 미확인 기록으로 종료하고 일반 앱 시작을 막지 않습니다.
+
+```sh
+docker compose logs kakao-desktop | grep -E 'KAKAO_TIMEZONE|KAKAO_WINE_CLOCK'
+# 기본 Asia/Seoul 이미지로 실제 Windows 시간을 추가 확인 (읽기 전용)
+docker compose exec -T kakao-desktop env -u TZ wine /opt/kakao/kakao-clock-probe.exe --expect-kst
+```
+
 설치 진단은 `kakao-desktop` 로그에서 확인할 수 있습니다. `KAKAO_INSTALL_DISCOVERY`는 시작 모드, 확인된 실행 파일 이름, 기존 설치 재사용·Wine 복구·재시도 차단·설치 검증을 구분합니다. `KAKAO_INSTALLER_UI`는 설치 단계, OCR 버튼 후보 수와 제외 사유, 클릭 요청/확인 여부, 이후 창 관찰과 시간 초과를 JSON으로 기록합니다. `transition_observed` 중 `known_next_step`은 알려진 다음 단계이고, `changed_title_unmapped`는 창만 바뀌었음을 뜻합니다. 설치 OCR 진단에는 화면·OCR 원문, 창 제목, 사용자 경로, 자격 증명을 남기지 않습니다.
 
 설치가 완료되면 기존 설치 버튼이 **재설치**로 바뀝니다. 화면 세션으로 연결한 뒤 버튼을 눌러 확인하면 `POST /v1/kakao/reinstall`에 요청합니다. 완료 화면에서 확인창을 자동으로 열지 않습니다. 재설치는 `Program Files` 또는 `Program Files (x86)` 아래의 `Kakao/KakaoTalk`에 있는 단일 Windows 패키지와 사용자별 `AppData/Local/Programs/Kakao/KakaoTalk`의 검증된 최신 Qt 설치본만 대상으로 합니다. `Programs` 밖의 카카오톡 캐시와 프로필은 설치 파일로 취급하지 않습니다. 사용자 지정 경로, 심볼릭 링크, 실행 중인 카카오톡 프로세스를 안전하게 확인할 수 없는 경우에는 이동·삭제하지 않습니다. Wine 환경과 사용자 프로필을 삭제하지 않지만 카카오톡 로그인이나 PC 인증은 다시 필요할 수 있습니다.

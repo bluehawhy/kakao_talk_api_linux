@@ -620,9 +620,9 @@
         </dialog>
     <div id="app-chat-layout" class="app-layout" hidden>
       <section class="card app-card app-sidebar" aria-label="채팅 목록">
-        <div class="controls"><h2 id="app-recent-heading">최근 채팅 최대 10개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
+        <div class="controls"><h2 id="app-recent-heading">최근 채팅 최대 5개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
         <p id="app-rooms-status" role="status" aria-live="polite"></p>
-        <small id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 10개 표시합니다. 확인된 항목이 적으면 더 적게 표시돼요.</small>
+        <small id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 5개 표시합니다. 확인된 항목이 적으면 더 적게 표시돼요.</small>
         <ul id="app-recent" class="app-rooms" tabindex="0" aria-labelledby="app-recent-heading" aria-describedby="app-recent-hint"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
         <small>즐겨찾기는 등록된 기기끼리 공유되며 서버에 최대 20개 저장돼요.</small>
@@ -4922,7 +4922,7 @@
           if(!current())return;
           const unverified=d.list_state!=="read";
           ui.recent.dataset.listState=unverified?"unverified":"verified";
-          rows=unverified?[]:d.rooms.slice(0,10);
+          rows=unverified?[]:d.rooms.slice(0,5);
           favs=d.favorites.map(f=>({...f,can_open:!unverified&&f.can_open===true}));
           renderRooms();
           ui["rooms-status"].textContent=[unverified?recentListHint(d.list_reason):"",migrationWarning].filter(Boolean).join(" ");

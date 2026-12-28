@@ -14,7 +14,7 @@ from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation,
 from app.uia.search_row_names import list_room_title, _NAME_SOURCES
 
 
-RECENT_VISIBLE_LIMIT=10
+RECENT_VISIBLE_LIMIT=5
 
 
 def reject(code):
@@ -269,7 +269,7 @@ class AppRooms:
             if session.snapshot!=snapshot:
                 # Preserve exact transient bindings across unrelated list
                 # changes. A previously bound favorite can remain outside
-                # the displayed ten ONLY while its same complete row is visible.
+                # the displayed five ONLY while its same complete row is visible.
                 # A vanished, changed or duplicate row still needs rebind.
                 prior=session.snapshot
                 kept={}

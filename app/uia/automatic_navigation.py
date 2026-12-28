@@ -16,7 +16,7 @@ from app.uia.ownership_probe import ClipRecovery
 
 _GOOD = {"uia_value", "msaa_value", "win32_value"}
 # Registered app recent list only: permit a bounded taller viewport while
-# still proving *all* visible rows, including rows after the displayed ten.
+# still proving *all* visible rows, including rows after the displayed five.
 RECENT_CANDIDATE_LIMIT=16
 
 

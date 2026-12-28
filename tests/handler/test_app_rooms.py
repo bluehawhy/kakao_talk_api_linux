@@ -111,7 +111,7 @@ class AppRoomsTests(unittest.TestCase):
         service,active=self._reveal_fixture(self._missing_search(),data,data)
         result=service.list("owner",Mock())
         self.assertEqual(result["list_state"],"read")
-        self.assertEqual([row["name"] for row in result["rooms"]],[f"Title-{i}" for i in range(10)])
+        self.assertEqual([row["name"] for row in result["rooms"]],[f"Title-{i}" for i in range(5)])
         active._request_search_focus.assert_called_once_with()
         self.assertEqual(active.snapshot_names.call_count,3)
         self.assertEqual([call[0] for call in active.method_calls],
@@ -217,7 +217,7 @@ class AppRoomsTests(unittest.TestCase):
         service._main=Mock(return_value=active)
         auth=Mock()
         result=service.list("Bearer one",auth)
-        self.assertEqual(len(result["rooms"]),10)
+        self.assertEqual(len(result["rooms"]),5)
         ticket=result["rooms"][0]["id"]
         saved=service.action("Bearer one","favorite",ticket,auth,principal="device-one")
         favorites=service.list("Bearer one",auth,principal="device-one")
@@ -440,12 +440,12 @@ class AppRoomsTests(unittest.TestCase):
                     current.draft.assert_not_called();current.send.assert_not_called()
 
     @patch("app.handler.app_rooms.desktop_transaction")
-    def test_refresh_preserves_bound_favorite_visible_outside_ten_without_cross_device_binding(self,transaction):
+    def test_refresh_preserves_bound_favorite_visible_outside_five_without_cross_device_binding(self,transaction):
         service,current,active,auth,row,favorite=self._target_open_fixture(height=900)
-        moved=frame(tuple(f"Other-{i}, preview, now" for i in range(10))+("Alpha, same preview, yesterday",),height=900)
+        moved=frame(tuple(f"Other-{i}, preview, now" for i in range(5))+("Alpha, same preview, yesterday",),height=900)
         active.snapshot_names.return_value=moved
         latest=service.list("first session",auth,principal="device-one")
-        self.assertEqual(len(latest["rooms"]),10)
+        self.assertEqual(len(latest["rooms"]),5)
         self.assertTrue(latest["favorites"][0]["can_open"])
         self.assertNotIn("Alpha",[r["name"] for r in latest["rooms"]])
         other=service.list("other session",auth,principal="device-two")
@@ -457,11 +457,11 @@ class AppRoomsTests(unittest.TestCase):
         current.hybrid.select_open.assert_not_called()
         def attempt(shell,data,selected,name,*,authorize,selection_guard):
             selection_guard()
-            self.assertEqual(selected[2],710)
+            self.assertEqual(selected[2],410)
             return SimpleNamespace(title=name)
         current.hybrid.select_open.side_effect=attempt
         self.assertEqual(service.action("first session","open",favorite,auth,principal="device-one")["name"],"Alpha")
-        active.snapshot_names.return_value=frame(tuple(f"Other-{i}, preview, now" for i in range(10)),height=900)
+        active.snapshot_names.return_value=frame(tuple(f"Other-{i}, preview, now" for i in range(5)),height=900)
         self.assertFalse(service.list("first session",auth,principal="device-one")["favorites"][0]["can_open"])
         with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
             service.action("first session","open",favorite,auth,principal="device-one")
@@ -469,11 +469,11 @@ class AppRoomsTests(unittest.TestCase):
         current.draft.assert_not_called();current.send.assert_not_called()
 
     @patch("app.handler.app_rooms.desktop_transaction")
-    def test_removed_shared_favorite_does_not_preserve_ticket_outside_ten(self,transaction):
+    def test_removed_shared_favorite_does_not_preserve_ticket_outside_five(self,transaction):
         service,current,active,auth,row,favorite=self._target_open_fixture(height=900)
         service.registry.list_favorites("device-two")
         service.registry.delete_favorite("device-two",favorite)
-        active.snapshot_names.return_value=frame(tuple(f"Other-{i}, preview, now" for i in range(10))+("Alpha, same preview, yesterday",),height=900)
+        active.snapshot_names.return_value=frame(tuple(f"Other-{i}, preview, now" for i in range(5))+("Alpha, same preview, yesterday",),height=900)
         result=service.list("first session",auth,principal="device-one")
         self.assertEqual(result["favorites"],[])
         self.assertNotIn(row,service._session("first session").tickets)
@@ -497,7 +497,7 @@ class AppRoomsTests(unittest.TestCase):
         current.draft.assert_not_called();current.send.assert_not_called()
 
     @patch("app.handler.app_rooms.desktop_transaction")
-    def test_current_verified_count_max_ten_and_all_other_rows_must_be_read(self,transaction):
+    def test_current_verified_count_max_five_and_all_other_rows_must_be_read(self,transaction):
         for count in (3,10,13,16,17):
             with self.subTest(count=count):
                 data=frame(tuple(f"Room-{i}, synthetic preview, now" for i in range(count)),height=1000,row_height=50)
@@ -506,13 +506,13 @@ class AppRoomsTests(unittest.TestCase):
                 active.ensure_tab.assert_called_once_with("chats")
                 service._main.assert_called_once()
                 self.assertEqual(service._main.call_args.kwargs["activate"],False)
-                self.assertEqual(len(result["rooms"]),min(10,count) if count<=16 else 0)
+                self.assertEqual(len(result["rooms"]),min(5,count) if count<=16 else 0)
                 self.assertEqual(result["list_state"],"read" if count<=16 else "unverified")
         clipped=frame(tuple(f"Room-{i}, synthetic preview" for i in range(13)),height=640,row_height=50)
         service,active=self._reveal_fixture(clipped,clipped)
         self.assertEqual(service.list("owner",Mock())["list_reason"],"app_recent_geometry_unverified")
         bad=frame(tuple(f"Room-{i}, synthetic preview" for i in range(13)),height=1000,row_height=50)
-        bad["names"].pop() # even a row after ten cannot be silently skipped
+        bad["names"].pop() # even a row after five cannot be silently skipped
         service,active=self._reveal_fixture(bad,bad)
         result=service.list("owner",Mock())
         self.assertEqual(result["rooms"],[])

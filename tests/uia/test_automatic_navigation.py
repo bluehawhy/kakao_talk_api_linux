@@ -423,7 +423,7 @@ class AutomaticNavigationTests(unittest.TestCase):
         with patch.object(self.active,"snapshot_names",return_value=data):
             fresh=self.active.verify_query(Mock(),entry.name,recover=False,list_proof=selected["_query_list_proof"])
             self.assertEqual(tuple(_uia_result_choice(fresh)[1:6]),entry.geometry)
-        # A hidden duplicate beyond the ten displayed items still vetoes.
+        # A hidden duplicate beyond the five displayed items still vetoes.
         other=frame(labels[:-1]+(labels[9],),row_height=36)
         with patch.object(self.active,"snapshot_names",return_value=other):
             with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):

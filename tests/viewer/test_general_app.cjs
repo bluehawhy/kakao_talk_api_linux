@@ -311,12 +311,12 @@ test("unverified recent cannot open returned stale rows; durable favorite metada
   assert.equal(li.children.some(c=>c.textContent==="재연결"),false);
   await li.children[0].fire("click");assert.equal(f.calls.filter(c=>c.body?.action==="open"||c.body?.action==="rebind").length,0);
 });
-test("verified recent caps at ten, permits fewer verified rows and clears previous unverified explanation",async()=>{
+test("verified recent caps at five, permits fewer verified rows and clears previous unverified explanation",async()=>{
   let verified=false;
-  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:verified?"read":"unverified",list_reason:"app_recent_unverified",rooms:verified?Array.from({length:12},(_,i)=>({id:String(i).padStart(32,"0"),name:"채팅 "+i,can_open:true,favorite:false})):[],favorites:[]})});
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:verified?"read":"unverified",list_reason:"app_recent_unverified",rooms:verified?Array.from({length:8},(_,i)=>({id:String(i).padStart(32,"0"),name:"채팅 "+i,can_open:true,favorite:false})):[],favorites:[]})});
   await flush();await f.el("connect").fire("click");assert.notEqual(f.el("rooms-status").textContent,"");
   verified=true;await f.el("rooms-refresh").fire("click");
-  assert.equal(f.el("recent").children.length,10);assert.equal(f.el("recent").dataset.listState,"verified");assert.equal(f.el("rooms-status").textContent,"");
+  assert.equal(f.el("recent").children.length,5);assert.equal(f.el("recent").dataset.listState,"verified");assert.equal(f.el("rooms-status").textContent,"");
 });
 
 test("missing or unexpected list_state never exposes native room actions, even with purported rows",async()=>{
@@ -417,8 +417,8 @@ test("late manual grant after closing is revoked and never attached to UI",async
 test("fewer verified recent rows stay exact; recent scroll is independent of favorites",async()=>{
   const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:"read",rooms:[{id:row,name:"테스트",can_open:true}],favorites:[{id:"F".repeat(32),name:"즐겨찾기",kind:"unknown",can_open:false}]})});
   await flush();assert.equal(f.el("recent").children.length,1);assert.equal(f.el("favorites").children.length,1);
-  assert.match(html,/id="app-recent-heading">최근 채팅 최대 10개/);
-  assert.match(html,/id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 10개 표시합니다/);
+  assert.match(html,/id="app-recent-heading">최근 채팅 최대 5개/);
+  assert.match(html,/id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 5개 표시합니다/);
   assert.match(html,/<ul id="app-recent" class="app-rooms" tabindex="0" aria-labelledby="app-recent-heading" aria-describedby="app-recent-hint"><\/ul>/);
   assert.match(html,/#general-app #app-recent \{ max-height:290px;overflow-y:auto;overflow-x:hidden/);
   assert.doesNotMatch(html,/#general-app #app-favorites \{[^}]*overflow-y:auto/);

@@ -17,7 +17,9 @@ FROM debian:bookworm-slim AS kakao-wine-input
 RUN apt-get update && apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix \
     && rm -rf /var/lib/apt/lists/*
 COPY docker/kakao-chat-tab.c /tmp/kakao-chat-tab.c
-RUN x86_64-w64-mingw32-gcc -municode -O2 -Wall -Wextra -Werror -o /kakao-chat-tab.exe /tmp/kakao-chat-tab.c -luser32 -loleacc -loleaut32 -lole32 -luuid
+COPY docker/kakao-clock-probe.c /tmp/kakao-clock-probe.c
+RUN x86_64-w64-mingw32-gcc -municode -O2 -Wall -Wextra -Werror -o /kakao-chat-tab.exe /tmp/kakao-chat-tab.c -luser32 -loleacc -loleaut32 -lole32 -luuid \
+    && x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -o /kakao-clock-probe.exe /tmp/kakao-clock-probe.c
 # Bookworm's MinGW headers omit the UI Automation client COM interfaces.
 # Pin the same cross compiler used to verify the helper locally.
 FROM python:3.12-slim-bookworm AS kakao-uia-input
@@ -31,7 +33,6 @@ FROM python:3.12-slim-bookworm
 ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     LANG=ko_KR.UTF-8 \
-    TZ=Asia/Seoul \
     XMODIFIERS=@im=fcitx \
     GTK_IM_MODULE=fcitx \
     QT_IM_MODULE=fcitx \
@@ -54,6 +55,10 @@ RUN sed -i 's/^Components: main$/Components: main contrib/' /etc/apt/sources.lis
        libegl1 libvulkan1 mesa-vulkan-drivers strace tesseract-ocr tesseract-ocr-kor xz-utils ca-certificates \
     && sed -i 's/^# *\\(ko_KR.UTF-8 UTF-8\\)/\\1/' /etc/locale.gen \
     && locale-gen \
+    && test -r /usr/share/zoneinfo/Asia/Seoul \
+    && ln -snf /usr/share/zoneinfo/Asia/Seoul /etc/localtime \
+    && printf '%s\n' Asia/Seoul > /etc/timezone \
+    && test "$(readlink -f /etc/localtime)" = "$(readlink -f /usr/share/zoneinfo/Asia/Seoul)" \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 app \
     && mkdir -p /tmp/.X11-unix \
@@ -77,7 +82,9 @@ WORKDIR /opt/kakao
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
+# Read both Win32 and CRT clocks in the same Wine runtime, never a chat.
 COPY --from=kakao-wine-input /kakao-chat-tab.exe /opt/kakao/kakao-chat-tab.exe
+COPY --from=kakao-wine-input /kakao-clock-probe.exe /opt/kakao/kakao-clock-probe.exe
 COPY --from=kakao-uia-input /kakao-accessibility.exe /opt/kakao/kakao-accessibility.exe
 COPY --chmod=755 docker/entrypoint.sh /usr/local/bin/entrypoint
 COPY --chmod=755 docker/debug-desktop.sh /usr/local/bin/debug-desktop

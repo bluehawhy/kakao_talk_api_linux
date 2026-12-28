@@ -295,10 +295,10 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     refreshRooms_=button(tr("최근 채팅 새로고침"),"refreshRooms",sidebar);side->addWidget(refreshRooms_);
     auto *favoritesTitle=plainLabel(tr("즐겨찾기 · 등록 기기 공유"),sidebar);favoritesTitle->setProperty("role","section");side->addWidget(favoritesTitle);
     favorites_=new QListWidget(sidebar);favorites_->setObjectName("favoriteRooms");side->addWidget(favorites_,1);
-    auto *recentTitle=plainLabel(tr("최근 채팅 · 최대 10개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
+    auto *recentTitle=plainLabel(tr("최근 채팅 · 최대 5개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
     recent_=new QListWidget(sidebar);recent_->setObjectName("recentRooms");
     // Keep recent rows inside their own fixed-height scrolling viewport.
-    // Requesting ten verified rows must not expand the overall chat window.
+    // Requesting five verified rows must not expand the overall chat window.
     recent_->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
     recent_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     recent_->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -568,8 +568,8 @@ void MainWindow::refreshRooms(){
             }
         };
         const auto saved=r.body.value("favorites").toArray();
-        populate(recent_,r.body.value("rooms").toArray(),10,false);populate(favorites_,saved,saved.size(),true);
-        status(r.body.value("list_state").toString()=="unverified"?tr("최근 목록을 확인하지 못했습니다. 저장된 즐겨찾기는 그대로 표시합니다."):tr("최근 채팅 %1개 확인 (최대 10개). 확인된 항목만 표시하며 선택하면 채팅방이 열립니다.").arg(recent_->count()));
+        populate(recent_,r.body.value("rooms").toArray(),5,false);populate(favorites_,saved,saved.size(),true);
+        status(r.body.value("list_state").toString()=="unverified"?tr("최근 목록을 확인하지 못했습니다. 저장된 즐겨찾기는 그대로 표시합니다."):tr("최근 채팅 %1개 확인 (최대 5개). 확인된 항목만 표시하며 선택하면 채팅방이 열립니다.").arg(recent_->count()));
     });
 }
 void MainWindow::chooseRoom(QListWidgetItem *item){
