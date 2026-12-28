@@ -116,6 +116,72 @@ class GroupDisplayRecoveryTests(TestCase):
         d["context_binding"].pop("hwnd")
         result,count=self.call([d]);self.assertEqual(count,1);self.assertFalse(any("raw_parent_name" in x for x in result["items"]))
 
+    def childless_snapshot(self, *, only_childless=False):
+        d,labels=group_snapshot()
+        # Last row now has no Edit, Group or Image, but a separate exact
+        # timestamp Text near the bottom of the fully visible parent.
+        d["rows"]=[r for r in d["rows"] if r[0] not in (41,42)]
+        d["room_bubble_reads"]=[r for r in d["room_bubble_reads"] if r["id"] not in (41,42)]
+        d["rows"].append([43,308,552,43,18,50020,0,0,0,0,0])
+        d["names"].append({"id":43,"status":"read","source":"uia_name_property","name":STAMP})
+        d["raw_name_scope"].append(43)
+        d["room_text_reads"].append({"id":43,"proof":"static_text","name":STAMP,"value":None,"text":None})
+        if only_childless:
+            d["rows"]=[r for r in d["rows"] if r[0] in (40,43,99)]
+            d["names"]=[r for r in d["names"] if r["id"] in (40,43)]
+            d["raw_name_scope"]=[40,43]
+            d["room_text_reads"]=[r for r in d["room_text_reads"] if r["id"] in (40,43)]
+            d["room_bubble_reads"]=[]
+        d["frame_stable"]=True
+        return d,labels
+
+    def test_childless_parent_with_scoped_timestamp_repeats_literal_only(self):
+        d,labels=self.childless_snapshot()
+        result,count=self.call([d,deepcopy(d)])
+        self.assertEqual(count,2);self.assertEqual(result["state"],"partial")
+        self.assertEqual([x.get("raw_parent_name") for x in result["items"]],labels)
+        last=result["items"][-1]
+        self.assertIsNone(last["direction"]);self.assertEqual(last["status"],"provider_conflict")
+        self.assertIsNone(last["text"]);self.assertNotIn("timestamp",last)
+        strict,count=self.call([d],strict=True);self.assertIsNone(strict);self.assertEqual(count,1)
+        # Also retain the result when this is the only unresolved visible row.
+        one,_=self.childless_snapshot(only_childless=True)
+        single,count=self.call([one,deepcopy(one)]);self.assertEqual(count,2)
+        self.assertEqual(len(single["items"]),1);self.assertEqual(single["items"][0]["raw_parent_name"],labels[-1])
+
+    def test_childless_raw_refuses_weak_or_unrelated_timestamp_evidence(self):
+        def time_name(d):return next(n for n in d["names"] if n["id"]==43)
+        def time_row(d):return next(n for n in d["rows"] if n[0]==43)
+        def time_text(d):return next(n for n in d["room_text_reads"] if n["id"]==43)
+        rejected={
+            "no_time":lambda d:d["rows"].remove(time_row(d)),
+            "scope":lambda d:d["raw_name_scope"].remove(43),
+            "source":lambda d:time_name(d).update(source="legacy_iaccessible"),
+            "status":lambda d:time_name(d).update(status="unavailable"),
+            "wrong_literal":lambda d:time_name(d).update(name="오후 1:00"),
+            "source_conflict":lambda d:d.update(room_provider_diagnostics=[{"id":43,"sources":{"uia_name_property":{"status":"conflict"}}}]),
+            "text_conflict":lambda d:time_text(d).update(name="모순되는 합성 텍스트"),
+            "top_header_not_time":lambda d:time_row(d).__setitem__(2,460),
+            "whole_width":lambda d:time_row(d).__setitem__(3,300),
+            "too_tall":lambda d:time_row(d).__setitem__(4,50),
+            "protected":lambda d:d.update(password_ids=[43]),
+            "group":lambda d:d["rows"].append([44,60,470,230,36,50026,0,0,0,0,0]),
+            "image":lambda d:d["rows"].append([44,60,470,230,36,50006,0,0,0,0,0]),
+            "duplicate_time":lambda d:(d["rows"].append([44,370,552,43,18,50020,0,0,0,0,0]),d["names"].append({**time_name(d),"id":44}),d["raw_name_scope"].append(44)),
+        }
+        for case,mutate in rejected.items():
+            with self.subTest(case=case):
+                d,labels=self.childless_snapshot();mutate(d)
+                result,count=self.call([d,deepcopy(d)]);self.assertEqual(count,2)
+                self.assertNotIn(labels[-1],[i.get("raw_parent_name") for i in result["items"]])
+                self.assertTrue(all(i["text"]!=labels[-1] for i in result["items"]))
+
+    def test_childless_raw_not_published_from_only_one_positive_time_observation(self):
+        first,labels=self.childless_snapshot();second=deepcopy(first)
+        second["raw_name_scope"].remove(43)
+        result,count=self.call([first,second]);self.assertEqual(count,2)
+        self.assertNotIn(labels[-1],[i.get("raw_parent_name") for i in result["items"]])
+
     def test_public_visible_reader_retry_is_not_a_send_or_resize(self):
         d,labels=group_snapshot()
         with patch.object(svc,"desktop_transaction",return_value=nullcontext()), \
