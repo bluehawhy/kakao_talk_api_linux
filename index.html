@@ -4226,6 +4226,15 @@
       let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",clientReady=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
+      let roomCountNotice=null;
+      function sayRoomCounts({refresh=false}={}){
+        // Keep the list summary in step with the rendered rows after a successful
+        // local change. Do not replace independent errors or draft/send status.
+        if(account!=="logged_in"||!session||ui.recent.dataset.listState!=="verified")return;
+        if(!refresh&&ui.status.textContent!==roomCountNotice)return;
+        roomCountNotice="최근 채팅 "+ui.recent.children.length+"개 · 즐겨찾기 "+ui.favorites.children.length+"개";
+        say(roomCountNotice);
+      }
       function draftNote(t){ui["draft-status"].textContent=t;}
       function clearRoom(){room="";roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
@@ -4543,7 +4552,7 @@
             try{writeFavoriteState(next);}catch(_){throw Error("local_favorites_unavailable");}
           });
         }catch(e){loadFavorites();renderRooms();throw e;}
-        loadFavorites();renderRooms();
+        loadFavorites();renderRooms();sayRoomCounts();
       }
       function renderRooms(){
         for(const [target,items,isFavoriteList] of [[ui.recent,rows,false],[ui.favorites,favs,true]]){
@@ -4610,7 +4619,7 @@
                   if(items.some(f=>f.name===row.name||f.id===id))throw Error("app_favorite_rebind_unverified");
                   return [...items,{id,name:row.name,kind:"unknown"}];
                 });
-                favoriteBinding.set(id,row.id);loadFavorites();renderRooms();
+                favoriteBinding.set(id,row.id);loadFavorites();renderRooms();sayRoomCounts();
               }
             }));
             li.append(open,star);
@@ -4628,7 +4637,7 @@
                   const saved=readFavoriteState().items.filter(f=>f.name===row.name);
                   if(saved.length!==1||saved[0].id!==row.id)return;
                   if(!window.confirm("현재 목록의 다음 행을 직접 확인하고 즐겨찾기에 다시 연결할까요?\n"+(candidate.label||candidate.name)+"\n동일한 대화방인지 확인한 뒤 승인하세요."))return;
-                  favoriteBinding.set(row.id,candidate.id);loadFavorites();renderRooms();
+                  favoriteBinding.set(row.id,candidate.id);loadFavorites();renderRooms();sayRoomCounts();
                 }));
                 li.append(reconnect);
               }else{
@@ -4674,14 +4683,14 @@
           renderRooms();
           ui["rooms-status"].textContent=(unverified?recentListHint(d.list_reason):"")+(!favoriteStorageOK?" 브라우저 즐겨찾기 저장소를 확인하지 못했어요.":"");
           if(unverified)say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
-          else say("최근 채팅 "+rows.length+"개 · 즐겨찾기 "+favs.length+"개");
+          else sayRoomCounts({refresh:true});
         }catch(error){
           rows=[];loadFavorites();renderRooms();ui.recent.dataset.listState="unverified";ui["rooms-status"].textContent=recentListHint(error?.message);throw error;
         }
       }
       window.addEventListener("storage",event=>{
         if(event.key===favoriteKey()&&favoriteKey()&&device&&expires>Date.now()/1000&&session&&sessionExpiry>Date.now()/1000&&!busy){
-          loadFavorites();renderRooms();sync();
+          loadFavorites();renderRooms();sayRoomCounts();sync();
         }
       });
       ui["rooms-refresh"].addEventListener("click",()=>{if(account==="logged_in"&&!locked()&&canLeaveRoom())return run(roomsRead);});
