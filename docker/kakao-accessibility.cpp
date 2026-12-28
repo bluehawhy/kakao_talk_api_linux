@@ -4022,93 +4022,6 @@ static bool exact_send_name(IUIAutomationElement *e) {
     return same(name.get(),L"전송")||same(name.get(),L"Send");
 }
 
-static bool send_button_hit(const Client &c,const RECT &r,IUIAutomationElement *e=nullptr) {
-    if(!c.guard()) return false;
-    if(e) {
-        RECT now{};
-        CONTROLTYPEID type=0;
-        UIA_HWND native=nullptr;
-        if(FAILED(e->get_CurrentBoundingRectangle(&now)) || !EqualRect(&now,&r) ||
-           FAILED(e->get_CurrentControlType(&type)) || type!=UIA_ButtonControlTypeId ||
-           !exact_send_name(e) || explicit_bool(e,UIA_IsEnabledPropertyId)!=1) return false;
-        if(SUCCEEDED(e->get_CurrentNativeWindowHandle(&native)) && native &&
-           !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) return false;
-    }
-    POINT point{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
-    HWND hwnd=WindowFromPoint(point);
-    return room_owns_hwnd(c,hwnd) && native_composer_control_safe(hwnd) && c.guard();
-}
-
-static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
-    const bool probe=!wcscmp(mode,L"probe_room_send_button");
-    const bool visual=!wcscmp(mode,L"click_room_send_button");
-    RECT editor{},quoted{};
-    if(!decode_send_rects(encoded,editor,quoted,!probe) || editor.left<c.bounds.left ||
-       editor.top<c.bounds.top+(c.bounds.bottom-c.bounds.top)*65/100 ||
-       editor.right>c.bounds.right || editor.bottom>c.bounds.bottom ||
-       editor.right-editor.left<(c.bounds.right-c.bounds.left)/3 || editor.bottom-editor.top<17 ||
-       (!probe && !room_send_zone(c,editor,quoted))) return 83;
-    auto list=all_controls(c);
-    const int n=count(list.get());
-    if(n<1) return 81;
-    Ptr<IUIAutomationElement> composition,button;
-    RECT observed{};
-    bool visual_disabled=false;
-    for(int i=0;i<n;++i) {
-        auto e=at(list.get(),i);
-        RECT r{};
-        CONTROLTYPEID role=0;
-        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) || FAILED(e->get_CurrentControlType(&role))) continue;
-        if(role==UIA_EditControlTypeId && EqualRect(&r,&editor)) {
-            if(composition) return 81;
-            composition=std::move(e);
-        } else if(role==UIA_ButtonControlTypeId && room_send_zone(c,editor,r)) {
-            if(visual && explicit_bool(e.get(),UIA_IsEnabledPropertyId)==0 &&
-               r.left<=quoted.left+(quoted.right-quoted.left)/2 &&
-               r.right>quoted.left+(quoted.right-quoted.left)/2 &&
-               r.top<=quoted.top+(quoted.bottom-quoted.top)/2 &&
-               r.bottom>quoted.top+(quoted.bottom-quoted.top)/2) visual_disabled=true;
-            if(!exact_send_name(e.get())) continue;
-            if(button) return 81;
-            button=std::move(e);
-            observed=r;
-        }
-    }
-    if(!composition || composer_hit(c,composition.get(),editor) ||
-       !composer_focused(c,composition.get(),editor)) return 85;
-    if(visual) {
-        if(visual_disabled || (button && explicit_bool(button.get(),UIA_IsEnabledPropertyId)==0)) return 82;
-        if(button) {
-            // A later exposed named button can corroborate the OCR plan, but
-            // never choose a different action or click a mismatched target.
-            auto close=[](LONG a,LONG b){ return a-b>=-4 && a-b<=4; };
-            if(!close(observed.left,quoted.left) || !close(observed.top,quoted.top) ||
-               !close(observed.right,quoted.right) || !close(observed.bottom,quoted.bottom)) return 81;
-        }
-        if(!send_button_hit(c,quoted)) return 83;
-        POINT point{quoted.left+(quoted.right-quoted.left)/2,quoted.top+(quoted.bottom-quoted.top)/2};
-        int rc=click_room_native_point(c,point,[&] { return send_button_hit(c,quoted); });
-        if(rc) return rc==76?83:84;
-        puts("send_attempted");
-        return 0;
-    }
-    if(!button) return 80;
-    const int active=explicit_bool(button.get(),UIA_IsEnabledPropertyId);
-    if(active==0) return 82;
-    if(active!=1) return 80;
-    if(!send_button_hit(c,observed,button.get())) return 83;
-    auto invocation=pattern<IUIAutomationInvokePattern>(button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
-    if(!invocation) return 80;
-    if(probe) {
-        std::printf("uia %ld,%ld,%ld,%ld\n",observed.left,observed.top,observed.right,observed.bottom);
-        return 0;
-    }
-    if(!EqualRect(&quoted,&observed) || !send_button_hit(c,observed,button.get())) return 83;
-    if(FAILED(invocation->Invoke())) return 84;
-    puts("send_attempted");
-    return 0;
-}
-
 enum class RoomKind { unknown, direct, group, self };
 
 static RoomKind semantic_room_type(BSTR label) {
@@ -6381,22 +6294,34 @@ struct DirectRoomEdit {
     }
 
     bool find(const wchar_t *encoded,bool require_focus=true,bool read_candidate=false) {
-        wchar_t trailing=0;
+        wchar_t trailing=0; RECT expected{};
         if(!c.expected_xid || !c.guard() || !encoded || wcslen(encoded)>63 ||
-           swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&trailing)!=4)
+           swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&expected.left,&expected.top,&expected.right,&expected.bottom,&trailing)!=4)
             return false;
+        return find_in_tree(expected,nullptr,require_focus,read_candidate);
+    }
+
+    // Send probes bind both controls to one enumeration of the guarded room.
+    bool find_in_tree(const RECT &expected,IUIAutomationElementArray *tree,
+                      bool require_focus,bool read_candidate) {
+        if(!c.expected_xid || !c.guard()) return false;
+        rect=expected;
         const LONG w=c.bounds.right-c.bounds.left,h=c.bounds.bottom-c.bounds.top;
         if(rect.left<c.bounds.left || rect.right>c.bounds.right || rect.top<c.bounds.top+h*60/100 ||
            rect.bottom>c.bounds.bottom || rect.right-rect.left<w/3 || rect.bottom-rect.top<17 ||
            (rect.top<c.bounds.top+h*65/100 && rect.top-c.bounds.top+(rect.bottom-rect.top)/2<h*72/100)) return false;
         focus=composer_gui_focus(c);
-        auto tree=all_controls(c);
-        const int n=count(tree.get());
+        Ptr<IUIAutomationElementArray> owned;
+        if(!tree) {
+            owned=all_controls(c);
+            tree=owned.get();
+        }
+        const int n=count(tree);
         if(n<0) return false;
         bool exact_ineligible=false;
         int exact_candidates=0;
         for(int i=0;i<n;++i) {
-            auto item=at(tree.get(),i); RECT r{}; CONTROLTYPEID role=0;
+            auto item=at(tree,i); RECT r{}; CONTROLTYPEID role=0;
             if(!item || FAILED(item->get_CurrentBoundingRectangle(&r)) ||
                FAILED(item->get_CurrentControlType(&role)) || role!=UIA_EditControlTypeId) continue;
             const LONG y=r.top-c.bounds.top;
@@ -6491,6 +6416,120 @@ struct DirectRoomEdit {
         return out;
     }
 };
+
+// Wine can report the inactive Kakao main surface at a point in the
+// foreground chat. Only a root-bound UIA action may tolerate that exact
+// discrepancy. Never use this HWND as the target of a click or Invoke.
+static bool send_surface(const Client &c,const RECT &r,bool uia) {
+    if(!c.guard()) return false;
+    POINT point{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
+    HWND hit=WindowFromPoint(point);
+    if(!native_composer_control_safe(hit)) return false;
+    if(room_owns_hwnd(c,hit)) return c.guard();
+    DWORD pid=0;
+    if(!uia || !c.expected_xid || hit==c.hwnd || GetAncestor(hit,GA_ROOT)!=hit ||
+       !owner(hit,pid,nullptr) || pid!=c.pid) return false;
+    const auto xid=whole_window_xid(hit);
+    return xid && xid!=c.expected_xid && WindowFromPoint(point)==hit && c.guard();
+}
+
+static bool send_button_hit(const Client &c,const RECT &r,IUIAutomationElement *e=nullptr) {
+    if(!c.guard()) return false;
+    if(e) {
+        RECT now{};
+        CONTROLTYPEID type=0;
+        if(!scoped_diagnostic_name_member(c,e,r) ||
+           FAILED(e->get_CurrentBoundingRectangle(&now)) || !EqualRect(&now,&r) ||
+           FAILED(e->get_CurrentControlType(&type)) || type!=UIA_ButtonControlTypeId ||
+           !exact_send_name(e) || explicit_bool(e,UIA_IsEnabledPropertyId)!=1) return false;
+    }
+    return send_surface(c,r,e!=nullptr);
+}
+
+static int room_send_button(const Client &c,const wchar_t *mode,const wchar_t *encoded) {
+    const bool probe=!wcscmp(mode,L"probe_room_send_button");
+    const bool visual=!wcscmp(mode,L"click_room_send_button");
+    RECT editor{},quoted{};
+    if(!decode_send_rects(encoded,editor,quoted,!probe) || editor.left<c.bounds.left ||
+       editor.top<c.bounds.top+(c.bounds.bottom-c.bounds.top)*65/100 ||
+       editor.right>c.bounds.right || editor.bottom>c.bounds.bottom ||
+       editor.right-editor.left<(c.bounds.right-c.bounds.left)/3 || editor.bottom-editor.top<17 ||
+       (!probe && !room_send_zone(c,editor,quoted))) return 83;
+    auto list=all_controls(c);
+    const int n=count(list.get());
+    if(n<1) return 81;
+    Ptr<IUIAutomationElement> composition,button;
+    RECT observed{};
+    bool visual_disabled=false;
+    for(int i=0;i<n;++i) {
+        auto e=at(list.get(),i);
+        RECT r{};
+        CONTROLTYPEID role=0;
+        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r)) || FAILED(e->get_CurrentControlType(&role))) continue;
+        if(role==UIA_EditControlTypeId && EqualRect(&r,&editor)) {
+            if(composition) return 81;
+            composition=std::move(e);
+        } else if(role==UIA_ButtonControlTypeId && room_send_zone(c,editor,r)) {
+            if(visual && explicit_bool(e.get(),UIA_IsEnabledPropertyId)==0 &&
+               r.left<=quoted.left+(quoted.right-quoted.left)/2 &&
+               r.right>quoted.left+(quoted.right-quoted.left)/2 &&
+               r.top<=quoted.top+(quoted.bottom-quoted.top)/2 &&
+               r.bottom>quoted.top+(quoted.bottom-quoted.top)/2) visual_disabled=true;
+            if(!exact_send_name(e.get())) continue;
+            if(button) return 81;
+            button=std::move(e);
+            observed=r;
+        }
+    }
+    if(!composition) return 85;
+    if(visual) {
+        if(composer_hit(c,composition.get(),editor) ||
+           !composer_focused(c,composition.get(),editor)) return 85;
+        if(visual_disabled || (button && explicit_bool(button.get(),UIA_IsEnabledPropertyId)==0)) return 82;
+        if(button) {
+            // A later exposed named button can corroborate the OCR plan, but
+            // never choose a different action or click a mismatched target.
+            auto close=[](LONG a,LONG b){ return a-b>=-4 && a-b<=4; };
+            if(!close(observed.left,quoted.left) || !close(observed.top,quoted.top) ||
+               !close(observed.right,quoted.right) || !close(observed.bottom,quoted.bottom)) return 81;
+        }
+        if(!send_button_hit(c,quoted)) return 83;
+        POINT point{quoted.left+(quoted.right-quoted.left)/2,quoted.top+(quoted.bottom-quoted.top)/2};
+        int rc=click_room_native_point(c,point,[&] { return send_button_hit(c,quoted); });
+        if(rc) return rc==76?83:84;
+        puts("send_attempted");
+        return 0;
+    }
+    // A UIA Invoke does not click the composer. Use the same independent
+    // UIA/MSAA/caret proof as draft verification, including uniqueness,
+    // native-handle vetoes and focus ownership. No native-only fallback.
+    DirectRoomEdit focused(c);
+    if(!focused.find_in_tree(editor,list.get(),true,false) || !focused.uia_edit) return 85;
+    const auto editor_ready=[&] {
+        UIA_HWND native=nullptr;
+        if(SUCCEEDED(focused.uia_edit->get_CurrentNativeWindowHandle(&native)) && native &&
+           !native_composer_control_safe(reinterpret_cast<HWND>(native))) return false;
+        return send_surface(c,editor,true) && focused.guard();
+    };
+    if(!editor_ready()) return 85;
+    if(!button) return 80;
+    const int active=explicit_bool(button.get(),UIA_IsEnabledPropertyId);
+    if(active==0) return 82;
+    if(active!=1) return 80;
+    if(!send_button_hit(c,observed,button.get())) return 83;
+    auto invocation=pattern<IUIAutomationInvokePattern>(button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+    if(!invocation) return 80;
+    if(!probe && !EqualRect(&quoted,&observed)) return 83;
+    if(!editor_ready()) return 85;
+    if(!send_button_hit(c,observed,button.get()) || !physical_modifiers_idle()) return 83;
+    if(probe) {
+        std::printf("uia %ld,%ld,%ld,%ld\n",observed.left,observed.top,observed.right,observed.bottom);
+        return 0;
+    }
+    if(FAILED(invocation->Invoke())) return 84;
+    puts("send_attempted");
+    return 0;
+}
 
 static int probe_room_composer_focus_facts(const Client &c,const wchar_t *encoded) {
     DirectRoomEdit editor{c};
