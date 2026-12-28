@@ -1,4 +1,4 @@
-"""Maximize only a verified foreground Kakao window via Openbox's EWMH API."""
+"""Native Kakao window mode with independent Openbox geometry/state evidence."""
 from collections import OrderedDict
 from dataclasses import dataclass
 import json
@@ -85,8 +85,7 @@ def maximize(approve, *, expected=None):
             approve()
             if foreground_kakao()!=target:
                 raise NamedChatError("maximize_target_changed")
-            _run("wmctrl","-i","-r",hex(target.xid),"-b",
-                 "add,maximized_vert,maximized_horz",timeout=2)
+            _exact_native_mode(target,"maximize",approve)
             for _ in range(10):
                 if foreground_kakao()!=target:
                     raise NamedChatError("maximize_target_changed")
@@ -218,118 +217,29 @@ def _physically_full(geometry):
     return geometry.covers() or (abs(cw-w)<=3 and abs(ch-h)<=3 and _overlaps_workarea(geometry))
 
 
-def _retains_restore_size(baseline, current):
-    return (_physically_full(baseline) and current is not None and current.area==baseline.area
-            and current.client_size==baseline.client_size and _overlaps_workarea(current))
-
-
-def _restore_geometry_log(stage, baseline, current):
-    def info(value):
-        if value is None:
-            return None
-        return {"outer":value.outer,"client":value.client_size,"workarea":value.area}
-    print("KAKAO_WINDOW_RESTORE_GEOMETRY "+json.dumps(
-        {"stage":stage,"before":info(baseline),"after":info(current)},separators=(",",":")),flush=True)
-
-
-def _resize_for_restore(target, guard, measure, wait, baseline):
-    """One guarded direct X11 resize if the Openbox move/resize is ignored."""
-    def safe_normal_request():
-        guard()
-        atoms=_window_atoms(target.xid)
-        guard()
-        return not atoms & {"_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ",
-                            "_NET_WM_STATE_FULLSCREEN","_NET_WM_STATE_HIDDEN",
-                            "_NET_WM_STATE_SHADED"}
-
-    initial=measure()
-    if not _retains_restore_size(baseline,initial):
-        _restore_geometry_log("fallback_entry_unverified",baseline,initial)
-        return None,"restore_fallback_geometry_unverified"
-    removed_fullscreen=False
-    try:
-        if "_NET_WM_STATE_FULLSCREEN" in _window_atoms(target.xid):
-            guard()
-            _run("wmctrl","-i","-r",hex(target.xid),"-b","remove,fullscreen",timeout=2)
-            if wait("fullscreen_removed"):
-                return "fullscreen_removed",None
-            removed_fullscreen=True
-            _restore_geometry_log("after_fullscreen_removal",baseline,measure())
-        if not safe_normal_request():
-            return None,"restore_fallback_wm_state_unverified"
-    except (DesktopError,OSError):
-        return None,"restore_fallback_wm_state_unverified"
-    except NamedChatError as exc:
-        if exc.code!="window_state_unverified":
-            raise
-        return None,"restore_fallback_wm_state_unverified"
-
-    current=measure()
-    if not _retains_restore_size(baseline,current):
-        _restore_geometry_log("fallback_geometry_unverified",baseline,current)
-        return None,"restore_fallback_geometry_unverified"
-
-    if removed_fullscreen:
-        # EWMH confirmed the fullscreen atom is gone, yet the client stayed
-        # full-size. Existing native restore verifies its own exact HWND and
-        # can be tried once before moving to X geometry requests.
-        guard()
-        _try_native_restore(target)
-        if wait("native_after_fullscreen"):
-            return "native_after_fullscreen",None
-        current=measure()
-        if not _retains_restore_size(baseline,current):
-            _restore_geometry_log("after_native_geometry_unverified",baseline,current)
-            return None,"restore_fallback_geometry_changed"
-        try:
-            if not safe_normal_request():
-                return None,"restore_fallback_wm_state_unverified"
-        except (DesktopError,OSError):
-            return None,"restore_fallback_wm_state_unverified"
-        except NamedChatError as exc:
-            if exc.code!="window_state_unverified":
-                raise
-            return None,"restore_fallback_wm_state_unverified"
-
-    old=_RESTORE_BOUNDS.get(target)
-    if _shrunk(baseline,old):
-        left,top,_,_=old.outer
-        width,height=old.client_size
-    else:
-        x,y,w,h=current.area
-        left,top,width,height=x+w//6,y+h//8,w*2//3,h*3//4
-    guard()
-    try:
-        _run("wmctrl","-i","-r",hex(target.xid),"-e",
-             f"0,{left},{top},{width},{height}",timeout=2)
-    except (DesktopError,OSError):
-        pass
-    if wait("ewmh_geometry"):
-        return "ewmh_geometry",None
-
-    # Moving the frame alone does not complete the restore, but also does
-    # not disqualify a direct resize when the original full client size,
-    # workarea and on-screen overlap remain. Do not repeat a partial resize.
-    unchanged=measure()
-    if not _retains_restore_size(baseline,unchanged):
-        _restore_geometry_log("before_direct_geometry_unverified",baseline,unchanged)
-        return None,"restore_fallback_geometry_changed"
-    try:
-        if not safe_normal_request() or measure()!=unchanged:
-            return None,"restore_fallback_wm_state_unverified"
-        guard()
-        _restore_geometry_log("before_direct_geometry",baseline,unchanged)
-        _run("xdotool","windowsize",str(target.xid),str(width),str(height),timeout=2)
-    except (DesktopError,OSError):
-        return None,"restore_direct_configure_failed"
-    except NamedChatError as exc:
-        if exc.code!="window_state_unverified":
-            raise
-        return None,"restore_fallback_wm_state_unverified"
-    if wait("direct_geometry"):
-        return "direct_geometry",None
-    _restore_geometry_log("direct_geometry_unconfirmed",baseline,measure())
-    return None,"window_restore_not_applied"
+def _exact_native_mode(target,action,approve):
+    """Verify the exact foreground Win32 receipt; native command once only."""
+    from app.desktop.window_switch import Target, _native_probe, _x11_foreground, _require_control
+    from app.handler.internal_draft import Focus
+    focus=Focus(target.xid,target.xid,target.title,target.pid,target.started)
+    approve()
+    if foreground_kakao()!=target or _x11_foreground()!=target.xid:
+        raise NamedChatError("maximize_target_changed")
+    geometry=_safe_geometry(target.xid)
+    native=_native_probe(focus)
+    if geometry is None or geometry.client_origin is None or not native.foreground:
+        raise NamedChatError("window_geometry_unverified")
+    x,y=geometry.client_origin
+    w,h=geometry.client_size
+    nx,ny,nw,nh=native.rect
+    if max(abs(a-b) for a,b in zip((x,y,x+w,y+h),(nx,ny,nx+nw,ny+nh)))>48:
+        raise NamedChatError("window_geometry_unverified")
+    bound=Target("main" if target.title in {"KakaoTalk","카카오톡"} else "room",focus,native,(x,y,w,h))
+    def guard():
+        approve()
+        if foreground_kakao()!=target or _safe_geometry(target.xid)!=geometry or _native_probe(focus)!=native:
+            raise NamedChatError("maximize_target_changed")
+    return _require_control(action,bound,target.xid,guard)
 
 
 def _native_window(target, action):
@@ -343,13 +253,6 @@ def _native_zoomed(target):
         return True if value == b"zoomed" else False if value in {b"normal",b"covering"} else None
     except (DesktopError, OSError):
         return None
-
-
-def _try_native_restore(target):
-    try:
-        return _native_window(target, "restore") == b"restored"
-    except (DesktopError, OSError):
-        return False
 
 
 def close_active(approve):
@@ -471,63 +374,30 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
                 time.sleep(.1)
             return False
 
-        def native_action(stage, call):
-            guard()
-            try:
-                call()
-            except (DesktopError,OSError):
-                pass
-            return wait(stage)
-
-        if not maximize and native_before is True:
-            if native_action("native_restore",lambda:_try_native_restore(target)):
-                return result("changed",wanted)
         if maximize and not before:
             _remember_normal(target,baseline)
-        guard()
-        operator="add" if maximize else "remove"
-        command_failed=False
+        # One typed Win32 request only. Even a refusal or timeout is not
+        # authority to dispatch a different X11 maximize/restore operation.
+        last_stage="native_maximize" if maximize else "native_restore"
         try:
-            _run("wmctrl","-i","-r",hex(target.xid),"-b",
-                 operator+",maximized_vert,maximized_horz",timeout=2)
-        except (DesktopError,OSError):
-            command_failed=True
-        if wait("ewmh_maximize" if maximize else "ewmh_restore"):
-            return result("changed",wanted)
-        fallback_reason=None
-        if maximize:
-            if native_action("native_maximize",lambda:_native_window(target,"maximize")):
-                return result("changed",wanted)
-        else:
-            if native_before is not True and _physically_full(baseline) and latest==baseline:
-                # A baseline filling the work area is not IsZoomed. Wine's
-                # native helper has a separate, exact-HWND SetWindowPos for
-                # this case; try it once after the ordinary EWMH restore.
+            def approve_mode():
                 guard()
-                try:
-                    blocked=_window_atoms(target.xid) & {"_NET_WM_STATE_FULLSCREEN",
-                        "_NET_WM_STATE_HIDDEN","_NET_WM_STATE_SHADED",
-                        "_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ"}
-                except (DesktopError,OSError):
-                    blocked=True
-                except NamedChatError as exc:
-                    if exc.code!="window_state_unverified":
-                        raise
-                    blocked=True
-                if not blocked and measure()==baseline:
-                    if native_action("native_cover_restore",lambda:_try_native_restore(target)):
-                        return result("changed",wanted)
-            stage,fallback_reason=_resize_for_restore(target,guard,measure,wait,baseline)
-            if stage:
-                return result("changed",wanted)
+                if measure()!=baseline:
+                    raise NamedChatError("window_geometry_changed")
+            _exact_native_mode(target,action,approve_mode)
+        except (DesktopError,OSError):
+            latest=measure()
+            after=observe(latest)
+            return result("blocked",after,"window_native_action_unconfirmed")
+        if wait(last_stage):
+            return result("changed",wanted)
         latest=measure()
         after=observe(latest)
         if _native_zoomed(target) is True:
             after=_FULL_AXES
         guard()
-        reason=("window_geometry_unverified" if latest is None else fallback_reason or
-                ("window_manager_command_failed" if command_failed else
-                 "window_maximize_not_applied" if maximize else "window_restore_not_applied"))
+        reason=("window_geometry_unverified" if latest is None else
+                "window_maximize_not_applied" if maximize else "window_restore_not_applied")
         return result("blocked",after,reason)
 
 

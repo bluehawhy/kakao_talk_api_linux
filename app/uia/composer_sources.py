@@ -114,7 +114,7 @@ def _value_observation(facts):
     return {"value_state": state, "value_sources": [s["source"] for s in read], "draft_hint": hint}
 
 
-# Private diagnostic stage codes in docker/wine-11.8-edit.patch. A second
+# Private diagnostic stage codes in native/patches/wine-11.8-edit.patch. A second
 # observation can explain missing text, but must never supply a value.
 _PROBE_STAGES = ("not_observed", "guard_blocked", "pattern_failed", "no_pattern",
                  "interface_failed", "read_failed", "null_bstr", "oversize", "returned")

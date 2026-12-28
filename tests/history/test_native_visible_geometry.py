@@ -13,7 +13,7 @@ import unittest
 @unittest.skipUnless(shutil.which("g++"), "host C++ compiler unavailable")
 class NativeVisibleGeometryTests(unittest.TestCase):
     def test_actual_maximized_decorations_and_foreign_or_moving_window(self):
-        source=(Path(__file__).resolve().parents[2]/"docker"/"kakao-accessibility.cpp").read_text()
+        source=(Path(__file__).resolve().parents[2]/"native"/"kakao-accessibility.cpp").read_text()
         body=source.split("static bool visible_room_geometry(",1)[1].split("static int read_visible_bubbles(",1)[0]
         harness=r'''
 #include <algorithm>

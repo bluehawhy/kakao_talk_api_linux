@@ -136,7 +136,7 @@ def assert_unique_room(name: str, focus: Focus) -> None:
         _assert_foreground(focus)
 
 
-def open_registered_room(name: str, *, expected: Focus | None = None) -> Focus:
+def open_registered_room(name: str, *, expected: Focus | None = None, authorize=lambda:None) -> Focus:
     """Focus exactly one separately opened window for an authorized room name.
 
     Pass the operator-pinned native identity as expected when available. If the
@@ -145,17 +145,30 @@ def open_registered_room(name: str, *, expected: Focus | None = None) -> Focus:
     """
     _validate_name(name)
     with desktop_transaction(timeout=4):
+        authorize()
         candidate = _unique_candidate(name)
         if expected is not None and candidate != expected:
             raise RoomTargetError("focus_changed")
-        # Only this EWMH activation can mutate desktop state. Do not use Enter,
+        # Only this exact native activation can mutate desktop state. Do not use Enter,
         # click, clipboard, mouse coordinates, OCR or an unverified room picker.
         try:
             _assert_foreground(candidate)
         except RoomTargetError:
             try:
-                _run("xdotool", "windowactivate", "--sync", str(candidate.window), timeout=2)
+                from app.desktop.window_switch import _measure, _require_control, _x11_foreground
+                from app.desktop.desktop_control import DesktopControl
+                control=DesktopControl()
+                source=_x11_foreground()
+                target=_measure("room",name,control)
+                if target.focus!=candidate:
+                    raise RoomTargetError("focus_changed")
+                def approve():
+                    authorize()
+                    if _unique_candidate(name)!=candidate or _measure("room",name,control)!=target or _x11_foreground()!=source:
+                        raise RoomTargetError("focus_changed")
+                _require_control("activate",target,source,approve)
             except DesktopError:
                 raise RoomTargetError("focus_changed") from None
+        authorize()
         assert_unique_room(name, candidate)
         return candidate

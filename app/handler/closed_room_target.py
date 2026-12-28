@@ -178,9 +178,22 @@ class NativeSearch:
         if shell_identity(shell.id, focused=focused) != shell:
             raise ClosedRoomError("search_client_changed")
 
-    def activate(self, shell: Shell):
+    def activate(self, shell: Shell, *, authorize):
+        from app.desktop.window_switch import _measure, _require_control, _x11_foreground
+        authorize()
         self.guard(shell, focused=False)
-        self.desktop.activate_window(shell.id)
+        source=_x11_foreground()
+        target=_measure("main",None,self.desktop)
+        if target.focus.window!=shell.id or target.focus.pid!=shell.pid or target.focus.process_start!=shell.process_start:
+            raise ClosedRoomError("search_client_changed")
+        if source!=shell.id:
+            def approve():
+                authorize()
+                self.guard(shell,focused=False)
+                if _measure("main",None,self.desktop)!=target or _x11_foreground()!=source:
+                    raise ClosedRoomError("search_client_changed")
+            _require_control("activate",target,source,approve)
+        authorize()
         self.guard(shell)
 
     def snapshot(self, shell: Shell, anchor: Anchor) -> tuple[str, tuple[int, int]]:
@@ -424,7 +437,7 @@ class ClosedRoomLauncher:
             except (ValueError, KeyError, TypeError):
                 raise ClosedRoomError("closed_room_not_enrolled") from None
             authorize()
-            self.gui.activate(shell)
+            self.gui.activate(shell,authorize=authorize)
             seen, _ = self.gui.snapshot(shell, entry)
             if seen != entry.digest and tab is not None:
                 # Only click a previously confirmed tab control in this exact

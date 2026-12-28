@@ -157,11 +157,11 @@ const snapshot = await fetch(apiBase +
 | --- | --- | --- | --- |
 | GET | `/accessibility/windows` | 없음 | `state,windows,complete,active_window_id`. 창 행 `id,title,scope,active,x11_window,hwnd`; 목록 미확인/잠금은 빈 목록 또는 `busy/unverified`. |
 | GET | `/accessibility/active` | 없음 | 현재 활성 `state,active_window,switch_room_title`; 창 활성화하지 않음. |
-| POST | `/accessibility/windows/activate` | `{window_id:string}`(목록 반환의 64자리 소문자 hex ID) | `activated/already_active`, 실제 `active_window,active_window_id,raise_requested,above_verified_windows`. 좌표·임의 XID·이름으로 선택하지 않음. |
+| POST | `/accessibility/windows/activate` | `{window_id:string}`(목록 반환의 64자리 소문자 hex ID) | `activated/already_active`, 실제 `active_window,active_window_id,raise_requested,above_verified_windows`. 좌표·임의 XID·이름으로 선택하지 않음. 정확한 Win32 native 활성화·raise 및 X11 foreground/stack 검증; 불확실 시 자동 재요청 없음. |
 | POST | `/accessibility/activate?scope=main` 또는 `?scope=room` | query `scope` 필수 enum, body 선택 `{room_title:string}`(room만 1~120자, main에서는 생략) | 이전에 독립 확인된 정확한 창만 전경으로. 제목을 URL에 넣지 않음. |
 | GET | `/window-mode` | 없음 | `state:observed,mode:normal/partial/maximized,stage,geometry:{before,after,workarea}`. |
-| POST | `/window-mode` | `{action:"maximize"}` 또는 `{action:"restore"}` | 동일 실제 창의 기하 전후 검증, 위 응답 및 필요시 `reason`. 차단도 HTTP 200의 `state:blocked`일 수 있음. |
-| POST | `/maximize-active` | 없음 | 검증된 전경 카카오톡 창 `maximized/already_maximized`; 임의 프로그램 최대화 아님. |
+| POST | `/window-mode` | `{action:"maximize"}` 또는 `{action:"restore"}` | 정확 Win32 native 최대화/복원 및 동일 실제 창의 X11 기하 전후 검증, 위 응답 및 필요시 `reason`. 차단도 HTTP 200의 `state:blocked`; native 오류 `window_native_action_unconfirmed`, 실제 크기/상태 미전환 `window_maximize_not_applied/window_restore_not_applied`. 자동 wmctrl fallback 없음. |
+| POST | `/maximize-active` | 없음 | 검증된 전경 카카오톡 창 `maximized/already_maximized`; 임의 프로그램 최대화 아님. 동일 native/X11 창 증거로 한 번 최대화 요청. |
 | POST | `/close-active` | 없음 | 정확한 전경 카카오톡 창에 한 번 닫기 요청, 확인되면 `{state:"closed"}`; 프로세스 강제 종료 아님. |
 | GET | `/v1/desktop/screenshot` | 선택 query: `bind_window=false`, `accessibility_overlay=false`, `login_fields=false` (boolean) | 기본 `image/png`; bind는 `X-Kakao-Window-Id`, `X-Kakao-Window-Region=x,y,width,height`. overlay는 UIA JSON/PNG base64와 가능 시 visual_ticket, login_fields는 로그인 필드 메타데이터 JSON(자격증명 값 아님). |
 | POST | `/accessibility/names` | 선택 query `scope=auto/main/room`, `image=false`, `bubbles=true`; body 없음 | 현재 창 원문/UIA 비교. `bounds,total,rows,name_scope,names`, 가능한 context/provider, room text 및 선택적 png/action_ticket/actionable. 고유 창과 source를 구분; 방 읽기에 행동 ticket 없음. **이 경로 실제 handler는 POST**. GET은 allowlist에 남아 있어도 실제 조회 계약으로 사용하지 않음. |
@@ -199,6 +199,8 @@ UIA 읽기 `bounds=[x,y,width,height]`, 행 `rows=[id,x,y,width,height,control_t
 ```
 
 형태가 같아도 실제 값/소유권 증거 없이 실행하지 않습니다. synthetic 예 `{"state":"blocked","reason":"snapshot_expired","action_attempted":false}`는 행동하지 않은 차단, `{"state":"input_verified","reason":null,"action_attempted":true}`는 입력 증거 확인이지 메시지 발송이 아닙니다. `snapshot_row_changed`, `pointer_owner_unverified`, `keyboard_focus_changed`, `invalid_input`, `rate_limited` 등의 차단을 구분합니다. `action_attempted:true`이면서 `unconfirmed`이면 실제 결과와 같은 창을 다시 확인하고 불명확한 행동을 자동 재실행하지 않습니다. 이미 선택된 탭 또는 같은 검색 원문이면 행동 없이 성공할 수 있습니다. [번호 행동 검증](../app/uia/accessibility_actions.py).
+
+**네이티브 키·창 전환:** 기존 공개 method/path는 그대로이며 사용자 명시 refresh/검색에서 필요한 Ctrl+F는 `native/` helper의 닫힌 검색창 또는 정확 unique non-password search Edit 재포커스 전용 동작입니다. 공개 특수키 파라미터를 추가하지 않고 Win32·UIA 포커스와 독립 X11 owner를 ACK 전후 확인합니다. 창 전환/최대화·복원도 typed native 명령 뒤 실제 X11 foreground/stack/geometry를 재확인하며 결과 불확실 후 blind fallback/retry하지 않습니다. `window-mode`의 기존 enum은 maximize/restore이며 **실제 최소화(SW_MINIMIZE)** 동작은 숨은 창의 안전한 복원/선택 계약이 없어 구현하지 않았습니다. Win32 source foreground 증명을 제공하지 않는 외부 X11 창에서의 활성화도 실패할 수 있습니다. [네이티브 제어](native-control.md).
 
 **특수키·좌표에 대한 지원 범위:** 현재 공개 HTTP에는 임의 `keydown`, `type(keys)`, 좌표 click/drag/scroll 같은 범용 명령 API가 없습니다. 직접 Enter로 보내거나 Escape/Delete/Tab/Shift 조합을 임의 호출하는 경로도 제공하지 않습니다. 검증된 탭 이동/검색/닫기/창 크기/메시지 전송 API를 사용합니다. 개발자 권한에서 사용자 직접 마우스·키보드·특수키 조작이 필요한 경우 아래 등록 화면 연결을 이용합니다. 서버 내부 `DesktopControl.press(keys)`, `click(x,y)`, `scroll(direction,steps)` 등의 Python 함수는 외부 HTTP 계약이 아닙니다. `POST /v1/desktop/click`은 구형 OCR 설치 버튼 경로로 현 운영에서 차단되며, 일반 좌표 클릭으로 쓰지 않습니다.
 

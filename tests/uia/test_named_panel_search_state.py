@@ -73,7 +73,7 @@ class NamedPanelSearchStateTests(unittest.TestCase):
         rejected(data)
 
     def test_native_contract_scopes_value_state_and_rechecks_before_emitting(self):
-        source=(Path(__file__).resolve().parents[2]/"docker"/"kakao-accessibility.cpp").read_text()
+        source=(Path(__file__).resolve().parents[2]/"native"/"kakao-accessibility.cpp").read_text()
         helper=source.split("struct NamedPanelSearchState",1)[1].split("static int inspect(",1)[0]
         for marker in ("scope.kind!=2","if(chosen) return {}","UIA_IsPasswordPropertyId)!=0",
                        "positive_secure_edit","scoped_diagnostic_name_member",

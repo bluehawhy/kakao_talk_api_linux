@@ -9,7 +9,7 @@ from pathlib import Path
 @unittest.skipUnless(shutil.which("c++"), "host C++ compiler unavailable")
 class NativeSearchSelectionTests(unittest.TestCase):
     def test_search_never_uses_add_friend_ctrl_a_and_stops_on_focus_loss(self):
-        source = (Path(__file__).resolve().parents[2] / "docker" / "kakao-accessibility.cpp").read_text()
+        source = (Path(__file__).resolve().parents[2] / "native" / "kakao-accessibility.cpp").read_text()
         transport = ("static int direct_unicode_keys(" +
                      source.split("static int direct_unicode_keys(", 1)[1]
                      .split("static int direct_search_keys(", 1)[0])

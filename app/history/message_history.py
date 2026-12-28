@@ -522,7 +522,7 @@ class Reader:
                     raise HistoryError("history_window_changed")
             else:
                 try:
-                    focus=open_registered_room(room)
+                    focus=open_registered_room(room,authorize=authorize)
                 except RoomTargetError as exc:
                     if exc.code!="room_not_found":
                         raise

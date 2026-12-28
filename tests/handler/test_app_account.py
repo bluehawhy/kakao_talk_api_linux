@@ -137,7 +137,7 @@ class AppAccountTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_native_background_mode_is_separate_and_read_only(self):
-        text=(Path(__file__).resolve().parents[2]/"docker/kakao-accessibility.cpp").read_text()
+        text=(Path(__file__).resolve().parents[2]/"native/kakao-accessibility.cpp").read_text()
         source=text[text.index("static bool same_window_context("):text.index("int wmain(")]
         for forbidden in ("Client c{","SetFocus(","GetFocusedElement(","ElementFromPoint(",
                           "WindowFromPoint(","SendInput(","ShowWindow(","Invoke(","DoDefaultAction(",

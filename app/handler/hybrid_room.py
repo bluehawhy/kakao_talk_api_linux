@@ -800,7 +800,7 @@ class HybridRoom:
         from app.uia.automatic_navigation import ActiveMain
         authorize()
         shell=_main_shell(adaptive=True) if expected_shell is None else expected_shell
-        self.native.activate(shell)
+        self.native.activate(shell,authorize=authorize)
         if before_search is not None:
             before_search(shell)
             fresh=shell_identity(shell.id,focused=True)
@@ -840,7 +840,7 @@ class HybridRoom:
         shell=_main_shell(adaptive=True)
         if before_search is not None:
             with phase(Phase.ACTIVATE_CLIENT):
-                self.native.activate(shell)
+                self.native.activate(shell,authorize=authorize)
                 before_search(shell)
                 verified=shell_identity(shell.id,focused=True)
                 if not self._same_client(shell,verified):
@@ -1381,7 +1381,7 @@ class HybridRoom:
                         (previous.pid,previous.process_start)==(shell.pid,shell.process_start)):
                     assert_unique_room(previous.title,previous)
                     returning_from_room=True
-            self.native.activate(shell)
+            self.native.activate(shell,authorize=authorize)
             if recover_query_paint and not strict:
                 def same_active_main():
                     authorize()

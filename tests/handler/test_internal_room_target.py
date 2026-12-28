@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from app.handler import internal_room_target as room
 from app.desktop.desktop_control import DesktopError
+from app.desktop.window_switch import Native,Target
 from app.handler.internal_draft import DraftRejected, Focus
 
 
@@ -28,10 +29,6 @@ class ExactRoomTests(unittest.TestCase):
                 return (self.windows[int(args[2])] + "\n").encode()
             if args[:2] == ("xdotool", "getwindowpid"):
                 return b"209\n"
-            if args[:3] == ("xdotool", "windowactivate", "--sync"):
-                self.activate.append(int(args[3]))
-                self.current = self.focus
-                return b""
             raise AssertionError(args)
 
         self.enterContext(patch.dict(room.os.environ, DISPLAY=":99"))
@@ -39,6 +36,17 @@ class ExactRoomTests(unittest.TestCase):
         self.enterContext(patch.object(room, "_run", side_effect=run))
         self.enterContext(patch.object(room, "_proc_identity", return_value="73109"))
         self.enterContext(patch.object(room, "current_focus", side_effect=lambda: self.current))
+        native=Native(111,222,"333",(5,6,400,640),False)
+        target=Target("room",self.focus,native,native.rect)
+        self.enterContext(patch("app.desktop.window_switch._measure",return_value=target))
+        self.enterContext(patch("app.desktop.window_switch._x11_foreground",side_effect=lambda:self.current.window))
+        def activate(action,target,source,guard):
+            guard()
+            self.assertEqual(action,"activate")
+            self.activate.append(target.focus.window)
+            self.current=self.focus
+            return True
+        self.enterContext(patch("app.desktop.window_switch._require_control",side_effect=activate))
 
     def blocked(self, code, call, *args, **kwargs):
         with self.assertRaises(room.RoomTargetError) as ctx:
@@ -50,7 +58,7 @@ class ExactRoomTests(unittest.TestCase):
         self.assertEqual(room.open_registered_room(self.name, expected=self.focus), self.focus)
         self.assertEqual(self.activate, [43])
         self.assertNotIn(self.name, repr(self.x_requests))
-        allowed = {"-root", "getwindowname", "getwindowpid", "windowactivate"}
+        allowed = {"-root", "getwindowname", "getwindowpid"}
         self.assertTrue(all(request[1] in allowed for request in self.x_requests))
         room.assert_unique_room(self.name, self.focus)
         self.assertEqual(self.activate, [43])

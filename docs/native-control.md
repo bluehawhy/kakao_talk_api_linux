@@ -1,0 +1,47 @@
+# 네이티브 소스와 카카오톡 창·키보드 제어 경계
+
+이 문서는 Wine에서 실행하는 Windows 코드와 Linux 컨테이너/창 관리자 코드를 분리하는 현재 구현을 설명합니다. 실제 Wine 공급자 및 카카오톡 계정에서 신규 동작을 보장하는 검수 기록은 아닙니다. [운영 단계별 검수](05-testing.md)와 구분합니다.
+
+## 폴더와 빌드
+
+| 경로 | 목적 |
+| --- | --- |
+| `native/kakao-accessibility.cpp` | Wine 안의 Windows EXE 핵심: UIA/Win32 창/프로세스/기하/Name·Value·Text 관측, 검색과 채팅 입력·소유권·창 조작·전송·사진 관련 고정 명령 |
+| `native/kakao-photo.inc` | 위 C++ helper의 사진 선택·전송 UI 검증 부분(동일 폴더 include) |
+| `native/kakao-chat-tab.c` | 공개 카카오톡 탭의 제한된 네이티브 입력 helper |
+| `native/kakao-clock-probe.c` | Wine Win32/CRT 시간대 확인만 수행하는 읽기 전용 진단 |
+| `native/patches/wine-11.8-edit.patch` | pinned Wine의 Edit/UIA 공급자 보완 패치 |
+| `docker/entrypoint.sh`, `docker/debug-desktop.sh` | Docker/Wine/Xvfb 컨테이너 시작·설치/진단 |
+| `Dockerfile.desktop` | native 소스 컴파일, patched Wine/build 분리, 기존 `/opt/kakao/kakao-accessibility.exe`, `kakao-chat-tab.exe`, `kakao-clock-probe.exe` 배치. 패키지 인자와 실행 경로는 호환 유지 |
+| `app/desktop/native_control.py` | 사용자가 전달한 arbitrary key/handle이 아니라 서버가 이미 확인한 target으로 네이티브 고정 동작 실행·ACK 교환 |
+| `app/desktop/window_switch.py`, `window_inventory.py`, `window_maximize.py`, `desktop_control.py` | Python에서 Win32/X11 창 identity, actual foreground/stack/geometry, 정확한 작업 영역과 결과 증명. Linux 창 관리자·스크린샷·독립 소유권 측정 유지 |
+| `app/uia/automatic_navigation.py`, `app/handler/app_rooms.py` | 현재 Chats 검색 구조 및 명시 최근 목록, 같은 검증 창에서 UIA Name·실제 결과 확인 |
+
+소스 분리로 Docker 구동이나 Wine 자체를 없애지 않습니다. `native/`는 Qt 클라이언트가 아니라 **서버의 Wine Windows helper**입니다. 별도의 `desktop-app/`는 Qt Windows 앱/HTTPS 클라이언트입니다.
+
+## 허용하는 네이티브 동작
+
+다음은 server-private helper 모드이며 공개 API에서 임의 명령·HWND/PID·좌표·키를 받을 수 없습니다. 공개 HTTP 계약은 [API 명세](02-api.md#개발자-및-등록-화면-연결)를 사용합니다.
+
+| 고정 native 동작 | 실제 기능과 검증 |
+| --- | --- |
+| `main_search_shortcut` | signed-in Chats 구조에서 검색 Edit 없음(closed) 또는 검증된 고유 non-password Edit의 exact geometry/focus 재확인(refocus). 원래 foreground/root/owner, Windows PID 시작 신원/기하, Win32·UIA focus 및 물리 키/마우스 idle. Python 같은 XID/스냅샷 재검증 ACK 후 Ctrl+F 한 번의 SendInput, 일부 전달 시 키 해제만. 이후 새 UIA 검색 Edit·값·결과를 독립적으로 확인. |
+| `window_maximize_exact` | 같은 검증된 foreground HWND에 ShowWindowAsync(SW_MAXIMIZE) 한 번. Win32 IsZoomed 및 실제 X11 workarea/EWMH/기하 검증, 불명확하면 성공 단정하지 않음. |
+| `window_restore_exact` | 실제 maximized는 SW_RESTORE, 별도 증명된 covering geometry는 제한적 SetWindowPos 한 번. 같은 identity 및 native 크기/상태, 실제 X11 새 기하 확인. |
+| `window_activate_exact` | 실제 유일한 대상 XID와 정확한 HWND/PID/start/rect, source foreground 일치, 설치 PE 및 실제 visible 증명. ACK 이후 SetForegroundWindow 한 번. 실제 Win32·X11 foreground와 대상 확인. |
+| `window_raise_exact` | 같은 검증된 active target을 SetWindowPos(HWND_TOP, 크기·위치 변경 없음, 영구 topmost 아님) 한 번. 이후 Win32 target 및 X11 stack/foreground 증명. |
+| 기존 `window_close` | 검증된 현재 창에 WM_CLOSE 한 번; 닫기와 프로세스 kill 구분. |
+| 기존 일반 메시지 writer와 one-tap send | exact UIA/Win32 직접 Unicode 및 멀티라인 writer/전송 버튼. 일반 웹의 서버 원클릭은 이벤트 직전 STDIN의 정확 원문과 실제 Edit 재비교, 전송 후 빈 작성란+새 마지막 발신 원문을 모두 검증. [서버 전송](22-server-send-flow.md). |
+
+실제 최소화(SW_MINIMIZE)는 이 변경에서 구현하지 않았습니다. 현재 공개 `window-mode`는 maximize/restore만 지원하며, restore는 최소화된 비가시 창을 임의로 선택하는 동작이 아닙니다. hidden/iconic 창의 고유한 안전한 목록·복원 신원 증거가 확보된 후 별도 확장할 수 있습니다.
+
+## 명확한 행동과 미확인 처리
+
+- Native process는 server-owned 정확 target과 state를 다시 확인하고 제한된 `ready`를 반환합니다. Python이 현시점 권한, source/target, X11 신원·UIA/geometry를 다시 증명한 경우에만 ACK 1회. 실제 input/control 직전 helper가 다시 같은 상태·owner/idle을 확인합니다.
+- 고정 receipt는 검색 `shortcut_sent`, 창 `window_action_sent` 또는 `precondition_unverified/predispatch_changed/not_authorized/dispatch_unconfirmed` 등 코드만 제공합니다. Native 반환만으로 실제 foreground, stack, geometry, 검색 Edit의 상태를 확정하지 않습니다.
+- 새 native 모드 거부/timeout/불명확 또는 실제 X11 기하·foreground·stack 불일치 시 기존 X11 click/keyboard/WM 명령을 자동 fallback하여 재실행하지 않습니다. 실제 창 전환/raise·Win32 foreground 제한과 Wine provider 미제공은 안전한 미확인일 수 있습니다. 현재 foreground가 Wine 밖의 Linux 창(예: 네이티브 터미널)이라 Win32 source XID 증명에 실패하면 활성화도 차단될 수 있습니다. 이는 다른 카카오톡 대화창이 foreground인 경우와 다르며 실환경 성공을 보장하지 않습니다.
+- 단순 창 존재/stack 검증 실패는 계정 로그아웃·프로세스 종료 증거가 아닙니다. 상태 조회 자체는 기존처럼 읽기 전용. 최근 목록 메인 활성화는 사용자의 명시 버튼 요청에만 수행하며 등록 기기·앱 세션·진행 전송/초안·설치/개발자·화면 충돌 가드를 유지합니다.
+- 기존 Linux 기능(wmctrl/X11 geometry fitting·Openbox WM repaint·설치/비카카오 창 관리·X11 독립 관측)과 비활성 OCR/레거시 진단 코드는 용도가 다르므로 보존합니다. 정상 일반 카카오톡 검색·텍스트 입력의 오류를 과거 raw key/clipboard 진단으로 우회하지 않습니다. 공개 임의 키 입력/좌표/handle API를 추가하지 않았습니다.
+- 이 프로젝트는 Wine/Windows PC 앱의 접근성 자동화이며, 외부 OS 프로세스 및 사용자의 수동 화면 입력을 완전히 통제하는 원자적 서버 API가 아닙니다. 실제 Native GUI에서 Ctrl+F/SetForegroundWindow/ShowWindowAsync가 동작하는지는 운영과 동일한 Wine 환경의 별도 승인된 실기 검수가 필요합니다.
+
+[창 제어](07-desktop-control.md) · [UIA-only 동작](20-uia-only-actions.md) · [설치 및 시간대](06-runtime.md) · [API 계약](02-api.md)

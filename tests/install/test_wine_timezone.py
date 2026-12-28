@@ -105,7 +105,7 @@ for month in (1,7):
         self.assertNotIn("TZ=Asia/Seoul",docker)
         self.assertIn("COPY --from=kakao-wine-input /kakao-clock-probe.exe",docker)
         self.assertLess(ENTRY.index("\nconfigure_timezone\n"),ENTRY.index("wine --version"))
-        source=(ROOT/"docker/kakao-clock-probe.c").read_text()
+        source=(ROOT/"native/kakao-clock-probe.c").read_text()
         for api in ("GetLocalTime","GetSystemTime","GetDynamicTimeZoneInformation","_localtime64_s","Korea Standard Time"):
             self.assertIn(api,source)
         for banned in ("SetLocalTime(","SetSystemTime(","SetTimeZoneInformation(","SetDynamicTimeZoneInformation(",

@@ -1,0 +1,68 @@
+"""Typed native command receipts never authorize arbitrary key/second action."""
+import unittest
+from unittest.mock import Mock,patch
+
+from app.desktop import native_control as control
+from app.desktop.desktop_control import DesktopError
+from app.desktop.window_switch import Native,Target,_control_exact
+from app.handler.internal_draft import Focus
+
+
+class NativeControlTests(unittest.TestCase):
+    def setUp(self):
+        self.child=Mock()
+        self.child.stdin.write.return_value=1
+        self.launch=self.enterContext(patch.object(control.subprocess,"Popen",return_value=self.child))
+        self.line=self.enterContext(patch.object(control,"_line"))
+        self.auth=Mock()
+        self.target=Target("room",Focus(20,20,"합성 방",30,"400"),
+                           Native(500,600,"700",(8,9,400,640),False),(8,9,400,640))
+
+    def test_closed_and_refocus_commands_are_bounded_and_ack_once(self):
+        for rect,spec in [(None,"closed"),((70,80,330,110),"refocus,70,80,330,110")]:
+            self.child.reset_mock()
+            self.line.side_effect=["ready","shortcut_sent"]
+            result=control.main_search_shortcut(20,rect,self.auth)
+            self.assertEqual(result,control.ControlReceipt("shortcut_sent",True))
+            self.assertEqual(self.launch.call_args.args[0],["wine","/opt/kakao/kakao-accessibility.exe","main_search_shortcut","채팅",spec])
+            self.assertEqual(self.launch.call_args.kwargs["env"]["KAKAO_EXPECTED_XID"],"20")
+            self.child.stdin.write.assert_called_once_with(b"1")
+        self.assertEqual(self.auth.call_count,2)
+
+    def test_guard_refusal_does_not_ack(self):
+        self.line.return_value="ready"
+        self.auth.side_effect=DesktopError("scope_changed")
+        with self.assertRaisesRegex(DesktopError,"scope_changed"):
+            control.main_search_shortcut(20,None,self.auth)
+        self.child.stdin.write.assert_not_called()
+
+    def test_no_ack_until_ready_and_no_replay_after_ack(self):
+        for result in ["precondition_unverified","garbage","timeout","unavailable"]:
+            self.child.reset_mock()
+            self.line.side_effect=[result]
+            self.assertEqual(control.main_search_shortcut(20,None,self.auth).attempted,False)
+            self.child.stdin.write.assert_not_called()
+        self.line.side_effect=["ready","timeout"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),control.ControlReceipt("dispatch_unconfirmed",True))
+        self.child.stdin.write.assert_called_once_with(b"1")
+        self.line.side_effect=["ready","predispatch_changed"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),control.ControlReceipt("predispatch_changed",True))
+
+    def test_window_command_receipt_exact_and_no_generic_native_key(self):
+        self.line.side_effect=["ready","window_action_sent"]
+        self.assertEqual(control.window_action("activate",self.target,99,self.auth),control.ControlReceipt("window_action_sent",True))
+        self.assertEqual(self.launch.call_args.args[0][-3:],["window_activate_exact","합성 방","500,600,700,8,9,400,640,99"])
+        self.launch.reset_mock()
+        for action,source in [("Return",20),("minimize",20),("raise",99),("activate",0)]:
+            with self.subTest(action=action):
+                with self.assertRaises(DesktopError):
+                    control.window_action(action,self.target,source,self.auth)
+        self.launch.assert_not_called()
+
+    def test_installed_pe_foreground_and_root_checked_before_ack(self):
+        with patch("app.desktop.window_switch._x11_foreground",return_value=99), \
+             patch("app.desktop.window_switch._native_probe",return_value=self.target.native), \
+             patch("app.handler.app_account._installed_main_mapping",return_value=False):
+            with self.assertRaisesRegex(DesktopError,"native_window_context_unverified"):
+                _control_exact("activate",self.target,99,self.auth)
+        self.launch.assert_not_called()

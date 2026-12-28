@@ -693,7 +693,7 @@ class AutoSelfRoom:
             with phase(Phase.ACTIVATE_CLIENT):
                 authorize()
                 shell = _main_shell()
-                self.native.activate(shell)
+                self.native.activate(shell,authorize=authorize)
             with phase(Phase.FIND_SEARCH_FIELD):
                 point, field_y = self._active_search_box(shell, authorize)
             with phase(Phase.ENTER_QUERY):
