@@ -911,7 +911,7 @@ def room_edit_diagnostics(data):
 def inspect(authorize, control=None, *, target_name=None, native_context=False, result_title_key=None,
             native_timeout=16, include_names=False, tab_target=None, allow_current_room=False, scope=None,
             read_bubbles=False, allow_unpainted_read=False, expected_room_focus=None,
-            provider_diagnostics=False, diagnostic_preview=False, room_comparison=False):
+            provider_diagnostics=False, diagnostic_preview=False, room_comparison=False, room_frames=None):
     if room_comparison and not (scope == "room" and allow_current_room and allow_unpainted_read):
         raise ValueError("invalid room comparison request")
     control = control or DesktopControl()
@@ -1175,6 +1175,12 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                   "sampled_count":len(sampled),"edit_hits":sampled[:24],
                   "not_sampled_ids":[h["id"] for h in data["room_edit_hits"] if h["center"] is None],
                   "log_truncated":len(sampled)>24},flush=True)
+        # A caret blink need not invalidate a separately compared photo crop.
+        # Keep these two local samples out of the serialized UIA response.
+        if (room_frames is not None and focus is not None and has_frames and
+                scope=="room" and read_bubbles and provider_diagnostics and
+                binding and binding.get("foreground") is True):
+            room_frames.extend((first,second))
         if whole_frame or (focus is None and neighbour):
             stream = BytesIO()
             second.save(stream, format="PNG")

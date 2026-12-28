@@ -155,10 +155,10 @@ async def proxy_http(path: str, request: Request) -> Response:
     url = base + suffix + (("?" + query) if query else "")
     headers = {key: value for key, value in request.headers.items()
                if key.lower() not in HOP_HEADERS and key.lower()!="x-kakao-viewer-service"}
-    if request.method=="GET" and (path=="v1/desktop-app/windows-download/default" or
+    if request.method=="GET" and (re.fullmatch(r"v1/desktop-app/media/[0-9a-f]{32}",path) or
+            path=="v1/desktop-app/windows-download/default" or
             re.fullmatch(r"v1/desktop-app/windows-build/[a-f0-9-]{36}/download",path)):
-        # Only the two exact package routes use bounded streaming. Do not
-        # buffer 20+ MiB of an executable archive in the gateway process.
+        # Stream packages and private media without buffering the entire file.
         client=httpx.AsyncClient(follow_redirects=False,timeout=httpx.Timeout(90.0,connect=5.0))
         try:
             upstream=await client.send(client.build_request("GET",url,headers=headers),stream=True)
@@ -188,10 +188,27 @@ async def proxy_http(path: str, request: Request) -> Response:
         except httpx.HTTPError:
             await client.aclose()
             return Response(b'{"detail":{"code":"service_unavailable"}}',status_code=502,media_type="application/json")
+    photo = canonical.rstrip("/")=="/v1/desktop-app/photo"
+    media_upload=request.method=="POST" and canonical.rstrip("/")=="/v1/desktop-app/media"
+    if media_upload:
+        length=request.headers.get("content-length","")
+        if not length.isdigit() or len(length)>10 or not 0<int(length)<=100*1024**2:
+            return Response(b'{"detail":{"code":"media_size_invalid"}}',status_code=413,media_type="application/json")
+        body=request.stream()
+    elif photo:
+        upload=bytearray()
+        async for block in request.stream():
+            if len(upload)+len(block)>10*1024*1024:
+                return Response(b'{"detail":{"code":"photo_too_large"}}',status_code=413,
+                                media_type="application/json",headers={"Cache-Control":"no-store"})
+            upload.extend(block)
+        body=bytes(upload)
+    else:
+        body=await request.body()
     try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=30.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=90.0 if photo or media_upload else 30.0) as client:
             upstream = await client.request(
-                request.method, url, content=await request.body(), headers=headers,
+                request.method, url, content=body, headers=headers,
             )
     except httpx.HTTPError:
         return Response(

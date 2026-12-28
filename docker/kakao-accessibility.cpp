@@ -7928,8 +7928,11 @@ static int inspect_active_window_names(const Client &c) {
     return c.guard()?0:32;
 }
 
+#include "kakao-photo.inc"
+
 static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *expected_text=nullptr) {
     if(!c.guard()) return 32;
+    if(!wcscmp(mode,L"attach_room_photo")) return attach_photo(c,expected_text);
     if(!wcscmp(mode,L"diagnose_input_compare")) {
         search_clip_quiet=true;
         return diagnose_input_compare(c,name,expected_text);
@@ -8419,7 +8422,7 @@ int wmain(int argc,wchar_t **argv) {
        !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send");
     const bool draft_qa_mode=!wcscmp(mode,L"draft_qa_probe") || !wcscmp(mode,L"draft_qa_type") ||
         !wcscmp(mode,L"draft_qa_clear") || !wcscmp(mode,L"draft_qa_redraw");
-    const bool direct_room_mode=draft_qa_mode || self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"direct_room_multiline") || !wcscmp(mode,L"read_room_draft");
+    const bool direct_room_mode=!wcscmp(mode,L"attach_room_photo") || draft_qa_mode || self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"direct_room_multiline") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"legacy_room_send_button") ||

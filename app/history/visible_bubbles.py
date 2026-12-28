@@ -1,6 +1,7 @@
 """An explicit, volatile read of the already open KakaoTalk text bubbles."""
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 from collections import Counter
@@ -394,7 +395,7 @@ _UNREAD_SUFFIX = re.compile(r", 읽지 않음 ([1-9][0-9]{0,3})\Z")
 _UNREAD_LABEL = re.compile(r"(?:읽지 않음 )?([1-9][0-9]{0,3})\Z")
 
 
-def _unread_metadata(snapshot,parent,child,body,stamp,direction,observed):
+def _unread_metadata(snapshot,parent,child,body,stamp,direction,observed,*,photo=False):
     """Separate a provider unread suffix only with independent evidence.
 
     The same words can be part of the sender's body. The actual Kakao badge
@@ -431,7 +432,7 @@ def _unread_metadata(snapshot,parent,child,body,stamp,direction,observed):
         # At the observed normal/maximized scale the unread count sits just
         # left of the Edit and shares its upper vertical band.
         if (badge and 0<=cx-(x+w)<=24 and 1<=w<=64 and 6<=h<=36 and
-            abs(y-cy)<=max(8,ch//3) and min(y+h,cy+ch)>max(y,cy)):
+            (abs(y-cy)<=max(8,ch//3) or photo and cy+ch-54<=y<cy+ch) and min(y+h,cy+ch)>max(y,cy)):
             badges.append((idx,int(badge.group(1))))
         if (label==stamp and 0<=cx-(x+w)<=128 and 10<=w<=110 and 6<=h<=44 and
             cy-ch//2<=y<cy+ch and y+h>=cy+ch//2):
@@ -873,7 +874,11 @@ def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
 
 
 def _photo_entries(snapshot):
-    """Media-only metadata: proven photo label plus one contained Image.
+    return [(region,box,direction) for region,box,direction,kind,_ in _media_entries(snapshot) if kind=="photo"]
+
+
+def _media_entries(snapshot):
+    """Match a provider media label and a single contained visual group.
 
     The provider may expose an image/GIF as "사진". Count the provider's
     media row, not the file format or message text, and never return its Name.
@@ -907,8 +912,6 @@ def _photo_entries(snapshot):
         if stamp is None:
             continue
         body=label[:stamp.start()]
-        if body!="사진" and not (body.endswith(", 사진") and _text_valid(body[:-4])):
-            continue
         region=rect(p)
         children=[r for r in rows if r[5]==50026 and r[0] not in protected and
                   32<=r[3]<=width*.75 and r[4]>=32 and contains(region,rect(r))]
@@ -924,10 +927,51 @@ def _photo_entries(snapshot):
         center=(left+right)/2
         direction=("incoming" if center<width*.45 and left<width*.25 else
                    "outgoing" if center>width*.55 and right>width*.75 else None)
-        if direction is not None:
-            candidates.append((region,rect(child),direction,child[0]))
-    return sorted((p,c,d) for p,c,d,i in candidates
+        if direction is None:
+            continue
+        timestamp=stamp.group()[2:]
+        body,_,conflict=_unread_metadata(snapshot,p,child,body,timestamp,direction,set(),photo=True)
+        if conflict:
+            continue
+        # File/video labels only link to the shared archive. Neither a title
+        # nor a timestamp proves that any particular saved file is this one.
+        kind=None
+        for marker,value in (("사진","photo"),("동영상","video"),("파일","file")):
+            if body==marker or (body.endswith(", "+marker) and _text_valid(body[:-len(marker)-2])):
+                kind=value
+                break
+        if kind:
+            candidates.append((region,rect(child),direction,child[0],kind,timestamp))
+    return sorted((p,c,d,k,t) for p,c,d,i,k,t in candidates
                   if sum(other[3]==i for other in candidates)==1)
+
+
+def _photo_preview(snapshot,frames,box):
+    """Only return identical, unobstructed pixels inside the provider image."""
+    if len(frames)!=2 or snapshot.get("name_scope")!="verified_chat_room" or not _parent_native_binding(snapshot):
+        return None
+    x,y,right,bottom=box
+    width,height=snapshot["bounds"][2:]
+    if not (0<=x<right<=width and 64<=y<bottom<=height and
+            frames[0].size==frames[1].size==(width,height)):
+        return None
+    protected=set(snapshot.get("password_ids",()))
+    for idx,l,t,w,h,role,*_ in snapshot["rows"]:
+        # A pinned banner or a footer can cover an otherwise valid image.
+        if (role in (50033,50004) or idx in protected) and l<right and x<l+w and t<bottom and y<t+h:
+            return None
+    if any(l<right and x<l+w and t<bottom and y<t+h
+           for l,t,w,h in snapshot.get("_room_preview_password_rects",())):
+        return None
+    first,second=(frame.crop(box).convert("RGB") for frame in frames)
+    if ImageChops.difference(first,second).getbbox() is not None:
+        return None
+    second.thumbnail((640,640),Image.Resampling.LANCZOS)
+    out=BytesIO()
+    second.save(out,format="PNG")
+    if out.tell()>1024*1024:
+        return None
+    return base64.b64encode(out.getvalue()).decode("ascii")
 
 
 @dataclass
@@ -1060,7 +1104,7 @@ def _raw_display_candidates(snapshot,entries):
     return candidates
 
 
-def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False):
+def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False,include_photos=False):
     """One exact native parent-row observation, without OCR or scrolling.
 
     This is a visible viewport receipt only. It cannot, by itself, prove
@@ -1068,8 +1112,27 @@ def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_
     """
     if time.monotonic()>=deadline-2:
         return None
+    frames=[]
+    covered=[]
+    def check_stack():
+        # A foreground room may still be partially covered by a topmost
+        # client. Avoid persisting even a stable overlay in a thumbnail.
+        from app.desktop.window_switch import _stacking
+        try:
+            stack=_stacking()
+            above=stack[stack.index(focus.window)+1:]
+            if len(above)>8:
+                return False
+            for xid in above:
+                g=hybrid.desktop.window_geometry(xid)
+                covered.append((g["x"],g["y"],g["width"],g["height"]))
+            return True
+        except (DesktopError,ValueError,OSError,KeyError):
+            return False
+    collect=include_photos and read_only_composites and check_stack()
     try:
         snapshot=accessibility_overlay.inspect(authorize,hybrid.desktop,
+          **({"room_frames":frames} if collect else {}),
           include_names=True,native_context=True,scope="room",read_bubbles=True,
           allow_unpainted_read=True,provider_diagnostics=True,
           native_timeout=min(5 if read_only_composites else 3,max(.1,deadline-time.monotonic()-1)))
@@ -1096,8 +1159,12 @@ def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_
         snapshot.get("context_binding",{}).get("x11_window")!=focus.window or
         tuple(snapshot.get("window_identity",{}).get("x11",{}).get("rect",()))!=geo):
         raise BubbleReadError("visible_bubbles_window_changed")
-    media=_photo_entries(snapshot)
-    media_regions={p for p,_,_ in media}
+    media=_media_entries(snapshot)
+    if frames and media and not check_stack():
+        frames.clear()
+    if not (include_photos and read_only_composites):
+        media=[item for item in media if item[3]=="photo"]
+    media_regions={item[0] for item in media}
     metadata={}
     if read_only_composites:
         entries,composite_count=read_current_visible_bubbles(snapshot,metadata)
@@ -1118,6 +1185,22 @@ def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_
         items.append({"direction":direction,"source":source,"status":status,"text":text,
                       "ocr_score":None,"ocr_profile":None,**metadata.get(region,{})})
         regions.append(region)
+    if include_photos and read_only_composites:
+        budget=4*1024*1024
+        for region,box,direction,kind,stamp in reversed(media[-MAX_ROWS:]):
+            photo={"direction":direction,"status":kind,"timestamp":stamp}
+            ox,oy=snapshot["bounds"][:2]
+            visible=not any(l<ox+box[2] and ox+box[0]<l+w and t<oy+box[3] and oy+box[1]<t+h
+                            for l,t,w,h in covered)
+            data=_photo_preview(snapshot,frames,box) if kind=="photo" and visible and budget>0 else None
+            if data and len(data)<=budget:
+                photo["preview_png"]=data
+                budget-=len(data)
+            regions.append(region)
+            items.append(photo)
+        ordered=sorted(zip(regions,items),key=lambda pair:pair[0][1])
+        regions=[r for r,_ in ordered]
+        items=[item for _,item in ordered]
     limited=len(items)>MAX_ROWS
     items=items[-MAX_ROWS:];regions=regions[-MAX_ROWS:]
     read_count=sum(i["status"]=="read" for i in items)
@@ -1144,9 +1227,9 @@ def _capture_parent_observation(hybrid,focus,authorize,geo,deadline,*,read_only_
     return _ParentObservation(result,regions,raw_candidates,_parent_native_binding(snapshot) if read_only_composites else None,snapshot.get("frame_stable"))
 
 
-def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False):
+def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composites=False,include_photos=False):
     """Strict action callers sample once. Explicit display may re-read once."""
-    first=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,read_only_composites=read_only_composites)
+    first=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,read_only_composites=read_only_composites,include_photos=include_photos)
     if first is None:
         return None
     if (not read_only_composites or first.binding is None or
@@ -1158,7 +1241,7 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
     # same active room. No resize, scroll, key or pixel/text guess here.
     authorize();hybrid._guard_room(focus,authorize)
     time.sleep(.25)
-    second=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,read_only_composites=True)
+    second=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,read_only_composites=True,include_photos=include_photos)
     if second is None:
         authorize();hybrid._guard_room(focus,authorize)
         return first.result
@@ -1271,14 +1354,14 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history
     return matched,conflicts
 
 
-def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
+def _capture_once(hybrid,focus,authorize,deadline,*,binding=None,include_photos=False):
     # A verified size change invalidates all old pixel/box coordinates.
     # The caller passes the newly sampled exact room and geometry after
     # each change; the capture itself still revalidates before every frame.
     shell,geo=_owned_geometry(hybrid,focus,authorize) if binding is None else binding
     x,y,w,h=geo
     bounds=(x,y,x+w,y+h)
-    native_rows=capture_parent_rows(hybrid,focus,authorize,geo,deadline,read_only_composites=True)
+    native_rows=capture_parent_rows(hybrid,focus,authorize,geo,deadline,read_only_composites=True,include_photos=include_photos)
     if native_rows is not None:
         return native_rows
 
@@ -1340,7 +1423,7 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None):
             "clipped_or_limited":clipped or limited}
 
 
-def capture(hybrid, expected_room, authorize, *, expected_focus=None):
+def capture(hybrid, expected_room, authorize, *, expected_focus=None,include_photos=False):
     """Read active native bubbles; at most three captures and two verified resizes."""
     deadline=time.monotonic()+MAX_SECONDS
     with desktop_transaction(timeout=3):
@@ -1354,7 +1437,7 @@ def capture(hybrid, expected_room, authorize, *, expected_focus=None):
             hybrid._guard_room(focus,authorize)
             shell,geo=binding
             try:
-                result=_capture_once(hybrid,focus,authorize,deadline,binding=binding)
+                result=_capture_once(hybrid,focus,authorize,deadline,binding=binding,include_photos=include_photos)
             except BubbleReadError as exc:
                 if str(exc)!="visible_bubbles_boundary_unverified" or attempt==2:
                     raise

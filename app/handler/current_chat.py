@@ -225,6 +225,14 @@ class CurrentChat:
             print("KAKAO_CURRENT_DRAFT exact_verified",flush=True)
             return {"state":"draft_verified"}
 
+    def check_attachment(self,focus,authorize,viewer):
+        """Photo attachments never overwrite or implicitly send a text draft."""
+        if (focus in self._recovery_rooms or _viewer_digest(viewer) in self._recovery_viewers or
+                self._drafts.get(focus) is not None):
+            raise NamedChatError("photo_draft_pending")
+        self.hybrid._snapshot_native_composer(focus,authorize,require="empty",
+                                              max_attempts=1,allow_focus_recovery=True)
+
     def draft_focused(self,text,authorize,*,viewer,expected_focus):
         """Developer input only: never move focus, resize, select or send."""
         text=chat_actions.validate_text(text)

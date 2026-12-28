@@ -160,6 +160,7 @@ class Session:
     kinds: dict = field(default_factory=dict)
     active: tuple | None = None
     ready: bool = False
+    previews: set = field(default_factory=set)
 
 
 class AppRooms:
@@ -504,6 +505,7 @@ class AppRooms:
             authorize()
             self.current.hybrid._guard_room(focus,authorize)
             room_id=secrets.token_urlsafe(24)
+            session.previews.clear()
             session.active=(room_id,focus)
             # A successful exact open completes the attempted operation;
             # subsequent user actions must re-activate the main and prove
@@ -511,6 +513,17 @@ class AppRooms:
             session.ready=True
             return {"state":"opened","room_id":room_id,"name":focus.title,
                     "room_kind":verified_kind}
+
+    def bind_previews(self,owner,room_id,previews):
+        session=self._session(owner)
+        if not session.active or session.active[0]!=room_id:
+            reject("app_room_changed")
+        session.previews=set(previews)
+
+    def guard_preview(self,owner,room_id,media_id,authorize):
+        self.guard_room(owner,room_id,authorize)
+        if media_id not in self._session(owner).previews:
+            reject("app_room_changed")
 
     def guard_room(self,owner,room_id,authorize):
         """Caller holds desktop transaction; verify opaque token and actual Focus."""

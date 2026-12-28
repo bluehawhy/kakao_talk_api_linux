@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 from contextvars import ContextVar
 import secrets
+import sqlite3
 
 import asyncio
 import base64
@@ -2478,7 +2479,10 @@ def strict_direct_diagnose(body: StrictDirectDiagnosticRequest,authorization: st
 
 
 from app.handler.app_rooms import AppRooms
+from app.handler import app_media
+from app.handler.app_photos import AppPhotos, MAX_BYTES as PHOTO_LIMIT
 _app_rooms = AppRooms(_current_chat)
+_app_photos = AppPhotos(_app_rooms,_current_chat)
 
 
 class AppRoomRequest(BaseModel):
@@ -3830,12 +3834,99 @@ def read_app_room(request: Request,room_id: str=Query(pattern=r"^[A-Za-z0-9_-]{2
     try:
         with desktop_transaction(timeout=5):
             focus=_app_rooms.guard_room(request.state.app_owner,room_id,auth)
-            result=visible_bubbles.capture(_current_chat.hybrid,focus.title,auth,expected_focus=focus)
-        items=[{key:item[key] for key in ("direction","text","status","timestamp","date","raw_parent_name") if key in item}
-               for item in result["items"]]
+            result=visible_bubbles.capture(_current_chat.hybrid,focus.title,auth,expected_focus=focus,include_photos=True)
+            items=[]
+            previews=[]
+            for item in result["items"]:
+                public={k:item[k] for k in ("direction","text","status","timestamp","date","raw_parent_name") if k in item}
+                if item.get("status")=="photo" and item.get("preview_png"):
+                    try:
+                        media=app_media.save(base64.b64decode(item["preview_png"],validate=True),"preview.png","preview")
+                        public["preview_id"]=media["id"]
+                        previews.append(media["id"])
+                    except (HTTPException,OSError,sqlite3.Error,ValueError):
+                        public["preview_unavailable"]=True
+                items.append(public)
+            auth()
+            _app_rooms.bind_previews(request.state.app_owner,room_id,previews)
         return JSONResponse({"state":"room","room_id":room_id,"name":focus.title,
                              "messages":items,"read_state":result["state"],
                              "media_count":result.get("media_count",0)},headers=NO_STORE)
+    except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
+        return _named_chat_error(exc)
+
+
+_media_watch=None
+
+
+@app.on_event("startup")
+async def watch_media():
+    global _media_watch
+    if os.environ.get("KAKAO_CONTAINER_MANAGED")=="1":
+        _media_watch=asyncio.create_task(app_media.watch())
+
+
+@app.on_event("shutdown")
+async def stop_media():
+    if _media_watch:
+        _media_watch.cancel()
+        await asyncio.gather(_media_watch,return_exceptions=True)
+
+
+@app.get("/v1/desktop-app/media")
+def media_list(before:int=Query(default=2**63-1,ge=1,le=2**63-1),authorization:str|None=Header(default=None)):
+    authorize_viewer_session(authorization)
+    try:
+        return app_media.catalog(before)
+    except (OSError,sqlite3.Error):
+        raise HTTPException(503,{"code":"media_storage_unavailable"}) from None
+
+
+@app.post("/v1/desktop-app/media")
+async def media_upload(request:Request,authorization:str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        return await app_media.upload(request,auth)
+    except (OSError,sqlite3.Error):
+        raise HTTPException(503,{"code":"media_storage_unavailable"}) from None
+
+
+@app.get("/v1/desktop-app/media/{media_id}")
+def media_file(media_id:str,request:Request,x_kakao_room_id:str|None=Header(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$"),
+               authorization:str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    auth()
+    try:
+        if x_kakao_room_id is not None:
+            with desktop_transaction(timeout=4):
+                _app_rooms.guard_preview(request.state.app_owner,x_kakao_room_id,media_id,auth)
+        return app_media.download(media_id,preview=x_kakao_room_id is not None)
+    except (NamedChatError,RoomTargetError,DesktopError,ValueError) as exc:
+        return _named_chat_error(exc)
+    except (OSError,sqlite3.Error):
+        raise HTTPException(503,{"code":"media_storage_unavailable"}) from None
+
+
+@app.post("/v1/desktop-app/photo")
+async def native_app_photo(request: Request, x_kakao_request_id: UUID4=Header(),
+                           x_kakao_room_id: str=Header(pattern=r"^[A-Za-z0-9_-]{20,80}$"),
+                           authorization: str|None=Header(default=None)):
+    def auth():
+        authorize_viewer_session(authorization)
+    try:
+        auth()
+        payload=bytearray()
+        async for block in request.stream():
+            if len(payload)+len(block)>PHOTO_LIMIT:
+                raise NamedChatError("photo_too_large",413)
+            payload.extend(block)
+        internal_id=_app_request_id(request.state.app_principal,x_kakao_request_id)
+        state=await asyncio.to_thread(_app_photos.send,request.state.app_owner,
+            x_kakao_room_id,internal_id,payload,request.headers.get("content-type"),auth)
+        return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -3891,6 +3982,7 @@ def native_app_send_status(request: Request,request_id: UUID4,authorization: str
             auth()
             internal_id=_app_request_id(request.state.app_principal,request_id)
             state=_web_chat_send.status(internal_id)
+            state=_app_photos.reconcile(internal_id,auth,request.state.app_owner,state)
             if state=="dispatched_unconfirmed":
                 state=_current_chat.reconcile_app(internal_id,auth,viewer=request.state.app_owner)
         return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
