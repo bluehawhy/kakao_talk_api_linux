@@ -44,7 +44,7 @@ PHOTO_LIMIT = 10 * 1024**2
 SCREEN_TTL = 900
 BOOTSTRAP_TTL = 120
 FIXED_GET = {"device/check", "status", "rooms", "room", "media", "lifecycle"}
-FIXED_POST = {"session", "session/logout", "rooms", "action", "photo",
+FIXED_POST = {"session", "session/logout", "rooms", "rooms/refresh", "action", "photo",
               "media", "lifecycle", "wine/install", "kakao/install"}
 BINARY_TYPES = ("image/", "video/", "audio/", "application/octet-stream")
 

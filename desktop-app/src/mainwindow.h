@@ -44,6 +44,10 @@ private:
     void clearPrepareFlow();
     void setAuthCollapsed(bool collapsed);
     void refreshRooms();
+    void readRoomsForeground();
+    void loadRooms(bool explicitRefresh);
+    void markRoomsStale();
+    void clearRoomLists();
     void chooseRoom(QListWidgetItem *item);
     void toggleFavorite();
     void rebindFavorite();
@@ -58,12 +62,12 @@ private:
     bool rememberPending(const QString &id);
     QString roomPath() const;
     ApiClient *api_;
-    bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false;
+    bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false,roomsFresh_=false;
     bool wineInstall_=false,kakaoInstall_=false,startAvailable_=false,staged_=false,draftUncertain_=false,dispatchKnown_=false;
     QString roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
     bool prepareFlow_=false, wineRequested_=false, kakaoRequested_=false, startRequested_=false;
     QLineEdit *server_, *deviceCode_;
-    QLabel *status_, *roomTitle_, *installation_, *draftStatus_, *deviceStatus_, *loginGuidance_;
+    QLabel *status_, *roomTitle_, *installation_, *draftStatus_, *deviceStatus_, *loginGuidance_, *recentListStatus_;
     QPushButton *connect_, *disconnect_, *prepare_, *kakaoLogout_, *cancelPrepare_, *openLoginWeb_, *refreshInstall_, *refreshRooms_,
                 *favorite_, *rebind_, *refreshMessages_, *input_, *send_, *pending_, *resolve_, *registerDevice_, *enroll_, *forgetDevice_;
     QListWidget *recent_, *favorites_;

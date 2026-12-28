@@ -110,6 +110,19 @@ class PrivilegedViewers:
         with self._lock:
             return self._validate(record)
 
+    def has_live(self):
+        """Any valid manual/screen grant can control this shared desktop."""
+        with self._lock:
+            for record in tuple(self._records.values()):
+                try:
+                    self._validate(record)
+                except HTTPException as exc:
+                    if exc.status_code!=401:
+                        raise
+                    continue
+                return True
+            return False
+
     def logout(self, record, authorization):
         digest=_hash("developer",self._token(authorization))
         with self._lock:

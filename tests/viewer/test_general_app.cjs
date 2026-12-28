@@ -38,7 +38,7 @@ function fixture(registered=false,reply={},stored={}){
     document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(n,f){events[n]=f;}},
     crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
     fetch:async(url,opts)=>{const rawPath=url.split("/v1/desktop-app")[1],path=rawPath==="/rooms?foreground_only=true"?"/rooms":rawPath,body=opts.body?JSON.parse(opts.body):undefined;
-      calls.push({path,rawPath,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
+      calls.push({path,rawPath,body,opts});const d=path==="/rooms/refresh"?(routes[path]?.(body)??routes["/rooms"]?.()):routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
   vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual,events};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
@@ -46,14 +46,14 @@ test("general starts default, cookie-only device check then enroll and scoped se
   assert.match(html,/<main id="general-app">/);assert.match(html,/<main id="developer-app"[^>]*hidden>/);
   const f=fixture();await flush();assert.deepEqual(f.calls.map(x=>x.path),["/device/check"]);assert.equal(f.el("registration-guide").hidden,false);
   f.el("register-code").value="synthetic-code";await f.el("enroll").fire("click");
-  assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/status","/rooms"]);
+  assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/status"]);
   for(const c of f.calls){assert.equal(c.opts.credentials,"include");assert.equal(c.opts.redirect,"error");assert.equal(c.opts.headers["X-Kakao-App-Browser"],"1");assert.equal(c.opts.headers["X-Kakao-Device-Authorization"],undefined);}
   assert.equal(f.calls[3].opts.headers.Authorization,"Bearer "+session);
   assert.deepEqual(f.calls[2].body,{});assert.match(f.el("install-status").textContent,/로그인 확인/);
   assert.equal(f.el("register-code").value,"");assert.equal(f.el("registration-guide").hidden,true);assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
 });
 test("room selection, exact staging then one send, receipt query only, no guessed date",async()=>{
-  const f=fixture(true);await flush();await f.el("connect").fire("click");
+  const f=fixture(true);await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   assert.equal(f.el("messages").children[0].children[0].textContent,"<test>");
   assert.equal(f.el("messages").children[0].children[1].textContent,"오후 1:00");
@@ -69,7 +69,7 @@ test("room selection, exact staging then one send, receipt query only, no guesse
 test("general room shows literal repeated UIA parent Name separately from an unread parsed body",async()=>{
   const raw="합성 발신자, <b>합성 카드</b>\n오전 9:08";
   const f=fixture(true,{["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",read_state:"partial",messages:[{direction:"incoming",status:"provider_conflict",text:null,raw_parent_name:raw},{direction:null,status:"provider_conflict",text:null}]})});
-  await flush();await f.el("connect").fire("click");await f.el("recent").children[0].children[0].fire("click");
+  await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");await f.el("recent").children[0].children[0].fire("click");
   const rows=f.el("messages").children;assert.equal(rows.length,2);
   assert.match(rows[0].children[0].textContent,/접근성 원문\(본문 분리 미확인\)/);assert.equal(rows[0].children[1].textContent,raw);
   assert.equal(rows[0].children.length,2);assert.equal(rows[1].children[0].textContent,"읽을 수 없는 메시지");
@@ -97,12 +97,12 @@ test("server favorites shared across browsers with no local storage write, immed
     if(body)throw Error("unexpected mutation");
     return listed(saved,[{id:row,name:"테스트 방",can_open:true,favorite:!!saved.length,favorite_id:saved.length?serverFavorite:undefined}]);
   };
-  const first=fixture(true,{"/rooms":handler});await flush();
+  const first=fixture(true,{"/rooms":handler});await flush();await first.el("rooms-refresh").fire("click");
   await first.el("recent").children[0].children[1].fire("click");
   assert.equal(first.el("favorites").children.length,1);
   assert.equal(first.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 1개");
   assert.equal(first.stored[favoriteKey],undefined);
-  const second=fixture(true,{"/rooms":handler});await flush();
+  const second=fixture(true,{"/rooms":handler});await flush();await second.el("rooms-refresh").fire("click");
   assert.equal(second.el("favorites").children.length,1);
   await second.el("favorites").children[0].children[1].fire("click");
   assert.equal(second.el("status").textContent,"최근 채팅 1개 · 즐겨찾기 0개");
@@ -112,23 +112,23 @@ test("local migration sends scoped metadata only, clears only after full receipt
   const item={id:localFavorite,name:"테스트 방",kind:"group"},stored={[favoriteKey]:legacy([item])};let imported=false;
   const routes={"/rooms":()=>listed(imported?[{id:serverFavorite,name:item.name,kind:item.kind,can_open:false}]:[]),
     "/favorites/migrate":body=>{assert.deepEqual(body,{scope_id:scope,items:[item]});assert.ok(stored[favoriteKey]);imported=true;return {state:"migrated",imported:1,already_handled:0};}};
-  const f=fixture(true,routes,stored);await flush();
+  const f=fixture(true,routes,stored);await flush();await f.el("rooms-refresh").fire("click");
   assert.equal(stored[favoriteKey],undefined);assert.equal(f.el("favorites").children.length,1);
   assert.equal(f.el("favorites").children[0].children[0].textContent,"테스트 방");assert.equal(f.el("favorites").children[0].children.length,2);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms").length,2);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);assert.equal(f.calls.filter(c=>c.rawPath==="/rooms?foreground_only=true").length,1);
   await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,1);
-  const reload=fixture(true,routes,stored);await flush();assert.equal(reload.calls.filter(c=>c.path==="/favorites/migrate").length,0);
+  const reload=fixture(true,routes,stored);await flush();await reload.el("rooms-refresh").fire("click");assert.equal(reload.calls.filter(c=>c.path==="/favorites/migrate").length,0);
 });
 test("corrupt or incomplete migration preserves original, server favorites still usable",async()=>{
   for(const raw of ["corrupt",legacy([{id:localFavorite,name:"테스트 방",kind:"group"}])]){
-    const stored={[favoriteKey]:raw},f=fixture(true,{"/rooms":()=>listed([{id:serverFavorite,name:"서버 방",kind:"unknown",can_open:false}]),"/favorites/migrate":()=>({state:"migrated",imported:0,already_handled:0})},stored);await flush();
+    const stored={[favoriteKey]:raw},f=fixture(true,{"/rooms":()=>listed([{id:serverFavorite,name:"서버 방",kind:"unknown",can_open:false}]),"/favorites/migrate":()=>({state:"migrated",imported:0,already_handled:0})},stored);await flush();await f.el("rooms-refresh").fire("click");
     assert.equal(stored[favoriteKey],raw);assert.equal(f.el("favorites").children.length,1);assert.match(f.el("rooms-status").textContent,/원본은 보존/);
     assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,raw==="corrupt"?0:1);
   }
 });
 test("scope change cannot import metadata belonging to another device",async()=>{
   const stored={[favoriteKey]:legacy([{id:localFavorite,name:"테스트 방",kind:"group"}])},otherScope="b".repeat(64);
-  const f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry(),favorite_scope_id:otherScope}),"/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:otherScope})},stored);await flush();
+  const f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry(),favorite_scope_id:otherScope}),"/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:otherScope})},stored);await flush();await f.el("rooms-refresh").fire("click");
   assert.equal(f.calls.filter(c=>c.path==="/favorites/migrate").length,0);assert.ok(stored[favoriteKey]);
 });
 test("stale server favorite rebind is explicit, durable server ID opens; known kind mismatch blocks conversation read",async()=>{
@@ -137,7 +137,7 @@ test("stale server favorite rebind is explicit, durable server ID opens; known k
     if(body?.action==="rebind"){assert.deepEqual(body,{action:"rebind",id:row,favorite_id:serverFavorite});bound=true;return {state:"rebind",favorite_id:serverFavorite};}
     if(body?.action==="open"){assert.equal(body.id,serverFavorite);return {state:"opened",room_id:room,name:"테스트 방",room_kind:"one_to_one"};}
     return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:bound}],[{id:row,name:"테스트 방",label:"테스트 방, 합성 최근 미리보기",can_open:true}]);
-  }});await flush();
+  }});await flush();await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("favorites").children[0].children[0].disabled,false);
   assert.equal(f.el("favorites").children[0].children.length,2);
   assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
@@ -153,7 +153,7 @@ test("ambiguous recent names cannot rebind; stale favorite can be explicitly rem
   const f=fixture(true,{"/rooms":body=>{
     if(body){assert.deepEqual(body,{action:"unfavorite",id:serverFavorite});saved=false;return {state:"unfavorite"};}
     return listed(saved?[{id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:false}]:[],[{id:row,name:"테스트 방",can_open:true},{id:other,name:"테스트 방",can_open:false}]);
-  }});await flush();
+  }});await flush();await f.el("rooms-refresh").fire("click");
   const li=f.el("favorites").children[0];assert.equal(li.children.length,2);await li.children[0].fire("click");assert.match(f.el("status").textContent,/하나로 확인하지 못했어요/);assert.equal(f.calls.filter(c=>c.body?.action==="rebind"||c.body?.action==="open").length,0);
   await li.children[1].fire("click");assert.equal(f.el("favorites").children.length,0);
 });
@@ -164,7 +164,7 @@ test("developer disclosure starts collapsed; opening invalidates staged room and
   assert.match(html,/id="app-screen-summary"[^>]*aria-expanded="false"/);
   assert.ok(html.indexOf('id="app-developer-disclosure"')>html.indexOf('id="general-app"'));
   assert.match(html,/backdrop-filter:blur\(24px\)/);
-  const f=fixture(true);await flush();await f.el("connect").fire("click");
+  const f=fixture(true);await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="safe synthetic draft";await f.el("stage").fire("click");
   assert.equal(f.el("send").disabled,false);
@@ -189,14 +189,14 @@ test("stale installed timeout stays unknown until fresh UIA account confirmation
   await flush();await f.el("connect").fire("click");
   assert.match(f.el("install-status").textContent,/카카오톡 창을 확인하지 못했어요/);
   assert.match(f.el("account-help").textContent,/아래 화면 연결에서 실제 카카오톡 창을 열고 상태 확인/);
-  assert.equal(f.el("chat-layout").hidden,true);
+  assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("rooms-refresh").disabled,false);
   const before=f.calls.length;await f.el("status-refresh").fire("click");
   assert.deepEqual(f.calls.slice(before).map(c=>[c.opts.method,c.path]),[["GET","/status"]]);
   observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인",readiness_source:"fresh_uia"},account_state:"logged_in",account_state_reason:"uia_verified",client_process_state:"running"};
   await f.el("status-refresh").fire("click");
   assert.match(f.el("install-status").textContent,/카카오톡 창 UIA 확인 · 로그인 확인/);
   assert.equal(f.el("chat-layout").hidden,false);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.opts.method==="GET").length,1);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,0);
 });
 test("background verified account or active chat never auto-activates main through recent lookup",async()=>{
   for(const source of ["background_main","foreground_room"]){
@@ -208,10 +208,10 @@ test("background verified account or active chat never auto-activates main throu
     await f.el("status-refresh").fire("click");
     assert.equal(f.calls.filter(c=>c.path==="/rooms").length,0);
     await f.el("rooms-refresh").fire("click");
-    assert.equal(f.calls.filter(c=>c.rawPath==="/rooms"&&c.opts.method==="GET").length,1);
+    assert.equal(f.calls.filter(c=>c.rawPath==="/rooms/refresh"&&c.opts.method==="POST").length,1);
   }
 });
-test("foreground main auto recent uses no forced window activation; running and unknown labels remain distinct",async()=>{
+test("foreground main status never refreshes recent; running and unknown labels remain distinct",async()=>{
   let observation={installation:{client_ready:false,label:"설치 파일 있음 · 카카오톡 실행 중"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"running"};
   const f=fixture(true,{"/status":()=>observation});await flush();
   assert.match(f.el("install-status").textContent,/실행 중.*창을 확인하지 못했어요/);
@@ -223,7 +223,7 @@ test("foreground main auto recent uses no forced window activation; running and 
   assert.doesNotMatch(f.el("install-status").textContent,/실행 안 됨/);
   observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified",account_state_source:"foreground_main"};
   await f.el("status-refresh").fire("click");
-  assert.equal(f.calls.filter(c=>c.rawPath==="/rooms?foreground_only=true").length,1);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,0);await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh"&&c.opts.method==="POST").length,1);
 });
 
 test("busy lifecycle, absent package and actual stopped process use distinct read-only guidance",async()=>{
@@ -243,13 +243,13 @@ test("busy lifecycle, absent package and actual stopped process use distinct rea
 test("loss of fresh account proof invalidates staged local room without dispatch or retry",async()=>{
   let observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
   const f=fixture(true,{"/status":()=>observation});
-  await flush();await f.el("connect").fire("click");
+  await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="synthetic draft";await f.el("stage").fire("click");
   assert.equal(f.el("send").disabled,false);
   observation={installation:{client_ready:false,label:"확인 실패"},account_state:"logged_in",account_state_reason:"uia_unverified"}; // contradictory stale account
   await f.el("status-refresh").fire("click");
-  assert.equal(f.el("send").disabled,true);assert.equal(f.el("chat-layout").hidden,true);
+  assert.equal(f.el("send").disabled,true);assert.equal(f.el("chat-layout").hidden,false);
   assert.equal(f.el("compose").value,"synthetic draft");
   await f.el("send").fire("click");
   assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
@@ -258,7 +258,7 @@ test("loss of fresh account proof invalidates staged local room without dispatch
 test("status uncertainty preserves a typed unsent draft; fresh login still requires explicit room reread",async()=>{
   let observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
   const f=fixture(true,{"/status":()=>observation});
-  await flush();await f.el("connect").fire("click");
+  await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="local unsent text";f.el("compose").fire("input");
   assert.equal(f.el("stage").disabled,false);
@@ -291,20 +291,20 @@ test("unverified recent reason is precise; only proven nonempty asks to clear se
   ];
   for(const [list_reason,expected] of cases){
     const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:"unverified",list_reason,rooms:[],favorites:[]})});
-    await flush();await f.el("connect").fire("click");
+    await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
     const text=f.el("rooms-status").textContent;
     assert.match(text,expected,list_reason);
     if(list_reason!=="app_clear_chat_search")assert.doesNotMatch(text,/검색어를 지운/);
     assert.doesNotMatch(text,/private provider detail/);
     assert.equal(f.el("recent").dataset.listState,"unverified");
-    assert.equal(f.calls.filter(c=>c.path==="/rooms").length,1);
-    assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session"]);
+    assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+    assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/rooms/refresh"]);
   }
 });
 test("unverified recent cannot open returned stale rows; durable favorite metadata remains without rebind",async()=>{
   const favorite="F".repeat(32);
   const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:"unverified",list_reason:"app_search_value_unverified",rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:favorite,name:"즐겨찾기",can_open:true,favorite:true}]})});
-  await flush();await f.el("connect").fire("click");
+  await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("recent").children.length,0);
   const li=f.el("favorites").children[0];
   assert.equal(li.children[0].textContent,"즐겨찾기");assert.equal(li.children[0].disabled,false);
@@ -314,7 +314,7 @@ test("unverified recent cannot open returned stale rows; durable favorite metada
 test("verified recent caps at five, permits fewer verified rows and clears previous unverified explanation",async()=>{
   let verified=false;
   const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:verified?"read":"unverified",list_reason:"app_recent_unverified",rooms:verified?Array.from({length:8},(_,i)=>({id:String(i).padStart(32,"0"),name:"채팅 "+i,can_open:true,favorite:false})):[],favorites:[]})});
-  await flush();await f.el("connect").fire("click");assert.notEqual(f.el("rooms-status").textContent,"");
+  await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");assert.notEqual(f.el("rooms-status").textContent,"");
   verified=true;await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("recent").children.length,5);assert.equal(f.el("recent").dataset.listState,"verified");assert.equal(f.el("rooms-status").textContent,"");
 });
@@ -322,7 +322,7 @@ test("verified recent caps at five, permits fewer verified rows and clears previ
 test("missing or unexpected list_state never exposes native room actions, even with purported rows",async()=>{
   for(const value of [undefined,null,"unknown","verified","READ"]){
     const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:value,rooms:[{id:row,name:"미확인",can_open:true}],favorites:[{id:"F".repeat(32),name:"보존된 즐겨찾기",can_open:true,favorite:true}]})});
-    await flush();await f.el("connect").fire("click");
+    await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
     assert.equal(f.el("recent").dataset.listState,"unverified");
     assert.equal(f.el("recent").children.length,0);
     const stale=f.el("favorites").children[0].children[0];
@@ -344,7 +344,7 @@ test("shared normalizer preserves Unicode, whitespace and blank lines, rejects i
 test("general multiline textarea preserves exact LF/blank lines; only explicit verified send can dispatch",async()=>{
   assert.match(html,/<textarea id="app-compose"[^>]*>/);
   assert.doesNotMatch(html,/<textarea id="app-compose"[^>]*maxlength=/);
-  const f=fixture(true);await flush();await f.el("connect").fire("click");
+  const f=fixture(true);await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="  한글👩‍💻\r\n\r\n끝\n ";
   f.el("compose").fire("input");
@@ -367,7 +367,7 @@ test("general multiline textarea preserves exact LF/blank lines; only explicit v
   assert.equal(f.calls.filter(c=>c.body?.action==="send").length,1);
 });
 test("native multiline draft not verified stays protected; local text remains and send cannot run",async()=>{
-  const f=fixture(true,{"/action":()=>null});await flush();await f.el("connect").fire("click");
+  const f=fixture(true,{"/action":()=>null});await flush();await f.el("connect").fire("click");await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");
   f.el("compose").value="첫 줄\n둘째 줄";await f.el("stage").fire("click");
   assert.equal(f.el("compose").value,"첫 줄\n둘째 줄");
@@ -416,7 +416,7 @@ test("late manual grant after closing is revoked and never attached to UI",async
 
 test("fewer verified recent rows stay exact; recent scroll is independent of favorites",async()=>{
   const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"shared",list_state:"read",rooms:[{id:row,name:"테스트",can_open:true}],favorites:[{id:"F".repeat(32),name:"즐겨찾기",kind:"unknown",can_open:false}]})});
-  await flush();assert.equal(f.el("recent").children.length,1);assert.equal(f.el("favorites").children.length,1);
+  await flush();await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").children.length,1);assert.equal(f.el("favorites").children.length,1);
   assert.match(html,/id="app-recent-heading">최근 채팅 최대 5개/);
   assert.match(html,/id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 5개 표시합니다/);
   assert.match(html,/<ul id="app-recent" class="app-rooms" tabindex="0" aria-labelledby="app-recent-heading" aria-describedby="app-recent-hint"><\/ul>/);
@@ -425,7 +425,7 @@ test("fewer verified recent rows stay exact; recent scroll is independent of fav
 });
 
 test("favorites title plus star only; canceled stale-title confirmation never rebinds or opens",async()=>{
-  const f=fixture(true,{"/rooms":()=>listed([{id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:false,label:"민감 미리보기"}],[{id:row,name:"테스트 방",label:"테스트 방, 합성 최근 미리보기",can_open:true}])});await flush();
+  const f=fixture(true,{"/rooms":()=>listed([{id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:false,label:"민감 미리보기"}],[{id:row,name:"테스트 방",label:"테스트 방, 합성 최근 미리보기",can_open:true}])});await flush();await f.el("rooms-refresh").fire("click");
   const li=f.el("favorites").children[0];assert.equal(li.children.length,2);assert.equal(li.children[0].textContent,"테스트 방");assert.equal(li.children[1].textContent,"★");
   assert.match(f.el("recent").children[0].children[0].textContent,/합성 최근 미리보기/);
   let prompt;f.world.window.confirm=text=>{prompt=text;return false;};await li.children[0].fire("click");
@@ -438,7 +438,7 @@ test("confirmed stale favorite title opens independently verified durable favori
       if(body?.action==="rebind")return {state:"rebind",favorite_id:valid?serverFavorite:"X".repeat(32)};
       if(body?.action==="open"){assert.equal(body.id,serverFavorite);return {state:"opened",room_id:room,name:"테스트 방",room_kind:"group"};}
       return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}],[{id:row,name:"테스트 방",label:"테스트 방, 확인된 합성 목록",can_open:true}]);
-    }});await flush();await f.el("favorites").children[0].children[0].fire("click");
+    }});await flush();await f.el("rooms-refresh").fire("click");await f.el("favorites").children[0].children[0].fire("click");
     assert.deepEqual(f.calls.filter(c=>["rebind","open"].includes(c.body?.action)).map(c=>c.body.action),valid?["rebind","open"]:["rebind"]);
     assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,valid?1:0);
     assert.equal(f.el("room-title").textContent,valid?"테스트 방":"채팅방 선택");
@@ -451,11 +451,57 @@ test("successful favorite title rebind updates only verified snapshot; second ti
     if(body?.action==="rebind")return {state:"rebind",favorite_id:serverFavorite};
     if(body?.action==="open"){assert.equal(body.id,serverFavorite);return {state:"opened",room_id:room,name:"테스트 방",room_kind:"group"};}
     return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}],[{id:row,name:"테스트 방",label:"테스트 방, 확인된 합성 목록",can_open:true}]);
-  }});await flush();f.world.window.confirm=()=>{confirmations++;return true;};
+  }});await flush();await f.el("rooms-refresh").fire("click");f.world.window.confirm=()=>{confirmations++;return true;};
   await f.el("favorites").children[0].children[0].fire("click");
   assert.equal(f.el("recent").children[0].children[1].textContent,"★");
   await f.el("favorites").children[0].children[0].fire("click");
   assert.equal(confirmations,1);
   assert.deepEqual(f.calls.filter(c=>["rebind","open"].includes(c.body?.action)).map(c=>c.body.action),["rebind","open","open"]);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&!c.body).length,1);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+});
+
+test("manual recent refresh retains last successful metadata stale on account/refresh failure, never reuses tickets",async()=>{
+  let observation={installation:{label:"확인",client_ready:true},account_state:"logged_in",account_state_reason:"uia_verified"};
+  let verified=true;
+  const f=fixture(true,{"/status":()=>observation,"/rooms":()=>listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:true}],[{id:row,name:"테스트 방",label:"테스트 방, 합성 최근 미리보기",can_open:true,favorite:true,favorite_id:serverFavorite}],verified?"read":"unverified")});
+  await flush();assert.equal(f.el("recent").children.length,0);
+  await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").children.length,1);
+  assert.match(f.el("recent").children[0].children[0].textContent,/합성 최근 미리보기/);
+  observation={installation:{label:"미확인"},account_state:"unknown",account_state_reason:"uia_unverified"};
+  await f.el("status-refresh").fire("click");
+  assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("rooms-refresh").disabled,false);
+  assert.equal(f.el("recent").dataset.listState,"stale");
+  assert.match(f.el("recent").children[0].children[0].textContent,/합성 최근 미리보기/);assert.equal(f.el("favorites").children[0].children[0].textContent,"테스트 방");
+  for(const li of [f.el("recent").children[0],f.el("favorites").children[0]])for(const button of li.children){assert.equal(button.disabled,true);await button.fire("click");}
+  observation={installation:{label:"확인",client_ready:true},account_state:"logged_in",account_state_reason:"uia_verified"};
+  await f.el("status-refresh").fire("click");assert.equal(f.el("recent").children[0].children[0].disabled,true);
+  verified=false;await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").dataset.listState,"stale");assert.equal(f.el("recent").children.length,1);assert.equal(f.el("favorites").children.length,1);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,2);
+  assert.equal(f.calls.filter(c=>["open","favorite","unfavorite","rebind"].includes(c.body?.action)).length,0);
+  await f.el("disconnect").fire("click");assert.equal(f.el("recent").children.length,0);assert.equal(f.el("favorites").children.length,0);
+});
+test("explicit refresh from unknown account independently checks status and does not promote unverified account",async()=>{
+  let observation={installation:{label:"미확인"},account_state:"unknown",account_state_reason:"uia_unverified"};
+  const f=fixture(true,{"/status":()=>observation});await flush();assert.equal(f.el("rooms-refresh").disabled,false);
+  await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").dataset.listState,"stale");assert.equal(f.el("recent").children[0].children[0].disabled,true);
+  observation={installation:{label:"확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
+  await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").dataset.listState,"verified");assert.equal(f.el("recent").children[0].children[0].disabled,false);
+  assert.deepEqual(f.calls.filter(c=>["/status","/rooms/refresh"].includes(c.path)).map(c=>c.path),["/status","/rooms/refresh","/status","/rooms/refresh","/status"]);
+});
+
+test("manual recent refresh never discards local draft and failure retains conversation read-only",async()=>{
+  let verified=true;
+  const f=fixture(true,{"/rooms":body=>body?{state:"opened",room_id:room,name:"테스트 방"}:
+    listed([],[{id:row,name:"테스트 방",can_open:true,label:"테스트 방, 미리보기"}],verified?"read":"unverified")});
+  await flush();await f.el("rooms-refresh").fire("click");await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="local unsent";f.el("compose").fire("input");
+  const before=f.calls.length;
+  await f.el("rooms-refresh").fire("click");assert.equal(f.calls.length,before);
+  assert.equal(f.el("compose").value,"local unsent");assert.equal(f.el("room-title").textContent,"테스트 방");
+  f.el("compose").value="";verified=false;await f.el("rooms-refresh").fire("click");
+  assert.equal(f.el("room-title").textContent,"테스트 방");
+  assert.match(f.el("messages").children[0].children[0].textContent,/<test>/);
+  assert.equal(f.el("compose").disabled,true);assert.equal(f.el("stage").disabled,true);
+  verified=true;await f.el("rooms-refresh").fire("click");
+  assert.equal(f.el("room-title").textContent,"채팅방 선택");
 });

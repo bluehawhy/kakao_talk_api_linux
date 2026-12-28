@@ -292,7 +292,8 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     loginButtons->addWidget(cancelPrepare_,2,0,1,2);loginButtons->addWidget(kakaoLogout_,2,0,1,2);loginForm->addRow(loginButtons);authCards_->addWidget(loginGroup,1);
     auto *split=new QSplitter(Qt::Horizontal,central);split->setChildrenCollapsible(false);split->setHandleWidth(9);root->addWidget(split,1);
     auto *sidebar=new QWidget(split);sidebar->setObjectName("roomPanel");sidebar->setMinimumWidth(195);auto *side=new QVBoxLayout(sidebar);side->setContentsMargins(12,12,12,12);side->setSpacing(7);
-    refreshRooms_=button(tr("최근 채팅 새로고침"),"refreshRooms",sidebar);side->addWidget(refreshRooms_);
+    refreshRooms_=button(tr("목록 새로고침"),"refreshRooms",sidebar);side->addWidget(refreshRooms_);
+    recentListStatus_=plainLabel(tr("목록 새로고침을 눌러 주세요."),sidebar);recentListStatus_->setObjectName("recentListStatus");side->addWidget(recentListStatus_);
     auto *favoritesTitle=plainLabel(tr("즐겨찾기 · 등록 기기 공유"),sidebar);favoritesTitle->setProperty("role","section");side->addWidget(favoritesTitle);
     favorites_=new QListWidget(sidebar);favorites_->setObjectName("favoriteRooms");side->addWidget(favorites_,1);
     auto *recentTitle=plainLabel(tr("최근 채팅 · 최대 5개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
@@ -399,7 +400,7 @@ void MainWindow::fail(const ApiResult &r,const QString &context){
     if(r.status==401 && !connected_ && code.startsWith("app_device_")){api_->reset();}
     if(r.status==401 && connected_){
         connected_=false;if(code.startsWith("viewer_")||code.startsWith("app_session_")||code.startsWith("app_viewer_"))api_->setViewerToken({});else api_->reset();installationTimer_->stop();
-        resetRoom();recent_->clear();favorites_->clear();clientReady_=accountLoggedIn_=false;wineInstall_=kakaoInstall_=startAvailable_=false;
+        resetRoom();clearRoomLists();clientReady_=accountLoggedIn_=false;wineInstall_=kakaoInstall_=startAvailable_=false;
         status(tr("서버 인증이 만료되었습니다. 다시 연결하세요. 미확인 전송은 자동 재시도하지 않습니다."));
     }
 }
@@ -423,8 +424,9 @@ void MainWindow::updateControls(){
     loginGuidance_->setVisible(!accountLoggedIn_);
     kakaoLogout_->setVisible(accountLoggedIn_);kakaoLogout_->setEnabled(false);
     cancelPrepare_->setVisible(prepareFlow_);cancelPrepare_->setEnabled(active&&prepareFlow_);
-    const bool roomNavigation=active&&!protectedDraft&&!prepareFlow_&&composerText(compose_).isEmpty();
-    refreshRooms_->setEnabled(roomNavigation&&clientReady_);
+    const bool canRefresh=active&&!protectedDraft&&!prepareFlow_&&composerText(compose_).isEmpty();
+    const bool roomNavigation=canRefresh&&roomsFresh_;
+    refreshRooms_->setEnabled(canRefresh);
     recent_->setEnabled(roomNavigation);favorites_->setEnabled(roomNavigation);
     auto selected=recent_->selectedItems();if(selected.isEmpty())selected=favorites_->selectedItems();
     const auto selectedRow=selected.size()==1?selected.first()->data(Qt::UserRole).toJsonObject():QJsonObject();
@@ -432,12 +434,12 @@ void MainWindow::updateControls(){
     favorite_->setEnabled(roomNavigation&&canChange);
     favorite_->setText(selectedRow.value("favorite").toBool()?tr("즐겨찾기 제거"):tr("즐겨찾기 추가"));
     rebind_->setEnabled(roomNavigation&&!rebindCandidate().isEmpty());
-    refreshMessages_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty());
-    compose_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft);
+    refreshMessages_->setEnabled(active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty());
+    compose_->setEnabled(active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft);
     const auto text=composerText(compose_);
-    input_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&validMessage(text));
+    input_->setEnabled(active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&validMessage(text));
     QString normalized;const bool exactDraft=normalizeMessage(text,&normalized)&&normalized==verifiedDraft_;
-    send_->setEnabled(active&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&exactDraft);
+    send_->setEnabled(active&&roomsFresh_&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&exactDraft);
     pending_->setEnabled(active&&!pendingId_.isEmpty());
     resolve_->setEnabled(active&&draftUncertain_&&(pendingId_.isEmpty()||dispatchKnown_));
     if(!protectedDraft&&!text.isEmpty()&&!validMessage(text))draftStatus_->setText(tr("최대 512자, 공백만 입력할 수 없으며 줄바꿈(LF) 외 제어문자는 사용할 수 없습니다."));
@@ -469,7 +471,7 @@ void MainWindow::connectServer(){
     request("POST","/v1/desktop-app/session",{},[this](const ApiResult &r){
         const QString token=r.body.value("session_token").toString();
         if(!r.ok()||token.isEmpty()){fail(r,tr("서버 연결"));return;}
-        api_->setViewerToken(token.toUtf8());connected_=true;status(tr("등록 기기 서버 연결 완료. 설치 상태 확인 중…"));refreshInstallation();
+        api_->setViewerToken(token.toUtf8());resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 설치 상태 확인 중…"));refreshInstallation();
     });
 }
 void MainWindow::disconnectServer(){
@@ -479,16 +481,17 @@ void MainWindow::disconnectServer(){
     installationTimer_->stop();
     request("POST","/v1/desktop-app/session/logout",{},[this](const ApiResult &){
         api_->setViewerToken({});connected_=clientReady_=accountLoggedIn_=wineInstall_=kakaoInstall_=startAvailable_=false;installationTimer_->stop();
-        resetRoom();recent_->clear();favorites_->clear();
+        resetRoom();clearRoomLists();
         installation_->setText(tr("서버 연결 후 설치 상태를 확인합니다."));status(tr("앱 서버 연결 해제 · 카카오톡 계정 로그아웃은 하지 않았습니다. 미확인 전송 기록은 보존됩니다."));
     });
 }
 void MainWindow::refreshInstallation(){
     if(!connected_||busy_)return;
     request("GET","/v1/desktop-app/status",{},[this](const ApiResult &r){
-        if(!r.ok()){installationTimer_->stop();fail(r,tr("설치 상태 조회"));return;}
+        if(!r.ok()){installationTimer_->stop();accountLoggedIn_=false;markRoomsStale();fail(r,tr("설치 상태 조회"));return;}
         const bool previouslyLoggedIn=accountLoggedIn_;
         auto data=r.body.value("installation").toObject();clientReady_=data.value("client_ready").toBool();accountLoggedIn_=clientReady_&&r.body.value("account_state").toString()=="logged_in";
+        if(!accountLoggedIn_||r.body.value("client_window_state").toString()=="unknown")markRoomsStale();
         if(accountLoggedIn_){if(!previouslyLoggedIn)setAuthCollapsed(true);}else if(previouslyLoggedIn)setAuthCollapsed(false);wineInstall_=data.value("wine_install_available").toBool();kakaoInstall_=data.value("kakao_install_available").toBool();
         const auto stage=data.value("stage").toString(),process=r.body.value("client_process_state").toString();
         startAvailable_=data.value("package_installed").toBool()&&!clientReady_&&
@@ -544,12 +547,38 @@ void MainWindow::advancePrepareFlow(){
         if(!installationTimer_->isActive())installationTimer_->start();
     });
 }
-void MainWindow::refreshRooms(){
+void MainWindow::markRoomsStale(){
+    roomsFresh_=false;
+    for(int i=0;i<recent_->count();++i){
+        auto *item=recent_->item(i);auto row=item->data(Qt::UserRole).toJsonObject();
+        row.remove("id");row.remove("favorite_id");row["can_open"]=false;item->setData(Qt::UserRole,row);
+    }
+    // Durable favorite IDs are not a native room proof. Disable their
+    // actions until a new verified list receipt arrives.
+    for(int i=0;i<favorites_->count();++i){
+        auto *item=favorites_->item(i);auto row=item->data(Qt::UserRole).toJsonObject();
+        row["can_open"]=false;item->setData(Qt::UserRole,row);
+    }
+    recentListStatus_->setText(recent_->count()||favorites_->count()?tr("이전 목록 · 목록 새로고침 필요"):tr("목록 새로고침을 눌러 주세요."));
+}
+void MainWindow::clearRoomLists(){
+    recent_->clear();favorites_->clear();markRoomsStale();
+}
+void MainWindow::refreshRooms(){loadRooms(true);}
+void MainWindow::readRoomsForeground(){loadRooms(false);}
+void MainWindow::loadRooms(bool explicitRefresh){
     if(!connected_||busy_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty())return;
-    resetRoom();recent_->clear();favorites_->clear();
-    request("GET","/v1/desktop-app/rooms",{},[this](const ApiResult &r){
+    markRoomsStale();
+    // Keep the displayed conversation on refusal; all room actions are
+    // disabled by roomsFresh_ until a new receipt or explicit selection.
+    // Only this direct user refresh can ask the server to activate a window.
+    // Mutation follow-up is strictly foreground-only and may return stale.
+    request(explicitRefresh?"POST":"GET",explicitRefresh?"/v1/desktop-app/rooms/refresh":"/v1/desktop-app/rooms?foreground_only=true",{},[this,explicitRefresh](const ApiResult &r){
         if(!r.ok()){fail(r,tr("채팅 목록 조회"));return;}
-        if(r.body.value("state")!="recent"){status(tr("채팅 목록을 검증하지 못했어요."));return;}
+        if(r.body.value("state")!="recent"||r.body.value("list_state")!="read"||
+           !r.body.value("rooms").isArray()||!r.body.value("favorites").isArray()){
+            status(tr("최근 목록을 확인하지 못했습니다. 이전 목록을 유지합니다. 목록 새로고침을 눌러 주세요."));return;
+        }
         const auto populate=[](QListWidget *list,const QJsonArray &rows,int max,bool savedFavorites){
             for(int i=0;i<rows.size()&&i<max;i++){
                 const auto row=rows.at(i).toObject();const QString id=row.value("id").toString();if(id.isEmpty())continue;
@@ -569,13 +598,17 @@ void MainWindow::refreshRooms(){
                 if(savedFavorites)item->setData(Qt::AccessibleTextRole,QObject::tr("즐겨찾기: %1").arg(title));
             }
         };
+        if(explicitRefresh)resetRoom();
+        recent_->clear();favorites_->clear();
         const auto saved=r.body.value("favorites").toArray();
         populate(recent_,r.body.value("rooms").toArray(),5,false);populate(favorites_,saved,saved.size(),true);
-        status(r.body.value("list_state").toString()=="unverified"?tr("최근 목록을 확인하지 못했습니다. 저장된 즐겨찾기는 그대로 표시합니다."):tr("최근 채팅 %1개 확인 (최대 5개). 확인된 항목만 표시하며 선택하면 채팅방이 열립니다.").arg(recent_->count()));
+        roomsFresh_=true;installationTimer_->stop();
+        const auto note=tr("최근 채팅 %1개 확인 (최대 5개)").arg(recent_->count());
+        recentListStatus_->setText(note);status(note+tr(". 확인된 항목을 선택하면 채팅방이 열립니다."));
     });
 }
 void MainWindow::chooseRoom(QListWidgetItem *item){
-    if(!connected_||busy_||prepareFlow_||!item||staged_||draftUncertain_||!pendingId_.isEmpty())return;
+    if(!connected_||busy_||!roomsFresh_||prepareFlow_||!item||staged_||draftUncertain_||!pendingId_.isEmpty())return;
     auto row=item->data(Qt::UserRole).toJsonObject();
     const auto rowId=row.value("id").toString();
     if(rowId.isEmpty()||rowId==openedRowId_)return; // 같은 항목의 재클릭/더블클릭은 다시 열지 않음
@@ -583,13 +616,13 @@ void MainWindow::chooseRoom(QListWidgetItem *item){
     if(!row.value("can_open").toBool()){status(tr("채팅방을 정확히 확인하지 못해 열지 않았습니다. 즐겨찾기 재연결 또는 최근 목록을 확인하세요."));return;}
     resetRoom();openedRowId_=rowId;status(tr("선택한 채팅방의 동일성 확인 중…"));
     request("POST","/v1/desktop-app/rooms",{{"action","open"},{"id",row.value("id")}},[this](const ApiResult &r){
-        if(!r.ok()){fail(r,tr("채팅방 열기"));return;}
+        if(!r.ok()){markRoomsStale();fail(r,tr("채팅방 열기"));return;}
         if(r.body.value("state")!="opened"||r.body.value("room_id").toString().isEmpty()||r.body.value("name").toString().isEmpty()){status(tr("채팅방 식별값 미확인. 작업을 중단합니다."));return;}
         roomId_=r.body.value("room_id").toString();roomName_=r.body.value("name").toString();roomTitle_->setText(roomName_);readRoom();
     });
 }
 void MainWindow::toggleFavorite(){
-    if(!favorite_->isEnabled())return;
+    if(!roomsFresh_||!favorite_->isEnabled())return;
     auto selected=recent_->selectedItems();const bool fromRecent=!selected.isEmpty();if(!fromRecent)selected=favorites_->selectedItems();
     if(selected.size()!=1||busy_)return;
     auto row=selected.first()->data(Qt::UserRole).toJsonObject();
@@ -598,7 +631,7 @@ void MainWindow::toggleFavorite(){
     if(id.isEmpty()){status(tr("즐겨찾기 식별값을 확인하지 못했습니다. 목록을 새로고침하세요."));return;}
     const QString action=remove?QStringLiteral("unfavorite"):QStringLiteral("favorite");
     request("POST","/v1/desktop-app/rooms",{{"action",action},{"id",id}},[this](const ApiResult &r){
-        if(!r.ok()){fail(r,tr("즐겨찾기 변경"));return;}refreshRooms();
+        if(!r.ok()){markRoomsStale();fail(r,tr("즐겨찾기 변경"));return;}readRoomsForeground();
     });
 }
 QJsonObject MainWindow::rebindCandidate() const {
@@ -618,7 +651,7 @@ QJsonObject MainWindow::rebindCandidate() const {
     return matches==1?candidate:QJsonObject();
 }
 void MainWindow::rebindFavorite(){
-    if(!rebind_->isEnabled())return;
+    if(!roomsFresh_||!rebind_->isEnabled())return;
     const auto chosen=favorites_->selectedItems();
     const auto candidate=rebindCandidate();
     if(chosen.size()!=1||candidate.isEmpty())return;
@@ -634,15 +667,15 @@ void MainWindow::rebindFavorite(){
     confirm.setDefaultButton(QMessageBox::No);
     if(confirm.exec()!=QMessageBox::Yes)return;
     request("POST","/v1/desktop-app/rooms",{{"action","rebind"},{"id",rowId},{"favorite_id",favoriteId}},[this](const ApiResult &r){
-        if(!r.ok()){fail(r,tr("즐겨찾기 재연결"));return;}refreshRooms();
+        if(!r.ok()){markRoomsStale();fail(r,tr("즐겨찾기 재연결"));return;}readRoomsForeground();
     });
 }
 QString MainWindow::roomPath()const {return QStringLiteral("/v1/desktop-app/room?room_id=")+QString::fromLatin1(QUrl::toPercentEncoding(roomId_));}
 void MainWindow::readRoom(){
-    if(!connected_||busy_||roomId_.isEmpty())return;
+    if(!connected_||busy_||!roomsFresh_||roomId_.isEmpty())return;
     request("GET",roomPath(),{},[this](const ApiResult &r){
-        if(!r.ok()){clearMessages();if(staged_){staged_=false;draftUncertain_=true;}fail(r,tr("채팅방 읽기"));return;}
-        if(r.body.value("room_id").toString()!=roomId_||r.body.value("name").toString()!=roomName_){clearMessages();staged_=false;draftUncertain_=true;status(tr("채팅방이 바뀌었거나 확인되지 않습니다. 전송하지 않습니다."));return;}
+        if(!r.ok()){markRoomsStale();clearMessages();if(staged_){staged_=false;draftUncertain_=true;}fail(r,tr("채팅방 읽기"));return;}
+        if(r.body.value("room_id").toString()!=roomId_||r.body.value("name").toString()!=roomName_){markRoomsStale();clearMessages();staged_=false;draftUncertain_=true;status(tr("채팅방이 바뀌었거나 확인되지 않습니다. 전송하지 않습니다."));return;}
         renderMessages(r.body);status(tr("현재 화면에 보이는 메시지만 표시합니다. 읽지 못한 항목이 있을 수 있습니다."));
     });
 }

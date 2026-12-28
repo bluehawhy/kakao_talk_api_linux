@@ -55,6 +55,7 @@ def smoke(executable):
         with ExitStack() as es:
             es.enter_context(patch.dict("os.environ",{"KAKAO_LOCAL_INSTANCE":"isolated-v1","KAKAO_LOCAL_BRIDGE_TOKEN":BRIDGE}))
             es.enter_context(case.status_fixture())
+            es.enter_context(patch.object(main,"reinstall_in_progress",return_value=False))
             def logged(*args,report_source):
                 report_source("foreground_main");return "logged_in"
             es.enter_context(patch.object(main,"account_state",side_effect=logged))
@@ -90,6 +91,10 @@ def smoke(executable):
                     page.route("**/*",intercept)
                     page.on("pageerror",lambda e:errors.append(str(e)))
                     page.goto(ORIGIN+"/#"+BOOT,wait_until="domcontentloaded")
+                    expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료",timeout=12000)
+                    expect(page.locator("#app-recent > li")).to_have_count(0)
+                    assert not any(path.startswith("rooms") for method,path in calls)
+                    page.locator("#app-rooms-refresh").click()
                     expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
                     assert page.url==ORIGIN+"/"
                     assert not page.locator("#app-register-code").is_visible()
@@ -109,9 +114,15 @@ def smoke(executable):
                     expect(page.locator("#general-app")).to_have_attribute("inert","")
                     with page.expect_navigation(wait_until="domcontentloaded"):
                         page.locator("#local-screen-stop").click()
+                    expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료",timeout=12000)
+                    expect(page.locator("#app-recent > li")).to_have_count(0)
+                    assert calls.count(("POST","rooms/refresh"))==1,calls
+                    page.locator("#app-rooms-refresh").click()
                     expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
                     expect(page.locator("#local-screen-frame iframe")).to_have_count(0)
                     assert calls.count(("POST","session"))==2,calls
+                    assert calls.count(("POST","rooms/refresh"))==2,calls
+                    assert not any(method=="GET" and path.startswith("rooms") for method,path in calls)
                     assert not offsite and not errors,(len(offsite),errors)
                     assert case.current.draft.call_count==0 and case.current.send.call_count==0
                     assert not any(path in {"enroll","action","photo"} for method,path in calls)

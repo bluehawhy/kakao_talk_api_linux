@@ -146,6 +146,25 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(self.client.get(P+"/rooms",headers=headers).status_code,200)
         self.assertFalse(self.rooms.list.call_args.kwargs["foreground_only"])
 
+    def test_explicit_recent_refresh_is_authenticated_post_and_guarded(self):
+        headers=self.native()
+        path=P+"/rooms/refresh"
+        self.assertEqual(upstream_for(path.lstrip("/")),DESKTOP_URL)
+        self.assertEqual(self.client.post(path,json={}).status_code,401)
+        self.assertEqual(self.client.post(path,headers=headers,json={"xid":10}).status_code,422)
+        with patch.object(main.privileged_viewers,"has_live",return_value=False), \
+             patch.object(main,"lifecycle_busy",return_value=False), \
+             patch.object(main,"reinstall_in_progress",return_value=False), \
+             patch.object(main,"restart_pending",False):
+            self.rooms.list.side_effect=lambda *a,refresh_guard,**k:(refresh_guard() or {"state":"recent","list_state":"read"})
+            res=self.client.post(path,headers=headers,json={})
+            self.assertEqual(res.status_code,200,res.text)
+            self.assertTrue(self.rooms.list.call_args.kwargs["refresh"])
+        with patch.object(main.privileged_viewers,"has_live",return_value=True):
+            res=self.client.post(path,headers=headers,json={})
+            self.assertEqual(res.status_code,409,res.text)
+            self.assertEqual(res.json()["detail"]["code"],"app_recent_manual_active")
+
     def test_status_never_probes_during_install_lifecycle_recovery_or_unauthenticated(self):
         headers=self.native()
         scenarios=(

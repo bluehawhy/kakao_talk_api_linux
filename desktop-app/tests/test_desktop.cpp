@@ -23,9 +23,11 @@ public:
     QString chosen, favorite, removed, draftText, sentText;
     bool staleFavorite=false, ambiguousFavorite=false;
     int rebindCalls=0, migratedFavoriteCount=0, recentCount=6;
+    int explicitRefreshCalls=0,foregroundReadCalls=0,legacyRoomReadCalls=0;
+    bool roomListFailure=false,roomListUnverified=false,statusFailure=false;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
     bool loggedIn=false;
-    QString processState;
+    QString processState,windowState;
     bool wrongRoom=false, sessionBodyEmpty=false;
     void request(const QString &method,const QString &path,const QJsonObject &body,
                  std::function<void(ApiResult)> done) override {
@@ -34,13 +36,16 @@ public:
         result.status=200;
         if(path=="/v1/desktop-app/enroll") result.body={{"device_token","synthetic-device"}};
         else if(path=="/v1/desktop-app/session"){sessionBodyEmpty=body.isEmpty();result.body={{"session_token","synthetic-viewer"}};}
+        else if(path=="/v1/desktop-app/session/logout"){result.body={{"state","logged_out"}};}
         else if(path=="/v1/desktop-app/status") {
+            if(statusFailure){result.status=503;done(result);return;}
             result.body={{"installation",QJsonObject{
                 {"client_ready",installationStage==3},{"wine_install_available",installationStage==0},
                 {"kakao_install_available",installationStage==1},{"package_installed",installationStage==2},
                 {"stage",installationStage==2?"installed_client_stopped":""}}},
                 {"account_state",loggedIn?"logged_in":"unknown"}};
             if(!processState.isEmpty())result.body["client_process_state"]=processState;
+            if(!windowState.isEmpty())result.body["client_window_state"]=windowState;
         }
         else if(path=="/v1/desktop-app/wine/install"){++wineCalls;}
         else if(path=="/v1/desktop-app/kakao/install"){++kakaoCalls;}
@@ -50,6 +55,13 @@ public:
             result.body={{"state","submitted_unconfirmed"}};
         }
         else if(path=="/v1/desktop-app/rooms" && method=="GET"){
+            ++legacyRoomReadCalls;result.status=503;
+        }else if((path=="/v1/desktop-app/rooms/refresh"&&method=="POST")||
+                 (path=="/v1/desktop-app/rooms?foreground_only=true"&&method=="GET")){
+            if(method=="POST"){++explicitRefreshCalls;if(!body.isEmpty()){result.status=422;done(result);return;}}
+            else ++foregroundReadCalls;
+            if(roomListFailure){result.status=503;done(result);return;}
+            if(roomListUnverified){result.body={{"state","recent"},{"list_state","unverified"},{"rooms",QJsonArray{}},{"favorites",QJsonArray{}}};done(result);return;}
             QJsonArray rows;
             for(int i=0;i<recentCount;i++){
                 bool unique=i==2&&!ambiguousFavorite;
@@ -66,7 +78,7 @@ public:
             for(int i=0;i<migratedFavoriteCount;++i)
                 favorites.append(QJsonObject{{"id",QString("legacy-%1").arg(i)},{"name",QString("Saved %1").arg(i)},
                     {"label",QString("Saved %1").arg(i)},{"can_open",false},{"favorite",true}});
-            result.body={{"state","recent"},{"rooms",rows},{"favorites",favorites},{"favorite_scope","shared"}};
+            result.body={{"state","recent"},{"list_state","read"},{"rooms",rows},{"favorites",favorites},{"favorite_scope","shared"}};
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="open"){
             ++openCalls;chosen=body.value("id").toString();
             result.body={{"state","opened"},{"room_id","room-"+chosen},{"name","Unique room"}};
@@ -175,6 +187,18 @@ private slots:
         called=false;
         api.request("POST","/v1/desktop-app/kakao/login",{},callback);
         QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
+        called=false;
+        api.request("GET","/v1/desktop-app/rooms",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
+        called=false;
+        api.request("GET","/v1/desktop-app/rooms?foreground_only=false",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
+        called=false;
+        api.request("GET","/v1/desktop-app/rooms?foreground_only=true",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("app_device_grant_required"));
+        called=false;
+        api.request("POST","/v1/desktop-app/rooms/refresh",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("app_device_grant_required"));
         const QByteArray token(43,'x');
         api.setDeviceToken(token);
         QVERIFY(api.hasDeviceToken());QVERIFY(!api.hasViewerToken());
@@ -318,6 +342,48 @@ private slots:
         QCOMPARE(recent->count(),5);
         QVERIFY(!favorites->item(20)->data(Qt::UserRole).toJsonObject().value("can_open").toBool());
         QCOMPARE(api.openCalls,0);
+    }
+    void manualRecentRefreshAndStaleList(){
+        FakeApi api;api.loggedIn=true;api.windowState="main";api.favorite="2";
+        MainWindow window(&api);window.show();
+        const auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/manual-recent");
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        auto *listStatus=window.findChild<QLabel*>("recentListStatus");
+        QCOMPARE(api.explicitRefreshCalls,0);QCOMPARE(api.foregroundReadCalls,0);QCOMPARE(api.legacyRoomReadCalls,0);
+        QCOMPARE(recent->count(),0);
+        btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,0);QCOMPARE(api.foregroundReadCalls,0);
+        btn("refreshRooms")->click();
+        QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(recent->count(),5);QCOMPARE(favorites->count(),1);
+        const QString display=recent->item(2)->text();
+        QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
+        QCOMPARE(api.openCalls,1);
+        api.loggedIn=false;api.windowState="unknown";
+        btn("refreshInstallation")->click();
+        QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(api.foregroundReadCalls,0);
+        QCOMPARE(recent->count(),5);QCOMPARE(favorites->count(),1);QCOMPARE(recent->item(2)->text(),display);
+        QVERIFY(listStatus->text().contains(QStringLiteral("이전 목록")));
+        QVERIFY(!recent->isEnabled());QVERIFY(!favorites->isEnabled());
+        QVERIFY(!btn("toggleFavorite")->isEnabled());QVERIFY(!btn("rebindFavorite")->isEnabled());
+        QVERIFY(recent->item(2)->data(Qt::UserRole).toJsonObject().value("id").toString().isEmpty());
+        QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
+        QCOMPARE(api.openCalls,1);QVERIFY(btn("refreshRooms")->isEnabled());
+        // Both HTTP failure and a verified-unavailable response retain display, not tickets.
+        api.roomListFailure=true;btn("refreshRooms")->click();QCOMPARE(recent->count(),5);QVERIFY(!recent->isEnabled());
+        api.roomListFailure=false;api.roomListUnverified=true;btn("refreshRooms")->click();
+        QCOMPARE(recent->count(),5);QVERIFY(!recent->isEnabled());
+        // Explicit refresh can recover even while the last account-status read is unknown.
+        api.roomListUnverified=false;btn("refreshRooms")->click();
+        QCOMPARE(api.explicitRefreshCalls,4);QVERIFY(recent->isEnabled());
+        QVERIFY(!recent->item(2)->data(Qt::UserRole).toJsonObject().value("id").toString().isEmpty());
+        QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
+        QCOMPARE(api.openCalls,2);QVERIFY(btn("toggleFavorite")->isEnabled());
+        btn("toggleFavorite")->click();QCOMPARE(api.foregroundReadCalls,1);
+        QCOMPARE(api.explicitRefreshCalls,4);QCOMPARE(api.legacyRoomReadCalls,0);
+        btn("disconnectServer")->click();QCOMPARE(recent->count(),0);QCOMPARE(favorites->count(),0);
     }
     void recentMaximumFiveAndIndependentScroll(){
         FakeApi api;
