@@ -59,6 +59,8 @@ npm run build
 
 - 현재 문서 갱신 및 공개/localhost 검수: [7a38dd9 문서 갱신 보고서](test-runs/test_2026-12-29_7a38dd9_docs.md).
 
+- localhost 별도 기능 및 안전 경계 합성 검수: [17fac88 로컬 전용 보고서](test-runs/test_2026-12-29_17fac88.md).
+
 ## 4. 결과 문서 기록
 
 `docs/test-runs/test_YYYY-MM-DD_<검수한 소스의 짧은 SHA>.md`를 새로 추가합니다(KST). 과거 기록을 수정하거나 삭제하지 않습니다. 일시/전체 소스 SHA/비교 기준/운영 API·Desktop·Viewer·web 각 실제 배포 버전/실행 환경/최초 실패 단계와 고정 코드/실행 수·통과·실패·skip·미실행을 기록합니다. 테스트 기록을 추가한 커밋의 SHA를 검수 소스 SHA로 쓰지 않습니다.

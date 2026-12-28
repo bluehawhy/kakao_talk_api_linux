@@ -2,23 +2,37 @@
 
 Ubuntu 서버 Docker/Wine 가상 데스크톱에서 실행 중인 PC 카카오톡을 등록된 기기의 웹 또는 Qt 클라이언트로 이용하는 개인 프로젝트입니다. **카카오의 공식 메신저 API 또는 공식 Linux 앱이 아닙니다.** 실제 PC 앱의 UIA(Windows 접근성)와 창 소유권을 확인해 동작하며, 제공되지 않는 정보나 불확실한 조작은 성공으로 처리하지 않습니다.
 
-- 웹: [app.bluewaikiki.top/kakao_talk/](https://app.bluewaikiki.top/kakao_talk/)
-- 공개 Gateway: `https://api.bluewaikiki.top/kakao_talk`
-- 문서 갱신 기준(2026-12-29 KST): 소스 `7a38dd93edfe0bee4b65a388d73037e4de9ac5a8`
+- 웹: `https://<웹_URL>/<서비스명>/`
+- 공개 Gateway: `https://<API_URL>/<서비스명>`
+
+URL은 배포 환경의 실제 HTTPS 호스트와 서비스 경로로 바꿉니다. 현재 소스의 운영 주소·등록 브라우저 origin 검증은 특정 배포 설정에 고정되어 있으므로 다른 도메인/서비스명은 [API 구성 경계](docs/02-api.md)를 확인한 뒤 관련 설정을 일관되게 변경·검수해야 합니다. 주소만 바꿔 인증 검증을 우회하지 않습니다.
+- 운영 문서 및 배포 상태 조회 기준(2026-12-29 KST): 소스 `7a38dd93edfe0bee4b65a388d73037e4de9ac5a8`. 이후 main `bfd5c531` 계정 상태 보완과 별도 localhost 신규 기능의 [합성 검수 기록](docs/test-runs/test_2026-12-29_17fac88.md)을 구분합니다.
 - 동일 소스의 Desktop·Gateway API·웹 배포 메타데이터를 확인했습니다. Viewer는 등록 기기 기반 화면 권한이 적용된 `90d1d57` 버전입니다. 최신 버전의 모든 실기기 기능을 다시 시험한 것은 아닙니다.
 - 현재 기본 Windows ZIP은 공개 메타데이터상 **`1d70f5f` 빌드**입니다. 웹/서버 최신 소스와 동일한 패키지라고 간주하지 마세요.
 
 ## 1. 웹 시작하기
 
-1. 서버 관리자만 서버 터미널에서 기기 등록 코드를 발급합니다. 웹의 **기기 등록 방법**에서 스크립트를 받고 서버에서 실행하세요. 이미 설치한 스크립트라면 `bash ~/kakao-device-manager.sh`로 실행할 수 있습니다.
-2. 새 관리 스크립트를 받을 때는 다운로드와 실행을 분리합니다. 스크립트는 Docker 라벨과 실행 중인 컨테이너의 정확한 ID를 재확인하며, 대상이 없거나 여러 개이면 실행하지 않습니다.
+1. 서버 관리자만 인증된 서버 터미널에서 기기 등록 코드를 발급합니다. 다음 두 가지 중 실제 배포 방식에 맞는 경로를 사용합니다. 이미 저장소를 클론해 두었다면 해당 프로젝트 루트로 이동하세요.
+2. **방법 A — GitHub 저장소의 관리 스크립트 실행 (독립 Function 배포)**:
 
    ```bash
-   curl -fSLo kakao-device-manager.sh https://app.bluewaikiki.top/kakao_talk/kakao-device-manager.sh
-   bash kakao-device-manager.sh
+   git clone https://github.com/bluehawhy/kakao_talk_api_linux.git
+   cd kakao_talk_api_linux
+   bash scripts/kakao-device-manager.sh
    ```
 
-   Docker Compose 로컬 환경에서는 `bash kakao-device-manager.sh --compose` 또는 `docker compose exec kakao-desktop python -m app.handler.app_device_auth`를 사용합니다.
+   스크립트는 설정된 프로젝트·Function·서비스 Docker 라벨과 실행 중인 컨테이너의 정확한 ID를 재확인하며, 대상이 없거나 여러 개이면 실행하지 않습니다. 다른 프로젝트 slug에 배포했다면 실제 라벨과 설정이 일치하도록 검증하거나 아래 Compose 방식을 사용합니다.
+
+   **방법 B — 실제 Docker Compose 파일이 있는 디렉터리에서 직접 실행**:
+
+   ```bash
+   cd "<Compose 파일이 있는 디렉터리>"
+   docker compose config --services
+   docker compose ps
+   docker compose exec kakao-desktop python -m app.handler.app_device_auth
+   ```
+
+   기본 저장소의 Compose 서비스명은 `kakao-desktop`입니다. 관리 도구가 생성한 다른 Compose 프로젝트라면 해당 프로젝트의 실제 파일·프로젝트명·Desktop 서비스명을 확인한 뒤 실행합니다. 컨테이너 이름을 추정하거나 고정하지 않습니다. 기본 저장소라면 `bash scripts/kakao-device-manager.sh --compose`도 같은 방법입니다.
 
 3. 기기 관리 메뉴: **1 등록 코드 발급 / 2 기기 목록 / 3 기기 삭제(확인 후 철회) / 4 종료**. 코드는 5분, 한 번만 유효합니다. 발급 코드나 비밀 토큰을 메신저·스크린샷·공개 로그에 남기지 마세요.
 4. 웹에 코드를 입력하고 **기기 등록 및 연결**을 누릅니다. 유효한 같은 브라우저 프로필에서는 페이지 새로고침 시 자동 연결됩니다. 다른 브라우저·프로필은 별도 등록합니다.
@@ -83,7 +97,7 @@ curl http://127.0.0.1:8000/healthz
 docker compose logs -f kakao-desktop
 ```
 
-로컬 Gateway는 루프백 8000에만 연결됩니다. Caddy 없이 정적 웹을 8080에서 실행하고 local API를 선택할 수 있으나 현재 등록 웹/개발자/화면 인증은 고정 운영 HTTPS origin에 묶이므로 localhost의 실제 일반 채팅은 지원하지 않습니다. 중지 시 `docker compose down`을 사용하고 데이터 볼륨 삭제 옵션은 사용하지 않습니다. **[Caddy 없는 localhost 실행·인증 제한 및 터미널 안내](docs/local-without-caddy.md)**
+로컬 Gateway는 루프백 8000에만 연결됩니다. 새 Caddy 없는 전용 로컬 모드는 격리 Compose 및 같은 머신의 실제 loopback 실행기로 등록 코드 입력을 생략하고 로컬 일반 채팅과 별도 화면 연결을 제공합니다. 기존 공개 웹/Qt의 기기 등록 및 HTTPS 인증은 그대로 유지합니다. 일반 Compose/정적 웹만 실행하는 것은 여전히 검수용입니다. 중지 시 `docker compose down`을 사용하고 데이터 볼륨 삭제 옵션은 사용하지 않습니다. **[Caddy 없는 localhost 실행·인증 제한 및 터미널 안내](docs/local-without-caddy.md)**
 
 ## 5. 소스/검수
 

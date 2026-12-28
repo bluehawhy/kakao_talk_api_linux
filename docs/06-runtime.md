@@ -1,6 +1,6 @@
 # 실행 기반과 운영
 
-> 기준: main `7a38dd9` (2026-12-29 KST). 서버 설치, 등록 기기 인증, UIA 기반 상태 확인과 가상 화면 제공은 구현 상태입니다. 운영 배포와 특정 기능의 실제 검수는 구분합니다.
+> 운영 조회 기준: main `7a38dd9` (2026-12-29 KST); 계정 상태 판정 소스는 후속 `bfd5c531` 포함. 서버 설치, 등록 기기 인증, UIA 기반 상태 확인과 가상 화면 제공은 구현 상태입니다. 운영 배포와 특정 기능의 실제 검수는 구분합니다.
 
 ## 1. 현재 실행 구조
 
@@ -24,7 +24,7 @@
 1. Windows용 공식 설치 파일을 필요할 때 저장소의 공개 릴리스에 `KakaoTalk_Setup.exe`로 첨부합니다. 기본 다운로드는 최신 공개(published) 릴리스 파일이며 초안은 대상이 아닙니다. `KAKAO_INSTALLER_URL`을 별도로 설정하면 덮어쓸 수 있습니다.
 2. 32~512자의 공백 없는 인쇄 가능한 ASCII 임의 서비스 인증값을 `KAKAO_CONTROL_TOKEN`으로 세 Function **모두 동일하게** 런타임에 설정합니다. 공개 웹/Qt·빌드 로그·저장소에 값을 넣지 않습니다. 이 값은 Gateway/Viewer/Desktop 간 사설 서비스 인증과 서버 관리에 사용하며, 일반 앱·개발자 Bearer를 대신하지 않습니다. 새 Windows 이름 지정 빌드 기능은 별도의 기기별 승인과 Desktop 서버에만 설정하는 `KAKAO_WINDOWS_BUILD_GITHUB_TOKEN`이 필요합니다. 이 선택 기능의 토큰이 없으면 일반 채팅 연결을 막는 대신 빌드 요청만 차단합니다.
 3. 로컬 개발 환경의 일반 Docker Compose는 `docker compose up --build -d`로 실행합니다. 실제 운영에서는 플랫폼의 Function 배포 절차와 영구 볼륨을 유지합니다. 배포 간 볼륨 이름이 바뀌지 않도록 확인하고, 기존 데이터를 삭제하거나 초기화하지 않습니다.
-4. 표준 사설 네트워크 별칭은 `fn-api`, `fn-kakao-desktop`, `fn-kakao-viewer`입니다. Gateway/Viewer가 Desktop의 사설 인증 경로를 사용할 수 있어야 하고, Viewer는 Desktop의 Xvfb 디스플레이에 연결할 수 있어야 합니다. `PUBLIC_API_URL`에 공개 URL의 프로젝트 접두어가 있으면 내부 HTTP 경로로 전달할 때 제거합니다. 등록 브라우저 인증은 현재 운영 App/API HTTPS Origin에 정확히 제한되므로 로컬 Compose를 바로 완전한 등록 웹 운영 환경으로 간주하지 않습니다. [Caddy 없이 localhost에서 실행·검수](local-without-caddy.md)의 포트, 정적 웹 URL 및 인증 지원 범위를 참고하세요.
+4. 표준 사설 네트워크 별칭은 `fn-api`, `fn-kakao-desktop`, `fn-kakao-viewer`입니다. Gateway/Viewer가 Desktop의 사설 인증 경로를 사용할 수 있어야 하고, Viewer는 Desktop의 Xvfb 디스플레이에 연결할 수 있어야 합니다. `PUBLIC_API_URL`에 공개 URL의 프로젝트 접두어가 있으면 내부 HTTP 경로로 전달할 때 제거합니다. 등록 브라우저 인증은 현재 운영 App/API HTTPS Origin에 정확히 제한되므로 로컬 Compose를 바로 완전한 등록 웹 운영 환경으로 간주하지 않습니다. [Caddy 없이 localhost에서 실행](local-without-caddy.md)의 독립 Compose 및 루프백 실행기, 일반 기능/화면 권한과 운영 인증 분리를 참고하세요. 기존 Compose와 병합하지 않습니다.
 
 로컬 Compose의 비민감한 읽기 진단 예:
 
@@ -64,14 +64,28 @@ docker compose exec -T kakao-desktop env -u TZ WINEDEBUG=-all timeout --foregrou
 
 ## 4. 등록 기기와 화면 연결
 
-일반 사용자는 웹의 등록 코드 발급 안내에서 `kakao-device-manager.sh`를 다운로드하거나 Compose 터미널에서 관리자가 기기 관리 메뉴를 엽니다. 스크립트는 다운로드만으로 실행되지 않습니다. 운영자는 파일 내용을 확인하고 인증된 서버 터미널에서만 직접 실행합니다.
+권한 있는 서버 관리자는 두 방법 중 실제 배포 방식에 맞게 기기 관리자 메뉴를 엽니다. 코드 발급은 승인된 서버 터미널에서만 진행합니다.
+
+**방법 A: GitHub 저장소의 스크립트**
 
 ```sh
-# 운영 서버의 다운로드한 스크립트
-bash kakao-device-manager.sh
-# 일반 Compose 프로젝트 폴더
-bash kakao-device-manager.sh --compose
+git clone https://github.com/bluehawhy/kakao_talk_api_linux.git
+cd kakao_talk_api_linux
+bash scripts/kakao-device-manager.sh
 ```
+
+이미 클론된 호환 소스가 있으면 해당 저장소 루트로 이동해 스크립트를 실행합니다.
+
+**방법 B: Docker Compose 직접 실행**
+
+```sh
+cd "<Compose 파일이 있는 디렉터리>"
+docker compose config --services
+docker compose ps
+docker compose exec kakao-desktop python -m app.handler.app_device_auth
+```
+
+기본 저장소의 서비스명은 `kakao-desktop`입니다. 플랫폼이 생성한 Compose라면 실제 Desktop Function의 프로젝트·Compose 파일·서비스명을 확인해 명시적으로 사용합니다. 기본 소스의 `bash scripts/kakao-device-manager.sh --compose`도 동일한 기능입니다. 별도 Caddy 없는 로컬 전용 실행기는 등록 코드를 수동 입력하지 않는 방식이므로 [로컬 전용 안내](local-without-caddy.md)를 사용합니다.
 
 운영 모드는 실행 중인 Desktop 컨테이너를 프로젝트 slug, Function 이름, Compose 서비스 라벨과 **전체 64자리 컨테이너 ID**로 검색합니다. 컨테이너가 정확히 하나이고 재검사한 상태·라벨이 일치할 때만 기존 `python -m app.handler.app_device_auth` 메뉴를 엽니다. 컨테이너 이름을 임의로 고정하지 않습니다. 메뉴는 등록 코드 발급, 활성 기기 목록, 명시적 재확인 후 등록 기기 삭제, 종료를 제공합니다. 코드(5분·일회용), 기기 토큰(최대 30일)과 세션 인증값은 다른 사람이나 로그·스크린샷에 공유하지 않습니다. 상세는 [등록 일반 앱](desktop-app.md)을 참고하세요.
 

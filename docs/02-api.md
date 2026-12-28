@@ -4,7 +4,7 @@
 
 ## 호출 및 인증 경계
 
-공개 웹 origin은 https://app.bluewaikiki.top, API 기준 주소는 https://api.bluewaikiki.top/kakao_talk 입니다. API Gateway는 일반 앱·채팅·명시된 개발자 요청을 Desktop으로 전달하고, 등록 화면은 Viewer와 Desktop에서 독립 검증합니다. 서버 내부 주소·도구를 외부 앱 인증으로 호출할 수 있는 것은 아닙니다. [Caddy 없는 localhost 구성](local-without-caddy.md)은 로컬 HTTP·정적 웹 검수용이며 현재 일반 등록 브라우저 인증은 고정 운영 origin만 허용합니다.
+공개 웹 URL은 `https://<웹_URL>/<서비스명>/`, 공개 API 기준 주소는 `https://<API_URL>/<서비스명>` 형식입니다. Origin은 path 없는 `https://<웹_URL>` 및 `https://<API_URL>`로 구분합니다. 현재 소스는 운영 배포 환경의 origin과 기본 주소를 고정하고 있으므로 이 표기의 URL을 바꿔 입력하는 것만으로는 다른 서버에 등록되지 않습니다. API Gateway는 일반 앱·채팅·명시된 개발자 요청을 Desktop으로 전달하고, 등록 화면은 Viewer와 Desktop에서 독립 검증합니다. 서버 내부 주소·도구를 외부 앱 인증으로 호출할 수 있는 것은 아닙니다. [Caddy 없는 localhost 전용 실행기](local-without-caddy.md)는 독립 격리 서버에서 짧은 실제 native 기기 자격을 준비해 같은 머신에서만 코드 입력을 생략합니다. 이 공개 Gateway의 일반/개발자/화면 브라우저 인증은 고정 운영 origin을 그대로 요구합니다. 다른 도메인·서비스명에 배포할 때는 웹 `index.html`의 API 기준 주소/정확 origin, `app/main.py`·`app/gateway.py`의 등록 브라우저/CORS 검증 및 `PUBLIC_API_URL`의 경로 접두어, `app/handler/privileged_viewer.py`·`app/handler/manual_viewer_policy.py` 및 `app/viewer/screen_transport.py`의 단기 권한·화면 WebSocket/프레임 origin, Viewer의 관리 페이지/클라이언트, Qt의 기본 HTTPS 주소를 일관되게 점검해야 합니다. 문서 변경은 실제 운영 주소 설정이나 인증 코드 변경을 의미하지 않습니다.
 
 - 웹: 정확한 origin, X-Kakao-App-Browser: 1, credentials:include. 등록 기기 쿠키 __Host-kakao_app_device (API 호스트 전용 Secure/HttpOnly/SameSite=Strict). 일반 앱 세션 발급 뒤 Authorization: Bearer로 앱 토큰 전달.
 - Qt/native: X-Kakao-Device-Authorization: Bearer로 유효 기기 토큰 전달, 일반 앱 세션 발급 뒤 Authorization: Bearer도 전달. 웹 쿠키 인증과 구분합니다.

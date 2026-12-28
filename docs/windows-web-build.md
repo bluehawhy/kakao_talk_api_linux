@@ -12,7 +12,7 @@
 | ZIP 크기 | 21,152,890 bytes |
 | SHA256 | `cd5441cafbd614b083bc0ff44de4ca8e0843d67adcd4b29238a03411101a3937` |
 
-공개 [기본 ZIP 상태 API](https://api.bluewaikiki.top/kakao_talk/v1/desktop-app/windows-download/default/status)를 실제 조회한 결과이며, [1d70f5f 실제 Windows CI·재검증 보고서](test-runs/test_2026-12-28_1d70f5f_windows.md)와 일치합니다. 이전 [3cee2b6 Windows CI 보고서](test-runs/test_2026-12-28_3cee2b6_windows.md)의 ZIP은 별개의 파일입니다. 이번 문서 갱신은 배포 상태 메타데이터만 조회했고 ZIP 본문을 다시 다운로드/해시하거나 실행하지 않았습니다. 최신 소스와 운영 API/웹을 갱신해도 이 기본 ZIP은 관리자 터미널에서 새 검증 ZIP으로 교체하기 전까지 그대로 유지됩니다.
+공개 기본 ZIP 상태 API(`https://<API_URL>/<서비스명>/v1/desktop-app/windows-download/default/status`)를 실제 조회한 결과이며, [1d70f5f 실제 Windows CI·재검증 보고서](test-runs/test_2026-12-28_1d70f5f_windows.md)와 일치합니다. 이전 [3cee2b6 Windows CI 보고서](test-runs/test_2026-12-28_3cee2b6_windows.md)의 ZIP은 별개의 파일입니다. 이번 문서 갱신은 배포 상태 메타데이터만 조회했고 ZIP 본문을 다시 다운로드/해시하거나 실행하지 않았습니다. 최신 소스와 운영 API/웹을 갱신해도 이 기본 ZIP은 관리자 터미널에서 새 검증 ZIP으로 교체하기 전까지 그대로 유지됩니다.
 
 현재 기본 ZIP과 최신 소스의 기능이 동일하지 않습니다. 기본 ZIP에도 직접 계정 로그인 제거가 포함되어 있으나, 이후 공유 즐겨찾기·멀티라인·최신 상태 판정 등 변경은 [현재 소스 문서](qt-desktop-build.md)를 참고하고 새 Windows 패키지 설치 및 실제 Windows 기기 접속은 별도 검수하세요.
 

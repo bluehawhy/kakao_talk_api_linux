@@ -1,0 +1,131 @@
+"""Optional actual loopback Chromium + real FastAPI, synthetic desktop only.
+
+Run only with an unused loopback 8080 port and a local Playwright Chromium.
+No Docker, real VNC, account, room, input or send. External HTTP blocked.
+"""
+import argparse
+from contextlib import ExitStack, asynccontextmanager
+import sys
+import threading
+import time
+from unittest.mock import patch
+
+import httpx
+import uvicorn
+
+from tests.api.test_native_app_http import NativeAppHttpTests
+from tests.api.test_local_host import FakeRemote
+from app import main
+from app.handler.local_app_grant import issue, revoke
+from app.local_mode.host import Grant, Reply, create_app, ORIGIN
+from app.local_mode.launcher import listener
+
+BOOT="B"*43
+BRIDGE="L"*43
+MOCK_RFB=b"""export default class RFB extends EventTarget {
+  constructor(node,url){super();this.s=new WebSocket(url);this.s.binaryType='arraybuffer';
+  this.s.onmessage=()=>this.dispatchEvent(new Event('connect'));
+  this.s.onclose=()=>this.dispatchEvent(new Event('disconnect'));}
+  disconnect(){this.s.close();}
+}"""
+
+
+def smoke(executable):
+    from playwright.sync_api import sync_playwright,expect
+    case=NativeAppHttpTests();case.setUp()
+    sock=server=thread=None
+    calls=[];errors=[];offsite=[];ws_count=[]
+    class AsgiBackend:
+        async def api(self,method,path,headers,body,limit=2*1024**2):
+            calls.append((method,path))
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                         base_url="http://synthetic.local",trust_env=False,
+                                         follow_redirects=False) as client:
+                r=await client.request(method,"/v1/desktop-app/"+path,headers=headers,content=body)
+            assert len(r.content)<=limit
+            return Reply(r.status_code,r.content,r.headers.get("content-type",""),r.headers.get("content-disposition",""))
+        async def asset(self,path):
+            assert path=="core/rfb.js"
+            return Reply(200,MOCK_RFB,"text/javascript")
+        @asynccontextmanager
+        async def screen(self,grant):
+            ws_count.append(True)
+            yield FakeRemote()
+    try:
+        with ExitStack() as es:
+            es.enter_context(patch.dict("os.environ",{"KAKAO_LOCAL_INSTANCE":"isolated-v1","KAKAO_LOCAL_BRIDGE_TOKEN":BRIDGE}))
+            es.enter_context(case.status_fixture())
+            def logged(*args,report_source):
+                report_source("foreground_main");return "logged_in"
+            es.enter_context(patch.object(main,"account_state",side_effect=logged))
+            case.rooms.list.return_value={
+                "state":"recent","list_state":"read","favorite_scope":"shared",
+                "rooms":[{"id":f"{i:032d}","name":"synthetic room" if i==1 else f"synthetic {i}",
+                          "label":"synthetic room, preview" if i==1 else f"synthetic {i}, preview",
+                          "can_open":True,"favorite":False} for i in range(1,6)],
+                "favorites":[]}
+            case.rooms.action.return_value={"state":"opened","room_id":"R"*32,"name":"synthetic room"}
+            es.enter_context(patch.object(main.visible_bubbles,"capture",return_value={
+                "items":[{"direction":"incoming","text":"synthetic UIA body","status":"read",
+                          "timestamp":"오전 9:00"}],"state":"read"}))
+            data=issue(BRIDGE,registry=case.registry)
+            grant=Grant(data["device_token"],data["device_id"],data["expires_at"])
+            app=create_app(grant=grant,bootstrap=BOOT,backend=AsgiBackend())
+            sock=listener()
+            server=uvicorn.Server(uvicorn.Config(app,host="127.0.0.1",port=8080,
+                                                  proxy_headers=False,access_log=False,log_level="error"))
+            thread=threading.Thread(target=server.run,kwargs={"sockets":[sock]},daemon=True);thread.start()
+            deadline=time.monotonic()+10
+            while not server.started and time.monotonic()<deadline:time.sleep(.05)
+            assert server.started
+            with sync_playwright() as p:
+                kwargs={"args":["--no-sandbox","--disable-dev-shm-usage"]}
+                if executable:kwargs["executable_path"]=executable
+                b=p.chromium.launch(**kwargs)
+                try:
+                    page=b.new_page(viewport={"width":1440,"height":900})
+                    def intercept(r):
+                        if r.request.url.startswith(ORIGIN+"/"):r.continue_()
+                        else:offsite.append(True);r.abort()
+                    page.route("**/*",intercept)
+                    page.on("pageerror",lambda e:errors.append(str(e)))
+                    page.goto(ORIGIN+"/#"+BOOT,wait_until="domcontentloaded")
+                    expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
+                    assert page.url==ORIGIN+"/"
+                    assert not page.locator("#app-register-code").is_visible()
+                    expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료")
+                    page.locator("#app-recent button[title='synthetic room']").click()
+                    expect(page.locator("#app-messages")).to_contain_text("synthetic UIA body",timeout=10000)
+                    expect(page.locator("#app-compose")).to_be_enabled()
+                    expect(page.locator("#app-send")).to_be_disabled()
+                    assert calls.count(("POST","session"))==1
+                    page.locator("#local-screen-start").click()
+                    expect(page.locator("#local-screen-frame iframe")).to_have_count(1,timeout=10000)
+                    frame=page.frame_locator("#local-screen-frame iframe")
+                    frame.locator("#display").wait_for(state="visible",timeout=10000)
+                    frame.locator("#state").wait_for(state="attached",timeout=10000)
+                    expect(frame.locator("#state")).to_be_hidden(timeout=10000)
+                    assert len(ws_count)==1, (len(ws_count),len(errors))
+                    expect(page.locator("#general-app")).to_have_attribute("inert","")
+                    with page.expect_navigation(wait_until="domcontentloaded"):
+                        page.locator("#local-screen-stop").click()
+                    expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
+                    expect(page.locator("#local-screen-frame iframe")).to_have_count(0)
+                    assert calls.count(("POST","session"))==2,calls
+                    assert not offsite and not errors,(len(offsite),errors)
+                    assert case.current.draft.call_count==0 and case.current.send.call_count==0
+                    assert not any(path in {"enroll","action","photo"} for method,path in calls)
+                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; room_read=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
+                finally:b.close()
+            revoke(BRIDGE,data["device_id"],data["device_token"],registry=case.registry)
+    finally:
+        if server:server.should_exit=True
+        if thread:thread.join(5)
+        if sock:sock.close()
+        case.doCleanups()
+
+
+if __name__=="__main__":
+    p=argparse.ArgumentParser()
+    p.add_argument("--chromium",help="optional existing Chromium executable")
+    smoke(p.parse_args().chromium)
