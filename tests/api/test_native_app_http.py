@@ -308,3 +308,41 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(args[1:3],("rebind",room))
         self.assertEqual(kwargs["favorite_id"],favorite)
         self.assertEqual(kwargs["principal"],self.registry.authorize(headers["X-Kakao-Device-Authorization"]))
+
+
+    def test_browser_favorite_scope_is_stable_noncredential_and_mutations_local(self):
+        enrolled=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
+        self.assertEqual(enrolled.status_code,200)
+        scope=enrolled.json()["favorite_scope_id"]
+        self.assertRegex(scope,r"^[0-9a-f]{64}$")
+        token=self.client.cookies.get("__Host-kakao_app_device")
+        principal=self.registry.authorize("Bearer "+token)
+        self.assertNotIn("device_token",enrolled.json())
+        self.assertNotIn("device_id",enrolled.json())
+        self.assertNotIn(token,enrolled.text)
+        self.assertNotEqual(scope,principal.subject)
+        self.assertNotEqual(scope,principal.token_digest)
+        self.assertEqual(self.client.get(P+"/device/check",headers=BROWSER).json()["favorite_scope_id"],scope)
+        session=self.client.post(P+"/session",headers=BROWSER,json={})
+        self.assertEqual(session.json()["favorite_scope_id"],scope)
+        headers={**BROWSER,"Authorization":"Bearer "+session.json()["session_token"]}
+        for payload in [{"action":"favorite","id":"R"*32},{"action":"unfavorite","id":"F"*32},
+                        {"action":"rebind","id":"R"*32,"favorite_id":"F"*32}]:
+            denied=self.client.post(P+"/rooms",headers=headers,json=payload)
+            self.assertEqual(denied.status_code,403)
+            self.assertEqual(denied.json()["detail"]["code"],"app_browser_favorites_local")
+        self.rooms.action.assert_not_called()
+        self.client.post(P+"/rooms",headers=headers,json={"action":"open","id":"R"*32})
+        self.assertIs(self.rooms.action.call_args.kwargs["persist_favorites"],False)
+        self.assertEqual(self.client.post(P+"/session",headers=BROWSER,json={}).json()["favorite_scope_id"],scope)
+        self.registry.revoke(principal.subject)
+        denied=self.client.get(P+"/device/check",headers=BROWSER)
+        self.assertEqual(denied.status_code,401)
+        self.assertNotIn("favorite_scope_id",denied.json())
+        second=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
+        self.assertNotEqual(second.json()["favorite_scope_id"],scope)
+        native=self.native()
+        checked=self.client.get(P+"/device/check",headers=native)
+        self.assertNotIn("favorite_scope_id",checked.json())
+        receipt=self.client.post(P+"/session",headers={"X-Kakao-Device-Authorization":native["X-Kakao-Device-Authorization"]},json={})
+        self.assertNotIn("favorite_scope_id",receipt.json())

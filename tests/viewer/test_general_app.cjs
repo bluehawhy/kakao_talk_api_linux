@@ -3,7 +3,9 @@ const html=fs.readFileSync(new URL("../../index.html",require("node:url").pathTo
 const messageNormalizer=html.slice(html.indexOf("    // Shared chat message normalization:"),html.indexOf("    // End shared chat message normalization."));
 const source=html.slice(html.indexOf("    // General app controller;"),html.indexOf("    // End general app controller."));
 class Node{
-  constructor(){this.value="";this.textContent="";this.events={};this.children=[];this.dataset={};}
+  constructor(){this.value="";this._textContent="";this.events={};this.children=[];this.dataset={};}
+  get textContent(){return this._textContent+this.children.map(c=>c.textContent).join("");}
+  set textContent(v){this._textContent=String(v);this.children=[];}
   addEventListener(n,f){this.events[n]=f;}
   fire(n,event={preventDefault(){}}){return this.events[n]?.(event);}
   append(...x){this.children.push(...x);} replaceChildren(){this.children=[];}
@@ -12,12 +14,13 @@ class Node{
 }
 const room="R".repeat(32),row="S".repeat(32),session="T".repeat(32),privilege="P".repeat(43),req="12345678-1234-4123-8123-123456789abc";
 const expiry=()=>Math.floor(Date.now()/1000)+300;
-function fixture(registered=false,reply={}){
-  const nodes={},calls=[],stored={},manual=[],get=id=>nodes[id]??=new Node();
+const scope="a".repeat(64),favoriteKey="kakaoGeneralFavorites-v1:"+scope;
+function fixture(registered=false,reply={},stored={}){
+  const nodes={},calls=[],manual=[],get=id=>nodes[id]??=new Node();
   const routes={
-    "/device/check":()=>({registered,expires_at:expiry()}),
-    "/enroll":()=>({registered:true,expires_at:expiry()}),
-    "/session":()=>({session_token:session,expires_at:expiry()}),
+    "/device/check":()=>({registered,expires_at:expiry(),favorite_scope_id:registered?scope:undefined}),
+    "/enroll":()=>({registered:true,expires_at:expiry(),favorite_scope_id:scope}),
+    "/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:scope}),
     "/privileged/session":()=>({session_token:privilege,expires_at:expiry()}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
     "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
@@ -47,7 +50,7 @@ test("general starts default, cookie-only device check then enroll and scoped se
   for(const c of f.calls){assert.equal(c.opts.credentials,"include");assert.equal(c.opts.redirect,"error");assert.equal(c.opts.headers["X-Kakao-App-Browser"],"1");assert.equal(c.opts.headers["X-Kakao-Device-Authorization"],undefined);}
   assert.equal(f.calls[3].opts.headers.Authorization,"Bearer "+session);
   assert.deepEqual(f.calls[2].body,{});assert.match(f.el("install-status").textContent,/로그인 확인/);
-  assert.equal(f.el("register-code").value,"");assert.equal(f.el("registration-guide").hidden,true);assert.deepEqual(f.stored,{});
+  assert.equal(f.el("register-code").value,"");assert.equal(f.el("registration-guide").hidden,true);assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
 });
 test("room selection, exact staging then one send, receipt query only, no guessed date",async()=>{
   const f=fixture(true);await flush();await f.el("connect").fire("click");
@@ -59,9 +62,9 @@ test("room selection, exact staging then one send, receipt query only, no guesse
   f.el("compose").value="test";await f.el("stage").fire("click");
   assert.equal(f.calls.at(-1).body.action,"draft");assert.equal(f.el("send").disabled,false);
   await f.el("send").fire("click");assert.deepEqual(f.calls.find(x=>x.body?.action==="send").body,{action:"send",room_id:room,request_id:req,text:"test"});
-  assert.equal(f.el("send").disabled,true);assert.equal(Object.values(f.stored).at(0),req);
+  assert.equal(f.el("send").disabled,true);assert.equal(f.stored["kakaoGeneralPending-v1"],req);
   await f.el("send").fire("click");assert.equal(f.calls.filter(x=>x.body?.action==="send").length,1);
-  await f.el("check-send").fire("click");assert.equal(f.calls.filter(x=>x.path==="/send/"+req).length,1);assert.deepEqual(f.stored,{});
+  await f.el("check-send").fire("click");assert.equal(f.calls.filter(x=>x.path==="/send/"+req).length,1);assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
 });
 test("account status prompts manual screen login without credential or install requests",async()=>{
   const f=fixture(true,{"/status":()=>({installation:{client_ready:true,label:"준비"},account_state:"login_required"})});
@@ -74,34 +77,81 @@ test("device issuance, listing and administrative revocation are terminal-only",
   assert.match(html,/서버 터미널에서 관리자가 발급한 일회용 등록 코드/);
   assert.doesNotMatch(html,/app-device-admin|X-Kakao-Control-Authorization/);
 });
-test("device favorite stale rows explicitly rebind and remove by durable ID only",async()=>{
-  const favorite="F".repeat(32),fresh="G".repeat(32),other="H".repeat(32);
-  let rebound=false,removed=false;
-  const f=fixture(true,{"/rooms":body=>{
-    if(body?.action==="rebind"){assert.deepEqual(body,{action:"rebind",id:fresh,favorite_id:favorite});rebound=true;return {state:"rebound"};}
-    if(body?.action==="unfavorite"){assert.equal(body.id,favorite);removed=true;return {state:"unfavorited"};}
-    return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:fresh,name:"테스트",label:"테스트 · 최신 미리보기",can_open:true,favorite:rebound,favorite_id:rebound?favorite:undefined},{id:other,name:"다른 방",can_open:true}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:rebound,favorite:true}]};}});
-  await flush();await f.el("connect").fire("click");
-  assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
+test("local favorite migrates metadata once, follows explicit recent ticket and removal is never server mutation",async()=>{
+  const favorite="F".repeat(32),fresh="G".repeat(32),other="H".repeat(32),stored={};
+  const routes={"/rooms":body=>{
+    if(body){assert.deepEqual(body,{action:"open",id:fresh});return {state:"opened",room_id:room,name:"테스트 방",room_kind:"group"};}
+    return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:fresh,name:"테스트 방",label:"테스트 방, private preview",can_open:true},{id:other,name:"다른 방",can_open:true}],favorites:[{id:favorite,name:"테스트 방",kind:"group",label:"private server preview",can_open:true,favorite:true}]};
+  }};
+  let f=fixture(true,routes,stored);await flush();await f.el("connect").fire("click");
   let li=f.el("favorites").children[0];
   assert.match(li.children[0].textContent,/재확인 필요/);
   assert.equal(li.children[0].disabled,true);
-  await li.children[0].fire("click");assert.equal(f.calls.filter(c=>c.body?.action==="open").length,0);
   assert.equal(li.children[2].textContent,"재연결");
-  await li.children[2].fire("click");assert.equal(rebound,true);
-  await f.el("recent").children[0].children[1].fire("click");assert.equal(removed,true);
-  assert.deepEqual(f.stored,{});
+  await li.children[2].fire("click");assert.equal(f.el("recent").children[0].children[1].textContent,"★");
+  await f.el("favorites").children[0].children[0].fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="open").length,1);
+  assert.deepEqual(JSON.parse(stored[favoriteKey]),{version:1,migrated:true,items:[{id:favorite,name:"테스트 방",kind:"group"}]});
+  assert.doesNotMatch(stored[favoriteKey],/private|preview/);
+  // New tab/session requires explicit rebind again; removal survives server GET migration.
+  f=fixture(true,routes,stored);await flush();await f.el("connect").fire("click");
+  assert.equal(f.el("favorites").children[0].children[0].disabled,true);
+  await f.el("favorites").children[0].children[1].fire("click");
+  await f.el("rooms-refresh").fire("click");assert.equal(f.el("favorites").children.length,0);
+  assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[]);
+  assert.equal(f.calls.filter(c=>["favorite","unfavorite","rebind"].includes(c.body?.action)).length,0);
 });
-test("ambiguous same-name recent rows never offer stale favorite rebind and stale removal uses saved ID",async()=>{
-  const favorite="F".repeat(32),other="G".repeat(32);let removed=false;
-  const f=fixture(true,{"/rooms":body=>{
-    if(body?.action==="unfavorite"){assert.equal(body.id,favorite);removed=true;return {state:"unfavorited"};}
-    return {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트",can_open:true},{id:other,name:"테스트",can_open:false}],favorites:removed?[]:[{id:favorite,name:"테스트",can_open:false,favorite:true}]};
-  }});
+test("ambiguous same-name recent rows never offer stale local rebind and stale removal works",async()=>{
+  const favorite="F".repeat(32),other="G".repeat(32);
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트",can_open:true},{id:other,name:"테스트",can_open:false}],favorites:[{id:favorite,name:"테스트",can_open:false,favorite:true}]})});
   await flush();await f.el("connect").fire("click");
   const li=f.el("favorites").children[0];assert.match(li.children[2].textContent,/유일하게 확인된 방이 없습니다/);
-  await li.children[1].fire("click");assert.equal(removed,true);
-  assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
+  await li.children[1].fire("click");assert.equal(f.el("favorites").children.length,0);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
+});
+test("local add saves only metadata, no server mutation, scope isolation and corruption fail closed",async()=>{
+  const stored={};let f=fixture(true,{},stored);await flush();await f.el("connect").fire("click");
+  await f.el("recent").children[0].children[1].fire("click");
+  assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[{id:req,name:"테스트 방",kind:"unknown"}]);
+  assert.equal(f.el("favorites").children[0].children[0].disabled,false);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
+  const otherScope="b".repeat(64);
+  f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry(),favorite_scope_id:otherScope}),"/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:otherScope})},stored);
+  await flush();await f.el("connect").fire("click");assert.equal(f.el("favorites").children.length,0);
+  assert.equal(JSON.parse(stored[favoriteKey]).items.length,1);
+  stored[favoriteKey]="corrupt";
+  f=fixture(true,{},stored);await flush();await f.el("connect").fire("click");
+  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children[0].children[1].disabled,true);
+  assert.equal(f.el("recent").children[0].children[0].disabled,false);
+  assert.equal(stored[favoriteKey],"corrupt");
+});
+test("missing scope disables local favorites but normal recent opens still work",async()=>{
+  const stored={[favoriteKey]:JSON.stringify({version:1,migrated:true,items:[{id:"F".repeat(32),name:"테스트 방",kind:"unknown"}]})};
+  const f=fixture(true,{"/device/check":()=>({registered:true,expires_at:expiry()}),"/session":()=>({session_token:session,expires_at:expiry()})},stored);
+  await flush();await f.el("connect").fire("click");
+  assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("recent").children[0].children[1].disabled,true);
+  await f.el("recent").children[0].children[0].fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="open").length,1);
+  assert.equal(JSON.parse(stored[favoriteKey]).items.length,1);
+});
+test("local favorite deletion remains available on an unverified recent list and cannot reimport",async()=>{
+  const stored={},favorite="F".repeat(32);
+  const f=fixture(true,{"/rooms":()=>({state:"recent",favorite_scope:"device",list_state:"unverified",rooms:[],favorites:[{id:favorite,name:"테스트 방",kind:"unknown"}]})},stored);
+  await flush();await f.el("connect").fire("click");
+  await f.el("favorites").children[0].children[1].fire("click");
+  await f.el("rooms-refresh").fire("click");
+  assert.equal(f.el("favorites").children.length,0);assert.deepEqual(JSON.parse(stored[favoriteKey]).items,[]);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"&&c.body).length,0);
+});
+test("known local favorite kind is independently verified before any conversation read",async()=>{
+  const favorite="F".repeat(32);
+  const f=fixture(true,{"/rooms":body=>body?{state:"opened",room_id:room,name:"테스트 방",room_kind:"one_to_one"}:
+    {state:"recent",favorite_scope:"device",list_state:"read",rooms:[{id:row,name:"테스트 방",can_open:true}],favorites:[{id:favorite,name:"테스트 방",kind:"group"}]}});
+  await flush();await f.el("connect").fire("click");await f.el("favorites").children[0].children[2].fire("click");
+  await f.el("favorites").children[0].children[0].fire("click");
+  assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);
+  assert.equal(f.el("stage").disabled,true);
+  assert.equal(f.el("favorites").children[0].children[0].disabled,true);
 });
 
 test("developer disclosure starts collapsed; opening invalidates staged room and disables normal workspace",async()=>{
@@ -316,7 +366,7 @@ test("registered-only panel silently obtains app and shared privilege, closes sc
   assert.ok(f.manual.some(e=>e[0]==="frame-destroy"));
   developer.open=false;await developer.fire("toggle");
   assert.equal(f.world.token,"");assert.ok(f.manual.some(e=>e[0]==="close"&&e[1]===privilege));
-  assert.deepEqual(f.stored,{});
+  assert.equal(f.stored["kakaoGeneralPending-v1"],undefined);
 });
 test("late manual grant after closing is revoked and never attached to UI",async()=>{
   // The ordinary app session already exists; delay only the privilege response.

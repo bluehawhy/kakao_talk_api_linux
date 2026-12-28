@@ -8,6 +8,7 @@ import secrets
 import asyncio
 import base64
 import hmac
+import hashlib
 import httpx
 import json
 import os
@@ -2493,11 +2494,14 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
+        if request.state.app_browser and body.action!="open":
+            raise HTTPException(status_code=403,detail={"code":"app_browser_favorites_local"})
         if (body.action=="rebind")!=(body.favorite_id is not None):
             raise NamedChatError("invalid_chat_request",422)
+        options={"persist_favorites":False} if request.state.app_browser else {}
         return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth,
                                               principal=request.state.app_principal,
-                                              favorite_id=body.favorite_id),headers=NO_STORE)
+                                              favorite_id=body.favorite_id,**options),headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -3470,12 +3474,19 @@ class AppSessionRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
 
 
+def _favorite_scope_id(device_id: str) -> str:
+    # A storage namespace only: domain-separated from the random device
+    # identifier, not from a credential. Never accepted for authorization.
+    return hashlib.sha256(b"kakao-browser-local-favorites-v1\0"+device_id.encode("ascii")).hexdigest()
+
+
 @app.post("/v1/desktop-app/enroll")
 def enroll_app_device(body: AppEnrollmentRequest,request: Request):
     data=device_registry.exchange(body.code,request.client.host if request.client else "unknown")
     if request.state.app_browser:
         token=data.pop("device_token")
-        response=JSONResponse({"registered":True,"expires_at":data["expires_at"]},headers=NO_STORE)
+        response=JSONResponse({"registered":True,"expires_at":data["expires_at"],
+                               "favorite_scope_id":_favorite_scope_id(data["device_id"])},headers=NO_STORE)
         response.set_cookie("__Host-kakao_app_device",token,max_age=max(0,data["expires_at"]-int(time.time())),
                             secure=True,httponly=True,samesite="strict",path="/")
         return response
@@ -3484,7 +3495,11 @@ def enroll_app_device(body: AppEnrollmentRequest,request: Request):
 
 @app.get("/v1/desktop-app/device/check")
 def check_app_device(request: Request):
-    return JSONResponse({"registered":True,"expires_at":request.state.app_principal.expiry},headers=NO_STORE)
+    principal=request.state.app_principal
+    receipt={"registered":True,"expires_at":principal.expiry}
+    if request.state.app_browser:
+        receipt["favorite_scope_id"]=_favorite_scope_id(principal.subject)
+    return JSONResponse(receipt,headers=NO_STORE)
 
 
 @app.post("/v1/desktop-app/device/forget")
@@ -3500,7 +3515,11 @@ def forget_app_device(request: Request):
 
 @app.post("/v1/desktop-app/session")
 def create_app_viewer(body: AppSessionRequest,request: Request):
-    return JSONResponse(app_viewers.create(request.state.app_principal,browser=request.state.app_browser),headers=NO_STORE)
+    principal=request.state.app_principal
+    receipt=app_viewers.create(principal,browser=request.state.app_browser)
+    if request.state.app_browser:
+        receipt["favorite_scope_id"]=_favorite_scope_id(principal.subject)
+    return JSONResponse(receipt,headers=NO_STORE)
 
 
 @app.post("/v1/desktop-app/privileged/session")

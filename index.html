@@ -396,7 +396,81 @@
       .app-dev-summary small { display:none; }
       #developer-app,.app-manual-surface { padding:10px;width:calc(100% - 12px); }
     }
-    @media(prefers-reduced-motion:reduce){#general-app button{transition:none;}}
+    /* Compact chat-first layout: keep related actions on one line, allow
+       local scrolling instead of truncating labels on a narrow viewport. */
+    #general-app { padding-top:24px; padding-bottom:6px; }
+    #general-app header { margin-bottom:14px; gap:12px; }
+    #general-app .app-emblem { width:48px;height:48px;flex-basis:48px;border-radius:16px; }
+    #general-app .app-emblem::before { width:25px;height:21px; }
+    #general-app h1 { font-size:clamp(25px,3vw,32px); }
+    #general-app .app-brand .subtitle { margin-top:3px; }
+    #general-app .app-card { padding:16px;margin-bottom:12px;border-radius:19px; }
+    #general-app .app-card-head { gap:8px;margin-bottom:7px; }
+    #general-app #app-status,#general-app #app-install-status { margin:3px 0 8px;padding:6px 9px; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-security-note { display:none; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-card-head { margin-bottom:2px; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) { display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:12px; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-card-head { grid-column:1;grid-row:1; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) #app-status { grid-column:1;grid-row:2;justify-self:start; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) .app-fields { grid-column:2;grid-row:1 / span 2; }
+    #general-app .app-connect-card:has(#app-register-code[hidden]) #app-windows-build-panel { grid-column:1/-1; }
+    #general-app .app-fields,#general-app .app-action-row {
+      display:flex;flex-wrap:nowrap;align-items:center;gap:6px;min-width:0;max-width:100%;
+      overflow-x:auto;scrollbar-width:thin;padding:4px;
+    }
+    #general-app .app-fields input { flex:1 1 150px;min-width:108px; }
+    #general-app .app-fields button,#general-app .app-action-row button {
+      flex:0 0 auto;white-space:nowrap;overflow-wrap:normal;min-height:44px;padding:8px 10px;font-size:13px;
+    }
+    #general-app .app-action-row { justify-content:flex-start; }
+    #general-app .app-action-row button:first-child { margin-left:auto; }
+    #general-app .app-action-row:has(>button:nth-child(4):not([hidden])) button:first-child { margin-left:0; }
+    #general-app .app-sidebar .controls,#general-app .app-conversation>.controls:first-child {
+      display:flex;flex-wrap:nowrap;gap:6px;min-width:0;
+    }
+    #general-app .app-sidebar .controls h2,#general-app #app-room-title { min-width:0;overflow-wrap:anywhere; }
+    #general-app .app-sidebar .controls button,#general-app #app-room-refresh,#general-app #app-status-refresh {
+      flex:0 0 auto;white-space:nowrap;min-height:44px;padding:8px 10px;font-size:13px;
+    }
+    #general-app .app-conversation .app-action-row:last-of-type { justify-content:flex-start;margin-top:5px; }
+    #general-app #app-account-panel #app-account-help { font-size:12px;margin-top:2px;line-height:1.5; }
+    #general-app .app-rooms { margin:6px 0 14px;gap:5px; }
+    #general-app .app-rooms li { flex-wrap:nowrap; }
+    #general-app .app-rooms li:has(>small) { flex-wrap:wrap; }
+    #general-app .app-rooms li>small { flex:0 0 100%; }
+    #general-app .app-rooms li button:first-child small { white-space:normal;overflow-wrap:anywhere; }
+    #general-app .app-rooms li button:not(:first-child) { flex:0 0 auto;white-space:nowrap; }
+    #general-app #app-messages { margin-top:7px;gap:9px;padding:14px; }
+    #general-app .app-conversation .subtitle { font-size:12px;margin:5px 0; }
+    #general-app textarea { min-height:76px; }
+    #general-app #app-windows-build-panel { margin-top:5px; }
+    #general-app .app-build-summary { padding:6px 10px; }
+    #general-app .app-build-content .controls { flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;padding:4px;gap:6px; }
+    #general-app .app-build-content .controls button { flex:0 0 auto;white-space:nowrap;padding:8px 10px; }
+    :is(#developer-app,.app-manual-surface) :is(.control-row,.controls):not(:has(>input,>label,>select,>textarea,>strong,>span,>h2,>h3,>p)) {
+      flex-wrap:nowrap;overflow-x:auto;scrollbar-width:thin;gap:6px;padding:4px;
+    }
+    :is(#developer-app,.app-manual-surface) :is(.control-row,.controls):not(:has(>input,>label,>select,>textarea,>strong,>span,>h2,>h3,>p)) > button {
+      white-space:nowrap;overflow-wrap:normal;flex:0 0 auto;padding:8px 10px;
+    }
+    @media(min-width:1000px){
+      #general-app:has(#app-chat-layout:not([hidden])) { display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);column-gap:12px;align-items:start; }
+      #general-app:has(#app-chat-layout:not([hidden])) > header,
+      #general-app:has(#app-chat-layout:not([hidden])) > #app-chat-layout { grid-column:1/-1; }
+      #general-app:has(#app-chat-layout:not([hidden])) > .app-connect-card,
+      #general-app:has(#app-chat-layout:not([hidden])) > #app-account-panel { align-self:stretch; }
+    }
+        @media(max-width:760px){
+      #general-app { padding-top:15px; }
+      #general-app .app-card { padding:12px; }
+      #general-app .app-connect-card:has(#app-register-code[hidden]) { display:block; }
+      #general-app .app-fields input { flex:1 1 108px; }
+      #general-app .app-layout { gap:0; }
+      #general-app #app-messages { min-height:190px;padding:10px; }
+      #general-app .app-sidebar .app-rooms { margin-bottom:10px; }
+      #general-app .app-action-row button:first-child { margin-left:0; }
+    }
+        @media(prefers-reduced-motion:reduce){#general-app button{transition:none;}}
     @media(prefers-contrast:more){#general-app .app-card{background:white;border:1px solid #71849d}#general-app input,#general-app textarea,#general-app button{border-color:#647a96}}
   </style>
 </head>
@@ -410,7 +484,7 @@
       </div></div>
       <span class="app-top-label">개인용 · 등록 기기 전용</span>
     </header>
-    <section class="card app-card" aria-label="서버 연결">
+    <section class="card app-card app-connect-card" aria-label="서버 연결">
       <div class="app-card-head"><div><span class="app-section-label">01 · Connect</span><h2>서버 연결</h2></div></div>
       <p id="app-status" role="status" aria-live="polite">등록 코드를 입력해 주세요.</p>
       <div class="app-fields">
@@ -489,7 +563,7 @@
         <p id="app-rooms-status" role="status" aria-live="polite"></p>
         <ul id="app-recent" class="app-rooms"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
-        <small>즐겨찾기는 기기별로 최대 20개까지 저장돼요. 재연결할 때는 최근 채팅에서 같은 방인지 확인해 주세요.</small>
+        <small>즐겨찾기는 이 브라우저에 로컬로 최대 20개 저장돼요. 다시 연결할 때는 최근 채팅에서 같은 방인지 확인해 주세요.</small>
       </section>
       <section class="card app-card app-conversation" aria-label="채팅 내용">
         <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
@@ -498,7 +572,7 @@
         <label class="sr-only" for="app-compose">메시지</label>
         <textarea id="app-compose" aria-describedby="app-compose-limit" placeholder="메시지 입력 · Enter로 줄바꿈" disabled></textarea>
         <p id="app-compose-limit" class="subtitle">줄바꿈 포함 최대 512자 · 전송은 버튼으로만 실행합니다.</p>
-        <div class="controls"><button id="app-stage" type="button" disabled>입력 확인</button><button id="app-send" type="button" disabled>전송</button><button id="app-check-send" type="button" disabled>전송 결과 확인</button><button id="app-recover-draft" type="button" hidden disabled>서버 빈 작성란 확인 후 입력 잠금 해제</button></div>
+        <div class="controls app-action-row"><button id="app-stage" type="button" disabled>입력 확인</button><button id="app-send" type="button" disabled>전송</button><button id="app-check-send" type="button" disabled>전송 결과 확인</button><button id="app-recover-draft" type="button" hidden disabled>서버 빈 작성란 확인 후 입력 잠금 해제</button></div>
         <p id="app-draft-status" role="status" aria-live="polite"></p>
       </section>
     </div>
@@ -4149,19 +4223,19 @@
       let windowsBuildPanel=null,manualIssuing=false,manualGeneration=0;
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
-      let device=false,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",clientReady=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
+      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",clientReady=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
       function draftNote(t){ui["draft-status"].textContent=t;}
       function clearRoom(){room="";roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
-      function forgetDevice(){device=false;expires=0;}
-      function disconnectLocal(){++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
+      function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
+      function disconnectLocal(){resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function sync(){
         const connected=!!session&&sessionExpiry>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
-        ui.enroll.hidden=ui["register-code"].hidden=registrationGuide.hidden=registered;
-        ui.enroll.disabled=busy||registered||!ui["register-code"].value.trim();
+        ui.enroll.hidden=ui["register-code"].hidden=registrationGuide.hidden=registered||checkingDevice;
+        ui.enroll.disabled=busy||registered||checkingDevice||!ui["register-code"].value.trim();
         ui.connect.hidden=!registered||connected;ui.connect.disabled=busy||!registered;
         ui.disconnect.hidden=!connected;ui.disconnect.disabled=busy;ui.forget.hidden=!registered;ui.forget.disabled=busy||!!pending||pendingBroken||!!staged||uncertain;
         ui["account-panel"].hidden=!connected;ui["status-refresh"].disabled=busy;
@@ -4178,7 +4252,7 @@
         ui.stage.disabled=!accountReady||!room||roomNeedsReview||locked()||normalized===null;
         ui.send.disabled=!accountReady||!room||roomNeedsReview||busy||!staged||uncertain||!!pending||pendingBroken||normalized!==staged;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
-        for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=!accountReady||locked()||button.dataset.proven==="no";
+        for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=(!accountReady&&button.dataset.localRemoval!=="yes")||!connected||locked()||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
         windowsBuildPanel?.setConnected(connected&&mode==="general");
       }
@@ -4217,7 +4291,7 @@
         dev.hidden=!developerDisclosure.open;
         if(screenDisclosure.open)document.getElementById("screen-panel").open=true;
         if(open&&!wasManual){
-          ++manualGeneration;clearCredentials();clearTimeout(timer);
+          ++manualGeneration;resetFavoriteBindings();clearCredentials();clearTimeout(timer);
           if(staged||room||rows.length||favs.length){uncertain=uncertain||!!staged;clearRoom();rows=[];favs=[];renderRooms();draftNote("수동 화면을 열었습니다. 기존 작성란이 남아 있는지 확인하세요.");}
         }
         mode=open?"manual":"general";app.hidden=false;app.inert=!!open;
@@ -4287,6 +4361,10 @@
               room_ambiguous:"방을 하나로 확인할 수 없어요. 목록을 새로고침해 주세요."
             };
             ui["rooms-status"].textContent=hint[e.message];say(hint[e.message]);
+          }else if(rev===epoch&&e?.message==="local_favorites_unavailable"){
+            say("브라우저 즐겨찾기 저장소를 확인하지 못했어요. 최근 채팅은 계속 사용할 수 있습니다.");
+          }else if(rev===epoch&&e?.message==="device_scope_changed"){
+            say("브라우저 등록 정보가 바뀌었어요. 페이지를 새로고침해 등록 상태를 다시 확인해 주세요.");
           }else if(rev===epoch&&e?.message==="composer_multiline_writer_unavailable"){
             say("현재 카카오톡 작성란에서 줄바꿈 입력 기능을 확인하지 못했어요. 자동으로 다시 입력하거나 전송하지 않습니다.");
             draftNote("작성한 문구는 유지했습니다. 실제 카카오톡 작성란을 확인해 주세요.");
@@ -4294,8 +4372,18 @@
         }finally{busy=false;sync();}
       }
       async function connect(readStatus=true){
+        // A valid device is checked on each page load. Do not mint a second
+        // session when a delayed click or panel event arrives after auto-connect.
+        if(session&&sessionExpiry>Date.now()/1000)return;
         const d=await request("/session",{});
-        if(!safeId(d.session_token)||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000)throw Error("session_receipt_invalid");
+        if(!safeId(d.session_token)||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000||Number(d.expires_at)>expires)throw Error("session_receipt_invalid");
+        // A registration can change in another tab between check and session.
+        // Never load another scope under old device evidence, or carry the old
+        // scope's favorites into the new browser grant.
+        if(favoriteScope&&typeof d.favorite_scope_id==="string"&&/^[0-9a-f]{64}$/.test(d.favorite_scope_id)&&d.favorite_scope_id!==favoriteScope){
+          forgetDevice();disconnectLocal();throw Error("device_scope_changed");
+        }
+        resetFavoriteBindings();setFavoriteScope(d.favorite_scope_id===favoriteScope?d.favorite_scope_id:null);
         session=d.session_token;sessionExpiry=Number(d.expires_at);
         clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();say("서버 세션이 만료되었습니다. 서버를 다시 연결해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
         say("서버 연결 완료");sync();if(readStatus)await statusRead();
@@ -4305,7 +4393,7 @@
         if(!code||device)return;
         const d=await request("/enroll",{code});
         if(d.registered!==true||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000)throw Error("device_receipt_invalid");
-        device=true;expires=Number(d.expires_at);
+        device=true;expires=Number(d.expires_at);setFavoriteScope(d.favorite_scope_id);
         await connect();
       }));
       ui.connect.addEventListener("click",()=>run(connect));
@@ -4347,6 +4435,7 @@
         ui["install-status"].textContent=label+" · "+detail;
         ui["account-help"].textContent=help;
         if(account!=="logged_in"){
+          favoriteBinding.clear();rows=[];loadFavorites();renderRooms();
           // Keep unsent local text and pending receipt IDs. The selected room
           // is only a display reference until the user explicitly rereads it.
           if(room)roomNeedsReview=true;
@@ -4355,6 +4444,10 @@
           else if(roomNeedsReview)draftNote("작성한 문구는 유지했습니다. 로그인 상태 확인 후 대화 새로고침으로 방을 다시 확인하세요.");
           return;
         }
+        // Expose the logged-in chat workspace as soon as account UIA is
+        // verified, not after the potentially slow recent-list capture.
+        // Controls remain locked while reading; no room is opened automatically.
+        sync();
         if(!room&&!rows.length&&!staged&&!uncertain&&!pending&&!pendingBroken)await roomsRead();
       }
       function refreshStatus(){if(!session||mode!=="general")return;return run(statusRead);}
@@ -4370,15 +4463,99 @@
       function canLeaveRoom(){
         return !ui.compose.value||window.confirm("작성 중인 메시지가 지워집니다. 계속할까요?");
       }
+      // Durable browser preferences contain names and verified kinds only.
+      // Current native row receipts are deliberately memory-only.
+      let favoriteScope="",favoriteBinding=new Map(),favoriteItems=[],favoriteStorageOK=false;
+      const favoriteKey=()=>favoriteScope?"kakaoGeneralFavorites-v1:"+favoriteScope:"";
+      const favoriteKind=k=>["unknown","one_to_one","group","self"].includes(k);
+      const favoriteName=n=>typeof n==="string"&&n===n.trim()&&[...n].length<=120&&!/[\r\n]/.test(n)&&normalizeChatMessage(n)!==null;
+      function resetFavoriteBindings(){favoriteBinding.clear();favoriteItems=[];favoriteStorageOK=false;favs=[];}
+      function setFavoriteScope(id){
+        const next=typeof id==="string"&&/^[0-9a-f]{64}$/.test(id)?id:"";
+        if(next!==favoriteScope){resetFavoriteBindings();favoriteScope=next;}
+      }
+      function readFavoriteState(){
+        if(!favoriteKey())throw Error("local_favorites_unavailable");
+        const raw=localStorage.getItem(favoriteKey());
+        if(raw===null)return {version:1,migrated:false,items:[]};
+        if(raw.length>20000)throw Error("local_favorites_unavailable");
+        const d=JSON.parse(raw);
+        if(!d||Object.keys(d).sort().join(",")!=="items,migrated,version"||d.version!==1||d.migrated!==true||
+           !Array.isArray(d.items)||d.items.length>20||d.items.some(x=>!x||Object.keys(x).sort().join(",")!=="id,kind,name"||
+             !safeId(x.id)||!favoriteName(x.name)||!favoriteKind(x.kind))||new Set(d.items.map(x=>x.id)).size!==d.items.length)
+          throw Error("local_favorites_unavailable");
+        return d;
+      }
+      function writeFavoriteState(items){
+        if(!favoriteKey())throw Error("local_favorites_unavailable");
+        localStorage.setItem(favoriteKey(),JSON.stringify({version:1,migrated:true,items}));
+      }
+      async function withFavoriteLock(work){
+        const key=favoriteKey(),boundSession=session;
+        if(!key||!boundSession)throw Error("local_favorites_unavailable");
+        const guarded=()=>{
+          if(favoriteKey()!==key||session!==boundSession||!device||expires<=Date.now()/1000||sessionExpiry<=Date.now()/1000)throw Error("local_favorites_unavailable");
+          return work();
+        };
+        // Serialize cooperating tabs on browsers that support Web Locks. The
+        // fallback is one synchronous read/recheck/write with no async gap.
+        if(typeof navigator!=="undefined"&&typeof navigator.locks?.request==="function")
+          return navigator.locks.request(key,{mode:"exclusive"},guarded);
+        return guarded();
+      }
+      async function migrateFavorites(migration){
+        if(!Array.isArray(migration)||!favoriteKey())return;
+        try{
+          await withFavoriteLock(()=>{
+            // A previous tab may have already migrated, or the user may have
+            // removed all entries. Never overwrite that explicit empty state.
+            if(readFavoriteState().migrated)return;
+            const items=migration.filter(x=>x&&safeId(x.id)&&favoriteName(x.name)&&favoriteKind(x.kind||"unknown"))
+              .map(x=>({id:x.id,name:x.name,kind:x.kind||"unknown"})).slice(0,20);
+            if(new Set(items.map(x=>x.id)).size!==items.length)throw Error("local_favorites_unavailable");
+            if(!readFavoriteState().migrated)writeFavoriteState(items);
+          });
+        }catch(_){/* display validated local data, never overwrite corruption */}
+      }
+      function loadFavorites(){
+        favoriteStorageOK=false;favoriteItems=[];
+        try{
+          const d=readFavoriteState();
+          if(d.migrated){favoriteItems=d.items;favoriteStorageOK=true;}
+        }catch(_){favoriteBinding.clear();}
+        const candidate=(f)=>rows.filter(r=>r.name===f.name);
+        for(const [id,ticket] of favoriteBinding){
+          const f=favoriteItems.find(x=>x.id===id);
+          if(!f||candidate(f).length!==1||!candidate(f).some(r=>r.id===ticket&&r.can_open===true))favoriteBinding.delete(id);
+        }
+        const bound=new Map([...favoriteBinding].map(([id,ticket])=>[ticket,id]));
+        rows=rows.map(r=>({...r,favorite:bound.has(r.id),favorite_id:bound.get(r.id)}));
+        favs=favoriteItems.map(f=>({...f,open_id:favoriteBinding.get(f.id),can_open:favoriteBinding.has(f.id)}));
+      }
+      async function editFavorites(update){
+        if(!favoriteStorageOK||!favoriteKey())throw Error("local_favorites_unavailable");
+        try{
+          await withFavoriteLock(()=>{
+            const d=readFavoriteState();
+            if(!d.migrated)throw Error("local_favorites_unavailable");
+            const next=update(d.items);
+            if(!Array.isArray(next)||next.length>20)throw Error("app_favorites_full");
+            try{writeFavoriteState(next);}catch(_){throw Error("local_favorites_unavailable");}
+          });
+        }catch(e){loadFavorites();renderRooms();throw e;}
+        loadFavorites();renderRooms();
+      }
       function renderRooms(){
         for(const [target,items,isFavoriteList] of [[ui.recent,rows,false],[ui.favorites,favs,true]]){
           target.replaceChildren();
           for(const row of items){
-            if(!safeId(row.id)||typeof row.name!=="string")continue;
+            if(!safeId(row.id)||!favoriteName(row.name))continue;
+            const scope=favoriteScope,receiptSession=session;
+            const stillCurrent=()=>scope===favoriteScope&&receiptSession===session&&!!session;
             const li=document.createElement("li"),open=document.createElement("button"),star=document.createElement("button");
             const favorite=isFavoriteList||row.favorite===true;
             const favoriteId=isFavoriteList?row.id:row.favorite_id;
-            const openId=isFavoriteList?(row.open_id||row.id):row.id;
+            const openId=isFavoriteList?row.open_id:row.id;
             open.type=star.type="button";
             const title=document.createElement("strong"),detail=document.createElement("small");
             title.textContent=row.name;open.title=row.name;open.append(title);
@@ -4395,40 +4572,63 @@
             if(needsRebind&&row.can_open===true)detail.textContent="즐겨찾기에서 재연결해 주세요";
             if(detail.textContent)open.append(detail);
             star.textContent=favorite?"★":"☆";
-            if(favorite?!safeId(favoriteId):row.can_open!==true||needsRebind)star.dataset.proven="no";
+            if(!favoriteStorageOK||(favorite?!safeId(favoriteId):row.can_open!==true||needsRebind))star.dataset.proven="no";
+            if(favorite)star.dataset.localRemoval="yes";
             star.title=favorite?"즐겨찾기 해제":"즐겨찾기 추가";
             star.setAttribute("aria-label",star.title);
             star.setAttribute("aria-pressed",String(favorite));
             open.addEventListener("click",()=>run(async()=>{
-              if(account!=="logged_in"||staged||uncertain||pending||pendingBroken||row.can_open!==true||!safeId(openId)||!canLeaveRoom())return;
+              if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||row.can_open!==true||!safeId(openId)||!canLeaveRoom())return;
+              if(!rows.some(r=>r.id===openId&&r.name===row.name&&r.can_open===true)||rows.filter(r=>r.name===row.name).length!==1)return;
+              let saved=null;
+              if(favoriteId){
+                saved=readFavoriteState().items.find(f=>f.id===favoriteId);
+                if(!saved||saved.name!==row.name||favoriteBinding.get(saved.id)!==openId)return;
+              }
               clearRoom();const d=await request("/rooms",{action:"open",id:openId});
-              if(d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
+              if(!stillCurrent()||d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
+              if(saved){
+                if(saved.kind!=="unknown"&&d.room_kind!==saved.kind){
+                  favoriteBinding.delete(saved.id);loadFavorites();renderRooms();throw Error("app_favorite_rebind_unverified");
+                }
+                if(saved.kind==="unknown"&&favoriteKind(d.room_kind)&&d.room_kind!=="unknown"){
+                  await editFavorites(items=>items.map(f=>f.id===saved.id&&f.kind==="unknown"?{...f,kind:d.room_kind}:f));
+                }
+              }
               room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
             }));
             star.addEventListener("click",()=>run(async()=>{
-              if(account!=="logged_in"||staged||uncertain||pending||pendingBroken)return;
-              if(star.dataset.proven==="no"||!canLeaveRoom())return;
-              if(favorite&&!window.confirm("이 즐겨찾기를 해제할까요?"))return;
-              await request("/rooms",{action:favorite?"unfavorite":"favorite",id:favorite?favoriteId:row.id});await roomsRead();
+              if(!stillCurrent()||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no")return;
+              if(favorite){
+                if(!window.confirm("이 즐겨찾기를 해제할까요?"))return;
+                await editFavorites(items=>items.filter(f=>f.id!==favoriteId));
+                favoriteBinding.delete(favoriteId);
+              }else{
+                if(account!=="logged_in"||rows.filter(r=>r.name===row.name).length!==1||!rows.some(r=>r.id===row.id&&r.can_open===true&&r.name===row.name))return;
+                const id=crypto.randomUUID();
+                await editFavorites(items=>{
+                  if(items.some(f=>f.name===row.name||f.id===id))throw Error("app_favorite_rebind_unverified");
+                  return [...items,{id,name:row.name,kind:"unknown"}];
+                });
+                favoriteBinding.set(id,row.id);loadFavorites();renderRooms();
+              }
             }));
             li.append(open,star);
             if(isFavoriteList&&row.can_open!==true){
-              // Compare every displayed candidate, including ambiguous ones.
-              // Only a single exact name with separately proven openability
-              // may be offered. Naming equality is a UI suggestion, not identity.
               const matches=rows.filter(r=>r.name===row.name);
-              const candidate=matches.length===1&&matches[0].can_open===true&&safeId(matches[0].id)?matches[0]:null;
-              if(candidate){
+              const candidate=matches.length===1&&matches[0].can_open===true&&safeId(matches[0].id)&&
+                favs.filter(f=>f.name===row.name).length===1?matches[0]:null;
+              if(candidate&&favoriteStorageOK){
                 const reconnect=document.createElement("button");
                 reconnect.type="button";reconnect.textContent="재연결";
                 reconnect.setAttribute("aria-label","현재 최근 채팅 행을 즐겨찾기에 다시 연결");
                 reconnect.addEventListener("click",()=>run(async()=>{
-                  if(account!=="logged_in"||staged||uncertain||pending||pendingBroken)return;
+                  if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken)return;
                   if(rows.filter(r=>r.name===row.name).length!==1||!rows.includes(candidate)||candidate.can_open!==true)return;
-                  if(!canLeaveRoom())return;
-                  const label=candidate.label||candidate.name;
-                  if(!window.confirm("현재 목록의 다음 행을 직접 확인하고 즐겨찾기에 다시 연결할까요?\n"+label+"\n동일한 대화방인지 확인한 뒤 승인하세요."))return;
-                  await request("/rooms",{action:"rebind",id:candidate.id,favorite_id:row.id});await roomsRead();
+                  const saved=readFavoriteState().items.filter(f=>f.name===row.name);
+                  if(saved.length!==1||saved[0].id!==row.id)return;
+                  if(!window.confirm("현재 목록의 다음 행을 직접 확인하고 즐겨찾기에 다시 연결할까요?\n"+(candidate.label||candidate.name)+"\n동일한 대화방인지 확인한 뒤 승인하세요."))return;
+                  favoriteBinding.set(row.id,candidate.id);loadFavorites();renderRooms();
                 }));
                 li.append(reconnect);
               }else{
@@ -4470,15 +4670,20 @@
           // An unverified list is not an empty chat history. Durable favorites
           // remain available as metadata; no row can be opened or rebound.
           rows=unverified?[]:d.rooms.slice(0,5);
-          favs=d.favorites.slice(0,20).map(row=>unverified?{...row,can_open:false}:row);
+          await migrateFavorites(d.favorites);loadFavorites();
           renderRooms();
-          ui["rooms-status"].textContent=unverified?recentListHint(d.list_reason):"";
+          ui["rooms-status"].textContent=(unverified?recentListHint(d.list_reason):"")+(!favoriteStorageOK?" 브라우저 즐겨찾기 저장소를 확인하지 못했어요.":"");
           if(unverified)say("최근 채팅 목록을 확인하지 못했어요. 저장된 즐겨찾기는 재확인 필요로 표시합니다.");
           else say("최근 채팅 "+rows.length+"개 · 즐겨찾기 "+favs.length+"개");
         }catch(error){
-          ui.recent.dataset.listState="unverified";ui["rooms-status"].textContent=recentListHint(error?.message);throw error;
+          rows=[];loadFavorites();renderRooms();ui.recent.dataset.listState="unverified";ui["rooms-status"].textContent=recentListHint(error?.message);throw error;
         }
       }
+      window.addEventListener("storage",event=>{
+        if(event.key===favoriteKey()&&favoriteKey()&&device&&expires>Date.now()/1000&&session&&sessionExpiry>Date.now()/1000&&!busy){
+          loadFavorites();renderRooms();sync();
+        }
+      });
       ui["rooms-refresh"].addEventListener("click",()=>{if(account==="logged_in"&&!locked()&&canLeaveRoom())return run(roomsRead);});
       async function readRoom(){
         const id=room;
@@ -4548,12 +4753,19 @@
       }
       window.addEventListener("pagehide",()=>{windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
       if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
-      sync();
+      say("브라우저 등록 상태 확인 중…");sync();
       run(async()=>{
-        const d=await request("/device/check");
-        if(d.registered===true&&Number.isFinite(Number(d.expires_at))&&d.expires_at>Date.now()/1000){
-          device=true;expires=Number(d.expires_at);say("등록된 브라우저입니다. 서버 연결을 눌러 주세요.");
-        }else say("등록 코드를 입력해 주세요.");
+        try{
+          const d=await request("/device/check");
+          if(d.registered===true&&Number.isFinite(Number(d.expires_at))&&d.expires_at>Date.now()/1000){
+            device=true;expires=Number(d.expires_at);setFavoriteScope(d.favorite_scope_id);checkingDevice=false;
+            say("등록된 브라우저 · 서버 자동 연결 중…");sync();
+            // Only one automatic attempt, authenticated by the registered
+            // cookie. Explicit disconnect remains effective until a manual
+            // connect or the next page load. No room or message auto-action.
+            await connect();
+          }else say("등록 코드를 입력해 주세요.");
+        }finally{checkingDevice=false;sync();}
       });
     })();
     // End general app controller.
