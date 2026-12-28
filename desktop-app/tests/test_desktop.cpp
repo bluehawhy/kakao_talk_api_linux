@@ -1,6 +1,7 @@
 #include "apiclient.h"
 #include "mainwindow.h"
 #include <QApplication>
+#include <QClipboard>
 #include <QLineEdit>
 #include <QJsonArray>
 #include <QLabel>
@@ -8,6 +9,7 @@
 #include <QTimer>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QTextCursor>
 #include <QPushButton>
 #include <QSettings>
 #include <QTemporaryDir>
@@ -17,7 +19,7 @@
 class FakeApi final : public ApiClient {
 public:
     int calls=0, draftCalls=0, sendCalls=0, readCalls=0, openCalls=0;
-    QString chosen, favorite, removed;
+    QString chosen, favorite, removed, draftText, sentText;
     bool staleFavorite=false, ambiguousFavorite=false;
     int rebindCalls=0;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
@@ -78,9 +80,9 @@ public:
                           QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
                           QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="draft"){
-            ++draftCalls;result.body={{"state","draft_verified"}};
+            ++draftCalls;draftText=body.value("text").toString();result.body={{"state","draft_verified"}};
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="send"){
-            ++sendCalls;result.body={{"state","dispatched_unconfirmed"}};
+            ++sendCalls;sentText=body.value("text").toString();result.body={{"state","dispatched_unconfirmed"}};
         }else result.status=503;
         done(result);
     }
@@ -320,15 +322,39 @@ private slots:
         QCOMPARE(window.findChildren<QLabel*>("bubbleTimestamp").size(),1);
         auto *compose=window.findChild<QPlainTextEdit*>("composeMessage");
         QVERIFY(compose && compose->isEnabled());
-        compose->setPlainText(QStringLiteral("line1\nline2"));
+        // Return and keypad Enter insert LF, never send or stage.
+        compose->setPlainText(QStringLiteral("첫 줄"));
+        compose->moveCursor(QTextCursor::End);
+        QTest::keyClick(compose,Qt::Key_Return);
+        QTest::keyClick(compose,Qt::Key_Enter);
+        QCOMPARE(compose->toPlainText(),QStringLiteral("첫 줄\n\n"));
+        QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
+        // Local clipboard text must be inspected before Qt normalizes it.
+        const auto previous=compose->toPlainText();
+        for(const auto &invalid:QStringList{QStringLiteral("a\rb"),QStringLiteral("a\tb"),
+                  QStringLiteral("a")+QChar(0x7f)+QStringLiteral("b"),QStringLiteral("a\u2028b"),QStringLiteral("a\u00a0b")}){
+            QApplication::clipboard()->setText(invalid);compose->paste();
+            QCOMPARE(compose->toPlainText(),previous);
+        }
+        compose->clear();
+        compose->setPlainText(QStringLiteral(" \n \n"));
         QVERIFY(!btn("inputDraft")->isEnabled());
-        btn("inputDraft")->click();QCOMPARE(api.draftCalls,0);
-        compose->setPlainText(QStringLiteral("테스트 초안"));
+        compose->setPlainText(QStringLiteral("😀").repeated(512));
+        QVERIFY(btn("inputDraft")->isEnabled()); // 512 scalars, 1024 UTF-16 units
+        compose->setPlainText(QStringLiteral("😀").repeated(513));
+        QVERIFY(!btn("inputDraft")->isEnabled());
+        compose->clear();
+        QApplication::clipboard()->setText(QStringLiteral("한국어 👩‍💻\r\n\r\n마지막  \r\n"));
+        compose->paste();
+        const auto exactText=QStringLiteral("한국어 👩‍💻\n\n마지막  \n");
+        QCOMPARE(compose->toPlainText(),exactText);
         QVERIFY(btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
+        QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
         QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(3)).center());
-        QCOMPARE(api.openCalls,2);QCOMPARE(compose->toPlainText(),QStringLiteral("테스트 초안"));
-        btn("inputDraft")->click();QCOMPARE(api.draftCalls,1);
+        QCOMPARE(api.openCalls,2);QCOMPARE(compose->toPlainText(),exactText);
+        btn("inputDraft")->click();QCOMPARE(api.draftCalls,1);QCOMPARE(api.draftText,exactText);
         QVERIFY(btn("sendMessage")->isEnabled());QVERIFY(!btn("inputDraft")->isEnabled());
+        QTest::keyClick(compose,Qt::Key_Return);QCOMPARE(api.sendCalls,0);QCOMPARE(compose->toPlainText(),exactText);
         QVERIFY(!rooms->isEnabled());QVERIFY(!favorites->isEnabled());
         QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(4)).center());
         QCOMPARE(api.openCalls,2);
@@ -340,7 +366,7 @@ private slots:
             QCOMPARE(api.sendCalls,0);
             return;
         }
-        btn("sendMessage")->click();QCOMPARE(api.sendCalls,1);
+        btn("sendMessage")->click();QCOMPARE(api.sendCalls,1);QCOMPARE(api.sentText,exactText);
         QVERIFY(!btn("sendMessage")->isEnabled());btn("sendMessage")->click();
         QCOMPARE(api.sendCalls,1);
         QVERIFY(btn("checkPending")->isEnabled());

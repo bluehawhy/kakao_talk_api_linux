@@ -1,5 +1,6 @@
 const test=require("node:test"), assert=require("node:assert/strict"), fs=require("node:fs"),vm=require("node:vm");
 const html=fs.readFileSync(new URL("../../index.html",require("node:url").pathToFileURL(__filename)),"utf8");
+const messageNormalizer=html.slice(html.indexOf("    // Shared chat message normalization:"),html.indexOf("    // End shared chat message normalization."));
 class N{
   constructor(){this.events={};this.value="";this.checked=false;}
   addEventListener(key,handler){(this.events[key]??=[]).push(handler);}
@@ -22,7 +23,7 @@ function fixture(script,reply,pending=null) {
     crypto:{randomUUID:()=>"a7ce1884-351b-45ba-a884-d28668e7542f"},
     token:"fixture",api:async (path,options)=>{const body=options?.body?JSON.parse(options.body):null;requests.push({path,body});return reply(body);}};
   vm.runInNewContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);
-  vm.runInNewContext(script,world);
+  vm.runInNewContext(messageNormalizer+script,world);
   return {get,requests,window:world.window,storage};
 }
 test("direct Kakao credential fields and login requests are absent; VNC login remains",()=>{
@@ -311,4 +312,15 @@ test("lost reviewed-draft job response never repeats native input or implies sen
   await f.get("current-caret-confirm").fire("click");
   assert.equal(f.requests.length,2);
   assert.equal(f.requests[1].path,"/v1/desktop/chat-send/current-caret-review?deferred=true");
+});
+test("developer composer textarea uses exact LF payload and form Enter never submits",async()=>{
+  assert.match(html,/<textarea id="web-chat-send-text"[^>]*>/);
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  const f=fixture(s.slice(a),()=>({state:"draft_verified"}));
+  const body=f.get("web-chat-send-text");
+  body.value="  합성👩‍💻\r\n\r\n끝\n ";body.fire("input");
+  f.get("web-chat-send-form").fire("submit");assert.equal(f.requests.length,0);
+  await f.get("web-chat-send-draft").fire("click");
+  assert.deepEqual(f.requests.map(r=>r.body),[{action:"draft",text:"  합성👩‍💻\n\n끝\n "}]);
 });

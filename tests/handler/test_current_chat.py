@@ -78,6 +78,26 @@ class CurrentChatTests(TestCase):
                 "items":[{"direction":"outgoing","source":"uia","status":"read","text":text},
                          {"direction":"incoming","source":"uia","status":"read","text":"합성 응답"}]}
 
+    def test_multiline_draft_and_crlf_duplicate_proof_never_dispatches_same_text(self):
+        raw="line\r\n\r\nlast\r\n"
+        canonical="line\n\nlast\n"
+        self.current.draft(raw,self.auth,viewer="viewer")
+        self.assertEqual(self.h.paste_accessibility.call_args.args[1],canonical)
+        self.assertNotIn("allow_review",self.h.paste_accessibility.call_args.kwargs)
+        self.current.send_button.dispatch.assert_not_called()
+        self.parent_read.return_value=self._parent_result(raw)
+        with patch("app.handler.current_chat.read_focused_draft",return_value=canonical):
+            result=self.current.send("id",self.auth,viewer="viewer")
+        self.assertEqual(result["state"],"already_present")
+        self.current.send_button.dispatch.assert_not_called()
+
+    def test_multiline_writer_prewrite_rejection_preserves_previous_proof(self):
+        self.h.paste_accessibility.side_effect=NamedChatError("composer_multiline_writer_unavailable")
+        with self.assertRaisesRegex(NamedChatError,"composer_multiline_writer_unavailable"):
+            self.current.draft("first\nlast",self.auth,viewer="viewer")
+        self.assertNotIn(self.focus,self.current._drafts)
+        self.current.send_button.dispatch.assert_not_called()
+
     def test_recovered_staged_send_suppresses_exact_last_visible_parent(self):
         self.current.draft("synthetic",self.auth,viewer="viewer")
         self.data["exact_focused_composer"]=True

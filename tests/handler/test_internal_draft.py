@@ -24,6 +24,34 @@ class InternalDraftTests(unittest.TestCase):
         run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","direct_room_keys",
             self.focus.title,"1,20,200,80",expected_xid=27,input_bytes="달빛 한글 확인".encode(),timeout=25)
 
+    def test_multiline_route_is_single_targeted_native_request_and_preserves_blank_lines(self):
+        with patch.object(draft,"current_focus",return_value=self.focus), \
+             patch.object(draft,"_native_composer",return_value=(1,20,200,80)), \
+             patch.object(draft,"temporary_clipboard") as clip,patch.object(draft,"_run") as run:
+            self.run_draft("첫 줄\r\n\r\n둘째 줄\n")
+        run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","direct_room_multiline",
+            self.focus.title,"1,20,200,80",expected_xid=27,input_bytes="첫 줄\n\n둘째 줄\n".encode(),timeout=25)
+        clip.assert_not_called()
+
+    def test_multiline_unsupported_writer_or_uncertain_write_is_not_retried(self):
+        for code,kind in ((93,draft.DraftRejected),(97,draft.DraftUnconfirmed),(98,draft.DraftUnconfirmed)):
+            with self.subTest(code=code),patch.object(draft,"current_focus",return_value=self.focus), \
+                 patch.object(draft,"_native_composer",return_value=(1,20,200,80)), \
+                 patch.object(draft,"_run",side_effect=draft.DesktopCommandError("fixture",kind="exit",returncode=code)) as run:
+                with self.assertRaises(kind) as exc:
+                    self.run_draft("line\nline")
+                if code==93:
+                    self.assertEqual(str(exc.exception),"composer_multiline_writer_unavailable")
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[2],"direct_room_multiline")
+
+    def test_native_read_canonicalizes_crlf_only_not_blank_or_trailing_line(self):
+        import json
+        value=" a\r\n\r\nb\r\n"
+        with patch.object(draft,"current_focus",return_value=self.focus), \
+             patch.object(draft,"_run",return_value=json.dumps(value).encode()):
+            self.assertEqual(draft.read_native_draft(self.focus,rect=(1,20,200,80))," a\n\nb\n")
+
     def test_pinned_rect_and_guard_rejection_never_dispatch(self):
         with patch.object(draft,"current_focus",return_value=self.focus), \
              patch.object(draft,"_native_composer") as native, patch.object(draft,"_run") as run:
@@ -49,7 +77,7 @@ class InternalDraftTests(unittest.TestCase):
              patch.object(draft,"temporary_clipboard") as clip,patch.object(draft,"_run") as run:
             with self.assertRaises(draft.DraftRejected):
                 draft.paste_draft("안녕",window_id=28,expected_title=self.focus.title)
-            for value in ("\n안녕","안\t녕","테스트\x00"," ","한"*1024):
+            for value in ("안\r녕","안\t녕","테스트\x00"," \n","한"*1024):
                 with self.assertRaises(draft.DraftRejected):
                     self.run_draft(value)
             clip.assert_not_called()
@@ -81,7 +109,7 @@ class InternalDraftTests(unittest.TestCase):
         run.assert_called_once_with("wine","/opt/kakao/kakao-accessibility.exe","read_room_draft",
                                     self.focus.title,"1,20,200,80",expected_xid=27,timeout=4)
         clip.assert_not_called()
-        for bad in (b"not-json",b'{"value":"wrong"}',b'"bad\\nline"',b'"'+b"x"*600+b'"'):
+        for bad in (b"not-json",b'{"value":"wrong"}',b'"bad\\rline"',b'"'+b"x"*600+b'"'):
             with patch.object(draft,"current_focus",return_value=self.focus),patch.object(draft,"_run",return_value=bad):
                 with self.assertRaises(draft.DraftRejected):
                     draft.read_native_draft(self.focus,rect=(1,20,200,80))

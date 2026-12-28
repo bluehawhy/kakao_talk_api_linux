@@ -48,7 +48,7 @@ class WebChatSend:
         with phase(Phase.VALIDATE):
             try:
                 chat_actions.validate_room_name(name)
-                chat_actions.validate_text(text)
+                text=chat_actions.validate_text(text)
             except NamedChatError:
                 emit(Step.SEND, Event.INVALID_INPUT)
                 raise

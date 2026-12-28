@@ -27,7 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from typing import Annotated, Literal
 import websockets
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, UUID4, BeforeValidator
 
 from app.uia import accessibility_overlay as uia_overlay
 from app.uia import active_window_read, composer_sources
@@ -87,6 +87,12 @@ from app.install.installer_flow import (
 
 
 _app_viewer_context = ContextVar("app_viewer_context", default=None)
+
+from app.handler.chat_text import room_message_field
+
+# Canonical CRLF→LF happens before the existing scalar-length Field bounds;
+# the StrictStr type still rejects non-string request values.
+RoomMessageText = Annotated[StrictStr, BeforeValidator(room_message_field)]
 
 app = FastAPI(title="Kakao Talk Linux API", version="0.1.0", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
@@ -2061,7 +2067,7 @@ class WebChatSendRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     request_id: UUID4
     name: StrictStr = Field(min_length=1,max_length=120)
-    text: StrictStr = Field(min_length=1,max_length=512)
+    text: RoomMessageText = Field(min_length=1,max_length=512)
     uia_only: bool = False
 
 
@@ -2135,7 +2141,7 @@ class ChatStepRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["open", "attach", "read", "archive", "draft", "send", "maximize"]
     name: StrictStr | None = Field(default=None,min_length=1,max_length=120)
-    text: StrictStr | None = Field(default=None,min_length=1,max_length=512)
+    text: RoomMessageText | None = Field(default=None,min_length=1,max_length=512)
     ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
     request_id: UUID4 | None = None
     uia_only: StrictBool = False
@@ -2331,7 +2337,7 @@ class CurrentChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["open", "read", "archive", "draft", "send", "maximize"]
     name: StrictStr | None = Field(default=None, min_length=1, max_length=120)
-    text: StrictStr | None = Field(default=None, min_length=1, max_length=512)
+    text: RoomMessageText | None = Field(default=None, min_length=1, max_length=512)
     request_id: UUID4 | None = None
 
 
@@ -2339,7 +2345,7 @@ class PendingRecoveryRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
     request_id: UUID4
     name: StrictStr=Field(min_length=1,max_length=120)
-    text: StrictStr=Field(min_length=1,max_length=512)
+    text: RoomMessageText=Field(min_length=1,max_length=512)
     confirmed_before_dispatch: StrictBool
 
 
@@ -2363,7 +2369,7 @@ class StrictDirectRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
     stage: Literal["check","draft","send"]
     name: StrictStr=Field(min_length=1,max_length=120)
-    text: StrictStr=Field(min_length=1,max_length=512)
+    text: RoomMessageText=Field(min_length=1,max_length=512)
     request_id: UUID4
     ticket: StrictStr | None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{32,64}$")
 
@@ -3639,7 +3645,7 @@ class AppChatActionRequest(BaseModel):
     model_config=ConfigDict(extra="forbid")
     action: Literal["draft","send"]
     room_id: StrictStr=Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
-    text: StrictStr=Field(min_length=1,max_length=512)
+    text: RoomMessageText=Field(min_length=1,max_length=512)
     request_id: UUID4|None=None
 
 
@@ -3684,13 +3690,13 @@ def native_app_chat_action(body: AppChatActionRequest,request: Request,authoriza
                 if prior is not None:
                     return JSONResponse({"state":_web_chat_send._visible(prior[1]),"delivery_verified":False},headers=NO_STORE)
             try:
-                validate_text(body.text)
+                text=validate_text(body.text)
                 focus=_app_rooms.guard_room(owner,body.room_id,auth)
                 if body.action=="draft":
-                    result=_current_chat.draft(body.text,auth,viewer=owner,expected_focus=focus)
+                    result=_current_chat.draft(text,auth,viewer=owner,expected_focus=focus)
                 else:
                     result=_current_chat.send(internal_id,auth,viewer=owner,
-                                              app_binding=(focus,_app_text_digest(body.text)))
+                                              app_binding=(focus,_app_text_digest(text)))
             except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError):
                 if internal_id is not None:
                     # Include failures before CurrentChat.send (room token,

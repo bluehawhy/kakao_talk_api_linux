@@ -34,6 +34,49 @@ static bool same(BSTR value, const wchar_t *expected) {
     return value && SysStringLen(value)==wcslen(expected)
         && wmemcmp(value,expected,SysStringLen(value))==0;
 }
+// Room body equality alone normalizes CRLF to LF. A bare CR is
+// invalid; no whitespace, Unicode normalization or line trimming.
+static bool room_text_equal(const wchar_t *a,size_t an,const wchar_t *b,size_t bn) {
+    if(!a || !b) return false;
+    size_t i=0,j=0;
+    auto next=[](const wchar_t *value,size_t size,size_t &offset,wchar_t &out) {
+        if(offset>=size || !value[offset]) return false;
+        out=value[offset++];
+        if(out==L'\r') {
+            if(offset>=size || value[offset++]!=L'\n') return false;
+            out=L'\n';
+        }
+        return true;
+    };
+    while(i<an && j<bn) {
+        wchar_t x=0,y=0;
+        if(!next(a,an,i,x) || !next(b,bn,j,y) || x!=y) return false;
+    }
+    return i==an && j==bn;
+}
+static bool room_text_matches(BSTR value,const wchar_t *expected) {
+    return value && expected && room_text_equal(value,SysStringLen(value),expected,wcslen(expected));
+}
+static String canonical_room_value(BSTR value) {
+    if(!value || SysStringLen(value)>2048 || SysStringLen(value)!=wcslen(value)) return {};
+    const UINT n=SysStringLen(value);
+    wchar_t canonical[2049]{};
+    UINT written=0;
+    for(UINT i=0;i<n;++i) {
+        wchar_t ch=value[i];
+        if(ch==L'\r') {
+            if(i+1==n || value[++i]!=L'\n') {
+                SecureZeroMemory(canonical,sizeof(canonical)); return {};
+            }
+            ch=L'\n';
+        }
+        canonical[written++]=ch;
+    }
+    String result(SysAllocStringLen(canonical,written));
+    SecureZeroMemory(canonical,sizeof(canonical));
+    return result;
+}
+
 static bool owner(HWND hwnd, DWORD &pid, const wchar_t *expected) {
     wchar_t title[128], path[1024];
     DWORD len=ARRAYSIZE(path);
@@ -1951,7 +1994,7 @@ static bool native_composer_row(const Client &c,const wchar_t *expected,int id,i
     // Read only state flags; never return the clipboard or composer value.
     int flags=262144|1|2|4|16|32|128;
     flags|=copied ? 1024 : 512;
-    if(expected && !wcscmp(text,expected)) flags|=16384;
+    if(expected && room_text_equal(text,copied,expected,wcslen(expected))) flags|=16384;
     DWORD pid=0;
     const DWORD thread=GetWindowThreadProcessId(scan.found,&pid);
     GUITHREADINFO info{};
@@ -3282,13 +3325,13 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 auto name=accessible_name(e.get());
                 if(name && SysStringLen(name.get())) {
                     flags|=32768;
-                    if(same(name.get(),expected_text)) flags|=16384;
+                    if(room_text_matches(name.get(),expected_text)) flags|=16384;
                 }
                 VARIANT v; VariantInit(&v);
                 if(SUCCEEDED(e->GetCurrentPropertyValueEx(UIA_ValueValuePropertyId,TRUE,&v)) &&
                    V_VT(&v)==VT_BSTR && V_BSTR(&v) && SysStringLen(V_BSTR(&v))) {
                     flags|=32768;
-                    if(same(V_BSTR(&v),expected_text)) flags|=16384;
+                    if(room_text_matches(V_BSTR(&v),expected_text)) flags|=16384;
                 }
                 VariantClear(&v);
             } else if(!top_edit) {
@@ -3304,7 +3347,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 if(room && type==UIA_EditControlTypeId && y>=height*60/100 &&
                    w>=width/3 && explicit_bool(e.get(),UIA_IsPasswordPropertyId)==0) {
                     auto document=edit_document(e.get());
-                    if(document && actual_value && !identical_name_bstr(document.get(),actual_value.get()))
+                    if(document && actual_value && !room_text_equal(document.get(),SysStringLen(document.get()),actual_value.get(),SysStringLen(actual_value.get())))
                         actual_value.reset(); // inconsistent evidence cannot prove empty
                     else if(!actual_value && document)
                         actual_value=std::move(document);
@@ -3317,7 +3360,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                 if(actual_value) {
                     flags|=SysStringLen(actual_value.get())?1024:512;
                     const wchar_t *expected=room?expected_text:self_name;
-                    if(expected && same(actual_value.get(),expected)) flags|=16384;
+                    if(expected && (room?room_text_matches(actual_value.get(),expected):same(actual_value.get(),expected))) flags|=16384;
                 }
             }
             POINT point{r.left+w/2,r.top+h/2};
@@ -6174,13 +6217,13 @@ static int diagnose_input_compare(const Client &c,const wchar_t *case_name,const
 // Direct input uses the Unicode packet transport proven by the comparison
 // diagnostic. Selection is used only for replacement fields (search/login),
 // never for a composer. No clipboard, IME changes, Return or fallback.
-static bool valid_direct_text(const wchar_t *text,size_t max_chars=512) {
+static bool valid_direct_text(const wchar_t *text,size_t max_chars=512,bool allow_lf=false) {
     if(!text) return false;
     size_t units=wcslen(text),chars=0;
     if(!units || units>1024) return false;
     for(size_t i=0;i<units;++i) {
         const unsigned u=unsigned(text[i]);
-        if(u<32 || (u>=127 && u<=159) || u==0x2028 || u==0x2029 ||
+        if((u<32 && !(allow_lf && u==10)) || (u>=127 && u<=159) || u==0x2028 || u==0x2029 ||
            u==0xfffe || u==0xffff || (u>=0xdc00 && u<=0xdfff)) return false;
         if(u>=0xd800 && u<=0xdbff) {
             if(++i==units || unsigned(text[i])<0xdc00 || unsigned(text[i])>0xdfff) return false;
@@ -6199,14 +6242,14 @@ struct DirectTextPipe {
         SecureZeroMemory(utf8,sizeof(utf8));
         SecureZeroMemory(text,sizeof(text));
     }
-    bool read(size_t max_chars=512) {
+    bool read(size_t max_chars=512,bool allow_lf=false) {
         if(_setmode(_fileno(stdin),_O_BINARY)==-1) return false;
         const size_t size=std::fread(utf8,1,ARRAYSIZE(utf8),stdin);
         if(!size || size>=ARRAYSIZE(utf8) || std::ferror(stdin) ||
            std::memchr(utf8,0,size)) return false;
         const int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8,int(size),
                                       text,ARRAYSIZE(text)-1);
-        return n>0 && valid_direct_text(text,max_chars);
+        return n>0 && valid_direct_text(text,max_chars,allow_lf);
     }
 };
 
@@ -6488,7 +6531,7 @@ struct DirectRoomEdit {
         }
         if(uia_edit && observation_guard()) {
             auto document=edit_document(uia_edit.get());
-            if(document && out && !identical_name_bstr(document.get(),out.get())) return {};
+            if(document && out && !room_text_equal(document.get(),SysStringLen(document.get()),out.get(),SysStringLen(out.get()))) return {};
             if(!out && document) out=std::move(document);
         }
         if(native_edit) {
@@ -6502,11 +6545,11 @@ struct DirectRoomEdit {
                                    flags,150,&copied) && copied==length && copied==wcslen(buffer))
                 actual.reset(SysAllocStringLen(buffer,UINT(copied)));
             SecureZeroMemory(buffer,sizeof(buffer));
-            if(actual && out && !same(out.get(),actual.get())) return {};
+            if(actual && out && !room_text_equal(actual.get(),SysStringLen(actual.get()),out.get(),SysStringLen(out.get()))) return {};
             if(actual && !out) out=std::move(actual);
         }
         if(!guard()) return {};
-        return out;
+        return canonical_room_value(out.get());
     }
 };
 
@@ -6823,12 +6866,116 @@ static int direct_room_keys(const Client &c,const wchar_t *encoded) {
     return direct_unicode_keys(payload.text,false,[&] { return editor.guard(); });
 }
 
+// Multiline cannot safely use Unicode packets for LF: some composers
+// interpret Return as Send. One independently verified targeted Edit setter
+// only, no Enter/Shift+Enter/clipboard or keyboard fallback. 93 is a
+// confirmed pre-write unavailable writer; 97-99 are uncertain/no replay.
+static int direct_room_multiline(const Client &c,const wchar_t *encoded) {
+    DirectTextPipe payload;
+    if(!payload.read(512,true) || !wcschr(payload.text,L'\n')) return 90;
+    DirectRoomEdit editor{c};
+    if(!editor.find(encoded) || !editor.guard()) return 92;
+    auto blank=[&](DirectRoomEdit &target) {
+        auto value=target.value();
+        return value && !SysStringLen(value.get()) && target.guard() && physical_modifiers_idle();
+    };
+    if(!blank(editor)) return 95;
+    DirectRoomEdit fresh{c};
+    // An element can be replaced underneath the same geometry; fresh
+    // unique enumeration must agree with the original focused receiver.
+    if(!fresh.find(encoded) || fresh.focus!=editor.focus || fresh.native_edit!=editor.native_edit ||
+       !EqualRect(&fresh.rect,&editor.rect) || !editor.guard() || !fresh.guard()) return 95;
+    if(fresh.native_edit) {
+        // A concrete virtual/foreign/root widget never receives WM_SETTEXT.
+        // Only an actual standard Win32 multiline Edit with the exact
+        // focused same-room rectangle is a supported native writer.
+        const HWND target=fresh.native_edit;
+        const auto safe_native=[&] {
+            wchar_t klass[24]{};
+            RECT r{};
+            const LONG_PTR style=GetWindowLongPtrW(target,GWL_STYLE);
+            return target!=c.hwnd && room_owns_hwnd(c,target) &&
+                fresh.guard() && fresh.focus==target && IsWindowUnicode(target) &&
+                GetClassNameW(target,klass,ARRAYSIZE(klass)) && !_wcsicmp(klass,L"Edit") &&
+                GetWindowRect(target,&r) && EqualRect(&r,&fresh.rect) &&
+                (style&WS_CHILD) && (style&ES_MULTILINE) &&
+                !(style&(WS_DISABLED|ES_PASSWORD|ES_READONLY)) &&
+                native_composer_control_safe(target);
+        };
+        if(!safe_native()) return 93;
+        const UINT io_flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+        // The concrete native writer must independently prove its own
+        // empty state; a virtual UIA empty value cannot substitute for it.
+        const auto native_blank=[&] {
+            wchar_t value[2]{};
+            DWORD_PTR length=1,copied=1;
+            return safe_native() &&
+                SendMessageTimeoutW(target,WM_GETTEXTLENGTH,0,0,io_flags,150,&length) && !length &&
+                SendMessageTimeoutW(target,WM_GETTEXT,ARRAYSIZE(value),
+                    reinterpret_cast<LPARAM>(value),io_flags,150,&copied) && !copied && !value[0] &&
+                safe_native();
+        };
+        // Windows standard EDIT stores line breaks in CRLF form. The
+        // external canonical text remains exact LF on verified readback.
+        wchar_t native_text[2049]{};
+        size_t offset=0;
+        for(const wchar_t *p=payload.text;*p;++p) {
+            if(*p==L'\n') native_text[offset++]=L'\r';
+            native_text[offset++]=*p;
+        }
+        if(!blank(fresh) || !native_blank() || !physical_modifiers_idle() || !safe_native()) {
+            SecureZeroMemory(native_text,sizeof(native_text)); return 95;
+        }
+        DWORD_PTR receipt=0;
+        const bool called=SendMessageTimeoutW(target,WM_SETTEXT,0,reinterpret_cast<LPARAM>(native_text),
+            io_flags,400,&receipt);
+        SecureZeroMemory(native_text,sizeof(native_text));
+        if(!called || !receipt) return 97; // never retry a possibly processed setter
+    } else {
+        BOOL equal=FALSE;
+        if(!editor.uia_edit || !fresh.uia_edit ||
+           c.uia->CompareElements(editor.uia_edit.get(),fresh.uia_edit.get(),&equal)!=S_OK || !equal ||
+           !fresh.observation_guard() ||
+           explicit_bool(fresh.uia_edit.get(),UIA_IsPasswordPropertyId)!=0 ||
+           positive_secure_edit(c,fresh.uia_edit.get(),fresh.rect)) return 93;
+        auto writer=pattern<IUIAutomationValuePattern>(fresh.uia_edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+        BOOL read_only=TRUE;
+        BSTR raw=nullptr;
+        if(!writer || writer->get_CurrentIsReadOnly(&read_only)!=S_OK || read_only) return 93;
+        const HRESULT status=writer->get_CurrentValue(&raw);
+        String before(raw);
+        if(status!=S_OK || !before) return 93;
+        if(SysStringLen(before.get())) return 95;
+        String requested(SysAllocString(payload.text));
+        if(!requested || !blank(fresh) || !fresh.observation_guard() ||
+           writer->get_CurrentIsReadOnly(&read_only)!=S_OK || read_only) return 95;
+        // Recheck direct writer's Value after all other proof reads.
+        raw=nullptr;
+        const HRESULT check=writer->get_CurrentValue(&raw);
+        String current(raw);
+        if(check!=S_OK || !current || SysStringLen(current.get()) ||
+           !editor.guard() || !fresh.guard() || !physical_modifiers_idle()) return 95;
+        // One local automation value mutation. There is no action on a
+        // button, no focus movement, and no Return-key event.
+        const HRESULT wrote=writer->SetValue(requested.get());
+        SecureZeroMemory(requested.get(),SysStringLen(requested.get())*sizeof(wchar_t));
+        if(wrote!=S_OK) return 97;
+    }
+    for(int i=0;i<5;++i) {
+        if(!fresh.guard()) return 98;
+        auto actual=fresh.value();
+        if(actual && room_text_matches(actual.get(),payload.text) && fresh.guard()) return 0;
+        Sleep(45);
+    }
+    return 98;
+}
+
 static int read_room_draft(const Client &c,const wchar_t *encoded) {
     DirectRoomEdit editor{c};
     if(!editor.find(encoded)) return 92;
     auto text=editor.value();
     if(!text || SysStringLen(text.get())!=wcslen(text.get()) ||
-       (SysStringLen(text.get()) && !valid_direct_text(text.get())) || !editor.guard()) return 95;
+       (SysStringLen(text.get()) && !valid_direct_text(text.get(),512,true)) || !editor.guard()) return 95;
     // Read-only, exact active composer; returned exclusively to the private
     // verifier, never emitted by production endpoint or diagnostic logger.
     write_bubble_string(text);
@@ -7823,6 +7970,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
         return draft_qa_operation(c,mode,expected_text);
     if(!wcscmp(mode,L"inspect_room_composer_sources")) return inspect_room_composer_sources(c,expected_text);
     if(!wcscmp(mode,L"direct_room_keys")) return direct_room_keys(c,expected_text);
+    if(!wcscmp(mode,L"direct_room_multiline")) return direct_room_multiline(c,expected_text);
     if(!wcscmp(mode,L"read_room_draft")) return read_room_draft(c,expected_text);
     if(!wcscmp(mode,L"direct_login_account") || !wcscmp(mode,L"direct_login_password"))
         return direct_login_keys(c,!wcscmp(mode,L"direct_login_password"));
@@ -8093,7 +8241,7 @@ int wmain(int argc,wchar_t **argv) {
        !wcscmp(mode,L"inspect_current_review_composer") || !wcscmp(mode,L"current_review_keys") || !wcscmp(mode,L"current_review_send");
     const bool draft_qa_mode=!wcscmp(mode,L"draft_qa_probe") || !wcscmp(mode,L"draft_qa_type") ||
         !wcscmp(mode,L"draft_qa_clear") || !wcscmp(mode,L"draft_qa_redraw");
-    const bool direct_room_mode=draft_qa_mode || self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"read_room_draft");
+    const bool direct_room_mode=draft_qa_mode || self_review_mode || !wcscmp(mode,L"inspect_room_composer_sources") || !wcscmp(mode,L"direct_room_keys") || !wcscmp(mode,L"direct_room_multiline") || !wcscmp(mode,L"read_room_draft");
     const bool edit_focus_mode=direct_room_mode || !wcscmp(mode,L"probe_room_composer_focus_facts") || !wcscmp(mode,L"focus_room_composer") || !wcscmp(mode,L"check_room_composer_focus");
     const bool send_button_mode=!wcscmp(mode,L"probe_room_send_button") ||
         !wcscmp(mode,L"invoke_room_send_button") || !wcscmp(mode,L"legacy_room_send_button") ||

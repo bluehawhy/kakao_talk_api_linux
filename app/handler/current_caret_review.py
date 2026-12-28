@@ -21,7 +21,7 @@ class CurrentCaretReview:
             authorize()
             owner = _session(session)
             if action == "preview_draft":
-                ChatSteps.valid_text(text)
+                text=ChatSteps.valid_text(text)
                 focus = self.current.focus(authorize)
                 if self.current.verified_open_focus() != focus:
                     raise NamedChatError("self_review_target")

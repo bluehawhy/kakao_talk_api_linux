@@ -20,6 +20,11 @@
 #include <QListWidget>
 #include <QMessageBox>
 #include <QPlainTextEdit>
+#include <QMimeData>
+#include <QKeyEvent>
+#include <QInputMethodEvent>
+#include <QTextBlock>
+#include <QTextDocument>
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
@@ -163,11 +168,81 @@ QLabel *plainLabel(const QString &text,QWidget *parent=nullptr) {
     auto *l=new QLabel(text,parent); l->setTextFormat(Qt::PlainText); l->setWordWrap(true);return l;
 }
 QString makeId() {return QUuid::createUuid().toString(QUuid::WithoutBraces);}
-bool validMessage(const QString &text){
-    if(text.trimmed().isEmpty()||text.size()>512)return false;
-    for(const QChar ch:text)if(ch.unicode()<32||ch.unicode()==127)return false;
+// Match the server's scalar limit and printable-character contract. LF
+// represents a message line break; only an actual CRLF pair is normalized.
+bool normalizeMessage(const QString &text,QString *normalized,bool requireBody=true){
+    QString result=text;
+    result.replace(QStringLiteral("\r\n"),QStringLiteral("\n"));
+    int count=0;bool content=false;
+    for(qsizetype i=0;i<result.size();++i){
+        char32_t cp=result.at(i).unicode();
+        if(QChar::isHighSurrogate(cp)){
+            if(i+1>=result.size()||!result.at(i+1).isLowSurrogate())return false;
+            const QChar high=result.at(i);
+            cp=QChar::surrogateToUcs4(high,result.at(++i));
+        }else if(QChar::isLowSurrogate(cp))return false;
+        if(++count>512)return false;
+        if(cp==U'\n'||cp==U' ')continue;
+        // Python str.isprintable() rejects Other and Separator categories except
+        // ASCII space. ZWJ is explicitly permitted for joined emoji.
+        if(cp!=0x200d){
+            const auto category=QChar::category(cp);
+            if(category==QChar::Other_Control||category==QChar::Other_Format||
+               category==QChar::Other_Surrogate||category==QChar::Other_PrivateUse||
+               category==QChar::Other_NotAssigned||category==QChar::Separator_Space||
+               category==QChar::Separator_Line||category==QChar::Separator_Paragraph)return false;
+        }
+        content=true;
+    }
+    if(requireBody&&!content)return false;
+    if(normalized)*normalized=std::move(result);
     return true;
 }
+bool validMessage(const QString &text){return normalizeMessage(text,nullptr);}
+// QTextDocument::toPlainText may convert NBSP and Unicode paragraph/line
+// separators. Read the actual blocks so non-LF controls cannot be disguised
+// and trailing blank lines remain exact.
+QString composerText(const QPlainTextEdit *edit){
+    QString result;
+    for(auto block=edit->document()->firstBlock();block.isValid();block=block.next()){
+        if(block!=edit->document()->firstBlock())result+=QChar(u'\n');
+        result+=block.text();
+    }
+    return result;
+}
+class MessageComposer final : public QPlainTextEdit {
+public:
+    explicit MessageComposer(QWidget *parent,std::function<void()> rejected)
+        :QPlainTextEdit(parent),rejected_(std::move(rejected)){
+        setTabChangesFocus(true);
+    }
+protected:
+    void insertFromMimeData(const QMimeData *source) override {
+        if(!isEnabled()||isReadOnly()||!source||!source->hasText())return;
+        QString normalized;
+        // Inspect raw clipboard/drop text before Qt can silently turn CR or
+        // paragraph separators into newline.
+        if(!normalizeMessage(source->text(),&normalized,false)){rejected_();return;}
+        insertPlainText(normalized);
+    }
+    void inputMethodEvent(QInputMethodEvent *event) override {
+        if(!isEnabled()||isReadOnly()){event->ignore();return;}
+        QString normalized;
+        if(!normalizeMessage(event->commitString(),&normalized,false)){event->ignore();rejected_();return;}
+        QInputMethodEvent adjusted(event->preeditString(),event->attributes());
+        adjusted.setCommitString(normalized,event->replacementStart(),event->replacementLength());
+        QPlainTextEdit::inputMethodEvent(&adjusted);
+    }
+    void keyPressEvent(QKeyEvent *event) override {
+        if(event->key()==Qt::Key_Return||event->key()==Qt::Key_Enter){
+            if(isEnabled()&&!isReadOnly())insertPlainText(QStringLiteral("\n"));
+            event->accept();return;
+        }
+        QPlainTextEdit::keyPressEvent(event);
+    }
+private:
+    std::function<void()> rejected_;
+};
 QString pendingKey(const QString &server) {
     return QStringLiteral("pending/")+QString::fromLatin1(QCryptographicHash::hash(server.toUtf8(),QCryptographicHash::Sha256).toHex());
 }
@@ -230,7 +305,7 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     scroll_=new QScrollArea(chat);scroll_->setObjectName("messageScroll");scroll_->setWidgetResizable(true);scroll_->setFrameShape(QFrame::NoFrame);scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);scroll_->viewport()->setAutoFillBackground(false);
     auto *contents=new QWidget(scroll_);contents->setObjectName("messages");messages_=new QVBoxLayout(contents);messages_->setAlignment(Qt::AlignTop);messages_->setSpacing(11);messages_->setContentsMargins(4,5,4,5);scroll_->setWidget(contents);chatLayout->addWidget(scroll_,1);
     draftStatus_=plainLabel(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."),chat);draftStatus_->setObjectName("draftStatus");chatLayout->addWidget(draftStatus_);
-    compose_=new QPlainTextEdit(chat);compose_->setObjectName("composeMessage");compose_->setPlaceholderText(tr("한 줄 메시지 (최대 512자 · 줄바꿈 미지원)"));compose_->setMinimumHeight(50);compose_->setMaximumHeight(78);chatLayout->addWidget(compose_);
+    compose_=new MessageComposer(chat,[this]{draftStatus_->setText(tr("붙여넣기/입력에 허용하지 않는 제어문자, 문자 또는 512자 초과가 있어 적용하지 않았습니다."));});compose_->setObjectName("composeMessage");compose_->setPlaceholderText(tr("메시지 작성 (Enter 줄바꿈 · 최대 512자)"));compose_->setMinimumHeight(50);compose_->setMaximumHeight(126);chatLayout->addWidget(compose_);
     auto *actions=new QGridLayout;actions->setHorizontalSpacing(6);actions->setVerticalSpacing(5);pending_=button(tr("전송 결과 확인"),"checkPending",chat);input_=button(tr("작성란 입력 확인"),"inputDraft",chat);send_=button(tr("전송"),"sendMessage",chat);resolve_=button(tr("카카오톡에서 직접 확인 완료"),"resolveDraft",chat);actions->addWidget(pending_,0,0);actions->addWidget(resolve_,0,1);actions->addWidget(input_,1,0);actions->addWidget(send_,1,1);chatLayout->addLayout(actions);
     split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({275,900});
     status_=plainLabel(tr("연결 대기"),central);status_->setObjectName("connectionStatus");root->addWidget(status_);activity_=new QProgressBar(central);activity_->setObjectName("activityProgress");activity_->setRange(0,0);activity_->setTextVisible(false);activity_->setAccessibleName(tr("서버 작업 진행 중"));activity_->hide();root->addWidget(activity_);
@@ -341,7 +416,7 @@ void MainWindow::updateControls(){
     loginGuidance_->setVisible(!accountLoggedIn_);
     kakaoLogout_->setVisible(accountLoggedIn_);kakaoLogout_->setEnabled(false);
     cancelPrepare_->setVisible(prepareFlow_);cancelPrepare_->setEnabled(active&&prepareFlow_);
-    const bool roomNavigation=active&&!protectedDraft&&!prepareFlow_&&compose_->toPlainText().isEmpty();
+    const bool roomNavigation=active&&!protectedDraft&&!prepareFlow_&&composerText(compose_).isEmpty();
     refreshRooms_->setEnabled(roomNavigation&&clientReady_);
     recent_->setEnabled(roomNavigation);favorites_->setEnabled(roomNavigation);
     auto selected=recent_->selectedItems();if(selected.isEmpty())selected=favorites_->selectedItems();
@@ -352,12 +427,13 @@ void MainWindow::updateControls(){
     rebind_->setEnabled(roomNavigation&&!rebindCandidate().isEmpty());
     refreshMessages_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty());
     compose_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft);
-    const auto text=compose_->toPlainText();
-    input_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&!text.trimmed().isEmpty()&&validMessage(text));
-    send_->setEnabled(active&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&compose_->toPlainText()==verifiedDraft_);
+    const auto text=composerText(compose_);
+    input_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&validMessage(text));
+    QString normalized;const bool exactDraft=normalizeMessage(text,&normalized)&&normalized==verifiedDraft_;
+    send_->setEnabled(active&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&exactDraft);
     pending_->setEnabled(active&&!pendingId_.isEmpty());
     resolve_->setEnabled(active&&draftUncertain_&&(pendingId_.isEmpty()||dispatchKnown_));
-    if(!protectedDraft&&!text.isEmpty()&&!validMessage(text))draftStatus_->setText(tr("현재 한 줄 텍스트만 지원합니다. 512자 이하이며 줄바꿈/제어문자는 입력할 수 없습니다."));
+    if(!protectedDraft&&!text.isEmpty()&&!validMessage(text))draftStatus_->setText(tr("최대 512자, 공백만 입력할 수 없으며 줄바꿈(LF) 외 제어문자는 사용할 수 없습니다."));
     else if(!protectedDraft&&!text.isEmpty())draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));
 }
 void MainWindow::resetRoom(){dispatchKnown_=false;roomId_.clear();roomName_.clear();openedRowId_.clear();staged_=draftUncertain_=false;verifiedDraft_.clear();compose_->clear();clearMessages();roomTitle_->setText(tr("채팅방을 선택해 주세요."));draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));}
@@ -456,7 +532,7 @@ void MainWindow::advancePrepareFlow(){
     });
 }
 void MainWindow::refreshRooms(){
-    if(!connected_||busy_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!compose_->toPlainText().isEmpty())return;
+    if(!connected_||busy_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty())return;
     resetRoom();recent_->clear();favorites_->clear();
     request("GET","/v1/desktop-app/rooms",{},[this](const ApiResult &r){
         if(!r.ok()){fail(r,tr("채팅 목록 조회"));return;}
@@ -479,7 +555,7 @@ void MainWindow::chooseRoom(QListWidgetItem *item){
     auto row=item->data(Qt::UserRole).toJsonObject();
     const auto rowId=row.value("id").toString();
     if(rowId.isEmpty()||rowId==openedRowId_)return; // 같은 항목의 재클릭/더블클릭은 다시 열지 않음
-    if(!compose_->toPlainText().isEmpty()){status(tr("작성 중인 내용이 있습니다. 먼저 내용을 확인하고 비운 후 채팅방을 선택하세요."));return;}
+    if(!composerText(compose_).isEmpty()){status(tr("작성 중인 내용이 있습니다. 먼저 내용을 확인하고 비운 후 채팅방을 선택하세요."));return;}
     if(!row.value("can_open").toBool()){status(tr("채팅방의 동일성을 확인할 수 없어 열지 않습니다. 오래된 즐겨찾기는 최근 목록을 확인하고 재연결하세요."));return;}
     resetRoom();openedRowId_=rowId;status(tr("선택한 채팅방의 동일성 확인 중…"));
     request("POST","/v1/desktop-app/rooms",{{"action","open"},{"id",row.value("id")}},[this](const ApiResult &r){
@@ -578,7 +654,7 @@ void MainWindow::renderMessages(const QJsonObject &data){
 }
 void MainWindow::inputDraft(){
     if(!input_->isEnabled())return;
-    const QString text=compose_->toPlainText();if(!validMessage(text))return;status(tr("실제 카카오톡 작성란에 동일성 검수 후 입력 중…"));
+    QString text;if(!normalizeMessage(composerText(compose_),&text))return;status(tr("실제 카카오톡 작성란에 동일성 검수 후 입력 중…"));
     request("POST","/v1/desktop-app/action",{{"action","draft"},{"room_id",roomId_},{"text",text}},[this,text](const ApiResult &r){
         if(!r.ok()){draftUncertain_=true;draftStatus_->setText(tr("작성란 결과 미확인. 서버 화면에서 기존 내용을 확인하기 전에는 입력/전송하지 않습니다."));fail(r,tr("작성란 입력"));return;}
         if(r.body.value("state")!="draft_verified"){draftUncertain_=true;draftStatus_->setText(tr("실제 작성란의 원문 검증 미완료. 입력 또는 전송을 반복하지 않습니다."));return;}

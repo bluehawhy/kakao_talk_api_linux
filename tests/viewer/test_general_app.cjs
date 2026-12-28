@@ -1,5 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const html=fs.readFileSync(new URL("../../index.html",require("node:url").pathToFileURL(__filename)),"utf8");
+const messageNormalizer=html.slice(html.indexOf("    // Shared chat message normalization:"),html.indexOf("    // End shared chat message normalization."));
 const source=html.slice(html.indexOf("    // General app controller;"),html.indexOf("    // End general app controller."));
 class Node{
   constructor(){this.value="";this.textContent="";this.events={};this.children=[];this.dataset={};}
@@ -28,7 +29,7 @@ function fixture(registered=false,reply={}){
     crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
     fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;
       calls.push({path,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
-  vm.createContext(world);vm.runInContext(source,world);return {el:s=>get("app-"+s),get,calls,stored,world};
+  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
@@ -46,7 +47,7 @@ test("room selection, exact staging then one send, receipt query only, no guesse
   await f.el("recent").children[0].children[0].fire("click");
   assert.equal(f.el("messages").children[0].children[0].textContent,"<test>");
   assert.equal(f.el("messages").children[0].children[1].textContent,"오후 1:00");
-  f.el("compose").value="test\ntext";await f.el("stage").fire("click");
+  f.el("compose").value="test\ttext";await f.el("stage").fire("click");
   assert.equal(f.calls.filter(x=>x.path==="/action").length,0);
   f.el("compose").value="test";await f.el("stage").fire("click");
   assert.equal(f.calls.at(-1).body.action,"draft");assert.equal(f.el("send").disabled,false);
@@ -241,4 +242,47 @@ test("missing or unexpected list_state never exposes native room actions, even w
     assert.equal(f.calls.filter(c=>c.body?.action==="open").length,0);
     assert.match(f.el("rooms-status").textContent,/최근 채팅 목록을 확인하지 못했어요/);
   }
+});
+test("shared normalizer preserves Unicode, whitespace and blank lines, rejects invalid scalars and length",()=>{
+  const world={};vm.runInNewContext(messageNormalizer,world);
+  const norm=world.normalizeChatMessage;
+  const message="  한글👩‍💻\r\n\r\n끝\n ";
+  assert.equal(norm(message),"  한글👩‍💻\n\n끝\n ");
+  assert.equal(norm("😀".repeat(512)),"😀".repeat(512));
+  assert.equal(norm("😀".repeat(513)),null);
+  assert.equal(norm("😀".repeat(510)+"\r\n끝"),"😀".repeat(510)+"\n끝");
+  for(const invalid of ["", " \n ","가\r나","가\t나","가\x00나","가\x7f나","가\u0085나","가\u200b나","가\ud800나","가\udfff나"])assert.equal(norm(invalid),null);
+});
+test("general multiline textarea preserves exact LF/blank lines; only explicit verified send can dispatch",async()=>{
+  assert.match(html,/<textarea id="app-compose"[^>]*>/);
+  assert.doesNotMatch(html,/<textarea id="app-compose"[^>]*maxlength=/);
+  const f=fixture(true);await flush();await f.el("connect").fire("click");
+  await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="  한글👩‍💻\r\n\r\n끝\n ";
+  f.el("compose").fire("input");
+  assert.equal(f.el("stage").disabled,false);
+  assert.equal(f.el("send").disabled,true);
+  await f.el("compose").fire("keydown",{key:"Enter"});
+  await f.el("send").fire("click");
+  assert.equal(f.calls.filter(c=>c.path==="/action").length,0);
+  await f.el("stage").fire("click");
+  const exact="  한글👩‍💻\n\n끝\n ";
+  assert.equal(f.calls.at(-1).body.text,exact);
+  assert.equal(f.el("send").disabled,false);
+  f.el("compose").value=exact+"x";f.el("compose").fire("input");
+  assert.equal(f.el("send").disabled,true);await f.el("send").fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
+  f.el("compose").value=exact;f.el("compose").fire("input");
+  await f.el("send").fire("click");
+  assert.equal(f.calls.find(c=>c.body?.action==="send").body.text,exact);
+  await f.el("send").fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,1);
+});
+test("native multiline draft not verified stays protected; local text remains and send cannot run",async()=>{
+  const f=fixture(true,{"/action":()=>null});await flush();await f.el("connect").fire("click");
+  await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="첫 줄\n둘째 줄";await f.el("stage").fire("click");
+  assert.equal(f.el("compose").value,"첫 줄\n둘째 줄");
+  assert.equal(f.el("send").disabled,true);await f.el("send").fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
 });

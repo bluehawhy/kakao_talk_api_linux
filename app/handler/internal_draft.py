@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 
+from app.handler.chat_text import canonical_message
 from app.desktop.desktop_control import DesktopCommandError, DesktopError, _run, desktop_transaction
 
 _KAKAO_IMAGES = {"kakaotalkui.exe", "kakaotalk.exe"}
@@ -158,19 +159,19 @@ def _native_composer(focus, *, require="known"):
 
 def paste_draft(text: str, *, window_id: int, expected_title: str,
                 before_dispatch=None, rect=None) -> None:
-    """Compatibility entrypoint: one native Unicode key sequence, no paste/send.
+    """Compatibility entrypoint: direct keys for single line, targeted setter for multiline, never send.
 
     All callers, including the older CLI and self-test paths, require an exact
     empty native Edit scoped to the active room; the native bridge rechecks it
-    before dispatch and guards each key. Exit zero is only a key receipt.
+    before dispatch. Multiline uses one local targeted writer, never Enter;
+    unsupported or uncertain setters are never retried.
     """
     try:
-        payload = text.encode("utf-8")
-    except (AttributeError,UnicodeError):
+        text=canonical_message(text)
+        payload=text.encode("utf-8")
+    except (ValueError,UnicodeError):
         raise DraftRejected("one_printable_line_required") from None
-    if (not text.strip() or len(payload)>_MAX_BYTES or len(text)>512 or
-            not all(ch.isprintable() or ch=="\u200d" for ch in text)):
-        raise DraftRejected("one_printable_line_required")
+    multiline="\n" in text
     if type(window_id) is not int or window_id<=0 or not expected_title or not expected_title.strip():
         raise DraftRejected("exact_focus_required")
     with desktop_transaction(timeout=4):
@@ -185,12 +186,15 @@ def paste_draft(text: str, *, window_id: int, expected_title: str,
         if current_focus()!=before:
             raise DraftRejected("focus_changed")
         try:
-            _run("wine","/opt/kakao/kakao-accessibility.exe","direct_room_keys",expected_title,spec,
+            mode="direct_room_multiline" if multiline else "direct_room_keys"
+            _run("wine","/opt/kakao/kakao-accessibility.exe",mode,expected_title,spec,
                  expected_xid=window_id,input_bytes=payload,timeout=25)
         except DesktopCommandError as exc:
             # Only the native prekey exit range explicitly guarantees that no
             # keystrokes occurred. Timeout/unknown exit can be a partial write.
             if exc.kind=="exit" and exc.returncode in range(90,97):
+                if multiline and exc.returncode==93:
+                    raise DraftRejected("composer_multiline_writer_unavailable") from None
                 raise DraftRejected("composer_native_input_rejected") from None
             raise DraftUnconfirmed("direct_keys_dispatched_or_unconfirmed") from None
         except (DesktopError,OSError,ValueError):
@@ -220,10 +224,7 @@ def read_native_draft(focus, *, rect=None) -> str:
                      expected_xid=focus.window,timeout=4)
             if len(raw)>16384:
                 raise ValueError("oversize")
-            actual=json.loads(raw)
-            if (not isinstance(actual,str) or len(actual)>512 or len(actual.encode("utf-8"))>_MAX_BYTES or
-                    not all(ch.isprintable() or ch=="\u200d" for ch in actual)):
-                raise ValueError("invalid")
+            actual=canonical_message(json.loads(raw),allow_blank=True)
         except (DesktopError,OSError,ValueError,UnicodeError,TypeError):
             raise DraftRejected("draft_native_read_unavailable") from None
         if current_focus()!=focus:

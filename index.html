@@ -138,7 +138,8 @@
     .fold-content > .card:last-child { margin-bottom:0; }
     .send-form { display:grid; grid-template-columns:minmax(160px,1fr) minmax(220px,2fr); gap:12px; margin-top:14px; align-items:end; }
     .send-field { display:grid; gap:6px; color:#cbd5e1; font-size:14px; }
-    .send-field input { width:100%; min-width:0; }
+    .send-field input,.send-field textarea { width:100%; min-width:0; }
+    .send-field textarea { font:inherit;color:#eef2ff;background:#252d3d;border:1px solid #47536c;border-radius:9px;padding:10px 12px;min-height:84px;resize:vertical; }
     #web-chat-send-status-button { grid-column:1/-1; }
     #web-chat-send-button { background:#e7c54c; border-color:#e7c54c; color:#1b2028; font-weight:700; min-width:84px; }
     #web-chat-send-button:enabled:hover { background:#f6d96f; }
@@ -419,7 +420,8 @@
         <div id="app-messages" role="log" aria-live="polite"></div>
         <p class="subtitle">서버 화면에서 확인된 메시지만 표시합니다. 표시된 날짜·시간만 사용합니다.</p>
         <label class="sr-only" for="app-compose">메시지</label>
-        <textarea id="app-compose" maxlength="512" placeholder="메시지 입력 (줄바꿈 미지원)" disabled></textarea>
+        <textarea id="app-compose" aria-describedby="app-compose-limit" placeholder="메시지 입력 · Enter로 줄바꿈" disabled></textarea>
+        <p id="app-compose-limit" class="subtitle">줄바꿈 포함 최대 512자 · 전송은 버튼으로만 실행합니다.</p>
         <div class="controls"><button id="app-stage" type="button" disabled>입력 확인</button><button id="app-send" type="button" disabled>전송</button><button id="app-check-send" type="button" disabled>전송 결과 확인</button><button id="app-recover-draft" type="button" hidden disabled>서버 빈 작성란 확인 후 입력 잠금 해제</button></div>
         <p id="app-draft-status" role="status" aria-live="polite"></p>
       </section>
@@ -484,7 +486,7 @@
         </section>
         <section class="chat-section" aria-labelledby="chat-send-current-title">
           <h3 id="chat-send-current-title">채팅 보내기</h3>
-          <label class="send-field">열린 채팅방에 보낼 메시지 (웹 입력용) <input id="web-chat-send-text" maxlength="512" autocomplete="off" disabled></label>
+          <label class="send-field">열린 채팅방에 보낼 메시지 (웹 입력용) <textarea id="web-chat-send-text" rows="3" autocomplete="off" placeholder="Enter로 줄바꿈 · 최대 512자" disabled></textarea></label>
           <div class="controls">
             <button id="web-chat-send-draft" type="button" disabled>메시지 입력</button>
             <button id="web-chat-send-button" type="button" disabled>전송 버튼 누르기</button>
@@ -4121,10 +4123,26 @@
     // End registration guide.
   </script>
   <script>
+    // Shared chat message normalization: CRLF -> LF only; preserve every other scalar.
+    function normalizeChatMessage(value){
+      if(typeof value!=="string")return null;
+      const text=value.replace(/\r\n/g,"\n");
+      let count=0;
+      for(const scalar of text){
+        if(++count>512)return null;
+        // Same printable contract as the server: ASCII space, LF and ZWJ
+        // are explicit exceptions, and invalid/unpaired UTF-16 is rejected.
+        if(scalar!=="\n"&&scalar!==" "&&scalar!=="\u200d"&&/[\p{C}\p{Z}]/u.test(scalar))return null;
+      }
+      return count>0&&text.trim().length>0?text:null;
+    }
+    // End shared chat message normalization.
+  </script>
+  <script>
     // General app controller; device grant and scoped session are separate.
     (() => {
       const get=id=>document.getElementById("app-"+id),registrationGuide=get("registration-guide"),app=document.getElementById("general-app"),dev=document.getElementById("developer-app"),developerDisclosure=document.getElementById("app-developer-disclosure"),developerSummary=document.getElementById("app-developer-summary"),screenDisclosure=document.getElementById("app-screen-disclosure"),screenSummary=document.getElementById("app-screen-summary");
-      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","account-help","status-refresh","chat-layout","rooms-refresh","rooms-status","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
+      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","account-help","status-refresh","chat-layout","rooms-refresh","rooms-status","recent","favorites","room-title","room-refresh","messages","compose","compose-limit","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
       const prefix="/v1/desktop-app",pendingKey="kakaoGeneralPending-v1";
       let windowsBuildPanel=null;
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
@@ -4138,7 +4156,6 @@
       function forgetDevice(){device=false;expires=0;}
       function disconnectLocal(){session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
-      function validText(text){return typeof text==="string"&&text.trim().length>0&&[...text].length<=512&&!/[\x00-\x1f\x7f]/.test(text);}
       function sync(){
         const connected=!!session&&sessionExpiry>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
         ui.enroll.hidden=ui["register-code"].hidden=registrationGuide.hidden=registered;
@@ -4152,8 +4169,12 @@
         ui["chat-layout"].hidden=!connected||(!accountReady&&!pending&&!pendingBroken);
         ui["rooms-refresh"].disabled=!connected||!accountReady||locked();ui["room-refresh"].disabled=!accountReady||!room||busy;
         ui.compose.disabled=!accountReady||!room||roomNeedsReview||locked();
-        ui.stage.disabled=!accountReady||!room||roomNeedsReview||locked()||!validText(ui.compose.value);
-        ui.send.disabled=!accountReady||!room||roomNeedsReview||busy||!staged||uncertain||!!pending||pendingBroken||ui.compose.value!==staged;
+        const normalized=normalizeChatMessage(ui.compose.value);
+        ui["compose-limit"].textContent=ui.compose.value.length&&normalized===null?
+          "메시지는 공백만 입력할 수 없으며, 줄바꿈 포함 512자 이내로 작성해 주세요. 지원하지 않는 제어 문자는 입력하지 않습니다.":
+          ((normalized===null?0:[...normalized].length)+"/512자 · Enter로 줄바꿈 · 전송은 버튼으로만 실행");
+        ui.stage.disabled=!accountReady||!room||roomNeedsReview||locked()||normalized===null;
+        ui.send.disabled=!accountReady||!room||roomNeedsReview||busy||!staged||uncertain||!!pending||pendingBroken||normalized!==staged;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
         for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=!accountReady||locked()||button.dataset.proven==="no";
         windowsBuildPanel?.setConnected(connected&&mode==="general");
@@ -4224,7 +4245,10 @@
         if(busy||mode!=="general")return;
         const rev=epoch;busy=true;sync();
         try{await work();}catch(e){
-          if(rev===epoch)say("요청 결과를 확인하지 못했습니다 ("+(/^[a-z0-9_]{1,100}$/.test(e.message)?e.message:"network_error")+"). 자동 재시도하지 않습니다.");
+          if(rev===epoch&&e?.message==="composer_multiline_writer_unavailable"){
+            say("현재 카카오톡 작성란에서 줄바꿈 입력 기능을 확인하지 못했어요. 자동으로 다시 입력하거나 전송하지 않습니다.");
+            draftNote("작성한 문구는 유지했습니다. 실제 카카오톡 작성란을 확인해 주세요.");
+          }else if(rev===epoch)say("요청 결과를 확인하지 못했습니다 ("+(/^[a-z0-9_]{1,100}$/.test(e.message)?e.message:"network_error")+"). 자동 재시도하지 않습니다.");
         }finally{busy=false;sync();}
       }
       async function connect(){
@@ -4412,8 +4436,8 @@
       }
       ui["room-refresh"].addEventListener("click",()=>run(readRoom));
       ui.stage.addEventListener("click",()=>run(async()=>{
-        const text=ui.compose.value;
-        if(account!=="logged_in"||!room||roomNeedsReview||staged||uncertain||pending||pendingBroken||!validText(text))return;
+        const text=normalizeChatMessage(ui.compose.value);
+        if(account!=="logged_in"||!room||roomNeedsReview||staged||uncertain||pending||pendingBroken||text===null)return;
         uncertain=true;draftNote("서버 작성란 확인 중…");
         const d=await request("/action",{action:"draft",room_id:room,text});
         if(d.state!=="draft_verified")throw Error("draft_unverified");
@@ -4434,7 +4458,7 @@
         }
       }
       ui.send.addEventListener("click",()=>run(async()=>{
-        if(account!=="logged_in"||!room||roomNeedsReview||!staged||uncertain||pending||pendingBroken||ui.compose.value!==staged)return;
+        if(account!=="logged_in"||!room||roomNeedsReview||!staged||uncertain||pending||pendingBroken||normalizeChatMessage(ui.compose.value)!==staged)return;
         if(!window.confirm("확인된 실제 작성란의 메시지를 전송할까요?"))return;
         const text=staged,id=crypto.randomUUID();
         if(!remember(id)){draftNote("전송 요청 기록을 저장할 수 없어 전송하지 않습니다.");return;}
@@ -4879,15 +4903,17 @@
         for(const button of Object.values(buttons))button.disabled=!token||busy;
         body.disabled=room.disabled=!token||busy;
         // An unknown send outcome protects only Send, not the other actions.
-        const webDraft=body.value.length>0;
+        const webDraft=body.value.length>0,validDraft=normalizeChatMessage(body.value)!==null;
         const recoverable=!!request&&missingRequest===request;
         send.disabled=send.disabled||!!request||webDraft;
-        buttons.draft.disabled=buttons.draft.disabled||!body.value.trim()||recoverable;
+        buttons.draft.disabled=buttons.draft.disabled||!validDraft||recoverable;
         recovery.hidden=!recoverable;
-        recoveryButton.disabled=!token||busy||!recoverable||!recoveryAgree.checked||!room.value.trim()||!body.value.trim();
+        recoveryButton.disabled=!token||busy||!recoverable||!recoveryAgree.checked||!room.value.trim()||!validDraft;
         recoveryAgree.disabled=!token||busy||!recoverable;
         draftState.textContent=recoverable?
           "이전 요청은 아직 잠겨 있어요. 현재 방 이름과 새 문구를 웹에 적고 명시적으로 이전 요청을 검수해 주세요.":
+          webDraft&&!validDraft?
+          "메시지는 공백만 입력할 수 없으며, 줄바꿈 포함 512자 이내여야 해요. 지원하지 않는 제어 문자는 입력하지 않아요.":
           webDraft?
           "웹 입력칸에 작성한 문구는 실제 카카오톡 입력 확인 전에는 보내지 않아요. 먼저 메시지 입력을 누르세요.":
           "웹 입력칸은 비어 있어요. 전송 버튼은 실제 카카오톡 작성란의 내용만 확인해요.";
@@ -4926,14 +4952,14 @@
         if(action==="draft"&&request&&missingRequest===request){
           line.textContent="이전 요청을 먼저 확인하고 정리해 주세요. 기존 작성란에 입력하지 않았어요.";return;
         }
-        const text=body.value;
+        const rawText=body.value,text=normalizeChatMessage(rawText);
         // Keep this guard even if a non-user event or stale UI calls Send.
         // An unsent browser value is not evidence of a native Kakao draft.
-        if(action==="send"&&text.length){
+        if(action==="send"&&rawText.length){
           line.textContent="아직 웹 입력칸에 문구가 있어요. 먼저 메시지 입력을 누르세요. 보내지 않았어요.";
           sync();return;
         }
-        if(action==="draft"&&!text.trim()){line.textContent="웹 입력란에 메시지를 적어 주세요.";return;}
+        if(action==="draft"&&text===null){line.textContent="웹 입력란에 줄바꿈 포함 512자 이내의 유효한 메시지를 적어 주세요.";return;}
         const payload={action};
         if(action==="open"){
           window.dispatchEvent(new Event("kakao-chat-open-start"));
@@ -5038,6 +5064,7 @@
             current_draft_unverified_focus:"실제 작성란의 키보드 포커스를 확인하지 못했어요. 보내지 않았어요.",
             current_draft_unverified_read:"실제 작성란의 원문을 직접 읽지 못했어요. 보내지 않았어요.",
             current_draft_unverified_invalid_text:"실제 작성란 내용이 지원되는 메시지 형식인지 확인하지 못했어요. 보내지 않았어요.",
+            composer_multiline_writer_unavailable:"현재 실제 작성란에서 줄바꿈을 안전하게 입력할 수 있는 기능을 확인하지 못했어요. 반복 입력하거나 보내지 않았어요.",
             current_draft_unverified_mismatch:"현재 작성란 원문이 앞서 입력한 메시지와 달라요. 보내지 않았어요.",
             current_draft_unverified_exact:"실제 작성란 원문을 UIA에서 재확인하지 못했어요. 보내지 않았어요.",
             current_draft_unverified_target_changed:"검증 중 실제 작성란 위치나 대상이 달라졌어요. 보내지 않았어요.",
@@ -5104,8 +5131,9 @@
         }finally{if(attempt===version){busy=false;sync();}}
       });
       recoveryButton.addEventListener("click",async()=>{
-        if(!token||busy||!request||missingRequest!==request||!recoveryAgree.checked||!room.value.trim()||!body.value.trim())return;
-        const old=request,name=room.value.trim(),text=body.value,attempt=++version;
+        const text=normalizeChatMessage(body.value);
+        if(!token||busy||!request||missingRequest!==request||!recoveryAgree.checked||!room.value.trim()||text===null)return;
+        const old=request,name=room.value.trim(),attempt=++version;
         busy=true;sync();
         line.textContent="이전 요청 상태와 현재 작성란을 확인하는 중이에요. 입력하거나 전송하지 않아요.";
         try{
@@ -5152,9 +5180,10 @@
       }
       function sync(){
         diagnose.disabled=!token||busy||!room.value.trim();
-        check.disabled=!token||busy||!room.value.trim()||!text.value.trim()||!!pending;
-        draft.disabled=!token||busy||!!pending||ticket?.stage!=="check";
-        send.disabled=!token||busy||!!pending||ticket?.stage!=="draft";
+        const literal=normalizeChatMessage(text.value);
+        check.disabled=!token||busy||!room.value.trim()||literal===null||!!pending;
+        draft.disabled=!token||busy||!!pending||ticket?.stage!=="check"||literal!==ticket?.text;
+        send.disabled=!token||busy||!!pending||ticket?.stage!=="draft"||literal!==ticket?.text;
       }
       function clear(){
         version++;busy=false;ticket=null;sync();
@@ -5183,6 +5212,7 @@
         current_draft_unverified_focus:"실제 작성란의 키보드 포커스를 확인하지 못했어요. 보내지 않았어요.",
         current_draft_unverified_read:"실제 작성란 원문을 직접 읽지 못했어요. 보내지 않았어요.",
         current_draft_unverified_invalid_text:"실제 작성란 메시지 형식을 확인하지 못했어요. 보내지 않았어요.",
+        composer_multiline_writer_unavailable:"현재 실제 작성란에서 줄바꿈 기능을 확인하지 못했어요. 반복 입력하거나 보내지 않았어요.",
         current_draft_unverified_mismatch:"실제 작성란 원문이 앞서 입력한 문구와 달라요. 보내지 않았어요.",
         current_draft_unverified_exact:"실제 작성란 원문을 UIA에서 재확인하지 못했어요. 보내지 않았어요.",
         current_draft_unverified_target_changed:"검증 중 작성란 위치나 대상이 바뀌었어요. 보내지 않았어요.",
@@ -5206,7 +5236,8 @@
       async function run(stage){
         const button={check,draft,send}[stage];
         if(button.disabled||busy)return;
-        const name=room.value.trim(),literal=text.value,old=ticket;
+        const name=room.value.trim(),literal=normalizeChatMessage(text.value),old=ticket;
+        if(literal===null)return;
         if(stage!=="check"&&(!old||name!==old.name||literal!==old.text))return clear();
         const request_id=old&&stage!=="check"?old.request_id:crypto.randomUUID();
         const payload={stage,name,text:literal,request_id,...(stage==="check"?{}:{ticket:old.key})};

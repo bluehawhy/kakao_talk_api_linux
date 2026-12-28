@@ -17,6 +17,7 @@ from app.handler.internal_room_target import RoomTargetError, open_registered_ro
 from app.handler.named_chat import NamedChatError
 from app.handler.room_send_button import RoomSendButton
 from app.handler import chat_actions
+from app.handler.chat_text import normalize_line_endings
 from app.handler.visual_composer import _digest
 from app.desktop.window_render import recover_room, room_render_evidence
 
@@ -191,7 +192,7 @@ class CurrentChat:
             raise NamedChatError("selected_chat_open_unconfirmed")
 
     def draft(self, text, authorize, *, viewer=None, expected_focus=None):
-        chat_actions.validate_text(text)
+        text=chat_actions.validate_text(text)
         with desktop_transaction(timeout=5):
             focus=self.focus(authorize)
             if expected_focus is not None and focus!=expected_focus:
@@ -204,10 +205,10 @@ class CurrentChat:
             self._drafts[focus]=None
             try:
                 self.hybrid.paste_accessibility(focus,text,authorize=authorize,allow_native_focus=True,
-                                                **({"allow_review":True} if viewer is not None and expected_focus is None else {}))
+                                                **({"allow_review":True} if viewer is not None and expected_focus is None and "\n" not in text else {}))
             except NamedChatError as exc:
                 print("KAKAO_CURRENT_DRAFT input_blocked",flush=True)
-                if exc.code=="hybrid_composer_not_empty":
+                if exc.code in {"hybrid_composer_not_empty","composer_multiline_writer_unavailable"}:
                     if prior is untracked:
                         del self._drafts[focus]
                     else:
@@ -226,7 +227,7 @@ class CurrentChat:
 
     def draft_focused(self,text,authorize,*,viewer,expected_focus):
         """Developer input only: never move focus, resize, select or send."""
-        chat_actions.validate_text(text)
+        text=chat_actions.validate_text(text)
         with desktop_transaction(timeout=5):
             focus=self.focus(authorize)
             if focus!=expected_focus:
@@ -261,14 +262,16 @@ class CurrentChat:
             try:
                 paste_draft(text,window_id=focus.window,expected_title=focus.title,
                             rect=composer_rect(data,row),before_dispatch=reserve)
-            except DraftRejected:
+            except DraftRejected as exc:
                 # Native prekey decline preserves the existing draft proof;
                 # an uncertain sequence leaves the ledger blocked.
                 if prior is untracked:
                     self._drafts.pop(focus,None)
                 else:
                     self._drafts[focus]=prior
-                raise NamedChatError("input_composer_focus_unverified") from None
+                code=("composer_multiline_writer_unavailable" if str(exc)=="composer_multiline_writer_unavailable"
+                      else "input_composer_focus_unverified")
+                raise NamedChatError(code) from None
             try:
                 after,edit,_=h.verify_accessibility(focus,text,authorize=authorize,max_attempts=1)
                 if not h._same_native_composer(data,row,after,edit) or not edit[10]&16384:
@@ -300,9 +303,13 @@ class CurrentChat:
                 last.get("source") not in {"uia","msaa"} or not isinstance(last.get("text"),str)):
             print("KAKAO_CURRENT_SEND parent_duplicate no_outgoing",flush=True)
             raise NamedChatError("send_history_text_unverified")
+        try:
+            previous_text=normalize_line_endings(last["text"])
+        except ValueError:
+            raise NamedChatError("send_history_text_unverified") from None
         if anchor is not None:
-            anchor[:]=[(_digest(last["text"]),last.get("timestamp"))]
-        equal=last["text"]==text
+            anchor[:]=[(_digest(previous_text),last.get("timestamp"))]
+        equal=previous_text==text
         print("KAKAO_CURRENT_SEND parent_duplicate","same_visible" if equal else "different_visible",flush=True)
         return equal
 
@@ -349,7 +356,7 @@ class CurrentChat:
     def recover_pending(self,request_id,name,text,authorize,*,viewer,confirmed_before_dispatch):
         """Fence an old, explicitly reviewed pre-dispatch ID; never send or type."""
         chat_actions.validate_room_name(name)
-        chat_actions.validate_text(text)
+        text=chat_actions.validate_text(text)
         if viewer is None or confirmed_before_dispatch is not True:
             raise NamedChatError("pending_recovery_confirmation_required",422)
         h=self.hybrid
@@ -487,7 +494,7 @@ class CurrentChat:
         if observed=="":
             _reject_send_draft("empty")
         try:
-            chat_actions.validate_text(observed)
+            observed=chat_actions.validate_text(observed)
         except NamedChatError:
             _reject_send_draft("invalid_text")
         if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
@@ -549,7 +556,11 @@ class CurrentChat:
             if item.get("direction")=="outgoing":
                 if item.get("status")!="read" or item.get("source") not in {"uia","msaa"} or not isinstance(item.get("text"),str):
                     return None
-                outgoing.append((_digest(item["text"]),item.get("timestamp")))
+                try:
+                    prior_text=normalize_line_endings(item["text"])
+                except ValueError:
+                    return None
+                outgoing.append((_digest(prior_text),item.get("timestamp")))
         return outgoing
 
     def reconcile_app(self,request_id,authorize,*,viewer):

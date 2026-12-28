@@ -214,7 +214,7 @@ class ChatSteps:
     valid_text = staticmethod(chat_actions.validate_text)
 
     def draft(self,session,ticket,request_id,text,authorize):
-        self.valid_text(text)
+        text=self.valid_text(text)
         with desktop_transaction(timeout=5):
             authorize()
             name,focus,strict=self.slot.read(session,ticket,{"opened"},consume=True).data
@@ -231,7 +231,7 @@ class ChatSteps:
                 raise
 
     def send(self,session,ticket,request_id,text,authorize):
-        self.valid_text(text)
+        text=self.valid_text(text)
         with desktop_transaction(timeout=5):
             authorize()
             name,focus,strict,pending_id,fingerprint=self.slot.read(session,ticket,{"draft"},consume=True).data

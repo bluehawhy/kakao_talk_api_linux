@@ -123,7 +123,9 @@ class ReviewedSelfCaret:
             raise ValueError("invalid diagnostic target")
         self.target=target
         if target=="current":
-            ChatSteps.valid_text(text)
+            text=ChatSteps.valid_text(text)
+            if "\n" in text:
+                _fail("composer_multiline_writer_unavailable")
             if not room or not room.strip() or len(room)>120 or not room.isprintable():
                 _fail("self_review_target")
         elif room is not None or text is not None:

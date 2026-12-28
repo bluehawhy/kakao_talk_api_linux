@@ -21,6 +21,7 @@ from app.ocr import chat_ocr
 from app.uia.accessibility_overlay import _crop
 from app.handler.auto_self_room import _geometry
 from app.handler.closed_room_target import Shell
+from app.handler.chat_text import normalize_line_endings
 from app.desktop.desktop_control import DesktopError, desktop_transaction
 from app.history.message_history import history_region, visual_history_region, MAX_HISTORY_VIEW_WIDTH
 from app.uia.native_history_bottom import probe_history_bottom
@@ -171,7 +172,10 @@ def capture_tail(hybrid,focus,expected_title,expected_text,authorize,*,
             answers,conflicts,_=_native_text(focus.title,(geo[0],geo[1],geo[0]+geo[2],geo[1]+geo[3]),origin,[box],deadline,expected_xid=focus.window)
         if conflicts or 0 not in answers:
             raise SendProofError("send_history_text_unverified")
-        equal=answers[0][1]==expected_text
+        try:
+            equal=normalize_line_endings(answers[0][1])==expected_text
+        except ValueError:
+            raise SendProofError("send_history_text_unverified") from None
         # Keep the proved view unchanged through native reading and final kind check.
         if not _same(b,capture().crop(area)):
             raise SendProofError("send_history_changed")

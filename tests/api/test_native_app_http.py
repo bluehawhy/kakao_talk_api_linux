@@ -264,7 +264,28 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(self.client.post(P+"/action",headers=headers,json=payload).status_code,409)
         self.current.send.assert_called_once()
         self.ledger.block_unattempted.assert_called_with(sent_id)
-        self.assertEqual(self.client.post(P+"/action",headers=headers,json={**payload,"text":"line\nbreak"}).status_code,422)
+        self.assertEqual(self.client.post(P+"/action",headers=headers,json={**payload,"text":"line\rbreak"}).status_code,422)
+
+    def test_multiline_request_canonicalized_before_length_and_send_digest(self):
+        import hashlib
+        headers=self.native()
+        raw="a\r\n"*256 # 768 wire characters, 512 canonical scalars
+        canonical="a\n"*256
+        payload={"action":"draft","room_id":"R"*32,"text":raw}
+        draft=self.client.post(P+"/action",headers=headers,json=payload)
+        self.assertEqual(draft.json()["state"],"draft_verified")
+        self.current.draft.assert_called_once()
+        self.assertEqual(self.current.draft.call_args.args[0],canonical)
+        self.current.send.assert_not_called()
+        send=self.client.post(P+"/action",headers=headers,json={**payload,"action":"send",
+                              "request_id":str(uuid4())})
+        self.assertEqual(send.status_code,200,send.text)
+        self.assertEqual(self.current.send.call_args.kwargs["app_binding"][1],
+                         hashlib.sha256(canonical.encode()).digest())
+        for invalid in (raw+"a","line\rline","a\t","a\u2028","\n\n",123):
+            self.assertEqual(self.client.post(P+"/action",headers=headers,json={**payload,"text":invalid}).status_code,422)
+        self.current.draft.assert_called_once()
+        self.current.send.assert_called_once()
 
     def test_status_login_only_from_native_proof_and_logout_refused(self):
         headers=self.native()

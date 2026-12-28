@@ -1,5 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const page=fs.readFileSync(new URL("../../index.html",require("node:url").pathToFileURL(__filename)),"utf8");
+const messageNormalizer=page.slice(page.indexOf("    // Shared chat message normalization:"),page.indexOf("    // End shared chat message normalization."));
 const source=page.slice(page.indexOf("    // Strict direct sending is intentionally"),page.indexOf("    // Open review is deliberately"));
 class Node {
   constructor(){this.value="";this.handlers={};}
@@ -11,7 +12,7 @@ function setup(responder){
   const node=id=>{if(!nodes.has(id))nodes.set(id,new Node);return nodes.get(id);};
   const room=node("web-chat-send-room"),text=node("web-chat-send-text"),window=new Node;
   room.value="합성방";text.value="검증 문구.";
-  vm.runInNewContext(source,{document:{getElementById:node},window,token:"viewer",
+  vm.runInNewContext(messageNormalizer+source,{document:{getElementById:node},window,token:"viewer",
     sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
     crypto:{randomUUID:()=>"fixture-uuid"},expireSession:()=>{},
     api:async(path,input)=>{const data=JSON.parse(input.body);requests.push([path,data]);return responder(data);}});
@@ -59,4 +60,12 @@ test("diagnostic sends only the room name and reports geometry even when type is
   assert.match(f.node("strict-direct-status").textContent,/방 유형 미확인.*입력칸 확인.*맨 아래 미확인/);
   assert.equal(f.node("strict-direct-draft").disabled,true);
   assert.equal(f.node("strict-direct-send").disabled,true);
+});
+test("strict-direct exact ticket chain keeps normalized multiline literal and rejects invalid controls",async()=>{
+  const f=setup(data=>({state:{check:"preflight_verified",draft:"draft_verified",send:"dispatch_unknown"}[data.stage],ticket:data.stage}));
+  const c=f.node("strict-direct-check"),d=f.node("strict-direct-draft"),s=f.node("strict-direct-send");
+  f.text.value="합성\t문구";await f.text.fire("input");assert.equal(c.disabled,true);
+  f.text.value="  합성😀\r\n\r\n끝\n ";await f.text.fire("input");assert.equal(c.disabled,false);
+  await c.fire("click");await d.fire("click");await s.fire("click");
+  assert.deepEqual(f.requests.map(x=>x[1].text),Array(3).fill("  합성😀\n\n끝\n "));
 });

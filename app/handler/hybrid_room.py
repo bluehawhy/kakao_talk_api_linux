@@ -2741,8 +2741,13 @@ class HybridRoom:
             if not self._same_native_composer(data,row,fresh,edit):
                 _reject("hybrid_composer_unverified")
             self._native_composer_focus(focus,fresh,edit,authorize,native_timeout=3)
-        paste_draft(text,window_id=focus.window,expected_title=focus.title,
-                    rect=composer_rect(data,row),before_dispatch=guard_keys)
+        try:
+            paste_draft(text,window_id=focus.window,expected_title=focus.title,
+                        rect=composer_rect(data,row),before_dispatch=guard_keys)
+        except DraftRejected as exc:
+            if str(exc)=="composer_multiline_writer_unavailable":
+                _reject("composer_multiline_writer_unavailable")
+            raise
         # A completed key sequence isn't proof; the caller verifies the exact
         # native composer value independently, without clipboard or OCR.
 

@@ -92,7 +92,7 @@ class StrictDirectSend:
                     "history_bottom":"verified" if bottom is True else ("not_at_bottom" if bottom is False else "unavailable")}
 
     def run(self,stage,session,name,text,request_id,authorize,*,ticket=None):
-        chat_actions.validate_text(text)
+        text=chat_actions.validate_text(text)
         chat_actions.validate_room_name(name)
         ledger=self.current.service.ledger
         fingerprint=self.current.service._fingerprint("\0strict-direct:"+name,text)

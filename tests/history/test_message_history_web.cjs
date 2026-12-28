@@ -1,5 +1,6 @@
 const test=require("node:test"),assert=require("node:assert/strict"),fs=require("node:fs"),vm=require("node:vm");
 const html=fs.readFileSync(new URL("../../index.html",require("node:url").pathToFileURL(__filename)),"utf8");
+const messageNormalizer=html.slice(html.indexOf("    // Shared chat message normalization:"),html.indexOf("    // End shared chat message normalization."));
 const composed=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m=>m[1]).find(s=>s.includes('const key="kakao-web-send-pending-v1"'));
 const script=composed.slice(composed.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"'));
 class Node {
@@ -23,7 +24,7 @@ function fixture(api){
     api:async(path,options)=>{const body=options?.body?JSON.parse(options.body):null;calls.push({path,body});return api(path,body)},
     expireSession:()=>{world.token="";world.window.fire("kakao-chat-session")}};
   world.window.dispatchEvent=event=>{events.push(event.type);return world.window.fire(event.type,event);};
-  vm.runInNewContext(script,world);
+  vm.runInNewContext(messageNormalizer+script,world);
   return {calls,events,node:n=>get("web-chat-send-"+n),session:t=>{world.token=t;world.window.fire("kakao-chat-session")}};
 }
 test("archive is independent and connection does not auto-read",async()=>{
