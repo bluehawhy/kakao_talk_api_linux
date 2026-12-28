@@ -342,10 +342,42 @@
           <p>서버 관리자만 기존 인증을 거쳐 서버 터미널에서 아래 명령을 실행합니다. 이 웹 화면에서는 관리자 권한을 발급하거나 변경하지 않습니다.</p>
           <strong>운영 서버 (Docker)</strong>
           <div class="app-command-row">
-            <code id="app-register-command-docker">docker exec -it bwp-6c6111a6991775cb-kakao-desktop-function-1 python -m app.handler.app_device_auth</code>
+            <code id="app-register-command-docker">(
+  if ! cid=$(docker ps --no-trunc \
+    --filter 'status=running' \
+    --filter 'label=com.bluewaikiki.project.slug=kakao_talk' \
+    --filter 'label=com.bluewaikiki.function.name=kakao-desktop' \
+    --filter 'label=com.docker.compose.service=function' \
+    --format '{{.ID}}'); then
+    printf '%s\n' 'Docker 컨테이너 조회에 실패했습니다.' >&amp;2
+    exit 1
+  fi
+  case "$cid" in
+    ''|*[!0123456789abcdef]*)
+      printf '%s\n' '실행 중인 카카오톡 Desktop 컨테이너가 정확히 1개인지 확인해 주세요.' >&amp;2
+      exit 1 ;;
+  esac
+  if [ "${#cid}" -ne 64 ]; then
+    printf '%s\n' '카카오톡 Desktop 컨테이너의 전체 ID를 확인할 수 없습니다.' >&amp;2
+    exit 1
+  fi
+  if ! verified=$(docker inspect --type=container \
+    --format '{{.State.Running}}|{{index .Config.Labels "com.bluewaikiki.project.slug"}}|{{index .Config.Labels "com.bluewaikiki.function.name"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$cid"); then
+    printf '%s\n' 'Docker 컨테이너 상세 정보 조회에 실패했습니다.' >&amp;2
+    exit 1
+  fi
+  if [ "$verified" != 'true|kakao_talk|kakao-desktop|function' ]; then
+    printf '%s\n' '카카오톡 Desktop 컨테이너의 라벨과 실행 상태를 확인해 주세요.' >&amp;2
+    exit 1
+  fi
+  if ! docker exec -it "$cid" python -m app.handler.app_device_auth; then
+    printf '%s\n' '기기 관리 메뉴 실행에 실패했습니다.' >&amp;2
+    exit 1
+  fi
+)</code>
             <button id="app-copy-command-docker" type="button">명령 복사</button>
           </div>
-          <p class="subtitle">재배포 후 컨테이너 이름이 달라졌다면 서버 관리 대시보드에서 실제 kakao-desktop 컨테이너 이름을 확인하고 위 명령의 이름을 바꿔 실행하세요.</p>
+          <p class="subtitle">운영 서버의 프로젝트·Function·서비스 라벨로 실행 중인 카카오톡 Desktop 컨테이너를 자동으로 찾습니다. 정확히 한 개이고 라벨·실행 상태를 다시 확인한 경우에만 기기 관리 메뉴를 엽니다. 컨테이너 이름은 바꾸지 않아도 됩니다.</p>
           <strong>일반 Docker Compose 환경 (프로젝트 폴더에서)</strong>
           <div class="app-command-row">
             <code id="app-register-command-compose">docker compose exec kakao-desktop python -m app.handler.app_device_auth</code>
