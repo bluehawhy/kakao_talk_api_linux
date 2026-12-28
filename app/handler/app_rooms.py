@@ -55,12 +55,16 @@ def _safe_list_reason(exc):
 _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_empty_unverified","favorite_search_baseline_unverified",
     "favorite_search_filter_unverified","favorite_search_complete_unverified",
+    "favorite_search_complete_pane_unverified","favorite_search_complete_scroll_unverified",
+    "favorite_search_complete_rows_unverified","favorite_search_complete_count_unverified",
     "favorite_search_results_unverified","favorite_search_results_ambiguous",
     "favorite_search_results_changed","favorite_search_label_unverified",
     "favorite_search_window_unverified","favorite_search_window_changed",
     "favorite_search_edit_unverified","favorite_search_native_unverified",
     "favorite_search_native_unconfirmed","favorite_search_query_changed",
     "favorite_search_query_unverified","favorite_search_clear_unconfirmed",
+    "favorite_search_writer_unverified","favorite_search_focus_unverified",
+    "favorite_search_predispatch_changed","favorite_search_write_uncertain",
 })
 
 def _favorite_native_cause(stage,exc):

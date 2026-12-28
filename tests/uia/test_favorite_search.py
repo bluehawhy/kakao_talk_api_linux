@@ -14,7 +14,7 @@ class FavoriteSearchTests(unittest.TestCase):
         self.native=SimpleNamespace(hwnd=100,pid=200,foreground=True)
         self.edit=[1,80,65,250,25,50004,0,1,0,0,512]
         self.row=[2,80,110,300,65,50007,0,1,0,0,65536]
-        self.frame={'bounds':[0,0,800,600],'rows':[self.edit,self.row],'_native_view':'chats',
+        self.frame={'bounds':[0,0,800,600],'rows':[self.edit,self.row],'_native_view':'chats','name_scope':'signed_in_main',
                     'names':[{'id':2,'status':'read','source':'uia_current_name','name':'Alpha, synthetic preview, 10:20'}]}
         self.active.snapshot_names.return_value=self.frame
         self.active._structural_search_edit.return_value=self.edit
@@ -83,6 +83,7 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIsNone(exc.exception.receipt)
 
     def test_actual_label_and_exact_reverification(self):
+        self.edit[10]=1024
         with patch.object(f,'_filtered_list_observation',return_value=self.entries):
             _,_,entries,label=f._named(self.active,self.receipt)
         self.assertEqual(label,'Alpha, synthetic preview, 10:20')
@@ -123,6 +124,15 @@ class FavoriteSearchTests(unittest.TestCase):
             with self.assertRaisesRegex(f.SearchBlocked,'clear_unconfirmed'): f.clear_search(self.active,None,self.receipt)
         write.assert_called_once()
 
+    def test_native_categorical_receipts_are_allowlisted_and_never_raw(self):
+        self.assertEqual(f._native_reason(b"favorite_search_focus_unverified","fallback"),"favorite_search_focus_unverified")
+        for raw in (b"private message",b"favorite_search_focus_unverified\nextra",b"\xff",None):
+            self.assertEqual(f._native_reason(raw,"fallback"),"fallback")
+        with patch.object(f,'_bind'),patch.object(f,'_command',return_value=b'favorite_search_edit_unverified'):
+            self.edit[10]=1024
+            with self.assertRaisesRegex(f.SearchBlocked,'favorite_search_edit_unverified'):
+                f._own_value(self.active,None,self.receipt)
+
     def test_native_contract_no_retry_and_complete_provider(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
         native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
@@ -134,4 +144,21 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('get_CurrentRowCount',native)
         self.assertIn('get_accChildCount',native)
         self.assertIn('accLocation',native)
-        for prohibited in ('SendInput(', 'SetFocus(', 'Clipboard', 'Invoke('): self.assertNotIn(prohibited,native)
+        for prohibited in ('SetFocus(', 'Clipboard', 'Invoke(', 'VK_RETURN', "search_key('A')"): self.assertNotIn(prohibited,native)
+        self.assertIn('named_panel_search_safe(c,e.get(),r)',native)
+        self.assertIn('edit_document(edit.get())',native)
+        self.assertIn('msaa_read_at(c,rect,false)',native)
+        self.assertIn('matched && !conflict',native)
+        self.assertIn('direct_unicode_keys(query,false,keyboard_guard,true)',native)
+        self.assertIn('win32_owned_search_hit(c,focus,rect)',native)
+        self.assertIn('selection_exact(query)',native)
+        self.assertLess(native.index('selection_exact(query)'),native.index('send_pair(VK_DELETE)'))
+        self.assertLess(native.index('std::getchar()'),native.index('direct_unicode_keys(query,false'))
+        self.assertIn('WM_SETTEXT',native)
+        prefix=native.split('else if(clear && prefix_clear)',1)[1].split('} else {',1)[0]
+        self.assertIn('single_key(VK_END',prefix)
+        self.assertIn('GetTickCount64()+5000',prefix)
+        self.assertIn('single_key(VK_BACK,0)',prefix)
+        self.assertLess(prefix.index('prefix.pop_back()'),prefix.index('single_key(VK_BACK,0)'))
+        self.assertIn('exact_value(prefix.c_str()) || !keyboard_guard()',prefix)
+        self.assertIn('wcslen(query)<=32',native)
