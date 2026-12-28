@@ -210,8 +210,25 @@ def begin_search(active, hybrid, name):
         frame=active.snapshot_names()
         if frame.get('_native_view')!='chats' or active._structural_search_edit(frame,recent=True) is not None:
             raise
+        baseline=(active.shell,active.identity,active.geometry)
         active._request_search_focus()  # exactly one typed guarded reveal
-        data,row=_edit(active)
+        # Read-only delayed provider observation; no further key, click,
+        # activation, resize or search write unless one exact Edit appears.
+        for attempt in range(3):
+            if (active.shell,active.identity,active.geometry)!=baseline:
+                raise SearchBlocked('favorite_search_window_changed')
+            data=active.snapshot_names()
+            if (active.shell,active.identity,active.geometry)!=baseline:
+                raise SearchBlocked('favorite_search_window_changed')
+            if data.get('_native_view')!='chats':
+                raise SearchBlocked('favorite_search_edit_unverified')
+            row=active._structural_search_edit(data,recent=True)
+            if row is not None:
+                break
+            if attempt==2:
+                raise SearchBlocked('favorite_search_edit_unverified')
+            time.sleep(.15)
+
     if row[10]&1536!=512:
         raise SearchBlocked('favorite_search_empty_unverified')
     receipt=SearchReceipt(active.shell,active.identity,_native(active),active.geometry,name,None,query,tuple(row[1:6]))

@@ -456,9 +456,25 @@ class AppRooms:
                     print("KAKAO_APP_ROOMS reveal_search requested",flush=True)
                     active._request_search_focus()
                     stage="revealed_first"
-                    _,snapshot=self._snapshot(active)
-                    if snapshot[:3]!=baseline:
-                        reject("app_room_list_changed")
+                    # One native action may reveal the Edit asynchronously.
+                    # Observe only the same verified root, at most three
+                    # fresh captures. Any state other than still-missing
+                    # (including nonempty/unknown/ambiguous) aborts at once.
+                    for attempt in range(3):
+                        if (active.shell,active.identity,active.geometry)!=baseline:
+                            reject("app_room_list_changed")
+                        try:
+                            _,snapshot=self._snapshot(active)
+                        except NamedChatError as delayed:
+                            if (active.shell,active.identity,active.geometry)!=baseline:
+                                reject("app_room_list_changed")
+                            if delayed.code!="app_search_edit_missing" or attempt==2:
+                                raise
+                            time.sleep(.15)
+                            continue
+                        if snapshot[:3]!=baseline:
+                            reject("app_room_list_changed")
+                        break
                     print("KAKAO_APP_ROOMS reveal_search verified",flush=True)
                 stage="second"
                 _,second=self._snapshot(active)

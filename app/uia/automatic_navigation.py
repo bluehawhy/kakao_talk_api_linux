@@ -497,10 +497,21 @@ class ActiveMain:
                 raise DesktopError("search_focus_unverified")
             self.guard()
         print("KAKAO_SEARCH_FOCUS shortcut_requested",flush=True)
-        receipt=native_control.main_search_shortcut(self.shell.id,expected,approve)
+        try:
+            receipt=native_control.main_search_shortcut(self.shell.id,expected,approve)
+        except DesktopError:
+            # Python rejected the fresh session/window/panel approval. No
+            # native ACK can have been sent through this path.
+            print("KAKAO_SEARCH_FOCUS shortcut_approval_blocked",flush=True)
+            raise
+        print("KAKAO_SEARCH_FOCUS native_receipt",receipt.outcome,
+              "ack",int(receipt.attempted),"reason",receipt.reason or "none",flush=True)
         self.guard()
-        if receipt.outcome!="shortcut_sent":
+        if (not receipt.attempted or (receipt.outcome!="shortcut_sent" and
+                not (expected is None and not recovery and receipt.outcome=="search_button_invoked"))):
             raise DesktopError("search_focus_unverified")
+        # This is only an action receipt. The caller must still observe the
+        # actual revealed Edit independently; never re-issue the gesture.
         time.sleep(.4)
 
     def _read_focused_search(self,observe,*,recover=None):

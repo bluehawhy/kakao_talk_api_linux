@@ -25,7 +25,7 @@
 
 | 고정 native 동작 | 실제 기능과 검증 |
 | --- | --- |
-| `main_search_shortcut` | signed-in Chats 구조에서 검색 Edit 없음(closed) 또는 검증된 고유 non-password Edit의 exact geometry/focus 재확인(refocus). 원래 foreground/root/owner, Windows PID 시작 신원/기하, Win32·UIA focus 및 물리 키/마우스 idle. Python 같은 XID/스냅샷 재검증 ACK 후 Ctrl+F 한 번의 SendInput, 일부 전달 시 키 해제만. 이후 새 UIA 검색 Edit·값·결과를 독립적으로 확인. |
+| `main_search_shortcut` | signed-in Chats 구조에서 검색 Edit 없음(closed) 또는 검증된 고유 non-password Edit의 exact geometry/focus 재확인(refocus). 원래 foreground/root/owner, Windows PID 시작 신원/기하, Win32·UIA focus 및 물리 키/마우스 idle. Python 같은 XID/스냅샷 재검증 ACK 후 Ctrl+F 한 번의 SendInput, 일부 전달 시 키 해제만. 닫힌 검색에서 정확한 Win32 main root가 실제 active/focus이고 caret/capture/menu/이동 없음, 안전한 비편집 UIA 역할 또는 UIA focus 미제공 외에는 모순이 없는 경우만 root 증거로 보완합니다. 이 조건을 만족하지 못하는 일반 같은 루트 비편집 Win32 child 포커스에 UIA focus 미제공이면 실제 고유 검색 버튼 Name/role/활성·owner·hit/InvokePattern이 정확히 확인될 때 **ACK 전에만** 별도 단일 Invoke 방법 선택 가능. ACK 이후 대체 또는 반복 없음. 이후 새 UIA 검색 Edit·값·결과를 독립적으로 확인. |
 | `window_maximize_exact` | 같은 검증된 foreground HWND에 ShowWindowAsync(SW_MAXIMIZE) 한 번. Win32 IsZoomed 및 실제 X11 workarea/EWMH/기하 검증, 불명확하면 성공 단정하지 않음. |
 | `window_restore_exact` | 실제 maximized는 SW_RESTORE, 별도 증명된 covering geometry는 제한적 SetWindowPos 한 번. 같은 identity 및 native 크기/상태, 실제 X11 새 기하 확인. |
 | `window_activate_exact` | 실제 유일한 대상 XID와 정확한 HWND/PID/start/rect, source foreground 일치, 설치 PE 및 실제 visible 증명. ACK 이후 SetForegroundWindow 한 번. 실제 Win32·X11 foreground와 대상 확인. |
@@ -40,6 +40,7 @@
 
 - Native process는 server-owned 정확 target과 state를 다시 확인하고 제한된 `ready`를 반환합니다. Python이 현시점 권한, source/target, X11 신원·UIA/geometry를 다시 증명한 경우에만 ACK 1회. 실제 input/control 직전 helper가 다시 같은 상태·owner/idle을 확인합니다.
 - 고정 receipt는 검색 `shortcut_sent`, 창 `window_action_sent` 또는 `precondition_unverified/predispatch_changed/not_authorized/dispatch_unconfirmed` 등 코드만 제공합니다. Native 반환만으로 실제 foreground, stack, geometry, 검색 Edit의 상태를 확정하지 않습니다.
+- 검색 reveal 로그 KAKAO_SEARCH_FOCUS native_receipt에 고정 outcome, ACK 전송 시도 여부, reason만 기록합니다. shortcut_sent:root_focus_verified는 보완된 root 증명, search_button_invoked는 고유 실제 버튼 Invoke입니다. precondition_unverified, predispatch_changed, dispatch_unconfirmed 및 edit_visibility/uia_focus_conflict/gui_focus/key_transport/invoke_transport 등의 reason은 실패 단계이며, 임의 원문이나 창 제목을 기록하지 않습니다. 검색 Edit가 늦게 표시될 수 있어 일반 최근/즐겨찾기 흐름은 성공 receipt 후 같은 root/Chats에서 최대 3회 조회만 수행하고 반복 제스처는 하지 않습니다.
 - 새 native 모드 거부/timeout/불명확 또는 실제 X11 기하·foreground·stack 불일치 시 기존 X11 click/keyboard/WM 명령을 자동 fallback하여 재실행하지 않습니다. 실제 창 전환/raise·Win32 foreground 제한과 Wine provider 미제공은 안전한 미확인일 수 있습니다. 현재 foreground가 Wine 밖의 Linux 창(예: 네이티브 터미널)이라 Win32 source XID 증명에 실패하면 활성화도 차단될 수 있습니다. 이는 다른 카카오톡 대화창이 foreground인 경우와 다르며 실환경 성공을 보장하지 않습니다.
 - 단순 창 존재/stack 검증 실패는 계정 로그아웃·프로세스 종료 증거가 아닙니다. 상태 조회 자체는 기존처럼 읽기 전용. 최근 목록 메인 활성화는 사용자의 명시 버튼 요청에만 수행하며 등록 기기·앱 세션·진행 전송/초안·설치/개발자·화면 충돌 가드를 유지합니다.
 - 기존 Linux 기능(wmctrl/X11 geometry fitting·Openbox WM repaint·설치/비카카오 창 관리·X11 독립 관측)과 비활성 OCR/레거시 진단 코드는 용도가 다르므로 보존합니다. 정상 일반 카카오톡 검색·텍스트 입력의 오류를 과거 raw key/clipboard 진단으로 우회하지 않습니다. 공개 임의 키 입력/좌표/handle API를 추가하지 않았습니다.

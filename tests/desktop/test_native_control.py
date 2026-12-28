@@ -43,10 +43,35 @@ class NativeControlTests(unittest.TestCase):
             self.assertEqual(control.main_search_shortcut(20,None,self.auth).attempted,False)
             self.child.stdin.write.assert_not_called()
         self.line.side_effect=["ready","timeout"]
-        self.assertEqual(control.main_search_shortcut(20,None,self.auth),control.ControlReceipt("dispatch_unconfirmed",True))
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),control.ControlReceipt("dispatch_unconfirmed",True,"timeout"))
         self.child.stdin.write.assert_called_once_with(b"1")
         self.line.side_effect=["ready","predispatch_changed"]
         self.assertEqual(control.main_search_shortcut(20,None,self.auth),control.ControlReceipt("predispatch_changed",True))
+
+    def test_search_reason_and_button_single_ack_are_bounded(self):
+        self.line.side_effect=["precondition_unverified:uia_focus_conflict"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("precondition_unverified",False,"uia_focus_conflict"))
+        self.child.stdin.write.assert_not_called()
+        self.line.side_effect=["ready","predispatch_changed:focus_changed"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("predispatch_changed",True,"focus_changed"))
+        self.child.stdin.write.assert_called_once_with(b"1")
+        self.child.reset_mock()
+        self.line.side_effect=["ready","shortcut_sent:root_focus_verified"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("shortcut_sent",True,"root_focus_verified"))
+        self.child.stdin.write.assert_called_once_with(b"1")
+        self.child.reset_mock()
+        self.line.side_effect=["ready","search_button_invoked"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("search_button_invoked",True))
+        self.child.stdin.write.assert_called_once_with(b"1")
+        self.child.reset_mock()
+        self.line.side_effect=["precondition_unverified:synthetic private string"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("precondition_unverified",False,"invalid_receipt"))
+        self.child.stdin.write.assert_not_called()
 
     def test_window_command_receipt_exact_and_no_generic_native_key(self):
         self.line.side_effect=["ready","window_action_sent"]

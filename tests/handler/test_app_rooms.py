@@ -152,15 +152,28 @@ class AppRoomsTests(unittest.TestCase):
                              (filtered,"app_clear_chat_search"),
                              (unknown,"app_search_value_unverified")]:
             with self.subTest(reason=reason):
-                service,active=self._reveal_fixture(self._missing_search(),after)
-                result=service.list("owner",Mock(),refresh=True)
+                delayed=reason=="app_search_edit_missing"
+                service,active=self._reveal_fixture(self._missing_search(),*([after]*3 if delayed else [after]))
+                with patch("app.handler.app_rooms.time.sleep"):
+                    result=service.list("owner",Mock(),refresh=True)
                 self.assertEqual(result["list_reason"],reason)
                 self.assertEqual(result["rooms"],[])
                 self.assertFalse(service._session("owner").ready)
-                self.assertEqual(active.snapshot_names.call_count,2)
+                self.assertEqual(active.snapshot_names.call_count,4 if delayed else 2)
                 active._request_search_focus.assert_called_once_with()
                 self.assertEqual([call[0] for call in active.method_calls],
-                                 ["snapshot_names","_request_search_focus","snapshot_names"])
+                                 ["snapshot_names","_request_search_focus"]+["snapshot_names"]*(3 if delayed else 1))
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_delayed_reveal_waits_read_only_and_preserves_two_fresh_list_proofs(self,transaction):
+        missing=self._missing_search()
+        service,active=self._reveal_fixture(missing,missing,missing,frame(),frame())
+        with patch("app.handler.app_rooms.time.sleep") as sleep:
+            result=service.list("owner",Mock(),refresh=True)
+        self.assertEqual(result["list_state"],"read")
+        active._request_search_focus.assert_called_once_with()
+        self.assertEqual(active.snapshot_names.call_count,5)
+        self.assertEqual(sleep.call_count,2)
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_reveal_does_not_run_on_other_initial_failures(self,transaction):

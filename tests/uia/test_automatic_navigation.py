@@ -764,6 +764,34 @@ class AutomaticNavigationTests(unittest.TestCase):
         self.assertEqual(native.call_args.args[:2],(self.shell.id,None))
         resize.assert_not_called()
 
+    def test_closed_named_button_receipt_is_one_action_not_verified_edit(self):
+        frame={"bounds":list(self.geo),"rows":[],"_native_view":"chats"}
+        with patch.object(self.active,"view",return_value="chats"), \
+                patch.object(self.active,"snapshot_names",return_value=frame), \
+                patch("app.uia.automatic_navigation.native_control.main_search_shortcut",
+                      return_value=ControlReceipt("search_button_invoked",True)) as native, \
+                patch("app.uia.automatic_navigation.time.sleep"),patch.object(self.active,"repaint") as repaint:
+            self.active._request_search_focus()
+            with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+                self.active._request_search_focus()
+            native.assert_called_once()
+            self.assertIsNone(native.call_args.args[1])
+            repaint.assert_not_called()
+            self.assertFalse(self.active.query_input_attempted)
+
+    def test_named_button_receipt_cannot_authorize_existing_edit_refocus(self):
+        edit=[16,122,83,164,19,50004,0,1,0,0,48]
+        frame={"bounds":list(self.geo),"rows":[edit],"_native_view":"chats"}
+        with patch.object(self.active,"view",return_value="chats"), \
+                patch.object(self.active,"snapshot_names",return_value=frame), \
+                patch("app.uia.automatic_navigation.native_control.main_search_shortcut",
+                      return_value=ControlReceipt("search_button_invoked",True)) as native, \
+                patch("app.uia.automatic_navigation.time.sleep"):
+            with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+                self.active._request_search_focus()
+            native.assert_called_once()
+            self.assertIsNotNone(native.call_args.args[1])
+
     def test_search_shortcut_uses_aligned_viewport_origin_for_native_rect(self):
         edit=[16,122,83,164,19,50004,0,1,0,0,48]
         frame={"bounds":[8,10,390,630],"rows":[edit],"_native_view":"chats"}
