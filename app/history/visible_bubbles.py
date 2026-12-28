@@ -593,7 +593,15 @@ def read_current_visible_bubbles(snapshot,metadata):
     No descendant text is joined. An independently read link-message body
     can be returned separately from its corroborated card metadata.
     """
+    return _resolve_parent_rows(snapshot,metadata,allow_composites=True)
+
+
+def _resolve_parent_rows(snapshot,metadata,*,allow_composites):
+    """Share verified incoming headers, never display-only bodies, with the send guard."""
     entries=_parent_entries(snapshot,metadata=metadata)
+    if not allow_composites and not any(
+            e[1]=="incoming" and e[4]=="provider_conflict" for e in entries):
+        return entries,0
     bounds=snapshot.get("bounds")
     if not bounds or len(bounds)!=4:
         return entries,0
@@ -708,18 +716,31 @@ def read_current_visible_bubbles(snapshot,metadata):
         return None
 
     # The extended native history probe can conservatively return its 65%
-    # fallback if writable Edit Value properties are absent. In that case
-    # the unique wide footer Edit geometry provides a separate display-only
-    # lower bound. Never expose data in or overlapping the footer itself.
+    # fallback if writable Edit Value properties are absent. Only the display
+    # may extend that bound. Never resolve a row overlapping the footer.
     footer=[r for r in rows if r[5]==50004 and r[0] not in protected and
             r[3]>=width*.80 and r[2]>=height*.65 and r[2]+r[4]>=height*.80]
     boundary=snapshot.get("room_bubble_boundary")
     if len(footer)==1:
         footer_top=footer[0][2]
-        boundary=(footer_top if boundary in (None,height*65//100) else min(boundary,footer_top))
+        if allow_composites and boundary in (None,height*65//100):
+            boundary=footer_top
+        elif type(boundary) is int:
+            boundary=min(boundary,footer_top)
     if type(boundary) is not int or not height*.60<=boundary<=height:
         return entries,0
     table={e[0]:e for e in entries}
+    if not allow_composites and len(table)!=len(entries):
+        return entries,0  # Never collapse duplicate regions for a send decision.
+    if not allow_composites:
+        # A clipped card may expose only its title/domain Edits. Resolving
+        # sender prefixes must not make an older outgoing row stand in for it.
+        last=max((e[0][3] for e in entries if e[1]=="outgoing"),default=None)
+        mapped={e[5] for e in entries if e[5] is not None}
+        if last is not None and any(
+                r[5]==50004 and r[0] in scoped_edits and r[2]>=last and
+                direction_of(r)!="incoming" and rect(r) not in mapped for r in rows):
+            return entries,0
     candidates=[]
     for p in rows:
         i,x,y,w,h,role,*_=p
@@ -744,6 +765,8 @@ def read_current_visible_bubbles(snapshot,metadata):
             continue
         children=[r for r in rows if r[5]==50004 and r[0]!=i and contains(key,rect(r))]
         simple=len(children)==1 and p[4]<=height*.55
+        if not allow_composites and not simple:
+            continue
         if simple and (not old or old[1]!="incoming" or old[4]!="provider_conflict"
                        or old[5]!=rect(children[0])):
             continue
@@ -767,6 +790,23 @@ def read_current_visible_bubbles(snapshot,metadata):
         parent_values=values(scoped_text.get(i,{}))
         has_image=any(r[5]==50006 and contains(key,rect(r)) for r in rows)
         safe_region=regions_unique and not (ids&protected) and not has_image and not provider_conflict(ids)
+        if simple:
+            # Incoming Name is "sender, body, time", while the read-only
+            # Edit exposes just the body. Never split on a guessed comma or
+            # accept a suffix alone. Leave every other strict conflict intact.
+            edit=children[0]
+            text=readonly_value(edit)
+            if groups or not safe_region or text is None:
+                continue
+            sender=incoming_sender(key,edit,stamp)
+            if (not sender or body!=f"{sender}, {text}" or
+                    not parent_values<={label,body,text}):
+                continue
+            table[key]=(key,"incoming",text,source,"read",rect(edit))
+            metadata[key]={"timestamp":stamp}
+            senders_by_bottom[key[3],edit[1],stamp]=sender
+            continue
+        # Only display callers reach the multi-Edit and tall-row projections.
         if safe_region:
             split=split_link_preview(key,body,stamp,children,groups,parent_values,label)
             if split is not None:
@@ -777,25 +817,6 @@ def read_current_visible_bubbles(snapshot,metadata):
                     senders_by_bottom[key[3],body_rect[0],stamp]=sender
                 added+=1
                 continue
-        if simple:
-            # Incoming Name is "sender, body, time", while the read-only
-            # Edit exposes just the body. Never split on a guessed comma or
-            # accept a suffix alone. Leave every other strict conflict intact.
-            edit=children[0]
-            evidence=scoped_edits.get(edit[0],{})
-            if (groups or not safe_region
-                    or evidence.get("proof") not in _READONLY_EDIT_PROOFS
-                    or len(child_values)!=1 or not any(_text_valid(evidence.get(k)) for k in ("value","text"))):
-                continue
-            text=next(iter(child_values))
-            sender=incoming_sender(key,edit,stamp)
-            if (not sender or body!=f"{sender}, {text}" or
-                    not parent_values<={label,body,text}):
-                continue
-            table[key]=(key,"incoming",text,source,"read",rect(edit))
-            metadata[key]={"timestamp":stamp}
-            senders_by_bottom[key[3],edit[1],stamp]=sender
-            continue
         # A provider unread suffix can be kept literally unless an independent
         # badge/time or child observation proves precisely that suffix.
         unread=None
@@ -925,7 +946,7 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
     if read_only_composites:
         entries,composite_count=read_current_visible_bubbles(snapshot,metadata)
     else:
-        entries,composite_count=_parent_entries(snapshot,metadata=metadata),0
+        entries,composite_count=_resolve_parent_rows(snapshot,metadata,allow_composites=False)
     entries=[entry for entry in entries if entry[0] not in media_regions]
     if not media and not composite_count and (not entries or not any(e[4]=="read" for e in entries)):
         return None
@@ -947,6 +968,7 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
     hybrid._guard_room(focus,authorize)
     print("KAKAO_VISIBLE_BUBBLES parent_rows count",len(items),"read",read_count,
           "unresolved_text",len(items)-read_count,"statuses",dict(Counter(i["status"] for i in items)),
+          "unresolved_by_direction",dict(Counter(i["direction"] for i in items if i["status"]!="read")),
           "media",len(media),"ambiguous",conflict,"limited",limited,
           "composite_candidates",composite_count,"frame_stable",snapshot.get("frame_stable"),flush=True)
     known_media_only=bool(media) and not entries
