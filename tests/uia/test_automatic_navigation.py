@@ -368,6 +368,70 @@ class AutomaticNavigationTests(unittest.TestCase):
                 self.active.query(room,name,allow_existing_result=True)
         room._native_direct_search.assert_not_called()
 
+    def test_recent_target_final_native_read_allows_only_unrelated_row_changes(self):
+        from tests.handler.test_app_rooms import frame
+        from app.handler.app_rooms import project
+        from app.handler.hybrid_room import _uia_result_choice
+        from app.handler.named_chat import NamedChatError
+        self.active.identity=(12,34)
+        initial=frame(("Alpha, exact preview, now","Beta, old preview","Gamma, old preview"))
+        entry=project(initial)[0]
+        observed=(initial,self.active._structural_search_edit(initial,recent=True),_filtered_list_observation(initial,"Alpha"))
+        proof=self.active.existing_result("Alpha",observed,recent_target=(entry.geometry,entry.label))["_query_list_proof"]
+        normal=self.active.existing_result("Alpha",observed)["_query_list_proof"]
+        changed=frame(("Alpha, exact preview, now","Other, new preview"))
+        room=Mock()
+        with patch.object(self.active,"snapshot_names",return_value=changed) as read:
+            verified=self.active.verify_query(room,"Alpha",recover=False,list_proof=proof)
+            self.assertEqual(tuple(_uia_result_choice(verified)[1:6]),entry.geometry)
+            self.assertEqual(len(verified["_open_result_names"]),2)
+            self.assertNotIn("names",verified)
+            read.assert_called_once_with("Alpha")
+            with self.assertRaisesRegex(DesktopError,"search_query_changed"):
+                self.active.verify_query(room,"Alpha",recover=False,list_proof=normal)
+        for bad in (
+            frame(("Alpha, different preview, now","Other, new preview")),
+            frame(("Other, new preview","Alpha, exact preview, now")),
+            frame(("Alpha, exact preview, now","Alpha, duplicate")),
+            frame(("Other, new preview",))):
+            with patch.object(self.active,"snapshot_names",return_value=bad):
+                with self.assertRaises(NamedChatError):
+                    self.active.verify_query(room,"Alpha",recover=False,list_proof=proof)
+        filtered=frame(("Alpha, exact preview, now","Other, new preview"));filtered["rows"][0][10]=1024
+        unknown=frame(("Alpha, exact preview, now","Other, new preview"));unknown["names"].pop()
+        for bad in (filtered,unknown):
+            with patch.object(self.active,"snapshot_names",return_value=bad):
+                with self.assertRaises((DesktopError,NamedChatError)):
+                    self.active.verify_query(room,"Alpha",recover=False,list_proof=proof)
+        room._native_direct_search.assert_not_called();room._native_read_search_value.assert_not_called()
+
+    def test_taller_verified_recent_panel_cap_is_not_general_search_cap(self):
+        from tests.handler.test_app_rooms import frame
+        from app.handler.app_rooms import project
+        from app.handler.hybrid_room import _uia_result_choice
+        from app.handler.named_chat import NamedChatError
+        self.active.identity=(12,34)
+        labels=tuple(f"Room-{i}, synthetic preview, now" for i in range(13))
+        data=frame(labels,row_height=36)
+        entry=project(data)[9]
+        edit=self.active._structural_search_edit(data,recent=True)
+        states=_filtered_list_observation(data,entry.name)
+        observed=(data,edit,states)
+        self.assertIsNone(self.active.existing_result(entry.name,observed))
+        selected=self.active.existing_result(entry.name,observed,recent_panel=True,recent_target=(entry.geometry,entry.label))
+        self.assertEqual(tuple(_uia_result_choice(selected)[1:6]),entry.geometry)
+        with patch.object(self.active,"snapshot_names",return_value=data):
+            fresh=self.active.verify_query(Mock(),entry.name,recover=False,list_proof=selected["_query_list_proof"])
+            self.assertEqual(tuple(_uia_result_choice(fresh)[1:6]),entry.geometry)
+        # A hidden duplicate beyond the ten displayed items still vetoes.
+        other=frame(labels[:-1]+(labels[9],),row_height=36)
+        with patch.object(self.active,"snapshot_names",return_value=other):
+            with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):
+                self.active.verify_query(Mock(),entry.name,recover=False,list_proof=selected["_query_list_proof"])
+        regular={**selected,"_query_list_proof":None}
+        with self.assertRaisesRegex(NamedChatError,"room_ambiguous"):
+            _uia_result_choice(regular)
+
     def test_explicit_open_rejects_duplicate_literal_first_fields(self):
         from app.handler.hybrid_room import _uia_result_choice
         name="합성 친구"

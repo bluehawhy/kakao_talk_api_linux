@@ -12,6 +12,7 @@
 #include <QTextCursor>
 #include <QPushButton>
 #include <QSettings>
+#include <QScrollBar>
 #include <QTemporaryDir>
 #include <QtTest/QtTest>
 #include <functional>
@@ -21,7 +22,7 @@ public:
     int calls=0, draftCalls=0, sendCalls=0, readCalls=0, openCalls=0;
     QString chosen, favorite, removed, draftText, sentText;
     bool staleFavorite=false, ambiguousFavorite=false;
-    int rebindCalls=0, migratedFavoriteCount=0;
+    int rebindCalls=0, migratedFavoriteCount=0, recentCount=6;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
     bool loggedIn=false;
     QString processState;
@@ -50,7 +51,7 @@ public:
         }
         else if(path=="/v1/desktop-app/rooms" && method=="GET"){
             QJsonArray rows;
-            for(int i=0;i<6;i++){
+            for(int i=0;i<recentCount;i++){
                 bool unique=i==2&&!ambiguousFavorite;
                 auto row=QJsonObject{{"id",QString::number(i)},{"name",i==2||(ambiguousFavorite&&i==3)?"Unique room":"Duplicate room"},
                                      {"label","Same display"},{"can_open",unique}};
@@ -61,7 +62,7 @@ public:
             }
             QJsonArray favorites;
             if(!favorite.isEmpty()) favorites.append(QJsonObject{{"id","saved-favorite"},{"favorite_id","saved-favorite"},
-                           {"name","Unique room"},{"label","Unique room"},{"can_open",!staleFavorite},{"favorite",true}});
+                           {"name","Unique room"},{"label","Unique room, synthetic hidden preview"},{"can_open",!staleFavorite},{"favorite",true}});
             for(int i=0;i<migratedFavoriteCount;++i)
                 favorites.append(QJsonObject{{"id",QString("legacy-%1").arg(i)},{"name",QString("Saved %1").arg(i)},
                     {"label",QString("Saved %1").arg(i)},{"can_open",false},{"favorite",true}});
@@ -271,6 +272,8 @@ private slots:
         btn("enrollDevice")->click();btn("connectServer")->click();
         btn("refreshRooms")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        QCOMPARE(favorites->item(0)->text(),QStringLiteral("★ Unique room"));
+        QVERIFY(!favorites->item(0)->text().contains(QStringLiteral("재확인 필요")));
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QVERIFY(favorites&&recent);QCOMPARE(favorites->count(),1);
         const auto clickFavorite=[&]{
@@ -311,8 +314,46 @@ private slots:
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QCOMPARE(favorites->count(),21);
-        QCOMPARE(recent->count(),5);
+        QCOMPARE(favorites->item(20)->text(),QStringLiteral("★ Saved 20"));
+        QCOMPARE(recent->count(),6);
         QVERIFY(!favorites->item(20)->data(Qt::UserRole).toJsonObject().value("can_open").toBool());
+        QCOMPARE(api.openCalls,0);
+    }
+    void recentMaximumTenAndIndependentScroll(){
+        FakeApi api;
+        api.loggedIn=true;
+        api.recentCount=12;
+        api.migratedFavoriteCount=21;
+        MainWindow window(&api);window.show();
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/recent-ten");
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        window.findChild<QPushButton*>("enrollDevice")->click();
+        window.findChild<QPushButton*>("connectServer")->click();
+        auto *refresh=window.findChild<QPushButton*>("refreshRooms");
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        auto *status=window.findChild<QLabel*>("connectionStatus");
+        refresh->click();
+        QCoreApplication::processEvents();
+        QCOMPARE(recent->count(),10);
+        QCOMPARE(favorites->count(),21);
+        QVERIFY(status->text().contains(QStringLiteral("10개 확인")));
+        QVERIFY(recent->height()<=230);
+        QVERIFY(recent->verticalScrollBar()->maximum()>0);
+        const auto windowSize=window.size();
+        const auto listHeight=recent->height();
+        recent->scrollToItem(recent->item(9),QAbstractItemView::PositionAtBottom);
+        QVERIFY(recent->verticalScrollBar()->value()>0);
+        QCOMPARE(recent->item(9)->data(Qt::UserRole).toJsonObject().value("id").toString(),QString("9"));
+        QCOMPARE(window.size(),windowSize);
+        QCOMPARE(recent->height(),listHeight);
+        QCOMPARE(api.openCalls,0);
+        api.recentCount=3;
+        refresh->click();
+        QCOMPARE(recent->count(),3);
+        QCOMPARE(favorites->count(),21);
+        QVERIFY(status->text().contains(QStringLiteral("3개 확인")));
+        QCOMPARE(window.size(),windowSize);
         QCOMPARE(api.openCalls,0);
     }
     void syntheticRoomSelectionDraftSendAndLock_data(){
@@ -341,7 +382,7 @@ private slots:
         QVERIFY(api.sessionBodyEmpty);
         btn("refreshRooms")->click();
         auto *rooms=window.findChild<QListWidget*>("recentRooms");
-        QVERIFY(rooms);QCOMPARE(rooms->count(),5);
+        QVERIFY(rooms);QCOMPARE(rooms->count(),6);
         // All rows share the same label. Only the opaque selected row ID may be sent.
         QTest::mouseClick(rooms->viewport(),Qt::LeftButton,Qt::NoModifier,rooms->visualItemRect(rooms->item(2)).center());
         QVERIFY(!btn("openRoom"));

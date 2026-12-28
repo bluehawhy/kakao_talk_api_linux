@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from PIL import ImageChops, ImageDraw
 
@@ -15,6 +15,9 @@ from app.uia.accessibility_overlay import align_snapshot, parse, _crop
 from app.uia.ownership_probe import ClipRecovery
 
 _GOOD = {"uia_value", "msaa_value", "win32_value"}
+# Registered app recent list only: permit a bounded taller viewport while
+# still proving *all* visible rows, including rows after the displayed ten.
+RECENT_CANDIDATE_LIMIT=16
 
 
 def content_view(data, nodes):
@@ -62,6 +65,12 @@ class FilteredListProof:
     # Explicit Open only: actual unavailable/empty scoped Name evidence.
     # Never use this as verified search or send proof.
     unread_candidates: tuple=()
+    # Private explicit recent/favorite open receipt ONLY. Its selected row
+    # geometry + complete raw Name must remain exact through final dispatch.
+    # Unrelated rows may change, but all current candidates must be read and
+    # classified. Never use for a search write or a message/send proof.
+    recent_target: tuple | None = None
+    recent_panel: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,6 +144,26 @@ def _filtered_list_observation(named,name,*,unresolved_composites=None,unread_ca
     print("KAKAO_SEARCH_NAMES rows",len(entries),"exact",counts.count("exact"),
           "different",counts.count("different"),"unknown",counts.count("unknown"),flush=True)
     return entries
+
+
+def _recent_panel_receipt(data,name,receipt=None):
+    # Local import avoids circular module initialization. Use the exact same
+    # registered-app projection: same pane, positively empty search, complete
+    # nonoverlapping row Names. No guessed or provider-unread candidates.
+    from app.handler.app_rooms import project, exact_recent_target, composite_row_receipt
+    entries=project(data)
+    if receipt is not None:
+        geometry,label=receipt
+        entry=exact_recent_target(entries,name,label,geometry)
+        if not composite_row_receipt(entry):
+            raise DesktopError("search_query_changed")
+
+
+def _only_exact_recent(states,geometry):
+    return (states is not None and 0<len(states)<=RECENT_CANDIDATE_LIMIT and
+            states.count((geometry,"exact"))==1 and
+            len({key for key,state in states})==len(states) and
+            all(state=="exact" if key==geometry else state=="different" for key,state in states))
 
 
 def _fresh_filtered_list(before,after,*,same_size=True):
@@ -511,7 +540,7 @@ class ActiveMain:
         row=self._structural_search_edit(data)
         return compare_edit_paint(before,self._edit_paint(data,row))
 
-    def _named_search(self,name,*,title_labels=True,recent=False):
+    def _named_search(self,name,*,title_labels=True,recent=False,recent_target=None,recent_panel=False):
         """Read exact ListItem Names and the Edit geometry in one capture."""
         try:
             data=self.snapshot_names(name) if title_labels else self.snapshot_names()
@@ -530,6 +559,10 @@ class ActiveMain:
         if row is None:
             print("KAKAO_SEARCH_NAMES edit_structure_missing",flush=True)
             return None
+        if recent_panel or recent_target is not None:
+            if not recent or not title_labels:
+                raise DesktopError("search_query_changed")
+            _recent_panel_receipt(data,name,recent_target)
         data=_without_literal_result_flags(data,name,search_text_for_room(name))
         unread=set()
         entries=_filtered_list_observation(data,name,unread_candidates=unread)
@@ -539,17 +572,26 @@ class ActiveMain:
             data["_provider_unread_candidates"]=tuple(sorted(unread))
         return data,row,entries
 
-    def existing_result(self,name,observed=None,*,open_only=False):
+    def existing_result(self,name,observed=None,*,open_only=False,recent_target=None,recent_panel=False):
         """One current exact result, independent of actual filter Value."""
+        recent_panel=recent_panel or recent_target is not None
+        if recent_panel and (observed is None or open_only):
+            raise DesktopError("search_query_changed")
         if observed is None:
             observed=self._named_search(name)
         if observed is None:
             return None
         data,row,entries=observed
+        if recent_panel:
+            _recent_panel_receipt(data,name,recent_target)
+            if row is None or row[10]&1536!=512 or (recent_target is not None and
+                    not _only_exact_recent(entries,recent_target[0])):
+                raise DesktopError("search_query_changed")
         states=tuple(state for _,state in entries or ())
         if states.count("exact")>1:
             raise DesktopError("room_ambiguous")
-        if self.identity is None or not 0<len(states)<=12 or states.count("exact")!=1:
+        limit=RECENT_CANDIDATE_LIMIT if recent_panel else 12
+        if self.identity is None or not 0<len(states)<=limit or states.count("exact")!=1:
             return None
         unknown=tuple(sorted(key for key,state in entries if state=="unknown"))
         unread=()
@@ -564,7 +606,7 @@ class ActiveMain:
                   "provider_unread",len(unknown),flush=True)
         data["_query_list_proof"]=FilteredListProof(
             self.shell,self.identity,self.geometry,name,search_text_for_room(name),
-            tuple(row[1:6]),entries,existing=True,unread_candidates=unread)
+            tuple(row[1:6]),entries,existing=True,unread_candidates=unread,recent_target=recent_target,recent_panel=recent_panel)
         data["_open_result_names"]=dict(entries)
         print("KAKAO_SEARCH_VERIFY existing_result_selected",len(entries),flush=True)
         return data
@@ -602,8 +644,17 @@ class ActiveMain:
             # For a fresh-list or existing-list proof use ONE Name capture.
             # Exact Value-only legacy receipts still have a narrow Edit probe.
             if before is not None or list_proof is not None:
-                compact=list_proof is not None and list_proof.existing and list_proof.edit[1]<58
-                observed=self._named_search(name,recent=True) if compact else self._named_search(name)
+                target=list_proof.recent_target if list_proof is not None else None
+                if list_proof is not None and list_proof.recent_panel:
+                    if (not list_proof.existing or list_proof.unread_candidates or
+                            (target is not None and not _only_exact_recent(list_proof.entries,target[0]))):
+                        raise DesktopError("search_query_changed")
+                    observed=self._named_search(name,recent=True,recent_target=target,recent_panel=True)
+                else:
+                    if target is not None:
+                        raise DesktopError("search_query_changed")
+                    compact=list_proof is not None and list_proof.existing and list_proof.edit[1]<58
+                    observed=self._named_search(name,recent=True) if compact else self._named_search(name)
                 if observed is None:
                     return None
                 data,row,entries=observed
@@ -638,11 +689,20 @@ class ActiveMain:
                     return None
                 raise DesktopError("search_value_mismatch" if result=="mismatch" else "search_text_unverified")
             if list_proof is not None:
-                if (tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries or
-                        (list_proof.unread_candidates and
-                         data.get("_provider_unread_candidates")!=list_proof.unread_candidates)):
-                    raise DesktopError("search_query_changed")
-                proof=list_proof
+                if list_proof.recent_target is not None:
+                    # The full current live row set was independently projected
+                    # above, but only the pinned selected row is compared
+                    # across captures. No movement after pointer selection.
+                    if (tuple(row[1:6])!=list_proof.edit or row[10]&1536!=512 or
+                            not _only_exact_recent(entries,list_proof.recent_target[0])):
+                        raise DesktopError("search_query_changed")
+                    proof=replace(list_proof,entries=entries)
+                else:
+                    if (tuple(row[1:6])!=list_proof.edit or entries!=list_proof.entries or
+                            (list_proof.unread_candidates and
+                             data.get("_provider_unread_candidates")!=list_proof.unread_candidates)):
+                        raise DesktopError("search_query_changed")
+                    proof=list_proof
             elif before is not None and entries is not None:
                 states=tuple(state for _,state in entries)
                 missing[0]=not states or "unknown" in states
