@@ -236,6 +236,9 @@
     #general-app .app-register-guide > summary:focus-visible { outline:3px solid #527ca8;outline-offset:3px; }
     #general-app .app-register-guide-content { padding:0 15px 15px;font-size:13px;line-height:1.6; }
     #general-app .app-register-guide-content p { margin:6px 0 10px; }
+    #general-app #app-register-script-download { display:inline-flex;align-items:center;justify-content:center;min-height:40px;max-width:100%;padding:8px 13px;background:linear-gradient(145deg,#ffffffc9,#e9f3fce3);border:1px solid #c8d9eb;border-radius:11px;color:#244f78;box-shadow:0 3px 10px #365a7920,inset 0 1px 0 #fff;text-decoration:none;font-size:13px;font-weight:700;overflow-wrap:anywhere; }
+    #general-app #app-register-script-download:hover { background:#e7f1fc; }
+    #general-app #app-register-script-download:focus-visible { outline:3px solid #527ca8;outline-offset:3px; }
     #general-app .app-command-row { display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start;margin:8px 0 13px; }
     #general-app .app-command-row code { display:block;min-width:0;padding:11px 13px;border:1px solid #d1deea;border-radius:11px;background:#f3f7fa;color:#274864;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all; }
     #general-app .app-command-row button { min-height:39px;padding:8px 12px;font-size:12px; }
@@ -340,47 +343,22 @@
         <summary>등록 코드 발급 방법</summary>
         <div class="app-register-guide-content">
           <p>서버 관리자만 기존 인증을 거쳐 서버 터미널에서 아래 명령을 실행합니다. 이 웹 화면에서는 관리자 권한을 발급하거나 변경하지 않습니다.</p>
-          <strong>운영 서버 (Docker)</strong>
+          <strong>1. 기기 관리 스크립트 받기</strong>
+          <p><a id="app-register-script-download" href="./kakao-device-manager.sh" download="kakao-device-manager.sh">kakao-device-manager.sh 다운로드</a></p>
+          <p class="subtitle">서버 터미널에서 직접 다운로드하려면 아래 명령을 사용하세요. 다운로드만 수행하며 자동 실행하지 않습니다.</p>
           <div class="app-command-row">
-            <code id="app-register-command-docker">(
-  if ! cid=$(docker ps --no-trunc \
-    --filter 'status=running' \
-    --filter 'label=com.bluewaikiki.project.slug=kakao_talk' \
-    --filter 'label=com.bluewaikiki.function.name=kakao-desktop' \
-    --filter 'label=com.docker.compose.service=function' \
-    --format '{{.ID}}'); then
-    printf '%s\n' 'Docker 컨테이너 조회에 실패했습니다.' >&amp;2
-    exit 1
-  fi
-  case "$cid" in
-    ''|*[!0123456789abcdef]*)
-      printf '%s\n' '실행 중인 카카오톡 Desktop 컨테이너가 정확히 1개인지 확인해 주세요.' >&amp;2
-      exit 1 ;;
-  esac
-  if [ "${#cid}" -ne 64 ]; then
-    printf '%s\n' '카카오톡 Desktop 컨테이너의 전체 ID를 확인할 수 없습니다.' >&amp;2
-    exit 1
-  fi
-  if ! verified=$(docker inspect --type=container \
-    --format '{{.State.Running}}|{{index .Config.Labels "com.bluewaikiki.project.slug"}}|{{index .Config.Labels "com.bluewaikiki.function.name"}}|{{index .Config.Labels "com.docker.compose.service"}}' "$cid"); then
-    printf '%s\n' 'Docker 컨테이너 상세 정보 조회에 실패했습니다.' >&amp;2
-    exit 1
-  fi
-  if [ "$verified" != 'true|kakao_talk|kakao-desktop|function' ]; then
-    printf '%s\n' '카카오톡 Desktop 컨테이너의 라벨과 실행 상태를 확인해 주세요.' >&amp;2
-    exit 1
-  fi
-  if ! docker exec -it "$cid" python -m app.handler.app_device_auth; then
-    printf '%s\n' '기기 관리 메뉴 실행에 실패했습니다.' >&amp;2
-    exit 1
-  fi
-)</code>
+            <code id="app-register-command-download">curl -fSLo kakao-device-manager.sh https://app.bluewaikiki.top/kakao_talk/kakao-device-manager.sh</code>
+            <button id="app-copy-command-download" type="button">명령 복사</button>
+          </div>
+          <strong>2. 운영 서버에서 실행</strong>
+          <div class="app-command-row">
+            <code id="app-register-command-docker">bash kakao-device-manager.sh</code>
             <button id="app-copy-command-docker" type="button">명령 복사</button>
           </div>
-          <p class="subtitle">운영 서버의 프로젝트·Function·서비스 라벨로 실행 중인 카카오톡 Desktop 컨테이너를 자동으로 찾습니다. 정확히 한 개이고 라벨·실행 상태를 다시 확인한 경우에만 기기 관리 메뉴를 엽니다. 컨테이너 이름은 바꾸지 않아도 됩니다.</p>
+          <p class="subtitle">다운로드한 파일을 확인한 뒤 서버 터미널에서 실행하세요. 운영 서버의 정확한 프로젝트·Function·서비스 라벨과 실행 상태가 확인된 컨테이너 한 개에만 기기 관리 메뉴를 엽니다.</p>
           <strong>일반 Docker Compose 환경 (프로젝트 폴더에서)</strong>
           <div class="app-command-row">
-            <code id="app-register-command-compose">docker compose exec kakao-desktop python -m app.handler.app_device_auth</code>
+            <code id="app-register-command-compose">bash kakao-device-manager.sh --compose</code>
             <button id="app-copy-command-compose" type="button">명령 복사</button>
           </div>
           <ol>
@@ -4103,10 +4081,10 @@
   </script>
 
   <script>
-    // Registration guide: copy only the two public command examples, never credentials.
+    // Registration guide: copy only public download/run command examples, never credentials.
     (() => {
       const status=document.getElementById("app-register-copy-status");
-      for(const kind of ["docker","compose"]){
+      for(const kind of ["download","docker","compose"]){
         const code=document.getElementById("app-register-command-"+kind);
         const button=document.getElementById("app-copy-command-"+kind);
         button.addEventListener("click",async()=>{
