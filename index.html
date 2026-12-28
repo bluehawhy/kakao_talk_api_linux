@@ -228,6 +228,23 @@
     #general-app #app-forget { color:#8a4e48; }
     #general-app .app-security-note { display:flex;align-items:flex-start;gap:8px;margin:14px 0 0;padding:13px 15px;border-radius:14px;background:#ebf1f687;font-size:12px;line-height:1.65;color:#52677f; }
     #general-app .app-security-note::before { content:"";width:9px;height:12px;border-radius:3px;background:#91a7ba;flex:0 0 9px;margin-top:4px; }
+    #general-app .app-register-guide { margin-top:14px;border-radius:15px;border:1px solid #cbdbea;background:#f5f9fcb0;color:#334e6a; }
+    #general-app .app-register-guide > summary { display:flex;align-items:center;justify-content:space-between;gap:8px;cursor:pointer;list-style:none;padding:13px 15px;font-size:14px;font-weight:700; }
+    #general-app .app-register-guide > summary::-webkit-details-marker { display:none; }
+    #general-app .app-register-guide > summary::after { content:"+";font-size:19px;color:#547ba1; }
+    #general-app .app-register-guide[open] > summary::after { content:"−"; }
+    #general-app .app-register-guide > summary:focus-visible { outline:3px solid #527ca8;outline-offset:3px; }
+    #general-app .app-register-guide-content { padding:0 15px 15px;font-size:13px;line-height:1.6; }
+    #general-app .app-register-guide-content p { margin:6px 0 10px; }
+    #general-app .app-command-row { display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:start;margin:8px 0 13px; }
+    #general-app .app-command-row code { display:block;min-width:0;padding:11px 13px;border:1px solid #d1deea;border-radius:11px;background:#f3f7fa;color:#274864;font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;user-select:all; }
+    #general-app .app-command-row button { min-height:39px;padding:8px 12px;font-size:12px; }
+    #general-app .app-register-guide-content ol { list-style:none;padding-left:0;margin:8px 0 10px; }
+    #general-app .app-register-guide-content li { margin-bottom:4px; }
+    #general-app .app-copy-status { color:#315875;font-size:12px;margin:8px 0 0;min-height:1.6em; }
+    #general-app .app-register-warning { font-size:12px;color:#795821;background:#fff6da;border:1px solid #f0e0b5;border-radius:10px;padding:9px 11px; }
+    @media(max-width:520px){#general-app .app-command-row{grid-template-columns:1fr}#general-app .app-command-row button{justify-self:start}}
+
     #general-app .app-layout { display:grid;grid-template-columns:minmax(235px,300px) minmax(0,1fr);gap:16px;align-items:start; }
     #general-app .app-sidebar .controls,#general-app .app-conversation > .controls:first-child { justify-content:space-between; }
     #general-app .app-sidebar .controls button,#general-app #app-room-refresh { min-height:36px;font-size:12px;padding:7px 10px; }
@@ -319,6 +336,32 @@
         <button id="app-forget" type="button" hidden>이 브라우저 등록 해제</button>
       </div>
       <p class="app-security-note">서버 터미널에서 관리자가 발급한 일회용 등록 코드를 입력하세요. 기기 등록은 이 브라우저 프로필의 안전한 인증 쿠키로 유지됩니다. 웹은 카카오 계정 비밀번호를 받지 않습니다.</p>
+      <details id="app-registration-guide" class="app-register-guide" open>
+        <summary>등록 코드 발급 방법</summary>
+        <div class="app-register-guide-content">
+          <p>서버 관리자만 기존 인증을 거쳐 서버 터미널에서 아래 명령을 실행합니다. 이 웹 화면에서는 관리자 권한을 발급하거나 변경하지 않습니다.</p>
+          <strong>운영 서버 (Docker)</strong>
+          <div class="app-command-row">
+            <code id="app-register-command-docker">docker exec -it bwp-6c6111a6991775cb-kakao-desktop-function-1 python -m app.handler.app_device_auth</code>
+            <button id="app-copy-command-docker" type="button">명령 복사</button>
+          </div>
+          <p class="subtitle">재배포 후 컨테이너 이름이 달라졌다면 서버 관리 대시보드에서 실제 kakao-desktop 컨테이너 이름을 확인하고 위 명령의 이름을 바꿔 실행하세요.</p>
+          <strong>일반 Docker Compose 환경 (프로젝트 폴더에서)</strong>
+          <div class="app-command-row">
+            <code id="app-register-command-compose">docker compose exec kakao-desktop python -m app.handler.app_device_auth</code>
+            <button id="app-copy-command-compose" type="button">명령 복사</button>
+          </div>
+          <ol>
+            <li><strong>1. 등록코드 발급</strong> — 새 기기 이름을 입력한 후 발급된 코드를 위 입력칸에 붙여넣고 기기 등록 및 연결을 누릅니다.</li>
+            <li><strong>2. 등록 기기 목록</strong> — 사용 중인 활성 기기와 등록·만료 시각을 확인합니다.</li>
+            <li><strong>3. 등록 기기 삭제</strong> — 목록 번호 또는 정확한 ID를 선택하고 <strong>예</strong>를 입력하면 해당 기기의 권한이 해제됩니다.</li>
+            <li><strong>4. 종료</strong> — 기기 관리 메뉴를 닫습니다.</li>
+          </ol>
+          <p class="app-register-warning">코드는 발급 후 5분 이내에 한 번만 사용할 수 있습니다. 발급한 등록코드와 기기 토큰을 다른 사람에게 보내거나 로그·스크린샷 등으로 공유하지 마세요.</p>
+          <p id="app-register-copy-status" class="app-copy-status" role="status" aria-live="polite"></p>
+        </div>
+      </details>
+
     <details id="app-windows-build-panel" class="app-build-panel" aria-label="Windows 앱 받기·빌드">
       <summary class="app-build-summary"><strong>Windows 앱 받기·빌드</strong><span class="app-build-badge">Windows x64</span></summary>
       <div class="app-build-content">
@@ -4026,10 +4069,44 @@
       };
     }
   </script>
+
+  <script>
+    // Registration guide: copy only the two public command examples, never credentials.
+    (() => {
+      const status=document.getElementById("app-register-copy-status");
+      for(const kind of ["docker","compose"]){
+        const code=document.getElementById("app-register-command-"+kind);
+        const button=document.getElementById("app-copy-command-"+kind);
+        button.addEventListener("click",async()=>{
+          const text=code.textContent.trim();
+          let copied=false;
+          try{
+            if(window.isSecureContext&&navigator.clipboard?.writeText){
+              await navigator.clipboard.writeText(text);copied=true;
+            }
+          }catch(_){/* older browser, or clipboard access denied */}
+          if(!copied){
+            let temporary;
+            try{
+              temporary=document.createElement("textarea");
+              temporary.value=text;temporary.setAttribute("readonly","");
+              temporary.style.cssText="position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none";
+              document.body.append(temporary);
+              temporary.focus();temporary.select();temporary.setSelectionRange(0,text.length);
+              copied=document.execCommand("copy")===true;
+            }catch(_){copied=false;}
+            finally{temporary?.remove();button.focus({preventScroll:true});}
+          }
+          status.textContent=copied?"명령을 복사했습니다. 서버 터미널에 붙여넣으세요.":"자동 복사할 수 없습니다. 위 명령을 직접 선택해 복사하세요.";
+        });
+      }
+    })();
+    // End registration guide.
+  </script>
   <script>
     // General app controller; device grant and scoped session are separate.
     (() => {
-      const get=id=>document.getElementById("app-"+id),app=document.getElementById("general-app"),dev=document.getElementById("developer-app"),developerDisclosure=document.getElementById("app-developer-disclosure"),developerSummary=document.getElementById("app-developer-summary"),screenDisclosure=document.getElementById("app-screen-disclosure"),screenSummary=document.getElementById("app-screen-summary");
+      const get=id=>document.getElementById("app-"+id),registrationGuide=get("registration-guide"),app=document.getElementById("general-app"),dev=document.getElementById("developer-app"),developerDisclosure=document.getElementById("app-developer-disclosure"),developerSummary=document.getElementById("app-developer-summary"),screenDisclosure=document.getElementById("app-screen-disclosure"),screenSummary=document.getElementById("app-screen-summary");
       const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","status-refresh","chat-layout","rooms-refresh","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
       const prefix="/v1/desktop-app",pendingKey="kakaoGeneralPending-v1";
       let windowsBuildPanel=null;
@@ -4047,7 +4124,7 @@
       function validText(text){return typeof text==="string"&&text.trim().length>0&&[...text].length<=512&&!/[\x00-\x1f\x7f]/.test(text);}
       function sync(){
         const connected=!!session&&sessionExpiry>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
-        ui.enroll.hidden=ui["register-code"].hidden=registered;
+        ui.enroll.hidden=ui["register-code"].hidden=registrationGuide.hidden=registered;
         ui.enroll.disabled=busy||registered||!ui["register-code"].value.trim();
         ui.connect.hidden=!registered||connected;ui.connect.disabled=busy||!registered;
         ui.disconnect.hidden=!connected;ui.disconnect.disabled=busy;ui.forget.hidden=!registered;ui.forget.disabled=busy||!!pending||pendingBroken||!!staged||uncertain;

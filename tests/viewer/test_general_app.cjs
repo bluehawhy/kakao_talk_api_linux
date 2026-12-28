@@ -33,13 +33,13 @@ function fixture(registered=false,reply={}){
 const flush=()=>new Promise(r=>setImmediate(r));
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
   assert.match(html,/<main id="general-app">/);assert.match(html,/<main id="developer-app"[^>]*hidden>/);
-  const f=fixture();await flush();assert.deepEqual(f.calls.map(x=>x.path),["/device/check"]);
+  const f=fixture();await flush();assert.deepEqual(f.calls.map(x=>x.path),["/device/check"]);assert.equal(f.el("registration-guide").hidden,false);
   f.el("register-code").value="synthetic-code";await f.el("enroll").fire("click");
   assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/status","/rooms"]);
   for(const c of f.calls){assert.equal(c.opts.credentials,"include");assert.equal(c.opts.redirect,"error");assert.equal(c.opts.headers["X-Kakao-App-Browser"],"1");assert.equal(c.opts.headers["X-Kakao-Device-Authorization"],undefined);}
   assert.equal(f.calls[3].opts.headers.Authorization,"Bearer "+session);
   assert.deepEqual(f.calls[2].body,{});assert.match(f.el("install-status").textContent,/로그인 확인/);
-  assert.equal(f.el("register-code").value,"");assert.deepEqual(f.stored,{});
+  assert.equal(f.el("register-code").value,"");assert.equal(f.el("registration-guide").hidden,true);assert.deepEqual(f.stored,{});
 });
 test("room selection, exact staging then one send, receipt query only, no guessed date",async()=>{
   const f=fixture(true);await flush();await f.el("connect").fire("click");
