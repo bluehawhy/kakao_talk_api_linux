@@ -34,6 +34,7 @@ _SAFE_LIST_REASONS=frozenset({
     "self_chat_window_unverified","navigation_uia_unavailable","navigation_window_changed",
     "navigation_native_frame_invalid","navigation_native_probe_failed",
     "navigation_target_unverified","navigation_target_ambiguous","navigation_pointer_unverified",
+    "search_focus_unverified",
     "tab_native_context_unverified","tab_native_state_conflict","tab_native_state_changed",
     "tab_native_transition_unconfirmed","chat_view_unverified","search_client_changed",
     "render_resize_unconfirmed","render_restore_unconfirmed",
@@ -162,7 +163,25 @@ class AppRooms:
             try:
                 active=self._main(authorize,activate=True)
                 stage="first"
-                _,snapshot=self._snapshot(active)
+                try:
+                    _,snapshot=self._snapshot(active)
+                except NamedChatError as exc:
+                    if exc.code!="app_search_edit_missing":
+                        raise
+                    # The initial exact-root Name capture positively proved
+                    # the Chats panel, but there was no structural search Edit.
+                    # A normal Kakao list may have its search field collapsed.
+                    # Reveal it once using the existing guarded public shortcut.
+                    # Never type, clear, resize, click a row, or retry the shortcut.
+                    stage="reveal_search"
+                    baseline=(active.shell,active.identity,active.geometry)
+                    print("KAKAO_APP_ROOMS reveal_search requested",flush=True)
+                    active._request_search_focus()
+                    stage="revealed_first"
+                    _,snapshot=self._snapshot(active)
+                    if snapshot[:3]!=baseline:
+                        reject("app_room_list_changed")
+                    print("KAKAO_APP_ROOMS reveal_search verified",flush=True)
                 stage="second"
                 _,second=self._snapshot(active)
                 stage="compare"

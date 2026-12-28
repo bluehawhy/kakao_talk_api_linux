@@ -3,6 +3,8 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 from app.handler.app_rooms import AppRooms, project
 from app.handler.named_chat import NamedChatError
+from app.desktop.desktop_control import DesktopError
+from app.uia.automatic_navigation import ActiveMain
 
 
 def frame(labels=("Alpha, text, yesterday","Beta, sample, now")):
@@ -67,6 +69,125 @@ class AppRoomsTests(unittest.TestCase):
         observed=frame()
         observed["rows"][2][2]=115
         checked(observed,"app_recent_geometry_unverified")
+
+    def _reveal_fixture(self, *observations):
+        service=AppRooms(Mock(),registry=Registry())
+        active=Mock()
+        active.shell="shell"
+        active.identity=("hwnd","pid")
+        active.geometry=(0,0,400,640)
+        active.snapshot_names.side_effect=observations
+        service._main=Mock(return_value=active)
+        return service,active
+
+    @staticmethod
+    def _missing_search():
+        data=frame()
+        data["rows"].pop(0)
+        return data
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_reveal_missing_search_once_and_require_two_fresh_empty_snapshots(self,transaction):
+        data=frame(tuple(f"Title-{i}, preview" for i in range(6)))
+        service,active=self._reveal_fixture(self._missing_search(),data,data)
+        result=service.list("owner",Mock())
+        self.assertEqual(result["list_state"],"read")
+        self.assertEqual([row["name"] for row in result["rooms"]],[f"Title-{i}" for i in range(5)])
+        active._request_search_focus.assert_called_once_with()
+        self.assertEqual(active.snapshot_names.call_count,3)
+        self.assertEqual([call[0] for call in active.method_calls],
+                         ["snapshot_names","_request_search_focus","snapshot_names","snapshot_names"])
+        service.current.hybrid.select_open.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_reveal_never_retries_or_clears_unproved_new_edit(self,transaction):
+        filtered=frame()
+        filtered["rows"][0][10]=1024
+        unknown=frame()
+        unknown["rows"][0][10]=0
+        for after,reason in [(self._missing_search(),"app_search_edit_missing"),
+                             (filtered,"app_clear_chat_search"),
+                             (unknown,"app_search_value_unverified")]:
+            with self.subTest(reason=reason):
+                service,active=self._reveal_fixture(self._missing_search(),after)
+                result=service.list("owner",Mock())
+                self.assertEqual(result["list_reason"],reason)
+                self.assertEqual(result["rooms"],[])
+                self.assertFalse(service._session("owner").ready)
+                self.assertEqual(active.snapshot_names.call_count,2)
+                active._request_search_focus.assert_called_once_with()
+                self.assertEqual([call[0] for call in active.method_calls],
+                                 ["snapshot_names","_request_search_focus","snapshot_names"])
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_reveal_does_not_run_on_other_initial_failures(self,transaction):
+        wrong=frame()
+        wrong["_native_view"]="friends"
+        unknown=frame()
+        unknown["rows"][0][10]=0
+        ambiguous=frame()
+        ambiguous["rows"].append([100,70,70,300,25,50004,0,1,0,0,0])
+        filtered=frame()
+        filtered["rows"][0][10]=1024
+        for observed,reason in [(wrong,"app_chat_list_required"),
+                                (unknown,"app_search_value_unverified"),
+                                (ambiguous,"app_search_edit_ambiguous"),
+                                (filtered,"app_clear_chat_search"),
+                                (DesktopError("navigation_window_changed"),"navigation_window_changed")]:
+            with self.subTest(reason=reason):
+                service,active=self._reveal_fixture(observed)
+                result=service.list("owner",Mock())
+                self.assertEqual(result["list_reason"],reason)
+                self.assertEqual(result["rooms"],[])
+                active._request_search_focus.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_reveal_identity_change_or_second_snapshot_mismatch_blocks(self,transaction):
+        service,active=self._reveal_fixture(self._missing_search(),frame())
+        active._request_search_focus.side_effect=lambda: setattr(active,"identity",("other","pid"))
+        result=service.list("owner",Mock())
+        self.assertEqual(result["list_reason"],"app_room_list_changed")
+        self.assertEqual(result["rooms"],[])
+        service,active=self._reveal_fixture(self._missing_search(),frame(),frame(("Other, preview",)))
+        result=service.list("owner",Mock())
+        self.assertEqual(result["list_reason"],"app_room_list_changed")
+        self.assertEqual(result["rooms"],[])
+        active._request_search_focus.assert_called_once_with()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    @patch("app.uia.automatic_navigation.NativeSearch")
+    @patch("app.uia.automatic_navigation.time.sleep")
+    def test_reveal_existing_shortcut_rechecks_exact_panel_and_focus(self,sleep,native,transaction):
+        for changed,reason in [("view","search_focus_unverified"),("focus","navigation_window_changed")]:
+            with self.subTest(changed=changed):
+                service,active=self._reveal_fixture(self._missing_search())
+                active.query_input_attempted=False
+                active.search_shortcut_used=False
+                active.view.return_value="friends" if changed=="view" else "chats"
+                if changed=="focus":
+                    active.guard.side_effect=DesktopError("navigation_window_changed")
+                active._request_search_focus.side_effect=lambda: ActiveMain._request_search_focus(active)
+                result=service.list("owner",Mock())
+                self.assertEqual(result["list_reason"],reason)
+                self.assertEqual(result["rooms"],[])
+                native.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    @patch("app.uia.automatic_navigation.NativeSearch")
+    @patch("app.uia.automatic_navigation.time.sleep")
+    def test_reveal_uses_existing_one_shot_public_shortcut_only(self,sleep,native,transaction):
+        service,active=self._reveal_fixture(self._missing_search(),frame(),frame())
+        active.query_input_attempted=False
+        active.search_shortcut_used=False
+        active.view.return_value="chats"
+        active._request_search_focus.side_effect=lambda: ActiveMain._request_search_focus(active)
+        result=service.list("owner",Mock())
+        self.assertEqual(result["list_state"],"read")
+        native.return_value.shortcut.assert_called_once_with("shell")
+        self.assertTrue(active.search_shortcut_used)
+        with self.assertRaisesRegex(DesktopError,"search_focus_unverified"):
+            ActiveMain._request_search_focus(active)
+        native.return_value.shortcut.assert_called_once_with("shell")
 
     @patch("app.handler.app_rooms.desktop_transaction")
     def test_recent_limit_session_favorites_and_stale(self,transaction):
