@@ -399,13 +399,18 @@ class ActiveMain:
         return data,self._structural_search_edit(data)
 
     @staticmethod
-    def _structural_search_edit(data):
+    def _structural_search_edit(data,*,recent=False):
         from app.uia import accessibility_navigation as nav
         # Structural candidates can be read without a point hit. Native
         # keyboard dispatch independently proves caret, ownership and focus.
         width,_,rail,_,search_top=nav._layout(data)
+        # Only a signed-in Chats panel may use the compact header. The
+        # native reader checks its public label and brackets the row reads
+        # with two independent Edit samples. Never target it for input.
+        compact=recent and data.get("name_scope")=="signed_in_main" and data.get("_native_view")=="chats"
+        minimum=25 if compact else 58
         structural=[r for r in data["rows"] if r[5]==50004 and r[7] and
-                    rail<=r[1] and 58<=r[2]<=search_top and
+                    rail<=r[1] and minimum<=r[2]<=search_top and
                     12<=r[4]<=48 and r[3]>=min(width/8,120)]
         if len(structural)>1:
             raise DesktopError("search_field_ambiguous")
@@ -506,7 +511,7 @@ class ActiveMain:
         row=self._structural_search_edit(data)
         return compare_edit_paint(before,self._edit_paint(data,row))
 
-    def _named_search(self,name,*,title_labels=True):
+    def _named_search(self,name,*,title_labels=True,recent=False):
         """Read exact ListItem Names and the Edit geometry in one capture."""
         try:
             data=self.snapshot_names(name) if title_labels else self.snapshot_names()
@@ -519,7 +524,9 @@ class ActiveMain:
             return None
         if data["_native_view"]!="chats":
             raise DesktopError("chat_view_unverified")
-        row=self._structural_search_edit(data)
+        row=self._structural_search_edit(data,recent=recent)
+        if recent and (row is None or row[10]&1536!=512):
+            raise DesktopError("search_query_changed")
         if row is None:
             print("KAKAO_SEARCH_NAMES edit_structure_missing",flush=True)
             return None
@@ -595,7 +602,8 @@ class ActiveMain:
             # For a fresh-list or existing-list proof use ONE Name capture.
             # Exact Value-only legacy receipts still have a narrow Edit probe.
             if before is not None or list_proof is not None:
-                observed=self._named_search(name)
+                compact=list_proof is not None and list_proof.existing and list_proof.edit[1]<58
+                observed=self._named_search(name,recent=True) if compact else self._named_search(name)
                 if observed is None:
                     return None
                 data,row,entries=observed

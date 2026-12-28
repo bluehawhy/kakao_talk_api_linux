@@ -507,7 +507,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
             rail=min(width/7,68)
             search_top=max(108,min(156,height*.18))
             structural=[r for r in rows if r[5]==50004 and r[7] and
-                        r[1]>=rail and 58<=r[2]<=search_top and 12<=r[4]<=48 and
+                        r[1]>=rail and 25<=r[2]<=search_top and 12<=r[4]<=48 and
                         r[3]>=min(width/8,120)]
             panel=data.get("panel",{})
             nodes=panel.get("nodes",[])

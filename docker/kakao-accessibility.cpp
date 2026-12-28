@@ -3033,7 +3033,9 @@ static bool named_panel_search_geometry(const Client &c,const RECT &r) {
     const LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
     const double rail=std::min(width/7.0,68.0);
     const double search_top=std::max(108.0,std::min(156.0,height*.18));
-    return x>=rail && y>=58 && y<=search_top && h>=12 && h<=48 &&
+    // A compact Chats header embeds the search Edit in the toolbar.
+    // This geometry is for read-only panel state, never keyboard dispatch.
+    return x>=rail && y>=25 && y<=search_top && h>=12 && h<=48 &&
            w>=std::min(width/8.0,120.0) && x+w<=width && y+h<=height;
 }
 
@@ -3044,6 +3046,11 @@ static bool named_panel_search_safe(const Client &c,IUIAutomationElement *e,cons
        FAILED(e->get_CurrentBoundingRectangle(&current)) || !EqualRect(&current,&r) ||
        explicit_bool(e,UIA_IsPasswordPropertyId)!=0 ||
        explicit_bool(e,UIA_ValueIsReadOnlyPropertyId)==1 || positive_secure_edit(c,e,r)) return false;
+    if(r.top-c.bounds.top<58) {
+        auto label=accessible_name(e);
+        if(!same(label.get(),L"채팅방, 참여자 검색") &&
+           !same(label.get(),L"채팅방 및 참여자 검색")) return false;
+    }
     BOOL password=FALSE,off=FALSE,enabled=FALSE;
     const int explicit_enabled=explicit_bool(e,UIA_IsEnabledPropertyId);
     const HRESULT enabled_status=e->get_CurrentIsEnabled(&enabled);

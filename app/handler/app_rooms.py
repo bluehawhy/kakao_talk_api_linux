@@ -11,7 +11,7 @@ from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation
-from app.uia.search_row_names import _bounded_name, _title_text, _NAME_SOURCES
+from app.uia.search_row_names import list_room_title, _NAME_SOURCES
 
 
 def reject(code):
@@ -55,7 +55,7 @@ def project(frame):
     if frame.get("_native_view") != "chats":
         fail("app_chat_list_required")
     try:
-        edit = ActiveMain._structural_search_edit(frame)
+        edit = ActiveMain._structural_search_edit(frame,recent=True)
     except DesktopError as exc:
         if str(exc)=="search_field_ambiguous":
             fail("app_search_edit_ambiguous")
@@ -82,11 +82,10 @@ def project(frame):
         previous_bottom = row[2]+row[4]
         evidence=names.get(row[0], {})
         label=evidence.get("name")
-        if (evidence.get("status")!="read" or evidence.get("source") not in _NAME_SOURCES
-                or not _bounded_name(label)):
+        if evidence.get("status")!="read" or evidence.get("source") not in _NAME_SOURCES:
             fail("app_recent_name_unverified")
-        name=label.partition(", ")[0]
-        if not _title_text(name) or name.strip()!=name or len(name)>120:
+        name=list_room_title(label,self_badge=bool(row[10]&4096))
+        if not name or len(name)>120:
             fail("app_recent_name_unverified")
         entries.append(Entry(tuple(row[1:6]), name, label))
     print("KAKAO_APP_ROOMS projection verified candidate_rows",row_count,flush=True)
@@ -287,9 +286,13 @@ class AppRooms:
             if action=="favorite":
                 if favorite_id is not None:
                     reject("invalid_app_room_request")
+                if sum(e.name==entry.name for e in snapshot[-1])!=1:
+                    reject("room_ambiguous")
                 bound=next((fid for fid,value in session.favorites.items()
                             if value==ticket and fid in durable),None)
                 if bound is None:
+                    if any(r["name"]==entry.name for r in durable.values()):
+                        reject("app_favorite_rebind_unverified")
                     authorize()
                     record=self.registry.add_favorite(principal,entry.name,session.kinds.get(ticket,"unknown"))
                     bound=record["id"]
@@ -336,7 +339,7 @@ class AppRooms:
             if states is None or states.count((entry.geometry,"exact"))!=1 or any(
                     state!="different" for geo,state in states if geo!=entry.geometry):
                 reject("room_ambiguous")
-            selected=active.existing_result(entry.name,(named,ActiveMain._structural_search_edit(named),states))
+            selected=active.existing_result(entry.name,(named,ActiveMain._structural_search_edit(named,recent=True),states))
             if selected is None:
                 reject("app_recent_unverified")
             selected["_uia_exact_result"]=entry.geometry

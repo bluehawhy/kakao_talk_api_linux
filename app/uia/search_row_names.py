@@ -1,12 +1,13 @@
 """Classify scoped list Names for room opening, without exporting row text.
 
 A Wine UIA row may expose "title, preview, time" instead of a standalone
-title. Compare the literal first title field without parsing the rest.
+title. Read the title field, accounting for reserved Kakao row prefixes.
 It is selection evidence, never permission to click.
 """
 from __future__ import annotations
 
 import os
+import re
 
 
 _DELIMITER = ", "
@@ -54,11 +55,29 @@ def _bounded_name(text):
         return False
 
 
+def list_room_title(text, *, self_badge=False):
+    """Return the literal display name, never a type, preview or member count."""
+    if not _bounded_name(text):
+        return None
+    title,separator,rest=text.partition(_DELIMITER)
+    if separator and title=="오픈채팅":
+        title,sep,tail=rest.partition(_DELIMITER)
+        count=tail.partition(_DELIMITER)[0]
+        if not sep or "," in title or not re.fullmatch(r"[1-9][0-9]{0,5}명",count):
+            return None
+    elif separator and title==_SELF_LABEL:
+        title=rest.partition(_DELIMITER)[0]
+        owner=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")
+        if "," in title or (title!=owner if owner else not self_badge):
+            return None
+    return title if _title_text(title) and title.strip()==title else None
+
+
 def classify_name(text, expected, *, self_badge=False):
     """Compare only the literal title field of a verified list row.
 
     A comma-space separates the displayed title from the rest of the Name.
-    Preview, time, badges and other trailing fields are not interpreted. A
+    Preview and time are never used to infer the title. A
     duplicate first field in separate rows remains ambiguous at selection.
     An exact independently read title node may resolve an unknown boundary.
     """
@@ -67,22 +86,16 @@ def classify_name(text, expected, *, self_badge=False):
     allowed={expected,"나 "+expected} if self_badge else {expected}
     if text in allowed and _title_text(text):
         return "exact"  # Also permits an exact standalone comma title.
-    title,separator,rest=text.partition(_DELIMITER)
-    if not _title_text(title) or title.strip()!=title:
+    title=list_room_title(text,self_badge=self_badge)
+    separator=_DELIMITER in text
+    if title is None:
         return "unknown"
     if not separator:
         # Standalone Names are comparable, not partial searches.
         if "," in expected or "," in title or any(c in title for c in (":","|","·")):
             return "unknown"
-    elif title==_SELF_LABEL:
-        # The only reserved extra title field: known owner's self-chat.
-        self_name=os.environ.get("KAKAO_WEB_AUTO_SELF_CHAT_NAME")
-        owner=rest.partition(_DELIMITER)[0]
-        if not _title_text(owner) or owner.strip()!=owner or "," in owner:
-            return "unknown"
-        if self_name:
-            return ("exact" if owner==expected else "different") if owner==self_name else "unknown"
-        return "exact" if self_badge and owner==expected else "unknown"
+    elif text.startswith(_SELF_LABEL+_DELIMITER):
+        return "exact" if title==expected else "different"
     elif "," in expected:
         return "unknown"  # Never guess a comma-containing requested title boundary.
     if title in allowed:

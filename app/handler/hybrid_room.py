@@ -137,9 +137,25 @@ def candidate_result_rows(data):
     # Search results must be below the currently observed search field.
     # A fixed list row height is inappropriate on scaled displays.
     result_top=max(100,edits[0][2]+edits[0][4]) if len(edits)==1 else 110
-    return [r for r in data["rows"] if r[5] in {50007,50029}
-            and r[1]>=rail and r[2]>=result_top and r[3]>=width/3
-            and r[4]<=max(110,min(160,height*.18))]
+    rows=[r for r in data["rows"] if r[5] in {50007,50029}
+          and r[1]>=rail and r[2]>=result_top and r[3]>=width/3
+          and r[4]<=max(110,min(160,height*.18))]
+    # The main list can expose a sliver of the next item below its viewport.
+    # Name scope excludes it. Use identical geometry during click revalidation
+    # (when private Names have already been removed). Never skip an unread
+    # full row, an overlapping row, or a row in an ambiguous container.
+    if (data.get("name_scope")=="signed_in_main" and data.get("_native_view")=="chats"
+            and any(r[5]==50004 and r[10]&1536==512 for r in data["rows"])):
+        panes=[r for r in data["rows"] if r[5] in {50008,50028} and r[1]>=rail
+               and r[2]>=75 and r[3]>=width/3]
+        if len(panes)==1 and len(rows)>1:
+            x,y,w,h=panes[0][1:5]
+            tail=max(rows,key=lambda r:r[2])
+            if (x<=tail[1] and tail[1]+tail[3]<=x+w and y<=tail[2]<y+h
+                    and 2*(y+h-tail[2])<tail[4]
+                    and all(r is tail or r[2]+r[4]<=tail[2] for r in rows)):
+                rows.remove(tail)
+    return rows
 
 
 _RESULT_TITLE_OWNED=524288

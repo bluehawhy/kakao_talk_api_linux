@@ -199,7 +199,8 @@ class DeviceRegistry:
     def add_favorite(self, principal, name, kind="unknown"):
         """Caller must supply a verified display name ONLY, not the UIA row Name."""
         if (not isinstance(name, str) or not 1 <= len(name) <= 120 or name.strip() != name
-                or not name.isprintable() or not isinstance(kind, str) or kind not in _FAVORITE_KINDS):
+                or any(not ch.isprintable() and ch!="\u200d" for ch in name)
+                or not isinstance(kind, str) or kind not in _FAVORITE_KINDS):
             raise _failure(400, "app_favorite_invalid")
         now = int(time.time())
         with self._database() as conn:
