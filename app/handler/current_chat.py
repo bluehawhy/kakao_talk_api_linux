@@ -32,6 +32,21 @@ def _viewer_digest(viewer):
     return None if viewer is None else _digest(viewer)
 
 
+# Only fixed stage labels are emitted; never log text, hashes, room names,
+# native exception strings or authorization tokens.
+_DRAFT_SEND_REASONS=frozenset({
+    "attempt_unresolved","expired","viewer_changed","empty","snapshot","value_unavailable",
+    "edit_missing","edit_ambiguous","focus","read","invalid_text","mismatch","exact","target_changed",
+})
+
+
+def _reject_send_draft(reason):
+    if reason not in _DRAFT_SEND_REASONS:
+        raise ValueError("invalid draft rejection")
+    print("KAKAO_CURRENT_SEND draft_blocked",reason,flush=True)
+    raise NamedChatError("current_draft_unverified_"+reason) from None
+
+
 _KIND_RECEIPTS = {
     b"one_to_one uia_type": ("one_to_one","uia_type"),
     b"group uia_type": ("group","uia_type"),
@@ -184,14 +199,20 @@ class CurrentChat:
                 self.hybrid.paste_accessibility(focus,text,authorize=authorize,allow_native_focus=True,
                                                 **({"allow_review":True} if viewer is not None and expected_focus is None else {}))
             except NamedChatError as exc:
+                print("KAKAO_CURRENT_DRAFT input_blocked",flush=True)
                 if exc.code=="hybrid_composer_not_empty":
                     if prior is untracked:
                         del self._drafts[focus]
                     else:
                         self._drafts[focus]=prior
                 raise
-            self.hybrid.verify_accessibility(focus,text,authorize=authorize)
+            try:
+                self.hybrid.verify_accessibility(focus,text,authorize=authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError):
+                print("KAKAO_CURRENT_DRAFT value_unverified",flush=True)
+                raise
             self._drafts[focus]=NativeDraft(_viewer_digest(viewer),_digest(text),time.monotonic()+180)
+            print("KAKAO_CURRENT_DRAFT exact_verified",flush=True)
             return {"state":"draft_verified"}
 
     def draft_focused(self,text,authorize,*,viewer,expected_focus):
@@ -291,28 +312,58 @@ class CurrentChat:
                     not hmac.compare_digest(proof.digest,required_digest) or not _is_direct_kind(focus)):
                 raise NamedChatError("strict_direct_draft_unverified")
             if focus in self._drafts and not isinstance(proof,NativeDraft):
-                raise NamedChatError("current_draft_unverified")
+                _reject_send_draft("attempt_unresolved")
             if isinstance(proof,NativeDraft):
                 actual=_viewer_digest(viewer)
-                if (time.monotonic()>=proof.expires or ((actual is None)!=(proof.viewer is None)) or
+                if time.monotonic()>=proof.expires:
+                    _reject_send_draft("expired")
+                if (((actual is None)!=(proof.viewer is None)) or
                         (actual is not None and not hmac.compare_digest(actual,proof.viewer))):
-                    raise NamedChatError("current_draft_unverified")
-            data,row,_=h._snapshot_native_composer(focus,authorize)
-            if row[10]&512 or (not row[10]&1024 and not isinstance(proof,NativeDraft)):
-                raise NamedChatError("current_draft_unverified")
+                    _reject_send_draft("viewer_changed")
+            try:
+                data,row,_=h._snapshot_native_composer(focus,authorize)
+            except NamedChatError as exc:
+                if exc.code=="hybrid_composer_unverified":
+                    reason=getattr(exc,"reason",None)
+                    _reject_send_draft(reason if reason in {"value_unavailable","edit_missing","edit_ambiguous"} else "snapshot")
+                # Keep specific target/ownership/geometry refusals intact.
+                print("KAKAO_CURRENT_SEND draft_blocked snapshot_guard",flush=True)
+                raise
+            except (DesktopError,OSError,ValueError):
+                _reject_send_draft("snapshot")
+            empty,nonempty=bool(row[10]&512),bool(row[10]&1024)
+            if empty and not nonempty:
+                _reject_send_draft("empty")
+            if empty or not nonempty:
+                _reject_send_draft("value_unavailable")
+            print("KAKAO_CURRENT_SEND draft_snapshot nonempty",flush=True)
             try:
                 h._focus_native_composer(focus,data,row,authorize)
-                # Read only the exact focused composer via native UIA/Win32.
-                # A fresh exact UIA/MSAA value still independently matches it.
+            except (DesktopError,NamedChatError,OSError,ValueError):
+                _reject_send_draft("focus")
+            print("KAKAO_CURRENT_SEND draft_focus verified",flush=True)
+            # Read only the exact focused composer via native UIA/Win32.
+            # A fresh exact UIA/MSAA value still independently matches it.
+            try:
                 observed=read_focused_draft(focus,rect=composer_rect(data,row))
+            except (DesktopError,NamedChatError,OSError,ValueError):
+                _reject_send_draft("read")
+            if observed=="":
+                _reject_send_draft("empty")
+            try:
                 chat_actions.validate_text(observed)
-                if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
-                    raise NamedChatError("current_draft_unverified")
+            except NamedChatError:
+                _reject_send_draft("invalid_text")
+            if isinstance(proof,NativeDraft) and not hmac.compare_digest(_digest(observed),proof.digest):
+                _reject_send_draft("mismatch")
+            print("KAKAO_CURRENT_SEND draft_read verified",flush=True)
+            try:
                 verified,edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
-            except (DesktopError,NamedChatError):
-                raise NamedChatError("current_draft_unverified") from None
+            except (DesktopError,NamedChatError,OSError,ValueError):
+                _reject_send_draft("exact")
             if not h._same_native_composer(data, row, verified, edit):
-                raise NamedChatError("current_draft_unverified")
+                _reject_send_draft("target_changed")
+            print("KAKAO_CURRENT_SEND draft_exact verified",flush=True)
             # The new actual-keyboard recovery and the configured self-room
             # staged workflow use the independently visible parent Name for
             # duplicate checks. A missing/partial last outgoing is not proof
@@ -336,19 +387,25 @@ class CurrentChat:
             ledger.change(request_id,"prepared","dispatching")
             self._drafts[focus]=None
             action_attempted=False
+            final_stage="expiry"
             try:
                 if isinstance(proof,NativeDraft) and time.monotonic()>=proof.expires:
                     raise NamedChatError("current_draft_unverified")
                 # The current exact native value must still match immediately
                 # before the one allowed Invoke. No unknown text or repeat Send.
+                final_stage="exact"
                 final,final_edit,_=h.verify_accessibility(focus,observed,authorize=authorize,max_attempts=1)
+                final_stage="target"
                 if not h._same_native_composer(verified, edit, final, final_edit):
                     raise NamedChatError("hybrid_frame_changed")
+                final_stage="focus"
                 h._native_composer_focus(focus,final,final_edit,authorize)
                 action_attempted=True
+                final_stage="button"
                 self.send_button.dispatch(focus,final,final_edit,plan,authorize)
             except (NamedChatError,DesktopError,OSError,ValueError):
-                print("KAKAO_CURRENT_SEND","action_unconfirmed" if action_attempted else "pre_action_blocked",flush=True)
+                print("KAKAO_CURRENT_SEND","action_unconfirmed" if action_attempted else "pre_action_blocked",
+                      final_stage,flush=True)
                 ledger.change(request_id,"dispatching","dispatch_unknown")
                 return {"state":"dispatch_unknown","delivery_verified":False}
             ledger.change(request_id,"dispatching","dispatched_unconfirmed")

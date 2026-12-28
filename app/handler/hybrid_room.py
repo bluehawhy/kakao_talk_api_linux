@@ -38,6 +38,13 @@ def _reject(code):
     raise NamedChatError(code, 409)
 
 
+class ComposerProofError(NamedChatError):
+    """Private failure detail for the same backward-compatible composer guard."""
+    def __init__(self,reason):
+        super().__init__("hybrid_composer_unverified")
+        self.reason=reason
+
+
 def _norm(value):
     return unicodedata.normalize("NFC", value)
 
@@ -2445,11 +2452,13 @@ class HybridRoom:
         if facts["focus_proof"]=="unavailable":
             _reject("hybrid_composer_unverified")
         if facts["value"]=="unavailable":
-            _reject("current_caret_review_required" if allow_review else "hybrid_composer_unverified")
+            if allow_review:
+                _reject("current_caret_review_required")
+            raise ComposerProofError("value_unavailable")
         try:
             actual=read_native_draft(focus,rect=composer_rect(data,row))
         except DraftRejected:
-            _reject("hybrid_composer_unverified")
+            raise ComposerProofError("value_unavailable") from None
         self._guard_composer_geometry(focus,data,authorize)
         if (actual=="")!=(facts["value"]=="empty"):
             _reject("hybrid_composer_unverified")
@@ -2561,9 +2570,11 @@ class HybridRoom:
         if require not in {"known","empty","exact"} or max_attempts not in {1,2,3}:
             raise ValueError("invalid native composer proof")
         deadline=time.monotonic()+18
+        observation="snapshot_unavailable"
         target=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
         args=("inspect_message",focus.title,expected_text) if expected_text is not None else ("inspect_room",focus.title)
         for attempt in range(max_attempts):
+            observation="snapshot_unavailable"
             self._guard_room(focus,authorize)
             size=self.desktop.window_geometry(focus.window)
             shell=Shell(focus.window,focus.pid,focus.process_start,focus.title,size["width"],size["height"])
@@ -2584,6 +2595,7 @@ class HybridRoom:
             if _geometry(shell)!=geo:
                 _reject("hybrid_window_geometry_changed")
             if data is not None:
+                observation="edit_missing"
                 rect=data["bounds"]
                 data["native_geometry"]=geo
                 candidates=[r for r in data["rows"] if r[5]==50004 and r[7]
@@ -2592,9 +2604,10 @@ class HybridRoom:
                     and r[3]>=rect[2]/3]
                 # Presence, wrong value or ambiguous ownership is not absence.
                 if len(candidates)>1:
-                    _reject("hybrid_composer_unverified")
+                    raise ComposerProofError("edit_ambiguous")
                 if candidates:
                     row=candidates[0]
+                    observation="value_unavailable"
                     if not nav._hit(row):
                         actual=self._keyboard_composer_value(focus,data,row,authorize,
                             allow_focus_recovery=allow_focus_recovery,allow_review=allow_review)
@@ -2634,9 +2647,10 @@ class HybridRoom:
                         _reject("strict_uia_draft_unverified")
                     if ((require=="empty" and empty) or (require=="known" and (empty or nonempty)) or
                             (require=="exact" and exact)):
-                        print("KAKAO_NATIVE_COMPOSER",require,"verified",attempt+1,flush=True)
+                        print("KAKAO_NATIVE_COMPOSER",require,"verified",attempt+1,
+                              "state","empty" if empty else "exact" if exact else "nonempty",flush=True)
                         return data,row,None
-            print("KAKAO_NATIVE_COMPOSER",require,"missing",attempt+1,flush=True)
+            print("KAKAO_NATIVE_COMPOSER",require,"missing",attempt+1,"state",observation,flush=True)
             if attempt+1>=max_attempts or deadline-time.monotonic()<4:
                 break
             receipt=window_maximize.display_mode(authorize,expected=target)
@@ -2650,7 +2664,9 @@ class HybridRoom:
                     changed.get("geometry",{}).get("before")!=list(geo[2:]) or
                     changed.get("geometry",{}).get("after")==list(geo[2:])):
                 _reject("hybrid_window_geometry_changed")
-        _reject("strict_uia_draft_unverified" if require=="exact" else "strict_uia_empty_unverified" if require=="empty" else "hybrid_composer_unverified")
+        if require=="known":
+            raise ComposerProofError(observation)
+        _reject("strict_uia_draft_unverified" if require=="exact" else "strict_uia_empty_unverified")
 
     @staticmethod
     def _same_native_composer(first,row,second,edit):

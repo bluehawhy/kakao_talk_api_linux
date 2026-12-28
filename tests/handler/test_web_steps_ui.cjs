@@ -2,8 +2,11 @@ const test=require("node:test"), assert=require("node:assert/strict"), fs=requir
 const html=fs.readFileSync(new URL("../../index.html",require("node:url").pathToFileURL(__filename)),"utf8");
 class N{
   constructor(){this.events={};this.value="";this.checked=false;}
-  addEventListener(key,handler){this.events[key]=handler;}
-  fire(key,event={preventDefault(){}}){return this.events[key]?.(event);}
+  addEventListener(key,handler){(this.events[key]??=[]).push(handler);}
+  fire(key,event={preventDefault(){}}){
+    const results=(this.events[key]||[]).map(handler=>handler(event));
+    return results.length<=1?results[0]:Promise.all(results);
+  }
   replaceChildren(){}
   removeAttribute(key){delete this[key];}
   showModal(){this.open=true;}
@@ -43,33 +46,67 @@ test("login fields use three disjoint actions and Enter does not submit",async()
   await f.get("kakao-login-button").fire("click");
   assert.deepEqual(f.requests[2].body,{action:"submit",ticket:"password-ticket",username:"a@example.invalid"});
 });
-test("only Open uses the typed room; messages remain independent",async()=>{
-  // 목적/방법: 로그인 직후 전송을 먼저 요청하고, 폼 Enter나 다른 작업이 메시지를 보내지 않는지 검증한다.
+test("only Open uses the typed room; an unsubmitted browser draft cannot send a native message",async()=>{
+  // 목적/방법: 웹에 새 문구가 있을 때 실제 작성란 전송을 방지하고
+  // 입력 성공과 명시적 전송을 분리한다. 폼 Enter는 여전히 보내지 않는다.
   const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
   const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
   const f=fixture(s.slice(a),b=>({open:{state:"opened"},draft:{state:"draft_verified"},
     send:{state:"dispatched_unconfirmed"}})[b.action]);
-  for(const id of ["open","read","archive","draft","button"]){
+  for(const id of ["open","read","archive","button"]){
     assert.equal(f.get("web-chat-send-"+id).disabled,false);
   }
+  assert.equal(f.get("web-chat-send-draft").disabled,true);
   f.get("web-chat-send-form").fire("submit");assert.equal(f.requests.length,0);
   f.get("web-chat-send-room").value="정확한 방";
   f.get("web-chat-send-text").value="웹 입력칸에만 있는 초안";
+  f.get("web-chat-send-text").fire("input");
+  assert.equal(f.get("web-chat-send-draft").disabled,false);
+  assert.equal(f.get("web-chat-send-button").disabled,true);
   await f.get("web-chat-send-button").fire("click");
+  assert.equal(f.requests.length,0);
+  assert.match(f.get("web-chat-send-status").textContent,/먼저 메시지 입력.*보내지 않았어요/);
   await f.get("web-chat-send-draft").fire("click");
   assert.match(f.get("web-chat-send-status").textContent,/아직 보내지 않았어요/);
+  assert.deepEqual(f.requests.map(x=>x.body),[{action:"draft",text:"웹 입력칸에만 있는 초안"}]);
+  assert.equal(f.get("web-chat-send-text").value,"");
+  assert.equal(f.get("web-chat-send-button").disabled,false);
+  await f.get("web-chat-send-button").fire("click");
   await f.get("web-chat-send-open").fire("click");
   assert.match(f.get("web-chat-send-status").textContent,/화면도 확인했어요/);
   assert.doesNotMatch(f.get("web-chat-send-status").textContent,/최대화/);
   assert.deepEqual(f.requests.map(x=>x.body),[
-    {action:"send",request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"},
     {action:"draft",text:"웹 입력칸에만 있는 초안"},
+    {action:"send",request_id:"a7ce1884-351b-45ba-a884-d28668e7542f"},
     {action:"open",name:"정확한 방"}
   ]);
   assert.ok(f.requests.every(r=>r.path.endsWith("/current-action")||r.path.endsWith("/current-action?deferred=true")));
   assert.doesNotMatch(html,/id="web-chat-send-attach"/);
 });
 
+test("native empty and value unavailable are shown separately; draft failure keeps unsent text blocked",async()=>{
+  const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));
+  const a=s.indexOf('    (() => {\n      const el = (id) => document.getElementById("web-chat-send-"');
+  let error="current_draft_unverified_empty";
+  const f=fixture(s.slice(a),()=>{throw Object.assign(Error("fixture"),{code:error});});
+  await f.get("web-chat-send-button").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/실제 카카오톡 작성란이 비어/);
+  assert.equal(f.get("web-chat-send-button").disabled,false);
+  error="current_draft_unverified_value_unavailable";
+  await f.get("web-chat-send-button").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/UIA에서 실제 작성란의 값을 확인하지 못했어요/);
+  f.get("web-chat-send-text").value="합성 새 문구";
+  f.get("web-chat-send-text").fire("input");
+  assert.match(f.get("web-chat-send-draft-state").textContent,/먼저 메시지 입력/);
+  error="hybrid_composer_not_empty";
+  await f.get("web-chat-send-draft").fire("click");
+  assert.match(f.get("web-chat-send-status").textContent,/덮어쓰지 않았어요/);
+  assert.equal(f.get("web-chat-send-text").value,"합성 새 문구");
+  assert.equal(f.get("web-chat-send-button").disabled,true);
+  const before=f.requests.length;
+  await f.get("web-chat-send-button").fire("click");
+  assert.equal(f.requests.length,before);
+});
 
 test("an opened but unpainted room is not reported as a successful render",async()=>{
   const s=[...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(x=>x[1]).find(x=>x.includes('const key="kakao-web-send-pending-v1"'));

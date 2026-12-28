@@ -535,6 +535,37 @@ class HybridRoomTests(unittest.TestCase):
         room.desktop.screenshot_png.assert_not_called()
         room.desktop.press.assert_not_called()
 
+    def test_native_known_composer_distinguishes_positive_empty_and_missing_value(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        focus=Focus(42,42,"합성 비공개 방",9,"10")
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        room.desktop.window_geometry.return_value={"width":400,"height":640}
+        for kind,value in (("empty",512),("nonempty",1024),
+                           ("value_unavailable",0),("edit_missing",None),("edit_ambiguous",None)):
+            data,row,_=self._prior_composer()
+            if value is not None: row[10]=48|value
+            data["rows"]=[] if kind=="edit_missing" else ([row,[2,*row[1:]]] if kind=="edit_ambiguous" else [row])
+            logs=StringIO()
+            with self.subTest(kind=kind),patch.object(room,"_guard_room"), \
+                 patch.object(room,"_guard_composer_geometry"),patch.object(h,"_geometry",return_value=(0,0,400,640)), \
+                 patch.object(h,"_run",return_value=b"fixture"),patch.object(h,"parse",return_value=data), \
+                 patch.object(h,"align_snapshot",side_effect=lambda d,g:d), \
+                 patch.object(h,"read_native_draft",side_effect=h.DraftRejected("private value")),redirect_stdout(logs):
+                if kind in ("empty","nonempty"):
+                    self.assertEqual(room._snapshot_native_composer(focus,Mock(),require="known",max_attempts=1),(data,row,None))
+                    self.assertIn("known verified 1 state "+kind,logs.getvalue())
+                else:
+                    with self.assertRaises(h.ComposerProofError) as caught:
+                        room._snapshot_native_composer(focus,Mock(),require="known",max_attempts=1)
+                    self.assertEqual(caught.exception.reason,kind)
+                    if kind!="edit_ambiguous":
+                        self.assertIn("known missing 1 state "+kind,logs.getvalue())
+                self.assertNotIn(focus.title,logs.getvalue())
+                self.assertNotIn("private value",logs.getvalue())
+        room.desktop.screenshot_png.assert_not_called()
+        room.desktop.press.assert_not_called()
+
     def test_absent_provider_value_can_be_proven_by_exact_focused_native_read(self):
         focus=Focus(42,42,"synthetic",9,"10")
         room=h.HybridRoom(desktop=Mock(),native=Mock())

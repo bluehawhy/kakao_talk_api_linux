@@ -123,7 +123,7 @@ class CurrentChatTests(TestCase):
     def test_send_blocks_when_direct_native_value_unavailable(self):
         from app.handler.internal_draft import DraftRejected
         with patch("app.handler.current_chat.read_focused_draft",side_effect=DraftRejected("native value missing")):
-            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified"):
+            with self.assertRaisesRegex(NamedChatError,"current_draft_unverified_read"):
                 self.current.send("id",self.auth)
         self.current.send_button.dispatch.assert_not_called()
         self.service.ledger.begin.assert_not_called()
@@ -133,10 +133,116 @@ class CurrentChatTests(TestCase):
         # 목적/방법: 값이 있어도 컴포저 포커스가 입증되지 않으면 실제 전송은 실행하지 않는다.
         self.row[10] = 1024
         self.h._focus_native_composer.side_effect=NamedChatError("hybrid_composer_unverified")
-        with self.assertRaisesRegex(NamedChatError, "current_draft_unverified"):
+        with self.assertRaisesRegex(NamedChatError, "current_draft_unverified_focus"):
             self.current.send("id", self.auth)
         self.h.desktop.press.assert_not_called()
         self.service.ledger.begin.assert_not_called()
+
+    def test_public_send_preflight_reports_empty_unknown_and_snapshot_reasons(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from fastapi.testclient import TestClient
+        from app import main
+        from app.handler.hybrid_room import ComposerProofError
+        path="/v1/desktop/chat-send/current-action"
+        auth={"Authorization":"Bearer fixture"}
+        payload={"action":"send","request_id":"a7ce1884-351b-45ba-a884-d28668e7542f"}
+        client=TestClient(main.app)
+        cases=[(512,None,"empty"),(0,None,"value_unavailable"),(512|1024,None,"value_unavailable"),
+               (1024,ComposerProofError("value_unavailable"),"value_unavailable"),
+               (1024,ComposerProofError("edit_missing"),"edit_missing"),
+               (1024,ComposerProofError("edit_ambiguous"),"edit_ambiguous"),
+               (1024,NamedChatError("hybrid_composer_unverified"),"snapshot")]
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"_current_chat",self.current):
+            for flags,error,reason in cases:
+                with self.subTest(reason=reason,flags=flags):
+                    self.row[10]=flags
+                    self.h._snapshot_native_composer.side_effect=error
+                    logs=StringIO()
+                    with redirect_stdout(logs):
+                        result=client.post(path,json=payload,headers=auth)
+                    self.assertEqual(result.status_code,409)
+                    self.assertEqual(result.headers["cache-control"],"no-store")
+                    self.assertEqual(result.json(),{"detail":{"code":"current_draft_unverified_"+reason}})
+                    self.assertIn("KAKAO_CURRENT_SEND draft_blocked "+reason,logs.getvalue())
+                    self.assertNotIn(self.focus.title,logs.getvalue())
+                    self.assertNotIn(auth["Authorization"],logs.getvalue())
+        self.h._focus_native_composer.assert_not_called()
+        self.h.verify_accessibility.assert_not_called()
+        self.h.paste_accessibility.assert_not_called()
+        self.current.send_button.plan.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_send_preflight_distinguishes_exact_recheck_target_and_invalid_body(self):
+        cases=[("",None,True,"empty"),(" ",None,True,"invalid_text"),
+               ("synthetic",NamedChatError("strict_uia_draft_unverified"),True,"exact"),
+               ("synthetic",None,False,"target_changed")]
+        for body,error,same,reason in cases:
+            with self.subTest(reason=reason):
+                self.h.verify_accessibility.side_effect=error
+                self.h._same_native_composer.return_value=same
+                with patch("app.handler.current_chat.read_focused_draft",return_value=body), \
+                     self.assertRaises(NamedChatError) as caught:
+                    self.current.send("fixture",self.auth)
+                self.assertEqual(caught.exception.code,"current_draft_unverified_"+reason)
+        self.current.send_button.plan.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_send_preflight_proof_expiry_viewer_and_mismatch_stop_at_distinct_stages(self):
+        from dataclasses import replace
+        self.current.draft("합성 예상 원문",self.auth,viewer="fixture")
+        proof=self.current._drafts[self.focus]
+        with patch("app.handler.current_chat.read_focused_draft",return_value="다른 합성 원문") as read:
+            with self.assertRaises(NamedChatError) as caught:
+                self.current.send("id1",self.auth,viewer="other")
+            self.assertEqual(caught.exception.code,"current_draft_unverified_viewer_changed")
+            self.current._drafts[self.focus]=replace(proof,expires=0)
+            with self.assertRaises(NamedChatError) as caught:
+                self.current.send("id2",self.auth,viewer="fixture")
+            self.assertEqual(caught.exception.code,"current_draft_unverified_expired")
+            read.assert_not_called()
+            self.h._snapshot_native_composer.assert_not_called()
+            self.current._drafts[self.focus]=proof
+            with self.assertRaises(NamedChatError) as caught:
+                self.current.send("id3",self.auth,viewer="fixture")
+            self.assertEqual(caught.exception.code,"current_draft_unverified_mismatch")
+            read.assert_called_once()
+        self.current.send_button.plan.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+        self.service.ledger.begin.assert_not_called()
+
+    def test_public_draft_then_send_requires_exact_native_value_and_never_pastes_on_send(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from fastapi.testclient import TestClient
+        from app import main
+        path="/v1/desktop/chat-send/current-action"
+        auth={"Authorization":"Bearer fixture"}
+        request={"action":"send","request_id":"a7ce1884-351b-45ba-a884-d28668e7542f"}
+        text="합성 전용 비공개 문구"
+        logs=StringIO()
+        with patch.object(main,"authorize_viewer_session"),patch.object(main,"_current_chat",self.current), \
+             patch("app.handler.current_chat.read_focused_draft",return_value=text),redirect_stdout(logs):
+            client=TestClient(main.app)
+            invalid=client.post(path,json={**request,"text":text},headers=auth)
+            self.assertEqual(invalid.status_code,422)
+            self.h.paste_accessibility.assert_not_called()
+            self.current.send_button.dispatch.assert_not_called()
+            draft=client.post(path,json={"action":"draft","text":text},headers=auth)
+            self.assertEqual(draft.json(),{"state":"draft_verified"})
+            self.h.paste_accessibility.assert_called_once()
+            self.current.send_button.dispatch.assert_not_called()
+            sent=client.post(path,json=request,headers=auth)
+            self.assertEqual(sent.json(),{"state":"dispatched_unconfirmed","delivery_verified":False})
+            self.h.paste_accessibility.assert_called_once()
+            self.current.send_button.dispatch.assert_called_once()
+        self.assertIn("KAKAO_CURRENT_DRAFT exact_verified",logs.getvalue())
+        self.assertIn("KAKAO_CURRENT_SEND draft_snapshot nonempty",logs.getvalue())
+        self.assertIn("KAKAO_CURRENT_SEND draft_exact verified",logs.getvalue())
+        self.assertNotIn(text,logs.getvalue())
+        self.assertNotIn(auth["Authorization"],logs.getvalue())
 
     def test_draft_does_not_send_or_use_ledger(self):
         # 목적/방법: 초안 버튼만 눌러도 입력을 검증하지만 전송 준비·키 입력은 하지 않는다.
