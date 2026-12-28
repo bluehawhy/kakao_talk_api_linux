@@ -410,7 +410,7 @@ void MainWindow::updateControls(){
     disconnect_->setEnabled(active);registerDevice_->setEnabled(!busy_);forgetDevice_->setEnabled(!connected_&&!busy_&&enrolled);
     refreshInstall_->setEnabled(active&&!protectedDraft);
     prepare_->setVisible(!accountLoggedIn_&&!clientReady_);
-    prepare_->setEnabled(active&&!prepareFlow_&&!protectedDraft&&!clientReady_);
+    prepare_->setEnabled(active&&!prepareFlow_&&!protectedDraft&&!clientReady_&&(wineInstall_||kakaoInstall_||startAvailable_));
     openLoginWeb_->setVisible(!accountLoggedIn_&&clientReady_);
     openLoginWeb_->setEnabled(active&&!protectedDraft&&!prepareFlow_);
     loginGuidance_->setVisible(!accountLoggedIn_);
@@ -483,7 +483,9 @@ void MainWindow::refreshInstallation(){
         const bool previouslyLoggedIn=accountLoggedIn_;
         auto data=r.body.value("installation").toObject();clientReady_=data.value("client_ready").toBool();accountLoggedIn_=clientReady_&&r.body.value("account_state").toString()=="logged_in";
         if(accountLoggedIn_){if(!previouslyLoggedIn)setAuthCollapsed(true);}else if(previouslyLoggedIn)setAuthCollapsed(false);wineInstall_=data.value("wine_install_available").toBool();kakaoInstall_=data.value("kakao_install_available").toBool();
-        const auto stage=data.value("stage").toString();startAvailable_=data.value("package_installed").toBool()&&!clientReady_&&(stage=="installed_client_stopped"||stage=="installed_launch_timed_out");
+        const auto stage=data.value("stage").toString(),process=r.body.value("client_process_state").toString();
+        startAvailable_=data.value("package_installed").toBool()&&!clientReady_&&
+            (process=="stopped" || (process.isEmpty() && (stage=="installed_client_stopped"||stage=="installed_launch_timed_out")));
         installation_->setText(data.value("label").toString(tr("설치 상태 미확인"))+ (clientReady_?(accountLoggedIn_?tr(" · 로그인 확인"):tr(" · 실행 확인 (로그인 미확인)")):QString()));
         if(prepareFlow_){
             if(accountLoggedIn_){clearPrepareFlow();installationTimer_->stop();status(tr("이미 로그인되어 있습니다. 최근 채팅 목록을 조회하세요."));return;}
@@ -497,6 +499,8 @@ void MainWindow::refreshInstallation(){
         if(accountLoggedIn_)status(tr("카카오톡 로그인 상태를 확인했어요. 최근 채팅 목록을 조회하세요."));
         else if(clientReady_)status(tr("카카오톡 실행 확인. 웹 화면 연결에서 직접 로그인 및 모바일 인증을 완료한 뒤 상태를 조회하세요."));
         else if(startAvailable_)status(tr("설치된 카카오톡이 중지되어 있습니다. 카카오톡 준비 버튼을 눌러 주세요."));
+        else if(process=="running")status(tr("카카오톡은 실행 중입니다. 창과 로그인 상태를 확인하지 못했습니다."));
+        else if(process=="unknown"&&data.value("package_installed").toBool())status(tr("카카오톡 실행/로그인 상태를 확인하지 못했습니다."));
         else if(!clientReady_&&(wineInstall_||kakaoInstall_))status(tr("서버 설치가 필요합니다. 카카오톡 준비를 눌러 주세요."));
     });
 }
@@ -505,7 +509,7 @@ void MainWindow::clearPrepareFlow(){
     prepareDeadline_->stop();
 }
 void MainWindow::prepareKakao(){
-    if(!connected_||busy_||clientReady_||prepareFlow_)return;
+    if(!connected_||busy_||clientReady_||prepareFlow_||!(wineInstall_||kakaoInstall_||startAvailable_))return;
     if(QMessageBox::question(this,tr("카카오톡 준비"),tr("필요한 서버 설치 및 실행 작업을 각각 한 번씩 요청합니다. 로그인은 웹 화면 연결에서 직접 진행하세요. 계속할까요?"))!=QMessageBox::Yes)return;
     prepareFlow_=true;wineRequested_=kakaoRequested_=startRequested_=false;prepareDeadline_->start();
     status(tr("서버 설치 / 실행 상태 확인 중…"));refreshInstallation();

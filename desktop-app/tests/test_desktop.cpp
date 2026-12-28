@@ -24,6 +24,7 @@ public:
     int rebindCalls=0, migratedFavoriteCount=0;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
     bool loggedIn=false;
+    QString processState;
     bool wrongRoom=false, sessionBodyEmpty=false;
     void request(const QString &method,const QString &path,const QJsonObject &body,
                  std::function<void(ApiResult)> done) override {
@@ -32,11 +33,14 @@ public:
         result.status=200;
         if(path=="/v1/desktop-app/enroll") result.body={{"device_token","synthetic-device"}};
         else if(path=="/v1/desktop-app/session"){sessionBodyEmpty=body.isEmpty();result.body={{"session_token","synthetic-viewer"}};}
-        else if(path=="/v1/desktop-app/status") result.body={{"installation",QJsonObject{
-            {"client_ready",installationStage==3},{"wine_install_available",installationStage==0},
-            {"kakao_install_available",installationStage==1},{"package_installed",installationStage==2},
-            {"stage",installationStage==2?"installed_client_stopped":""}}},
-            {"account_state",loggedIn?"logged_in":"unknown"}};
+        else if(path=="/v1/desktop-app/status") {
+            result.body={{"installation",QJsonObject{
+                {"client_ready",installationStage==3},{"wine_install_available",installationStage==0},
+                {"kakao_install_available",installationStage==1},{"package_installed",installationStage==2},
+                {"stage",installationStage==2?"installed_client_stopped":""}}},
+                {"account_state",loggedIn?"logged_in":"unknown"}};
+            if(!processState.isEmpty())result.body["client_process_state"]=processState;
+        }
         else if(path=="/v1/desktop-app/wine/install"){++wineCalls;}
         else if(path=="/v1/desktop-app/kakao/install"){++kakaoCalls;}
         else if(path=="/v1/desktop-app/lifecycle"){++startCalls;}
@@ -236,6 +240,25 @@ private slots:
         QVERIFY(!btn("openLoginWeb")->isVisible());
         QVERIFY(!field("kakaoAccount"));QVERIFY(!field("kakaoPassword"));
         QCOMPARE(api.loginCalls,0);
+    }
+    void staleStoppedStageCannotStartRunningOrUnverifiedProcess(){
+        FakeApi api;
+        api.installationStage=2;api.processState="running";
+        MainWindow window(&api);window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/process-status");
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();
+        auto *status=window.findChild<QLabel*>("connectionStatus");
+        QVERIFY(status->text().contains(QStringLiteral("실행 중")));
+        QVERIFY(!btn("prepareKakao")->isEnabled());
+        api.processState="unknown";btn("refreshInstallation")->click();
+        QVERIFY(status->text().contains(QStringLiteral("확인하지 못했습니다")));
+        QVERIFY(!btn("prepareKakao")->isEnabled());
+        api.processState="stopped";btn("refreshInstallation")->click();
+        QVERIFY(status->text().contains(QStringLiteral("중지되어 있습니다")));
+        QVERIFY(btn("prepareKakao")->isEnabled());
+        QCOMPARE(api.startCalls,0);
     }
     void staleFavoriteRebindExplicitly(){
         FakeApi api;

@@ -102,7 +102,49 @@ class NativeAppHttpTests(TestCase):
             self.assertEqual(body["account_state_reason"],"uia_unverified")
             self.assertEqual(body["client_process_state"],"running")
             self.assertFalse(body["installation"]["client_ready"])
-            self.assertEqual(body["installation"],raw["installation"])
+            self.assertEqual(body["installation"]["label"],"설치 파일 있음 · 카카오톡 실행 중")
+            self.assertEqual(body["installation"]["reported_label"],raw["installation"]["label"])
+            self.assertEqual(body["installation"]["stage"],raw["installation"]["stage"])
+            self.assertIsNone(body["account_state_source"])
+            self.assertFalse(body["installation"]["success"])
+            self.assertNotEqual(body["installation"],raw["installation"])
+
+    def test_status_stale_stopped_label_corrected_only_from_fresh_mapping(self):
+        headers=self.native()
+        for process,label in (("running","설치 파일 있음 · 카카오톡 실행 중"),
+                              ("stopped","설치 파일 있음 · 카카오톡 실행 안 됨"),
+                              ("unknown","설치 파일 있음 · 카카오톡 실행 상태 미확인")):
+            with self.subTest(process=process), self.status_fixture(stage="installed_client_stopped",runtime="process_exited") as raw, \
+                    patch.object(main,"account_state",return_value="unknown"), \
+                    patch.object(main,"_app_client_process_state",return_value=process):
+                body=self.client.get(P+"/status",headers=headers).json()
+                self.assertEqual(body["installation"]["label"],label)
+                self.assertEqual(body["installation"]["reported_label"],raw["installation"]["label"])
+                self.assertEqual(body["account_state"],"unknown")
+                self.assertFalse(body["installation"]["client_ready"])
+                self.assertEqual(body["client_process_state"],process)
+
+    def test_status_background_ui_a_proof_marks_source_without_any_lifecycle_transition(self):
+        headers=self.native()
+        with self.status_fixture(stage="installed_client_unverified",runtime="process_running"), \
+                patch.object(main,"account_state") as observe,patch.object(main,"mark_reinstall_window") as mark:
+            def background(*args,report_source):
+                report_source("background_main")
+                return "logged_in"
+            observe.side_effect=background
+            body=self.client.get(P+"/status",headers=headers).json()
+            self.assertEqual(body["account_state"],"logged_in")
+            self.assertEqual(body["account_state_source"],"background_main")
+            self.assertEqual(body["installation"]["label"],"카카오톡 뒤쪽 창 UIA 확인")
+            mark.assert_not_called()
+
+    def test_automatic_list_propagates_foreground_only(self):
+        headers=self.native()
+        response=self.client.get(P+"/rooms?foreground_only=true",headers=headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertTrue(self.rooms.list.call_args.kwargs["foreground_only"])
+        self.assertEqual(self.client.get(P+"/rooms",headers=headers).status_code,200)
+        self.assertFalse(self.rooms.list.call_args.kwargs["foreground_only"])
 
     def test_status_never_probes_during_install_lifecycle_recovery_or_unauthenticated(self):
         headers=self.native()
@@ -135,7 +177,7 @@ class NativeAppHttpTests(TestCase):
         headers=self.native()
         with self.status_fixture() as raw, patch.object(main,"account_state") as observe, \
                 patch.object(main,"_app_client_process_state") as process:
-            def changed(*args):
+            def changed(*args,**kwargs):
                 raw["installation"]["stage"]="launching"
                 return "logged_in"
             observe.side_effect=changed

@@ -8206,9 +8206,180 @@ static int probe_window_context(const wchar_t *title) {
     return 0;
 }
 
+
+// Status-only observer for a mapped background main window. It cannot use
+// Client::guard/owns, because those deliberately require foreground input
+// ownership. Do NOT construct an actionable Client, read any Edit Value,
+// call a point/keyboard/focus API, or expose any private Name or tree here.
+static bool same_window_context(const WindowContextReceipt &a,const WindowContextReceipt &b) {
+    return a.hwnd==b.hwnd && a.foreground==b.foreground && a.pid==b.pid &&
+        a.process_start==b.process_start && EqualRect(&a.rect,&b.rect);
+}
+
+static bool background_status_member(const WindowContextReceipt &w,IUIAutomationElement *root,
+                                     IUIAutomationElement *e,const RECT &r) {
+    if(!e || IsRectEmpty(&r) || r.left<w.rect.left || r.top<w.rect.top ||
+       r.right>w.rect.right || r.bottom>w.rect.bottom ||
+       explicit_bool(e,UIA_IsOffscreenPropertyId)==1) return false;
+    BOOL off=FALSE;
+    if(e->get_CurrentIsOffscreen(&off)==S_OK && off) return false;
+    UIA_HWND native=nullptr;
+    if(e->get_CurrentNativeWindowHandle(&native)==S_OK && native) {
+        const HWND hwnd=reinterpret_cast<HWND>(native);
+        DWORD pid=0;
+        return GetAncestor(hwnd,GA_ROOT)==w.hwnd && GetWindowThreadProcessId(hwnd,&pid) && pid==w.pid;
+    }
+    int pid=0,root_pid=0;
+    if(e->get_CurrentProcessId(&pid)==S_OK && pid>0 && DWORD(pid)!=w.pid &&
+       !(root->get_CurrentProcessId(&root_pid)==S_OK && root_pid>0 && root_pid==pid))
+        return false;
+    // Exactly the same root-descendant/geometry read scope as the public
+    // foreground panel probe, without ever substituting a point hit.
+    return true;
+}
+
+struct BackgroundAccountReceipt {
+    int state=0,kind=0;
+    RECT header{},list{},account{},password{},button{};
+};
+
+static BackgroundAccountReceipt read_background_account(IUIAutomation *uia,const WindowContextReceipt &w) {
+    BackgroundAccountReceipt result;
+    if(!IsWindowVisible(w.hwnd) || IsIconic(w.hwnd) || w.foreground==w.hwnd) return result;
+    IUIAutomationElement *root_raw=nullptr;
+    if(uia->ElementFromHandle(w.hwnd,&root_raw)!=S_OK || !root_raw) return result;
+    Ptr<IUIAutomationElement> root(root_raw);
+    UIA_HWND native=nullptr;
+    if(root->get_CurrentNativeWindowHandle(&native)!=S_OK ||
+       reinterpret_cast<HWND>(native)!=w.hwnd) return result;
+    IUIAutomationCondition *condition_raw=nullptr;
+    if(uia->CreateTrueCondition(&condition_raw)!=S_OK || !condition_raw) return result;
+    Ptr<IUIAutomationCondition> condition(condition_raw);
+    IUIAutomationElementArray *all_raw=nullptr;
+    if(root->FindAll(TreeScope_Descendants,condition.get(),&all_raw)!=S_OK || !all_raw) return result;
+    Ptr<IUIAutomationElementArray> all(all_raw);
+    const int n=count(all.get());
+    if(n<0) return result;
+    const LONG width=w.rect.right-w.rect.left,height=w.rect.bottom-w.rect.top;
+    if(width<300 || height<460 || width>1600 || height>1600) return result;
+    int headers=0,edits=0,accounts=0,passwords=0,buttons=0,protected_edits=0;
+    std::vector<RECT> lists;
+    std::vector<std::pair<RECT,Ptr<IUIAutomationElement>>> possible_login_buttons;
+    for(int i=0;i<n;++i) {
+        auto e=at(all.get(),i);
+        RECT r{}; CONTROLTYPEID role=0;
+        if(!e || e->get_CurrentControlType(&role)!=S_OK) return {};
+        if(e->get_CurrentBoundingRectangle(&r)!=S_OK) {
+            // A protected field with unknown geometry must never coexist
+            // with a positive sign-in receipt.
+            if(role==UIA_EditControlTypeId && login_password_kind(e.get())==1) return {};
+            continue;
+        }
+        if(!background_status_member(w,root.get(),e.get(),r)) continue;
+        if(role==UIA_EditControlTypeId) {
+            const int kind=login_password_kind(e.get());
+            if(kind==1) ++protected_edits;
+            BOOL enabled=FALSE,focusable=FALSE;
+            if(e->get_CurrentIsEnabled(&enabled)==S_OK && enabled &&
+               e->get_CurrentIsKeyboardFocusable(&focusable)==S_OK && focusable) {
+                ++edits;
+                if(kind==0) {++accounts;result.account=r;}
+                if(kind==1) {++passwords;result.password=r;}
+            }
+            continue; // Never read an Edit Name, Value or Text.
+        }
+        BOOL password=FALSE;
+        if(explicit_bool(e.get(),UIA_IsPasswordPropertyId)==1 ||
+           (e->get_CurrentIsPassword(&password)==S_OK && password)) continue;
+        const LONG x=r.left-w.rect.left,y=r.top-w.rect.top,h=r.bottom-r.top,rw=r.right-r.left;
+        if((role==UIA_ListControlTypeId || role==UIA_DataGridControlTypeId) &&
+           x>=chat_rail(width) && x<width/2 && rw>=width/3 && h>=14) {
+            lists.push_back(r);
+            continue; // No list/item Name or content is collected.
+        }
+        if((role==UIA_TextControlTypeId || role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId) &&
+           x>=chat_rail(width) && x<width*3/5 && y>=0 && y<70 && h>=8 && h<=48) {
+            const auto name=diagnostic_name(e.get(),public_main_name);
+            const int kind=friends_name(name.text.get())?1:chat_name(name.text.get())?2:0;
+            if(kind) {++headers;result.kind=kind;result.header=r;}
+        } else if(role==UIA_ButtonControlTypeId) {
+            possible_login_buttons.emplace_back(r,std::move(e));
+        }
+    }
+    int matching=0;
+    if(headers==1) for(const RECT &r:lists)
+        if(r.left<=result.header.left+16 && r.right>result.header.left &&
+           r.top>=result.header.bottom && r.top<=result.header.bottom+120) {
+            ++matching;result.list=r;
+        }
+    const bool signed_in=headers==1 && matching==1 && protected_edits==0;
+    const bool form=edits==2 && accounts==1 && passwords==1 && protected_edits==1 &&
+        result.account.bottom<=result.password.top;
+    // No reason to read button Names on a signed-in chat list. Only a proved
+    // login-form geometry authorizes the exact public login button check.
+    if(form) for(const auto &candidate:possible_login_buttons) {
+        const RECT &r=candidate.first;
+        if(r.top<result.password.bottom || r.right<=result.password.left ||
+           r.left>=result.password.right) continue;
+        IUIAutomationElement *e=candidate.second.get();
+        if(name_is(e,L"로그인") || name_is(e,L"Login") || name_is(e,L"Log in")) {
+            ++buttons;result.button=r;
+        }
+    }
+    const bool login=form && buttons==1;
+    if(signed_in && !login) result.state=1;
+    else if(login && !matching && !headers) result.state=2;
+    return result;
+}
+
+static int probe_background_main_account(const wchar_t *title) {
+    unsigned long long xid=0,unexpected_main=0;
+    if(!context_xid(L"KAKAO_EXPECTED_XID",xid) || !xid ||
+       !context_xid(L"KAKAO_MAIN_CONTEXT_XID",unexpected_main) || unexpected_main ||
+       (wcscmp(title,L"KakaoTalk") && wcscmp(title,L"카카오톡"))) return 30;
+    WindowContextReceipt before{},between{},after{};
+    if(!read_window_context(xid,title,before) || before.foreground==before.hwnd ||
+       !IsWindowVisible(before.hwnd) || IsIconic(before.hwnd)) return 32;
+    if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 31;
+    int status=32;
+    {
+        IUIAutomation *raw=nullptr;
+        if(CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,
+                           IID_IUIAutomation,reinterpret_cast<void **>(&raw))==S_OK && raw) {
+            Ptr<IUIAutomation> uia(raw);
+            const auto first=read_background_account(uia.get(),before);
+            if(read_window_context(xid,title,between) && same_window_context(before,between)) {
+                const auto second=read_background_account(uia.get(),between);
+                if(read_window_context(xid,title,after) && same_window_context(before,after) &&
+                   IsWindowVisible(after.hwnd) && !IsIconic(after.hwnd) &&
+                   first.state==second.state && first.kind==second.kind &&
+                   EqualRect(&first.header,&second.header) && EqualRect(&first.list,&second.list) &&
+                   EqualRect(&first.account,&second.account) && EqualRect(&first.password,&second.password) &&
+                   EqualRect(&first.button,&second.button)) {
+                    const RECT &r=after.rect;
+                    std::printf("{\"state\":\"%s\",\"hwnd\":%llu,\"pid\":%lu,\"process_start\":\"%llu\","
+                                "\"rect\":[%ld,%ld,%ld,%ld]}\n",
+                       second.state==1?"logged_in":second.state==2?"login_required":"unknown",
+                       static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(after.hwnd)),
+                       static_cast<unsigned long>(after.pid),after.process_start,r.left,r.top,
+                       r.right-r.left,r.bottom-r.top);
+                    status=0;
+                }
+            }
+        }
+    }
+    CoUninitialize();
+    return status;
+}
+
 int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
+    if(!wcscmp(mode,L"probe_background_main_account")) {
+        if(argc!=3) return 30;
+        SetProcessDPIAware();
+        return probe_background_main_account(argv[2]);
+    }
     if(!wcscmp(mode,L"probe_window_context")) {
         if(argc!=3) return 30;
         SetProcessDPIAware();

@@ -74,6 +74,13 @@ class InstallTests(unittest.TestCase):
         self.assertEqual((self.root / "state").read_text().strip(), "launch_unconfirmed")
         self.assertEqual((self.root / "stage").read_text().strip(), "reinstall_confirmation_required")
 
+    def test_windowless_wine_launcher_exit_remains_unverified(self):
+        self.mode.write_text("installed")
+        self.write(self.client)
+        self.run_bootstrap(window="")
+        self.assertEqual((self.root/"state").read_text().strip(),"launch_unconfirmed")
+        self.assertEqual((self.root/"stage").read_text().strip(),"installed_client_unverified")
+
     @staticmethod
     def write(path, data=b"MZmock"):
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -217,6 +217,7 @@ INSTALL_STAGES = {
     "complete": (6, "카카오톡 실행 확인"),
     "installed_launch_timed_out": (6, "설치 파일 확인 · 카카오톡 창 대기 시간 초과"),
     "installed_client_stopped": (6, "설치 파일 있음 · 카카오톡 실행 안 됨"),
+    "installed_client_unverified": (6, "설치 파일 있음 · 카카오톡 실행/창 확인 필요"),
     "install_required": (0, "설치 대기"),
     "install_failed": (0, "설치 실패"),
     "failed_wine_initialization": (1, "Wine 초기화 실패"),
@@ -427,6 +428,7 @@ async def server_installer_automation() -> None:
                 installer_log("kakao_installer", "check_failed", reason="unexpected_error")
         if stage in (REINSTALL_WINDOW_STAGES - {"reinstall_checking_window"}) | {
             "complete", "launching", "installed_client_stopped", "installed_launch_timed_out",
+            "installed_client_unverified",
         }:
             try:
                 job = reinstall_status()
@@ -754,6 +756,8 @@ async def wait_for_kakao_window(*, samples: int, delay: float = 1) -> str:
             await asyncio.sleep(delay)
         try:
             observed = await asyncio.to_thread(DesktopControl().observe_kakao_windows)
+            if observed=="none" and await asyncio.to_thread(_app_main_window_ready):
+                observed="client"
         except DesktopError:
             observed = "unavailable"
         stable = stable + 1 if observed == last else 1
@@ -801,8 +805,21 @@ async def reconcile_installed_desktop(
         if stage != "complete" or previous_state != "process_running":
             mark_reinstall_window("complete", "process_running")
         return
-    if observed == "none" and stage == "complete":
-        mark_reinstall_window("installed_client_stopped", "process_exited")
+    if observed == "none" and stage in {"complete", "installed_client_stopped", "installed_client_unverified"}:
+        # A missing visible main title is not proof of process termination.
+        # Require two stable installed-executable mapping observations before
+        # reporting stopped; tray/minimized/occluded clients remain running.
+        first = await asyncio.to_thread(_app_client_process_state)
+        await asyncio.sleep(.15)
+        second = await asyncio.to_thread(_app_client_process_state)
+        if (install_progress()["stage"] != stage or read_install_mode() != "installed"
+                or reinstall_active() or lifecycle_busy() or runtime_state() != previous_state):
+            return
+        desired = (("installed_client_stopped", "process_exited") if first == second == "stopped"
+                   else ("installed_client_unverified", "process_running" if first == second == "running"
+                         else "launch_unconfirmed"))
+        if desired != (stage, previous_state):
+            mark_reinstall_window(*desired)
         return
     bounded_launch = stage == "launching" or (
         previous_state == "launch_timed_out" and stage in REINSTALL_WINDOW_STAGES
@@ -1005,7 +1022,7 @@ def install_progress() -> dict[str, object]:
         "client_ready": client_ready,
         "success": client_ready,
         "reinstall_available": (
-            install_mode == "installed" and not busy and not restart_pending and not lifecycle_busy() and stage not in REINSTALL_WINDOW_STAGES | {"launching"}
+            install_mode == "installed" and not busy and not restart_pending and not lifecycle_busy() and stage not in REINSTALL_WINDOW_STAGES | {"launching", "installed_client_unverified"}
         ),
         "reinstall_status": job_status,
         "reinstall_reason": job.get("reason") if job else None,
@@ -1044,7 +1061,7 @@ def lifecycle_allowed() -> bool:
             and not restart_pending and not reinstall_active()
             and install_progress()["stage"] in {
                 "complete", "installed_client_stopped", "installed_launch_timed_out",
-                "reinstall_launch_unconfirmed",
+                "reinstall_launch_unconfirmed", "installed_client_unverified",
             })
 
 
@@ -2472,7 +2489,7 @@ class AppRoomRequest(BaseModel):
 
 
 @app.get("/v1/desktop/chat-send/app-rooms")
-def app_recent_rooms(request: Request, authorization: str | None = Header(default=None)):
+def app_recent_rooms(request: Request, authorization: str | None = Header(default=None), foreground_only: bool=False):
     def auth():
         authorize_viewer_session(authorization)
     auth()
@@ -2480,7 +2497,7 @@ def app_recent_rooms(request: Request, authorization: str | None = Header(defaul
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        return JSONResponse(_app_rooms.list(owner,auth,principal=request.state.app_principal),headers=NO_STORE)
+        return JSONResponse(_app_rooms.list(owner,auth,principal=request.state.app_principal,foreground_only=foreground_only),headers=NO_STORE)
     except (NamedChatError, RoomTargetError, DesktopError, OSError, ValueError) as exc:
         return _named_chat_error(exc)
 
@@ -3638,7 +3655,7 @@ from app.handler.app_account import account_state, logout_account
 
 _APP_ACCOUNT_IDLE_STAGES = frozenset({
     "complete", "installed_client_stopped", "installed_launch_timed_out",
-    "reinstall_launch_unconfirmed",
+    "reinstall_launch_unconfirmed", "installed_client_unverified",
 })
 _APP_ACCOUNT_IDLE_RUNTIME = frozenset({
     "process_running", "process_exited", "launch_timed_out", "launch_unconfirmed", "unknown",
@@ -3670,6 +3687,16 @@ def _app_account_source(data):
             installation.get("reinstall_status"))
 
 
+
+def _app_main_window_ready():
+    """Independent mapped main-window fact, never account/login evidence."""
+    try:
+        client=reinstall.installed_package(reinstall.instance().prefix).client
+        return client_lifecycle.mapped_main_window(client,DesktopControl())
+    except (OSError,ValueError,reinstall.ReinstallError):
+        return False
+
+
 def _app_client_process_state():
     """Supplemental exact installed PE mapping fact; never account evidence."""
     try:
@@ -3690,6 +3717,7 @@ def native_app_status(authorization: str|None=Header(default=None)):
     reason=_app_account_probe_reason(data)
     observed="unknown"
     process="unknown"
+    account_source=None
     if reason is None:
         changed=False
         def guarded_auth():
@@ -3701,7 +3729,10 @@ def native_app_status(authorization: str|None=Header(default=None)):
                 raise _AppStatusChanged()
         try:
             guarded_auth()
-            observed=account_state(_current_chat,guarded_auth)
+            def source(value):
+                nonlocal account_source
+                account_source=value
+            observed=account_state(_current_chat,guarded_auth,report_source=source)
             guarded_auth()
             # Process mapping is a diagnostic only. Do not infer sign-in or
             # readiness from a live executable without the exact UIA proof.
@@ -3728,10 +3759,26 @@ def native_app_status(authorization: str|None=Header(default=None)):
     if observed in {"logged_in","login_required"}:
         data["installation"].update(reported_label=data["installation"].get("label"),
                                     readiness_source="uia_account",client_ready=True,
-                                    success=True,result="success",label="카카오톡 창 UIA 확인")
+                                    success=True,result="success",
+                                    label="카카오톡 창 UIA 확인" if account_source!="background_main"
+                                          else "카카오톡 뒤쪽 창 UIA 확인")
         reason="uia_verified"
+    elif reason=="uia_unverified":
+        # Preserve historical stage/runtime as diagnostics, but never display a
+        # stale stopped/ready claim in place of the current process sample.
+        label={"running":"설치 파일 있음 · 카카오톡 실행 중",
+               "stopped":"설치 파일 있음 · 카카오톡 실행 안 됨",
+               "unknown":"설치 파일 있음 · 카카오톡 실행 상태 미확인"}[process]
+        data["installation"].update(reported_label=data["installation"].get("label"),
+                                    client_ready=False,success=False,result="pending",label=label)
+        account_source=None
+    else:
+        account_source=None
+        if data["installation"].get("stage")=="installed_client_stopped":
+            data["installation"].update(reported_label=data["installation"].get("label"),
+                                        label="설치 파일 있음 · 카카오톡 실행 상태 미확인")
     data.update(account_state=observed,account_state_reason=reason,
-                client_process_state=process)
+                account_state_source=account_source,client_process_state=process)
     return JSONResponse(data,headers=NO_STORE)
 
 

@@ -90,6 +90,22 @@ class AppRoomsTests(unittest.TestCase):
         return data
 
     @patch("app.handler.app_rooms.desktop_transaction")
+    def test_foreground_only_auto_recent_never_activates_background_main(self,transaction):
+        service,active=self._reveal_fixture(frame(),frame())
+        auth=Mock()
+        result=service.list("owner",auth,foreground_only=True)
+        service._main.assert_called_once_with(auth,activate=False)
+        active.ensure_tab.assert_called_once_with("chats")
+        self.assertEqual(result["list_state"],"read")
+        service._main.reset_mock();active.reset_mock()
+        service._main.side_effect=DesktopError("search_client_changed")
+        result=service.list("owner",auth,foreground_only=True)
+        self.assertEqual(result["list_state"],"unverified")
+        self.assertEqual(result["rooms"],[])
+        service._main.assert_called_once_with(auth,activate=False)
+        active.ensure_tab.assert_not_called()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
     def test_reveal_missing_search_once_and_require_two_fresh_empty_snapshots(self,transaction):
         data=frame(tuple(f"Title-{i}, preview" for i in range(6)))
         service,active=self._reveal_fixture(self._missing_search(),data,data)
