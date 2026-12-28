@@ -2,8 +2,18 @@
 #include "apiclient.h"
 #include <QBoxLayout>
 #include <QCryptographicHash>
+#include <QDesktopServices>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QGridLayout>
+#include <QPainter>
+#include <QLinearGradient>
+#include <QRadialGradient>
+#include <QProgressBar>
+#include <QResizeEvent>
+#include <QFrame>
+#include <QSizePolicy>
+#include <QFont>
 #include <QJsonArray>
 #include <QLabel>
 #include <QLineEdit>
@@ -23,8 +33,131 @@
 #include <QUuid>
 
 namespace {
+// Paint a static frosted-glass backdrop. It deliberately remains an opaque
+// native window: desktop compositor support and visibility differ across Wine,
+// Windows and Linux. Translucency belongs to the cards, not text or hit targets.
+class GlassCanvas final : public QWidget {
+public:
+    explicit GlassCanvas(QWidget *parent=nullptr):QWidget(parent) {
+        setObjectName(QStringLiteral("glassCanvas"));
+        setAttribute(Qt::WA_OpaquePaintEvent);
+    }
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        QLinearGradient base(QPointF(0,0),QPointF(width(),height()));
+        base.setColorAt(0,QColor("#edf7ff"));
+        base.setColorAt(.55,QColor("#e8edf8"));
+        base.setColorAt(1,QColor("#f9efea"));
+        painter.fillRect(rect(),base);
+        const auto glow=[&](QPointF center,qreal radius,QColor color){
+            QRadialGradient g(center,radius);
+            g.setColorAt(0,color);color.setAlpha(0);g.setColorAt(1,color);
+            painter.fillRect(rect(),g);
+        };
+        glow(QPointF(width()*.09,height()*.05),qMax(width(),height())*.57,QColor(154,208,254,145));
+        glow(QPointF(width()*.99,height()*.85),qMax(width(),height())*.47,QColor(255,211,155,150));
+        glow(QPointF(width()*.72,height()*.02),qMax(width(),height())*.42,QColor(202,182,255,110));
+    }
+};
+QString glassStyle() {
+    return QStringLiteral(R"QSS(
+QWidget { color: #172e49; selection-background-color:#345fc6; selection-color:#ffffff; }
+QLabel { background: transparent; }
+QLabel#appTitle { color:#122e4e; font-size:26px; font-weight:700; }
+QLabel#appSubtitle { color:#405976; font-size:12px; }
+QLabel#brandMark { background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #fff7bb,stop:1 #f7cf57);
+  border:1px solid #eed28c; border-radius:16px; color:#402f0b; font-size:25px; font-weight:700; }
+QLabel#roomTitle { color:#102f51; font-size:20px; font-weight:700; }
+QLabel[role="section"] { color:#375675; font-size:13px; font-weight:700; }
+QLabel#deviceStatus, QLabel#installationStatus {
+ background:rgba(240,247,255,218); color:#254967;
+ border:1px solid rgba(157,185,213,145); border-radius:8px; padding:7px;
+}
+QGroupBox {
+ background:rgba(255,255,255,180); border:1px solid rgba(255,255,255,240);
+ border-radius:15px; margin-top:10px; padding-top:10px; font-size:13px; font-weight:700;
+}
+QGroupBox::title { subcontrol-origin:margin; subcontrol-position:top left; left:12px;
+  padding:1px 8px; color:#294b6c; background:#f3f8fe; border-radius:5px; }
+QWidget#roomPanel, QWidget#chatPanel, QWidget#quickBar {
+ background:rgba(255,255,255,165); border:1px solid rgba(255,255,255,245); border-radius:17px;
+}
+QFrame#headerPanel { background:transparent; border:none; }
+QScrollArea#authScroll, QScrollArea#messageScroll, QWidget#authCards, QWidget#messages {
+  background:transparent; border:none;
+}
+QLineEdit, QPlainTextEdit {
+ background:rgba(255,255,255,225); border:1px solid #b5c8df; border-radius:9px;
+ padding:7px 9px; color:#142d49; font-size:13px;
+}
+QLineEdit:focus, QPlainTextEdit:focus { border:2px solid #426bc5; padding:6px 8px; }
+QLineEdit:disabled, QPlainTextEdit:disabled { background:#e3ebf4; color:#566a80; border-color:#c5d0de; }
+QPushButton {
+ background:rgba(255,255,255,220); color:#254869; border:1px solid #b8cbe0;
+ border-radius:9px; padding:7px 12px; font-size:12px; font-weight:600;
+}
+QPushButton:hover { background:#e7f1ff; border-color:#6b94d0; }
+QPushButton:pressed { background:#d6e6ff; border-color:#426bc5; }
+QPushButton:focus { border:2px solid #426bc5; padding:6px 11px; }
+QPushButton:disabled {
+ background:#e2e8f1; color:#627386; border:1px solid #cbd5e0;
+}
+QPushButton#connectServer:enabled, QPushButton#enrollDevice:enabled,
+QPushButton#prepareKakao:enabled, QPushButton#inputDraft:enabled {
+ background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #386ec9,stop:1 #315aaf);
+ color:white; border:1px solid #2f55a5;
+}
+QPushButton#connectServer:hover, QPushButton#enrollDevice:hover,
+QPushButton#prepareKakao:hover, QPushButton#inputDraft:hover { background:#244eaa; color:white; }
+QPushButton#sendMessage:enabled {
+ background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #fff2a0,stop:1 #f6cb47);
+ color:#43320a; border:1px solid #d6af31; font-weight:700; padding:7px 20px;
+}
+QPushButton#sendMessage:hover { background:#f5c43c; color:#382a09; }
+QListWidget {
+ background:rgba(244,249,255,192); border:1px solid #c8d8e9; border-radius:10px;
+ padding:3px; outline:none; font-size:13px;
+}
+QListWidget::item {
+ color:#1a395a; background:rgba(255,255,255,174);
+ border:1px solid rgba(190,209,230,100); border-radius:8px;
+ margin:3px 2px; padding:9px 7px; min-height:21px;
+}
+QListWidget::item:hover { background:#e4efff; border:1px solid #a3bfe8; }
+QListWidget::item:selected { background:#3865b6; color:white; border:1px solid #2e569b; }
+QListWidget:disabled { background:#e8edf4; }
+QListWidget::item:disabled { color:#60758a; background:#eff2f7; }
+QWidget#outgoingBubble {
+ background:qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #fff7c2,stop:1 #ffdf7a);
+ border:1px solid #e9c968; border-radius:13px;
+}
+QWidget#incomingBubble { background:rgba(255,255,255,232); border:1px solid #c9dbe9; border-radius:13px; }
+QWidget#unknownBubble { background:#e5ecf5; border:1px solid #c2d0de; border-radius:13px; }
+QLabel#bubbleBody { color:#172e49; font-size:14px; }
+QLabel#bubbleTimestamp, QLabel[role="bubbleMeta"] { font-size:11px; color:#4b6176; }
+QLabel#draftStatus {
+ background:rgba(237,245,255,210); color:#314f6e; padding:7px;
+ border:1px solid #c5d9ed; border-radius:9px; font-size:12px;
+}
+QLabel#connectionStatus {
+ background:rgba(255,255,255,185); color:#25486a; padding:9px;
+ border:1px solid #ccdcec; border-radius:11px; font-size:12px;
+}
+QProgressBar#activityProgress { border:none; background:#d4e2f6; border-radius:3px; min-height:5px; max-height:5px; }
+QProgressBar#activityProgress::chunk { background:#3d6bc7; border-radius:3px; }
+QSplitter::handle { background:transparent; }
+QSplitter::handle:hover { background:#a9c5ec; border-radius:3px; }
+QScrollBar:vertical { background:transparent; width:10px; margin:2px; }
+QScrollBar::handle:vertical { background:#9bb4d1; border-radius:4px; min-height:28px; }
+QScrollBar::handle:vertical:hover { background:#6f91bd; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:none; }
+QMessageBox { background:#f2f7fd; }
+)QSS");
+}
 QPushButton *button(const QString &label,const char *name,QWidget *parent) {
-    auto *b=new QPushButton(label,parent); b->setObjectName(QString::fromLatin1(name)); return b;
+    auto *b=new QPushButton(label,parent); b->setObjectName(QString::fromLatin1(name)); b->setMinimumHeight(32); return b;
 }
 QLabel *plainLabel(const QString &text,QWidget *parent=nullptr) {
     auto *l=new QLabel(text,parent); l->setTextFormat(Qt::PlainText); l->setWordWrap(true);return l;
@@ -44,44 +177,64 @@ QString safeCode(const ApiResult &r) {
 }
 }
 MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(api) {
-    setWindowTitle(tr("카카오톡 서버 채팅"));resize(1120,760);
-    auto *central=new QWidget(this);setCentralWidget(central);
-    auto *root=new QVBoxLayout(central);root->setContentsMargins(16,14,16,14);root->setSpacing(12);
-    auto *heading=plainLabel(tr("카카오톡 서버 채팅"),central);
-    heading->setStyleSheet(QStringLiteral("font-size:24px;font-weight:700;color:#232323;"));root->addWidget(heading);
-    auto *serverGroup=new QGroupBox(tr("서버 연결"),central);auto *serverForm=new QFormLayout(serverGroup);
-    server_=new QLineEdit(QStringLiteral("https://api.bluewaikiki.top/kakao_talk"),serverGroup);server_->setObjectName("serverUrl");
-    deviceCode_=new QLineEdit(serverGroup);deviceCode_->setObjectName("deviceCode");deviceCode_->setEchoMode(QLineEdit::Password);deviceCode_->setMaxLength(128);
+    setWindowTitle(tr("카카오톡 서버 채팅"));setMinimumSize(760,690);resize(1240,860);
+    auto *central=new GlassCanvas(this);setCentralWidget(central);setStyleSheet(glassStyle());
+    auto *root=new QVBoxLayout(central);root->setContentsMargins(18,14,18,14);root->setSpacing(10);
+    auto *headerPanel=new QFrame(central);headerPanel->setObjectName("headerPanel");
+    auto *brandLayout=new QHBoxLayout(headerPanel);brandLayout->setContentsMargins(2,2,2,2);brandLayout->setSpacing(12);
+    auto *brand=plainLabel(QStringLiteral("K"),headerPanel);brand->setObjectName("brandMark");brand->setFixedSize(48,48);brand->setAlignment(Qt::AlignCenter);brandLayout->addWidget(brand);
+    auto *titles=new QVBoxLayout;titles->setSpacing(2);
+    auto *heading=plainLabel(tr("카카오톡 서버 채팅"),headerPanel);heading->setObjectName("appTitle");titles->addWidget(heading);
+    auto *subtitle=plainLabel(tr("등록 기기 전용 · UIA 검증 메시지"),headerPanel);subtitle->setObjectName("appSubtitle");titles->addWidget(subtitle);
+    brandLayout->addLayout(titles,1);settingsToggle_=button(tr("연결 설정 접기"),"toggleConnectionSettings",headerPanel);brandLayout->addWidget(settingsToggle_);root->addWidget(headerPanel);
+    quickBar_=new QWidget(central);quickBar_->setObjectName("quickBar");quickButtons_=new QHBoxLayout(quickBar_);quickButtons_->setContentsMargins(10,7,10,7);quickButtons_->setSpacing(7);quickStatus_=plainLabel(tr("연결 설정"),quickBar_);quickButtons_->addWidget(quickStatus_,1);quickBar_->hide();root->addWidget(quickBar_);
+    auto *authScroll=new QScrollArea(central);authScroll_=authScroll;authScroll->setObjectName("authScroll");authScroll->setWidgetResizable(true);authScroll->setFrameShape(QFrame::NoFrame);authScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    authScroll->viewport()->setAutoFillBackground(false);
+    auto *authContainer=new QWidget(authScroll);authContainer->setObjectName("authCards");
+    authCards_=new QBoxLayout(QBoxLayout::LeftToRight,authContainer);authCards_->setContentsMargins(0,0,0,0);authCards_->setSpacing(10);
+    authScroll->setWidget(authContainer);authScroll->setMinimumHeight(230);authScroll->setMaximumHeight(260);root->addWidget(authScroll);
+
+    auto *serverGroup=new QGroupBox(tr("01  서버 연결"),authContainer);auto *serverForm=new QFormLayout(serverGroup);serverForm->setContentsMargins(12,8,12,10);serverForm->setHorizontalSpacing(8);serverForm->setVerticalSpacing(5);serverForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);serverForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    server_=new QLineEdit(QStringLiteral("https://api.bluewaikiki.top/kakao_talk"),serverGroup);server_->setObjectName("serverUrl");server_->setMinimumHeight(32);
+    deviceCode_=new QLineEdit(serverGroup);deviceCode_->setObjectName("deviceCode");deviceCode_->setEchoMode(QLineEdit::Password);deviceCode_->setMaxLength(128);deviceCode_->setMinimumHeight(32);
     enroll_=button(tr("기기 등록"),"enrollDevice",serverGroup);
     serverForm->addRow(tr("HTTPS API"),server_);serverForm->addRow(tr("일회용 등록 코드"),deviceCode_);serverForm->addRow(enroll_);deviceStatus_=plainLabel(tr("기기 등록 필요"),serverGroup);deviceStatus_->setObjectName("deviceStatus");serverForm->addRow(deviceStatus_);
-    auto *serverButtons=new QHBoxLayout;registerDevice_=button(tr("기기 등록 안내"),"registerDevice",serverGroup);connect_=button(tr("서버 연결"),"connectServer",serverGroup);disconnect_=button(tr("연결 해제"),"disconnectServer",serverGroup);
-    forgetDevice_=button(tr("로컬 등록 해제"),"forgetDevice",serverGroup);serverButtons->addWidget(registerDevice_);serverButtons->addWidget(forgetDevice_);serverButtons->addStretch();serverButtons->addWidget(connect_);serverButtons->addWidget(disconnect_);serverForm->addRow(serverButtons);
-    serverForm->addRow(plainLabel(tr("서버 터미널에서 관리자가 발급한 일회용 코드를 입력해 기기를 등록하세요. 개발자 화면 인증은 필요하지 않습니다."),serverGroup));root->addWidget(serverGroup);
-    auto *loginGroup=new QGroupBox(tr("카카오톡 설치 및 로그인"),central);auto *loginForm=new QFormLayout(loginGroup);
+    auto *serverButtons=new QGridLayout;serverButtons_=serverButtons;serverButtons->setHorizontalSpacing(5);serverButtons->setVerticalSpacing(5);registerDevice_=button(tr("기기 등록 안내"),"registerDevice",serverGroup);connect_=button(tr("서버 연결"),"connectServer",serverGroup);disconnect_=button(tr("연결 해제"),"disconnectServer",serverGroup);
+    forgetDevice_=button(tr("로컬 등록 해제"),"forgetDevice",serverGroup);serverButtons->addWidget(registerDevice_,0,0);serverButtons->addWidget(forgetDevice_,0,1);serverButtons->addWidget(connect_,1,0);serverButtons->addWidget(disconnect_,1,1);serverForm->addRow(serverButtons);
+    serverForm->addRow(plainLabel(tr("서버 터미널에서 관리자가 발급한 일회용 코드를 입력해 기기를 등록하세요. 개발자 화면 인증은 필요하지 않습니다."),serverGroup));authCards_->addWidget(serverGroup,1);
+    auto *loginGroup=new QGroupBox(tr("02  카카오톡 설치 및 로그인"),authContainer);auto *loginForm=new QFormLayout(loginGroup);loginForm->setContentsMargins(12,8,12,10);loginForm->setHorizontalSpacing(8);loginForm->setVerticalSpacing(5);loginForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);loginForm->setRowWrapPolicy(QFormLayout::WrapLongRows);
     installation_=plainLabel(tr("서버 연결 후 설치 상태를 확인합니다."),loginGroup);installation_->setObjectName("installationStatus");
-    account_=new QLineEdit(loginGroup);account_->setObjectName("kakaoAccount");account_->setMaxLength(254);
-    password_=new QLineEdit(loginGroup);password_->setObjectName("kakaoPassword");password_->setEchoMode(QLineEdit::Password);password_->setMaxLength(256);
-    loginForm->addRow(installation_);accountLabel_=plainLabel(tr("아이디"),loginGroup);passwordLabel_=plainLabel(tr("비밀번호"),loginGroup);loginForm->addRow(accountLabel_,account_);loginForm->addRow(passwordLabel_,password_);
-    auto *loginButtons=new QHBoxLayout;refreshInstall_=button(tr("설치 상태 조회"),"refreshInstallation",loginGroup);login_=button(tr("로그인"),"kakaoLogin",loginGroup);kakaoLogout_=button(tr("카카오톡 로그아웃 (UIA 미검증)"),"kakaoLogout",loginGroup);kakaoLogout_->setEnabled(false);kakaoLogout_->setToolTip(tr("실제 카카오톡 계정 로그아웃 동작은 아직 확인하지 못해 비활성화했습니다."));cancelLogin_=button(tr("설치 후 로그인 취소"),"cancelLogin",loginGroup);loginButtons->addWidget(refreshInstall_);loginButtons->addStretch();loginButtons->addWidget(cancelLogin_);loginButtons->addWidget(login_);loginButtons->addWidget(kakaoLogout_);loginForm->addRow(loginButtons);root->addWidget(loginGroup);
-    auto *split=new QSplitter(Qt::Horizontal,central);root->addWidget(split,1);
-    auto *sidebar=new QWidget(split);auto *side=new QVBoxLayout(sidebar);side->setContentsMargins(0,0,10,0);
+    loginForm->addRow(installation_);
+    loginGuidance_=plainLabel(tr("카카오톡 계정 로그인과 모바일 인증은 웹 화면 연결에서 직접 진행하세요. 이 앱은 계정 아이디와 비밀번호를 받지 않습니다."),loginGroup);
+    loginGuidance_->setObjectName("webLoginGuidance");loginForm->addRow(loginGuidance_);
+    auto *loginButtons=new QGridLayout;loginButtons_=loginButtons;loginButtons->setHorizontalSpacing(5);loginButtons->setVerticalSpacing(5);
+    refreshInstall_=button(tr("설치 상태 조회"),"refreshInstallation",loginGroup);
+    prepare_=button(tr("카카오톡 준비"),"prepareKakao",loginGroup);
+    openLoginWeb_=button(tr("웹 화면 연결 열기"),"openLoginWeb",loginGroup);
+    kakaoLogout_=button(tr("카카오톡 로그아웃 (UIA 미검증)"),"kakaoLogout",loginGroup);kakaoLogout_->setEnabled(false);kakaoLogout_->setToolTip(tr("실제 카카오톡 계정 로그아웃 동작은 아직 확인하지 못해 비활성화했습니다."));
+    cancelPrepare_=button(tr("준비 상태 확인 취소"),"cancelPrepare",loginGroup);
+    loginButtons->addWidget(refreshInstall_,0,0);loginButtons->addWidget(prepare_,0,1);loginButtons->addWidget(openLoginWeb_,1,0,1,2);
+    loginButtons->addWidget(cancelPrepare_,2,0,1,2);loginButtons->addWidget(kakaoLogout_,2,0,1,2);loginForm->addRow(loginButtons);authCards_->addWidget(loginGroup,1);
+    auto *split=new QSplitter(Qt::Horizontal,central);split->setChildrenCollapsible(false);split->setHandleWidth(9);root->addWidget(split,1);
+    auto *sidebar=new QWidget(split);sidebar->setObjectName("roomPanel");sidebar->setMinimumWidth(195);auto *side=new QVBoxLayout(sidebar);side->setContentsMargins(12,12,12,12);side->setSpacing(7);
     refreshRooms_=button(tr("최근 채팅 새로고침"),"refreshRooms",sidebar);side->addWidget(refreshRooms_);
-    side->addWidget(plainLabel(tr("즐겨찾기 · 등록 기기별 보존"),sidebar));
+    auto *favoritesTitle=plainLabel(tr("즐겨찾기 · 등록 기기별 보존"),sidebar);favoritesTitle->setProperty("role","section");side->addWidget(favoritesTitle);
     favorites_=new QListWidget(sidebar);favorites_->setObjectName("favoriteRooms");side->addWidget(favorites_,1);
-    side->addWidget(plainLabel(tr("최근 채팅 5개"),sidebar));
+    auto *recentTitle=plainLabel(tr("최근 채팅 5개"),sidebar);recentTitle->setProperty("role","section");side->addWidget(recentTitle);
     recent_=new QListWidget(sidebar);recent_->setObjectName("recentRooms");side->addWidget(recent_,2);
     favorite_=button(tr("선택한 항목 즐겨찾기 변경"),"toggleFavorite",sidebar);side->addWidget(favorite_);
     rebind_=button(tr("즐겨찾기 재연결"),"rebindFavorite",sidebar);side->addWidget(rebind_);
-    auto *chat=new QWidget(split);auto *chatLayout=new QVBoxLayout(chat);chatLayout->setContentsMargins(0,0,0,0);
-    auto *header=new QHBoxLayout;roomTitle_=plainLabel(tr("채팅방을 선택해 주세요."),chat);roomTitle_->setObjectName("roomTitle");roomTitle_->setStyleSheet(QStringLiteral("font-weight:700;font-size:18px;"));header->addWidget(roomTitle_,1);
+    auto *chat=new QWidget(split);chat->setObjectName("chatPanel");chat->setMinimumWidth(380);auto *chatLayout=new QVBoxLayout(chat);chatLayout->setContentsMargins(14,12,14,12);chatLayout->setSpacing(9);
+    auto *header=new QHBoxLayout;roomTitle_=plainLabel(tr("채팅방을 선택해 주세요."),chat);roomTitle_->setObjectName("roomTitle");header->addWidget(roomTitle_,1);
     refreshMessages_=button(tr("대화 새로고침"),"refreshMessages",chat);header->addWidget(refreshMessages_);chatLayout->addLayout(header);
-    scroll_=new QScrollArea(chat);scroll_->setObjectName("messageScroll");scroll_->setWidgetResizable(true);
-    auto *contents=new QWidget(scroll_);contents->setObjectName("messages");messages_=new QVBoxLayout(contents);messages_->setAlignment(Qt::AlignTop);messages_->setSpacing(10);scroll_->setWidget(contents);chatLayout->addWidget(scroll_,1);
+    scroll_=new QScrollArea(chat);scroll_->setObjectName("messageScroll");scroll_->setWidgetResizable(true);scroll_->setFrameShape(QFrame::NoFrame);scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);scroll_->viewport()->setAutoFillBackground(false);
+    auto *contents=new QWidget(scroll_);contents->setObjectName("messages");messages_=new QVBoxLayout(contents);messages_->setAlignment(Qt::AlignTop);messages_->setSpacing(11);messages_->setContentsMargins(4,5,4,5);scroll_->setWidget(contents);chatLayout->addWidget(scroll_,1);
     draftStatus_=plainLabel(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."),chat);draftStatus_->setObjectName("draftStatus");chatLayout->addWidget(draftStatus_);
-    compose_=new QPlainTextEdit(chat);compose_->setObjectName("composeMessage");compose_->setPlaceholderText(tr("한 줄 메시지 (최대 512자 · 줄바꿈 미지원)"));compose_->setMaximumHeight(100);chatLayout->addWidget(compose_);
-    auto *actions=new QHBoxLayout;pending_=button(tr("전송 결과 확인"),"checkPending",chat);input_=button(tr("작성란 입력 확인"),"inputDraft",chat);send_=button(tr("전송"),"sendMessage",chat);send_->setStyleSheet(QStringLiteral("background:#FEE500;color:#292000;font-weight:700;border:1px solid #D8C300;border-radius:5px;padding:7px 24px;"));resolve_=button(tr("카카오톡에서 직접 확인 완료"),"resolveDraft",chat);actions->addWidget(pending_);actions->addWidget(resolve_);actions->addStretch();actions->addWidget(input_);actions->addWidget(send_);chatLayout->addLayout(actions);
-    split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({250,780});
-    status_=plainLabel(tr("연결 대기"),central);status_->setObjectName("connectionStatus");status_->setStyleSheet(QStringLiteral("background:#f1f3f5;padding:9px;border-radius:5px;"));root->addWidget(status_);
+    compose_=new QPlainTextEdit(chat);compose_->setObjectName("composeMessage");compose_->setPlaceholderText(tr("한 줄 메시지 (최대 512자 · 줄바꿈 미지원)"));compose_->setMinimumHeight(50);compose_->setMaximumHeight(78);chatLayout->addWidget(compose_);
+    auto *actions=new QGridLayout;actions->setHorizontalSpacing(6);actions->setVerticalSpacing(5);pending_=button(tr("전송 결과 확인"),"checkPending",chat);input_=button(tr("작성란 입력 확인"),"inputDraft",chat);send_=button(tr("전송"),"sendMessage",chat);resolve_=button(tr("카카오톡에서 직접 확인 완료"),"resolveDraft",chat);actions->addWidget(pending_,0,0);actions->addWidget(resolve_,0,1);actions->addWidget(input_,1,0);actions->addWidget(send_,1,1);chatLayout->addLayout(actions);
+    split->setStretchFactor(0,0);split->setStretchFactor(1,1);split->setSizes({275,900});
+    status_=plainLabel(tr("연결 대기"),central);status_->setObjectName("connectionStatus");root->addWidget(status_);activity_=new QProgressBar(central);activity_->setObjectName("activityProgress");activity_->setRange(0,0);activity_->setTextVisible(false);activity_->setAccessibleName(tr("서버 작업 진행 중"));activity_->hide();root->addWidget(activity_);
+    connect(settingsToggle_,&QPushButton::clicked,this,[this]{setAuthCollapsed(!authCollapsed_);updateControls();});
     connect(registerDevice_,&QPushButton::clicked,this,[this]{
         QMessageBox::information(this,tr("서버 기기 등록"),tr("서버 터미널에서 관리자가 발급한 일회용 코드를 입력하세요. 기기 등록 후 서버 연결을 누르면 일반 채팅 기능을 사용할 수 있습니다."));
     });
@@ -94,8 +247,9 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     connect(connect_,&QPushButton::clicked,this,&MainWindow::connectServer);
     connect(disconnect_,&QPushButton::clicked,this,&MainWindow::disconnectServer);
     connect(refreshInstall_,&QPushButton::clicked,this,&MainWindow::refreshInstallation);
-    connect(login_,&QPushButton::clicked,this,&MainWindow::installOrLogin);
-    connect(cancelLogin_,&QPushButton::clicked,this,[this]{clearLoginFlow();installationTimer_->stop();status(tr("자동 로그인 예약을 취소했습니다. 진행 중 설치 작업은 서버에서 계속될 수 있습니다."));updateControls();});
+    connect(prepare_,&QPushButton::clicked,this,&MainWindow::prepareKakao);
+    connect(openLoginWeb_,&QPushButton::clicked,this,[]{QDesktopServices::openUrl(QUrl(QStringLiteral("https://app.bluewaikiki.top/kakao_talk/")));});
+    connect(cancelPrepare_,&QPushButton::clicked,this,[this]{clearPrepareFlow();installationTimer_->stop();status(tr("상태 확인을 취소했습니다. 진행 중인 설치는 서버에서 계속될 수 있습니다."));updateControls();});
     connect(refreshRooms_,&QPushButton::clicked,this,&MainWindow::refreshRooms);
     connect(recent_,&QListWidget::itemClicked,this,[this](QListWidgetItem *item){favorites_->clearSelection();chooseRoom(item);updateControls();});
     connect(favorites_,&QListWidget::itemClicked,this,[this](QListWidgetItem *item){recent_->clearSelection();chooseRoom(item);updateControls();});
@@ -115,8 +269,8 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
         dispatchKnown_=false;resetRoom();status(tr("직접 확인 기록 완료. 최근 채팅 목록을 다시 조회하세요."));updateControls();
     });
     installationTimer_=new QTimer(this);installationTimer_->setInterval(3000);
-    loginDeadline_=new QTimer(this);loginDeadline_->setSingleShot(true);loginDeadline_->setInterval(600000);
-    connect(loginDeadline_,&QTimer::timeout,this,[this]{clearLoginFlow();installationTimer_->stop();status(tr("설치 후 로그인 대기 시간이 끝나 인증 정보를 지웠습니다. 다시 입력하세요."));updateControls();});
+    prepareDeadline_=new QTimer(this);prepareDeadline_->setSingleShot(true);prepareDeadline_->setInterval(600000);
+    connect(prepareDeadline_,&QTimer::timeout,this,[this]{clearPrepareFlow();installationTimer_->stop();status(tr("준비 상태 확인 시간이 끝났습니다. 설치 상태를 다시 조회하세요."));updateControls();});
     connect(installationTimer_,&QTimer::timeout,this,[this]{if(connected_&&!busy_)refreshInstallation();});
     const QUrl defaultUrl(server_->text());
     apiBase_=defaultUrl.adjusted(QUrl::StripTrailingSlash).toString(QUrl::FullyEncoded);
@@ -124,7 +278,28 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     if(api_->restoreDeviceToken())status(tr("저장된 기기 등록 정보를 불러왔습니다. 서버 연결을 누르세요."));
     updateControls();
 }
-MainWindow::~MainWindow(){clearLoginFlow();}
+MainWindow::~MainWindow(){clearPrepareFlow();}
+void MainWindow::resizeEvent(QResizeEvent *event){
+    QMainWindow::resizeEvent(event);
+    if(authCards_)authCards_->setDirection(event->size().width()<980?QBoxLayout::TopToBottom:QBoxLayout::LeftToRight);
+}
+void MainWindow::setAuthCollapsed(bool collapsed){
+    if(!authScroll_||!quickBar_||authCollapsed_==collapsed)return;
+    authCollapsed_=collapsed;
+    if(collapsed){
+        quickButtons_->addWidget(refreshInstall_);
+        quickButtons_->addWidget(disconnect_);
+        quickButtons_->addWidget(kakaoLogout_);
+        authScroll_->hide();quickBar_->show();
+    }else{
+        loginButtons_->addWidget(refreshInstall_,0,0);
+        serverButtons_->addWidget(disconnect_,1,1);
+        loginButtons_->addWidget(kakaoLogout_,1,0,1,2);
+        quickBar_->hide();authScroll_->show();
+    }
+    refreshInstall_->show();disconnect_->show();kakaoLogout_->setVisible(accountLoggedIn_);
+    settingsToggle_->setText(collapsed?tr("연결 설정 열기"):tr("연결 설정 접기"));
+}
 void MainWindow::status(const QString &message){status_->setText(message);}
 void MainWindow::request(const QString &method,const QString &path,const QJsonObject &body,Done done){
     if(busy_)return;busy_=true;updateControls();
@@ -136,33 +311,37 @@ void MainWindow::request(const QString &method,const QString &path,const QJsonOb
 }
 void MainWindow::fail(const ApiResult &r,const QString &context){
     const QString code=safeCode(r);
-    if(loginFlow_){clearLoginFlow();installationTimer_->stop();}
+    if(prepareFlow_){clearPrepareFlow();installationTimer_->stop();}
     const QString explanation = code=="app_clear_chat_search"?tr("카카오톡 채팅 검색란을 비운 뒤 다시 조회하세요."):code=="app_recent_unverified"?tr("최근 채팅 목록을 정확히 확인하지 못했습니다."):code=="app_device_grant_invalid"?tr("기기 등록이 만료되었거나 취소되었습니다. 새 코드를 발급받으세요."):QString();
     status(context+tr(" 실패: ")+code+(explanation.isEmpty()?QString():QStringLiteral(" · ")+explanation));
     if(r.status==401 && !connected_ && code.startsWith("app_device_")){api_->reset();}
     if(r.status==401 && connected_){
         connected_=false;if(code.startsWith("viewer_")||code.startsWith("app_session_")||code.startsWith("app_viewer_"))api_->setViewerToken({});else api_->reset();installationTimer_->stop();
-        resetRoom();recent_->clear();favorites_->clear();clientReady_=accountLoggedIn_=false;wineInstall_=kakaoInstall_=startAvailable_=false;account_->clear();password_->clear();
+        resetRoom();recent_->clear();favorites_->clear();clientReady_=accountLoggedIn_=false;wineInstall_=kakaoInstall_=startAvailable_=false;
         status(tr("서버 인증이 만료되었습니다. 다시 연결하세요. 미확인 전송은 자동 재시도하지 않습니다."));
     }
 }
 void MainWindow::updateControls(){
+    if(activity_)activity_->setVisible(busy_||prepareFlow_);
     const bool active=connected_&&!busy_;
     const bool protectedDraft=staged_||draftUncertain_||!pendingId_.isEmpty();
     const bool enrolled=api_->hasDeviceToken();
+    if(!connected_&&authCollapsed_)setAuthCollapsed(false);
+    settingsToggle_->setEnabled(connected_&&!busy_);
+    quickStatus_->setText(accountLoggedIn_?tr("등록 기기 연결 · 로그인 확인"):tr("등록 기기 연결 · 로그인 확인 필요"));
     server_->setEnabled(!connected_&&!busy_&&!enrolled);deviceCode_->setEnabled(!connected_&&!busy_&&!enrolled);
     enroll_->setEnabled(!connected_&&!busy_&&!enrolled);connect_->setEnabled(!connected_&&!busy_&&enrolled);
     deviceStatus_->setText(enrolled?(api_->devicePersisted()?tr("기기 등록됨 · 이 기기의 보안 저장소에 보존"):tr("기기 등록됨 · 이번 앱 실행 동안만 보존")):tr("기기 등록 필요"));
     disconnect_->setEnabled(active);registerDevice_->setEnabled(!busy_);forgetDevice_->setEnabled(!connected_&&!busy_&&enrolled);
-    account_->setVisible(!accountLoggedIn_);accountLabel_->setVisible(!accountLoggedIn_);password_->setVisible(!accountLoggedIn_);passwordLabel_->setVisible(!accountLoggedIn_);
-    account_->setEnabled(active&&!loginFlow_&&!protectedDraft&&!accountLoggedIn_);
-    password_->setEnabled(active&&!loginFlow_&&!protectedDraft&&!accountLoggedIn_);
     refreshInstall_->setEnabled(active&&!protectedDraft);
-    login_->setVisible(!accountLoggedIn_);login_->setEnabled(active&&!loginFlow_&&!protectedDraft&&!accountLoggedIn_);
-    login_->setText(clientReady_?tr("로그인"):tr("설치 / 실행 후 로그인"));
+    prepare_->setVisible(!accountLoggedIn_&&!clientReady_);
+    prepare_->setEnabled(active&&!prepareFlow_&&!protectedDraft&&!clientReady_);
+    openLoginWeb_->setVisible(!accountLoggedIn_&&clientReady_);
+    openLoginWeb_->setEnabled(active&&!protectedDraft&&!prepareFlow_);
+    loginGuidance_->setVisible(!accountLoggedIn_);
     kakaoLogout_->setVisible(accountLoggedIn_);kakaoLogout_->setEnabled(false);
-    cancelLogin_->setVisible(loginFlow_);cancelLogin_->setEnabled(active&&loginFlow_);
-    const bool roomNavigation=active&&!protectedDraft&&!loginFlow_&&compose_->toPlainText().isEmpty();
+    cancelPrepare_->setVisible(prepareFlow_);cancelPrepare_->setEnabled(active&&prepareFlow_);
+    const bool roomNavigation=active&&!protectedDraft&&!prepareFlow_&&compose_->toPlainText().isEmpty();
     refreshRooms_->setEnabled(roomNavigation&&clientReady_);
     recent_->setEnabled(roomNavigation);favorites_->setEnabled(roomNavigation);
     auto selected=recent_->selectedItems();if(selected.isEmpty())selected=favorites_->selectedItems();
@@ -171,10 +350,10 @@ void MainWindow::updateControls(){
     favorite_->setEnabled(roomNavigation&&canChange);
     favorite_->setText(selectedRow.value("favorite").toBool()?tr("즐겨찾기 제거"):tr("즐겨찾기 추가"));
     rebind_->setEnabled(roomNavigation&&!rebindCandidate().isEmpty());
-    refreshMessages_->setEnabled(active&&!loginFlow_&&!roomId_.isEmpty());
-    compose_->setEnabled(active&&!loginFlow_&&!roomId_.isEmpty()&&!protectedDraft);
+    refreshMessages_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty());
+    compose_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft);
     const auto text=compose_->toPlainText();
-    input_->setEnabled(active&&!loginFlow_&&!roomId_.isEmpty()&&!protectedDraft&&!text.trimmed().isEmpty()&&validMessage(text));
+    input_->setEnabled(active&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&!text.trimmed().isEmpty()&&validMessage(text));
     send_->setEnabled(active&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&compose_->toPlainText()==verifiedDraft_);
     pending_->setEnabled(active&&!pendingId_.isEmpty());
     resolve_->setEnabled(active&&draftUncertain_&&(pendingId_.isEmpty()||dispatchKnown_));
@@ -213,11 +392,11 @@ void MainWindow::connectServer(){
 void MainWindow::disconnectServer(){
     if(!connected_||busy_)return;
     if(staged_||draftUncertain_) if(QMessageBox::question(this,tr("연결 해제"),tr("서버 작성란에 미전송 내용이 남아 있을 수 있습니다. 자동 삭제하지 않습니다. 연결을 해제할까요?"))!=QMessageBox::Yes)return;
-    clearLoginFlow();
+    clearPrepareFlow();
     installationTimer_->stop();
     request("POST","/v1/desktop-app/session/logout",{},[this](const ApiResult &){
-        api_->setViewerToken({});connected_=clientReady_=accountLoggedIn_=loginSubmitted_=wineInstall_=kakaoInstall_=startAvailable_=false;installationTimer_->stop();
-        resetRoom();recent_->clear();favorites_->clear();account_->clear();password_->clear();
+        api_->setViewerToken({});connected_=clientReady_=accountLoggedIn_=wineInstall_=kakaoInstall_=startAvailable_=false;installationTimer_->stop();
+        resetRoom();recent_->clear();favorites_->clear();
         installation_->setText(tr("서버 연결 후 설치 상태를 확인합니다."));status(tr("앱 서버 연결 해제 · 카카오톡 계정 로그아웃은 하지 않았습니다. 미확인 전송 기록은 보존됩니다."));
     });
 }
@@ -225,49 +404,41 @@ void MainWindow::refreshInstallation(){
     if(!connected_||busy_)return;
     request("GET","/v1/desktop-app/status",{},[this](const ApiResult &r){
         if(!r.ok()){installationTimer_->stop();fail(r,tr("설치 상태 조회"));return;}
+        const bool previouslyLoggedIn=accountLoggedIn_;
         auto data=r.body.value("installation").toObject();clientReady_=data.value("client_ready").toBool();accountLoggedIn_=clientReady_&&r.body.value("account_state").toString()=="logged_in";
-        if(accountLoggedIn_){account_->clear();password_->clear();}wineInstall_=data.value("wine_install_available").toBool();kakaoInstall_=data.value("kakao_install_available").toBool();
+        if(accountLoggedIn_){if(!previouslyLoggedIn)setAuthCollapsed(true);}else if(previouslyLoggedIn)setAuthCollapsed(false);wineInstall_=data.value("wine_install_available").toBool();kakaoInstall_=data.value("kakao_install_available").toBool();
         const auto stage=data.value("stage").toString();startAvailable_=data.value("package_installed").toBool()&&!clientReady_&&(stage=="installed_client_stopped"||stage=="installed_launch_timed_out");
         installation_->setText(data.value("label").toString(tr("설치 상태 미확인"))+ (clientReady_?(accountLoggedIn_?tr(" · 로그인 확인"):tr(" · 실행 확인 (로그인 미확인)")):QString()));
-        if(loginFlow_){
-            if(accountLoggedIn_){clearLoginFlow();installationTimer_->stop();status(tr("이미 로그인되어 있어 인증 정보를 지웠습니다."));return;}
+        if(prepareFlow_){
+            if(accountLoggedIn_){clearPrepareFlow();installationTimer_->stop();status(tr("이미 로그인되어 있습니다. 최근 채팅 목록을 조회하세요."));return;}
             if(data.value("result").toString()=="failed"&&(wineRequested_||kakaoRequested_||startRequested_)){
-                clearLoginFlow();installationTimer_->stop();status(tr("설치 또는 실행 실패. 인증 정보를 지웠습니다. 상태를 확인하고 다시 로그인하세요."));return;
+                clearPrepareFlow();installationTimer_->stop();status(tr("설치 또는 실행 실패. 상태를 확인하고 다시 준비 요청하세요."));return;
             }
-            advanceLoginFlow();return;
+            advancePrepareFlow();return;
         }
         if(clientReady_||wineInstall_||kakaoInstall_||startAvailable_||data.value("result").toString()=="failed")installationTimer_->stop();
         else if(!installationTimer_->isActive())installationTimer_->start();
         if(accountLoggedIn_)status(tr("카카오톡 로그인 상태를 확인했어요. 최근 채팅 목록을 조회하세요."));
-        else if(clientReady_&&!loginSubmitted_)status(tr("카카오톡 실행 확인. 기존 로그인 상태라면 최근 채팅을 조회하고, 아니면 로그인하세요."));
-        else if(startAvailable_)status(tr("설치된 카카오톡이 중지되어 있습니다. 실행 버튼을 눌러 주세요."));
-        else if(!clientReady_&&(wineInstall_||kakaoInstall_))status(tr("서버 설치가 필요합니다. 설치 시작을 눌러 주세요."));
+        else if(clientReady_)status(tr("카카오톡 실행 확인. 웹 화면 연결에서 직접 로그인 및 모바일 인증을 완료한 뒤 상태를 조회하세요."));
+        else if(startAvailable_)status(tr("설치된 카카오톡이 중지되어 있습니다. 카카오톡 준비 버튼을 눌러 주세요."));
+        else if(!clientReady_&&(wineInstall_||kakaoInstall_))status(tr("서버 설치가 필요합니다. 카카오톡 준비를 눌러 주세요."));
     });
 }
-void MainWindow::clearLoginFlow(){
-    loginFlow_=wineRequested_=kakaoRequested_=startRequested_=false;
-    loginDeadline_->stop();
-    pendingAccount_.fill(QChar(0));pendingAccount_.clear();
-    pendingPassword_.fill(QChar(0));pendingPassword_.clear();
+void MainWindow::clearPrepareFlow(){
+    prepareFlow_=wineRequested_=kakaoRequested_=startRequested_=false;
+    prepareDeadline_->stop();
 }
-void MainWindow::installOrLogin(){
-    if(!connected_||busy_||accountLoggedIn_||loginFlow_)return;
-    if(account_->text().trimmed().isEmpty()||password_->text().isEmpty()){status(tr("카카오톡 아이디와 비밀번호를 입력하세요."));return;}
-    if(!clientReady_&&QMessageBox::question(this,tr("서버 설치 / 실행 후 로그인"),tr("필요한 서버 설치 및 실행 작업을 각 한 번씩 요청합니다. 로그인 정보는 이 앱 메모리에 최대 10분만 보관하고, 연결이 끊기면 지웁니다. 계속할까요?"))!=QMessageBox::Yes)return;
-    pendingAccount_=account_->text();pendingPassword_=password_->text();password_->clear();account_->clear();
-    loginFlow_=true;wineRequested_=kakaoRequested_=startRequested_=false;loginDeadline_->start();
-    status(tr("서버 상태 확인 및 로그인 준비 중…"));refreshInstallation();
+void MainWindow::prepareKakao(){
+    if(!connected_||busy_||clientReady_||prepareFlow_)return;
+    if(QMessageBox::question(this,tr("카카오톡 준비"),tr("필요한 서버 설치 및 실행 작업을 각각 한 번씩 요청합니다. 로그인은 웹 화면 연결에서 직접 진행하세요. 계속할까요?"))!=QMessageBox::Yes)return;
+    prepareFlow_=true;wineRequested_=kakaoRequested_=startRequested_=false;prepareDeadline_->start();
+    status(tr("서버 설치 / 실행 상태 확인 중…"));refreshInstallation();
 }
-void MainWindow::advanceLoginFlow(){
-    if(!loginFlow_||busy_||!connected_)return;
+void MainWindow::advancePrepareFlow(){
+    if(!prepareFlow_||busy_||!connected_)return;
     if(clientReady_){
-        const QJsonObject body{{"username",pendingAccount_},{"password",pendingPassword_}};
-        clearLoginFlow();installationTimer_->stop();status(tr("로그인 폼 확인 및 제출 중…"));
-        request("POST","/v1/desktop-app/kakao/login",body,[this](const ApiResult &r){
-            if(!r.ok()){fail(r,tr("카카오톡 로그인"));return;}
-            if(r.body.value("state")!="submitted_unconfirmed"){status(tr("로그인 제출 결과를 확인하지 못했습니다. 중복 요청하지 말고 상태를 조회하세요."));return;}
-            loginSubmitted_=true;status(tr("로그인 버튼 제출 결과입니다. 모바일 인증이 필요할 수 있습니다. 인증 완료 후 상태를 조회하세요."));
-        });return;
+        clearPrepareFlow();installationTimer_->stop();
+        status(tr("카카오톡 실행 준비 완료. 웹 화면 연결에서 직접 로그인 및 모바일 인증을 진행하세요."));return;
     }
     QString path;QJsonObject body;
     if(wineInstall_&&!wineRequested_){wineRequested_=true;path="/v1/desktop-app/wine/install";}
@@ -279,13 +450,13 @@ void MainWindow::advanceLoginFlow(){
     }
     request("POST",path,body,[this](const ApiResult &r){
         if(!r.ok()){fail(r,tr("설치 / 실행 요청"));return;}
-        if(!loginFlow_)return;
+        if(!prepareFlow_)return;
         status(tr("설치 / 실행 요청 접수. 완료될 때까지 상태만 확인합니다."));
         if(!installationTimer_->isActive())installationTimer_->start();
     });
 }
 void MainWindow::refreshRooms(){
-    if(!connected_||busy_||loginFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!compose_->toPlainText().isEmpty())return;
+    if(!connected_||busy_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!compose_->toPlainText().isEmpty())return;
     resetRoom();recent_->clear();favorites_->clear();
     request("GET","/v1/desktop-app/rooms",{},[this](const ApiResult &r){
         if(!r.ok()){fail(r,tr("채팅 목록 조회"));return;}
@@ -304,7 +475,7 @@ void MainWindow::refreshRooms(){
     });
 }
 void MainWindow::chooseRoom(QListWidgetItem *item){
-    if(!connected_||busy_||loginFlow_||!item||staged_||draftUncertain_||!pendingId_.isEmpty())return;
+    if(!connected_||busy_||prepareFlow_||!item||staged_||draftUncertain_||!pendingId_.isEmpty())return;
     auto row=item->data(Qt::UserRole).toJsonObject();
     const auto rowId=row.value("id").toString();
     if(rowId.isEmpty()||rowId==openedRowId_)return; // 같은 항목의 재클릭/더블클릭은 다시 열지 않음
@@ -383,9 +554,9 @@ void MainWindow::renderMessages(const QJsonObject &data){
         auto row=value.toObject();const auto direction=row.value("direction").toString();
         auto *line=new QWidget(scroll_->widget());auto *layout=new QHBoxLayout(line);layout->setContentsMargins(4,0,4,0);
         auto *bubble=new QWidget(line);bubble->setObjectName(direction=="outgoing"?"outgoingBubble":direction=="incoming"?"incomingBubble":"unknownBubble");
-        bubble->setMaximumWidth(560);bubble->setStyleSheet(direction=="outgoing"?"QWidget#outgoingBubble{background:#FEE500;border-radius:10px;}":direction=="incoming"?"QWidget#incomingBubble{background:#fff;border:1px solid #d7dde4;border-radius:10px;}":"QWidget#unknownBubble{background:#edf0f3;border-radius:10px;}");
+        bubble->setMaximumWidth(560);
         auto *box=new QVBoxLayout(bubble);box->setContentsMargins(12,8,12,8);box->setSpacing(5);
-        auto *directionLabel=plainLabel(direction=="outgoing"?tr("나"):direction=="incoming"?tr("상대방"):tr("방향 미확인"),bubble);directionLabel->setStyleSheet("font-size:11px;color:#444;");box->addWidget(directionLabel);
+        auto *directionLabel=plainLabel(direction=="outgoing"?tr("나"):direction=="incoming"?tr("상대방"):tr("방향 미확인"),bubble);directionLabel->setProperty("role","bubbleMeta");box->addWidget(directionLabel);
         auto body=row.value("body").toString(row.value("text").toString());
         const auto readStatus=row.value("status").toString();
         if(body.isEmpty()||(!readStatus.isEmpty()&&readStatus!="read"))body=tr("본문을 확인하지 못했어요.");
@@ -393,10 +564,10 @@ void MainWindow::renderMessages(const QJsonObject &data){
         const auto preview=row.value("link_preview").toObject();
         if((readStatus.isEmpty()||readStatus=="read")&&!preview.value("title").toString().isEmpty()&&!preview.value("domain").toString().isEmpty()){
             auto *card=plainLabel(tr("링크 미리보기: ")+preview.value("title").toString()+QStringLiteral("\n")+preview.value("domain").toString(),bubble);
-            card->setStyleSheet("font-size:11px;color:#555;");box->addWidget(card);
+            card->setProperty("role","bubbleMeta");box->addWidget(card);
         }
         QString stamp=row.value("date").toString();const QString time=row.value("timestamp").toString();if(!time.isEmpty())stamp+=(stamp.isEmpty()?"":" ")+time;
-        if(!stamp.isEmpty()) {auto *meta=plainLabel(stamp,bubble);meta->setObjectName("bubbleTimestamp");meta->setStyleSheet("font-size:11px;color:#555;");box->addWidget(meta);}
+        if(!stamp.isEmpty()) {auto *meta=plainLabel(stamp,bubble);meta->setObjectName("bubbleTimestamp");box->addWidget(meta);}
         if(direction=="outgoing"){layout->addStretch(1);layout->addWidget(bubble);}
         else if(direction=="incoming"){layout->addWidget(bubble);layout->addStretch(1);}
         else {layout->addStretch(1);layout->addWidget(bubble);layout->addStretch(1);}

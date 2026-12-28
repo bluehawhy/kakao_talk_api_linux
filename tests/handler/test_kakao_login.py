@@ -4,6 +4,8 @@ from io import StringIO
 import unittest
 from unittest.mock import MagicMock, call, patch
 
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 import httpx
 from app import main
@@ -12,7 +14,12 @@ from app.main import _native_login as native_login_runner
 
 class KakaoLoginTests(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(main.app)
+        # Preserve source-only regression coverage of the former internal
+        # native helper. This fixture is NOT the production app/router.
+        fixture=FastAPI()
+        fixture.add_api_route("/v1/session/login",main.login,methods=["POST"])
+        fixture.add_exception_handler(RequestValidationError,main._validate_chat_observation)
+        self.client = TestClient(fixture)
         self.payload = {"username":"fixture@example.invalid", "password":"fixture-only"}
         self.headers = {"Authorization":"Bearer viewer-fixture-token"}
         self.validate = self.enterContext(patch.object(main.httpx,"get",return_value=httpx.Response(200)))
@@ -145,3 +152,18 @@ class KakaoLoginTests(unittest.TestCase):
             resize.assert_not_called()
         self.desktop.capture_foreground_png.assert_not_called()
         self.desktop.recognize_screen.assert_not_called()
+
+
+    def test_production_direct_kakao_credentials_routes_retired(self):
+        from app import gateway
+        for api in (main.app,gateway.app):
+            client=TestClient(api)
+            for path in ("/v1/session/login","/v1/session/login/step","/v1/desktop-app/kakao/login"):
+                for headers in ({},self.headers):
+                    response=client.post(path,json=self.payload,headers=headers)
+                    self.assertEqual(response.status_code,410)
+                    self.assertEqual(response.json()["detail"]["code"],"direct_kakao_login_removed")
+                    self.assertNotIn(self.payload["password"],response.text)
+        self.native.assert_not_called()
+        self.make.assert_not_called()
+        self.validate.assert_not_called()

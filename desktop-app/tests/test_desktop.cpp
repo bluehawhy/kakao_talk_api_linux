@@ -21,7 +21,7 @@ public:
     bool staleFavorite=false, ambiguousFavorite=false;
     int rebindCalls=0;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
-    bool loggedIn=false,credentialsExact=false;
+    bool loggedIn=false;
     bool wrongRoom=false, sessionBodyEmpty=false;
     void request(const QString &method,const QString &path,const QJsonObject &body,
                  std::function<void(ApiResult)> done) override {
@@ -40,7 +40,6 @@ public:
         else if(path=="/v1/desktop-app/lifecycle"){++startCalls;}
         else if(path=="/v1/desktop-app/kakao/login"){
             ++loginCalls;
-            credentialsExact=body.value("username")=="synthetic-account"&&body.value("password")=="synthetic-password";
             result.body={{"state","submitted_unconfirmed"}};
         }
         else if(path=="/v1/desktop-app/rooms" && method=="GET"){
@@ -120,17 +119,17 @@ private slots:
         QCOMPARE(recent->count(),0);
         QCOMPARE(favorites->count(),0);
     }
-    void loginSecretsMasked(){
+    void deviceCodeMaskedAndAccountCredentialsNotCollected(){
         FakeApi api;
         MainWindow window(&api);
         auto *code=window.findChild<QLineEdit*>("deviceCode");
-        auto *kakao=window.findChild<QLineEdit*>("kakaoPassword");
-        QVERIFY(code && kakao);
-        QVERIFY(!window.findChild<QLineEdit*>("viewerPassword"));
+        QVERIFY(code);
         QCOMPARE(code->echoMode(),QLineEdit::Password);
-        QCOMPARE(kakao->echoMode(),QLineEdit::Password);
         QVERIFY(code->text().isEmpty());
-        QVERIFY(kakao->text().isEmpty());
+        QVERIFY(!window.findChild<QLineEdit*>("viewerPassword"));
+        QVERIFY(!window.findChild<QLineEdit*>("kakaoAccount"));
+        QVERIFY(!window.findChild<QLineEdit*>("kakaoPassword"));
+        QVERIFY(!window.findChild<QPushButton*>("kakaoLogin"));
     }
     void invalidServerUrlDoesNotCallApi(){
         FakeApi api;
@@ -163,6 +162,9 @@ private slots:
         called=false;
         api.request("POST","/v1/desktop/session",{},callback);
         QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
+        called=false;
+        api.request("POST","/v1/desktop-app/kakao/login",{},callback);
+        QVERIFY(called);QCOMPARE(result.errorCode,QString("invalid_api_url"));
         const QByteArray token(43,'x');
         api.setDeviceToken(token);
         QVERIFY(api.hasDeviceToken());QVERIFY(!api.hasViewerToken());
@@ -190,30 +192,27 @@ private slots:
         another.setBaseUrl(QUrl("https://synthetic.invalid/admission"));
         QVERIFY(!another.restoreDeviceToken());
     }
-    void oneClickInstallationAndLogin(){
+    void prepareInstallationAndManualLoginOnly(){
         FakeApi api;
         api.installationStage=0;
         MainWindow window(&api);
         window.show();
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         auto field=[&](const char *name){return window.findChild<QLineEdit*>(name);};
-        field("serverUrl")->setText("https://synthetic.invalid/install-login");
+        field("serverUrl")->setText("https://synthetic.invalid/install");
         field("deviceCode")->setText("synthetic-code");
         btn("enrollDevice")->click();
         btn("connectServer")->click();
-        QVERIFY(btn("kakaoLogin")->isEnabled());
-        field("kakaoAccount")->setText("synthetic-account");
-        field("kakaoPassword")->setText("synthetic-password");
+        QVERIFY(btn("prepareKakao")->isEnabled());
+        QVERIFY(!field("kakaoAccount"));QVERIFY(!field("kakaoPassword"));
         QTimer::singleShot(0,&window,[]{
             auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
             if(dialog)dialog->button(QMessageBox::Yes)->click();
         });
-        btn("kakaoLogin")->click();
+        btn("prepareKakao")->click();
         QCOMPARE(api.wineCalls,1);QCOMPARE(api.loginCalls,0);
-        QVERIFY(field("kakaoAccount")->text().isEmpty());
-        QVERIFY(field("kakaoPassword")->text().isEmpty());
-        QVERIFY(!btn("kakaoLogin")->isEnabled());
-        QVERIFY(btn("cancelLogin")->isVisible());
+        QVERIFY(!btn("prepareKakao")->isEnabled());
+        QVERIFY(btn("cancelPrepare")->isVisible());
         btn("refreshInstallation")->click();QCOMPARE(api.wineCalls,1);
         api.installationStage=1;
         btn("refreshInstallation")->click();QCOMPARE(api.kakaoCalls,1);
@@ -222,17 +221,16 @@ private slots:
         btn("refreshInstallation")->click();QCOMPARE(api.startCalls,1);
         btn("refreshInstallation")->click();QCOMPARE(api.startCalls,1);
         api.installationStage=3;
-        btn("refreshInstallation")->click();QCOMPARE(api.loginCalls,1);
-        QVERIFY(api.credentialsExact);
-        btn("refreshInstallation")->click();QCOMPARE(api.loginCalls,1);
-        QVERIFY(!btn("cancelLogin")->isVisible());
+        btn("refreshInstallation")->click();QCOMPARE(api.loginCalls,0);
+        QVERIFY(!btn("cancelPrepare")->isVisible());
+        QVERIFY(btn("openLoginWeb")->isVisible());
+        // Never open the real web login page from automated tests.
+        btn("refreshInstallation")->click();QCOMPARE(api.loginCalls,0);
         api.loggedIn=true;
         btn("refreshInstallation")->click();
-        QVERIFY(!field("kakaoAccount")->isVisible());
-        QVERIFY(!field("kakaoPassword")->isVisible());
-        QVERIFY(!btn("kakaoLogin")->isVisible());
-        QVERIFY(btn("kakaoLogout")->isVisible());
-        QVERIFY(!btn("kakaoLogout")->isEnabled());
+        QVERIFY(!btn("openLoginWeb")->isVisible());
+        QVERIFY(!field("kakaoAccount"));QVERIFY(!field("kakaoPassword"));
+        QCOMPARE(api.loginCalls,0);
     }
     void staleFavoriteRebindExplicitly(){
         FakeApi api;

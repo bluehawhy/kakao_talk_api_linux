@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from urllib.parse import urlsplit
 
 import httpx
 import websockets
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 
 DESKTOP_URL = os.environ.get("KAKAO_DESKTOP_URL", "http://fn-kakao-desktop:8100").rstrip("/")
 VIEWER_URL = os.environ.get("KAKAO_VIEWER_URL", "http://fn-kakao-viewer:6080").rstrip("/")
@@ -78,12 +79,48 @@ async def proxy_http(path: str, request: Request) -> Response:
     if any(path == prefix or path.startswith(prefix + "/")
            for prefix in ("internal", "mcp", "v1/desktop/dot-screen", "v1/desktop/chat-send/app-device-admin")):
         return Response(status_code=404)
+    if path.rstrip("/") in {"v1/session/login","v1/session/login/step","v1/desktop-app/kakao/login"}:
+        return Response(b'{"detail":{"code":"direct_kakao_login_removed"}}',status_code=410,
+                        media_type="application/json",headers={"Cache-Control":"no-store"})
     base = upstream_for(path)
     suffix = "/" + path if path else "/"
     query = request.url.query
     url = base + suffix + (("?" + query) if query else "")
     headers = {key: value for key, value in request.headers.items()
                if key.lower() not in HOP_HEADERS}
+    if request.method=="GET" and (path=="v1/desktop-app/windows-download/default" or
+            re.fullmatch(r"v1/desktop-app/windows-build/[a-f0-9-]{36}/download",path)):
+        # Only the two exact package routes use bounded streaming. Do not
+        # buffer 20+ MiB of an executable archive in the gateway process.
+        client=httpx.AsyncClient(follow_redirects=False,timeout=httpx.Timeout(90.0,connect=5.0))
+        try:
+            upstream=await client.send(client.build_request("GET",url,headers=headers),stream=True)
+            if upstream.status_code not in {200,206}:
+                try:
+                    if 300<=upstream.status_code<400:
+                        return Response(b'{"detail":{"code":"service_unavailable"}}',status_code=502,media_type="application/json")
+                    # Error bodies are always tiny fixed project errors.
+                    chunks=bytearray()
+                    async for chunk in upstream.aiter_bytes():
+                        chunks.extend(chunk)
+                        if len(chunks)>4096:
+                            return Response(status_code=502)
+                    return Response(bytes(chunks),status_code=upstream.status_code,media_type="application/json")
+                finally:
+                    await upstream.aclose()
+                    await client.aclose()
+            response_headers={key:value for key,value in upstream.headers.items() if key.lower() not in HOP_HEADERS}
+            async def stream():
+                try:
+                    async for chunk in upstream.aiter_raw():
+                        yield chunk
+                finally:
+                    await upstream.aclose()
+                    await client.aclose()
+            return StreamingResponse(stream(),status_code=upstream.status_code,headers=response_headers)
+        except httpx.HTTPError:
+            await client.aclose()
+            return Response(b'{"detail":{"code":"service_unavailable"}}',status_code=502,media_type="application/json")
     try:
         async with httpx.AsyncClient(follow_redirects=False, timeout=30.0) as client:
             upstream = await client.request(

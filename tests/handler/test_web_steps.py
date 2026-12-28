@@ -138,8 +138,8 @@ class FlowTests(unittest.TestCase):
         def auth(value):
             if value!="Bearer fixture":raise HTTPException(401)
         with patch.object(main,"authorize_viewer_session",side_effect=auth), patch.object(main._login_steps,"run") as f:
-            self.assertEqual(client.post(path,json={"action":"account","username":"a@example.invalid"}).status_code,401)
-            self.assertEqual(client.post(path,json={"action":"account","username":"a@example.invalid","password":"b"},headers=as_user).status_code,422)
+            self.assertEqual(client.post(path,json={"action":"account","username":"a@example.invalid"}).status_code,410)
+            self.assertEqual(client.post(path,json={"action":"account","username":"a@example.invalid","password":"b"},headers=as_user).status_code,410)
             f.assert_not_called()
 
     def test_login_validation_never_echoes_credentials(self):
@@ -147,7 +147,7 @@ class FlowTests(unittest.TestCase):
         client=TestClient(main.app)
         sentinel="secret-fixture-"+("x"*300)
         result=client.post("/v1/session/login/step",json={"action":"password","password":sentinel})
-        self.assertEqual(result.status_code,422)
+        self.assertEqual(result.status_code,410)
         self.assertNotIn(sentinel,result.text)
 
     def test_legacy_history_ocr_is_blocked_before_any_chat_or_archive_action(self):

@@ -164,38 +164,151 @@
     footer { color: #9aa6bd; font-size: 13px; line-height: 1.6; padding: 2px; }
     @media (max-width: 620px) { main { width: min(100% - 20px, 1180px); padding-top: 22px; } header { display:block; } .status { display:inline-block; margin-top:14px; } .screen { height:58vh; min-height:300px; } }
 
+    /* General chat: frosted-ice glass with a solid, legible no-filter fallback. */
     #general-app[hidden], #developer-app[hidden], #general-app [hidden] { display:none!important; }
-    .app-nav { width:min(1180px,calc(100% - 32px)); margin:20px auto 0; display:flex; gap:8px; }
-    .app-nav button[aria-pressed="true"] { background:#e9c94b;color:#26210d;border-color:#e9c94b; }
-    #general-app { padding-top:20px; }
-    #general-app .app-card { padding:16px; }
-    #general-app .app-fields { display:flex;gap:8px;flex-wrap:wrap;align-items:center; }
+    body:has(#general-app) {
+      background:#e9edf5;
+      background-image:radial-gradient(ellipse at 4% 4%,#d0e7fd 0,transparent 43%),
+        radial-gradient(ellipse at 96% 8%,#e6dafa 0,transparent 45%),
+        radial-gradient(ellipse at 80% 88%,#ddf1eb 0,transparent 45%),
+        linear-gradient(145deg,#f5f7fb,#e4ebf5 60%,#edf2f8);
+      background-attachment:fixed;
+    }
+    #general-app {
+      --ink:#20324a;--muted:#556880;--edge:rgba(255,255,255,.84);
+      --line:#cbd6e5;--white:#fff;--accent:#f4d55d;--accent-deep:#3c3010;
+      --shadow:0 16px 50px #50627c16,0 3px 12px #4e647315;
+      padding-top:48px;padding-bottom:12px;color:var(--ink);color-scheme:light;
+    }
+    #general-app header { align-items:center;display:flex;gap:20px;justify-content:space-between;margin:0 0 30px; }
+    #general-app .app-brand { display:flex;align-items:center;gap:17px;min-width:0; }
+    #general-app .app-emblem { flex:0 0 62px;width:62px;height:62px;border-radius:21px;position:relative;
+      display:grid;place-content:center;background:linear-gradient(145deg,#fff8ca,#f1cf49);
+      border:1px solid #fff8cd;box-shadow:0 10px 25px #bc9b343a,inset 0 1px 2px #fff8; }
+    #general-app .app-emblem::before { content:"";width:32px;height:25px;border-radius:50%;background:#403218;
+      box-shadow:inset 0 2px 3px #594021; }
+    #general-app .app-emblem::after { content:"";width:9px;height:10px;position:absolute;top:57%;left:29%;transform:rotate(30deg);background:#403218;clip-path:polygon(0 0,100% 0,0 100%); }
+    #general-app .app-eyebrow { margin:0 0 4px;font-size:11px;font-weight:750;letter-spacing:.15em;color:#57718b;text-transform:uppercase; }
+    #general-app h1 { font-size:clamp(27px,4vw,38px);font-weight:760;letter-spacing:-.055em;color:#24344d;line-height:1.1; }
+    #general-app .subtitle { color:var(--muted);font-size:13px;line-height:1.67;white-space:normal; }
+    #general-app .app-top-label { border:1px solid #fff9;background:#f8fbfdc2;border-radius:999px;color:#455b75;font-size:12px;font-weight:650;padding:9px 14px;white-space:nowrap;box-shadow:0 3px 12px #62788e12; }
+    #general-app .app-card {
+      margin-bottom:18px;padding:24px;border:1px solid var(--edge);border-radius:24px;
+      background:#f7faff;box-shadow:var(--shadow);min-width:0;
+    }
+    @supports ((backdrop-filter:blur(16px)) or (-webkit-backdrop-filter:blur(16px))) {
+      #general-app .app-card {
+        background:linear-gradient(150deg,rgba(255,255,255,.83),rgba(245,250,255,.54));
+        -webkit-backdrop-filter:blur(24px) saturate(125%);backdrop-filter:blur(24px) saturate(125%);
+      }
+    }
+    #general-app .app-card h2 { color:var(--ink);font-size:18px;font-weight:720;letter-spacing:-.035em; }
+    #general-app .app-card-head { display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:13px; }
+    #general-app .app-section-label { color:#607892;font-size:10px;font-weight:800;letter-spacing:.12em;display:block;margin-bottom:5px;text-transform:uppercase; }
+    #general-app #app-status,#general-app #app-install-status { display:inline-flex;align-items:center;gap:7px;
+      margin:10px 0 16px;padding:8px 12px;color:#385572;background:#e6f0fa;border-radius:12px;
+      border:1px solid #d5e4f1;line-height:1.45;font-size:13px;font-weight:620;max-width:100%; }
+    #general-app #app-status::before,#general-app #app-install-status::before { content:"";width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:#708eaa; }
+    #general-app #app-install-status:empty { display:none; }
+    #general-app .app-fields,#general-app .controls { display:flex;gap:10px;flex-wrap:wrap;align-items:center; }
     #general-app .app-fields input { flex:1;min-width:150px; }
-    #general-app .app-layout { display:grid;grid-template-columns:minmax(180px,280px) minmax(0,1fr);gap:12px; }
-    #general-app .app-rooms { list-style:none;margin:8px 0;padding:0;display:grid;gap:6px; }
-    #general-app .app-rooms li { display:flex;gap:6px;align-items:center; }
-    #general-app .app-rooms li button:first-child { flex:1;text-align:left;overflow-wrap:anywhere;min-width:0;white-space:normal; }
-    #general-app #app-messages { min-height:200px;max-height:56vh;overflow:auto;display:flex;flex-direction:column;gap:10px;padding:10px;background:#111723;border-radius:9px; }
-    #general-app .app-bubble { align-self:flex-start;max-width:85%;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;border-radius:12px;background:#30394d; }
-    #general-app .app-bubble.outgoing { align-self:flex-end;background:#fee500;color:#282313; }
-    #general-app .app-bubble.unknown { align-self:center;background:#202839;color:#bbc6d7; }
-    #general-app .app-bubble small { display:block;opacity:.8;margin-top:6px; }
-    #general-app textarea { width:100%;min-height:75px;resize:vertical;border-radius:9px;background:#252d3d;color:#eef2ff;border:1px solid #47536c;padding:10px;font:inherit; }
-    #developer-app[data-mode="screen"] > :not(#login-card):not(#screen-panel):not(header) { display:none!important; }
-    @media(max-width:620px){#general-app .app-layout{grid-template-columns:1fr} #general-app .app-fields input{min-width:100%;}}
+    #general-app input,#general-app button,#general-app textarea,#general-app select {
+      color:var(--ink);font:inherit;font-size:14px;
+      border:1px solid #bfccdd;border-radius:13px;background:#ffffffa8;padding:11px 14px;min-height:44px;
+    }
+    #general-app input::placeholder,#general-app textarea::placeholder { color:#65778c;opacity:1; }
+    #general-app button { font-weight:650;box-shadow:0 2px 8px #3855740a;transition:background .18s,border-color .18s,box-shadow .18s;white-space:normal; }
+    #general-app button:hover:not(:disabled) { background:white;border-color:#8da6bf;box-shadow:0 4px 13px #4b637b14; }
+    #general-app button:disabled { opacity:1;color:#6b7d90;background:#e9eff5;border-color:#d7e0eb;box-shadow:none;cursor:not-allowed; }
+    #general-app button:focus-visible,#general-app input:focus-visible,#general-app textarea:focus-visible,.app-dev-summary:focus-visible,.app-nav button:focus-visible { outline:3px solid #527ca8;outline-offset:3px; }
+    #general-app #app-enroll:not(:disabled),#general-app #app-connect:not(:disabled),#general-app #app-send:not(:disabled) {
+      background:linear-gradient(140deg,#fff0a8,#f2d263);border-color:#e5c650;color:var(--accent-deep);box-shadow:0 5px 13px #c6a94a2d;
+    }
+    #general-app #app-stage:not(:disabled) { background:#dcecfb;border-color:#b6cfe9;color:#244f79; }
+    #general-app #app-forget { color:#8a4e48; }
+    #general-app .app-security-note { display:flex;align-items:flex-start;gap:8px;margin:14px 0 0;padding:13px 15px;border-radius:14px;background:#ebf1f687;font-size:12px;line-height:1.65;color:#52677f; }
+    #general-app .app-security-note::before { content:"";width:9px;height:12px;border-radius:3px;background:#91a7ba;flex:0 0 9px;margin-top:4px; }
+    #general-app .app-layout { display:grid;grid-template-columns:minmax(235px,300px) minmax(0,1fr);gap:16px;align-items:start; }
+    #general-app .app-sidebar .controls,#general-app .app-conversation > .controls:first-child { justify-content:space-between; }
+    #general-app .app-sidebar .controls button,#general-app #app-room-refresh { min-height:36px;font-size:12px;padding:7px 10px; }
+    #general-app .app-rooms { list-style:none;margin:12px 0 22px;padding:0;display:grid;gap:7px; }
+    #general-app .app-rooms li { display:flex;flex-wrap:wrap;gap:5px;align-items:center; }
+    #general-app .app-rooms li button:first-child { flex:1;text-align:left;overflow-wrap:anywhere;min-width:0;white-space:normal;background:#fff9;border-color:#dbe4ee; }
+    #general-app .app-rooms li button:first-child:disabled { background:#e6edf4; }
+    #general-app .app-rooms li button:not(:first-child) { padding:8px 11px;min-width:42px; }
+    #general-app .app-rooms li button[aria-label="즐겨찾기 해제"] { color:#996900;border-color:#e2d39a;background:#fff5d4; }
+    #general-app .app-rooms li small,#general-app .app-sidebar > small { color:#52677f;font-size:12px;line-height:1.55; }
+    #general-app .app-rooms:empty::after { content:"표시할 항목이 없습니다";color:#667b90;font-size:12px;padding:10px 2px; }
+    #general-app .app-conversation { display:flex;flex-direction:column; }
+    #general-app #app-messages { min-height:320px;max-height:58vh;overflow:auto;display:flex;flex-direction:column;
+      gap:13px;margin-top:16px;padding:18px;background:linear-gradient(140deg,#e2eaf5,#edf3fb 65%,#e4ecf3);
+      border:1px solid #d2dfea;border-radius:19px;scrollbar-color:#bacbdb transparent; }
+    #general-app #app-messages:empty::before { content:"최근 채팅에서 대화방을 선택하면 메시지가 표시됩니다.";align-self:center;margin:auto 0;text-align:center;color:#637790;font-size:13px; }
+    #general-app .app-bubble { align-self:flex-start;max-width:84%;padding:12px 15px;white-space:pre-wrap;overflow-wrap:anywhere;color:#24364f;
+      border:1px solid #ffffff;border-radius:17px 17px 17px 5px;background:#ffffffed;box-shadow:0 3px 12px #3d587918;line-height:1.55;font-size:14px; }
+    #general-app .app-bubble.outgoing { align-self:flex-end;border-radius:17px 17px 5px 17px;border-color:#f0d66e;background:linear-gradient(130deg,#fff2b0,#fce088);color:#3e3217; }
+    #general-app .app-bubble.unknown { align-self:center;background:#e1e9f2;color:#4c627a;border-color:#c9d6e4;border-radius:15px;box-shadow:none; }
+    #general-app .app-bubble small { display:block;color:inherit;opacity:.86;font-size:11px;text-align:right;margin-top:7px; }
+    #general-app textarea { width:100%;min-height:90px;resize:vertical;line-height:1.6; }
+    #general-app .app-conversation .controls:last-of-type { margin-top:11px;justify-content:flex-end; }
+    #general-app #app-draft-status { color:#4d627a;font-size:12px;line-height:1.5;margin-top:12px;margin-bottom:0; }
+    #general-app #app-draft-status:empty { display:none; }
+    #general-app #app-windows-build-panel { padding:0;border-radius:12px;margin-top:12px;border:1px solid rgba(91,127,165,.22);background:rgba(255,255,255,.45); }
+    #general-app .app-build-summary { display:flex;align-items:center;gap:10px;padding:9px 13px;cursor:pointer;list-style:none;font-size:14px;color:#314b66; }
+    #general-app .app-build-summary::-webkit-details-marker { display:none; }
+    #general-app .app-build-summary::after { content:"+";font-size:19px;margin-left:3px;color:#567b9e; }
+    #general-app #app-windows-build-panel[open] > .app-build-summary::after { content:"−"; }
+    #general-app .app-build-summary:focus-visible { outline:3px solid #527ca8;outline-offset:3px; }
+    #general-app .app-build-badge { margin-left:auto;font-size:11px;color:#446482;background:#e4eef8;padding:4px 9px;border-radius:999px; }
+    #general-app .app-build-content { padding:0 20px 20px;color:#4e6680;font-size:13px; }
+    #general-app #app-windows-build-panel .app-build-grid { display:grid;grid-template-columns:1fr auto;align-items:center;gap:12px; }
+    #general-app #app-windows-build-panel button { min-height:40px; }
+    #general-app #app-windows-build-panel .app-build-grid { padding:12px 0;border-top:1px solid rgba(70,103,154,.14); }
+    #general-app #app-windows-build-panel input { display:block;width:100%;margin-top:8px;max-width:360px; }
+    #general-app #app-windows-build-panel progress { width:100%;height:7px;accent-color:#2179bb; }
+    #general-app .app-build-badge { display:inline-block;border-radius:20px;padding:5px 10px;background:rgba(53,110,168,.10);font-size:12px;letter-spacing:.02em;color:#345a7b;font-weight:600; }
+
+    #general-app[inert] { opacity:.69; }
+    .app-dev-disclosure { width:min(1180px,calc(100% - 32px));margin:8px auto 32px;border:1px solid #fff9;border-radius:18px;background:#f1f5fabb;color:#506781;box-shadow:0 4px 18px #60758d12; }
+    .app-dev-summary { padding:16px 20px;font-size:14px;font-weight:700;cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center;gap:8px; }
+    .app-dev-summary::-webkit-details-marker { display:none; }
+    .app-dev-summary::after { content:"+";color:#55728f;font-size:20px;font-weight:500; }
+    .app-dev-disclosure[open] > .app-dev-summary::after { content:"−"; }
+    .app-dev-summary small { font-weight:500;font-size:12px;color:#5a7188;margin-left:auto; }
+    #developer-app,.app-manual-surface { width:calc(100% - 24px);padding:18px 15px;margin:0 auto 12px;background:#151b27;border-radius:16px;color:#eef2ff;color-scheme:dark; }
+    @media(max-width:760px){
+      #general-app { padding-top:28px; }
+      #general-app .app-layout { grid-template-columns:1fr;gap:0; }
+      #general-app .app-card { padding:18px;border-radius:21px;margin-bottom:14px; }
+      #general-app .app-fields input { flex:1 1 100%;min-width:0; }
+      #general-app .app-fields button { flex:1 1 auto; }
+      #general-app .app-emblem { width:52px;height:52px;flex-basis:52px;border-radius:17px; }
+      #general-app .app-brand { gap:11px; }
+      #general-app .app-top-label { display:none; }
+      #general-app header { margin-bottom:22px; }
+      #general-app #app-messages { min-height:230px;max-height:52vh;padding:12px; }
+      #general-app #app-windows-build-panel .app-build-grid { grid-template-columns:1fr; }
+      .app-dev-disclosure { width:calc(100% - 20px); }
+      .app-dev-summary { padding:14px; }
+      .app-dev-summary small { display:none; }
+      #developer-app,.app-manual-surface { padding:10px;width:calc(100% - 12px); }
+    }
+    @media(prefers-reduced-motion:reduce){#general-app button{transition:none;}}
+    @media(prefers-contrast:more){#general-app .app-card{background:white;border:1px solid #71849d}#general-app input,#general-app textarea,#general-app button{border-color:#647a96}}
   </style>
 </head>
 <body>
 
-  <nav class="app-nav" aria-label="모드 선택">
-    <button id="app-mode-general" type="button" aria-pressed="true">채팅</button>
-    <button id="app-mode-screen" type="button" aria-pressed="false">화면</button>
-    <button id="app-mode-developer" type="button" aria-pressed="false">개발자 모드</button>
-  </nav>
   <main id="general-app">
-    <header><div><h1>카카오톡</h1><p class="subtitle">서버 카카오톡을 연결하고 채팅합니다.</p></div></header>
+    <header>
+      <div class="app-brand"><span class="app-emblem" aria-hidden="true"></span><div>
+        <p class="app-eyebrow">Private chat workspace</p><h1>카카오톡</h1>
+        <p class="subtitle">내 서버에서 이어가는 대화</p>
+      </div></div>
+      <span class="app-top-label">개인용 · 등록 기기 전용</span>
+    </header>
     <section class="card app-card" aria-label="서버 연결">
-      <h2>서버 연결</h2>
+      <div class="app-card-head"><div><span class="app-section-label">01 · Connect</span><h2>서버 연결</h2></div></div>
       <p id="app-status" role="status" aria-live="polite">등록 코드를 입력해 주세요.</p>
       <div class="app-fields">
         <label class="sr-only" for="app-register-code">일회용 등록 코드</label>
@@ -205,33 +318,43 @@
         <button id="app-disconnect" type="button" hidden>서버 연결 해제</button>
         <button id="app-forget" type="button" hidden>이 브라우저 등록 해제</button>
       </div>
-      <p class="subtitle">서버 터미널에서 관리자가 발급한 일회용 등록 코드를 입력하세요. 기기 등록은 이 브라우저 프로필의 안전한 인증 쿠키로 유지됩니다. 계정 비밀번호는 저장하지 않습니다.</p>
-    </section>
-    <section id="app-account-panel" class="card app-card" hidden aria-label="카카오톡 로그인">
-      <h2>카카오톡 연결 상태</h2>
-      <p id="app-install-status" role="status" aria-live="polite"></p>
-      <div class="app-fields">
-        <button id="app-status-refresh" type="button">상태 확인</button>
-        <button id="app-login-cancel" type="button" hidden>로그인 대기 취소</button>
-        <button id="app-kakao-logout" type="button" hidden disabled>카카오톡 계정 로그아웃 (UIA 미검증)</button>
+      <p class="app-security-note">서버 터미널에서 관리자가 발급한 일회용 등록 코드를 입력하세요. 기기 등록은 이 브라우저 프로필의 안전한 인증 쿠키로 유지됩니다. 웹은 카카오 계정 비밀번호를 받지 않습니다.</p>
+    <details id="app-windows-build-panel" class="app-build-panel" aria-label="Windows 앱 받기·빌드">
+      <summary class="app-build-summary"><strong>Windows 앱 받기·빌드</strong><span class="app-build-badge">Windows x64</span></summary>
+      <div class="app-build-content">
+      <p class="subtitle">기본 설치 파일을 받거나, 등록된 기기에서 원하는 이름으로 새로운 Windows 앱을 빌드할 수 있어요.</p>
+      <div class="app-build-grid">
+        <div><strong>기본 앱 다운로드</strong><p id="app-build-default-status" class="subtitle" aria-live="polite">설치 파일 확인 중</p></div>
+        <button id="app-build-default-download" type="button" disabled>기본 ZIP 받기</button>
       </div>
-      <form id="app-login-form" class="app-fields" hidden autocomplete="off">
-        <label class="sr-only" for="app-login-account">아이디</label>
-        <input id="app-login-account" autocomplete="username" maxlength="254" placeholder="카카오톡 아이디" required>
-        <label class="sr-only" for="app-login-password">비밀번호</label>
-        <input id="app-login-password" type="password" autocomplete="off" maxlength="256" placeholder="비밀번호" required>
-        <button id="app-login-submit" type="submit">로그인</button>
-      </form>
-      <p id="app-account-help" class="subtitle">로그인 버튼을 누르면 서버에 필요할 경우 설치와 실행을 먼저 요청합니다. 로그아웃 동작은 실제 UIA 검증 전까지 비활성화됩니다. 서버 연결 해제와는 다릅니다.</p>
+      <div class="app-build-grid">
+        <div><label for="app-build-basename"><strong>내 파일 이름</strong></label>
+          <input id="app-build-basename" type="text" value="KakaoDesktop" maxlength="40" autocomplete="off" spellcheck="false" aria-describedby="app-build-preview">
+          <p id="app-build-preview" class="subtitle"></p>
+        </div>
+        <button id="app-build-start" type="button" disabled>새 Windows 빌드</button>
+      </div>
+      <p id="app-build-access" class="subtitle">기기 등록 후 서버에 연결하면 빌드 권한을 확인합니다.</p>
+      <progress id="app-build-progress" aria-label="Windows 빌드 진행 중" hidden></progress>
+      <p id="app-build-status" role="status" aria-live="polite">파일 이름은 확장자 없이 입력하세요.</p>
+      <div class="controls"><button id="app-build-check" type="button" disabled>빌드 상태 확인</button><button id="app-build-download" type="button" disabled>내 ZIP 다운로드</button><button id="app-build-clear" type="button" hidden>완료 기록 지우기</button></div>
+      <small>새 빌드는 공개 저장소의 실제 Windows CI에서 실행되므로 파일 이름에 개인정보·비밀번호를 넣지 마세요. 기존 작업이 확인되지 않으면 다시 요청하지 않아요. ZIP을 풀고 해당 이름의 EXE를 DLL과 함께 실행하세요.</small>
+      </div>
+    </details>
+    </section>
+    <section id="app-account-panel" class="card app-card" hidden aria-label="카카오톡 연결 상태">
+      <div class="app-card-head"><div><span class="app-section-label">02 · Status</span><h2>카카오톡 연결 상태</h2></div><button id="app-status-refresh" type="button">상태 확인</button></div>
+      <p id="app-install-status" role="status" aria-live="polite"></p>
+      <p id="app-account-help" class="subtitle">카카오톡 계정 인증은 아래 화면 연결에서 실제 카카오톡 창으로 직접 진행하세요. 서버 연결 해제는 카카오톡 계정 로그아웃이 아닙니다.</p>
     </section>
     <div id="app-chat-layout" class="app-layout" hidden>
-      <section class="card app-card" aria-label="채팅 목록">
+      <section class="card app-card app-sidebar" aria-label="채팅 목록">
         <div class="controls"><h2>최근 채팅 5개</h2><button id="app-rooms-refresh" type="button">새로고침</button></div>
         <ul id="app-recent" class="app-rooms"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
         <small>즐겨찾기는 등록 기기별로 서버에 저장됩니다. 다시 연결할 방을 확인할 수 없다면 최근 채팅 목록을 새로고침하세요. 이름만으로 자동 연결하지 않습니다.</small>
       </section>
-      <section class="card app-card" aria-label="채팅 내용">
+      <section class="card app-card app-conversation" aria-label="채팅 내용">
         <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
         <div id="app-messages" role="log" aria-live="polite"></div>
         <p class="subtitle">서버 화면에서 확인된 메시지만 표시합니다. 표시된 날짜·시간만 사용합니다.</p>
@@ -241,23 +364,14 @@
         <p id="app-draft-status" role="status" aria-live="polite"></p>
       </section>
     </div>
+
   </main>
-  <main id="developer-app" data-mode="developer" hidden>
+  <details id="app-developer-disclosure" class="app-dev-disclosure">
+    <summary id="app-developer-summary" class="app-dev-summary" aria-expanded="false">개발자 도구 <small>수동 동작 · 진단 · 설정</small></summary>
+    <main id="developer-app" data-mode="developer" hidden>
     <header>
       <div><h1>카카오톡 가상 데스크톱</h1><p class="subtitle">서버에서 카카오톡 메시지를 전송하고 알림을 확인합니다.</p></div>
-      <div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div>
     </header>
-    <section class="card" id="login-card" aria-label="가상 데스크톱 연결">
-      <form class="control-row" id="viewer-login-form">
-        <strong class="row-title">화면연결</strong>
-        <label for="vnc-password">비밀번호</label>
-        <input id="vnc-password" type="password" lang="en" inputmode="text" autocapitalize="none" spellcheck="false" autocomplete="current-password" required maxlength="128" placeholder="화면연결 비밀번호" aria-describedby="viewer-password-keyboard-help">
-        <button type="submit" id="viewer-login-button">연결</button>
-      </form>
-      <div class="viewer-password-keyboard"><label><input id="viewer-password-english" type="checkbox" checked> 한글 자판을 영문으로 변환</label>
-        <small id="viewer-password-keyboard-help">직접 입력한 한글을 두벌식 영문 키로 바꿔요. 복사·붙여넣기와 자동완성은 그대로 유지합니다. 실제 한글 비밀번호라면 해제하세요. 한글 조합의 대·소문자를 정확히 복원할 수 없는 경우에는 영문 자판으로 입력하세요.</small>
-      </div>
-    </section>
     <details class="card fold" id="chat-panel" aria-labelledby="web-chat-send-title" open>
       <summary><span id="web-chat-send-title">카카오톡 채팅</span><small>채팅창 제어 · 말풍선 읽기 · 채팅 보내기</small></summary>
       <div class="fold-content">
@@ -348,25 +462,6 @@
       <p id="notice-archive-state" class="notice" role="status" aria-live="polite"></p>
       <ol id="notice-archive-list" aria-label="저장된 알림 미리보기"></ol>
     </section>
-    <details class="card fold" id="screen-panel">
-      <summary><span>화면 보기</span><small>캡처 · 새로고침 · 뷰어 전체화면</small></summary>
-      <div class="fold-content">
-        <section class="card" aria-label="가상 데스크톱 화면">
-          <div class="control-row screen-toolbar">
-            <strong class="row-title">화면 보기</strong>
-            <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
-            <button id="screen-refresh-button" type="button" disabled>새로고침</button>
-            <button id="bubble-preview-open" type="button" disabled>말풍선 보기</button>
-            <button id="fullscreen" type="button">뷰어 전체화면</button>
-          </div>
-          <div class="screen-label">화면 표시</div>
-          <div id="screen" class="screen">
-            <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
-            <div id="ocr-highlight" aria-hidden="true"></div>
-          </div>
-        </section>
-      </div>
-    </details>
     <details class="card fold" id="diagnostics-panel">
       <summary><span>개발자 도구</span><small>접근성 조회 · 동작 · 입력</small></summary>
       <div class="fold-content">
@@ -542,7 +637,7 @@
       </div>
     </details>
     <details class="card fold" id="settings-panel">
-      <summary><span>카카오톡 설정</span><small>실행 · 종료 · 재실행 · 설치 · 계정 로그인</small></summary>
+      <summary><span>카카오톡 설정</span><small>실행 · 종료 · 재실행 · 설치</small></summary>
       <div class="fold-content">
         <section class="card" aria-label="카카오톡 실행 제어">
           <div class="control-row">
@@ -566,21 +661,7 @@
           <div class="control-row"><strong class="row-title">기기 등록 관리</strong></div>
           <p class="ocr-summary" style="padding:0 16px 12px">등록 코드 발급, 등록 기기 조회 및 권한 철회는 서버 터미널에서 관리자만 수행합니다. 웹에서는 일회용 등록 코드로 이 브라우저를 등록할 수 있습니다.</p>
         </section>
-        <section class="card" aria-label="카카오톡 계정 로그인">
-          <form class="control-row account-login" id="kakao-login-form">
-            <strong class="row-title">카카오톡 로그인</strong>
-            <label class="sr-only" for="kakao-account">아이디</label>
-            <input id="kakao-account" name="username" type="text" autocomplete="username" required maxlength="254" placeholder="아이디 (이메일 또는 전화번호)">
-            <label class="sr-only" for="kakao-password">비밀번호</label>
-            <input id="kakao-password" name="password" type="password" autocomplete="current-password" required maxlength="256" placeholder="비밀번호">
-            <div class="controls" aria-label="로그인 단계별 조작">
-              <button id="kakao-login-account-step" type="button" disabled>1. 아이디 입력</button>
-              <button id="kakao-login-password-step" type="button" disabled>2. 비밀번호 입력</button>
-              <button id="kakao-login-button" type="button" disabled>3. 로그인 버튼 누르기</button>
-            </div>
-            <span id="kakao-login-notice" class="row-status" role="status" aria-live="polite">화면 연결 후 이용할 수 있습니다.</span>
-          </form>
-        </section>
+        <p class="ocr-summary" style="padding:0 16px 12px">카카오톡 계정 로그인은 아래 화면 연결의 실제 카카오톡 창에서 직접 진행하세요.</p>
       </div>
     </details>
     <dialog id="reinstall-dialog" class="reinstall-dialog" aria-labelledby="reinstall-title" aria-describedby="reinstall-description">
@@ -698,7 +779,44 @@
       <p id="self-room-status" class="notice" role="status" aria-live="polite"></p>
     </dialog>
     <footer>입력과 전송은 서버에서 실행됩니다. 화면 보기는 동작 검수용입니다.</footer>
-  </main>
+    </main>
+  </details>
+  <details id="app-screen-disclosure" class="app-dev-disclosure">
+    <summary id="app-screen-summary" class="app-dev-summary" aria-expanded="false">화면 연결 <small>실제 카카오톡 창 · 직접 로그인</small></summary>
+    <div class="app-manual-surface">
+      <header><div><h1>가상 데스크톱</h1><p class="subtitle">화면 연결 후 실제 카카오톡 창에서 직접 로그인하세요.</p></div><div id="status" class="status" data-kind="wait" role="status" aria-live="polite">상태 확인 중</div></header>
+    <section class="card" id="login-card" aria-label="가상 데스크톱 연결">
+      <form class="control-row" id="viewer-login-form">
+        <strong class="row-title">화면연결</strong>
+        <label for="vnc-password">비밀번호</label>
+        <input id="vnc-password" type="password" lang="en" inputmode="text" autocapitalize="none" spellcheck="false" autocomplete="current-password" required maxlength="128" placeholder="화면연결 비밀번호" aria-describedby="viewer-password-keyboard-help">
+        <button type="submit" id="viewer-login-button">연결</button>
+      </form>
+      <div class="viewer-password-keyboard"><label><input id="viewer-password-english" type="checkbox" checked> 한글 자판을 영문으로 변환</label>
+        <small id="viewer-password-keyboard-help">직접 입력한 한글을 두벌식 영문 키로 바꿔요. 복사·붙여넣기와 자동완성은 그대로 유지합니다. 실제 한글 비밀번호라면 해제하세요. 한글 조합의 대·소문자를 정확히 복원할 수 없는 경우에는 영문 자판으로 입력하세요.</small>
+      </div>
+    </section>
+    <details class="card fold" id="screen-panel">
+      <summary><span>화면 보기</span><small>캡처 · 새로고침 · 뷰어 전체화면</small></summary>
+      <div class="fold-content">
+        <section class="card" aria-label="가상 데스크톱 화면">
+          <div class="control-row screen-toolbar">
+            <strong class="row-title">화면 보기</strong>
+            <button id="screen-capture-button" type="button" disabled>화면 캡쳐</button>
+            <button id="screen-refresh-button" type="button" disabled>새로고침</button>
+            <button id="bubble-preview-open" type="button" disabled>말풍선 보기</button>
+            <button id="fullscreen" type="button">뷰어 전체화면</button>
+          </div>
+          <div class="screen-label">화면 표시</div>
+          <div id="screen" class="screen">
+            <div id="screen-message" class="screen-message"><strong id="message-title">로그인 후 화면을 연결합니다.</strong><span id="message-detail">가상 화면 비밀번호를 입력하세요.</span></div>
+            <div id="ocr-highlight" aria-hidden="true"></div>
+          </div>
+        </section>
+      </div>
+    </details>
+    </div>
+  </details>
   <script>
     // Translate only directly typed modern Korean keyboard input. The browser
     // cannot force the OS IME into English. Passwords remain masked; pasted and
@@ -798,10 +916,6 @@
     const installButton = document.getElementById("install-button");
     const installationStatus = document.getElementById("installation-status");
     const reinstallDialog = document.getElementById("reinstall-dialog");
-    const kakaoLoginButton = document.getElementById("kakao-login-button");
-    const kakaoAccountInput = document.getElementById("kakao-account");
-    const kakaoPasswordInput = document.getElementById("kakao-password");
-    const kakaoLoginNotice = document.getElementById("kakao-login-notice");
     const screenCaptureButton = document.getElementById("screen-capture-button");
     const screenRefreshButton = document.getElementById("screen-refresh-button");
     const screenCaptureDialog = document.getElementById("screen-capture-dialog");
@@ -866,7 +980,6 @@
       if (screenCaptureDialog.open) screenCaptureDialog.close();
       if (screenCaptureUrl) { URL.revokeObjectURL(screenCaptureUrl); screenCaptureUrl = null; }
       screenCaptureImage.removeAttribute("src");
-      kakaoLoginButton.disabled = true;
       clearTimeout(expiryTimer);
       if (frame) { frame.remove(); frame = null; }
       screenMessage("로그인 후 화면을 연결합니다.", "가상 화면 비밀번호를 입력하세요.");
@@ -1125,73 +1238,6 @@
       } catch (error) { status("error", "로그인 실패"); screenMessage("로그인할 수 없습니다.", error.message); }
       finally { viewerLoginButton.disabled = false; }
     });
-    (() => {
-      const form=document.getElementById("kakao-login-form");
-      const accountButton=document.getElementById("kakao-login-account-step");
-      const passwordButton=document.getElementById("kakao-login-password-step");
-      let stage="", ticket=null, busy=false, generation=0;
-      const update=()=>{
-        accountButton.disabled=!token||busy;
-        passwordButton.disabled=!token||busy||stage!=="account_entered";
-        kakaoLoginButton.disabled=!token||busy||stage!=="password_entered";
-      };
-      const reset=()=>{generation++;stage="";ticket=null;busy=false;update();};
-      window.addEventListener("kakao-chat-session",()=>{
-        kakaoAccountInput.value="";kakaoPasswordInput.value="";
-        kakaoLoginNotice.textContent=token?"아이디 입력부터 진행하세요.":"화면 연결 후 이용할 수 있습니다.";
-        reset();
-      });
-      form.addEventListener("submit",e=>e.preventDefault());
-      kakaoAccountInput.addEventListener("input",()=>{if(!busy)reset();});
-      kakaoPasswordInput.addEventListener("input",()=>{
-        if(!busy&&stage==="password_entered"){
-          reset();kakaoLoginNotice.textContent="비밀번호를 바꿨다면 아이디부터 다시 입력하세요.";
-        }
-      });
-      const run=async (action)=>{
-        if (!token||busy||action==="password"&&stage!=="account_entered"||
-            action==="submit"&&stage!=="password_entered")return;
-        const username=kakaoAccountInput.value.trim();
-        if(action==="password"?!kakaoPasswordInput.value:!username){
-          kakaoLoginNotice.textContent=action==="password"?"비밀번호를 입력하세요.":"아이디를 입력하세요.";
-          return;
-        }
-        busy=true;const rev=generation;update();
-        kakaoLoginNotice.textContent="서버에서 이 단계만 확인하고 있습니다…";
-        const payload=action==="account"?{action,username}:
-          action==="password"?{action,ticket,password:kakaoPasswordInput.value}:{action,ticket,username};
-        // Leave the password only in the request and native form, not in the page.
-        if(action==="password")kakaoPasswordInput.value="";
-        try {
-          const r=await api("/v1/session/login/step",{method:"POST",
-            headers:{"Content-Type":"application/json"},body:JSON.stringify(payload)});
-          if(rev!==generation)return;
-          ticket=typeof r.ticket==="string"?r.ticket:null;stage=ticket?r.state:"";
-          kakaoLoginNotice.textContent=({
-            account_entered:"아이디 입력 확인. 로그인 버튼은 누르지 않았어요.",
-            password_entered:"비밀번호 입력 동작 완료. 로그인 버튼은 누르지 않았어요.",
-            credentials_rejected:"카카오톡이 계정 또는 비밀번호를 거부했습니다.",
-            submitted_unconfirmed:"로그인 버튼을 눌렀어요. 결과는 카카오톡 화면에서 확인하세요."
-          })[r.state]||"로그인 결과를 확인하지 못했어요.";
-        } catch(error){
-          if(rev!==generation)return;
-          stage="";ticket=null;
-          if(["viewer_session_required","viewer_session_expired"].includes(error.code)){expireSession();return;}
-          kakaoLoginNotice.textContent=({
-            kakao_login_window_not_active:"카카오톡 로그인 창을 먼저 열어 주세요.",
-            kakao_login_fields_not_detected:"접근성으로 입력칸을 구분하지 못해 입력하지 않았어요.",
-            kakao_login_focus_unverified:"포커스를 확인하지 못해 중단했어요.",
-            kakao_login_account_unverified:"아이디 입력 결과를 확인하지 못해 중단했어요.",
-            kakao_login_submit_unverified:"로그인 버튼을 확인하지 못해 누르지 않았어요.",
-            stage_expired_or_changed:"화면 또는 단계가 바뀌었어요. 아이디 입력부터 다시 진행하세요."
-          })[error.code]||(action==="submit"?"제출 여부가 불확실해요. 다시 누르기 전에 카카오톡을 확인하세요.":"입력을 확인하지 못했어요.");
-        } finally {if(rev===generation){busy=false;update();}}
-      };
-      accountButton.addEventListener("click",()=>run("account"));
-      passwordButton.addEventListener("click",()=>run("password"));
-      kakaoLoginButton.addEventListener("click",()=>run("submit"));
-      update();
-    })();
     installButton.addEventListener("click", async () => {
       if (installButton.disabled || !token || !installation || installRequestPending) return;
       if (installation.reinstall_available) {
@@ -3877,22 +3923,126 @@
     })();
   </script>
   <script>
+    // Windows download panel: separate read-only polling and one-shot build.
+    function createWindowsBuildPanel(transport, options={}) {
+      const get=id=>document.getElementById("app-build-"+id),nodes=Object.fromEntries(["default-status","default-download","basename","preview","start","access","progress","status","check","download","clear"].map(id=>[id,get(id)]));
+      const storage=options.storage||localStorage,key="kakaoWindowsBuildJob-v1";
+      const active=new Set(["reserved","dispatch_unknown","queued","in_progress","unknown"]),terminal=new Set(["succeeded","failed","cancelled","timed_out"]);
+      const validId=id=>typeof id==="string"&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(id);
+      const validName=name=>typeof name==="string"&&name===name.normalize("NFC")&&/^[A-Za-z0-9가-힣][A-Za-z0-9가-힣 _-]{0,39}$/.test(name)&&!name.endsWith(" ")&&!/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(name);
+      let connected=false,allowed=false,configured=false,busy=false,baseReady=false,jobId="",job=null,unconfirmed=false,storageBad=false,revision=0,timer=null;
+      try{jobId=storage.getItem(key)||"";if(jobId&&!validId(jobId))storageBad=true;}catch(_){storageBad=true;}
+      function tell(text){nodes.status.textContent=text;}
+      function remember(id){try{if(id)storage.setItem(key,id);else storage.removeItem(key);jobId=id;storageBad=false;return true;}catch(_){storageBad=true;return false;}}
+      function sync(){
+        const name=nodes.basename.value;
+        nodes.preview.textContent=validName(name)?name+".exe  ·  "+name+"-win-x64.zip":"영문·한글·숫자·공백·_·- 최대 40자 (경로, 확장자, 예약된 장치 이름 사용 불가).";
+        const unresolved=!!jobId&&(!job||active.has(job.state)||!terminal.has(job.state));
+        nodes.start.disabled=busy||!connected||!allowed||!configured||storageBad||!validName(name)||unresolved;
+        nodes.basename.disabled=busy||unresolved;
+        nodes.check.disabled=busy||!connected||!validId(jobId);
+        nodes.download.disabled=busy||!connected||!allowed||!job||job.state!=="succeeded";
+        nodes["default-download"].disabled=busy||!baseReady;
+        nodes.clear.hidden=!jobId||(!job||!terminal.has(job.state))&&!unconfirmed&&!storageBad;
+        nodes.clear.disabled=busy;
+        nodes.progress.hidden=!unresolved||!connected;
+      }
+      function stop(){clearTimeout(timer);timer=null;}
+      function later(){stop();if(connected&&jobId&&(!job||active.has(job.state)))timer=setTimeout(check,10000);}
+      function safeCode(err){return /^[a-z0-9_]{1,100}$/.test(err?.message||"")?err.message:"network_error";}
+      function describe(data){
+        if(!data||data.request_id!==jobId||!validName(data.basename)||!active.has(data.state)&&!terminal.has(data.state))throw Error("build_receipt_invalid");
+        job=data;unconfirmed=false;
+        const status={reserved:"빌드 요청 준비 중",dispatch_unknown:"빌드 요청 접수 또는 결과 확인 중 · 다시 요청하지 마세요",queued:"Windows 빌드 대기 중",in_progress:"Windows CI에서 컴파일 및 검수 중",succeeded:"Windows 빌드 성공 · ZIP 다운로드 시 패키지를 검증합니다",failed:"빌드 실패 · 새 요청을 하기 전에 상태를 확인하세요",cancelled:"빌드 취소됨",timed_out:"빌드 확인 시간 초과"};
+        tell((status[data.state]||"빌드 상태 확인 중")+" · "+data.basename+".exe");
+      }
+      async function refreshDefault(){
+        try{const d=await transport.defaultInfo();baseReady=d?.available===true&&Number.isSafeInteger(d.size_bytes)&&d.size_bytes>0&&d.size_bytes<=134217728;
+          nodes["default-status"].textContent=baseReady?("검증된 Windows 기본 ZIP · "+(d.size_bytes/1048576).toFixed(1)+" MB"):"서버 관리자가 기본 ZIP을 등록하면 다운로드할 수 있어요.";
+        }catch(_){baseReady=false;nodes["default-status"].textContent="기본 설치 파일 상태를 확인하지 못했어요.";}sync();
+      }
+      async function availability(){
+        const rev=revision;
+        try{const d=await transport.availability();if(rev!==revision||!connected)return;
+          configured=d?.configured===true;allowed=d?.allowed===true;
+          nodes.access.textContent=!configured?"서버 관리자에게 Windows 빌드 CI 인증 설정을 요청하세요.":!allowed?"이 기기는 빌드 권한이 없어요. 관리자에게 서버 터미널에서 권한을 요청하세요.":"이 기기는 새 Windows 앱을 빌드할 수 있어요.";
+        }catch(_){if(rev!==revision)return;configured=allowed=false;nodes.access.textContent="빌드 권한 상태를 확인하지 못했어요.";}sync();
+      }
+      async function check(){
+        if(!connected||busy||!validId(jobId))return;
+        stop();busy=true;sync();const rev=revision,id=jobId;
+        try{const d=await transport.status(id);if(rev!==revision||id!==jobId)return;describe(d);}
+        catch(err){if(rev===revision){const code=safeCode(err);unconfirmed=code==="windows_build_job_not_found"||code==="windows_build_request_not_found"||code==="windows_build_not_found";tell("빌드 결과를 확인하지 못했어요 ("+code+"). 새 빌드로 자동 재시도하지 않습니다.");}}
+        finally{busy=false;if(rev===revision){sync();if(!unconfirmed)later();}else sync();}
+      }
+      async function start(){
+        const basename=nodes.basename.value;
+        if(nodes.start.disabled||!validName(basename)||!connected||!configured||!allowed)return;
+        if(!window.confirm(basename+".exe 이름으로 새로운 Windows CI 빌드를 시작할까요?"))return;
+        const id=crypto.randomUUID();
+        if(!validId(id)||!remember(id)){tell("빌드 요청 기록을 저장할 수 없어 시작하지 않았어요.");sync();return;}
+        stop();job={state:"unknown",basename,request_id:id};unconfirmed=false;busy=true;sync();const rev=revision;
+        tell("새 Windows 빌드 요청 접수 중…");
+        try{const d=await transport.start({request_id:id,basename});if(rev===revision&&jobId===id)describe(d);}
+        catch(err){if(rev===revision)tell("요청 결과 미확인 ("+safeCode(err)+"). 저장된 요청 ID로만 상태를 조회합니다.");}
+        finally{busy=false;sync();if(rev===revision)later();}
+      }
+      function save(blob,filename){
+        if(!blob||typeof blob.size!=="number"||blob.size<4||blob.size>134217728)throw Error("archive_size_invalid");
+        const url=URL.createObjectURL(blob),link=document.createElement("a");
+        try{link.href=url;link.download=filename;link.rel="noopener";document.body.append(link);link.click();}
+        finally{link.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);}
+      }
+      async function download(custom){
+        if(busy||custom&&nodes.download.disabled||!custom&&!baseReady)return;
+        const rev=revision,id=jobId,name=job?.basename;
+        busy=true;sync();try{
+          const blob=await (custom?transport.download(id):transport.defaultDownload());
+          if(custom&&(rev!==revision||id!==jobId||!connected||!validName(name)))return;
+          save(blob,custom?name+"-win-x64.zip":"KakaoDesktop-win-x64.zip");
+          tell("검증된 Windows ZIP 다운로드를 시작했어요.");
+        }catch(err){tell("ZIP 다운로드 실패 ("+safeCode(err)+"). 다시 빌드하지 않고 다운로드만 재시도할 수 있어요.");}
+        finally{busy=false;sync();if(custom&&rev===revision)later();}
+      }
+      nodes.basename.addEventListener("input",sync);
+      nodes.start.addEventListener("click",start);
+      nodes.check.addEventListener("click",check);
+      nodes.download.addEventListener("click",()=>download(true));
+      nodes["default-download"].addEventListener("click",()=>download(false));
+      nodes.clear.addEventListener("click",()=>{
+        if(nodes.clear.disabled||nodes.clear.hidden||!window.confirm("이 화면의 빌드 조회 기록만 지울까요? 이미 요청된 서버 빌드를 취소하거나 재실행하지 않습니다."))return;
+        if(remember("")){stop();job=null;unconfirmed=false;tell("조회 기록을 정리했어요.");}sync();
+      });
+      sync();refreshDefault();
+      return {
+        setConnected(value){
+          value=!!value;if(value===connected)return;
+          connected=value;++revision;stop();configured=allowed=false;job=null;unconfirmed=false;
+          if(connected){nodes.access.textContent="빌드 권한 확인 중…";availability();if(jobId)check();}
+          else nodes.access.textContent="기기 등록 후 서버에 연결하면 빌드 권한을 확인합니다.";
+          sync();
+        },
+        dispose(){connected=false;++revision;stop();}
+      };
+    }
+  </script>
+  <script>
     // General app controller; device grant and scoped session are separate.
     (() => {
-      const get=id=>document.getElementById("app-"+id),app=document.getElementById("general-app"),dev=document.getElementById("developer-app");
-      const ui=Object.fromEntries(["mode-general","mode-screen","mode-developer","status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","status-refresh","login-cancel","kakao-logout","login-form","login-account","login-password","login-submit","chat-layout","rooms-refresh","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
+      const get=id=>document.getElementById("app-"+id),app=document.getElementById("general-app"),dev=document.getElementById("developer-app"),developerDisclosure=document.getElementById("app-developer-disclosure"),developerSummary=document.getElementById("app-developer-summary"),screenDisclosure=document.getElementById("app-screen-disclosure"),screenSummary=document.getElementById("app-screen-summary");
+      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","status-refresh","chat-layout","rooms-refresh","recent","favorites","room-title","room-refresh","messages","compose","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
       const prefix="/v1/desktop-app",pendingKey="kakaoGeneralPending-v1";
+      let windowsBuildPanel=null;
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
-      let device=false,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",installPath="",startable=false,clientReady=false,rows=[],favs=[],timer=null,epoch=0,loginPlan=null,credentialTimer=null,sessionTimer=null;
+      let device=false,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",clientReady=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
       function draftNote(t){ui["draft-status"].textContent=t;}
       function clearRoom(){room="";staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
-      function clearCredentials(){ui["register-code"].value=ui["login-account"].value=ui["login-password"].value="";}
-      function clearLoginPlan(){if(loginPlan){loginPlan.username="";loginPlan.password="";}loginPlan=null;clearTimeout(credentialTimer);credentialTimer=null;}
+      function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;}
-      function disconnectLocal(){session="";sessionExpiry=0;account="unknown";clientReady=false;installPath="";startable=false;clearTimeout(timer);clearTimeout(sessionTimer);clearLoginPlan();clearCredentials();clearRoom();rows=[];favs=[];renderRooms();sync();}
+      function disconnectLocal(){session="";sessionExpiry=0;account="unknown";clientReady=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function validText(text){return typeof text==="string"&&text.trim().length>0&&[...text].length<=512&&!/[\x00-\x1f\x7f]/.test(text);}
       function sync(){
@@ -3902,32 +4052,52 @@
         ui.connect.hidden=!registered||connected;ui.connect.disabled=busy||!registered;
         ui.disconnect.hidden=!connected;ui.disconnect.disabled=busy;ui.forget.hidden=!registered;ui.forget.disabled=busy||!!pending||pendingBroken||!!staged||uncertain;
         ui["account-panel"].hidden=!connected;ui["status-refresh"].disabled=busy;
-        ui["login-form"].hidden=account==="logged_in";
-        ui["login-submit"].disabled=busy||!!loginPlan;
-        ui["login-account"].disabled=ui["login-password"].disabled=!!loginPlan||busy;
-        ui["login-cancel"].hidden=!loginPlan;ui["login-cancel"].disabled=busy;
-        ui["kakao-logout"].hidden=account!=="logged_in";ui["kakao-logout"].disabled=true;
         ui["recover-draft"].hidden=!uncertain||!!pending||pendingBroken;
         ui["recover-draft"].disabled=busy||!!pending||pendingBroken||!!staged;
-        ui["chat-layout"].hidden=!connected||(!clientReady&&!pending&&!pendingBroken);
+        ui["chat-layout"].hidden=!connected||(account!=="logged_in"&&!pending&&!pendingBroken);
         ui["rooms-refresh"].disabled=!connected||locked();ui["room-refresh"].disabled=!room||busy;
         ui.compose.disabled=!room||locked();
         ui.stage.disabled=!room||locked()||!validText(ui.compose.value);
         ui.send.disabled=!room||busy||!staged||uncertain||!!pending||pendingBroken||ui.compose.value!==staged;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
-        for(const el of [ui["mode-general"],ui["mode-screen"],ui["mode-developer"]])el.disabled=busy;
         for(const button of [...ui.recent.querySelectorAll("button"),...ui.favorites.querySelectorAll("button")])button.disabled=locked()||button.dataset.proven==="no";
+        windowsBuildPanel?.setConnected(connected&&mode==="general");
       }
-      function selectMode(next){
-        if(busy)return;
-        if(next!=="general"){clearLoginPlan();clearCredentials();clearTimeout(timer);}
-        mode=next;app.hidden=next!=="general";dev.hidden=next==="general";dev.dataset.mode=next;
-        for(const n of ["general","screen","developer"])ui["mode-"+n].setAttribute("aria-pressed",String(next===n));
-        if(next==="screen")document.getElementById("screen-panel").open=true;
-        // Never allow a staged app draft to survive a potential developer-side interaction.
-        if(next!=="general"&&(staged||room)){uncertain=uncertain||!!staged;clearRoom();draftNote("화면을 전환했습니다. 기존 작성란이 남아 있는지 확인하세요.");}
-        if(next==="general"&&session&&!locked())refreshStatus();
+      function syncManualMode(){
+        const open=developerDisclosure.open||screenDisclosure.open;
+        if(busy&&open){developerDisclosure.open=false;screenDisclosure.open=false;return;}
+        developerSummary.setAttribute("aria-expanded",String(!!developerDisclosure.open));
+        screenSummary.setAttribute("aria-expanded",String(!!screenDisclosure.open));
+        dev.hidden=!developerDisclosure.open;
+        if(screenDisclosure.open)document.getElementById("screen-panel").open=true;
+        if(open&&mode==="general"){
+          clearCredentials();clearTimeout(timer);
+          if(staged||room||rows.length||favs.length){uncertain=uncertain||!!staged;clearRoom();rows=[];favs=[];renderRooms();draftNote("수동 화면을 열었습니다. 기존 작성란이 남아 있는지 확인하세요.");}
+        }
+        const wasManual=mode!=="general";
+        mode=open?"manual":"general";app.hidden=false;app.inert=!!open;
+        if(!open&&wasManual&&session&&!locked())refreshStatus();
         sync();
+      }
+      function safeBuildOrigin(){if(apiBase!=="https://api.bluewaikiki.top/kakao_talk"||location.origin!=="https://app.bluewaikiki.top")throw Error("browser_origin_required");}
+      async function buildFetch(path,body,scoped,binary=false){
+        safeBuildOrigin();
+        const current=session,headers=scoped?authHeaders(path):{},rev=epoch;
+        const res=await fetch(apiBase+prefix+path,{method:body===undefined?"GET":"POST",
+          headers:{...headers,...(body!==undefined?{"Content-Type":"application/json"}:{})},
+          ...(body!==undefined?{body:JSON.stringify(body)}:{}),cache:"no-store",redirect:"error",credentials:scoped?"include":"omit"});
+        if(rev!==epoch||scoped&&current!==session)throw Error("session_changed");
+        if(!res.ok){
+          const d=await res.json().catch(()=>({})),code=d.detail?.code||"request_failed";
+          if(scoped&&res.status===401){if(code.includes("device")&&!code.includes("session"))forgetDevice();disconnectLocal();}
+          throw Error(/^[a-z0-9_]{1,100}$/.test(code)?code:"request_failed");
+        }
+        if(!binary)return res.json();
+        const type=res.headers.get("content-type")||"",length=Number(res.headers.get("content-length")||0);
+        if(!type.toLowerCase().startsWith("application/zip")||length>134217728)throw Error("archive_response_invalid");
+        const blob=await res.blob();if(blob.size>134217728||blob.size<4)throw Error("archive_size_invalid");
+        if(rev!==epoch||scoped&&current!==session)throw Error("session_changed");
+        return blob;
       }
       function authHeaders(path){
         if(apiBase!=="https://api.bluewaikiki.top/kakao_talk"||location.origin!=="https://app.bluewaikiki.top")throw Error("browser_origin_required");
@@ -3959,7 +4129,6 @@
         if(busy||mode!=="general")return;
         const rev=epoch;busy=true;sync();
         try{await work();}catch(e){
-          if(loginPlan){clearLoginPlan();clearCredentials();clearTimeout(timer);}
           if(rev===epoch)say("요청 결과를 확인하지 못했습니다 ("+(/^[a-z0-9_]{1,100}$/.test(e.message)?e.message:"network_error")+"). 자동 재시도하지 않습니다.");
         }finally{busy=false;sync();}
       }
@@ -3967,7 +4136,7 @@
         const d=await request("/session",{});
         if(!safeId(d.session_token)||!Number.isFinite(Number(d.expires_at))||d.expires_at<=Date.now()/1000)throw Error("session_receipt_invalid");
         session=d.session_token;sessionExpiry=Number(d.expires_at);
-        clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();say("서버 세션이 만료되었습니다. 재연결 후 로그인 정보를 다시 입력해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
+        clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();say("서버 세션이 만료되었습니다. 서버를 다시 연결해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
         say("서버 연결 완료");sync();await statusRead();
       }
       ui.enroll.addEventListener("click",()=>run(async()=>{
@@ -3992,48 +4161,11 @@
       async function statusRead(){
         const d=await request("/status"),i=d.installation||{};
         account=d.account_state||i.account_state||"unknown";clientReady=i.client_ready===true||account==="logged_in";
-        installPath=i.wine_install_available?"/wine/install":i.kakao_install_available?"/kakao/install":"";
-        startable=i.package_installed===true&&!clientReady&&["installed_client_stopped","installed_launch_timed_out"].includes(i.stage);
-        ui["install-status"].textContent=(i.label||"설치 상태 확인 중")+" · "+(account==="logged_in"?"로그인 확인":account==="login_required"||account==="logged_out"?"로그인 필요":"계정 상태 미확인");
-        clearTimeout(timer);
-        if(loginPlan){
-          if(Date.now()>=loginPlan.deadline||i.result==="failed"){
-            clearLoginPlan();say("설치/로그인 대기를 중단했습니다. 서버 상태 확인 후 로그인 정보를 다시 입력하세요.");
-          }else if(account==="logged_in"){
-            clearLoginPlan();say("카카오톡 로그인 확인 완료");
-          }else if(clientReady){
-            const body={username:loginPlan.username,password:loginPlan.password};
-            clearLoginPlan();
-            const receipt=await request("/kakao/login",body);
-            say(receipt.state==="logged_in"?"로그인 확인":"로그인 요청 처리 · 카카오톡 모바일 인증이 필요할 수 있습니다. 상태 확인을 누르세요.");
-            await statusRead();return;
-          }else{
-            const path=installPath||(startable?"/lifecycle":"");
-            if(path&&!loginPlan.sent.has(path)){
-              loginPlan.sent.add(path);
-              await request(path,path==="/lifecycle"?{action:"start",request_id:crypto.randomUUID(),confirm:"KAKAO_CLIENT_ONLY"}:{});
-              say("서버 설치/실행 요청 접수 · 로그인 대기 중");
-            }
-            if(loginPlan)timer=setTimeout(refreshStatus,3500);
-          }
-        }
+        ui["install-status"].textContent=(i.label||"설치 상태 확인 중")+" · "+(account==="logged_in"?"로그인 확인":account==="login_required"||account==="logged_out"?"로그인 필요 · 아래 화면 연결에서 직접 진행":"계정 상태 미확인");
         if(account==="logged_in"&&!room&&!rows.length&&!staged&&!uncertain&&!pending&&!pendingBroken)await roomsRead();
       }
       function refreshStatus(){if(!session||mode!=="general")return;return run(statusRead);}
       ui["status-refresh"].addEventListener("click",refreshStatus);
-      ui["login-cancel"].addEventListener("click",()=>{if(!busy){clearLoginPlan();clearCredentials();clearTimeout(timer);say("로그인 대기를 취소했습니다. 이미 시작된 서버 설치는 계속될 수 있습니다.");sync();}});
-      ui["login-form"].addEventListener("submit",e=>{
-        e.preventDefault();return run(async()=>{
-          if(account==="logged_in"||loginPlan)return;
-          const username=ui["login-account"].value.trim(),password=ui["login-password"].value;
-          ui["login-account"].value=ui["login-password"].value="";
-          if(!username||!password)return;
-          if(!clientReady&&!window.confirm("로그인 전에 서버에 필요한 카카오톡 설치 및 실행을 시작할까요?"))return;
-          loginPlan={username,password,deadline:Date.now()+600000,sent:new Set()};
-          credentialTimer=setTimeout(()=>{clearLoginPlan();clearCredentials();clearTimeout(timer);say("10분 로그인 대기가 만료되었습니다. 로그인 정보를 다시 입력하세요.");sync();},600000);
-          await statusRead();
-        });
-      });
       ui["recover-draft"].addEventListener("click",()=>{
         if(busy||!uncertain||pending||pendingBroken||staged)return;
         if(!window.confirm("서버 화면에서 실제 카카오톡 작성란이 비어 있음을 직접 확인하셨습니까? 이전 전송 결과가 미확인된 경우에는 해제하지 마세요."))return;
@@ -4150,8 +4282,20 @@
       }));
       ui["check-send"].addEventListener("click",()=>run(async()=>{if(uuid(pending)){const d=await request("/send/"+pending);await reconcile(d.state);}}));
       ui.compose.addEventListener("input",sync);ui["register-code"].addEventListener("input",sync);
-      for(const n of ["general","screen","developer"])ui["mode-"+n].addEventListener("click",()=>selectMode(n));
-      window.addEventListener("pagehide",()=>{++epoch;clearTimeout(timer);clearTimeout(sessionTimer);clearLoginPlan();clearCredentials();session="";staged="";});
+      for(const summary of [developerSummary,screenSummary])summary.addEventListener("click",event=>{if(busy)event.preventDefault();});
+      for(const disclosure of [developerDisclosure,screenDisclosure])disclosure.addEventListener("toggle",syncManualMode);
+      if(typeof createWindowsBuildPanel==="function"){
+        const buildPath="/windows-build",defaultPath="/windows-download/default";
+        windowsBuildPanel=createWindowsBuildPanel({
+          defaultInfo:()=>buildFetch(defaultPath+"/status",undefined,false),
+          defaultDownload:()=>buildFetch(defaultPath,undefined,false,true),
+          availability:()=>buildFetch(buildPath+"/availability",undefined,true),
+          start:body=>buildFetch(buildPath,body,true),
+          status:id=>buildFetch(buildPath+"/"+encodeURIComponent(id),undefined,true),
+          download:id=>buildFetch(buildPath+"/"+encodeURIComponent(id)+"/download",undefined,true,true)
+        });
+      }
+      window.addEventListener("pagehide",()=>{windowsBuildPanel?.dispose();++epoch;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
       if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
       sync();
       run(async()=>{

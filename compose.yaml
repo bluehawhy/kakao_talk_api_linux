@@ -28,6 +28,8 @@ services:
     restart: unless-stopped
     environment:
       KAKAO_CONTROL_TOKEN: ${KAKAO_CONTROL_TOKEN:-}
+      # Runtime-only GitHub Actions capability; never in the web build.
+      KAKAO_WINDOWS_BUILD_GITHUB_TOKEN: ${KAKAO_WINDOWS_BUILD_GITHUB_TOKEN:-}
       PORT: "8100"
     expose:
       - "8100"

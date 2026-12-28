@@ -20,32 +20,14 @@ function fixture(script,reply,pending=null) {
   const world={window:new N(),Event:class{constructor(type){this.type=type;}},document:{getElementById:get},
     sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},
     crypto:{randomUUID:()=>"a7ce1884-351b-45ba-a884-d28668e7542f"},
-    token:"fixture",api:async (path,options)=>{const body=options?.body?JSON.parse(options.body):null;requests.push({path,body});return reply(body);},
-    kakaoLoginButton:get("kakao-login-button"),kakaoAccountInput:get("kakao-account"),
-    kakaoPasswordInput:get("kakao-password"),kakaoLoginNotice:get("kakao-login-notice")};
+    token:"fixture",api:async (path,options)=>{const body=options?.body?JSON.parse(options.body):null;requests.push({path,body});return reply(body);}};
   vm.runInNewContext(html.slice(html.indexOf("    // A deferred public-tab"),html.indexOf("    function supportedButton")),world);
   vm.runInNewContext(script,world);
   return {get,requests,window:world.window,storage};
 }
-test("login fields use three disjoint actions and Enter does not submit",async()=>{
-  // 목적/방법: 각 버튼의 정확한 요청 본문과 비밀번호 입력 후에도 명시적 클릭 없이는 미제출임을 확인한다.
-  const a=html.indexOf('    (() => {\n      const form=document.getElementById("kakao-login-form")');
-  const f=fixture(html.slice(a,html.indexOf('    installButton.addEventListener',a)),b=>({
-    account:{state:"account_entered",ticket:"account-ticket"},
-    password:{state:"password_entered",ticket:"password-ticket"},submit:{state:"submitted_unconfirmed"}
-  })[b.action]);
-  f.get("kakao-account").value="a@example.invalid";
-  f.get("kakao-password").value="b";
-  f.get("kakao-login-form").fire("submit");assert.equal(f.requests.length,0);
-  await f.get("kakao-login-account-step").fire("click");
-  await f.get("kakao-login-password-step").fire("click");
-  assert.deepEqual(f.requests.map(x=>x.body),[
-    {action:"account",username:"a@example.invalid"},{action:"password",ticket:"account-ticket",password:"b"}
-  ]);
-  assert.equal(f.get("kakao-password").value,"");
-  assert.match(f.get("kakao-login-notice").textContent,/누르지 않았어요/);
-  await f.get("kakao-login-button").fire("click");
-  assert.deepEqual(f.requests[2].body,{action:"submit",ticket:"password-ticket",username:"a@example.invalid"});
+test("direct Kakao credential fields and login requests are absent; VNC login remains",()=>{
+  assert.doesNotMatch(html,/kakao-login-form|kakao-account|kakao-password|\/v1\/session\/login|\/kakao\/login/);
+  assert.match(html,/id="viewer-login-form"/);assert.match(html,/id="vnc-password"/);
 });
 test("only Open uses the typed room; an unsubmitted browser draft cannot send a native message",async()=>{
   // 목적/방법: 웹에 새 문구가 있을 때 실제 작성란 전송을 방지하고

@@ -116,6 +116,12 @@ async def strip_public_api_prefix(request, call_next):
     # explicitly requested, whitelisted background jobs may wait and retry.
     # This also keeps old message-send flows from receiving longer retries.
     path=request.scope.get("path","")
+    # Retire direct Kakao credential submission at the HTTP boundary, even
+    # from an authenticated device or developer viewer. Manual input inside
+    # the existing native screen remains independent.
+    if path.rstrip("/") in {"/v1/session/login","/v1/session/login/step","/v1/desktop-app/kakao/login"}:
+        return JSONResponse({"detail":{"code":"direct_kakao_login_removed"}},status_code=410,
+                            headers={"Cache-Control":"no-store"})
     is_app=(path.startswith("/v1/desktop-app/") or path in {
         "/v1/desktop/chat-send/app-rooms","/v1/desktop/chat-send/app-room",
         "/v1/desktop/chat-send/app-action"})
@@ -126,7 +132,9 @@ async def strip_public_api_prefix(request, call_next):
             return JSONResponse({"detail":{"code":"app_browser_origin_invalid"}},status_code=403,
                                 headers={"Cache-Control":"no-store"})
         request.state.app_browser=browser
-    if is_app and path!="/v1/desktop-app/enroll":
+    public_bootstrap=(request.method=="GET" and path in {"/v1/desktop-app/windows-download/default/status",
+                                                         "/v1/desktop-app/windows-download/default"})
+    if is_app and path!="/v1/desktop-app/enroll" and not public_bootstrap:
         try:
             # Browser cookie credentials are accepted only from the trusted
             # app origin with an explicit CORS preflight-triggering header.
@@ -3316,7 +3324,6 @@ class LoginStepRequest(BaseModel):
     ticket: StrictStr | None = Field(default=None,min_length=20,max_length=80)
 
 
-@app.post("/v1/session/login/step")
 def run_login_step(body: LoginStepRequest, authorization: str | None = Header(default=None)):
     def auth():
         authorize_viewer_session(authorization)
@@ -3338,7 +3345,6 @@ def run_login_step(body: LoginStepRequest, authorization: str | None = Header(de
     return JSONResponse(result,headers=NO_STORE)
 
 
-@app.post("/v1/session/login")
 @traced(Step.LOGIN)
 def login(
     body: KakaoLoginRequest,
@@ -3530,7 +3536,6 @@ def native_kakao_logout(body: AppKakaoLogoutRequest,authorization: str|None=Head
 app.add_api_route("/v1/desktop-app/lifecycle",get_client_lifecycle,methods=["GET"])
 app.add_api_route("/v1/desktop-app/wine/install",start_wine_install,methods=["POST"],status_code=202)
 app.add_api_route("/v1/desktop-app/kakao/install",start_kakao_install,methods=["POST"],status_code=202)
-app.add_api_route("/v1/desktop-app/kakao/login",login,methods=["POST"])
 app.add_api_route("/v1/desktop-app/rooms",app_recent_rooms,methods=["GET"])
 app.add_api_route("/v1/desktop-app/rooms",app_room_action,methods=["POST"])
 
@@ -3628,3 +3633,67 @@ def native_app_send_status(request: Request,request_id: UUID4,authorization: str
         return JSONResponse({"state":state,"delivery_verified":False},headers=NO_STORE)
     except (NamedChatError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
+
+
+# Narrow Windows build API. The registered app session is independently
+# validated before each operation; CI dispatch also requires a terminal grant.
+# Public bootstrap only reads one server-administrator-installed verified ZIP.
+from starlette.background import BackgroundTask
+from app.handler.app_windows_build import WindowsBuildService
+from app.handler.windows_bootstrap import bootstrap_store
+
+_windows_builds=WindowsBuildService()
+
+
+class WindowsBuildRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    request_id: UUID4
+    basename: StrictStr=Field(min_length=1,max_length=40)
+
+
+@app.get("/v1/desktop-app/windows-download/default/status")
+def windows_default_status():
+    return JSONResponse(bootstrap_store.info(),headers=NO_STORE)
+
+
+@app.get("/v1/desktop-app/windows-download/default")
+def windows_default_download():
+    package=bootstrap_store.download()
+    return FileResponse(package.path,filename="KakaoDesktop-win-x64.zip",media_type="application/zip",
+                        headers=NO_STORE)
+
+
+@app.get("/v1/desktop-app/windows-build/availability")
+def windows_build_availability(request: Request,authorization: str|None=Header(default=None)):
+    authorize_viewer_session(authorization)
+    return JSONResponse(_windows_builds.availability(request.state.app_principal),headers=NO_STORE)
+
+
+@app.post("/v1/desktop-app/windows-build",status_code=202)
+def windows_build_start(body: WindowsBuildRequest,request: Request,authorization: str|None=Header(default=None)):
+    authorize_viewer_session(authorization)
+    result=_windows_builds.start(request.state.app_principal,str(body.request_id),body.basename)
+    return JSONResponse(result,status_code=202,headers=NO_STORE)
+
+
+@app.get("/v1/desktop-app/windows-build/{request_id}")
+def windows_build_status(request: Request,request_id: UUID4,authorization: str|None=Header(default=None)):
+    authorize_viewer_session(authorization)
+    result=_windows_builds.status(request.state.app_principal,str(request_id))
+    authorize_viewer_session(authorization)
+    return JSONResponse(result,headers=NO_STORE)
+
+
+@app.get("/v1/desktop-app/windows-build/{request_id}/download")
+def windows_build_download(request: Request,request_id: UUID4,authorization: str|None=Header(default=None)):
+    authorize_viewer_session(authorization)
+    result=_windows_builds.download(request.state.app_principal,str(request_id))
+    try:
+        # Check the app session again after potentially long artifact
+        # retrieval/verification, not merely at the start of the request.
+        authorize_viewer_session(authorization)
+        return FileResponse(result.path,filename=result.filename,media_type="application/zip",
+                            headers=NO_STORE,background=BackgroundTask(result.cleanup))
+    except BaseException:
+        result.cleanup()
+        raise

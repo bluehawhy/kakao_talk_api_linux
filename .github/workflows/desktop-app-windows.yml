@@ -1,14 +1,29 @@
 name: Qt desktop (Windows x64)
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('KakaoDesktop build {0}', inputs.request_id) || 'KakaoDesktop default build' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      basename:
+        description: Windows executable basename (without extension)
+        type: string
+        required: true
+        default: KakaoDesktop
+      request_id:
+        description: Unique build request UUIDv4 (lowercase, hyphenated)
+        type: string
+        required: true
   pull_request:
     paths:
       - 'desktop-app/**'
+      - 'app/handler/desktop_build_contract.py'
+      - 'tests/handler/test_desktop_build_contract.py'
       - '.github/workflows/desktop-app-windows.yml'
   push:
     paths:
       - 'desktop-app/**'
+      - 'app/handler/desktop_build_contract.py'
+      - 'tests/handler/test_desktop_build_contract.py'
       - '.github/workflows/desktop-app-windows.yml'
 
 permissions:
@@ -18,48 +33,71 @@ jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: ${{ github.event_name == 'push' && github.ref_name == 'feat/kakao-glass-windows' && fromJSON('["default","named-proof"]') || fromJSON('["default"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Validate build request
+        id: build_meta
+        env:
+          CI_BUILD_MODE: ${{ matrix.mode }}
+          RAW_BUILD_BASENAME: ${{ inputs.basename }}
+          RAW_BUILD_REQUEST_ID: ${{ inputs.request_id }}
+        shell: pwsh
+        run: |
+          python -m app.handler.desktop_build_contract prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests/handler -p test_desktop_build_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Qt SDK
         shell: pwsh
         run: |
           python -m pip install aqtinstall==3.3.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m aqt install-qt windows desktop 6.8.3 win64_msvc2022_64 -O "${{ runner.temp }}/Qt"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Configure
+      - name: Configure fresh native build
         shell: pwsh
         run: |
           $qt = "${{ runner.temp }}/Qt/6.8.3/msvc2022_64"
-          cmake -S desktop-app -B build/desktop -G "Visual Studio 17 2022" -A x64 -DCMAKE_PREFIX_PATH="$qt" -DBUILD_TESTING=ON
+          if (Test-Path -LiteralPath "build/desktop") { throw "Build folder must be new" }
+          cmake -S desktop-app -B build/desktop -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$qt" "-DKAKAO_DESKTOP_BASENAME=$env:BUILD_BASENAME" -DBUILD_TESTING=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build
-        run: cmake --build build/desktop --config Release --parallel
+        shell: pwsh
+        run: |
+          cmake --build build/desktop --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run tests
         shell: pwsh
         run: |
           $env:Path = "${{ runner.temp }}/Qt/6.8.3/msvc2022_64/bin;$env:Path"
           ctest --test-dir build/desktop -C Release --output-on-failure
-      - name: Package application and runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package named executable and runtime
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $qt = "${{ runner.temp }}/Qt/6.8.3/msvc2022_64"
-          New-Item -ItemType Directory -Force "dist/KakaoDesktop" | Out-Null
-          Copy-Item "build/desktop/Release/KakaoDesktop.exe" "dist/KakaoDesktop/"
-          & "$qt/bin/windeployqt.exe" --release --compiler-runtime --no-translations "dist/KakaoDesktop/KakaoDesktop.exe"
+          if (Test-Path -LiteralPath "dist") { throw "Distribution folder must be new" }
+          New-Item -ItemType Directory -Path "dist/payload" -Force | Out-Null
+          $payload = Join-Path "dist/payload" $env:BUILD_BASENAME
+          New-Item -ItemType Directory -Path $payload | Out-Null
+          $source = Join-Path "build/desktop/Release" $env:BUILD_EXE_NAME
+          $exe = Join-Path $payload $env:BUILD_EXE_NAME
+          Copy-Item -LiteralPath $source -Destination $exe
+          & "$qt/bin/windeployqt.exe" --release --compiler-runtime --no-translations $exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Copy-Item "docs/qt-desktop-build.md" "dist/KakaoDesktop/"
-          $required = @("KakaoDesktop.exe","Qt6Core.dll","Qt6Gui.dll","Qt6Widgets.dll","Qt6Network.dll","platforms/qwindows.dll","qt-desktop-build.md")
-          foreach ($file in $required) {
-            if (!(Test-Path "dist/KakaoDesktop/$file")) { throw "Missing package file: $file" }
-            Get-Item "dist/KakaoDesktop/$file" | Select-Object Name,Length
-          }
-          if (!(Get-ChildItem "dist/KakaoDesktop/tls" -Filter "*.dll" -ErrorAction SilentlyContinue)) { throw "Missing Qt TLS backend plugin" }
-          Compress-Archive -Path "dist/KakaoDesktop" -DestinationPath "dist/KakaoDesktop-win-x64.zip"
-          Get-FileHash "dist/KakaoDesktop-win-x64.zip" -Algorithm SHA256
+          Copy-Item -LiteralPath "docs/qt-desktop-build.md" -Destination $payload
+          python -m app.handler.desktop_build_contract package --payload-parent dist/payload --output dist/artifact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
-          name: KakaoDesktop-win-x64
-          path: dist/KakaoDesktop-win-x64.zip
+          name: ${{ steps.build_meta.outputs.artifact_name }}
+          path: dist/artifact/
           if-no-files-found: error

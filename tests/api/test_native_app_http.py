@@ -141,7 +141,7 @@ class NativeAppHttpTests(TestCase):
         with patch.object(main,"health",return_value={"installation":{"client_ready":True}}), patch.object(main,"account_state",return_value="logged_in"):
             self.assertEqual(self.client.get(P+"/status",headers=headers).json()["account_state"],"logged_in")
         self.assertEqual(self.client.post(P+"/kakao/logout",headers=headers,json={"confirm":True}).json()["detail"]["code"],"app_kakao_logout_unverified")
-        self.assertEqual(self.client.post(P+"/kakao/login",headers=headers,json={"username":"sensitive-invalid-value","password":123}).json(),{"detail":{"code":"invalid_app_request"}})
+        self.assertEqual(self.client.post(P+"/kakao/login",headers=headers,json={"username":"sensitive-invalid-value","password":123}).json(),{"detail":{"code":"direct_kakao_login_removed"}})
 
 
     def test_exact_favorite_rebind_is_bound_to_device_principal(self):

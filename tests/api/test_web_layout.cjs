@@ -44,7 +44,8 @@ test("viewer, settings and developer tools start collapsed, with all existing co
   // 목적/방법: 화면과 설정·개발자 도구는 기본 접힘이며 기존 실제 버튼들이 해당 영역에 남는지 확인한다.
   const viewer=fold("screen-panel"), settings=fold("settings-panel"), dev=fold("diagnostics-panel");
   for (const id of ["screen","screen-capture-button","screen-refresh-button","fullscreen"]) hasId(viewer,id);
-  for (const id of ["install-button","kakao-login-form"]) hasId(settings,id);
+  for (const id of ["install-button"]) hasId(settings,id);
+  assert.doesNotMatch(settings,/kakao-login-form|kakao-account|kakao-password/);
   // 카카오톡 설정은 개발자 도구 아래 맨 마지막 카드이며 모달이나 footer와 분리한다.
   assert.ok(markup.indexOf('id="diagnostics-panel"') < markup.indexOf('id="settings-panel"'));
   assert.ok(markup.indexOf('id="settings-panel"') < markup.indexOf("<footer"));

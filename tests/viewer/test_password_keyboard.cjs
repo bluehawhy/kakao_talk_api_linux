@@ -1,7 +1,7 @@
 const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
 const html=fs.readFileSync(new URL('../../index.html',require('node:url').pathToFileURL(__filename)),'utf8');
 const keyboard=html.slice(html.indexOf('    const viewerPasswordKeyboard='),html.indexOf('    const apiBase ='));
-const submit=html.slice(html.indexOf('    document.getElementById("viewer-login-form").addEventListener'),html.indexOf('    (() => {\n      const form=document.getElementById("kakao-login-form");'));
+const submit=html.slice(html.indexOf('    document.getElementById("viewer-login-form").addEventListener'),html.indexOf('    installButton.addEventListener'));
 class Field{
   constructor(value=''){this.events={};this.value=value;this.selectionStart=this.selectionEnd=value.length;this.selectionDirection='none';this.checked=true;}
   addEventListener(k,f){this.events[k]=f;}

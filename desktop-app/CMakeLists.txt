@@ -27,7 +27,21 @@ if(MSVC)
     target_compile_options(kakao_desktop_core PUBLIC /utf-8)
 endif()
 
+set(KAKAO_DESKTOP_BASENAME "KakaoDesktop" CACHE STRING "Windows desktop executable basename (without extension)")
+if(NOT KAKAO_DESKTOP_BASENAME STREQUAL "KakaoDesktop")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" -m app.handler.desktop_build_contract validate-name "${KAKAO_DESKTOP_BASENAME}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        RESULT_VARIABLE _basename_result
+    )
+    if(NOT _basename_result EQUAL 0)
+        message(FATAL_ERROR "Invalid KAKAO_DESKTOP_BASENAME")
+    endif()
+endif()
+
 qt_add_executable(KakaoDesktop WIN32 src/main.cpp)
+set_target_properties(KakaoDesktop PROPERTIES OUTPUT_NAME "${KAKAO_DESKTOP_BASENAME}")
 target_link_libraries(KakaoDesktop PRIVATE kakao_desktop_core)
 
 include(CTest)

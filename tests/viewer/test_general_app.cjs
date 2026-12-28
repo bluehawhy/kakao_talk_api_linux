@@ -28,7 +28,7 @@ function fixture(registered=false,reply={}){
     crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(){},
     fetch:async(url,opts)=>{const path=url.split("/v1/desktop-app")[1],body=opts.body?JSON.parse(opts.body):undefined;
       calls.push({path,body,opts});const d=routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
-  vm.createContext(world);vm.runInContext(source,world);return {el:s=>get("app-"+s),calls,stored,world};
+  vm.createContext(world);vm.runInContext(source,world);return {el:s=>get("app-"+s),get,calls,stored,world};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
@@ -38,7 +38,7 @@ test("general starts default, cookie-only device check then enroll and scoped se
   assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/status","/rooms"]);
   for(const c of f.calls){assert.equal(c.opts.credentials,"include");assert.equal(c.opts.redirect,"error");assert.equal(c.opts.headers["X-Kakao-App-Browser"],"1");assert.equal(c.opts.headers["X-Kakao-Device-Authorization"],undefined);}
   assert.equal(f.calls[3].opts.headers.Authorization,"Bearer "+session);
-  assert.deepEqual(f.calls[2].body,{});assert.equal(f.el("login-form").hidden,true);
+  assert.deepEqual(f.calls[2].body,{});assert.match(f.el("install-status").textContent,/로그인 확인/);
   assert.equal(f.el("register-code").value,"");assert.deepEqual(f.stored,{});
 });
 test("room selection, exact staging then one send, receipt query only, no guessed date",async()=>{
@@ -55,29 +55,13 @@ test("room selection, exact staging then one send, receipt query only, no guesse
   await f.el("send").fire("click");assert.equal(f.calls.filter(x=>x.body?.action==="send").length,1);
   await f.el("check-send").fire("click");assert.equal(f.calls.filter(x=>x.path==="/send/"+req).length,1);assert.deepEqual(f.stored,{});
 });
-test("one explicit login installs then starts then submits once; repeated status cannot repeat stages",async()=>{
-  let stage="wine",submitted=false;
-  const f=fixture(true,{
-    "/status":()=>({installation:{client_ready:stage==="ready",label:"준비",wine_install_available:stage==="wine",kakao_install_available:stage==="kakao",package_installed:stage==="stopped",stage:stage==="stopped"?"installed_client_stopped":""},account_state:submitted?"logged_in":stage==="ready"?"login_required":"unknown"}),
-    "/wine/install":()=>({state:"accepted"}),"/kakao/install":()=>({state:"accepted"}),
-    "/lifecycle":()=>({state:"accepted"}),"/kakao/login":()=>{submitted=true;return {state:"logged_in"};}
-  });
-  await flush();await f.el("connect").fire("click");
-  assert.equal(f.el("login-form").hidden,false);
-  f.el("login-account").value="test-id";f.el("login-password").value="test-password";
-  await f.el("login-form").fire("submit");
-  assert.equal(f.el("login-password").value,"");
-  await f.el("status-refresh").fire("click"); // same wine state; no repeat
-  assert.equal(f.calls.filter(c=>c.path==="/wine/install").length,1);
-  stage="kakao";await f.el("status-refresh").fire("click");await f.el("status-refresh").fire("click");
-  stage="stopped";await f.el("status-refresh").fire("click");await f.el("status-refresh").fire("click");
-  stage="ready";await f.el("status-refresh").fire("click");await f.el("status-refresh").fire("click");
-  for(const path of ["/wine/install","/kakao/install","/lifecycle","/kakao/login"])assert.equal(f.calls.filter(c=>c.path===path).length,1);
-  assert.deepEqual(f.calls.find(c=>c.path==="/kakao/login").body,{username:"test-id",password:"test-password"});
-  assert.equal(f.el("login-form").hidden,true);assert.equal(f.el("kakao-logout").disabled,true);
-  assert.deepEqual(f.stored,{});
+test("account status prompts manual screen login without credential or install requests",async()=>{
+  const f=fixture(true,{"/status":()=>({installation:{client_ready:true,label:"준비"},account_state:"login_required"})});
+  await flush();await f.el("connect").fire("click");await f.el("status-refresh").fire("click");
+  assert.match(f.el("install-status").textContent,/화면 연결에서 직접 진행/);
+  assert.doesNotMatch(html,/id="app-login-(?:form|account|password|submit)"|\/kakao\/login/);
+  assert.equal(f.calls.filter(c=>c.path.includes("/install")||c.path.includes("/login")).length,0);
 });
-
 test("device issuance, listing and administrative revocation are terminal-only",()=>{
   assert.match(html,/서버 터미널에서 관리자가 발급한 일회용 등록 코드/);
   assert.doesNotMatch(html,/app-device-admin|X-Kakao-Control-Authorization/);
@@ -110,4 +94,31 @@ test("ambiguous same-name recent rows never offer stale favorite rebind and stal
   const li=f.el("favorites").children[0];assert.match(li.children[2].textContent,/유일하게 확인된 방이 없습니다/);
   await li.children[1].fire("click");assert.equal(removed,true);
   assert.equal(f.calls.filter(c=>c.body?.action==="rebind").length,0);
+});
+
+test("developer disclosure starts collapsed; opening invalidates staged room and disables normal workspace",async()=>{
+  assert.match(html,/<details id="app-developer-disclosure" class="app-dev-disclosure">/);
+  assert.match(html,/id="app-developer-summary"[^>]*aria-expanded="false"/);
+  assert.match(html,/<details id="app-screen-disclosure" class="app-dev-disclosure">/);
+  assert.match(html,/id="app-screen-summary"[^>]*aria-expanded="false"/);
+  assert.ok(html.indexOf('id="app-developer-disclosure"')>html.indexOf('id="general-app"'));
+  assert.match(html,/backdrop-filter:blur\(24px\)/);
+  const f=fixture(true);await flush();await f.el("connect").fire("click");
+  await f.el("recent").children[0].children[0].fire("click");
+  f.el("compose").value="safe synthetic draft";await f.el("stage").fire("click");
+  assert.equal(f.el("send").disabled,false);
+  const panel=f.el("developer-disclosure");panel.open=true;await panel.fire("toggle");
+  assert.equal(f.get("general-app").inert,true);
+  assert.equal(f.get("developer-app").hidden,false);
+  assert.equal(f.el("developer-summary")["aria-expanded"],"true");
+  await f.el("send").fire("click");
+  assert.equal(f.calls.filter(c=>c.body?.action==="send").length,0);
+  const screen=f.el("screen-disclosure");screen.open=true;await screen.fire("toggle");
+  panel.open=false;await panel.fire("toggle");
+  assert.equal(f.get("general-app").inert,true);assert.equal(f.get("developer-app").hidden,true);
+  assert.equal(f.el("screen-summary")["aria-expanded"],"true");
+  screen.open=false;await screen.fire("toggle");
+  assert.equal(f.get("general-app").inert,false);assert.equal(f.get("developer-app").hidden,true);
+  assert.equal(f.el("send").disabled,true);
+  assert.equal(f.el("developer-summary")["aria-expanded"],"false");
 });

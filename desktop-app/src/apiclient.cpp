@@ -38,7 +38,7 @@ bool validPath(const QUrl &path,const QString &method) {
     }
     return method=="POST"&&!path.hasQuery()&&
         (p=="enroll"||p=="session"||p=="session/logout"||p=="rooms"||p=="action"||p=="lifecycle"||
-         p=="wine/install"||p=="kakao/install"||p=="kakao/login");
+         p=="wine/install"||p=="kakao/install");
 }
 ApiResult failure(const QString &code){ApiResult r;r.errorCode=code;return r;}
 #ifdef Q_OS_WIN
