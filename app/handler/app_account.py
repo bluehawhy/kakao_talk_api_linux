@@ -30,13 +30,13 @@ def _main_state(target, desktop, authorize):
         form=True
     except DesktopCommandError as exc:
         if exc.kind!="exit" or exc.returncode!=50:
-            return "unknown"
+            return _main_list_state(target,desktop,authorize)
         form=False
     authorize()
     if _measure("main",None,desktop)!=target:
         return "unknown"
-    # A missing login form or login_status's absence of credential rejection
-    # is never proof of sign-in. Require exact-root public header/list roles.
+    # Keep the normal header/list path. Some Wine providers expose only
+    # a named List or DataGrid, which is sufficient for status, not actions.
     try:
         view=ActiveMain(shell,authorize,desktop).view()
     except (DesktopError,ValueError,OSError,KeyError):
@@ -44,15 +44,15 @@ def _main_state(target, desktop, authorize):
     authorize()
     if _measure("main",None,desktop)!=target:
         return "unknown"
-    if form and view is None:
-        return "login_required"
-    if not form and view in {"friends","chats"}:
+    if form:
+        return "login_required" if view is None else "unknown"
+    if view in {"friends","chats"}:
         return "logged_in"
-    return "unknown"
+    return _main_list_state(target,desktop,authorize)
 
 
 def _installed_main_mapping(target):
-    """Background account proof needs the actual installed PE in this X11 PID."""
+    """Bind the status-only probe to the installed PE in this X11 PID."""
     try:
         client=reinstall.installed_package(reinstall.instance().prefix).client
         return client_lifecycle.mapped_client_pid(client,target.focus.pid)
@@ -60,11 +60,12 @@ def _installed_main_mapping(target):
         return False
 
 
-def _background_main_state(target,desktop,authorize):
-    if target.native.foreground or not _installed_main_mapping(target):
+def _main_list_state(target,desktop,authorize):
+    if not _installed_main_mapping(target):
         return "unknown"
     authorize()
-    raw=_run("wine","/opt/kakao/kakao-accessibility.exe","probe_background_main_account",
+    mode="probe_foreground_main_account" if target.native.foreground else "probe_background_main_account"
+    raw=_run("wine","/opt/kakao/kakao-accessibility.exe",mode,
              target.focus.title,timeout=5,expected_xid=target.focus.window)
     if len(raw)>1024:
         return "unknown"
@@ -119,7 +120,7 @@ def account_state(current,authorize,*,report_source=lambda source:None):
                 # inspect its UIA or focus it. The independent main may exist.
                 authorize()
             if main is not None and not main.native.foreground and main.focus.window!=active:
-                return verified(_background_main_state(main,desktop,authorize),"background_main")
+                return verified(_main_list_state(main,desktop,authorize),"background_main")
     except (DesktopError,NamedChatError,ValueError,OSError,KeyError,TypeError):
         # UIA is unavailable or changed while observing. Do not cache a
         # historical success or infer login from the installed/running flag.

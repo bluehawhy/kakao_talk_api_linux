@@ -8210,7 +8210,7 @@ static int probe_window_context(const wchar_t *title) {
 }
 
 
-// Status-only observer for a mapped background main window. It cannot use
+// Status-only observer for a mapped main window (front or behind). It cannot use
 // Client::guard/owns, because those deliberately require foreground input
 // ownership. Do NOT construct an actionable Client, read any Edit Value,
 // call a point/keyboard/focus API, or expose any private Name or tree here.
@@ -8219,7 +8219,7 @@ static bool same_window_context(const WindowContextReceipt &a,const WindowContex
         a.process_start==b.process_start && EqualRect(&a.rect,&b.rect);
 }
 
-static bool background_status_member(const WindowContextReceipt &w,IUIAutomationElement *root,
+static bool main_status_member(const WindowContextReceipt &w,IUIAutomationElement *root,
                                      IUIAutomationElement *e,const RECT &r) {
     if(!e || IsRectEmpty(&r) || r.left<w.rect.left || r.top<w.rect.top ||
        r.right>w.rect.right || r.bottom>w.rect.bottom ||
@@ -8241,20 +8241,39 @@ static bool background_status_member(const WindowContextReceipt &w,IUIAutomation
     return true;
 }
 
-struct BackgroundAccountReceipt {
+// Account status only. Do not expand the navigation/action label set.
+// Read only fixed labels of a List/DataGrid container, never its items.
+static int account_list_kind(BSTR name) {
+    if(same(name,L"친구 탭") || same(name,L"채팅 탭")) return 0;
+    if(friends_name(name) || same(name,L"Friends list") || same(name,L"Friends List")) return 1;
+    if(chat_name(name) || same(name,L"채팅방 목록") || same(name,L"채팅방목록") ||
+       same(name,L"Chat list") || same(name,L"Chat List") || same(name,L"Chats list")) return 2;
+    return 0;
+}
+
+struct MainAccountReceipt {
     int state=0,kind=0;
     RECT header{},list{},account{},password{},button{};
 };
 
-static BackgroundAccountReceipt read_background_account(IUIAutomation *uia,const WindowContextReceipt &w) {
-    BackgroundAccountReceipt result;
-    if(!IsWindowVisible(w.hwnd) || IsIconic(w.hwnd) || w.foreground==w.hwnd) return result;
+static MainAccountReceipt read_main_account(IUIAutomation *uia,const WindowContextReceipt &w) {
+    MainAccountReceipt result;
+    if(!IsWindowVisible(w.hwnd) || IsIconic(w.hwnd)) return result;
     IUIAutomationElement *root_raw=nullptr;
     if(uia->ElementFromHandle(w.hwnd,&root_raw)!=S_OK || !root_raw) return result;
     Ptr<IUIAutomationElement> root(root_raw);
     UIA_HWND native=nullptr;
-    if(root->get_CurrentNativeWindowHandle(&native)!=S_OK ||
-       reinterpret_cast<HWND>(native)!=w.hwnd) return result;
+    if(root->get_CurrentNativeWindowHandle(&native)==S_OK && native) {
+        if(reinterpret_cast<HWND>(native)!=w.hwnd) return result;
+    } else {
+        // Wine can omit root properties. ElementFromHandle already binds
+        // this read to the exact verified HWND. Reject conflicting metadata.
+        RECT bounds{};
+        int pid=0;
+        if((root->get_CurrentBoundingRectangle(&bounds)==S_OK && !IsRectEmpty(&bounds) &&
+            !EqualRect(&bounds,&w.rect)) ||
+           (root->get_CurrentProcessId(&pid)==S_OK && pid>0 && DWORD(pid)!=w.pid)) return result;
+    }
     IUIAutomationCondition *condition_raw=nullptr;
     if(uia->CreateTrueCondition(&condition_raw)!=S_OK || !condition_raw) return result;
     Ptr<IUIAutomationCondition> condition(condition_raw);
@@ -8265,7 +8284,8 @@ static BackgroundAccountReceipt read_background_account(IUIAutomation *uia,const
     if(n<0) return result;
     const LONG width=w.rect.right-w.rect.left,height=w.rect.bottom-w.rect.top;
     if(width<300 || height<460 || width>1600 || height>1600) return result;
-    int headers=0,edits=0,accounts=0,passwords=0,buttons=0,protected_edits=0;
+    int header_kind=0,list_kind=0,edits=0,accounts=0,passwords=0,buttons=0,protected_edits=0;
+    RECT header{},named_list{};
     std::vector<RECT> lists;
     std::vector<std::pair<RECT,Ptr<IUIAutomationElement>>> possible_login_buttons;
     for(int i=0;i<n;++i) {
@@ -8278,7 +8298,7 @@ static BackgroundAccountReceipt read_background_account(IUIAutomation *uia,const
             if(role==UIA_EditControlTypeId && login_password_kind(e.get())==1) return {};
             continue;
         }
-        if(!background_status_member(w,root.get(),e.get(),r)) continue;
+        if(!main_status_member(w,root.get(),e.get(),r)) continue;
         if(role==UIA_EditControlTypeId) {
             const int kind=login_password_kind(e.get());
             if(kind==1) ++protected_edits;
@@ -8297,25 +8317,48 @@ static BackgroundAccountReceipt read_background_account(IUIAutomation *uia,const
         const LONG x=r.left-w.rect.left,y=r.top-w.rect.top,h=r.bottom-r.top,rw=r.right-r.left;
         if((role==UIA_ListControlTypeId || role==UIA_DataGridControlTypeId) &&
            x>=chat_rail(width) && x<width/2 && rw>=width/3 && h>=14) {
+            const auto label=diagnostic_name(e.get(),[](BSTR value){return account_list_kind(value)!=0;});
+            const int kind=account_list_kind(label.text.get());
+            if(kind) {
+                if(list_kind && list_kind!=kind) return {};
+                if(!list_kind || r.top<named_list.top) named_list=r;
+                list_kind=kind;
+            }
             lists.push_back(r);
-            continue; // No list/item Name or content is collected.
+            continue;
         }
-        if((role==UIA_TextControlTypeId || role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId) &&
+        if((role==UIA_TextControlTypeId || role==UIA_TabItemControlTypeId ||
+            role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId) &&
            x>=chat_rail(width) && x<width*3/5 && y>=0 && y<70 && h>=8 && h<=48) {
             const auto name=diagnostic_name(e.get(),public_main_name);
             const int kind=friends_name(name.text.get())?1:chat_name(name.text.get())?2:0;
-            if(kind) {++headers;result.kind=kind;result.header=r;}
+            if(kind) {
+                if(header_kind && header_kind!=kind) return {};
+                header_kind=kind;
+                header=r;
+            }
         } else if(role==UIA_ButtonControlTypeId) {
             possible_login_buttons.emplace_back(r,std::move(e));
         }
     }
-    int matching=0;
-    if(headers==1) for(const RECT &r:lists)
-        if(r.left<=result.header.left+16 && r.right>result.header.left &&
-           r.top>=result.header.bottom && r.top<=result.header.bottom+120) {
-            ++matching;result.list=r;
+    // A named pane proves the view by itself. An unnamed provider list
+    // still needs the corresponding public content heading (not the rail).
+    if(list_kind) {
+        if(header_kind && header_kind!=list_kind) return {};
+        result.kind=list_kind;
+        result.list=named_list;
+    } else if(header_kind) {
+        for(const RECT &r:lists) {
+            if(r.left<=header.left+16 && r.right>header.left &&
+               r.top>=header.bottom && r.top<=header.bottom+120 &&
+               (!result.kind || r.top<result.list.top)) {
+                result.kind=header_kind;
+                result.header=header;
+                result.list=r;
+            }
         }
-    const bool signed_in=headers==1 && matching==1 && protected_edits==0;
+    }
+    const bool signed_in=result.kind!=0 && protected_edits==0;
     const bool form=edits==2 && accounts==1 && passwords==1 && protected_edits==1 &&
         result.account.bottom<=result.password.top;
     // No reason to read button Names on a signed-in chat list. Only a proved
@@ -8331,17 +8374,17 @@ static BackgroundAccountReceipt read_background_account(IUIAutomation *uia,const
     }
     const bool login=form && buttons==1;
     if(signed_in && !login) result.state=1;
-    else if(login && !matching && !headers) result.state=2;
+    else if(login && !result.kind && !header_kind) result.state=2;
     return result;
 }
 
-static int probe_background_main_account(const wchar_t *title) {
+static int probe_main_account(const wchar_t *title,bool foreground) {
     unsigned long long xid=0,unexpected_main=0;
     if(!context_xid(L"KAKAO_EXPECTED_XID",xid) || !xid ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",unexpected_main) || unexpected_main ||
        (wcscmp(title,L"KakaoTalk") && wcscmp(title,L"카카오톡"))) return 30;
     WindowContextReceipt before{},between{},after{};
-    if(!read_window_context(xid,title,before) || before.foreground==before.hwnd ||
+    if(!read_window_context(xid,title,before) || (before.foreground==before.hwnd)!=foreground ||
        !IsWindowVisible(before.hwnd) || IsIconic(before.hwnd)) return 32;
     if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 31;
     int status=32;
@@ -8350,9 +8393,9 @@ static int probe_background_main_account(const wchar_t *title) {
         if(CoCreateInstance(CLSID_CUIAutomation,nullptr,CLSCTX_INPROC_SERVER,
                            IID_IUIAutomation,reinterpret_cast<void **>(&raw))==S_OK && raw) {
             Ptr<IUIAutomation> uia(raw);
-            const auto first=read_background_account(uia.get(),before);
+            const auto first=read_main_account(uia.get(),before);
             if(read_window_context(xid,title,between) && same_window_context(before,between)) {
-                const auto second=read_background_account(uia.get(),between);
+                const auto second=read_main_account(uia.get(),between);
                 if(read_window_context(xid,title,after) && same_window_context(before,after) &&
                    IsWindowVisible(after.hwnd) && !IsIconic(after.hwnd) &&
                    first.state==second.state && first.kind==second.kind &&
@@ -8378,10 +8421,11 @@ static int probe_background_main_account(const wchar_t *title) {
 int wmain(int argc,wchar_t **argv) {
     if((argc!=3 && argc!=4) || !*argv[2]) return 30;
     const wchar_t *mode=argv[1];
-    if(!wcscmp(mode,L"probe_background_main_account")) {
+    const bool foreground_account=!wcscmp(mode,L"probe_foreground_main_account");
+    if(foreground_account || !wcscmp(mode,L"probe_background_main_account")) {
         if(argc!=3) return 30;
         SetProcessDPIAware();
-        return probe_background_main_account(argv[2]);
+        return probe_main_account(argv[2],foreground_account);
     }
     if(!wcscmp(mode,L"probe_window_context")) {
         if(argc!=3) return 30;
