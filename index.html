@@ -659,7 +659,7 @@
         <small>즐겨찾기는 등록된 기기끼리 공유되며 서버에 최대 20개 저장돼요.</small>
       </section>
       <section id="app-conversation" class="card app-card app-conversation" aria-label="채팅 내용">
-        <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
+        <div class="controls"><h2 id="app-room-title">채팅방 선택</h2><small id="app-room-access" class="subtitle" role="status" hidden>읽기 전용 · 방 종류 미확인</small><button id="app-room-refresh" type="button" disabled>대화 새로고침</button></div>
         <div id="app-messages" role="log" aria-live="polite"></div>
         <p class="subtitle">서버 화면에서 확인된 메시지만 표시합니다. 표시된 날짜·시간만 사용합니다.</p>
         <div class="media-tools">
@@ -4323,13 +4323,13 @@
     // General app controller; device grant and scoped session are separate.
     (() => {
       const get=id=>document.getElementById("app-"+id),registrationGuide=get("registration-guide"),app=document.getElementById("general-app"),dev=document.getElementById("developer-app"),developerDisclosure=document.getElementById("app-developer-disclosure"),developerSummary=document.getElementById("app-developer-summary"),screenDisclosure=document.getElementById("app-screen-disclosure"),screenSummary=document.getElementById("app-screen-summary");
-      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","account-diagnostic","account-help","status-refresh","chat-layout","rooms-refresh","rooms-status","recent","favorites","room-title","room-refresh","messages","compose","compose-limit","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
+      const ui=Object.fromEntries(["status","register-code","enroll","connect","disconnect","forget","account-panel","install-status","account-diagnostic","account-help","status-refresh","chat-layout","rooms-refresh","rooms-status","recent","favorites","room-title","room-access","room-refresh","messages","compose","compose-limit","stage","send","check-send","recover-draft","draft-status"].map(id=>[id,get(id)]));
       const prefix="/v1/desktop-app",pendingKey="kakaoGeneralPending-v1";
       let windowsBuildPanel=null,manualIssuing=false,manualGeneration=0;
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
       let connectionPhase="idle";
-      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
+      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomReadOnly=false,roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
       // Only fixed enum-derived labels are allowed in this diagnostic badge.
@@ -4532,7 +4532,7 @@
         });
       });
       function pickPhoto(files){
-        if(!room||get("pick-photo").disabled||mode!=="general"||locked())return;
+        if(roomReadOnly||!room||get("pick-photo").disabled||mode!=="general"||locked())return;
         if(files.length!==1||!["image/jpeg","image/png","image/webp"].includes(files[0].type)){
           draftNote("JPG, PNG, WebP 사진 한 장을 선택하세요.");return;
         }
@@ -4542,7 +4542,7 @@
         get("photo-local").src=photo.url;get("photo-name").textContent=file.name+" · "+sizeText(file.size);
         get("photo-chip").hidden=false;draftNote("사진 전송을 누르면 원본이 서버에 저장되고 카카오톡에 전송용 사본을 첨부합니다.");sync();
       }
-      get("pick-photo").addEventListener("click",()=>get("photo-file").click());
+      get("pick-photo").addEventListener("click",()=>{if(!roomReadOnly&&!get("pick-photo").disabled)get("photo-file").click();});
       get("photo-file").addEventListener("change",e=>{if(e.target.files.length)pickPhoto(e.target.files);e.target.value="";});
       get("photo-remove").addEventListener("click",()=>{clearPhoto();draftNote("");sync();});
       const conversation=get("conversation");
@@ -4573,7 +4573,7 @@
         }
       }
       get("photo-send").addEventListener("click",()=>run(async()=>{
-        if(!photo||photo.room!==room||ui.compose.value||account!=="logged_in"||roomNeedsReview||staged||uncertain||pending||pendingBroken)return;
+        if(roomReadOnly||!photo||photo.room!==room||ui.compose.value||account!=="logged_in"||roomNeedsReview||staged||uncertain||pending||pendingBroken)return;
         if(!window.confirm(ui["room-title"].textContent+" 방에 선택한 사진 한 장을 전송하고 원본을 서버에 보관할까요?"))return;
         const id=crypto.randomUUID(),file=photo.file;
         try{
@@ -4602,7 +4602,7 @@
         if(finishPhoto()){draftNote("확인 잠금을 해제했어요. 사진을 다시 전송하지 않았습니다.");if(!room)await statusRead();}
       }));
       function draftNote(t){ui["draft-status"].textContent=t;}
-      function clearRoom(){clearPhoto();clearMedia();room="";roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
+      function clearRoom(){clearPhoto();clearMedia();room="";roomReadOnly=false;roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
       function disconnectLocal(){flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
@@ -4623,11 +4623,12 @@
         ui["recover-draft"].disabled=!accountReady||busy||!!pending||pendingBroken||!!staged;
         ui["chat-layout"].hidden=!connected;
         ui["rooms-refresh"].disabled=!connected||locked();ui["room-refresh"].disabled=!accountReady||!room||busy;
-        ui.compose.disabled=!accountReady||!room||roomNeedsReview||locked()||!!photo;
+        ui["room-access"].hidden=!roomReadOnly;
+        ui.compose.disabled=roomReadOnly||!accountReady||!room||roomNeedsReview||locked()||!!photo;
         get("pick-photo").disabled=ui.compose.disabled||!!ui.compose.value;
         get("archive").disabled=get("archive-status").disabled=!connected||busy;
         get("archive-status").hidden=accountReady||windowOnly;
-        get("photo-send").disabled=!photo||photo.room!==room||!accountReady||roomNeedsReview||locked();
+        get("photo-send").disabled=roomReadOnly||!photo||photo.room!==room||!accountReady||roomNeedsReview||locked();
         get("photo-remove").disabled=busy;
         get("photo-resolve").hidden=!pendingPhoto||!pending;
         get("photo-resolve").disabled=busy||pendingBroken;
@@ -4637,7 +4638,7 @@
           "메시지는 공백만 입력할 수 없으며, 줄바꿈 포함 512자 이내로 작성해 주세요. 지원하지 않는 제어 문자는 입력하지 않습니다.":
           ((normalized===null?0:[...normalized].length)+"/512자 · Enter로 줄바꿈 · 전송은 버튼으로만 실행");
         ui.stage.hidden=true;ui.stage.disabled=true;
-        ui.send.disabled=!accountReady||!room||roomNeedsReview||locked()||!!photo||normalized===null;
+        ui.send.disabled=roomReadOnly||!accountReady||!room||roomNeedsReview||locked()||!!photo||normalized===null;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
         for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||locked()||ui.recent.dataset.listState==="stale"||button.dataset.proven==="no";
         // Saved favorite actions use durable server IDs, not stale row tickets.
@@ -5016,7 +5017,7 @@
           const accepted=window.confirm((visibleOnly
             ?"현재 화면에 보이는 검색 결과 1개만 확인했습니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있어 전체 결과의 유일성은 확인하지 못했습니다. 아래 항목이 저장한 즐겨찾기 방인지 직접 확인한 뒤에만 열어 주세요.\n"
             :"검색에서 확인한 다음 항목이 저장한 즐겨찾기 방인가요?\n")
-            +candidate.label+"\n확인하면 이 항목만 열고 최근 목록을 다시 확인합니다.");
+            +candidate.label+"\n확인하면 이 항목만 열고 최근 목록을 다시 확인합니다. 방 종류를 확인하지 못하면 읽기 전용으로 열립니다.");
           if(!stillCurrent())return;
           const d=await request("/rooms",{action:accepted?(visibleOnly?"favorite_confirm_visible":"favorite_confirm"):"favorite_cancel",
             id:candidate.confirmation_id,favorite_id:saved.id});
@@ -5028,16 +5029,19 @@
             return;
           }
           if(await handleFavoriteFailure(d,saved,stillCurrent,stale))return;
-          if(d?.state!=="opened"||!safeId(d.room_id)||d.name!==saved.name||!favoriteKind(d.room_kind)||d.room_kind==="unknown"||
-             (saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
-             d.favorite_id!==saved.id||
-             !verifiedFavoriteRecent(d.recent,saved,d.room_kind))throw Error("favorite_result_unverified");
+          const readOnly=d?.room_access==="read_only"&&d.room_kind==="unknown";
+          const writable=d?.room_access===undefined&&favoriteKind(d.room_kind)&&d.room_kind!=="unknown"&&
+            (saved.kind==="unknown"||d.room_kind===saved.kind);
+          if(d?.state!=="opened"||!safeId(d.room_id)||d.name!==saved.name||(!readOnly&&!writable)||
+             d.favorite_id!==saved.id||!verifiedFavoriteRecent(d.recent,saved,readOnly?saved.kind:d.room_kind)||
+             (readOnly&&(d.recent.favorites.find(f=>f.id===saved.id)?.can_open!==false||
+               d.recent.rooms.some(r=>r.favorite_id===saved.id))))throw Error("favorite_result_unverified");
           // Both native open and resulting list receipt are verified together;
           // do not merge a partial result or guess an update by title.
           clearRoom();rows=d.recent.rooms;favs=d.recent.favorites;
           ui.recent.dataset.listState="verified";ui["rooms-status"].textContent="";
           renderRooms();sayRoomCounts({refresh:true});
-          room=d.room_id;ui["room-title"].textContent=d.name;roomNeedsReview=true;
+          room=d.room_id;roomReadOnly=readOnly;ui["room-title"].textContent=d.name;roomNeedsReview=true;
           try{await readRoom();}catch(_){
             if(stillCurrent())say("방을 열었습니다. 대화 내용은 다시 확인해 주세요.");
           }
@@ -5081,7 +5085,7 @@
               if(isFavoriteList)return openSavedFavorite(row,stillCurrent);
               if(ui.recent.dataset.listState!=="verified"||!rows.includes(row)||row.can_open!==true||!canLeaveRoom())return;
               clearRoom();const d=await request("/rooms",{action:"open",id:openId});
-              if(!stillCurrent()||d.state!=="opened"||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
+              if(!stillCurrent()||d.state!=="opened"||d.room_access!==undefined||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
               const saved=favoriteId?favs.find(f=>f.id===favoriteId):null;
               if(saved&&favoriteKind(saved.kind)&&saved.kind!=="unknown"&&d.room_kind!==saved.kind){
                 markListStale("즐겨찾기 방을 확인하지 못했어요. 목록 새로고침을 눌러 주세요.");throw Error("app_favorite_rebind_unverified");
@@ -5186,7 +5190,8 @@
         const id=room;
         if(!id||account!=="logged_in")return;
         const d=await request("/room?room_id="+encodeURIComponent(id));
-        if(d.state!=="room"||d.room_id!==id||d.name!==ui["room-title"].textContent||!Array.isArray(d.messages))throw Error("room_unverified");
+        if(d.state!=="room"||d.room_id!==id||d.name!==ui["room-title"].textContent||!Array.isArray(d.messages)||
+           (roomReadOnly?d.room_access!=="read_only":d.room_access!==undefined)){roomNeedsReview=true;releasePreviews();ui.messages.replaceChildren();throw Error("room_unverified");}
         roomNeedsReview=false;
         releasePreviews();ui.messages.replaceChildren();
         for(const row of d.messages){
@@ -5341,10 +5346,10 @@
       }
       ui.send.addEventListener("click",()=>run(async()=>{
         const text=normalizeChatMessage(ui.compose.value),selected=room,at=session,rev=epoch;
-        if(account!=="logged_in"||!selected||roomNeedsReview||staged||uncertain||pending||pendingBroken||photo||text===null)return;
+        if(roomReadOnly||account!=="logged_in"||!selected||roomNeedsReview||staged||uncertain||pending||pendingBroken||photo||text===null)return;
         const id=crypto.randomUUID();
         if(!await reserveFlow(id)){draftNote("요청 기록을 안전하게 저장하지 못했습니다. 전송하지 않았습니다.");return;}
-        if(session!==at||epoch!==rev||room!==selected||account!=="logged_in")return;
+        if(roomReadOnly||session!==at||epoch!==rev||room!==selected||account!=="logged_in")return;
         flowRoom=selected;flowSession=at;flowText=text;uncertain=true;draftNote("전송 요청 중 · 작성 문구는 결과 확인 전까지 잠겨 있습니다.");sync();
         const ctx=flowContext(id);
         try{const d=await requestFlow("/send-flow",{room_id:selected,text,request_id:id});await observeFlow(d,ctx,true);}

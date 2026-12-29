@@ -412,6 +412,36 @@ class NativeAppHttpTests(TestCase):
         self.assertEqual(response.headers["cache-control"],"no-store")
         read.assert_called_once();self.current.draft.assert_not_called();self.current.send.assert_not_called()
 
+    def test_read_only_favorite_token_http_read_only_rejects_text_and_photo_writes(self):
+        from app.handler.app_rooms import AppRooms
+        headers=self.native()
+        principal=self.registry.authorize(headers["X-Kakao-Device-Authorization"])
+        context=self.views.get(principal,headers["Authorization"])
+        room="R"*32
+        rooms=AppRooms(self.current,registry=self.registry)
+        rooms._session(context.owner).active=(room,self.focus,"read_only")
+        self.current.focus.return_value=self.focus
+        synthetic={"state":"read","items":[{"direction":"incoming","status":"read","text":"synthetic"}]}
+        with patch.object(main,"_app_rooms",rooms), \
+             patch.object(main.visible_bubbles,"capture",return_value=synthetic) as read, \
+             patch.object(main._app_photos,"send") as photo:
+            r=self.client.get(P+"/room?room_id="+room,headers=headers)
+            self.assertEqual(r.status_code,200,r.text)
+            self.assertEqual(r.json()["room_access"],"read_only")
+            self.assertEqual(r.json()["messages"],synthetic["items"])
+            read.assert_called_once()
+            for payload in ({"action":"draft","room_id":room,"text":"synthetic"},
+                            {"action":"send","room_id":room,"text":"synthetic","request_id":str(uuid4())}):
+                r=self.client.post(P+"/action",headers=headers,json=payload)
+                self.assertEqual((r.status_code,r.json()["detail"]["code"]),(409,"app_room_read_only"))
+            photo_headers={**headers,"Content-Type":"image/png","X-Kakao-Room-Id":room,
+                           "X-Kakao-Request-Id":str(uuid4())}
+            r=self.client.post(P+"/photo",headers=photo_headers,content=b"not-an-image")
+            self.assertEqual((r.status_code,r.json()["detail"]["code"]),(409,"app_room_read_only"))
+            photo.assert_not_called()
+        self.current.draft.assert_not_called()
+        self.current.send.assert_not_called()
+
     def test_exact_room_stage_send_and_status_namespace(self):
         headers=self.native()
         room="R"*32

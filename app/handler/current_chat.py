@@ -57,6 +57,8 @@ _KIND_RECEIPTS = {
     b"one_to_one msaa_type": ("one_to_one","msaa_type"),
     b"group msaa_type": ("group","msaa_type"),
     b"self msaa_type": ("self","msaa_type"),
+    b"unknown metadata_missing": ("unknown","metadata_missing"),
+    b"unknown conflict": ("unknown","conflict"),
 }
 
 
@@ -67,9 +69,16 @@ def _read_room_kind(focus):
     except (DesktopError,OSError,ValueError):
         return "unknown",None
     lines=receipt.strip().splitlines()
-    if len(lines)==2 and re.fullmatch(rb"room_kind_meta(?: [0-9]{1,5}){6}(?:(?: [0-9]{1,5}){2})?",lines[1]):
+    meta=(len(lines)==2 and re.fullmatch(rb"room_kind_meta(?: [0-9]{1,5}){6}(?:(?: [0-9]{1,5}){2})?",lines[1]))
+    if meta:
         print("KAKAO_ROOM_KIND_META",lines[1].decode("ascii"),flush=True)
     elif len(lines)!=1:
+        return "unknown",None
+    if lines[0] in {b"unknown metadata_missing",b"unknown conflict"} and (
+            not meta or int(lines[1].split()[1])<1):
+        # Missing/contradictory type is distinct from an incomplete or
+        # malformed helper receipt. Never reinterpret a failed inspection
+        # as positive evidence that metadata alone is unavailable.
         return "unknown",None
     return _KIND_RECEIPTS.get(lines[0],("unknown",None))
 

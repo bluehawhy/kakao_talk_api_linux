@@ -4329,12 +4329,17 @@ static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr)
         return 0;
     }
     if(contradictory)
-        puts("unknown");
+        puts("unknown conflict");
     else if(type==RoomKind::direct) puts(has_uia_type?"one_to_one uia_type":"one_to_one msaa_type");
     else if(type==RoomKind::self) puts(has_uia_type?"self uia_type":"self msaa_type");
     else if(type==RoomKind::group) puts(has_uia_type?"group uia_type":"group msaa_type");
     else if(members>=3) puts("group uia_member_count");
+    else if(header_candidates>0) puts("unknown metadata_missing");
     else puts("unknown");  // Two participants or no badge is not proof of 1:1.
+    // Only the completed header inspection with missing evidence (not a
+    // contradictory type, incomplete enumeration or transport failure)
+    // may inform a separately fenced, display-only room receipt. The
+    // internal action kind evidence above has not changed.
     std::printf("room_kind_meta %d %d %d %d %d %d %d %d\n",header_candidates,uia_visible_count,
                 uia_visibility_unavailable,uia_help_count,msaa_attempted,msaa_description_count,
                 msaa_visible_title,hybrid_visible_title);

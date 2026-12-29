@@ -53,6 +53,18 @@ class LocalWebTests(unittest.TestCase):
                       'rows=d.rooms.slice(0,5);favs=d.favorites;'):
             self.assertIn(guard, self.local)
 
+    def test_read_only_favorite_capability_and_compose_photo_send_fences_survive_local_transform(self):
+        for guard in (
+            'id="app-room-access"', '읽기 전용 · 방 종류 미확인',
+            'd?.room_access==="read_only"&&d.room_kind==="unknown"',
+            'roomReadOnly=readOnly', 'ui.compose.disabled=roomReadOnly||',
+            'ui.send.disabled=roomReadOnly||', 'get("photo-send").disabled=roomReadOnly||',
+            'if(roomReadOnly||!photo||photo.room!==room',
+            'if(roomReadOnly||account!=="logged_in"||!selected',
+            '(roomReadOnly?d.room_access!=="read_only":d.room_access!==undefined)',
+        ):
+            self.assertIn(guard,self.local)
+
     def test_no_production_manual_or_build_grant_from_local_copy(self):
         for panel in ("app-developer-disclosure","app-screen-disclosure","app-windows-build-panel"):
             self.assertIn(f'<details hidden inert id="{panel}"',self.local)

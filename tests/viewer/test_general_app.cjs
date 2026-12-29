@@ -638,3 +638,32 @@ test("blocked owned search can be explicitly canceled only; declining preserves 
     assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);
   }
 });
+
+test("explicit read-only favorite preserves durable kind and bars text/photo writes",async()=>{
+  for(const variant of ["valid","missing_marker","known_kind","unexpected_marker","changed_kind","bound","read_mismatch"]){
+    const saved={id:serverFavorite,name:"테스트 방",kind:"group",can_open:false};
+    const f=fixture(true,{"/rooms":body=>{
+      if(body?.action==="favorite_open")return favoriteCandidate();
+      if(body?.action==="favorite_confirm"){
+        const result={...favoriteOpened("unknown",listed([{...saved,kind:variant==="changed_kind"?"one_to_one":"group",can_open:variant==="bound"}])),room_access:"read_only"};
+        if(variant==="missing_marker")delete result.room_access;
+        if(variant==="known_kind")result.room_kind="group";
+        if(variant==="unexpected_marker")result.room_access="invalid";
+        return result;
+      }
+      return listed([saved]);
+    },["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",...(variant==="read_mismatch"?{}:{room_access:"read_only"}),messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
+    await flush();await f.el("rooms-refresh").fire("click");await f.el("favorites").children[0].children[0].fire("click");
+    assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,["valid","read_mismatch"].includes(variant)?1:0);
+    if(variant==="valid"){
+      assert.equal(f.el("room-access").hidden,false);assert.equal(f.el("messages").children.length,1);
+      assert.equal(f.el("room-refresh").disabled,false);
+      await f.el("room-refresh").fire("click");
+      assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,2);
+    }else assert.equal(f.el("messages").children.length,0);
+    f.el("compose").value="injected";f.el("compose").fire("input");
+    assert.equal(f.el("compose").disabled,true);assert.equal(f.el("send").disabled,true);assert.equal(f.el("pick-photo").disabled,true);
+    assert.equal(f.el("photo-send").disabled,true);await f.el("send").fire("click");await f.el("photo-send").fire("click");
+    assert.equal(f.calls.filter(c=>["/send-flow","/photo","/action"].includes(c.path)).length,0);
+  }
+});
