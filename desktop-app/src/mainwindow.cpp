@@ -375,6 +375,19 @@ MainWindow::MainWindow(ApiClient *api,QWidget *parent):QMainWindow(parent),api_(
     auto *chat=new QWidget(split);chat->setObjectName("chatPanel");chat->setMinimumWidth(380);auto *chatLayout=new QVBoxLayout(chat);chatLayout->setContentsMargins(14,12,14,12);chatLayout->setSpacing(9);
     auto *header=new QHBoxLayout;roomTitle_=plainLabel(tr("채팅방을 선택해 주세요."),chat);roomTitle_->setObjectName("roomTitle");header->addWidget(roomTitle_,1);
     refreshMessages_=button(tr("대화 새로고침"),"refreshMessages",chat);header->addWidget(refreshMessages_);chatLayout->addLayout(header);
+    favoriteChoicePanel_=new QWidget(chat);favoriteChoicePanel_->setObjectName("favoriteChoicePanel");
+    auto *choiceLayout=new QVBoxLayout(favoriteChoicePanel_);choiceLayout->setContentsMargins(6,6,6,6);
+    favoriteChoiceText_=plainLabel(QString(),favoriteChoicePanel_);favoriteChoiceText_->setObjectName("favoriteChoiceText");choiceLayout->addWidget(favoriteChoiceText_);
+    auto *choiceButtons=new QHBoxLayout;
+    favoriteChoiceYes_=button(tr("확인"),"favoriteChoiceConfirm",favoriteChoicePanel_);
+    favoriteChoiceNo_=button(tr("취소"),"favoriteChoiceCancel",favoriteChoicePanel_);
+    for(auto *choice:{favoriteChoiceYes_,favoriteChoiceNo_}){choice->setAutoDefault(false);choice->setDefault(false);choiceButtons->addWidget(choice);}
+    choiceLayout->addLayout(choiceButtons);chatLayout->addWidget(favoriteChoicePanel_);favoriteChoicePanel_->hide();
+    favoriteChoiceTimer_=new QTimer(this);favoriteChoiceTimer_->setObjectName("favoriteChoiceTimer");favoriteChoiceTimer_->setSingleShot(true);
+    connect(favoriteChoiceTimer_,&QTimer::timeout,this,[this]{if(favoriteChoice_){finishFavorite(tr("확인 시간이 지났습니다. 화면 연결에서 상태를 확인한 뒤 다시 선택하세요."));updateControls();}});
+    connect(favoriteChoiceYes_,&QPushButton::clicked,this,[this]{chooseFavoriteAction(true);});
+    connect(favoriteChoiceNo_,&QPushButton::clicked,this,[this]{chooseFavoriteAction(false);});
+
     scroll_=new QScrollArea(chat);scroll_->setObjectName("messageScroll");scroll_->setWidgetResizable(true);scroll_->setFrameShape(QFrame::NoFrame);scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);scroll_->viewport()->setAutoFillBackground(false);
     auto *contents=new QWidget(scroll_);contents->setObjectName("messages");messages_=new QVBoxLayout(contents);messages_->setAlignment(Qt::AlignTop);messages_->setSpacing(11);messages_->setContentsMargins(4,5,4,5);scroll_->setWidget(contents);chatLayout->addWidget(scroll_,1);
     draftStatus_=plainLabel(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."),chat);draftStatus_->setObjectName("draftStatus");chatLayout->addWidget(draftStatus_);
@@ -470,7 +483,9 @@ void MainWindow::fail(const ApiResult &r,const QString &context){
     }
 }
 void MainWindow::updateControls(){
-    if(activity_)activity_->setVisible(busy_||prepareFlow_||favoriteFlow_);
+    if(favoriteChoice_&&(!connected_||!accountLoggedIn_||!api_->hasDeviceToken()||!api_->hasViewerToken()||api_->authGeneration()!=favoriteAuthGeneration_||favoriteChoiceDeadline_.hasExpired()))
+        finishFavorite(tr("서버 연결 또는 확인 상태가 변경되었습니다. 채팅방을 열지 않았습니다."));
+    if(activity_)activity_->setVisible(busy_||prepareFlow_||(favoriteFlow_&&!favoriteChoice_));
     const bool active=connected_&&!busy_&&!favoriteFlow_;
     const bool protectedDraft=staged_||draftUncertain_||!pendingId_.isEmpty();
     const bool enrolled=api_->hasDeviceToken();
@@ -480,7 +495,7 @@ void MainWindow::updateControls(){
     server_->setEnabled(!connected_&&!busy_&&!enrolled);deviceCode_->setEnabled(!connected_&&!busy_&&!enrolled);
     enroll_->setEnabled(!connected_&&!busy_&&!enrolled);connect_->setEnabled(!connected_&&!busy_&&enrolled);
     deviceStatus_->setText(enrolled?(api_->devicePersisted()?tr("기기 등록됨 · 이 기기의 보안 저장소에 보존"):tr("기기 등록됨 · 이번 앱 실행 동안만 보존")):tr("기기 등록 필요"));
-    disconnect_->setEnabled(active);registerDevice_->setEnabled(!busy_);forgetDevice_->setEnabled(!connected_&&!busy_&&enrolled);
+    disconnect_->setEnabled(active||(connected_&&!busy_&&bool(favoriteChoice_)));registerDevice_->setEnabled(!busy_);forgetDevice_->setEnabled(!connected_&&!busy_&&enrolled);
     refreshInstall_->setEnabled(active&&!protectedDraft);
     prepare_->setVisible(!accountLoggedIn_&&!clientReady_);
     prepare_->setEnabled(active&&!prepareFlow_&&!protectedDraft&&!clientReady_&&(wineInstall_||kakaoInstall_||startAvailable_));
@@ -513,7 +528,7 @@ void MainWindow::updateControls(){
     else if(!protectedDraft&&!text.isEmpty()&&!validMessage(text))draftStatus_->setText(tr("최대 512자, 공백만 입력할 수 없으며 줄바꿈(LF) 외 제어문자는 사용할 수 없습니다."));
     else if(!protectedDraft&&!text.isEmpty())draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));
 }
-void MainWindow::resetRoom(){dispatchKnown_=false;roomId_.clear();roomReadOnly_=false;roomCleanupPending_=false;roomReactivated_=false;roomName_.clear();openedRowId_.clear();staged_=draftUncertain_=false;verifiedDraft_.clear();compose_->clear();clearMessages();roomTitle_->setText(tr("채팅방을 선택해 주세요."));draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));}
+void MainWindow::resetRoom(){clearFavoriteChoice();dispatchKnown_=false;roomId_.clear();roomReadOnly_=false;roomCleanupPending_=false;roomReactivated_=false;roomName_.clear();openedRowId_.clear();staged_=draftUncertain_=false;verifiedDraft_.clear();compose_->clear();clearMessages();roomTitle_->setText(tr("채팅방을 선택해 주세요."));draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));}
 void MainWindow::enrollDevice(){
     if(busy_||connected_||api_->hasDeviceToken())return;
     QUrl url(server_->text().trimmed());
@@ -543,7 +558,8 @@ void MainWindow::connectServer(){
     });
 }
 void MainWindow::disconnectServer(){
-    if(!connected_||busy_||favoriteFlow_)return;
+    if(!connected_||busy_||(favoriteFlow_&&!favoriteChoice_))return;
+    if(favoriteChoice_)finishFavorite(tr("즐겨찾기 확인을 종료했습니다."));
     if(staged_||draftUncertain_) if(QMessageBox::question(this,tr("연결 해제"),tr("서버 작성란에 미전송 내용이 남아 있을 수 있습니다. 자동 삭제하지 않습니다. 연결을 해제할까요?"))!=QMessageBox::Yes)return;
     clearPrepareFlow();
     installationTimer_->stop();
@@ -727,9 +743,31 @@ void MainWindow::chooseRoom(QListWidgetItem *item){
     });
 }
 void MainWindow::finishFavorite(const QString &message){
-    favoriteFlow_=false;
+    clearFavoriteChoice();favoriteFlow_=false;
     markRoomsStale();
     status(message);
+}
+void MainWindow::clearFavoriteChoice(){
+    favoriteChoice_={};
+    if(favoriteChoiceTimer_)favoriteChoiceTimer_->stop();
+    if(favoriteChoicePanel_)favoriteChoicePanel_->hide();
+    if(favoriteChoiceText_)favoriteChoiceText_->clear();
+}
+void MainWindow::showFavoriteChoice(const QString &message,const QString &yes,const QString &no,std::function<void(bool)> choice){
+    clearFavoriteChoice();
+    favoriteChoice_=std::move(choice);
+    favoriteChoiceText_->setText(message);favoriteChoiceYes_->setText(yes);favoriteChoiceNo_->setText(no);
+    favoriteChoiceDeadline_=QDeadlineTimer(110000);favoriteChoiceTimer_->start(110000);
+    favoriteChoicePanel_->show();status(tr("즐겨찾기 확인을 기다리고 있습니다."));updateControls();
+}
+void MainWindow::chooseFavoriteAction(bool accepted){
+    if(!favoriteChoice_)return;
+    if(!favoriteFlow_||!connected_||!accountLoggedIn_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
+       staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()||api_->authGeneration()!=favoriteAuthGeneration_||favoriteChoiceDeadline_.hasExpired()){
+        finishFavorite(tr("서버 연결 또는 확인 상태가 변경되었습니다. 채팅방을 열지 않았습니다."));updateControls();return;
+    }
+    auto choice=std::move(favoriteChoice_);
+    clearFavoriteChoice();choice(accepted);updateControls();
 }
 bool MainWindow::acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly){
     const auto room=receipt.value("room_id").toString(),actual=receipt.value("room_kind").toString();
@@ -755,9 +793,10 @@ void MainWindow::openFavorite(QListWidgetItem *item){
     // room even if this UI still displays the same previous selection.
     // A new search can invalidate every old row and room proof. Publish no
     // room token until the server completes the entire verified sequence.
-    favoriteFlow_=true;installationTimer_->stop();resetRoom();markRoomsStale();
+    favoriteFlow_=true;favoriteAuthGeneration_=api_->authGeneration();installationTimer_->stop();resetRoom();markRoomsStale();
     status(tr("즐겨찾기 검색 후보를 확인 중…"));
     request("POST","/v1/desktop-app/rooms",{{"action","favorite_open"},{"id",id}},[this,id,name,kind](const ApiResult &r){
+        if(!favoriteFlow_||!connected_||api_->authGeneration()!=favoriteAuthGeneration_){finishFavorite(tr("서버 연결 상태가 변경되었습니다. 채팅방을 열지 않았습니다."));return;}
         if(!r.ok()){finishFavorite(tr("즐겨찾기를 찾지 못했습니다. 자동 재시도하지 않습니다."));fail(r,tr("즐겨찾기 검색"));return;}
         const auto state=r.body.value("state").toString();
         if(state=="favorite_reactivated"){if(!acceptReactivated(r.body,id,name,kind,false))finishFavorite(tr("기존 방 식별값 미확인. 작업을 중단합니다."));return;}
@@ -768,25 +807,18 @@ void MainWindow::openFavorite(QListWidgetItem *item){
                 !roomReceiptId(confirmation)||r.body.contains("room_id")){
                 finishFavorite(favoriteFailureMessage(r.body));return;
             }
-            updateControls();
-            QMessageBox clearQuery(QMessageBox::Question,tr("검색어 정리 확인"),
-                tr("검색 결과를 확인하지 못했습니다. 이번 요청이 만든 검색어만 정리할까요? 채팅방을 열거나 다른 내용은 삭제하지 않습니다."),
-                QMessageBox::Yes|QMessageBox::No,this);
-            clearQuery.setTextFormat(Qt::PlainText);clearQuery.setDefaultButton(QMessageBox::No);
-            if(clearQuery.exec()!=QMessageBox::Yes){
-                finishFavorite(tr("검색어를 정리하지 않았습니다. 화면 연결에서 확인해 주세요."));return;
-            }
-            if(!favoriteFlow_||!connected_||!accountLoggedIn_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
-               staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()){
-                finishFavorite(tr("서버 연결 또는 작성 상태가 변경되었습니다. 검색어를 정리하지 않습니다."));return;
-            }
+            showFavoriteChoice(tr("이번 요청이 만든 검색어만 정리할까요? 채팅방을 열거나 다른 내용은 삭제하지 않습니다."),
+                tr("검색어 정리"),tr("유지"),[this,id,confirmation](bool accepted){
+                if(!accepted){finishFavorite(tr("검색어를 정리하지 않았습니다. 화면 연결에서 확인해 주세요."));return;}
             request("POST","/v1/desktop-app/rooms",{{"action","favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
                 [this,id](const ApiResult &result){
+                    if(!favoriteFlow_||!connected_||api_->authGeneration()!=favoriteAuthGeneration_){finishFavorite(tr("서버 연결 상태가 변경되었습니다."));return;}
                     if(!result.ok()){finishFavorite(tr("검색어 정리 결과를 확인하지 못했습니다."));fail(result,tr("검색어 정리"));return;}
                     finishFavorite(result.body.value("state")=="favorite_cancelled"&&result.body.value("favorite_id").toString()==id
                         ?tr("이번 요청의 검색어 정리를 확인했습니다. 목록 새로고침 후 다시 확인하세요.")
                         :favoriteFailureMessage(result.body));
                 });
+            });
             return;
         }
         const auto visibility=r.body.value("verification").toString();
@@ -797,26 +829,17 @@ void MainWindow::openFavorite(QListWidgetItem *item){
            !roomReceiptId(confirmation)||(existing?r.body.contains("label"):(label.isEmpty()||label.toUcs4().size()>2048))||r.body.contains("room_id")||r.body.contains("room_access")||r.body.contains("recent")){
             finishFavorite(tr("검색 후보를 검증하지 못했습니다. 채팅방을 열지 않았습니다."));return;
         }
-        updateControls();
-        QMessageBox confirm(QMessageBox::Question,tr("즐겨찾기 검색 결과 확인"),
-            existing?tr("같은 이름의 기존 대화창 하나를 찾았지만 저장한 즐겨찾기와 연결된 방인지는 아직 확인하지 못했습니다. 이 창을 읽기 전용으로 열까요?"):
+        const QString warning=existing?tr("같은 이름의 기존 대화창을 찾았지만 저장된 방과 연결되었는지 확인하지 못했습니다. 읽기 전용으로 열까요?"):
             visibleOnly?tr("현재 화면에 보이는 검색 결과 중 이름이 정확히 일치하는 항목은 1개입니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있습니다. 전체 유일성을 확인하지 못했으므로 아래 항목이 맞는지 직접 확인하세요."):
-            tr("저장된 즐겨찾기와 현재 카카오톡 검색 결과가 같은 채팅방인지 직접 확인하세요. 이름만으로 동일성을 확정하지 않습니다."),
-            QMessageBox::Yes|QMessageBox::No,this);
-        confirm.setText(confirm.text()+tr("\n방 종류를 확인하지 못하면 읽기 전용으로 열립니다."));
-        confirm.setTextFormat(Qt::PlainText);confirm.setInformativeText(tr("즐겨찾기: ")+name+(existing?QString():QStringLiteral("\n")+tr("검색 후보: ")+label));
-        confirm.setDefaultButton(QMessageBox::No);
-        const bool accepted=confirm.exec()==QMessageBox::Yes;
-        // The session/selection cannot change within this modal flow; the
-        // server also consumes an exact, one-use confirmation bound to it.
-        if(!favoriteFlow_||!connected_||!accountLoggedIn_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
-           staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()){
-            finishFavorite(tr("서버 연결 또는 작성 상태가 변경되었습니다. 채팅방을 열지 않았습니다."));return;
-        }
+            tr("검색 결과가 저장한 즐겨찾기와 같은 채팅방인지 확인하세요.");
+        showFavoriteChoice(warning+QStringLiteral("\n")+tr("즐겨찾기: ")+name+
+            (existing?QString():QStringLiteral("\n")+tr("검색 후보: ")+label+QStringLiteral("\n")+tr("방 종류를 확인하지 못하면 읽기 전용으로 열립니다.")),
+            tr("확인"),tr("취소"),[this,id,name,kind,confirmation,visibleOnly,existing](bool accepted){
         status(accepted?tr("선택한 방과 최근 목록을 다시 검증 중…"):tr("검색 취소 확인 중…"));
         request("POST","/v1/desktop-app/rooms",
             {{"action",accepted?(existing?"favorite_confirm_existing":visibleOnly?"favorite_confirm_visible":"favorite_confirm"):"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
             [this,id,name,kind,accepted,existing](const ApiResult &result){
+                if(!favoriteFlow_||!connected_||api_->authGeneration()!=favoriteAuthGeneration_){finishFavorite(tr("서버 연결 상태가 변경되었습니다."));return;}
                 if(!result.ok()){finishFavorite(tr("즐겨찾기 동작을 확인하지 못했습니다. 자동으로 반복하지 않습니다."));fail(result,tr("즐겨찾기 동작"));return;}
                 const auto state=result.body.value("state").toString();
                 if(!accepted){
@@ -876,6 +899,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
                         favorites_->setCurrentItem(favorites_->item(i));
                 readRoom();
             });
+        });
     });
 }
 void MainWindow::toggleFavorite(){

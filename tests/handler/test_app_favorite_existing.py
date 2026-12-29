@@ -140,6 +140,193 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.native_read.assert_not_called()
         self.assert_no_search_or_send()
 
+    def test_verified_room_direct_reuse_across_registered_viewers_never_shares_write_token(self):
+        # First viewer has an independently proven typed writable favorite.
+        # A new registered browser gets the same exact native target, but
+        # a *fresh* read-only token and no modal/confirmation receipt.
+        self.pin("Alpha")
+        fid=self.records["Alpha"]["id"]
+        original=self.action("Alpha")
+        self.assertNotIn("room_access",original)
+        self.assertTrue(self.service._shared_favorite_windows[fid].read_only)
+        # Change source foreground realistically without a new search.
+        self.foreground=self.rooms["Beta"].focus.window
+        self.stack.remove(self.foreground);self.stack.append(self.foreground)
+        self.events.clear()
+        result=self.service.action("other-device-viewer","favorite_open",fid,self.auth,principal="device-2",
+                 favorite_id=None,refresh_guard=self.guard)
+        self.assertEqual((result["state"],result["name"],result["room_access"]),
+                         ("favorite_reactivated","Alpha","read_only"))
+        self.assertNotIn("confirmation_id",result);self.assertNotIn("recent",result)
+        self.assertNotEqual(result["room_id"],original["room_id"])
+        self.assertEqual(self.events,[("activate","Alpha"),("raise","Alpha")])
+        new=self.service._session("other-device-viewer")
+        self.assertEqual(new.favorite_windows[fid].target.identity(),self.rooms["Alpha"].identity())
+        self.assertTrue(new.favorite_windows[fid].read_only)
+        with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
+            self.service.guard_room("other-device-viewer",result["room_id"],self.auth)
+        self.assertEqual(self.service.guard_room("other-device-viewer",result["room_id"],self.auth,
+                         allow_read_only=True),self.rooms["Alpha"].focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.service.guard_room("owner",original["room_id"],self.auth,allow_read_only=True)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.service.guard_room("owner",result["room_id"],self.auth,allow_read_only=True)
+        self.native_read.assert_not_called()
+        self.assert_no_search_or_send()
+
+    def test_refresh_new_session_after_expiry_reuses_only_same_runtime_confirmed_pin(self):
+        # Actual explicit candidate confirmation creates an ephemeral
+        # shared identity. Session expiry and a browser reload cannot
+        # resurrect an old token but may reuse that exact still-open room.
+        nonce=self.candidate("Alpha")
+        original=self.action("Alpha","favorite_confirm_existing",nonce)
+        self.assertEqual(original["state"],"favorite_reactivated")
+        fid=self.records["Alpha"]["id"]
+        self.assertIn(fid,self.service._shared_favorite_windows)
+        self.service.clock=lambda:self.session.expiry+1
+        self.events.clear()
+        fresh=self.action("Alpha",owner="reloaded-viewer")
+        self.assertEqual((fresh["state"],fresh["room_access"]),("favorite_reactivated","read_only"))
+        self.assertNotIn("confirmation_id",fresh)
+        self.assertEqual(self.events,[("raise","Alpha")])
+        self.assertNotEqual(fresh["room_id"],original["room_id"])
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.service.guard_room("reloaded-viewer",original["room_id"],self.auth,allow_read_only=True)
+        self.assert_no_search_or_send()
+
+    def test_shared_pin_is_not_title_only_after_recreated_window_or_process(self):
+        fid=self.records["Alpha"]["id"]
+        old=self.rooms["Alpha"]
+        for changed in (replace(old,native=replace(old.native,hwnd=555)),
+                        replace(old,focus=replace(old.focus,window=13,keyboard_window=13))):
+            with self.subTest(changed=changed):
+                # Same visible title, different actual HWND or XID. Old
+                # per-session and shared pins must not silently bind it.
+                self.pin("Alpha")
+                self.rooms["Alpha"]=changed
+                result=self.action("Alpha",owner="new-viewer")
+                self.assertEqual(result["state"],"favorite_existing_candidate")
+                self.assertNotIn("room_id",result)
+                self.assertEqual(self.events,[])
+                self.assertNotIn(fid,self.service._shared_favorite_windows)
+                self.assertNotIn(fid,self.session.favorite_windows)
+                self.action("Alpha","favorite_cancel",result["confirmation_id"],owner="new-viewer")
+                self.rooms["Alpha"]=old
+        self.pin("Alpha")
+        # New Kakao process generation across the entire desktop, not
+        # just a synthetic mismatched main/room pair.
+        for name,target in list(self.rooms.items()):
+            self.rooms[name]=replace(target,focus=replace(target.focus,process_start="43"),
+                                     native=replace(target.native,process_start="1002"))
+        self.main=replace(self.main,focus=replace(self.main.focus,process_start="43"),
+                          native=replace(self.main.native,process_start="1002"))
+        result=self.action("Alpha",owner="other-viewer")
+        self.assertEqual(result["state"],"favorite_existing_candidate")
+        self.assertNotIn(fid,self.service._shared_favorite_windows)
+        self.native.assert_not_called();self.assert_no_search_or_send()
+
+    def test_shared_pin_requires_current_record_and_positive_type_compatibility(self):
+        fid=self.records["Alpha"]["id"]
+        self.pin("Alpha")
+        self.records["Alpha"]["created_at"]=123456 # changed exact record
+        result=self.action("Alpha",owner="other")
+        self.assertEqual(result["state"],"favorite_existing_candidate")
+        self.assertNotIn(fid,self.service._shared_favorite_windows)
+        self.action("Alpha","favorite_cancel",result["confirmation_id"],owner="other")
+        self.pin("Alpha")
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
+        result=self.action("Alpha",owner="other")
+        self.assertEqual((result["state"],result["reason"]),("favorite_blocked","app_favorite_rebind_unverified"))
+        self.assertNotIn("room_id",result)
+        self.assertNotIn(fid,self.service._shared_favorite_windows)
+        self.assertNotIn(fid,self.session.favorite_windows)
+        self.assert_no_search_or_send()
+
+    def test_shared_pin_preserves_known_kind_across_missing_metadata_and_never_upgrades(self):
+        self.records["Alpha"]["kind"]="unknown"
+        self.pin("Alpha","group",True)
+        fid=self.records["Alpha"]["id"]
+        for actual,source in (("unknown","metadata_missing"),("group","uia_type")):
+            self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":actual,"room_kind_source":source}
+            result=self.action("Alpha",owner="other")
+            self.assertEqual((result["state"],result["room_access"]),("favorite_reactivated","read_only"))
+            self.assertEqual(self.service._shared_favorite_windows[fid].kind,"group")
+            self.assertEqual(self.service._session("other").favorite_windows[fid].kind,"group")
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
+        result=self.action("Alpha",owner="yet-another")
+        self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
+        self.assertNotIn(fid,self.service._shared_favorite_windows)
+        self.assert_no_search_or_send()
+
+    def test_shared_pins_auth_draft_and_registry_revocation_still_precede_any_action(self):
+        from fastapi import HTTPException
+        fid=self.records["Alpha"]["id"]
+        self.pin("Alpha")
+        # Registered principal is not inferred from origin/title/pin.
+        self.auth.side_effect=HTTPException(401,detail="revoked")
+        with self.assertRaises(HTTPException):
+            self.action("Alpha",owner="unauthorized")
+        self.auth.side_effect=None
+        with patch.object(self.registry,"list_favorites",side_effect=HTTPException(401,detail="revoked")):
+            with self.assertRaises(HTTPException):
+                self.action("Alpha",owner="revoked-device")
+        self.session.draft_pending=True
+        with self.assertRaisesRegex(NamedChatError,"app_recent_draft_pending"):
+            self.action("Alpha",owner="other")
+        self.session.draft_pending=False
+        self.session.pending_request="unresolved"
+        with self.assertRaisesRegex(NamedChatError,"app_recent_send_pending"):
+            self.action("Alpha",owner="other")
+        self.session.pending_request=None
+        self.native.assert_not_called()
+        # Deleting a shared favorite revokes every associated pin. A new
+        # same-name favorite with a different immutable ID is unverified.
+        self.service.action("new-owner","unfavorite",fid,self.auth,principal="device2")
+        self.assertNotIn(fid,self.service._shared_favorite_windows)
+        self.assertNotIn(fid,self.session.favorite_windows)
+        self.records["Alpha"]=self.registry.add_favorite("device2","Alpha","group")
+        result=self.action("Alpha",owner="new-owner")
+        self.assertEqual(result["state"],"favorite_existing_candidate")
+        self.assertNotIn("room_id",result)
+        self.assert_no_search_or_send()
+
+    def test_replaced_shared_pin_invalidates_old_local_receipt_and_ack(self):
+        fid=self.records["Alpha"]["id"];self.pin("Alpha")
+        old=self.rooms["Alpha"]
+        changed=replace(old,native=replace(old.native,hwnd=555))
+        # A later explicitly verified same saved record, new native
+        # incarnation, supersedes any stale session-local associations.
+        other=self.service._session("other")
+        self.service._remember_favorite_window(other,self.records["Alpha"],changed,"group",False)
+        self.assertNotIn(fid,self.session.favorite_windows)
+        self.assertTrue(self.service._shared_favorite_windows[fid].read_only)
+        self.rooms["Alpha"]=changed
+        def mutate(action,target,source,guard):
+            self.service._forget_favorite_window(fid)
+            guard()
+            self.fail("must not dispatch on replaced shared receipt")
+        self.native.side_effect=mutate
+        result=self.action("Alpha",owner="third")
+        self.assertEqual(result["state"],"favorite_blocked")
+        self.assertNotIn("room_id",result)
+        self.assertEqual(self.events,[])
+        self.current._finish_open.assert_not_called()
+        self.assert_no_search_or_send()
+
+    def test_shared_exact_pins_are_bounded_and_not_persistent_or_session_tokens(self):
+        self.pin("Alpha")
+        for i in range(70):
+            title=f"Synthetic-{i}"
+            record=self.registry.add_favorite("device",title,"group")
+            self.service._remember_favorite_window(self.session,record,
+                self.target("room",title,100+i,8000+i,(0,0,400,640)),"group",False)
+        self.assertEqual(len(self.service._shared_favorite_windows),64)
+        self.assertTrue(all(pin.read_only for pin in self.service._shared_favorite_windows.values()))
+        self.assertLessEqual(len(self.session.favorite_windows),20)
+        fresh_process=AppRooms(self.current,registry=self.registry)
+        self.assertEqual(fresh_process._shared_favorite_windows,{})
+        self.assert_no_search_or_send()
+
     def test_unlinked_existing_requires_distinct_one_use_confirmation_and_read_only(self):
         nonce=self.candidate("Alpha")
         self.assertEqual(self.events,[])

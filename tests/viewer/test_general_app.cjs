@@ -18,7 +18,7 @@ const flowReceipt=(state,empty=false,outgoing=false)=>({state,stage:state,delive
 const flowKey="kakaoPendingSendFlow-v1";
 const scope="a".repeat(64),favoriteKey="kakaoGeneralFavorites-v1:"+scope;
 function fixture(registered=false,reply={},stored={}){
-  const nodes={},calls=[],manual=[],events={},get=id=>nodes[id]??=new Node();
+  const nodes={},calls=[],manual=[],events={},scheduled=[],get=id=>nodes[id]??=new Node();
   const routes={
     "/device/check":()=>({registered,expires_at:expiry(),favorite_scope_id:registered?scope:undefined}),
     "/enroll":()=>({registered:true,expires_at:expiry(),favorite_scope_id:scope}),
@@ -41,12 +41,25 @@ function fixture(registered=false,reply={},stored={}){
     location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",
     localStorage:{getItem:k=>stored[k]||null,setItem:(k,v)=>stored[k]=v,removeItem:k=>delete stored[k]},
     document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(n,f){events[n]=f;}},
-    crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(fn,ms){if(ms===1200)Promise.resolve().then(fn);},
+    crypto:{randomUUID:()=>req},clearTimeout(){},setTimeout(fn,ms){scheduled.push({fn,ms});if(ms===1200)Promise.resolve().then(fn);},
     fetch:async(url,opts)=>{const rawPath=url.split("/v1/desktop-app")[1],path=rawPath==="/rooms?foreground_only=true"?"/rooms":rawPath,body=opts.body?JSON.parse(opts.body):undefined;
       calls.push({path,rawPath,body,opts});const d=path==="/rooms/refresh"?(routes[path]?.(body)??routes["/rooms"]?.()):routes[path]?.(body);return {ok:!!d,status:d?200:404,json:async()=>d||{detail:{code:"not_found"}}};}};
-  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual,events};
+  vm.createContext(world);vm.runInContext(messageNormalizer+source,world);return {el:s=>get("app-"+s),get,calls,stored,world,manual,events,scheduled};
 }
 const flush=()=>new Promise(r=>setImmediate(r));
+async function selectFavorite(f,button=f.el("favorites").children[0].children[0],accept=true){
+  const work=button.fire("click");await flush();
+  const panel=f.el("favorite-choice");let prompt;
+  if(panel.hidden===false){
+    prompt=f.el("favorite-choice-text").textContent;
+    assert.equal(f.el("favorite-choice-actions").children.length,2);
+    assert.equal(f.el("rooms-refresh").disabled,true);
+    assert.equal(f.el("send").disabled,true);
+    f.el("favorite-choice-actions").children[accept?0:1].fire("click");
+  }
+  await work;return prompt;
+}
+
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
   assert.match(html,/<main id="general-app">/);assert.match(html,/<main id="developer-app"[^>]*hidden>/);
   const f=fixture();await flush();assert.deepEqual(f.calls.map(x=>x.path),["/device/check"]);assert.equal(f.el("registration-guide").hidden,false);
@@ -151,8 +164,8 @@ test("favorite search uses durable ID despite stale recent; known kind mismatch 
   }});await flush();await f.el("rooms-refresh").fire("click");
   assert.equal(f.el("favorites").children[0].children[0].disabled,false);
   assert.equal(f.el("favorites").children[0].children.length,2);
-  let prompt;f.world.window.confirm=text=>{prompt=text;return true;};
-  await f.el("favorites").children[0].children[0].fire("click");
+  f.world.window.confirm=()=>{throw Error("unexpected browser modal");};
+  const prompt=await selectFavorite(f);
   assert.match(prompt,/합성 서버 검색 미리보기/);
   assert.deepEqual(f.calls.filter(c=>["favorite_open","favorite_confirm"].includes(c.body?.action)).map(c=>c.body.action),["favorite_open","favorite_confirm"]);
   assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);
@@ -168,8 +181,8 @@ test("visible-only favorite explicitly warns about hidden duplicate rows and use
       return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}]);
     }});
     await flush();await f.el("rooms-refresh").fire("click");
-    let prompt;f.world.window.confirm=text=>{prompt=text;return accepted;};
-    await f.el("favorites").children[0].children[0].fire("click");
+    f.world.window.confirm=()=>{throw Error("unexpected browser modal");};
+    const prompt=await selectFavorite(f,undefined,accepted);
     assert.match(prompt,/현재 화면에 보이는 검색 결과 중 이름이 정확히 일치하는 항목은 1개입니다/);
     assert.match(prompt,/화면 밖에 같은 이름/);
     assert.match(prompt,/전체 결과의 유일성은 확인하지 못했습니다/);
@@ -458,7 +471,7 @@ test("favorites title plus star only; canceled candidate sends one exact cancel,
   }});await flush();await f.el("rooms-refresh").fire("click");
   const li=f.el("favorites").children[0];assert.equal(li.children.length,2);assert.equal(li.children[0].textContent,"테스트 방");assert.equal(li.children[1].textContent,"★");
   assert.match(f.el("recent").children[0].children[0].textContent,/합성 최근 미리보기/);
-  let prompt;f.world.window.confirm=text=>{prompt=text;return false;};await li.children[0].fire("click");
+  f.world.window.confirm=()=>{throw Error("unexpected browser modal");};const prompt=await selectFavorite(f,li.children[0],false);
   assert.match(prompt,/합성 서버 검색 미리보기/);
   assert.deepEqual(f.calls.filter(c=>c.path==="/rooms"&&c.body).map(c=>c.body.action),["favorite_open","favorite_cancel"]);
   assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);assert.equal(f.el("recent").dataset.listState,"stale");
@@ -472,7 +485,7 @@ test("confirmed favorite validates candidate ID and atomic recent receipt, no pa
         return favoriteOpened("group",variant==="recent"?listed([{id:"X".repeat(32),name:"테스트 방",kind:"group",can_open:true}],[]):undefined);
       }
       return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}],[{id:row,name:"다른 방",label:"다른 방, 이전 합성 목록",can_open:true}]);
-    }});await flush();await f.el("rooms-refresh").fire("click");await f.el("favorites").children[0].children[0].fire("click");
+    }});await flush();await f.el("rooms-refresh").fire("click");await selectFavorite(f);
     assert.deepEqual(f.calls.filter(c=>c.path==="/rooms"&&c.body).map(c=>c.body.action),variant==="candidate"?["favorite_open"]:["favorite_open","favorite_confirm"]);
     assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,variant==="valid"?1:0);
     assert.equal(f.el("room-title").textContent,variant==="valid"?"테스트 방":"채팅방 선택");
@@ -487,10 +500,10 @@ test("successful favorite search updates verified snapshot; repeated click start
     if(body?.action==="favorite_open")return favoriteCandidate();
     if(body?.action==="favorite_confirm")return favoriteOpened();
     return listed([{id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:false}],[{id:row,name:"다른 방",label:"다른 방, 확인된 합성 목록",can_open:true}]);
-  }});await flush();await f.el("rooms-refresh").fire("click");f.world.window.confirm=()=>{confirmations++;return true;};
-  await f.el("favorites").children[0].children[0].fire("click");
+  }});await flush();await f.el("rooms-refresh").fire("click");f.world.window.confirm=()=>{throw Error("unexpected browser modal");};
+  if(await selectFavorite(f))confirmations++;
   assert.equal(f.el("recent").children[0].children[1].textContent,"★");
-  await f.el("favorites").children[0].children[0].fire("click");
+  if(await selectFavorite(f))confirmations++;
   assert.equal(confirmations,2);
   assert.deepEqual(f.calls.filter(c=>c.path==="/rooms"&&c.body).map(c=>c.body.action),["favorite_open","favorite_confirm","favorite_open","favorite_confirm"]);
   assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
@@ -616,11 +629,11 @@ test("stale favorite click is explicit but pending flow or declined local draft 
     return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}],[{id:row,name:"테스트 방",can_open:true}]);
   },"/send-flow":()=>flowReceipt("blocked")});await flush();await f.el("rooms-refresh").fire("click");
   await f.el("recent").children[0].children[0].fire("click");f.el("compose").value="합성 작성 문구";f.el("compose").fire("input");
-  f.world.window.confirm=()=>false;await f.el("favorites").children[0].children[0].fire("click");
+  f.world.window.confirm=()=>{throw Error("unexpected browser modal");};await selectFavorite(f,undefined,false);
   assert.equal(f.el("compose").value,"합성 작성 문구");assert.equal(f.calls.filter(c=>c.body?.action==="favorite_open").length,0);
   await f.el("send").fire("click");
   assert.equal(f.el("favorites").children[0].children[0].disabled,true);
-  await f.el("favorites").children[0].children[0].fire("click");
+  await selectFavorite(f);
   assert.equal(f.calls.filter(c=>c.body?.action==="favorite_open").length,0);
 });
 
@@ -630,8 +643,8 @@ test("blocked owned search can be explicitly canceled only; declining preserves 
       if(body?.action==="favorite_open")return {state:"favorite_blocked",stage:"search",reason:"app_favorite_search_unverified",can_cancel:true,favorite_id:valid?serverFavorite:"X".repeat(32),confirmation_id:confirmation};
       if(body?.action==="favorite_cancel"){assert.deepEqual(body,{action:"favorite_cancel",id:confirmation,favorite_id:serverFavorite});return {state:"favorite_cancelled",favorite_id:serverFavorite};}
       return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}],[{id:row,name:"다른 방",label:"다른 방, 이전 합성 목록",can_open:true}]);
-    }});await flush();await f.el("rooms-refresh").fire("click");let prompt;f.world.window.confirm=text=>{prompt=text;return choice;};
-    await f.el("favorites").children[0].children[0].fire("click");
+    }});await flush();await f.el("rooms-refresh").fire("click");f.world.window.confirm=()=>{throw Error("unexpected browser modal");};
+    const prompt=await selectFavorite(f,undefined,choice);
     assert.equal(f.calls.filter(c=>c.body?.action==="favorite_confirm").length,0);
     assert.equal(f.calls.filter(c=>c.body?.action==="favorite_cancel").length,choice&&valid?1:0);
     if(valid)assert.match(prompt,/검색어만 지울까요/);else assert.equal(prompt,undefined);
@@ -655,7 +668,7 @@ test("explicit read-only favorite preserves durable kind and bars text/photo wri
       }
       return listed([saved]);
     },["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",...(variant==="read_mismatch"?{}:{room_access:"read_only"}),messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
-    await flush();await f.el("rooms-refresh").fire("click");await f.el("favorites").children[0].children[0].fire("click");
+    await flush();await f.el("rooms-refresh").fire("click");await selectFavorite(f);
     assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,["valid","read_mismatch"].includes(variant)?1:0);
     if(variant==="valid"){
       assert.equal(f.el("room-access").hidden,false);assert.equal(f.el("messages").children.length,1);
@@ -690,7 +703,7 @@ test("incomplete favorite cleanup displays only exact read-only receipt, keeps s
       }
       return listed([saved]);
     },["/room?room_id="+room]:()=>({state:"room",room_id:room,name:saved.name,...(variant==="read_mismatch"?{}:{room_access:"read_only"}),messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
-    await flush();await f.el("rooms-refresh").fire("click");await f.el("favorites").children[0].children[0].fire("click");
+    await flush();await f.el("rooms-refresh").fire("click");await selectFavorite(f);
     const accepted=["valid","known","read_mismatch"].includes(variant);
     assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,accepted?1:0);
     assert.equal(f.el("recent").dataset.listState,"stale");
@@ -722,7 +735,7 @@ test("pinned favorites switch directly twice, preserving stale recent and select
   f.world.window.confirm=()=>{throw Error("unexpected confirmation");};
   for(const i of [0,1,0]){
     assert.equal(f.el("favorites").children[i].children[0].disabled,false);
-    await f.el("favorites").children[i].children[0].fire("click");
+    assert.equal(await selectFavorite(f,f.el("favorites").children[i].children[0]),undefined);
     assert.equal(f.el("room-title").textContent,favs[i].name);
     assert.equal(f.el("messages").children.length,1);
     assert.equal(f.el("recent").dataset.listState,"stale");
@@ -757,8 +770,9 @@ test("existing exact title requires explicit distinct consent, can cancel and ma
       return d;
     },["/room?room_id="+room]:()=>({state:"room",name:saved.name,room_id:room,...(variant==="read_mismatch"?{}:{room_access:"read_only"}),messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
     await flush();await f.el("rooms-refresh").fire("click");let prompts=0;
-    f.world.window.confirm=msg=>{prompts++;assert.match(msg,/연결은 확인되지 않았습니다/);assert.match(msg,/읽기 전용/);return variant!=="cancel";};
-    await f.el("favorites").children[0].children[0].fire("click");
+    f.world.window.confirm=()=>{throw Error("unexpected browser modal");};
+    const msg=await selectFavorite(f,undefined,variant!=="cancel");
+    if(msg){prompts++;assert.match(msg,/연결은 확인되지 않았습니다/);assert.match(msg,/읽기 전용/);}
     const invalidCandidate=["wrong_verification","candidate_label","candidate_id","candidate_room"].includes(variant);
     assert.equal(prompts,invalidCandidate?0:1);
     assert.equal(f.calls.filter(c=>c.body?.action).length,invalidCandidate?1:2);
@@ -789,8 +803,44 @@ test("direct reactivation requires known exact saved kind for writable capabilit
     }});
     await flush();await f.el("rooms-refresh").fire("click");
     f.world.window.confirm=()=>{throw Error("unexpected confirmation");};
-    await f.el("favorites").children[0].children[0].fire("click");
+    await selectFavorite(f);
     assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,variant==="valid"?1:0);
     assert.equal(f.el("compose").disabled,variant!=="valid");
+  }
+});
+test("inline favorite confirmation expires, ignores stale or duplicate button clicks and never prompts Chrome",async()=>{
+  for(const invalidation of ["expiry","session_expiry","pagehide","duplicate"]){
+    const f=fixture(true,{"/rooms":body=>{
+      if(body?.action==="favorite_open")return favoriteCandidate(undefined,undefined,"literal <b> preview");
+      if(body?.action==="favorite_confirm")return favoriteOpened();
+      return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}]);
+    }});
+    await flush();await f.el("rooms-refresh").fire("click");
+    f.world.window.confirm=()=>{throw Error("unexpected browser modal");};
+    const work=f.el("favorites").children[0].children[0].fire("click");await flush();
+    assert.equal(f.el("favorite-choice").hidden,false);
+    assert.match(f.el("favorite-choice-text").textContent,/literal <b> preview/);
+    assert.equal(f.el("favorite-choice-text").children.length,0);
+    assert.equal(f.el("favorites").children[0].children[0].disabled,true);
+    await f.el("favorites").children[0].children[0].fire("click");
+    await f.el("rooms-refresh").fire("click");
+    assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_open"]);
+    const [oldYes,oldNo]=f.el("favorite-choice-actions").children;
+    if(invalidation==="expiry")f.scheduled.findLast(t=>t.ms<=90000&&t.ms>10000).fn();
+    else if(invalidation==="session_expiry")f.scheduled.find(t=>t.ms>90000).fn();
+    else if(invalidation==="pagehide")f.events.pagehide();
+    else {oldYes.fire("click");oldYes.fire("click");oldNo.fire("click");}
+    await work;
+    assert.equal(f.el("favorite-choice").hidden,true);
+    assert.equal(f.el("favorite-choice-actions").children.length,0);
+    oldYes.fire("click");await flush();
+    if(invalidation==="session_expiry")assert.equal(f.el("chat-layout").hidden,true);
+    assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),invalidation==="duplicate"?["favorite_open","favorite_confirm"]:["favorite_open"]);
+    if(invalidation==="expiry"){
+      const next=f.el("favorites").children[0].children[0].fire("click");await flush();
+      oldYes.fire("click");assert.equal(f.el("favorite-choice").hidden,false);
+      f.el("favorite-choice-actions").children[1].fire("click");await next;
+      assert.equal(f.calls.filter(c=>c.body?.action==="favorite_confirm").length,0);
+    }
   }
 });

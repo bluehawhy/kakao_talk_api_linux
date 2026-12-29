@@ -126,16 +126,20 @@ def smoke(executable):
                     expect(page.locator("#app-send")).to_be_disabled()
                     assert calls.count(("POST","session"))==1
                     received=[]
-                    def choose(dialog):
+                    def reject_dialog(dialog):
                         received.append(dialog.message)
-                        dialog.accept()
-                    page.once("dialog",choose)
+                        dialog.dismiss()
+                    page.on("dialog",reject_dialog)
                     page.locator("#app-favorites button[title='synthetic favorite']").click()
+                    expect(page.locator("#app-favorite-choice")).to_be_visible(timeout=12000)
+                    expect(page.locator("#app-favorite-choice-text")).to_contain_text("literal <b> preview")
+                    expect(page.locator("#app-favorite-choice-text b")).to_have_count(0)
+                    page.locator("#app-favorite-choice-actions button").filter(has_text="열기").click()
                     expect(page.locator("#app-room-title")).to_have_text("synthetic favorite",timeout=12000)
                     expect(page.locator("#app-messages")).to_contain_text("synthetic UIA body",timeout=12000)
                     expect(page.locator("#app-recent > li")).to_have_count(5)
                     expect(page.locator("#app-recent button[title='synthetic favorite']")).to_have_count(1)
-                    assert len(received)==1 and "literal <b> preview" in received[0],received
+                    assert not received,received
                     assert favorite_calls==[("favorite_open","F"*32,None),("favorite_confirm","C"*32,"F"*32)]
                     assert calls.count(("POST","rooms/refresh"))==1
                     page.locator("#local-screen-start").click()
