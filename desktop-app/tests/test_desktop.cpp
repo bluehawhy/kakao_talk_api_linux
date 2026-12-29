@@ -40,6 +40,7 @@ public:
     bool loggedIn=false;
     QString processState,windowState;
     bool wrongRoom=false, sessionBodyEmpty=false;
+    QJsonArray messageFixture;
     void request(const QString &method,const QString &path,const QJsonObject &body,
                  std::function<void(ApiResult)> done) override {
         ++calls;
@@ -153,6 +154,7 @@ public:
                          {"messages",QJsonArray{
                           QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
                           QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
+            if(!messageFixture.isEmpty())result.body["messages"]=messageFixture;
             if(readOnlyVariant==1||cleanupVariant==1||reuseVariant==2||reuseVariant==4)result.body["room_access"]="read_only";
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="draft"){
             ++draftCalls;draftText=body.value("text").toString();result.body={{"state","draft_verified"}};
@@ -508,6 +510,52 @@ private slots:
         btn("inputDraft")->click();btn("sendMessage")->click();
         QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
         if(variant==1)QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
+    }
+    void readonlyMediaAndUnresolvedParent(){
+        FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.reuseVariant=2;
+        const QString literal=QStringLiteral("<b>원문</b>\n오전 09:00");
+        auto conflict=[&](const QJsonValue &raw){return QJsonObject{
+            {"status","provider_conflict"},{"direction","outgoing"},{"raw_parent_name",raw},
+            {"body","unverified body"},{"text","unverified text"},{"date","unverified date"},{"timestamp","unverified time"}};};
+        api.messageFixture={
+            conflict(literal),conflict(QString(2049,'x')),conflict(QStringLiteral(" \t\n")),
+            conflict(QString("x")+QChar(0x7f)),conflict(123),
+            QJsonObject{{"status","photo"},{"body","not photo content"},{"preview_id","synthetic-preview"}},
+            QJsonObject{{"status","video"},{"text","not video content"}},
+            QJsonObject{{"status","file"},{"text","not file content"}},
+            QJsonObject{{"status","provider_unavailable"},{"raw_parent_name","unverified literal"},{"text","invalid"}},
+            QJsonObject{{"status","read"},{"direction","incoming"},{"text","verified body"},{"timestamp","09:01"}}
+        };
+        MainWindow window(&api);window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/readonly-media");
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QCOMPARE(api.readCalls,1);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        const auto bodies=window.findChildren<QLabel*>("bubbleBody");
+        QCOMPARE(bodies.size(),10);
+        QCOMPARE(bodies.at(0)->text(),literal);
+        QCOMPARE(bodies.at(0)->textFormat(),Qt::PlainText);
+        QCOMPARE(bodies.at(0)->parentWidget()->objectName(),QString("unknownBubble"));
+        const auto notices=window.findChildren<QLabel*>("bubbleRawParentNotice");
+        QCOMPARE(notices.size(),1);
+        QCOMPARE(notices.first()->text(),QStringLiteral("접근성 원문(본문 분리 미확인)"));
+        QCOMPARE(notices.first()->textFormat(),Qt::PlainText);
+        for(int i=1;i<=4;++i)QCOMPARE(bodies.at(i)->text(),QStringLiteral("본문을 확인하지 못했어요."));
+        QCOMPARE(bodies.at(5)->text(),QStringLiteral("사진 · 미리보기 미지원"));
+        QCOMPARE(bodies.at(6)->text(),QStringLiteral("동영상 · 미리보기 미지원"));
+        QCOMPARE(bodies.at(7)->text(),QStringLiteral("파일 · 미리보기 미지원"));
+        QCOMPARE(bodies.at(8)->text(),QStringLiteral("본문을 확인하지 못했어요."));
+        QCOMPARE(bodies.at(9)->text(),QStringLiteral("verified body"));
+        const auto stamps=window.findChildren<QLabel*>("bubbleTimestamp");
+        QCOMPARE(stamps.size(),1);QCOMPARE(stamps.first()->text(),QString("09:01"));
+        QVERIFY(!window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled());
+        QVERIFY(!btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
+        btn("inputDraft")->click();btn("sendMessage")->click();
+        QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
     }
     void incompleteCleanupReadOnly_data(){
         QTest::addColumn<int>("variant");

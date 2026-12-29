@@ -1280,6 +1280,65 @@ def capture_parent_rows(hybrid,focus,authorize,geo,deadline,*,read_only_composit
     return second.result
 
 
+def existing_room_structure_evidence(result,expected_room):
+    """Classify a fresh internal capture as chat structure, never text proof.
+
+    Used only after an exact existing-window candidate has been explicitly
+    confirmed, activated and rebound through the server's native guard.
+    A literal reread UIA parent Name or positively scoped media row can
+    corroborate actual conversation *structure* even if no complete
+    message body is known. Neither grants a write capability, converts
+    a conflicted row into a parsed message, or bypasses later room/paint
+    and kind checks. Do not accept arbitrary client-supplied results.
+    """
+    if (not isinstance(result,dict) or result.get("room_name")!=expected_room or
+            result.get("state") not in {"read","partial","no_detected_text"}):
+        return None
+    items=result.get("items")
+    if not isinstance(items,list) or len(items)>MAX_ROWS or any(not isinstance(i,dict) for i in items):
+        return None
+    surface=result.get("surface")
+    for item in items:
+        if item.get("direction") not in {"incoming","outgoing"}:
+            continue
+        if (item.get("status")=="read" and item.get("source") in {"uia","msaa"} and
+                _text_valid(item.get("text"))):
+            return "readable_native_item"
+        if surface in {"uia_parent_rows","uia_media_rows"} and item.get("status") in {"photo","video","file"}:
+            return "scoped_media_row"
+    # Only the native parent-row display path issues this structural
+    # projection. A visually detected box, unknown provider or arbitrary
+    # conflicting Name without the independently repeated raw receipt is
+    # not a valid identity witness for an unlinked existing window.
+    unclassified=result.get("unclassified_count")
+    if (surface not in {"uia_parent_rows","uia_media_rows"} or
+            type(unclassified) is not int or unclassified!=sum(i.get("direction") is None for i in items)):
+        return None
+    if surface=="uia_parent_rows" and result["state"]=="partial":
+        for item in items:
+            literal=item.get("raw_parent_name")
+            if (item.get("direction") not in {"incoming","outgoing"} or
+                    item.get("status")!="provider_conflict" or item.get("text") is not None or
+                    item.get("source") is not None or not _text_valid(literal)):
+                continue
+            stamp=_PARENT_TIME.search(literal)
+            if stamp and _text_valid(literal[:stamp.start()]):
+                # capture_parent_rows publishes this actual Name ONLY
+                # when the same region/native binding and complete literal
+                # repeat across independent scoped UIA observations.
+                return "repeated_scoped_parent"
+    media=result.get("media_count")
+    if (type(media) is int and 1<=media<=MAX_ROWS and
+            (surface=="uia_media_rows" and result["state"]=="no_detected_text" and not items or
+             surface=="uia_parent_rows" and result["state"]=="partial" and items)):
+        # _media_entries has independently checked the scoped media
+        # Group, parent Name, terminal time, direction and nonambiguity.
+        # In the no-photo capture, media_count need not imply returned
+        # image data or a parsed text item.
+        return "scoped_media_row"
+    return None
+
+
 def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False,parent_rows=False):
     """Match independently proved visible read-only Edit values to one box.
 

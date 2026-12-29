@@ -356,7 +356,8 @@ class ExistingFavoriteTests(unittest.TestCase):
     def test_unlinked_provider_structure_missing_uses_positive_scoped_bubble_evidence(self):
         nonce=self.candidate("Beta")
         self.native_read.return_value=b"room_structure unverified"
-        self.capture.return_value={"items":[{"status":"read","direction":"incoming","text":"synthetic"}]}
+        self.capture.return_value={"room_name":"Beta","state":"read","surface":"uia_parent_rows",
+                                   "items":[{"status":"read","source":"uia","direction":"incoming","text":"synthetic"}]}
         result=self.action("Beta","favorite_confirm_existing",nonce)
         self.assertEqual(result["state"],"favorite_reactivated")
         self.assertEqual(result["room_access"],"read_only")
@@ -364,10 +365,82 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.assertEqual(self.capture.call_args.kwargs["expected_focus"],self.rooms["Beta"].focus)
         self.assert_no_search_or_send()
 
+    def test_unlinked_existing_with_repeated_unresolved_parent_opens_read_only_without_faking_body(self):
+        nonce=self.candidate("Alpha")
+        self.native_read.return_value=b"room_structure unverified"
+        literal="합성 발신자, 합성 원문, 오전 9:08"
+        item={"status":"provider_conflict","direction":"incoming","source":None,"text":None,"raw_parent_name":literal}
+        self.capture.return_value={"room_name":"Alpha","state":"partial","surface":"uia_parent_rows",
+                                   "unclassified_count":0,"media_count":1,"items":[item]}
+        result=self.action("Alpha","favorite_confirm_existing",nonce)
+        self.assertEqual((result["state"],result["room_access"]),("favorite_reactivated","read_only"))
+        self.assertEqual(result["room_kind"],"group")
+        self.assertIsNone(item["text"])
+        self.assertEqual(item["status"],"provider_conflict")
+        self.assertEqual(item["raw_parent_name"],literal)
+        self.capture.assert_called_once()
+        self.assertEqual(self.capture.call_args.kwargs["expected_focus"],self.rooms["Alpha"].focus)
+        self.current._finish_open.assert_called_once()
+        # The new positive structure evidence cannot elevate a type-known
+        # or an unreadable room's write capability in any viewer.
+        with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
+            self.service.guard_room("owner",result["room_id"],self.auth)
+        other=self.action("Alpha",owner="other")
+        self.assertEqual((other["state"],other["room_access"]),("favorite_reactivated","read_only"))
+        self.assertNotIn("confirmation_id",other)
+        self.capture.assert_called_once()
+        self.assert_no_search_or_send()
+
+    def test_unlinked_existing_media_only_structure_opens_without_loading_image_bytes(self):
+        nonce=self.candidate("Beta")
+        self.native_read.return_value=b"room_structure unverified"
+        # Existing no-photo identity capture reports a positively
+        # recognized media row count, not photo bytes or fake text items.
+        self.capture.return_value={"room_name":"Beta","state":"no_detected_text","surface":"uia_media_rows",
+                                   "unclassified_count":0,"media_count":1,"items":[]}
+        result=self.action("Beta","favorite_confirm_existing",nonce)
+        self.assertEqual((result["state"],result["room_access"]),("favorite_reactivated","read_only"))
+        self.current._finish_open.assert_called_once()
+        self.assertNotIn("include_photos",self.capture.call_args.kwargs)
+        self.assertEqual(self.capture.return_value["items"],[])
+        self.assert_no_search_or_send()
+
+    def test_unlinked_conflict_evidence_does_not_bypass_exact_identity_and_type(self):
+        for case in ("changed","kind","unpainted"):
+            with self.subTest(case=case):
+                nonce=self.candidate("Beta")
+                self.native_read.return_value=b"room_structure unverified"
+                self.current._finish_open.side_effect=None
+                self.current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+                literal="합성 발신자, 합성 원문, 오전 9:08"
+                previous=self.rooms["Beta"]
+                result={"room_name":"Beta","state":"partial","surface":"uia_parent_rows","unclassified_count":0,
+                        "items":[{"status":"provider_conflict","direction":"incoming","source":None,"text":None,
+                                   "raw_parent_name":literal}]}
+                def capture(*a,**k):
+                    if case=="changed":
+                        self.rooms["Beta"]=replace(previous,native=replace(previous.native,hwnd=5000))
+                    return result
+                self.capture.side_effect=capture
+                if case=="kind":
+                    self.current._finish_open.return_value={"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
+                elif case=="unpainted":
+                    self.current._finish_open.return_value={"state":"opened_render_unconfirmed","room_kind":"unknown"}
+                returned=self.action("Beta","favorite_confirm_existing",nonce)
+                self.assertEqual(returned["state"],"favorite_blocked")
+                self.assertNotIn("room_id",returned)
+                fid=self.records["Beta"]["id"]
+                self.assertNotIn(fid,self.service._shared_favorite_windows)
+                self.rooms["Beta"]=previous
+                self.foreground=self.main.focus.window
+                self.stack=[11,12,100]
+        self.assert_no_search_or_send()
+
     def test_unlinked_popup_without_structure_or_bubbles_never_publishes_room(self):
         nonce=self.candidate("Beta")
         self.native_read.return_value=b"room_structure unverified"
-        self.capture.return_value={"items":[{"status":"provider_conflict","direction":"incoming"}]}
+        self.capture.return_value={"room_name":"Beta","state":"partial","surface":"uia_parent_rows",
+                                   "unclassified_count":0,"items":[{"status":"provider_conflict","direction":"incoming","text":None}]}
         result=self.action("Beta","favorite_confirm_existing",nonce)
         self.assertEqual(result["state"],"favorite_blocked")
         self.assertEqual(result["reason"],"app_favorite_open_unconfirmed")

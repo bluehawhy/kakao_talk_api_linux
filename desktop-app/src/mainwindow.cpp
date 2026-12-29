@@ -169,6 +169,23 @@ QPushButton *button(const QString &label,const char *name,QWidget *parent) {
 QLabel *plainLabel(const QString &text,QWidget *parent=nullptr) {
     auto *l=new QLabel(text,parent); l->setTextFormat(Qt::PlainText); l->setWordWrap(true);return l;
 }
+// A literal repeated UIA Name is display-only; match the server's bounded text
+// contract without reconstructing message text or accepting control characters.
+bool validRawParentName(const QString &value){
+    if(value.isEmpty()||value.size()>4096||value.trimmed().isEmpty())return false;
+    int count=0;
+    for(qsizetype i=0;i<value.size();++i){
+        char32_t cp=value.at(i).unicode();
+        if(QChar::isHighSurrogate(cp)){
+            if(i+1>=value.size()||!value.at(i+1).isLowSurrogate())return false;
+            const auto high=value.at(i);
+            cp=QChar::surrogateToUcs4(high,value.at(++i));
+        }else if(QChar::isLowSurrogate(cp))return false;
+        if(++count>2048)return false;
+        if(cp!=U'\r'&&cp!=U'\n'&&cp!=U'\t'&&(cp<32||(cp>=127&&cp<=159)))return false;
+    }
+    return true;
+}
 QString makeId() {return QUuid::createUuid().toString(QUuid::WithoutBraces);}
 bool roomReceiptId(const QString &value){
     static const QRegularExpression id(QStringLiteral("^[A-Za-z0-9_-]{20,80}$"));
@@ -966,15 +983,25 @@ void MainWindow::renderMessages(const QJsonObject &data){
     clearMessages();
     const auto rows=data.value("messages").toArray();
     for(const auto &value:rows){
-        auto row=value.toObject();const auto direction=row.value("direction").toString();
+        auto row=value.toObject();
+        const auto readStatus=row.value("status").toString();
+        const bool conflict=readStatus=="provider_conflict";
+        const auto direction=conflict?QString():row.value("direction").toString();
         auto *line=new QWidget(scroll_->widget());auto *layout=new QHBoxLayout(line);layout->setContentsMargins(4,0,4,0);
         auto *bubble=new QWidget(line);bubble->setObjectName(direction=="outgoing"?"outgoingBubble":direction=="incoming"?"incomingBubble":"unknownBubble");
         bubble->setMaximumWidth(560);
         auto *box=new QVBoxLayout(bubble);box->setContentsMargins(12,8,12,8);box->setSpacing(5);
         auto *directionLabel=plainLabel(direction=="outgoing"?tr("나"):direction=="incoming"?tr("상대방"):tr("방향 미확인"),bubble);directionLabel->setProperty("role","bubbleMeta");box->addWidget(directionLabel);
         auto body=row.value("body").toString(row.value("text").toString());
-        const auto readStatus=row.value("status").toString();
         if(body.isEmpty()||(!readStatus.isEmpty()&&readStatus!="read"))body=tr("본문을 확인하지 못했어요.");
+        if(readStatus=="photo")body=tr("사진 · 미리보기 미지원");
+        else if(readStatus=="video")body=tr("동영상 · 미리보기 미지원");
+        else if(readStatus=="file")body=tr("파일 · 미리보기 미지원");
+        else if(conflict&&validRawParentName(row.value("raw_parent_name").toString())){
+            body=row.value("raw_parent_name").toString();
+            auto *notice=plainLabel(tr("접근성 원문(본문 분리 미확인)"),bubble);
+            notice->setObjectName("bubbleRawParentNotice");notice->setProperty("role","bubbleMeta");box->addWidget(notice);
+        }
         auto *label=plainLabel(body,bubble);label->setObjectName("bubbleBody");label->setTextInteractionFlags(Qt::TextSelectableByMouse);box->addWidget(label);
         const auto preview=row.value("link_preview").toObject();
         if((readStatus.isEmpty()||readStatus=="read")&&!preview.value("title").toString().isEmpty()&&!preview.value("domain").toString().isEmpty()){
@@ -982,7 +1009,7 @@ void MainWindow::renderMessages(const QJsonObject &data){
             card->setProperty("role","bubbleMeta");box->addWidget(card);
         }
         QString stamp=row.value("date").toString();const QString time=row.value("timestamp").toString();if(!time.isEmpty())stamp+=(stamp.isEmpty()?"":" ")+time;
-        if(!stamp.isEmpty()) {auto *meta=plainLabel(stamp,bubble);meta->setObjectName("bubbleTimestamp");box->addWidget(meta);}
+        if(!conflict&&!stamp.isEmpty()) {auto *meta=plainLabel(stamp,bubble);meta->setObjectName("bubbleTimestamp");box->addWidget(meta);}
         if(direction=="outgoing"){layout->addStretch(1);layout->addWidget(bubble);}
         else if(direction=="incoming"){layout->addWidget(bubble);layout->addStretch(1);}
         else {layout->addStretch(1);layout->addWidget(bubble);layout->addStretch(1);}

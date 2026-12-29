@@ -63,6 +63,41 @@ class GroupDisplayRecoveryTests(TestCase):
         strict,count=self.call([d],strict=True)
         self.assertIsNone(strict);self.assertEqual(count,1)
 
+    def test_existing_room_structure_evidence_from_actual_repeated_native_parent_projection(self):
+        d,labels=group_snapshot()
+        # One real-shaped incoming row whose child value is a suffix but
+        # lacks independently corroborated sender/body decomposition.
+        d["rows"]=[r for r in d["rows"] if r[0] in (10,11,99)]
+        d["names"]=[n for n in d["names"] if n["id"]==10]
+        d["raw_name_scope"]=[10]
+        d["room_bubble_reads"]=[n for n in d["room_bubble_reads"] if n["id"]==11]
+        d["room_text_reads"]=[n for n in d["room_text_reads"] if n["id"]==10]
+        result,count=self.call([d,deepcopy(d)])
+        self.assertEqual(count,2)
+        self.assertEqual(svc.existing_room_structure_evidence(result,FOCUS.title),"repeated_scoped_parent")
+        self.assertEqual(result["items"][0]["status"],"provider_conflict")
+        self.assertIsNone(result["items"][0]["text"])
+        self.assertEqual(result["items"][0]["raw_parent_name"],labels[0])
+        self.assertIsNone(svc.existing_room_structure_evidence(result,"other-room"))
+        # Repainting alone, a first single sample, directionless raw
+        # label or missing repeated scope may not establish room identity.
+        first,count=self.call([d],seconds=3.5)
+        self.assertEqual(count,1)
+        self.assertIsNone(svc.existing_room_structure_evidence(first,FOCUS.title))
+        changed=deepcopy(d)
+        changed["names"][0]["name"]="변경된 합성 발신자, 변경된 합성 원문, "+STAMP
+        changed["room_text_reads"][0]["name"]=changed["names"][0]["name"]
+        fresh,count=self.call([d,changed])
+        self.assertEqual(count,2)
+        self.assertIsNone(svc.existing_room_structure_evidence(fresh,FOCUS.title))
+        for invalid in ({**result,"surface":"detected_shapes"},
+                        {**result,"unclassified_count":1},
+                        {**result,"items":[{**result["items"][0],"direction":None}],"unclassified_count":1},
+                        {**result,"items":[{**result["items"][0],"text":"not independently proven"}]},
+                        {**result,"items":[{**result["items"][0],"raw_parent_name":"literal without time"}]},
+                        {**result,"items":[{**result["items"][0],"source":"uia"}]}):
+            self.assertIsNone(svc.existing_room_structure_evidence(invalid,FOCUS.title))
+
     def test_fresh_independently_read_body_replaces_old_conflicts_without_merging(self):
         d,_=group_snapshot();fresh=deepcopy(d)
         fresh["rows"]=[r for r in fresh["rows"] if r[0] in (10,11,99)]
