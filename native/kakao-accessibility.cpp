@@ -24,6 +24,7 @@
 #include <initializer_list>
 #include <utility>
 #include <vector>
+#include "favorite-mouse-gesture.inc"
 
 template<class T> struct Release { void operator()(T *p) const { if(p) p->Release(); } };
 template<class T> using Ptr = std::unique_ptr<T, Release<T>>;
@@ -9250,6 +9251,41 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         HWND hit_host=nullptr;
         POINT client_point{};
         const char *reason="favorite_search_open_target_unverified";
+        const auto gui_safe=[&]() {
+            GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
+            const DWORD thread=GetWindowThreadProcessId(c.hwnd,nullptr);
+            // The native mouse action targets the exact proved host point,
+            // not whichever UIA editor currently has focus. Require actual foreground
+            // identity and a nonbusy native queue, not a keyboard caret.
+            reason="favorite_search_open_point_gui_state";
+            if(!thread || !IsWindowEnabled(c.hwnd) || !IsWindowVisible(c.hwnd) ||
+               !GetGUIThreadInfo(thread,&gui) || (gui.hwndActive && gui.hwndActive!=c.hwnd) ||
+               (gui.hwndFocus && !room_owns_hwnd(c,gui.hwndFocus)) ||
+               gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+               (gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)))
+                return false;
+            const HWND popup=GetLastActivePopup(c.hwnd);
+            if(popup && popup!=c.hwnd && IsWindowVisible(popup)) {
+                reason="favorite_search_open_point_popup_conflict";
+                RECT popup_rect{},intersection{}; wchar_t popup_class[64]{};
+                DWORD popup_pid=0;
+                // An off-row inactive owned surface cannot receive the
+                // re-proved mouse hit. A blocking modal/foreign/overlap
+                // still vetoes. The root must remain positively enabled
+                // and foreground with its actual native queue active.
+                const bool tooltip=GetClassNameW(popup,popup_class,ARRAYSIZE(popup_class)) &&
+                    !_wcsicmp(popup_class,L"tooltips_class32") &&
+                    (GetWindowLongPtrW(popup,GWL_EXSTYLE)&WS_EX_NOACTIVATE);
+                const bool inactive_owned=GetAncestor(popup,GA_ROOTOWNER)==c.hwnd &&
+                    GetWindowThreadProcessId(popup,&popup_pid) && popup_pid==c.pid &&
+                    gui.hwndActive==c.hwnd && IsWindowEnabled(c.hwnd) &&
+                    (!gui.hwndFocus || room_owns_hwnd(c,gui.hwndFocus));
+                if(!GetWindowRect(popup,&popup_rect) || IsRectEmpty(&popup_rect) ||
+                   IntersectRect(&intersection,&popup_rect,&selected_rect) ||
+                   !(tooltip || inactive_owned)) return false;
+            }
+            return true;
+        };
         auto prove=[&]() {
             reason="favorite_search_open_target_unverified";
             if(!fresh_unique(false) || !exact_value(query) || !typed_input_idle()) return false;
@@ -9294,38 +9330,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             const auto label=read_scoped_list_name(c,selected.get(),selected_rect,receipt,action_label);
             if(!label_equal(label.text.get())) {reason="favorite_search_open_label_changed";return false;}
 
-            GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
-            const DWORD thread=GetWindowThreadProcessId(c.hwnd,nullptr);
-            // A native mouse message targets the exact host, not whichever
-            // UIA editor currently has focus. Require actual foreground
-            // identity and a nonbusy native queue, not a keyboard caret.
-            reason="favorite_search_open_point_gui_state";
-            if(!thread || !GetGUIThreadInfo(thread,&gui) ||
-               (gui.hwndActive && gui.hwndActive!=c.hwnd) ||
-               (gui.hwndFocus && !room_owns_hwnd(c,gui.hwndFocus)) ||
-               gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
-               (gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)))
-                return false;
-            const HWND popup=GetLastActivePopup(c.hwnd);
-            if(popup && popup!=c.hwnd && IsWindowVisible(popup)) {
-                reason="favorite_search_open_point_popup_conflict";
-                RECT popup_rect{},intersection{}; wchar_t popup_class[64]{};
-                DWORD popup_pid=0;
-                // An off-row, inactive owned surface cannot receive these
-                // direct Win32 messages. A blocking modal/foreign/overlap
-                // still vetoes. The root must remain positively enabled
-                // and foreground with its actual native queue active.
-                const bool tooltip=GetClassNameW(popup,popup_class,ARRAYSIZE(popup_class)) &&
-                    !_wcsicmp(popup_class,L"tooltips_class32") &&
-                    (GetWindowLongPtrW(popup,GWL_EXSTYLE)&WS_EX_NOACTIVATE);
-                const bool inactive_owned=GetAncestor(popup,GA_ROOTOWNER)==c.hwnd &&
-                    GetWindowThreadProcessId(popup,&popup_pid) && popup_pid==c.pid &&
-                    gui.hwndActive==c.hwnd && IsWindowEnabled(c.hwnd) &&
-                    (!gui.hwndFocus || room_owns_hwnd(c,gui.hwndFocus));
-                if(!GetWindowRect(popup,&popup_rect) || IsRectEmpty(&popup_rect) ||
-                   IntersectRect(&intersection,&popup_rect,&selected_rect) ||
-                   !(tooltip || inactive_owned)) return false;
-            }
+            if(!gui_safe()) return false;
             const HWND host=WindowFromPoint(point);
             reason="favorite_search_open_point_provider_conflict";
             IUIAutomationElement *observed_raw=nullptr;
@@ -9398,14 +9403,11 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         typed_control_reply("ready");
         if(std::getchar()!='1') return blocked("favorite_search_open_ack_missing");
         if(!prove()) return blocked(reason);
-        // A cursor-independent native gesture. Windows double click is
-        // DOWN/UP/DBLCLK/UP on the very same verified native HWND and local
-        // coordinate. A second click is never dispatched to a new room or
-        // another HWND after the main changes. No global cursor movement,
-        // native keyboard/Enter inference, X11, or retry is performed.
+        // Live Wine accepted synchronous WM_LBUTTON* delivery without
+        // opening a room. Use the real native cursor and Windows input
+        // queue instead. Preserve the proved row/host and re-enumerate
+        // after hover, before *any* button press.
         const HWND target=hit_host;
-        const LPARAM where=MAKELPARAM(client_point.x,client_point.y);
-        const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
         const auto same_host=[&]() {
             unsigned long long now=0;
             POINT local=point; RECT client{};
@@ -9414,35 +9416,118 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 ScreenToClient(target,&local) && GetClientRect(target,&client) &&
                 PtInRect(&client,local) && local.x==client_point.x && local.y==client_point.y;
         };
-        const auto emit=[&](UINT message,WPARAM keys) {
-            DWORD_PTR ignored=0;
-            return same_host() && SendMessageTimeoutW(target,message,keys,where,flags,400,&ignored)!=0;
+        const auto same_pointer=[&]() {
+            POINT cursor{}; RECT clip{};
+            return c.guard() && same_host() && hit_host==target &&
+                GetClipCursor(&clip) && PtInRect(&clip,point) &&
+                GetCursorPos(&cursor) && cursor.x==point.x && cursor.y==point.y &&
+                WindowFromPoint(point)==target && native_owned_point(c,point) && typed_input_idle();
         };
-        if(!c.guard() || WindowFromPoint(point)!=target || !typed_input_idle())
+        if(!c.guard() || !same_host() || WindowFromPoint(point)!=target || !typed_input_idle())
             return blocked("favorite_search_open_point_host_unverified");
-        if(!emit(WM_LBUTTONDOWN,MK_LBUTTON)) {
-            // Only release the potential button-down on the same HWND.
-            // Never send another press or attempt a new target.
-            emit(WM_LBUTTONUP,0);
-            return blocked("favorite_search_open_first_down_unconfirmed");
-        }
-        if(!emit(WM_LBUTTONUP,0)) return blocked("favorite_search_open_first_up_unconfirmed");
-        // Some clients open on the first click. If main lost foreground,
-        // let Python verify the actual room; do not send any second click.
-        if(c.guard()) {
-            if(!prove()) return blocked("favorite_search_open_after_first_changed");
-            if(!c.guard() || hit_host!=target || WindowFromPoint(point)!=target || !typed_input_idle())
-                return blocked("favorite_search_open_after_first_changed");
-            if(!emit(WM_LBUTTONDBLCLK,MK_LBUTTON)) {
-                emit(WM_LBUTTONUP,0);
-                return blocked("favorite_search_open_double_down_unconfirmed");
+        RECT clip{};
+        // Never clear an unexplained clip, warping outside a restriction,
+        // or alter the X11 pointer/window. A valid target must be in the
+        // native current cursor bounds; a failed warp is not a click.
+        if(!GetClipCursor(&clip) || !PtInRect(&clip,point))
+            return blocked("favorite_search_open_cursor_clip_unverified");
+        if(!SetCursorPos(point.x,point.y))
+            return blocked("favorite_search_open_cursor_move_unconfirmed");
+        Sleep(50);
+        if(!same_pointer()) return blocked("favorite_search_open_cursor_position_unverified");
+        if(!prove()) return blocked(reason);
+        if(!same_pointer()) return blocked("favorite_search_open_cursor_position_unverified");
+
+        INPUT click[2]{};
+        click[0].type=click[1].type=INPUT_MOUSE;
+        click[0].mi.dwFlags=MOUSEEVENTF_LEFTDOWN;
+        click[1].mi.dwFlags=MOUSEEVENTF_LEFTUP;
+        const auto dispatch_pair=[&]() {
+            const UINT sent=SendInput(ARRAYSIZE(click),click,sizeof(INPUT));
+            if(sent==1) SendInput(1,&click[1],sizeof(INPUT)); // release only, never retry a down
+            return sent==ARRAYSIZE(click);
+        };
+        const auto main_left=[&]() {
+            return GetForegroundWindow()!=c.hwnd && same_host();
+        };
+        // The entire root and conflicts were checked immediately before
+        // the first down. Between the two clicks only re-read fresh list
+        // rows (not every toolbar/child in the UIA tree), the owned query
+        // and the native busy/foreground/point checks. This is still an
+        // exact-row recheck; never rely merely on a cached rectangle or
+        // an assumed selected state. The real double-click clock below
+        // bounds this work if the provider is unexpectedly slow.
+        const auto still_exact_row=[&]() {
+            if(!gui_safe()) return false;
+            reason="favorite_search_open_after_first_changed";
+            if(!same_pointer() || !exact_value(query)) return false;
+            std::vector<std::pair<RECT,CONTROLTYPEID>> actual;
+            Ptr<IUIAutomationElement> selected;
+            for(const CONTROLTYPEID role:{UIA_ListItemControlTypeId,UIA_DataItemControlTypeId}) {
+                VARIANT property{}; V_VT(&property)=VT_I4; V_I4(&property)=role;
+                auto items=c.find(c.root.get(),UIA_ControlTypePropertyId,property);
+                const int n=count(items.get());
+                if(n<0 || n>12) return false;
+                for(int i=0;i<n;++i) {
+                    auto item=at(items.get(),i); CONTROLTYPEID seen=0; RECT r{};
+                    if(!item || item->get_CurrentControlType(&seen)!=S_OK || seen!=role) return false;
+                    if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
+                    // Do not accept an overlapping or newly exposed row
+                    // from another part of the same native window.
+                    if(item->get_CurrentBoundingRectangle(&r)!=S_OK ||
+                       !ordinary_name_member(c,item.get(),r,role,true) ||
+                       r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right ||
+                       r.bottom>pane_rect.bottom || !native_owned_point(c,result_title_point(r)) ||
+                       actual.size()>=12) return false;
+                    actual.emplace_back(r,role);
+                    if(role==selected_role && EqualRect(&r,&selected_rect)) {
+                        if(selected) return false;
+                        selected=std::move(item);
+                    }
+                }
             }
-            if(!emit(WM_LBUTTONUP,0)) return blocked("favorite_search_open_double_up_unconfirmed");
-        } else if(GetForegroundWindow()==c.hwnd || !same_host())
+            std::sort(actual.begin(),actual.end(),[](const auto &x,const auto &y){return x.first.top<y.first.top;});
+            if(!selected || actual.size()!=rows.size() ||
+               explicit_bool(selected.get(),UIA_IsEnabledPropertyId)==0) return false;
+            for(size_t i=0;i<rows.size();++i)
+                if(actual[i].second!=rows[i].second || !EqualRect(&actual[i].first,&rows[i].first)) return false;
+            ListNameProviderReceipt receipt; bool action_label=false;
+            const auto label=read_scoped_list_name(c,selected.get(),selected_rect,receipt,action_label);
+            if(!label_equal(label.text.get())) {reason="favorite_search_open_label_changed";return false;}
+            if(!gui_safe()) return false;
+            reason="favorite_search_open_after_first_changed";
+            return same_pointer();
+        };
+        if(!gui_safe()) return blocked(reason);
+        // An actual native gesture, with no WM_LBUTTON message fallback.
+        // Do not falsify event timestamps, adjust the double-click setting
+        // or retry a click after an uncertain transport.
+        const auto gesture=favorite_mouse_gesture(
+            []{return GetDoubleClickTime();},[]{return GetTickCount64();},
+            [](DWORD delay){Sleep(delay);},same_pointer,main_left,still_exact_row,dispatch_pair);
+        switch(gesture) {
+        case FavoriteMouseResult::cursor_changed:
+            return blocked("favorite_search_open_cursor_position_unverified");
+        case FavoriteMouseResult::first_uncertain:
+            return blocked("favorite_search_open_first_click_unconfirmed");
+        case FavoriteMouseResult::first_dispatched:
+            return typed_control_reply("favorite_search_open_first_click_dispatched");
+        case FavoriteMouseResult::after_first_changed:
             return blocked("favorite_search_open_after_first_changed");
-        // The initiating main may no longer be foreground. The caller
-        // verifies the actual exclusive room before returning any token.
-        return typed_control_reply("favorite_search_open_dispatched");
+        case FavoriteMouseResult::row_changed:
+            return blocked(reason);
+        case FavoriteMouseResult::interval_unverified:
+            return blocked("favorite_search_open_double_window_unverified");
+        case FavoriteMouseResult::interval_elapsed:
+            return blocked("favorite_search_open_double_window_elapsed");
+        case FavoriteMouseResult::double_uncertain:
+            return blocked("favorite_search_open_double_click_unconfirmed");
+        case FavoriteMouseResult::double_dispatched:
+            // Queue acceptance is not room opening. Python independently
+            // verifies the actual separate room, exact title/full identity.
+            return typed_control_reply("favorite_search_open_double_click_dispatched");
+        }
+        return blocked("favorite_search_open_dispatch_unconfirmed");
     }
     // The visual/provider tree alone does not prove there are no hidden
     // duplicate results. Require an authoritative Grid row count, or the
