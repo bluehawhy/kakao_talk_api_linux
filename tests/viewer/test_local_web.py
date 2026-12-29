@@ -50,7 +50,7 @@ class LocalWebTests(unittest.TestCase):
         for guard in ('request("/rooms/refresh",{})','if(ui.compose.value||photo)', 'normalizeChatMessage(ui.compose.value)===flowText',
                       'roomNeedsReview||staged||uncertain||pending||pendingBroken||photo',
                       'request("/send/"+pending)', 'requestFlow("/send-flow",{room_id:selected,text,request_id:id})','request("/photo",file',
-                      'rows=d.rooms.slice(0,5);favs=d.favorites;', 'await loadSavedFavorites();', 'await request("/favorites")', 'favorite_metadata_unverified'):
+                      'rows=d.rooms.slice(0,5);favs=d.favorites;', 'expectInitialRecent(d)', 'scheduleInitialRecent()', 'roomsRead({initial:true})', 'await loadSavedFavorites();', 'await request("/favorites")', 'favorite_metadata_unverified'):
             self.assertIn(guard, self.local)
 
     def test_read_only_favorite_capability_and_compose_photo_send_fences_survive_local_transform(self):

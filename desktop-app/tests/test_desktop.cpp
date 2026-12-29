@@ -37,6 +37,9 @@ public:
     QString favoriteStoredKind="one_to_one";
     int explicitRefreshCalls=0,foregroundReadCalls=0,legacyRoomReadCalls=0,initialFavoritesCalls=0,initialFavoritesVariant=0,statusCalls=0;
     bool roomListFailure=false,roomListUnverified=false,statusFailure=false;
+    bool deferStatus=false,deferRecent=false,serverSendActive=false,favoriteSearchActive=false;
+    QString loginReason="uia_verified";
+    std::function<void()> pendingStatusReply,pendingRecentReply;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
     bool loggedIn=false;
     QString processState,windowState;
@@ -81,7 +84,8 @@ public:
                 {"client_ready",installationStage==3},{"wine_install_available",installationStage==0},
                 {"kakao_install_available",installationStage==1},{"package_installed",installationStage==2},
                 {"stage",installationStage==2?"installed_client_stopped":""}}},
-                {"account_state",loggedIn?"logged_in":"unknown"}};
+                {"account_state",loggedIn?"logged_in":"unknown"},{"account_state_reason",loggedIn?loginReason:QString("unverified")},
+                {"server_send_active",serverSendActive},{"favorite_search_active",favoriteSearchActive}};
             if(!processState.isEmpty())result.body["client_process_state"]=processState;
             if(!windowState.isEmpty())result.body["client_window_state"]=windowState;
         }
@@ -234,6 +238,12 @@ public:
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="send"){
             ++sendCalls;sentText=body.value("text").toString();result.body={{"state","dispatched_unconfirmed"}};
         }else result.status=503;
+        if(deferStatus&&path=="/v1/desktop-app/status"){
+            pendingStatusReply=[done=std::move(done),result]{done(result);};return;
+        }
+        if(deferRecent&&path=="/v1/desktop-app/rooms/refresh"){
+            pendingRecentReply=[done=std::move(done),result]{done(result);};return;
+        }
         done(result);
     }
     QJsonObject listing(bool bounded=false)const {
@@ -448,7 +458,7 @@ private slots:
         auto field=[&](const char *name){return window.findChild<QLineEdit*>(name);};
         field("serverUrl")->setText("https://synthetic.invalid/favorites-search");
         field("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QCOMPARE(favorites->item(0)->text(),QStringLiteral("★ Unique room"));
@@ -489,7 +499,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/visible-favorite");
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());QVERIFY(!QApplication::activeModalWidget());
@@ -505,7 +515,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/blocked-favorite-cleanup");
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
@@ -534,7 +544,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/favorite-fail-%1").arg(failure));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         const auto previous=recent->item(0)->text();
@@ -560,7 +570,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/readonly-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
@@ -586,7 +596,7 @@ private slots:
         MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/split-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");auto *recent=window.findChild<QListWidget*>("recentRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         const bool read=variant==0||variant==4||variant==5||variant==7;
@@ -617,7 +627,7 @@ private slots:
         MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/write-search-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         QCOMPARE(api.readCalls,1);QCOMPARE(api.writeSearchCalls,0);QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
@@ -695,7 +705,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/partial-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
@@ -724,7 +734,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/reuse-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
@@ -762,7 +772,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/revalidate-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");auto *recent=window.findChild<QListWidget*>("recentRooms");
         const auto previous=recent->item(2)->data(Qt::UserRole).toJsonObject();
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
@@ -786,7 +796,7 @@ private slots:
         MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/mixed-stale");
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *recent=window.findChild<QListWidget*>("recentRooms");auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QStringList labels;
         for(int i=0;i<5;++i){QVERIFY(recent->item(i)->flags()&Qt::ItemIsEnabled);labels.append(recent->item(i)->text());}
@@ -825,7 +835,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/bind-recent-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
         QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());QVERIFY(!QApplication::activeModalWidget());
@@ -863,7 +873,7 @@ private slots:
         MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/composite-recent");
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
         QCOMPARE(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible(),offers);
@@ -881,7 +891,7 @@ private slots:
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/pending-%1").arg(variant));
         window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
-        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        btn("enrollDevice")->click();btn("connectServer")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         auto *panel=window.findChild<QWidget*>("favoriteChoicePanel");QVERIFY(panel->isVisible());QVERIFY(!favorites->isEnabled());
@@ -941,11 +951,74 @@ private slots:
         }else QVERIFY(listStatus->text().contains(QStringLiteral("확인하지 못했습니다")));
         api.loggedIn=true;
         btn("refreshInstallation")->click();
-        QCOMPARE(favorites->count(),variant==0?1:0);QVERIFY(favorites->isEnabled());
-        QCOMPARE(api.explicitRefreshCalls,0);QCOMPARE(api.foregroundReadCalls,0);
+        QCOMPARE(favorites->count(),1);QVERIFY(favorites->isEnabled());
+        QCOMPARE(recent->count(),5);QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(api.foregroundReadCalls,0);
         QCOMPARE(api.legacyRoomReadCalls,0);QCOMPARE(api.favoriteOpenCalls,0);QCOMPARE(api.sendCalls,0);
         btn("refreshRooms")->click();QCOMPARE(recent->count(),5);QCOMPARE(favorites->count(),1);
-        QCOMPARE(api.explicitRefreshCalls,1);
+        QCOMPARE(api.explicitRefreshCalls,2);
+    }
+    void initialRecentOneShot_data(){
+        QTest::addColumn<int>("variant");
+        QTest::newRow("logged-in-on-connect")<<0;QTest::newRow("delayed-login")<<1;
+        QTest::newRow("initial-refresh-failure")<<2;QTest::newRow("manual-before-login")<<3;
+        QTest::newRow("stale-status-auth")<<4;QTest::newRow("stale-refresh-auth")<<5;
+        QTest::newRow("new-session")<<6;QTest::newRow("unknown-window")<<7;
+        QTest::newRow("ambiguous-login-reason")<<8;QTest::newRow("server-send-busy")<<9;QTest::newRow("favorite-cleanup-busy")<<10;QTest::newRow("local-draft-busy")<<11;
+    }
+    void initialRecentOneShot(){
+        QFETCH(int,variant);FakeApi api;api.favorite=recentId(2);
+        api.loggedIn=variant!=1&&variant!=3&&variant!=11;api.windowState=variant==7?"unknown":"main";
+        api.roomListFailure=variant==2;api.deferStatus=variant==4;api.deferRecent=variant==5;
+        if(variant==8)api.loginReason="process_only";
+        api.serverSendActive=variant==9;api.favoriteSearchActive=variant==10;
+        MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/initial-recent-%1").arg(variant));
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        const bool deferred=variant==4||variant==5;
+        const int first=variant==1||variant==3||variant==4||variant>=7?0:1;
+        QCOMPARE(api.explicitRefreshCalls,first);
+        if(deferred){
+            api.setViewerToken("changed-session");
+            if(variant==4){QVERIFY(bool(api.pendingStatusReply));api.deferStatus=false;api.pendingStatusReply();}
+            else {QVERIFY(bool(api.pendingRecentReply));api.deferRecent=false;api.pendingRecentReply();}
+            QCOMPARE(recent->count(),0);QVERIFY(!recent->isEnabled());
+            QCOMPARE(api.explicitRefreshCalls,first);QCOMPARE(api.openCalls,0);QCOMPARE(api.sendCalls,0);return;
+        }
+        if(variant==11){
+            auto *compose=window.findChild<QPlainTextEdit*>("composeMessage");
+            compose->setPlainText("local unsent fixture");
+            api.loggedIn=true;btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,0);
+            compose->clear();btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,0);
+            btn("refreshRooms")->click();QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(recent->count(),5);
+            QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);return;
+        }
+        if(variant==9||variant==10){
+            QCOMPARE(recent->count(),0);QCOMPARE(api.explicitRefreshCalls,0);
+            api.serverSendActive=api.favoriteSearchActive=false;
+            btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,0);
+            btn("refreshRooms")->click();QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(recent->count(),5);return;
+        }
+        if(variant==1||variant==3||variant==7||variant==8){
+            QCOMPARE(recent->count(),0);
+            if(variant==3)btn("refreshRooms")->click();
+            api.loggedIn=true;api.windowState="main";api.loginReason="uia_verified";btn("refreshInstallation")->click();
+            QCOMPARE(api.explicitRefreshCalls,1);
+        }
+        if(variant==2){
+            QCOMPARE(recent->count(),0);api.roomListFailure=false;
+        }else QCOMPARE(recent->count(),5);
+        btn("refreshInstallation")->click();btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,1);
+        if(variant==6){
+            btn("disconnectServer")->click();QCOMPARE(recent->count(),0);
+            btn("connectServer")->click();QCOMPARE(api.explicitRefreshCalls,2);
+            btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,2);
+        }else{
+            btn("refreshRooms")->click();QCOMPARE(api.explicitRefreshCalls,2);
+        }
+        QCOMPARE(recent->count(),5);QCOMPARE(api.foregroundReadCalls,0);
+        QCOMPARE(api.openCalls,0);QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
     }
     void manualRecentRefreshAndStaleList(){
         FakeApi api;api.loggedIn=true;api.windowState="main";api.favorite=recentId(2);
@@ -957,10 +1030,9 @@ private slots:
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         auto *listStatus=window.findChild<QLabel*>("recentListStatus");
-        QCOMPARE(api.explicitRefreshCalls,0);QCOMPARE(api.foregroundReadCalls,0);QCOMPARE(api.legacyRoomReadCalls,0);
-        QCOMPARE(recent->count(),0);QCOMPARE(favorites->count(),1);QCOMPARE(api.initialFavoritesCalls,1);
-        btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,0);QCOMPARE(api.foregroundReadCalls,0);
-        btn("refreshRooms")->click();
+        QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(api.foregroundReadCalls,0);QCOMPARE(api.legacyRoomReadCalls,0);
+        QCOMPARE(recent->count(),5);QCOMPARE(favorites->count(),1);QCOMPARE(api.initialFavoritesCalls,1);
+        btn("refreshInstallation")->click();QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(api.foregroundReadCalls,0);
         QCOMPARE(api.explicitRefreshCalls,1);QCOMPARE(recent->count(),5);QCOMPARE(favorites->count(),1);
         const QString display=recent->item(2)->text();
         QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
@@ -1048,9 +1120,8 @@ private slots:
         QCOMPARE(api.calls,1);
         QVERIFY(code->text().isEmpty());
         connect->click();
-        QCOMPARE(api.calls,4);
+        QCOMPARE(api.calls,5);
         QVERIFY(api.sessionBodyEmpty);
-        btn("refreshRooms")->click();
         auto *rooms=window.findChild<QListWidget*>("recentRooms");
         QVERIFY(rooms);QCOMPARE(rooms->count(),5);
         // All rows share the same label. Only the opaque selected row ID may be sent.

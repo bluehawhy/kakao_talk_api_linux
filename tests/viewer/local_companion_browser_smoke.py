@@ -128,10 +128,8 @@ def smoke(executable):
                     page.on("pageerror",lambda e:errors.append(str(e)))
                     page.goto(ORIGIN+"/#"+BOOT,wait_until="domcontentloaded")
                     expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료",timeout=12000)
-                    expect(page.locator("#app-recent > li")).to_have_count(0)
-                    assert not any(path.startswith("rooms") for method,path in calls)
-                    page.locator("#app-rooms-refresh").click()
                     expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
+                    assert calls.count(("POST","rooms/refresh"))==1,calls
                     assert page.url==ORIGIN+"/"
                     assert not page.locator("#app-register-code").is_visible()
                     expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료")
@@ -177,9 +175,6 @@ def smoke(executable):
                     with page.expect_navigation(wait_until="domcontentloaded"):
                         page.locator("#local-screen-stop").click()
                     expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료",timeout=12000)
-                    expect(page.locator("#app-recent > li")).to_have_count(0)
-                    assert calls.count(("POST","rooms/refresh"))==1,calls
-                    page.locator("#app-rooms-refresh").click()
                     expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
                     expect(page.locator("#local-screen-frame iframe")).to_have_count(0)
                     assert calls.count(("POST","session"))==2,calls

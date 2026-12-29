@@ -622,7 +622,7 @@ void MainWindow::connectServer(){
     request("POST","/v1/desktop-app/session",{},[this](const ApiResult &r){
         const QString token=r.body.value("session_token").toString();
         if(!r.ok()||token.isEmpty()){fail(r,tr("서버 연결"));return;}
-        api_->setViewerToken(token.toUtf8());resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 저장된 즐겨찾기 확인 중…"));readInitialFavorites();
+        api_->setViewerToken(token.toUtf8());connectionAuthGeneration_=api_->authGeneration();initialRecentAttempted_=false;resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 저장된 즐겨찾기 확인 중…"));readInitialFavorites();
     });
 }
 void MainWindow::disconnectServer(){
@@ -638,8 +638,11 @@ void MainWindow::disconnectServer(){
     });
 }
 void MainWindow::refreshInstallation(){
-    if(!connected_||busy_||favoriteFlow_)return;
-    request("GET","/v1/desktop-app/status",{},[this](const ApiResult &r){
+    if(!connected_||busy_||favoriteFlow_||connectionAuthGeneration_!=api_->authGeneration()||!api_->hasDeviceToken()||!api_->hasViewerToken())return;
+    const auto generation=connectionAuthGeneration_;
+    request("GET","/v1/desktop-app/status",{},[this,generation](const ApiResult &r){
+        if(!connected_||generation!=connectionAuthGeneration_)return;
+        if(generation!=api_->authGeneration()){accountLoggedIn_=false;markRoomsStale();return;}
         if(!r.ok()){installationTimer_->stop();accountLoggedIn_=false;markRoomsStale();fail(r,tr("설치 상태 조회"));return;}
         const bool previouslyLoggedIn=accountLoggedIn_;
         auto data=r.body.value("installation").toObject();clientReady_=data.value("client_ready").toBool();accountLoggedIn_=clientReady_&&r.body.value("account_state").toString()=="logged_in";
@@ -650,7 +653,8 @@ void MainWindow::refreshInstallation(){
             (process=="stopped" || (process.isEmpty() && (stage=="installed_client_stopped"||stage=="installed_launch_timed_out")));
         installation_->setText(data.value("label").toString(tr("설치 상태 미확인"))+ (clientReady_?(accountLoggedIn_?tr(" · 로그인 확인"):tr(" · 실행 확인 (로그인 미확인)")):QString()));
         if(prepareFlow_){
-            if(accountLoggedIn_){clearPrepareFlow();installationTimer_->stop();status(tr("이미 로그인되어 있습니다. 최근 채팅 목록을 조회하세요."));return;}
+            if(accountLoggedIn_){clearPrepareFlow();installationTimer_->stop();status(tr("이미 로그인되어 있습니다. 최근 채팅 목록을 조회하세요."));
+                if(r.body.value("client_window_state")!="unknown")maybeInitialRecent(r.body);return;}
             if(data.value("result").toString()=="failed"&&(wineRequested_||kakaoRequested_||startRequested_)){
                 clearPrepareFlow();installationTimer_->stop();status(tr("설치 또는 실행 실패. 상태를 확인하고 다시 준비 요청하세요."));return;
             }
@@ -666,6 +670,7 @@ void MainWindow::refreshInstallation(){
         else if(process=="running")status(tr("카카오톡은 실행 중입니다. 창과 로그인 상태를 확인하지 못했습니다."));
         else if(process=="unknown"&&data.value("package_installed").toBool())status(tr("카카오톡 실행/로그인 상태를 확인하지 못했습니다."));
         else if(!clientReady_&&(wineInstall_||kakaoInstall_))status(tr("서버 설치가 필요합니다. 카카오톡 준비를 눌러 주세요."));
+        if(accountLoggedIn_&&r.body.value("client_window_state")!="unknown")maybeInitialRecent(r.body);
     });
 }
 void MainWindow::clearPrepareFlow(){
@@ -743,8 +748,10 @@ void MainWindow::clearRoomLists(){
     initialFavoritesState_=0;recent_->clear();favorites_->clear();markRoomsStale();
 }
 void MainWindow::readInitialFavorites(){
-    if(!connected_||busy_||!api_->hasViewerToken())return;
-    request("GET","/v1/desktop-app/favorites",{},[this](const ApiResult &r){
+    if(!connected_||busy_||!api_->hasViewerToken()||connectionAuthGeneration_!=api_->authGeneration())return;
+    const auto generation=connectionAuthGeneration_;
+    request("GET","/v1/desktop-app/favorites",{},[this,generation](const ApiResult &r){
+        if(!connected_||generation!=connectionAuthGeneration_||generation!=api_->authGeneration())return;
         const auto saved=r.body.value("favorites").toArray();
         bool valid=r.ok()&&r.body.size()==3&&r.body.value("state")=="favorites"&&r.body.value("favorite_scope")=="shared"&&
             r.body.value("favorites").isArray();
@@ -772,16 +779,36 @@ void MainWindow::readInitialFavorites(){
         refreshInstallation();
     });
 }
+void MainWindow::maybeInitialRecent(const QJsonObject &receipt){
+    // A new authenticated session gets one initial foreground read only
+    // after positive account evidence. No retry after dispatch, including
+    // failure, until the user explicitly refreshes or creates a new session.
+    if(initialRecentAttempted_||receipt.value("account_state_reason")!="uia_verified"||!accountLoggedIn_||!connected_||
+       !api_->hasDeviceToken()||!api_->hasViewerToken()||connectionAuthGeneration_!=api_->authGeneration())return;
+    initialRecentAttempted_=true;
+    if(receipt.value("server_send_active")==true||receipt.value("favorite_search_active")==true||
+       busy_||favoriteFlow_||prepareFlow_||!roomId_.isEmpty()||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()){
+        status(tr("현재 작업 상태를 보호하기 위해 자동 조회를 건너뜁니다. 이후 목록 새로고침을 눌러 주세요."));
+        return;
+    }
+    loadRooms(true);
+}
 void MainWindow::refreshRooms(){loadRooms(true);}
 void MainWindow::readRoomsForeground(){loadRooms(false);}
 void MainWindow::loadRooms(bool explicitRefresh){
-    if(!connected_||busy_||favoriteFlow_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty())return;
+    if(!connected_||busy_||favoriteFlow_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()||
+       !api_->hasDeviceToken()||!api_->hasViewerToken()||connectionAuthGeneration_!=api_->authGeneration())return;
+    if(explicitRefresh)initialRecentAttempted_=true;
+    const auto generation=connectionAuthGeneration_;
     markRoomsStale();
     // Keep the displayed conversation on refusal; all room actions are
     // disabled by roomsFresh_ until a new receipt or explicit selection.
-    // Only this direct user refresh can ask the server to activate a window.
+    // Only the first verified session refresh or direct user refresh can
+    // ask the server to activate a window.
     // Mutation follow-up is strictly foreground-only and may return stale.
-    request(explicitRefresh?"POST":"GET",explicitRefresh?"/v1/desktop-app/rooms/refresh":"/v1/desktop-app/rooms?foreground_only=true",{},[this,explicitRefresh](const ApiResult &r){
+    request(explicitRefresh?"POST":"GET",explicitRefresh?"/v1/desktop-app/rooms/refresh":"/v1/desktop-app/rooms?foreground_only=true",{},[this,explicitRefresh,generation](const ApiResult &r){
+        if(!connected_||generation!=connectionAuthGeneration_)return;
+        if(generation!=api_->authGeneration()){markRoomsStale();return;}
         if(!r.ok()){fail(r,tr("채팅 목록 조회"));return;}
         if(r.body.value("state")!="recent"||r.body.value("list_state")!="read"||
            !r.body.value("rooms").isArray()||!r.body.value("favorites").isArray()){

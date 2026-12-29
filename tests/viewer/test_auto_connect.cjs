@@ -30,9 +30,9 @@ function fixture(overrides={},initialStorage={},navigatorMock=undefined){
 }
 const paths=f=>f.calls.map(c=>c.path);
 function assertNoOpenOrSend(f){assert.equal(f.calls.filter(c=>c.body?.action||c.path==="/action").length,0);}
-test("valid registered cookie auto-connects once, list only after explicit refresh",async()=>{
+test("valid registered cookie auto-connects and loads recent exactly once; duplicate manual click while pending does not stack",async()=>{
   let complete;const f=fixture({"/rooms":()=>new Promise(resolve=>complete=resolve)});await flush();
-  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status","/rooms/refresh"]);
   const refresh=f.el("rooms-refresh").fire("click");await flush();
   assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status","/rooms/refresh"]);
   assert.equal(f.calls.at(-1).chatHidden,false,"verified login reveals chat before the list reply");
@@ -75,7 +75,7 @@ test("changed registration scope between check and session never loads another s
 test("unverified account never opens or lists chat automatically; manual status confirmation reveals ready workspace",async()=>{
   let loaded=false;const f=fixture({"/status":()=>loaded?ready():{installation:{client_ready:true,label:"대기"},account_state:"login_required",account_state_reason:"uia_verified"}});await flush();
   assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("rooms-refresh").disabled,false);
-  loaded=true;await f.el("status-refresh").fire("click");assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status","/status"]);assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
+  loaded=true;await f.el("status-refresh").fire("click");assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status","/status","/rooms/refresh"]);await flush();assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
 });
 test("explicit disconnect remains effective until a manual connect or the next load",async()=>{
   const f=fixture();await flush();await f.el("disconnect").fire("click");await flush();assert.equal(f.el("connect").hidden,false);assert.equal(f.el("chat-layout").hidden,true);assert.equal(f.calls.filter(c=>c.path==="/session").length,1);assert.equal(f.calls.filter(c=>c.path==="/session/logout").length,1);
@@ -89,7 +89,7 @@ test("connection badge reflects transport state, never localized room/account st
   let complete;const target=fixture({"/session":()=>new Promise(resolve=>complete=resolve)});
   await flush();assert.equal(target.el("connection-badge").dataset.state,"connecting");
   complete(sessionReceipt());await flush();assert.equal(target.el("connection-badge").dataset.state,"connected");
-  assert.match(target.el("status").textContent,/서버 연결 완료/);assert.equal(target.el("connection-badge").textContent,"서버 연결 완료");
+  assert.match(target.el("status").textContent,/최근 채팅/);assert.equal(target.el("connection-badge").textContent,"서버 연결 완료");
   await target.el("disconnect").fire("click");assert.equal(target.el("connection-badge").dataset.state,"disconnected");
   const unavailable=fixture({"/session":()=>http(503,{detail:{code:"service_unavailable"}})});await flush();
   assert.equal(unavailable.el("connection-badge").dataset.state,"error");
@@ -137,7 +137,7 @@ test("inline account diagnostic uses bounded enum labels, preserves server badge
     assert.equal(f.el("connection-badge").dataset.state,"connected");
     assert.equal(f.el("account-help").dataset.compact,key==="verified"?"yes":"no");
     assert.equal(f.calls.filter(c=>c.path==="/status").length,1);
-    assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,0);
+    assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,key==="verified"?1:0);
     assertNoOpenOrSend(f);
     if(key==="launching")assert.match(f.el("install-status").textContent,/창 확인 중 · 계정 확인 대기/);
   }
@@ -148,7 +148,7 @@ test("status diagnostic updates only on explicit status read; read failure and d
   assert.equal(f.el("account-diagnostic").dataset.state,"launching");
   response=http(503,{detail:{code:"service_unavailable"}});
   await f.el("status-refresh").fire("click");assert.equal(f.el("account-diagnostic").dataset.state,"error");assert.equal(f.el("connection-badge").dataset.state,"error");
-  response=ready();await f.el("status-refresh").fire("click");assert.equal(f.el("account-diagnostic").dataset.state,"verified");assert.equal(f.el("connection-badge").dataset.state,"connected");
+  response=ready();await f.el("status-refresh").fire("click");await flush();assert.equal(f.el("account-diagnostic").dataset.state,"verified");assert.equal(f.el("connection-badge").dataset.state,"connected");
   await f.el("disconnect").fire("click");assert.equal(f.el("account-diagnostic").dataset.state,"disconnected");assert.equal(f.el("account-panel").hidden,true);
   assert.equal(f.calls.filter(c=>c.path==="/status").length,3);assertNoOpenOrSend(f);
 });
@@ -163,7 +163,7 @@ const metadataFavorite=(id="F".repeat(32),name="저장된 합성 방",kind="grou
 const metadataList=(items=[metadataFavorite()])=>({state:"favorites",favorite_scope:"shared",favorites:items});
 test("initial connection loads metadata before login status, no native rooms action and login guard remains",async()=>{
   let finishStatus,readyNow=false;
-  const f=fixture({"/favorites":()=>metadataList(),"/status":()=>readyNow?ready():new Promise(resolve=>finishStatus=resolve)});
+  const f=fixture({"/favorites":()=>metadataList(),"/status":()=>readyNow?ready():new Promise(resolve=>finishStatus=resolve),"/rooms/refresh":()=>({...list(),favorites:[metadataFavorite()]})});
   await flush();
   assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);
   assert.equal(f.calls[2].opts.method,"GET");assert.equal(f.calls[2].opts.headers.Authorization,"Bearer "+session);
@@ -173,21 +173,22 @@ test("initial connection loads metadata before login status, no native rooms act
   finishStatus({account_state:"login_required",account_state_reason:"uia_verified"});await flush();
   assert.equal(f.el("favorites").children[0].children[0].disabled,true);
   await f.el("favorites").children[0].children[0].fire("click");assertNoOpenOrSend(f);
-  readyNow=true;await f.el("status-refresh").fire("click");
+  readyNow=true;await f.el("status-refresh").fire("click");await flush();
   assert.equal(f.el("favorites").children[0].children[0].disabled,false);
-  assert.equal(f.calls.filter(c=>c.path.startsWith("/rooms")).length,0);
+  assert.equal(f.calls.filter(c=>c.path.startsWith("/rooms")).length,1);
 });
 test("initial saved favorite is usable before manual refresh and reloaded on explicit reconnect",async()=>{
   const id="F".repeat(32),rid="R".repeat(32);let loaded=0;
   const f=fixture({"/favorites":()=>{loaded++;return metadataList([metadataFavorite(id,"저장된 합성 방")]);},
+    "/rooms/refresh":()=>({...list(),rooms:[],favorites:[metadataFavorite(id,"저장된 합성 방")]}),
     "/rooms":body=>{assert.deepEqual(body,{action:"favorite_prepare_auto",id});return {state:"favorite_reactivated",favorite_id:id,name:"저장된 합성 방",room_id:rid,room_kind:"group",room_access:"read_only"};},
     ["/room?room_id="+rid]:()=>({state:"room",room_id:rid,name:"저장된 합성 방",room_access:"read_only",messages:[{status:"read",text:"synthetic",direction:"incoming"}]})});
   await flush();assert.equal(f.el("favorites").children[0].children[0].disabled,false);
   await f.el("favorites").children[0].children[0].fire("click");
   assert.equal(f.el("messages").children.length,1);assert.equal(f.el("send").disabled,true);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
   await f.el("disconnect").fire("click");assert.equal(f.el("favorites").children.length,0);
-  await f.el("connect").fire("click");assert.equal(loaded,2);
+  await f.el("connect").fire("click");await flush();assert.equal(loaded,2);assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,2);
   assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("recent").children.length,0);
 });
 test("malformed or unavailable initial metadata never proves empty or triggers native reads; 401 fails closed",async()=>{
@@ -198,7 +199,7 @@ test("malformed or unavailable initial metadata never proves empty or triggers n
     metadataList([{...f0,favorite:false}]),metadataList([{...f0,id:"bad",favorite_id:"bad"}]),
     http(503,{detail:{code:"unavailable"}})];
   for(const result of variants){
-    const f=fixture({"/favorites":()=>result});await flush();
+    const f=fixture({"/favorites":()=>result,"/status":()=>({account_state:"logged_in"})});await flush();
     assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("chat-layout").hidden,false);
     assert.match(f.el("rooms-status").textContent,/확인하지 못했어요/);
     assert.equal(f.calls.filter(c=>c.path==="/status").length,1);
@@ -217,7 +218,7 @@ test("late initial favorites response cannot render or read native status after 
 });
 test("initial metadata preserves all legacy migrated favorites even above the new-add limit",async()=>{
   const items=Array.from({length:21},(_,i)=>metadataFavorite(String(i).padStart(32,"F"),"저장된 합성 방 "+i));
-  const f=fixture({"/favorites":()=>metadataList(items)});await flush();
+  const f=fixture({"/favorites":()=>metadataList(items),"/status":()=>({account_state:"logged_in"})});await flush();
   assert.equal(f.el("favorites").children.length,21);
   assert.equal(f.el("favorites").children[20].children[0].textContent,"저장된 합성 방 20");
   assert.match(f.el("rooms-status").textContent,/21개/);
@@ -228,7 +229,7 @@ test("favorites empty affordance appears only after a verified metadata or manua
   const selector='#general-app #app-favorites[data-load-state="verified"]:empty::after { content:"최근 채팅 옆 ☆를 눌러 추가하세요."; }';
   assert.ok(html.includes(selector));assert.doesNotMatch(html,/#app-favorites:empty::after \{ content:"최근 채팅 옆/);
   let finish;
-  const f=fixture({"/favorites":()=>new Promise(resolve=>finish=resolve)});
+  const f=fixture({"/favorites":()=>new Promise(resolve=>finish=resolve),"/status":()=>({account_state:"logged_in"})});
   await flush();assert.equal(f.el("favorites").dataset.loadState,"loading");
   finish(http(503,{detail:{code:"unavailable"}}));await flush();
   assert.equal(f.el("favorites").dataset.loadState,"unverified");
@@ -236,4 +237,45 @@ test("favorites empty affordance appears only after a verified metadata or manua
   await f.el("disconnect").fire("click");assert.equal(f.el("favorites").dataset.loadState,"unverified");
   const empty=fixture();await flush();assert.equal(empty.el("favorites").dataset.loadState,"verified");
   assert.equal(empty.el("favorites").children.length,0);
+});
+
+test("initial recent once per authenticated viewer, later status and manual refresh distinct; reconnect resets",async()=>{
+ const f=fixture();await flush();assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ for(let i=0;i<3;i++)await f.el("status-refresh").fire("click");
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,2);
+ await f.el("disconnect").fire("click");await f.el("connect").fire("click");await flush();
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,3);
+ await f.el("status-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,3);
+});
+test("initial recent failure is consumed; manual refresh under unknown login is also the single initial attempt",async()=>{
+ let healthy=false;
+ const failed=fixture({"/rooms/refresh":()=>healthy?list():http(503,{detail:{code:"app_recent_unverified"}})});await flush();
+ assert.equal(failed.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ healthy=true;await failed.el("status-refresh").fire("click");
+ assert.equal(failed.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ await failed.el("rooms-refresh").fire("click");assert.equal(failed.calls.filter(c=>c.path==="/rooms/refresh").length,2);
+ let login=false;
+ const manual=fixture({"/status":()=>login?ready():{account_state:"login_required",account_state_reason:"uia_verified"}});await flush();
+ await manual.el("rooms-refresh").fire("click");assert.equal(manual.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ login=true;await manual.el("status-refresh").fire("click");await flush();
+ assert.equal(manual.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+});
+test("active server send or favorite search consumes automatic initial attempt without native action; later explicit refresh works",async()=>{
+ for(const field of ["server_send_active","favorite_search_active"]){
+  let blocked=true;
+  const f=fixture({"/status":()=>({...ready(),[field]:blocked})});await flush();
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+  blocked=false;await f.el("status-refresh").fire("click");
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+  await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ }
+});
+test("delayed initial recent response after pagehide cannot repopulate stale viewer or retry",async()=>{
+ let finish;
+ const f=fixture({"/rooms/refresh":()=>new Promise(resolve=>finish=resolve)});await flush();
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ f.events.pagehide();finish(list());await flush();
+ assert.equal(f.el("recent").children.length,0);
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
 });
