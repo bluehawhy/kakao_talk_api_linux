@@ -357,6 +357,64 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
         self.assert_no_search_or_send()
 
+    def test_new_favorite_search_retains_only_just_departed_exact_readonly_room(self):
+        self.pin("Alpha","unknown",True)
+        alpha=self.rooms["Alpha"]
+        self.foreground=alpha.focus.window
+        self.stack=[100,12,11]
+        self.session.active=("active-old-receipt",alpha.focus,"read_only")
+        del self.rooms["Beta"]
+        self.stack.remove(12)
+        self.begin.return_value=SimpleNamespace(visibility="complete",label="synthetic",candidate=object())
+        def refresh(auth):
+            self.foreground=100
+            self.stack.remove(100);self.stack.append(100)
+            return self.active
+        self.active=Mock()
+        self.service._refresh_main.side_effect=refresh
+        result=self.action("Beta")
+        self.assertEqual(result["state"],"favorite_candidate")
+        departed=self.begin.call_args.kwargs["departed_room"]
+        self.assertEqual(departed.identity(),alpha.identity())
+        self.assertTrue(departed.native.foreground)
+        self.assertEqual(self.foreground,100)
+        self.assertIsNone(self.session.active)
+        self.assertEqual(set(self.stack),{100,11})
+        self.service._empty_foreground.assert_not_called()
+        self.service._refresh_main.assert_called_once()
+        self.native.assert_not_called()  # fixture refresh separately simulated
+        self.current.hybrid._snapshot_native_composer.assert_not_called()
+
+    def test_writable_departure_preserves_previous_composer_guard(self):
+        self.pin("Alpha")
+        alpha=self.rooms["Alpha"]
+        self.foreground=alpha.focus.window
+        self.session.active=("active-old-receipt",alpha.focus)
+        del self.rooms["Beta"]
+        self.begin.return_value=SimpleNamespace(visibility="complete",label="synthetic",candidate=object())
+        result=self.action("Beta")
+        self.assertEqual(result["state"],"favorite_candidate")
+        self.service._empty_foreground.assert_called_once()
+        self.assertEqual(self.begin.call_args.kwargs["departed_room"].identity(),alpha.identity())
+
+    def test_unlinked_or_changed_foreground_pin_does_not_authorize_departed_root(self):
+        alpha=self.rooms["Alpha"]
+        self.foreground=alpha.focus.window
+        self.session.active=("active-old-receipt",alpha.focus,"read_only")
+        del self.rooms["Beta"]
+        self.begin.return_value=SimpleNamespace(visibility="complete",label="synthetic",candidate=object())
+        result=self.action("Beta")
+        self.assertEqual(result["state"],"favorite_candidate")
+        self.assertNotIn("departed_room",self.begin.call_args.kwargs)
+        self.service._empty_foreground.assert_called_once()
+        self.action("Beta","favorite_cancel",result["confirmation_id"])
+        self.pin("Alpha","unknown",True)
+        self.session.active=("active-old-receipt",alpha.focus,"read_only")
+        self.rooms["Alpha"]=replace(alpha,native=replace(alpha.native,hwnd=99999))
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_room_changed"):
+            self.action("Beta")
+        self.assertEqual(self.begin.call_count,1)
+
     def test_no_existing_window_uses_original_verified_search_once(self):
         del self.rooms["Alpha"]
         self.begin.return_value=Mock(visibility="complete",label="fixture",candidate=object())

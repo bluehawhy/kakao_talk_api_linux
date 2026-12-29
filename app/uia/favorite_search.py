@@ -6,7 +6,8 @@ import time
 import subprocess
 
 from app.desktop.desktop_control import DesktopError, _run, native_context_env
-from app.desktop.window_switch import _native_probe
+from app.desktop.window_switch import Target, _native_probe, _measure
+from app.handler.app_account import _installed_main_mapping
 from app.handler.internal_draft import Focus
 from app.handler.hybrid_room import _uia_result_choice
 from app.uia.automatic_navigation import (search_text_for_room, _filtered_list_observation,
@@ -22,6 +23,8 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_focus_acquisition_unverified","favorite_search_focus_acquisition_unconfirmed",
     "favorite_search_focus_context_unverified","favorite_search_focusability_unverified",
     "favorite_search_focus_modal_unverified","favorite_search_focus_foreign_caret",
+    "favorite_search_departed_room_unverified","favorite_search_focus_departed_caret_unverified",
+    "favorite_search_focus_departed_caret_other_root",
     "favorite_search_focus_caret_scope_unverified","favorite_search_focus_recovery_pointer_unverified",
     "favorite_search_focus_caret_native_editor","favorite_search_focus_caret_hit_conflict",
     "favorite_search_focus_caret_tree_unverified","favorite_search_focus_caret_slot_conflict",
@@ -109,6 +112,7 @@ class SearchReceipt:
     entries: tuple = ()
     candidate: tuple | None = None
     visibility: str = "complete"
+    departed_room: Target | None = None
 
 
 class SearchBlocked(DesktopError):
@@ -165,23 +169,53 @@ def _edit(active, query=None):
     return data,row
 
 
+def _departed_spec(active,receipt):
+    """Freshly rebind the server-owned departed room; no browser IDs/title."""
+    prior=receipt.departed_room
+    if prior is None:
+        return ""
+    _bind(active,receipt)
+    try:
+        if (not isinstance(prior,Target) or prior.scope!="room" or not prior.native.foreground or
+                prior.focus.window==active.shell.id or prior.native.hwnd==receipt.native.hwnd or
+                (prior.focus.pid,prior.focus.process_start)!=(active.shell.pid,active.shell.process_start) or
+                (prior.native.pid,prior.native.process_start)!=(receipt.native.pid,receipt.native.process_start)):
+            raise SearchBlocked("favorite_search_departed_room_unverified")
+        actual=_measure("room",prior.focus.title,active.control)
+        if (actual.identity()!=prior.identity() or actual.rect!=prior.rect or
+                actual.native.rect!=prior.native.rect or actual.native.foreground or not _installed_main_mapping(actual)):
+            raise SearchBlocked("favorite_search_departed_room_unverified")
+        _bind(active,receipt)
+    except (DesktopError,OSError,ValueError) as exc:
+        raise SearchBlocked("favorite_search_departed_room_unverified") from exc
+    x,y,w,h=prior.native.rect
+    digest=hashlib.sha256(prior.focus.title.encode("utf-16-le","surrogatepass")).hexdigest()
+    return ";" + ",".join(map(str,(prior.focus.window,prior.native.hwnd,prior.native.pid,
+                                    prior.native.process_start,x,y,x+w,y+h))) + ";" + digest
+
+
 def _write(active, mode, receipt, data, row):
     _bind(active,receipt)
-    deadline=time.monotonic_ns()+22_000_000_000
+    # The departed window is a one-operation input-context witness, never
+    # a destination and never accepted for query clear or result open.
+    departure=_departed_spec(active,receipt) if mode=="favorite_search_write" else ""
+    deadline=time.monotonic_ns()+(30_000_000_000 if departure else 22_000_000_000)
     child=None
     try:
         child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe',mode,receipt.query,
-                                ','.join(map(str,_rect(data,row)))],stdin=subprocess.PIPE,
+                                ','.join(map(str,_rect(data,row)))+departure],stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
                                env=native_context_env(active.shell.id))
         method=_line(child.stdout,deadline,time.monotonic_ns)
-        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret","wine_native_search_point","wine_native_search_recover_point"}:
+        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret","wine_native_search_point","wine_native_search_recover_point","wine_native_search_departed_point"}:
             raise SearchBlocked(_native_reason(method,'favorite_search_native_unverified'))
         print("KAKAO_WINE_UIA", "clear" if mode in {"favorite_search_clear","favorite_search_relocated_clear"} else "write", method, flush=True)
         ready=_line(child.stdout,deadline,time.monotonic_ns)
         if ready!='ready':
             raise SearchBlocked(_native_reason(ready,'favorite_search_native_unverified'))
         _bind(active,receipt)  # live authorization after expensive native proof
+        if departure and _departed_spec(active,receipt)!=departure:
+            raise SearchBlocked("favorite_search_departed_room_unverified")
         if time.monotonic_ns()>=deadline or child.stdin.write(b'1')!=1:
             raise SearchBlocked('favorite_search_native_unconfirmed')
         child.stdin.close()
@@ -326,7 +360,7 @@ def _result(active,hybrid,receipt):
             '_favorite_row_digest':hashlib.sha256(label.encode('utf-16-le','surrogatepass')).hexdigest()},row,entries,label
 
 
-def begin_search(active, hybrid, name):
+def begin_search(active, hybrid, name, *, departed_room=None):
     query=search_text_for_room(name)
     try:
         data,row=_edit(active)
@@ -356,10 +390,13 @@ def begin_search(active, hybrid, name):
 
     if row[10]&1536!=512:
         raise SearchBlocked('favorite_search_empty_unverified')
-    receipt=SearchReceipt(active.shell,active.identity,_native(active),active.geometry,name,None,query,tuple(row[1:6]))
+    receipt=SearchReceipt(active.shell,active.identity,_native(active),active.geometry,name,None,query,tuple(row[1:6]),
+                          departed_room=departed_room)
     _bind(active,receipt)
     receipt=replace(receipt,baseline=_baseline(active,receipt))
     _write(active,'favorite_search_write',receipt,data,row)  # uncertain writes never yield cancel authority
+    # No later verify, cancel, clear or room open receives the departure proof.
+    receipt=replace(receipt,departed_room=None)
     try:
         time.sleep(.35)
         data,row,entries,label=_result(active,hybrid,receipt)

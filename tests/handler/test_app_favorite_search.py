@@ -33,6 +33,7 @@ class FavoriteSearchTests(unittest.TestCase):
         # Legacy search fixtures start with no separately verified
         # windows; exact reuse is exercised with real Target objects below.
         self.service._favorite_existing_target=Mock(return_value=None)
+        self.service._favorite_departed_room=Mock(return_value=None)
         self.cleanup_main=SimpleNamespace(scope="main",focus=SimpleNamespace(window=100,title="KakaoTalk"),
                                          native=SimpleNamespace(foreground=True))
         self.service._favorite_main_source=Mock(return_value=self.cleanup_main)

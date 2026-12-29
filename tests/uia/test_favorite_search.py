@@ -257,7 +257,8 @@ class FavoriteSearchTests(unittest.TestCase):
         for forbidden in ('SendInput','SetCursorPos','SetValue','VK_RETURN','direct_unicode_keys','SetFocus('):
             self.assertNotIn(forbidden,stale)
         request=native.split('auto focus_request_safe=',1)[1].split('const POINT focus_point',1)[0]
-        self.assertIn('if(!room_owns_hwnd(c,gui.hwndCaret))',request)
+        self.assertIn('const bool old_room=stale && !room_owns_hwnd(c,gui.hwndCaret)',request)
+        self.assertIn('old_room && !departed_owns(gui.hwndCaret)',request)
         self.assertIn('favorite_search_focus_foreign_caret',request)
         self.assertIn('native_class',request)
         self.assertIn('requested_caret!=gui.hwndCaret',request)
@@ -283,6 +284,88 @@ class FavoriteSearchTests(unittest.TestCase):
             self.assertIn(proof,helper)
         for forbidden in ('WM_LBUTTON','VK_RETURN','direct_unicode_keys'):
             self.assertNotIn(forbidden,helper)
+
+    def departure_fixture(self):
+        from app.desktop.window_switch import Target,Native
+        from app.handler.internal_draft import Focus
+        main=Native(100,200,"1001",(0,0,800,600),True)
+        departed=Target("room",Focus(33,33,"synthetic prior room",20,"42"),
+                        Native(101,200,"1001",(213,100,853,600),True),(213,100,853,600))
+        receipt=replace(self.receipt,native=main,departed_room=departed)
+        return receipt,departed
+
+    def test_departed_receipt_rebound_at_ack_numeric_native_identity_only(self):
+        receipt,departed=self.departure_fixture()
+        actual=replace(departed,native=replace(departed.native,foreground=False))
+        child=Mock();child.stdin.write.return_value=1
+        with patch.object(f,'_bind'),patch.object(f,'_measure',return_value=actual) as measure, \
+             patch.object(f,'_installed_main_mapping',return_value=True), \
+             patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+             patch.object(f,'_line',side_effect=["wine_native_search_departed_point","ready","favorite_search_value_verified"]):
+            f._write(self.active,'favorite_search_write',receipt,self.frame,self.edit)
+        self.assertEqual(measure.call_count,2)
+        args=launch.call_args.args[0]
+        self.assertTrue(args[-1].startswith("80,65,330,90;33,101,200,1001,213,100,1066,700;"))
+        self.assertNotIn(departed.focus.title,args[-1])
+        self.assertEqual(len(args[-1].split(";")[-1]),64)
+        child.stdin.write.assert_called_once_with(b'1')
+
+    def test_departed_source_changed_or_foreground_after_native_preflight_never_ack(self):
+        receipt,departed=self.departure_fixture()
+        actual=replace(departed,native=replace(departed.native,foreground=False))
+        child=Mock();child.stdin.write.return_value=1
+        for changed in (departed,replace(actual,native=replace(actual.native,hwnd=888)),
+                        replace(actual,native=replace(actual.native,process_start="2000"))):
+            child.reset_mock()
+            with patch.object(f,"_bind"),patch.object(f,"_measure",side_effect=[actual,changed]), \
+                 patch.object(f,"_installed_main_mapping",return_value=True), \
+                 patch.object(f.subprocess,"Popen",return_value=child), \
+                 patch.object(f,"_line",side_effect=["wine_native_search_departed_point","ready"]), \
+                 self.assertRaisesRegex(f.SearchBlocked,"favorite_search_departed_room_unverified"):
+                f._write(self.active,"favorite_search_write",receipt,self.frame,self.edit)
+            child.stdin.write.assert_not_called()
+
+    def test_prior_departure_not_forwarded_to_clear_or_retained_candidate(self):
+        receipt,departed=self.departure_fixture()
+        child=Mock();child.stdin.write.return_value=1
+        with patch.object(f,"_bind"),patch.object(f,"_departed_spec") as spec, \
+             patch.object(f.subprocess,"Popen",return_value=child) as launch, \
+             patch.object(f,"_line",side_effect=["wine_uia_caret","ready","favorite_search_value_verified"]):
+            f._write(self.active,"favorite_search_clear",receipt,self.frame,self.edit)
+        spec.assert_not_called()
+        self.assertEqual(launch.call_args.args[0][-1],"80,65,330,90")
+        with patch.object(f,"_native",return_value=receipt.native),patch.object(f,"_bind"), \
+             patch.object(f,"_baseline",return_value=self.before),patch.object(f,"_write") as write, \
+             patch.object(f,"_result",return_value=(self.frame,self.row,self.entries,"synthetic")),patch.object(f.time,"sleep"):
+            result=f.begin_search(self.active,None,"Alpha",departed_room=departed)
+        self.assertIs(write.call_args.args[2].departed_room,departed)
+        self.assertIsNone(result.departed_room)
+
+    def test_native_departed_caret_only_exact_prior_root_and_current_main_pointer(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        self.assertIn('!wcscmp(mode,L"favorite_search_write") && wcschr(encoded,L',native)
+        check=native.split('auto departed_owns=',1)[1].split('auto value=pattern',1)[0]
+        for proof in ('departed_receipt && child && c.guard()', 'GetAncestor(child,GA_ROOT)==departed_root',
+                      'GetForegroundWindow()!=departed_root','whole_window_xid(departed_root)==departed_xid',
+                      'root_pid==departed_pid && root_pid==c.pid','child_pid==root_pid',
+                      'now==departed_start && now==started','EqualRect(&live,&departed_rect)',
+                      'favorite_departed_title_matches','IsWindowEnabled(departed_root)'):
+            self.assertIn(proof,check)
+        request=native.split('auto focus_request_safe=',1)[1].split('const POINT focus_point',1)[0]
+        self.assertIn('old_room && !departed_owns(gui.hwndCaret)',request)
+        self.assertIn('favorite_search_focus_departed_caret_other_root',request)
+        self.assertIn('requested_departed_caret!=old_room',request)
+        self.assertIn('old_room && safe_role && departed_owns',request)
+        self.assertIn('wine_native_search_departed_point',native)
+        writer=native.split('if(!result_mode) {',1)[1].split('if(!pane)',1)[0]
+        keyboard=writer.split('auto keyboard_guard=',1)[1].split('auto focus_request_safe=',1)[0]
+        self.assertIn('!win32_owned_search_hit(c,focus,rect)',keyboard)
+        self.assertIn('composer_hit(c,edit.get(),rect)',keyboard)
+        self.assertIn('!focused || !fresh_unique(true) || !exact_value(previous)',writer)
+        self.assertIn('favorite_search_focus_click(c,focus_point,point_host',writer)
+        self.assertNotIn('SendMessageTimeoutW(departed_root',writer)
+        self.assertNotIn('SetFocus(departed_root',writer)
 
     def test_stale_caret_native_method_once_and_failure_never_replays(self):
         child=Mock();child.stdin.write.return_value=1

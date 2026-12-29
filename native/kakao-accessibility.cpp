@@ -8510,9 +8510,40 @@ template<class Proof> static FavoriteFocusClickResult favorite_search_focus_clic
     return favorite_focus_click(prove,move,[]{Sleep(50);},pointer,click);
 }
 
+// Exact prior window title witness, privately compared to a digest supplied
+// by the server after its X11/native departure receipt. No text is printed.
+static bool favorite_departed_title_matches(HWND hwnd,const wchar_t *digest,DWORD expected_pid) {
+    wchar_t caption[128]{};
+    const int length=GetWindowTextW(hwnd,caption,ARRAYSIZE(caption));
+    DWORD pid=0;
+    bool ok=length>0 && length<static_cast<int>(ARRAYSIZE(caption)-1) &&
+        !reserved_room_title(caption) && owner(hwnd,pid,caption) && pid==expected_pid;
+    BCRYPT_ALG_HANDLE algorithm=nullptr; BCRYPT_HASH_HANDLE hash=nullptr;
+    DWORD size=0,got=0; std::array<UCHAR,32> sum{};
+    if(ok) ok=BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0;
+    if(ok) ok=BCryptGetProperty(algorithm,BCRYPT_OBJECT_LENGTH,reinterpret_cast<PUCHAR>(&size),sizeof(size),&got,0)>=0 &&
+        size>0 && size<65536;
+    std::vector<UCHAR> object(ok?size:0);
+    if(ok) ok=BCryptCreateHash(algorithm,&hash,object.data(),size,nullptr,0,0)>=0;
+    if(ok) ok=BCryptHashData(hash,reinterpret_cast<PUCHAR>(caption),
+                            DWORD(length*sizeof(wchar_t)),0)>=0 &&
+        BCryptFinishHash(hash,sum.data(),sum.size(),0)>=0;
+    if(hash) BCryptDestroyHash(hash);
+    if(!object.empty()) SecureZeroMemory(object.data(),object.size());
+    if(algorithm) BCryptCloseAlgorithmProvider(algorithm,0);
+    SecureZeroMemory(caption,sizeof(caption));
+    const wchar_t *digits=L"0123456789abcdef";
+    for(size_t i=0;ok && i<sum.size();++i)
+        ok=digest[2*i]==digits[sum[i]>>4] && digest[2*i+1]==digits[sum[i]&15];
+    return ok;
+}
+
 static int favorite_search_operation(const Client &c,const wchar_t *mode,const wchar_t *query,const wchar_t *encoded) {
     const auto blocked=[](const char *reason="favorite_search_complete_unverified") { return typed_control_reply(reason); };
-    RECT rect{},selected_rect{}; wchar_t extra=0,label_digest[65]{};
+    RECT rect{},selected_rect{},departed_rect{}; wchar_t extra=0,label_digest[65]{},departed_digest[65]{};
+    unsigned long long departed_xid=0,departed_hwnd=0,departed_start=0;
+    DWORD departed_pid=0;
+    bool departed_receipt=false;
     LONG selected_role=0;
     const bool opening=!wcscmp(mode,L"favorite_search_open");
     const bool complete=!wcscmp(mode,L"favorite_search_complete");
@@ -8528,6 +8559,23 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             IsRectEmpty(&selected_rect) || wcslen(label_digest)!=64 ||
             std::any_of(label_digest,label_digest+64,[](wchar_t ch){return !((ch>=L'0'&&ch<=L'9')||(ch>=L'a'&&ch<=L'f'));}))
             return blocked("favorite_search_open_target_unverified");
+    } else if(!wcscmp(mode,L"favorite_search_write") && wcschr(encoded,L';')) {
+        // A one-operation prior-room receipt can accompany a NEW search
+        // only. No caller-selected native input target: the click destination
+        // is still this exact foreground main's independently proved Edit.
+        if(wcslen(encoded)>240 || swscanf(encoded,L"%ld,%ld,%ld,%ld;%llu,%llu,%lu,%llu,%ld,%ld,%ld,%ld;%64ls%lc",
+           &rect.left,&rect.top,&rect.right,&rect.bottom,
+           &departed_xid,&departed_hwnd,&departed_pid,&departed_start,
+           &departed_rect.left,&departed_rect.top,&departed_rect.right,&departed_rect.bottom,
+           departed_digest,&extra)!=13 ||
+           !departed_xid || departed_xid>0xffffffffULL || departed_xid==c.expected_xid ||
+           !departed_hwnd || departed_hwnd>9007199254740991ULL ||
+           departed_hwnd==static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(c.hwnd)) ||
+           departed_pid!=c.pid || !departed_start || IsRectEmpty(&departed_rect) ||
+           wcslen(departed_digest)!=64 ||
+           std::any_of(departed_digest,departed_digest+64,[](wchar_t ch){return !((ch>=L'0'&&ch<=L'9')||(ch>=L'a'&&ch<=L'f'));}))
+            return blocked("favorite_search_departed_room_unverified");
+        departed_receipt=true;
     } else if(wcslen(encoded)>63 ||
        swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4)
         return blocked("favorite_search_window_unverified");
@@ -8571,6 +8619,34 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         return blocked("favorite_search_relocated_edit_unverified");
     unsigned long long started=0;
     if(!window_process_start(c.pid,started)) return blocked("favorite_search_window_unverified");
+    if(departed_receipt && departed_start!=started)
+        return blocked("favorite_search_departed_room_unverified");
+    const HWND departed_root=reinterpret_cast<HWND>(static_cast<uintptr_t>(departed_hwnd));
+    auto departed_owns=[&](HWND child) {
+        DWORD root_pid=0,child_pid=0;
+        unsigned long long now=0;
+        RECT live{};
+        const HWND popup=departed_root?GetLastActivePopup(departed_root):nullptr;
+        // Only a known exact just-departed background window of the same
+        // process generation. Its caret HWND is observed, never clicked,
+        // focused, messaged or read as an Edit. Modal/new roots fail.
+        return departed_receipt && child && c.guard() &&
+            departed_root && departed_root!=c.hwnd && IsWindowVisible(departed_root) &&
+            IsWindowEnabled(departed_root) && GetForegroundWindow()!=departed_root &&
+            (!popup || popup==departed_root || popup==c.hwnd || !IsWindowVisible(popup)) &&
+            GetAncestor(departed_root,GA_ROOT)==departed_root &&
+            GetAncestor(child,GA_ROOT)==departed_root &&
+            whole_window_xid(departed_root)==departed_xid &&
+            GetWindowThreadProcessId(departed_root,&root_pid) && root_pid==departed_pid && root_pid==c.pid &&
+            GetWindowThreadProcessId(child,&child_pid) && child_pid==root_pid &&
+            window_process_start(root_pid,now) && now==departed_start && now==started &&
+            GetWindowRect(departed_root,&live) && EqualRect(&live,&departed_rect) &&
+            favorite_departed_title_matches(departed_root,departed_digest,root_pid) &&
+            GetAncestor(child,GA_ROOT)==departed_root && whole_window_xid(departed_root)==departed_xid &&
+            GetWindowRect(departed_root,&live) && EqualRect(&live,&departed_rect) && c.guard();
+    };
+    if(departed_receipt && !departed_owns(departed_root))
+        return blocked("favorite_search_departed_room_unverified");
     auto value=pattern<IUIAutomationValuePattern>(edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
     auto text=pattern<IUIAutomationTextPattern>(edit.get(),UIA_TextPatternId,IID_IUIAutomationTextPattern);
     const auto original_name=accessible_name(edit.get());
@@ -8669,7 +8745,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         const bool setter=value && value->get_CurrentIsReadOnly(&ro)==S_OK && !ro;
         if(value && !setter) return blocked("favorite_search_writer_unverified");
         HWND focus=composer_gui_focus(c);
-        bool requested_stale_caret=false;
+        bool requested_stale_caret=false,requested_departed_caret=false;
         // GetFocusedElement may be an unbound Qt non-edit wrapper even
         // while the actual Edit has keyboard focus and an owned Win32 caret.
         auto owned_search_caret=[&](HWND current) {
@@ -8749,7 +8825,8 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             GUITHREADINFO fresh{};
             const HWND popup=GetLastActivePopup(c.hwnd);
             return composer_gui_focus(c,&fresh)==current && fresh.hwndActive==c.hwnd &&
-                fresh.hwndCaret==gui.hwndCaret && room_owns_hwnd(c,fresh.hwndCaret) &&
+                fresh.hwndCaret==gui.hwndCaret &&
+                (requested_departed_caret?departed_owns(fresh.hwndCaret):room_owns_hwnd(c,fresh.hwndCaret)) &&
                 EqualRect(&fresh.rcCaret,&gui.rcCaret) &&
                 !fresh.hwndCapture && !fresh.hwndMenuOwner && !fresh.hwndMoveSize &&
                 (!popup || popup==c.hwnd || !IsWindowVisible(popup)) &&
@@ -8758,24 +8835,28 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         const char *caret_reason="favorite_search_focus_caret_scope_unverified";
         const auto caret_fail=[&](const char *reason) { caret_reason=reason; return false; };
         auto same_root_stale_caret=[&](HWND current,const GUITHREADINFO &gui) {
-            if(clear || !public_focus_slot || !exact_value(L"") ||
-               !room_owns_hwnd(c,gui.hwndCaret) || !native_composer_control_safe(gui.hwndCaret) ||
-               !room_owns_hwnd(c,current))
+            if(clear || !public_focus_slot || !exact_value(L"") || !room_owns_hwnd(c,current))
                 return caret_fail("favorite_search_focus_caret_scope_unverified");
-            wchar_t caret_class[80]{};
-            if(!GetClassNameW(gui.hwndCaret,caret_class,ARRAYSIZE(caret_class)) ||
-               !_wcsicmp(caret_class,L"Edit") || !_wcsnicmp(caret_class,L"RichEdit",8) ||
-               !_wcsnicmp(caret_class,L"ComboBox",8) || !_wcsicmp(caret_class,L"#32770"))
-                return caret_fail("favorite_search_focus_caret_native_editor");
-            // A caret may retain its old coordinates after the tab layout
-            // changes. No caret hit/position is used to choose the click.
-            // If a physically in-root reported caret positively hits a
-            // foreign window, it is nevertheless a conflicting witness.
-            POINT caret_point{gui.rcCaret.left,gui.rcCaret.top};
-            if(ClientToScreen(gui.hwndCaret,&caret_point) && PtInRect(&c.bounds,caret_point)) {
-                const HWND hit=WindowFromPoint(caret_point);
-                if(!room_owns_hwnd(c,hit) || !native_composer_control_safe(hit))
-                    return caret_fail("favorite_search_focus_caret_hit_conflict");
+            if(requested_departed_caret) {
+                if(!departed_owns(gui.hwndCaret))
+                    return caret_fail("favorite_search_focus_departed_caret_unverified");
+                // A positively proven old room's composer caret is not the
+                // destination. Never sample its Value/class or use its old
+                // coordinates. Only the current main Edit point may act.
+            } else {
+                if(!room_owns_hwnd(c,gui.hwndCaret) || !native_composer_control_safe(gui.hwndCaret))
+                    return caret_fail("favorite_search_focus_caret_scope_unverified");
+                wchar_t caret_class[80]{};
+                if(!GetClassNameW(gui.hwndCaret,caret_class,ARRAYSIZE(caret_class)) ||
+                   !_wcsicmp(caret_class,L"Edit") || !_wcsnicmp(caret_class,L"RichEdit",8) ||
+                   !_wcsnicmp(caret_class,L"ComboBox",8) || !_wcsicmp(caret_class,L"#32770"))
+                    return caret_fail("favorite_search_focus_caret_native_editor");
+                POINT caret_point{gui.rcCaret.left,gui.rcCaret.top};
+                if(ClientToScreen(gui.hwndCaret,&caret_point) && PtInRect(&c.bounds,caret_point)) {
+                    const HWND hit=WindowFromPoint(caret_point);
+                    if(!room_owns_hwnd(c,hit) || !native_composer_control_safe(hit))
+                        return caret_fail("favorite_search_focus_caret_hit_conflict");
+                }
             }
             // A complete fresh signed-in Chats tree, not inferred coordinates
             // of an old slot. The only visible Edit must be today's target.
@@ -8818,19 +8899,23 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 return focus_fail("favorite_search_focus_modal_unverified");
             const bool own_caret=win32_owned_search_hit(c,current,rect);
             const bool stale=gui.hwndCaret && !own_caret;
-            if(stale) {
-                // A caret in a different root still vetoes even a click.
-                // A same-root caret whose exact stale geometry cannot be
-                // independently proved also remains blocked.
-                if(!room_owns_hwnd(c,gui.hwndCaret))
-                    return focus_fail("favorite_search_focus_foreign_caret");
-                if(!same_root_stale_caret(current,gui))
-                    return focus_fail(caret_reason);
+            const bool old_room=stale && !room_owns_hwnd(c,gui.hwndCaret);
+            if(old_room && !departed_owns(gui.hwndCaret)) {
+                // Arbitrary other/foreign roots remain blocked, including
+                // a same-process window not explicitly pinned before main
+                // activation or whose native PID/start/XID/HWND changed.
+                if(departed_receipt && GetAncestor(gui.hwndCaret,GA_ROOT)!=departed_root)
+                    return focus_fail("favorite_search_focus_departed_caret_other_root");
+                return focus_fail(departed_receipt?"favorite_search_focus_departed_caret_unverified":
+                                  "favorite_search_focus_foreign_caret");
             }
-            if(source_observed && (requested_stale_caret!=stale ||
+            if(source_observed && (requested_stale_caret!=stale || requested_departed_caret!=old_room ||
                 (stale && (requested_caret!=gui.hwndCaret ||
                            !EqualRect(&requested_caret_rect,&gui.rcCaret)))))
                 return focus_fail("favorite_search_focus_context_unverified");
+            requested_departed_caret=old_room;
+            if(stale && !same_root_stale_caret(current,gui))
+                return focus_fail(caret_reason);
             requested_from=current;
             requested_stale_caret=stale;
             requested_caret=gui.hwndCaret;
@@ -8858,13 +8943,23 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             if(reported->get_CurrentControlType(&role)!=S_OK)
                 return focus_fail("favorite_search_focus_role_unverified");
             const int password_kind=login_password_kind(reported.get());
-            if(password_kind==1 || (password_kind!=0 && (!stale || role==UIA_EditControlTypeId)) ||
-               (reported->get_CurrentIsPassword(&password)==S_OK && password))
+            if(password_kind==1 || (reported->get_CurrentIsPassword(&password)==S_OK && password))
                 return focus_fail("favorite_search_focus_password_unverified");
             UIA_HWND concrete=nullptr; BOOL root_member=FALSE;
             if(reported->get_CurrentNativeWindowHandle(&concrete)==S_OK && concrete &&
-               !room_owns_hwnd(c,reinterpret_cast<HWND>(concrete)))
+               !room_owns_hwnd(c,reinterpret_cast<HWND>(concrete))) {
+                // Only a concrete focus proxy in the exact prior window
+                // is a permissible stale receipt for the click-only path.
+                // Unknown or actual foreign focus still forbids action.
+                const bool safe_role=role==UIA_EditControlTypeId || role==UIA_WindowControlTypeId ||
+                    role==UIA_PaneControlTypeId || role==UIA_GroupControlTypeId ||
+                    role==UIA_ListControlTypeId || role==UIA_TextControlTypeId;
+                if(old_room && safe_role && departed_owns(reinterpret_cast<HWND>(concrete)) &&
+                   stable_caret_source(current,gui)) return true;
                 return focus_fail("favorite_search_focus_foreign_window");
+            }
+            if(password_kind!=0 && (!stale || role==UIA_EditControlTypeId))
+                return focus_fail("favorite_search_focus_password_unverified");
             int provider=0,root_provider=0;
             if(!concrete && reported->get_CurrentProcessId(&provider)==S_OK && provider>0 && DWORD(provider)!=c.pid &&
                !(c.root->get_CurrentProcessId(&root_provider)==S_OK && root_provider==provider))
@@ -9159,7 +9254,8 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         // Exactly one transport is selected before READY. No fallback
         // after a possible pointer/focus dispatch.
         typed_control_reply(setter?"wine_uia_value":acquire_focus?
-            (requested_stale_caret?"wine_native_search_recover_point":
+            (requested_departed_caret?"wine_native_search_departed_point":
+             requested_stale_caret?"wine_native_search_recover_point":
              native_point?"wine_native_search_point":"wine_uia_setfocus"):"wine_uia_caret");
         // A compact provider may expose exact document Value but no
         // selection API. For bounded short names, End+Backspace can clear
