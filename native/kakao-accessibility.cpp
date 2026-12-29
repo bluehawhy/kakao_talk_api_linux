@@ -8549,16 +8549,62 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     const bool complete=!wcscmp(mode,L"favorite_search_complete");
     const bool visible=opening || !wcscmp(mode,L"favorite_search_visible");
     const bool result_mode=complete || visible;
+    struct VisibleWitness { RECT rect{}; LONG role=0; std::wstring digest; };
+    std::vector<VisibleWitness> visible_witnesses;
+    const auto valid_digest=[](const wchar_t *digest) {
+        return wcslen(digest)==64 && std::all_of(digest,digest+64,[](wchar_t ch) {
+            return (ch>=L'0'&&ch<=L'9')||(ch>=L'a'&&ch<=L'f');
+        });
+    };
     if(!c.expected_xid || !c.guard() || !valid_search_query(query) || !encoded)
         return blocked("favorite_search_window_unverified");
     if(opening) {
-        if(wcslen(encoded)>180 || swscanf(encoded,L"%ld,%ld,%ld,%ld;%ld,%ld,%ld,%ld,%ld;%64ls%lc",
+        // Existing complete/single-row confirmations carry the exact
+        // selected digest. Multi-row visible-only confirmations also
+        // bind *every* positively classified visible row's rectangle,
+        // role, and raw name digest, in order. The native helper can
+        // then detect an in-place changed/duplicate row before any click.
+        if(wcslen(encoded)>2000) return blocked("favorite_search_open_target_unverified");
+        const std::wstring spec(encoded);
+        const size_t first=spec.find(L';');
+        const size_t second=first==std::wstring::npos?first:spec.find(L';',first+1);
+        const size_t third=second==std::wstring::npos?second:spec.find(L';',second+1);
+        const auto selected_spec=spec.substr(0,third);
+        if(selected_spec.size()>180 || swscanf(selected_spec.c_str(),L"%ld,%ld,%ld,%ld;%ld,%ld,%ld,%ld,%ld;%64ls%lc",
             &rect.left,&rect.top,&rect.right,&rect.bottom,
             &selected_rect.left,&selected_rect.top,&selected_rect.right,&selected_rect.bottom,&selected_role,label_digest,&extra)!=10 ||
             (selected_role!=UIA_ListItemControlTypeId && selected_role!=UIA_DataItemControlTypeId) ||
-            IsRectEmpty(&selected_rect) || wcslen(label_digest)!=64 ||
-            std::any_of(label_digest,label_digest+64,[](wchar_t ch){return !((ch>=L'0'&&ch<=L'9')||(ch>=L'a'&&ch<=L'f'));}))
+            IsRectEmpty(&selected_rect) || !valid_digest(label_digest))
             return blocked("favorite_search_open_target_unverified");
+        if(third!=std::wstring::npos) {
+            size_t at=third+1; int selected_matches=0;
+            while(at<=spec.size()) {
+                const size_t end=spec.find(L'|',at);
+                const auto field=spec.substr(at,end==std::wstring::npos?end:end-at);
+                VisibleWitness witness;
+                wchar_t checksum[65]{},trailing=0;
+                if(field.empty() || field.size()>128 || visible_witnesses.size()>=12 ||
+                   swscanf(field.c_str(),L"%ld,%ld,%ld,%ld,%ld,%64ls%lc",
+                       &witness.rect.left,&witness.rect.top,&witness.rect.right,&witness.rect.bottom,
+                       &witness.role,checksum,&trailing)!=6 ||
+                   IsRectEmpty(&witness.rect) || !valid_digest(checksum) ||
+                   (witness.role!=UIA_ListItemControlTypeId && witness.role!=UIA_DataItemControlTypeId))
+                    return blocked("favorite_search_open_visible_rows_changed");
+                witness.digest.assign(checksum);
+                if(std::any_of(visible_witnesses.begin(),visible_witnesses.end(),[&](const VisibleWitness &old) {
+                    return old.digest==witness.digest || old.rect.bottom>witness.rect.top;
+                })) return blocked("favorite_search_open_visible_rows_changed");
+                if(EqualRect(&witness.rect,&selected_rect) && witness.role==selected_role) {
+                    if(witness.digest!=label_digest) return blocked("favorite_search_open_visible_rows_changed");
+                    ++selected_matches;
+                }
+                visible_witnesses.push_back(std::move(witness));
+                if(end==std::wstring::npos) break;
+                at=end+1;
+            }
+            if(visible_witnesses.size()<2 || selected_matches!=1)
+                return blocked("favorite_search_open_visible_rows_changed");
+        }
     } else if(!wcscmp(mode,L"favorite_search_write") && wcschr(encoded,L';')) {
         // A one-operation prior-room receipt can accompany a NEW search
         // only. No caller-selected native input target: the click destination
@@ -9483,10 +9529,10 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     if(visible) {
         if(!exact_value(query) || !c.guard()) return blocked("favorite_search_query_unverified");
         if(!opening) {
-            // Only a single whole visible row is eligible for this partial
-            // proof; exact raw label classification is independently done
-            // in Python and MUST be explicit before any room can open.
-            if(rows.size()!=1) return blocked("favorite_search_visible_unverified");
+            // Enumerate ALL whole visible rows, not a total result count.
+            // Python requires exactly one exact name and every other
+            // visible name positively different. Hidden rows still
+            // require the explicit visible-only user confirmation.
             puts("favorite_search_visible_verified");
             for(const auto &item:rows) {
                 const auto &r=item.first;
@@ -9496,7 +9542,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         }
         // Match the exact raw BSTR label approved by the user without
         // exposing it in process arguments, logs or new persisted state.
-        auto label_equal=[&](BSTR label) {
+        auto label_matches_digest=[&](BSTR label,const wchar_t *expected) {
             if(!label || !SysStringLen(label) || SysStringLen(label)>4096) return false;
             BCRYPT_ALG_HANDLE algorithm=nullptr; BCRYPT_HASH_HANDLE hash=nullptr;
             DWORD size=0,got=0; std::array<UCHAR,32> sum{};
@@ -9514,9 +9560,17 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             BCryptCloseAlgorithmProvider(algorithm,0);
             const wchar_t *digits=L"0123456789abcdef";
             for(size_t i=0;ok && i<sum.size();++i)
-                ok=label_digest[2*i]==digits[sum[i]>>4] && label_digest[2*i+1]==digits[sum[i]&15];
+                ok=expected[2*i]==digits[sum[i]>>4] && expected[2*i+1]==digits[sum[i]&15];
             return ok;
         };
+        auto label_equal=[&](BSTR label) { return label_matches_digest(label,label_digest); };
+        if(!visible_witnesses.empty()) {
+            if(visible_witnesses.size()!=rows.size()) return blocked("favorite_search_open_visible_rows_changed");
+            for(size_t i=0;i<rows.size();++i)
+                if(visible_witnesses[i].role!=rows[i].second ||
+                   !EqualRect(&visible_witnesses[i].rect,&rows[i].first))
+                    return blocked("favorite_search_open_visible_rows_changed");
+        }
         if(std::count_if(rows.begin(),rows.end(),[&](const auto &item){
             return item.second==selected_role && EqualRect(&item.first,&selected_rect);
         })!=1) return blocked("favorite_search_open_target_unverified");
@@ -9631,6 +9685,20 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                    r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom ||
                    !native_owned_point(c,result_title_point(r)) || actual.size()>=12) return false;
                 actual.emplace_back(r,role);
+                if(!visible_witnesses.empty()) {
+                    const auto witness=std::find_if(visible_witnesses.begin(),visible_witnesses.end(),
+                        [&](const VisibleWitness &candidate) {
+                            return candidate.role==role && EqualRect(&candidate.rect,&r);
+                        });
+                    if(witness==visible_witnesses.end()) {
+                        reason="favorite_search_open_visible_rows_changed";return false;
+                    }
+                    ListNameProviderReceipt member_receipt; bool member_action_label=false;
+                    const auto member_label=read_scoped_list_name(c,item.get(),r,member_receipt,member_action_label);
+                    if(!label_matches_digest(member_label.text.get(),witness->digest.c_str())) {
+                        reason="favorite_search_open_visible_rows_changed";return false;
+                    }
+                }
                 if(role==selected_role && EqualRect(&r,&selected_rect)) {
                     if(selected) return false;
                     selected=std::move(item);

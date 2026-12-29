@@ -5082,7 +5082,7 @@
              [...candidate.label].length>4096)throw Error("favorite_candidate_unverified");
           // Native confirmation is plain text: provider text is never HTML.
           const accepted=window.confirm((visibleOnly
-            ?"현재 화면에 보이는 검색 결과 1개만 확인했습니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있어 전체 결과의 유일성은 확인하지 못했습니다. 아래 항목이 저장한 즐겨찾기 방인지 직접 확인한 뒤에만 열어 주세요.\n"
+            ?"현재 화면에 보이는 검색 결과 중 이름이 정확히 일치하는 항목은 1개입니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있어 전체 결과의 유일성은 확인하지 못했습니다. 아래 항목이 저장한 즐겨찾기 방인지 직접 확인한 뒤에만 열어 주세요.\n"
             :"검색에서 확인한 다음 항목이 저장한 즐겨찾기 방인가요?\n")
             +candidate.label+"\n확인하면 이 항목만 열고 최근 목록을 다시 확인합니다. 방 종류를 확인하지 못하면 읽기 전용으로 열립니다.");
           if(!stillCurrent())return;

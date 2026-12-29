@@ -399,6 +399,106 @@ class FavoriteSearchTests(unittest.TestCase):
                 f._visible(self.active,self.receipt,self.frame,self.edit,bad)
             command.assert_not_called()
 
+    def _two_visible_rows(self):
+        other=[3,80,180,300,65,50007,0,1,0,0,0]
+        entries=(*self.entries,(tuple(other[1:6]),'different'))
+        frame={**self.frame,'rows':[*self.frame['rows'],other],'names':[*self.frame['names'],
+            {'id':3,'status':'read','source':'uia_current_name','name':'Different, synthetic preview, 10:21'}]}
+        digests=f._visible_row_digests(frame,entries)
+        self.assertEqual(len(digests),2)
+        return entries,{**frame,'_favorite_visible_row_digests':digests}
+
+    def test_multi_visible_requires_every_row_positive_and_native_all_geometry(self):
+        entries,data=self._two_visible_rows()
+        native=b'favorite_search_visible_verified\n80,110,300,65,50007\n80,180,300,65,50007'
+        with patch.object(f,'_command',return_value=native) as command:
+            f._visible(self.active,self.receipt,data,self.edit,entries)
+            command.assert_called_once()
+        for bad in (entries+(entries[0],),((entries[0][0],"exact"),(entries[1][0],"exact")),
+                    (entries[0],(entries[1][0],"unknown")),((entries[0][0],"different"),entries[1])):
+            with patch.object(f,'_command') as command,self.assertRaises(f.SearchBlocked):
+                f._visible(self.active,self.receipt,data,self.edit,bad)
+            command.assert_not_called()
+        for witnesses in (None,(),data['_favorite_visible_row_digests'][:1],
+                          tuple(reversed(data['_favorite_visible_row_digests'])),
+                          ((entries[0][0],'a'*64),(entries[1][0],'a'*64))):
+            with patch.object(f,'_command') as command,self.assertRaisesRegex(f.SearchBlocked,'visible_labels_unverified'):
+                f._visible(self.active,self.receipt,{**data,'_favorite_visible_row_digests':witnesses},self.edit,entries)
+            command.assert_not_called()
+        for bad_native in (native.rsplit(b'\n',1)[0],native.replace(b'80,180',b'80,181'),
+                           native+b'\n80,240,300,65,50007'):
+            with patch.object(f,'_command',return_value=bad_native),self.assertRaisesRegex(f.SearchBlocked,'visible_unverified'):
+                f._visible(self.active,self.receipt,data,self.edit,entries)
+
+    def test_named_multi_visible_requires_raw_name_witness_from_each_row(self):
+        entries,data=self._two_visible_rows();self.edit[10]=1024
+        self.active.snapshot_names.return_value=data
+        with patch.object(f,'_filtered_list_observation',return_value=entries):
+            named,_,classified,label=f._named(self.active,self.receipt)
+        self.assertEqual(classified,entries)
+        self.assertEqual(label,data['names'][0]['name'])
+        self.assertEqual(named['_favorite_visible_row_digests'],data['_favorite_visible_row_digests'])
+        self.assertNotIn('names',named)
+        for alternate in ({**data['names'][1],'status':'unavailable'},
+                          {**data['names'][1],'source':'unverified'},
+                          {**data['names'][1],'name':label},
+                          {**data['names'][1],'name':'x'*4097}):
+            bad={**data,'names':[data['names'][0],alternate]}
+            self.assertEqual(f._visible_row_digests(bad,entries),())
+
+    def test_multi_visible_result_requires_fresh_matching_labels_for_every_row(self):
+        from app.uia.automatic_navigation import FilteredListProof
+        entries,data=self._two_visible_rows()
+        data['_query_list_proof']=FilteredListProof(self.active.shell,self.active.identity,self.active.geometry,
+            'Alpha','Alpha',self.receipt.edit,entries)
+        self.active.existing_result.return_value=data
+        receipt=replace(self.receipt,baseline=self.before)
+        label=data['names'][0]['name']
+        with patch.object(f,'_own_value'),patch.object(f,'_named',return_value=(data,self.edit,entries,label)), \
+             patch.object(f,'_complete',side_effect=f.SearchBlocked('favorite_search_complete_scroll_unverified')), \
+             patch.object(f,'_command',return_value=b'favorite_search_visible_verified\n80,110,300,65,50007\n80,180,300,65,50007'), \
+             patch.object(f,'_uia_result_choice',return_value=self.row):
+            result,selected,classified,raw=f._result(self.active,None,receipt)
+        self.assertEqual((result['_favorite_result_visibility'],selected,classified,raw),('visible_only',self.row,entries,label))
+        changed={**data,'_favorite_visible_row_digests':(data['_favorite_visible_row_digests'][0],(entries[1][0],'f'*64))}
+        with patch.object(f,'_own_value'),patch.object(f,'_named',side_effect=[(data,self.edit,entries,label),(changed,self.edit,entries,label)]), \
+             patch.object(f,'_complete',side_effect=f.SearchBlocked('favorite_search_complete_scroll_unverified')), \
+             patch.object(f,'_command',return_value=b'favorite_search_visible_verified\n80,110,300,65,50007\n80,180,300,65,50007'), \
+             self.assertRaisesRegex(f.SearchBlocked,'results_changed'):
+            f._result(self.active,None,receipt)
+
+    def test_multi_visible_open_binds_every_raw_row_before_single_ack(self):
+        from app.uia.automatic_navigation import FilteredListProof
+        entries,data=self._two_visible_rows()
+        proof=FilteredListProof(self.active.shell,self.active.identity,self.active.geometry,'Alpha','Alpha',
+            self.receipt.edit,entries,favorite_filtered=True)
+        witness=data['_favorite_visible_row_digests']
+        data.update(_query_list_proof=proof,_uia_exact_result=tuple(self.row[1:6]),_favorite_result_visibility='visible_only',
+                    _favorite_row_digest=witness[0][1])
+        child=Mock();child.stdin.write.return_value=1;guard=Mock()
+        with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+             patch.object(f,'_line',side_effect=['ready','favorite_search_open_double_click_dispatched']):
+            f.dispatch_open(self.active.shell,data,self.row,guard)
+        self.assertTrue(launch.call_args.args[0][-1].endswith(
+            ';80,110,380,175,50007,'+witness[0][1]+'|80,180,380,245,50007,'+witness[1][1]))
+        child.stdin.write.assert_called_once_with(b'1')
+        for altered in ({**data,'_favorite_row_digest':'a'*64},
+                        {**data,'_favorite_visible_row_digests':witness[:1]},
+                        {**data,'_query_list_proof':replace(proof,entries=(entries[0],(entries[1][0],'unknown')))},
+                        {**data,'_query_list_proof':replace(proof,entries=(entries[0],(entries[1][0],'exact')))}):
+            with patch.object(f.subprocess,'Popen') as launch,self.assertRaises(f.SearchBlocked):
+                f.dispatch_open(self.active.shell,altered,self.row,guard)
+            launch.assert_not_called()
+        for before in (True,False):
+            child.reset_mock()
+            with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',side_effect=(['favorite_search_open_visible_rows_changed'] if before else
+                    ['ready','favorite_search_open_visible_rows_changed'])),self.assertRaisesRegex(f.SearchBlocked,'visible_rows_changed'):
+                f.dispatch_open(self.active.shell,data,self.row,guard)
+            if before: child.stdin.write.assert_not_called()
+            else: child.stdin.write.assert_called_once_with(b'1')
+            launch.assert_called_once()
+
     def test_complete_provider_limit_can_return_visible_candidate_but_not_other_error(self):
         from app.uia.automatic_navigation import FilteredListProof
         data={**self.frame,'_query_list_proof':FilteredListProof(self.active.shell,self.active.identity,self.active.geometry,
@@ -500,7 +600,9 @@ class FavoriteSearchTests(unittest.TestCase):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
         native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
         self.assertIn('favorite_search_visible_verified',native)
-        self.assertIn('if(rows.size()!=1)',native)
+        self.assertNotIn('if(rows.size()!=1)',native)
+        self.assertIn('visible_witnesses.size()!=rows.size()',native)
+        self.assertIn('label_matches_digest(member_label.text.get(),witness->digest.c_str())',native)
         self.assertIn('standard_list_count()',native)
         self.assertIn('GetScrollInfo(hwnd,bar,&info)',native)
         self.assertIn('get_CurrentVerticalScrollPercent',native)

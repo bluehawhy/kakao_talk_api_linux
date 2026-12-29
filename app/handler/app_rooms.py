@@ -67,7 +67,8 @@ _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_complete_pane_unverified","favorite_search_complete_scroll_unverified",
     "favorite_search_complete_rows_unverified","favorite_search_complete_count_unverified",
     "favorite_search_complete_walker_unavailable",
-    "favorite_search_visible_unverified","favorite_search_open_target_unverified",
+    "favorite_search_visible_unverified","favorite_search_visible_labels_unverified",
+    "favorite_search_open_visible_rows_changed","favorite_search_open_target_unverified",
     "favorite_search_open_label_changed","favorite_search_open_point_unverified",
     "favorite_search_open_dispatch_unconfirmed",
     "favorite_search_open_point_scope_conflict",
@@ -1082,8 +1083,12 @@ class AppRooms:
                 for other in self.sessions.values():
                     if other.favorite_search is not None and self.clock()>other.favorite_search[-1]:
                         other.favorite_search=None
-                if (favorite_id is not None or ticket not in records or
-                        any(other.favorite_search is not None for other in self.sessions.values())):
+                if any(other.favorite_search is not None for other in self.sessions.values()):
+                    # This is an unresolved previous search/confirmation,
+                    # not a stored-vs-actual room kind mismatch. Preserve
+                    # the existing owner's receipt; never clear or retry it.
+                    reject("app_favorite_search_pending")
+                if favorite_id is not None or ticket not in records:
                     reject("app_favorite_rebind_unverified")
                 record=records[ticket]
                 if sum(r["name"]==record["name"] for r in records.values())!=1:

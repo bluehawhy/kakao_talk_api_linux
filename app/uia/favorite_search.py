@@ -51,7 +51,8 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_complete_pane_unverified","favorite_search_complete_scroll_unverified",
     "favorite_search_complete_rows_unverified","favorite_search_complete_count_unverified",
     "favorite_search_complete_walker_unavailable",
-    "favorite_search_visible_unverified","favorite_search_open_target_unverified",
+    "favorite_search_visible_unverified","favorite_search_visible_labels_unverified",
+    "favorite_search_open_visible_rows_changed","favorite_search_open_target_unverified",
     "favorite_search_open_label_changed","favorite_search_open_point_unverified",
     "favorite_search_open_dispatch_unconfirmed",
     "favorite_search_open_point_scope_conflict",
@@ -269,13 +270,57 @@ def _complete(active, receipt, data, row, entries):
     _enumerated(active,receipt,data,row,entries)
 
 
-def _visible(active, receipt, data, row, entries):
-    # Explicitly NOT proof of all results. Only one actual fully visible
-    # row, with the current exact query and no other visible candidate.
-    if len(entries)!=1 or entries[0][1]!='exact':
-        raise SearchBlocked('favorite_search_visible_unverified')
-    _enumerated(active,receipt,data,row,entries,visible=True)
+def _row_digest(label):
+    return hashlib.sha256(label.encode('utf-16-le','surrogatepass')).hexdigest()
 
+
+def _known_visible_entries(entries):
+    return (0<len(entries)<=12 and len({key for key,_ in entries})==len(entries) and
+            sum(state=="exact" for _,state in entries)==1 and
+            all(state in {"exact","different"} for _,state in entries))
+
+
+def _visible_row_digests(raw,entries):
+    """Digest every positively classified raw row, never just the winner."""
+    hashes=[]
+    for key,_ in entries:
+        rows=[r for r in raw['rows'] if tuple(r[1:6])==key]
+        if len(rows)!=1:
+            return ()
+        names=[e for e in raw['names'] if e.get('id')==rows[0][0]]
+        if (len(names)!=1 or names[0].get('status')!='read' or
+            names[0].get('source') not in {'uia_current_name','uia_name_property','legacy_iaccessible','msaa_name'}):
+            return ()
+        label=names[0].get('name')
+        if (not isinstance(label,str) or not label or
+                len(label.encode('utf-16-le','surrogatepass'))>8192):
+            return ()
+        hashes.append((key,_row_digest(label)))
+    if len({digest for _,digest in hashes})!=len(hashes):
+        return ()
+    return tuple(hashes)
+
+
+def _bound_visible_digests(data,entries):
+    witnesses=data.get('_favorite_visible_row_digests')
+    if (not _known_visible_entries(entries) or not isinstance(witnesses,tuple) or
+            len(witnesses)!=len(entries) or any(not isinstance(w,tuple) or len(w)!=2 for w in witnesses) or
+            tuple(w[0] for w in witnesses)!=tuple(key for key,_ in entries) or
+            any(not isinstance(w[1],str) or not re.fullmatch(r'[0-9a-f]{64}',w[1]) for w in witnesses) or
+            len({w[1] for w in witnesses})!=len(witnesses)):
+        raise SearchBlocked('favorite_search_visible_labels_unverified')
+    return witnesses
+
+
+def _visible(active, receipt, data, row, entries):
+    # Explicitly NOT proof of all results. Every currently visible row
+    # is positively classified, with one exact name and only positively
+    # different Names otherwise. Hidden same-name rows remain possible.
+    if not _known_visible_entries(entries):
+        raise SearchBlocked('favorite_search_visible_unverified')
+    if len(entries)>1:
+        _bound_visible_digests(data,entries)
+    _enumerated(active,receipt,data,row,entries,visible=True)
 
 def _named(active, receipt):
     raw=active.snapshot_names(receipt.name)
@@ -300,6 +345,7 @@ def _named(active, receipt):
         raise SearchBlocked('favorite_search_label_unverified')
     label=names[0]['name']
     data={k:v for k,v in raw.items() if k not in {'names','actionable','action_notes','list_names_read_only','title_labels','list_name_provider'}}
+    data['_favorite_visible_row_digests']=_visible_row_digests(raw,entries)
     return data,row,entries,label
 
 
@@ -346,6 +392,9 @@ def _result(active,hybrid,receipt):
     fresh=_named(active,receipt)
     if fresh[2]!=entries or fresh[3]!=label:
         raise SearchBlocked('favorite_search_results_changed')
+    if visibility=="visible_only" and len(entries)>1:
+        if _bound_visible_digests(data,entries)!=_bound_visible_digests(fresh[0],entries):
+            raise SearchBlocked('favorite_search_results_changed')
     selected=active.existing_result(receipt.name,fresh[:3])
     row=_uia_result_choice(selected) if selected is not None else None
     if row is None:
@@ -357,7 +406,7 @@ def _result(active,hybrid,receipt):
     selected={**selected,'_query_list_proof':replace(proof,favorite_filtered=True)}
     return {**selected,'_uia_exact_result':tuple(row[1:6]),
             '_favorite_result_visibility':visibility,
-            '_favorite_row_digest':hashlib.sha256(label.encode('utf-16-le','surrogatepass')).hexdigest()},row,entries,label
+            '_favorite_row_digest':_row_digest(label)},row,entries,label
 
 
 def begin_search(active, hybrid, name, *, departed_room=None):
@@ -484,6 +533,21 @@ def dispatch_open(shell,data,row,guard):
     edit=(ox+ex,oy+ey,ox+ex+ew,oy+ey+eh)
     target=(ox+x,oy+y,ox+x+w,oy+y+h,row[5])
     spec=','.join(map(str,edit))+';'+','.join(map(str,target))+';'+digest
+    if data['_favorite_result_visibility']=='visible_only' and (not _known_visible_entries(proof.entries) or
+            [key for key,state in proof.entries if state=='exact']!=[tuple(row[1:6])]):
+        raise SearchBlocked('favorite_search_open_target_unverified')
+    if data['_favorite_result_visibility']=='visible_only' and len(proof.entries)>1:
+        witnesses=_bound_visible_digests(data,proof.entries)
+        exact=[key for key,state in proof.entries if state=='exact']
+        if exact!=[tuple(row[1:6])] or dict(witnesses).get(exact[0])!=digest:
+            raise SearchBlocked('favorite_search_open_target_unverified')
+        # Carry only exact geometry and digests into the native helper so
+        # a different row changing in-place after the fresh Python proof
+        # cannot evade the known-different classification before clicking.
+        fields=[]
+        for (x,y,w,h,role),checksum in witnesses:
+            fields.append(','.join(map(str,(ox+x,oy+y,ox+x+w,oy+y+h,role,checksum))))
+        spec+=';'+'|'.join(fields)
     guard()
     deadline=time.monotonic_ns()+22_000_000_000
     child=None

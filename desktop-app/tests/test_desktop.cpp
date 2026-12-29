@@ -403,8 +403,15 @@ private slots:
         QVERIFY(btn("toggleFavorite")->isEnabled());
         btn("toggleFavorite")->click();QCOMPARE(api.removed,SavedId);QCOMPARE(favorites->count(),0);
     }
+    void visibleFavoriteWarnsAboutUnseenDuplicateAndUsesExplicitAction_data(){
+        QTest::addColumn<bool>("readOnly");
+        QTest::newRow("known-kind")<<false;
+        QTest::newRow("unknown-kind-readonly")<<true;
+    }
     void visibleFavoriteWarnsAboutUnseenDuplicateAndUsesExplicitAction(){
+        QFETCH(bool,readOnly);
         FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.favoriteVisibleOnly=true;
+        api.readOnlyVariant=readOnly?1:0;
         api.loggedIn=true;api.windowState="main";
         MainWindow window(&api);window.show();
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
@@ -415,7 +422,10 @@ private slots:
         bool warning=false;
         QTimer::singleShot(0,&window,[&]{
             auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
-            if(dialog){warning=dialog->text().contains(QStringLiteral("화면 밖에 같은 이름"));
+            if(dialog){warning=dialog->text().contains(QStringLiteral("이름이 정확히 일치하는 항목은 1개"))&&
+                    dialog->text().contains(QStringLiteral("화면 밖에 같은 이름"))&&
+                    dialog->text().contains(QStringLiteral("전체 유일성을 확인하지 못했으므로"))&&
+                    dialog->defaultButton()==dialog->button(QMessageBox::No);
                 dialog->button(QMessageBox::No)->click();}
         });
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
@@ -426,6 +436,12 @@ private slots:
         });
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
         QCOMPARE(api.favoriteVisibleConfirmCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.readCalls,1);
+        QCOMPARE(window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled(),!readOnly);
+        QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
+        if(readOnly){
+            QVERIFY(!btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
+            QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
+        }
     }
     void blockedFavoriteSearchCleanupOnlyOnExplicitApproval(){
         FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.favoriteBlocked=true;
