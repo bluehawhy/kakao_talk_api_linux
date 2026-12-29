@@ -800,7 +800,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
         updateControls();
         QMessageBox confirm(QMessageBox::Question,tr("즐겨찾기 검색 결과 확인"),
             existing?tr("같은 이름의 기존 대화창 하나를 찾았지만 저장한 즐겨찾기와 연결된 방인지는 아직 확인하지 못했습니다. 이 창을 읽기 전용으로 열까요?"):
-            visibleOnly?tr("현재 화면에 보이는 검색 결과 1개만 확인했습니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있습니다. 전체 유일성을 확인하지 못했으므로 아래 항목이 맞는지 직접 확인하세요."):
+            visibleOnly?tr("현재 화면에 보이는 검색 결과 중 이름이 정확히 일치하는 항목은 1개입니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있습니다. 전체 유일성을 확인하지 못했으므로 아래 항목이 맞는지 직접 확인하세요."):
             tr("저장된 즐겨찾기와 현재 카카오톡 검색 결과가 같은 채팅방인지 직접 확인하세요. 이름만으로 동일성을 확정하지 않습니다."),
             QMessageBox::Yes|QMessageBox::No,this);
         confirm.setText(confirm.text()+tr("\n방 종류를 확인하지 못하면 읽기 전용으로 열립니다."));

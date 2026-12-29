@@ -104,9 +104,12 @@ class FavoriteSearchTests(unittest.TestCase):
         for owner,token in [("other",nonce),("owner","other")]:
             with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
                 self.action("favorite_confirm",token,fid=self.fid,owner=owner)
-        with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
-            self.action("favorite_open",self.fid,owner="other")
+        for other in ("owner","other"):
+            with self.assertRaisesRegex(NamedChatError,"app_favorite_search_pending"):
+                self.action("favorite_open",self.fid,owner=other)
         self.current.hybrid.select_open.assert_not_called()
+        self.clear.assert_not_called()
+        self.assertEqual(self.service._session("owner").favorite_search[0],nonce)
 
     def test_partial_clear_failure_does_not_publish_room_or_recent(self):
         nonce=self.candidate()

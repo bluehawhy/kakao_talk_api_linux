@@ -170,6 +170,7 @@ test("visible-only favorite explicitly warns about hidden duplicate rows and use
     await flush();await f.el("rooms-refresh").fire("click");
     let prompt;f.world.window.confirm=text=>{prompt=text;return accepted;};
     await f.el("favorites").children[0].children[0].fire("click");
+    assert.match(prompt,/현재 화면에 보이는 검색 결과 중 이름이 정확히 일치하는 항목은 1개입니다/);
     assert.match(prompt,/화면 밖에 같은 이름/);
     assert.match(prompt,/전체 결과의 유일성은 확인하지 못했습니다/);
     assert.match(prompt,/합성 서버 검색 미리보기/);
