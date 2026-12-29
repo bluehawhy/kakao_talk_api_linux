@@ -144,7 +144,7 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('get_CurrentRowCount',native)
         self.assertIn('get_accChildCount',native)
         self.assertIn('accLocation',native)
-        for prohibited in ('SetFocus(', 'Clipboard', 'Invoke(', 'VK_RETURN', "search_key('A')"): self.assertNotIn(prohibited,native)
+        for prohibited in ('Clipboard', 'Invoke(', 'VK_RETURN', "search_key('A')"): self.assertNotIn(prohibited,native)
         self.assertIn('named_panel_search_safe(c,e.get(),r)',native)
         self.assertIn('edit_document(edit.get())',native)
         self.assertIn('msaa_read_at(c,rect,false)',native)
@@ -155,6 +155,24 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertLess(native.index('selection_exact(query)'),native.index('send_pair(VK_DELETE)'))
         self.assertLess(native.index('std::getchar()'),native.index('direct_unicode_keys(query,false'))
         self.assertIn('WM_SETTEXT',native)
+        self.assertEqual(native.count('edit->SetFocus()'),1)
+        focus=native.split('if(acquire_focus) {',1)[1].split('if(setter) {',1)[0]
+        self.assertIn('focus_request_safe()',focus)
+        self.assertIn('exact_value(previous)',focus)
+        self.assertIn('keyboard_guard()',focus)
+        self.assertIn('fresh_unique(true)',focus)
+        self.assertLess(native.index('std::getchar()'),native.index('edit->SetFocus()'))
+        self.assertIn('gui.hwndCaret && !own_caret',native)
+        self.assertIn('CompareElements(edit.get(),reported.get()',native)
+        request=native.split('auto focus_request_safe=',1)[1].split('auto standard_edit=',1)[0]
+        for required in ('GetLastActivePopup(c.hwnd)', 'gui.hwndActive!=c.hwnd',
+                         'RichEdit','ComboBox','#32770','login_password_kind(reported.get())',
+                         'get_CurrentIsPassword','UIA_IsTextEditPatternAvailablePropertyId',
+                         'GetCurrentPattern(UIA_TextEditPatternId','matches!=1',
+                         'favorite_search_focusability_unverified','favorite_search_focus_membership_unverified'):
+            self.assertIn(required,request)
+        self.assertIn('focused_status==E_NOTIMPL',focus)
+        self.assertIn('favorite_search_postfocus_unverified',focus)
         prefix=native.split('else if(clear && prefix_clear)',1)[1].split('} else {',1)[0]
         self.assertIn('single_key(VK_END',prefix)
         self.assertIn('GetTickCount64()+5000',prefix)

@@ -64,6 +64,14 @@ _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_native_unconfirmed","favorite_search_query_changed",
     "favorite_search_query_unverified","favorite_search_clear_unconfirmed",
     "favorite_search_writer_unverified","favorite_search_focus_unverified",
+    "favorite_search_focus_acquisition_unverified","favorite_search_focus_acquisition_unconfirmed",
+    "favorite_search_focus_context_unverified","favorite_search_focusability_unverified",
+    "favorite_search_focus_modal_unverified","favorite_search_focus_foreign_caret",
+    "favorite_search_focus_native_unverified","favorite_search_focus_foreign_edit",
+    "favorite_search_focus_uia_unavailable","favorite_search_focus_password_unverified",
+    "favorite_search_focus_membership_unverified","favorite_search_focus_foreign_window",
+    "favorite_search_focus_role_unverified","favorite_search_setfocus_unsupported",
+    "favorite_search_setfocus_failed","favorite_search_postfocus_unverified",
     "favorite_search_predispatch_changed","favorite_search_write_uncertain",
 })
 

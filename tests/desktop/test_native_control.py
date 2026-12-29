@@ -104,6 +104,28 @@ class NativeControlTests(unittest.TestCase):
             self.assertTrue(result.attempted)
             self.child.stdin.write.assert_called_once_with(b"1")
 
+    def test_independent_search_point_reasons_are_fixed_and_no_ack_on_unproven_target(self):
+        for cause in ("focus_scope_multiple","focus_scope_missing","focus_scope_member",
+                      "focus_scope_foreign_geometry","focus_scope_native_focus",
+                      "button_enabled_unverified","button_visible_unverified",
+                      "button_point_identity","button_integrated_name"):
+            with self.subTest(cause=cause):
+                self.child.reset_mock()
+                self.auth.reset_mock()
+                self.line.side_effect=[f"precondition_unverified:{cause}"]
+                self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                                 control.ControlReceipt("precondition_unverified",False,cause))
+                self.auth.assert_not_called()
+                self.child.stdin.write.assert_not_called()
+        self.child.reset_mock()
+        self.auth.reset_mock()
+        self.line.side_effect=["ready_button_point,290,50,274,34,306,66",
+                               "predispatch_changed:button_point_identity"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("predispatch_changed",True,"button_point_identity"))
+        self.auth.assert_called_once_with(control.SearchButtonPoint((290,50),(274,34,306,66)))
+        self.child.stdin.write.assert_called_once_with(b"1")
+
     def test_search_pointer_approval_deadline_cannot_send_ack(self):
         self.line.side_effect=["ready_button_point,290,50,274,34,306,66"]
         clock=Mock(side_effect=[0,1,22_000_000_001])

@@ -32,6 +32,10 @@ _SEARCH_CAUSES = frozenset({
     "search_button_owner","search_button_disabled","search_button_provider","search_button_hit",
     "search_button_pointer_unverified","search_button_invoke_unavailable","pointer_transport",
     "focus_edit","focus_role","button_provider","button_ambiguous","button_missing",
+    "focus_scope_multiple","focus_scope_missing","focus_scope_member","focus_scope_foreign_geometry","focus_scope_native_focus",
+    "button_name_unverified","button_password","button_role","button_geometry","button_name_conflict",
+    "button_disabled","button_enabled_unverified","button_offscreen","button_visible_unverified",
+    "button_owner","button_point_provider","button_point_identity","button_integrated_name",
     "button_hit","button_pointer","button_point_transport","button_invoke_unavailable",
 })
 

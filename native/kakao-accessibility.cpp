@@ -4755,9 +4755,10 @@ static bool typed_input_idle() {
 
 static bool window_process_start(DWORD pid,unsigned long long &value);
 
-// Search is one typed public Ctrl+F. A current Chats heading and list, the
-// same root/keyboard focus, and zero or one exact safe search field must
-// survive the Python-side ACK. No coordinate action or provider SetFocus.
+// Search is a single public control action. Ctrl+F requires the original
+// rooted keyboard proof. An exact collapsed-header button may instead use
+// a separate independently owned point plan; unknown UIA focus membership
+// is never keyboard permission. Both plans survive the Python-side ACK.
 static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
     const auto report=[](const char *stage,const char *reason) {
         std::printf("%s:%s\n",stage,reason); std::fflush(stdout); return 0;
@@ -4781,46 +4782,56 @@ static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
     String prior_button_name;
     enum class Method { shortcut, root_shortcut, button, button_point };
     Method method=Method::shortcut;
+    bool prior_independent_point=false;
     const char *reason="identity_changed";
     const auto fail=[&](const char *fixed) { reason=fixed; return false; };
-    const auto button_safe=[&](IUIAutomationElement *e,const RECT &r,BSTR expected_name) {
+    // Fixed categorical receipts distinguish a missing property from a
+    // button identity/hit/name conflict, without exposing provider data.
+    const auto button_problem=[&](IUIAutomationElement *e,const RECT &r,BSTR expected_name) -> const char * {
         CONTROLTYPEID role=0; RECT fresh{};
-        if(!e || !search_name(expected_name)) return false;
+        if(!e || !search_name(expected_name)) return "button_name_unverified";
         BSTR raw=nullptr;
-        if(e->get_CurrentName(&raw)!=S_OK || !raw) { SysFreeString(raw); return false; }
+        if(e->get_CurrentName(&raw)!=S_OK || !raw) { SysFreeString(raw); return "button_name_unverified"; }
         String label(raw);
         const int password=login_password_kind(e);
         BOOL protected_property=FALSE;
-        if(password==1 || (e->get_CurrentIsPassword(&protected_property)==S_OK && protected_property)) return false;
-        if(e->get_CurrentControlType(&role)!=S_OK || role!=UIA_ButtonControlTypeId ||
-           e->get_CurrentBoundingRectangle(&fresh)!=S_OK || !EqualRect(&fresh,&r) ||
-           !same(label.get(),expected_name) || explicit_bool(e,UIA_IsEnabledPropertyId)!=1 ||
-           explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 ||
-           !scoped_diagnostic_name_member(c,e,r) || diagnostic_target(c,e,r,role,false,label.get())!=SearchButton ||
-           !exact_diagnostic_hit(c,e,r)) return false;
+        if(password==1 || (e->get_CurrentIsPassword(&protected_property)==S_OK && protected_property)) return "button_password";
+        if(e->get_CurrentControlType(&role)!=S_OK || role!=UIA_ButtonControlTypeId) return "button_role";
+        if(e->get_CurrentBoundingRectangle(&fresh)!=S_OK || !EqualRect(&fresh,&r)) return "button_geometry";
+        if(!same(label.get(),expected_name)) return "button_name_conflict";
+        const int enabled=explicit_bool(e,UIA_IsEnabledPropertyId), offscreen=explicit_bool(e,UIA_IsOffscreenPropertyId);
+        if(enabled!=1) return enabled==0?"button_disabled":"button_enabled_unverified";
+        if(offscreen!=0) return offscreen==1?"button_offscreen":"button_visible_unverified";
+        if(!scoped_diagnostic_name_member(c,e,r) || diagnostic_target(c,e,r,role,false,label.get())!=SearchButton) return "button_owner";
+        if(!exact_diagnostic_hit(c,e,r)) return "button_hit";
         if(password<0) {
             // Non-edit header Button only: unsupported password property is
             // not positive protection. Require exact current native hit,
             // actual enabled/visible window and exact UIA point identity.
             const POINT pt{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
             const HWND hit=WindowFromPoint(pt);
-            if(!room_owns_hwnd(c,hit) || !native_composer_control_safe(hit)) return false;
+            if(!room_owns_hwnd(c,hit) || !native_composer_control_safe(hit)) return "button_owner";
             IUIAutomationElement *at_point=nullptr;
-            if(c.uia->ElementFromPoint(pt,&at_point)!=S_OK || !at_point) { if(at_point) at_point->Release(); return false; }
+            if(c.uia->ElementFromPoint(pt,&at_point)!=S_OK || !at_point) { if(at_point) at_point->Release(); return "button_point_provider"; }
             Ptr<IUIAutomationElement> point_element(at_point); BOOL equal=FALSE;
-            if(c.uia->CompareElements(e,point_element.get(),&equal)!=S_OK || !equal || !c.guard()) return false;
+            if(c.uia->CompareElements(e,point_element.get(),&equal)!=S_OK || !equal || !c.guard()) return "button_point_identity";
         }
         VARIANT prop; VariantInit(&prop);
         const bool conflict=e->GetCurrentPropertyValueEx(UIA_NamePropertyId,TRUE,&prop)==S_OK &&
             V_VT(&prop)==VT_BSTR && V_BSTR(&prop) && SysStringLen(V_BSTR(&prop)) && !same(V_BSTR(&prop),expected_name);
         VariantClear(&prop);
-        return !conflict && c.guard();
+        if(conflict) return "button_name_conflict";
+        return c.guard()?nullptr:"identity_changed";
+    };
+    const auto button_safe=[&](IUIAutomationElement *e,const RECT &r,BSTR expected_name) {
+        return !button_problem(e,r,expected_name);
     };
     const auto point_safe=[&](IUIAutomationElement *e,const RECT &r,bool require_cursor) {
         const POINT point{r.left+(r.right-r.left)/2,r.top+(r.bottom-r.top)/2};
         POINT cursor{};
         if(require_cursor && (!GetCursorPos(&cursor) || cursor.x!=point.x || cursor.y!=point.y)) return false;
-        if(!room_owns_hwnd(c,WindowFromPoint(point))) return false;
+        const HWND hit_hwnd=WindowFromPoint(point);
+        if(!room_owns_hwnd(c,hit_hwnd) || !native_composer_control_safe(hit_hwnd)) return false;
         IUIAutomationElement *raw=nullptr;
         if(c.uia->ElementFromPoint(point,&raw)!=S_OK || !raw) { if(raw) raw->Release(); return false; }
         Ptr<IUIAutomationElement> hit(raw); BOOL same_element=FALSE;
@@ -4867,13 +4878,17 @@ static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
         const bool ordinary_native=GetClassNameW(current,native_class,ARRAYSIZE(native_class)) &&
             _wcsicmp(native_class,L"Edit") && _wcsnicmp(native_class,L"RichEdit",8) && _wcsicmp(native_class,L"#32770") && _wcsnicmp(native_class,L"ComboBox",8);
         const bool root_focus=closed && !gui.hwndCaret && ordinary_native && gui.hwndFocus==c.hwnd && gui.hwndActive==c.hwnd;
+        // The point receiver is this exact foreground, active root, not
+        // the focused UIA element. Never route keys through this proof.
+        const bool point_context=root_focus && room_owns_hwnd(c,current) && !gui.hwndCapture &&
+            !gui.hwndMenuOwner && !gui.hwndMoveSize && no_modal();
         IUIAutomationElement *raw=nullptr;
         const HRESULT focus_status=c.uia->GetFocusedElement(&raw);
         Ptr<IUIAutomationElement> selected(raw),button;
         RECT button_rect{};
         String button_name;
         Method chosen=Method::shortcut;
-        bool choose_button=false;
+        bool choose_button=false,independent_point=false;
         BOOL same=FALSE;
         if(focus_status!=S_OK || !selected) {
             // No positive UIA focus is not itself key permission. The
@@ -4918,39 +4933,68 @@ static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
             int provider=0,root_provider=0;
             if(selected->get_CurrentProcessId(&provider)==S_OK && provider>0 && DWORD(provider)!=c.pid &&
                !(c.root->get_CurrentProcessId(&root_provider)==S_OK && root_provider>0 && root_provider==provider)) return fail("focus_foreign");
-            if(matches>1) return fail("focus_scope");
             const bool rooted=concrete || root_member || matches==1;
             const bool benign_button=closed && ordinary_native && ordinary_role && rooted && !gui.hwndCaret;
             auto focused_value=pattern<IUIAutomationValuePattern>(selected.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
             BOOL readonly=FALSE;
-            if(closed && focused_value && focused_value->get_CurrentIsReadOnly(&readonly)==S_OK && !readonly)
+            IUnknown *text_edit_raw=nullptr;
+            const bool text_edit=closed && selected->GetCurrentPattern(UIA_TextEditPatternId,&text_edit_raw)==S_OK && text_edit_raw;
+            if(text_edit_raw) text_edit_raw->Release();
+            if(closed && (explicit_bool(selected.get(),UIA_ValueIsReadOnlyPropertyId)==0 ||
+               explicit_bool(selected.get(),UIA_IsTextEditPatternAvailablePropertyId)==1 || text_edit ||
+               (focused_value && focused_value->get_CurrentIsReadOnly(&readonly)==S_OK && !readonly)))
                 return fail("focus_editable");
-            // Clipped/hidden non-edit UIA focus is not a keyboard target.
-            // Only a separately owned exact search Button may be acted on.
-            if(focus_offscreen || focus_clipped || !rect_available) {
-                if(!benign_button) return fail(focus_offscreen?"focus_offscreen":!rooted?"focus_scope":"focus_geometry");
+            if(closed && (role==UIA_EditControlTypeId || gui.hwndCaret)) return fail("focus_edit");
+            const bool scoped=rect_available && scoped_diagnostic_name_member(c,selected.get(),selected_rect);
+            RECT overlap{};
+            const bool disjoint=rect_available && !IntersectRect(&overlap,&selected_rect,&c.bounds);
+            // A focus-scope disagreement is not positive action authority.
+            // Only the independent exact header-button point proof below
+            // may proceed if the Win32 active root is owned, there is no
+            // actual/positive editable or protected focus, and the UIA role
+            // is a known non-edit. A positively foreign rectangle or
+            // provider remains a veto. Do not widen the keyboard proof.
+            const auto use_independent_point=[&](const char *failure) {
+                if(disjoint) return fail("focus_scope_foreign_geometry");
+                if(!ordinary_role) return fail("focus_role");
+                if(!point_context) return fail(closed?"focus_scope_native_focus":failure);
                 choose_button=true;
+                independent_point=true;
+                return true;
+            };
+            const char *scope_failure=matches>1?"focus_scope_multiple":!rooted?"focus_scope_missing":"focus_scope_member";
+            // Inconsistent/duplicate focus membership cannot authorize a key.
+            if(matches>1) {
+                if(!use_independent_point(scope_failure)) return false;
+            } else if(focus_offscreen || focus_clipped || !rect_available) {
+                if(benign_button) choose_button=true;
+                else if(!rooted) {
+                    if(!use_independent_point(scope_failure)) return false;
+                } else return fail(focus_offscreen?"focus_offscreen":"focus_geometry");
             } else if(root_focus && ordinary_role && password<0) {
                 if(exact_root) {
                     if((concrete && reinterpret_cast<HWND>(concrete)!=c.hwnd) ||
                        (rect_status==S_OK && !EqualRect(&selected_rect,&c.bounds))) return fail("focus_geometry");
                     chosen=Method::root_shortcut;
-                } else if(rooted && rect_available && scoped_diagnostic_name_member(c,selected.get(),selected_rect)) chosen=Method::root_shortcut;
-                else if(rooted && !rect_available) choose_button=true;
-                else return fail("focus_scope");
+                } else if(rooted && scoped) chosen=Method::root_shortcut;
+                else if(!use_independent_point(scope_failure)) return false;
             } else {
                 if(role==UIA_EditControlTypeId || gui.hwndCaret) {
                     int alias_role=0; const char *rejection=nullptr;
                     if(closed) return fail("focus_edit");
-                    if(!rect_available || password!=0 || !scoped_diagnostic_name_member(c,selected.get(),selected_rect) ||
+                    if(!rect_available || password!=0 || !scoped ||
                        !search || !win32_owned_search_hit(c,current,expected) ||
                        !search_focus_alias(c,search.get(),selected.get(),current,expected,alias_role,rejection)) return fail("focus_edit");
                 } else {
                     if(!ordinary_native || !ordinary_role) return fail("focus_role");
-                    if(!rect_available || password!=0 || !scoped_diagnostic_name_member(c,selected.get(),selected_rect)) {
-                        if(!benign_button || (rect_available && !scoped_diagnostic_name_member(c,selected.get(),selected_rect)))
-                            return fail(!rooted?"focus_scope":"focus_geometry");
-                        choose_button=true;
+                    if(!rect_available || password!=0 || !scoped) {
+                        if(benign_button && (!rect_available || scoped)) choose_button=true;
+                        else if(!use_independent_point(scope_failure)) return false;
+                    } else if(closed && !rooted) {
+                        // Even explicit non-password focus with a matching
+                        // rectangle cannot prove a keyboard receiver when
+                        // root-tree identity is unavailable.
+                        if(!use_independent_point(scope_failure)) return false;
                     }
                 }
             }
@@ -4967,11 +5011,19 @@ static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
                 String label(raw_name);
                 if(!search_name(label.get())) continue;
                 if(++candidates>1) return fail("button_ambiguous");
-                if(e->get_CurrentBoundingRectangle(&r)!=S_OK || !button_safe(e.get(),r,label.get())) return fail("button_provider");
+                if(e->get_CurrentBoundingRectangle(&r)!=S_OK) return fail("button_geometry");
+                if(const char *problem=button_problem(e.get(),r,label.get())) return fail(problem);
                 button_rect=r; button_name=std::move(label); button=std::move(e);
             }
             if(!button) return fail("button_missing");
-            if(pattern<IUIAutomationInvokePattern>(button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern)) chosen=Method::button;
+            if(independent_point) {
+                // Exact actual integrated-search header only, and force the
+                // separately witnessed X11/native point ACK, even if Invoke
+                // exists. No keyboard/Invoke path from unrooted UIA focus.
+                if(!point_context || !::same(button_name.get(),L"통합검색 Ctrl+F")) return fail("button_integrated_name");
+                if(!point_safe(button.get(),button_rect,false)) return fail("button_point_identity");
+                chosen=Method::button_point;
+            } else if(pattern<IUIAutomationInvokePattern>(button.get(),UIA_InvokePatternId,IID_IUIAutomationInvokePattern)) chosen=Method::button;
             else {
                 if(!selected) return fail("button_invoke_unavailable");
                 if(!point_safe(button.get(),button_rect,false)) return fail("button_hit");
@@ -4979,13 +5031,17 @@ static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
             }
         }
         if(!initial) {
-            if(focus!=current || method!=chosen || bool(prior_focused)!=bool(selected) ||
-               (selected && (c.uia->CompareElements(prior_focused.get(),selected.get(),&same)!=S_OK || !same))) return fail("focus_changed");
+            if(focus!=current || method!=chosen || prior_independent_point!=independent_point) return fail("focus_changed");
+            // The independent point plan rechecks all positive vetoes and
+            // the same actual root/focus HWND. Its permission does not
+            // depend on identity of an unrooted UIA focus object.
+            if(!independent_point && (bool(prior_focused)!=bool(selected) ||
+               (selected && (c.uia->CompareElements(prior_focused.get(),selected.get(),&same)!=S_OK || !same)))) return fail("focus_changed");
             if(search && (c.uia->CompareElements(prior_edit.get(),search.get(),&same)!=S_OK || !same)) return fail("focus_changed");
             if(button && (!::same(prior_button_name.get(),button_name.get()) || !EqualRect(&prior_button_rect,&button_rect) ||
                c.uia->CompareElements(prior_button.get(),button.get(),&same)!=S_OK || !same)) return fail("focus_changed");
         } else {
-            scope=latest; focus=current; method=chosen; prior_focused=std::move(selected);
+            scope=latest; focus=current; method=chosen; prior_independent_point=independent_point; prior_focused=std::move(selected);
             prior_edit=std::move(search); prior_button=std::move(button); prior_button_rect=button_rect; prior_button_name=std::move(button_name);
         }
         if(!identity() || composer_gui_focus(c)!=current) return fail("focus_changed");
@@ -5010,8 +5066,10 @@ static int main_search_shortcut(const Client &c,const wchar_t *encoded) {
     }
     if(method==Method::button_point) {
         GUITHREADINFO gui{};
-        if(!button_safe(prior_button.get(),prior_button_rect,prior_button_name.get()) || !identity() ||
-           composer_gui_focus(c,&gui)!=focus || gui.hwndCaret || gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+        if(const char *problem=button_problem(prior_button.get(),prior_button_rect,prior_button_name.get()))
+            return report("predispatch_changed",problem);
+        if(!identity() || composer_gui_focus(c,&gui)!=focus ||
+           (prior_independent_point && gui.hwndActive!=c.hwnd) || gui.hwndCaret || gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
            !no_modal() || !typed_input_idle() || !point_safe(prior_button.get(),prior_button_rect,true))
             return report("predispatch_changed","button_pointer");
         const RECT &r=prior_button_rect;
@@ -8266,8 +8324,9 @@ static int inspect_active_window_names(const Client &c) {
 
 #include "kakao-photo.inc"
 
-// Scoped favorite search: one ValuePattern CAS, or one read-only complete
-// result proof. Never use stale search contents, clipboard, focus or retry.
+// Scoped favorite search: one ValuePattern CAS, independently proven
+// direct writer (one exact SetFocus request if required), or a read-only
+// complete result proof. Never use stale contents, clipboard or replay.
 static bool favorite_search_mode(const wchar_t *mode) {
     return !wcscmp(mode,L"favorite_search_write") || !wcscmp(mode,L"favorite_search_clear") ||
            !wcscmp(mode,L"favorite_search_complete") || !wcscmp(mode,L"favorite_search_read");
@@ -8355,13 +8414,96 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         if(value && !setter) return blocked("favorite_search_writer_unverified");
         HWND focus=composer_gui_focus(c);
         auto keyboard_guard=[&] {
-            if(!same_edit() || !win32_owned_search_hit(c,focus,rect) || composer_hit(c,edit.get(),rect)) return false;
+            GUITHREADINFO gui{};
+            const HWND popup=GetLastActivePopup(c.hwnd);
+            if(composer_gui_focus(c,&gui)!=focus || gui.hwndActive!=c.hwnd ||
+               gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+               (popup && popup!=c.hwnd && IsWindowVisible(popup)) ||
+               !same_edit() || !win32_owned_search_hit(c,focus,rect) || composer_hit(c,edit.get(),rect)) return false;
             IUIAutomationElement *raw_focus=nullptr;
             if(c.uia->GetFocusedElement(&raw_focus)!=S_OK || !raw_focus) return false;
             Ptr<IUIAutomationElement> reported(raw_focus);
             int role=0; const char *why=nullptr;
             return search_focus_alias(c,edit.get(),reported.get(),focus,rect,role,why)!=nullptr &&
                    composer_gui_focus(c)==focus;
+        };
+        // Explicitly focus only this exact verified compact search Edit.
+        // A foreign or unrelated active text field is not a focus request.
+        const char *focus_reason="favorite_search_focus_acquisition_unverified";
+        auto focus_fail=[&](const char *reason) { focus_reason=reason; return false; };
+        auto focus_request_safe=[&] {
+            if(!same_edit() || !typed_input_idle())
+                return focus_fail("favorite_search_focus_context_unverified");
+            if(explicit_bool(edit.get(),UIA_IsKeyboardFocusablePropertyId)!=1)
+                return focus_fail("favorite_search_focusability_unverified");
+            GUITHREADINFO gui{};
+            const HWND current=composer_gui_focus(c,&gui);
+            const HWND popup=GetLastActivePopup(c.hwnd);
+            if(!current || gui.hwndActive!=c.hwnd || !room_owns_hwnd(c,current) ||
+               gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+               (popup && popup!=c.hwnd && IsWindowVisible(popup)))
+                return focus_fail("favorite_search_focus_modal_unverified");
+            const bool own_caret=win32_owned_search_hit(c,current,rect);
+            if(gui.hwndCaret && !own_caret)
+                return focus_fail("favorite_search_focus_foreign_caret");
+            wchar_t native_class[80]{};
+            if(!GetClassNameW(current,native_class,ARRAYSIZE(native_class)))
+                return focus_fail("favorite_search_focus_native_unverified");
+            if((!_wcsicmp(native_class,L"Edit") || !_wcsnicmp(native_class,L"RichEdit",8) ||
+                !_wcsnicmp(native_class,L"ComboBox",8) || !_wcsicmp(native_class,L"#32770")) && !own_caret)
+                return focus_fail("favorite_search_focus_foreign_edit");
+            IUIAutomationElement *raw=nullptr;
+            if(c.uia->GetFocusedElement(&raw)!=S_OK || !raw)
+                return focus_fail("favorite_search_focus_uia_unavailable");
+            Ptr<IUIAutomationElement> reported(raw);
+            RECT r{}; CONTROLTYPEID role=0;
+            BOOL password=FALSE;
+            if(login_password_kind(reported.get())!=0 ||
+               (reported->get_CurrentIsPassword(&password)==S_OK && password))
+                return focus_fail("favorite_search_focus_password_unverified");
+            if(reported->get_CurrentBoundingRectangle(&r)!=S_OK ||
+               reported->get_CurrentControlType(&role)!=S_OK || !scoped_diagnostic_name_member(c,reported.get(),r))
+                return focus_fail("favorite_search_focus_membership_unverified");
+            UIA_HWND concrete=nullptr; BOOL root_member=FALSE;
+            if(reported->get_CurrentNativeWindowHandle(&concrete)==S_OK && concrete &&
+               !room_owns_hwnd(c,reinterpret_cast<HWND>(concrete)))
+                return focus_fail("favorite_search_focus_foreign_window");
+            if(c.uia->CompareElements(c.root.get(),reported.get(),&root_member)!=S_OK) root_member=FALSE;
+            if(!concrete && !root_member) {
+                auto current_tree=all_controls(c); int matches=0, n=count(current_tree.get());
+                if(n<1 || n>4096) return focus_fail("favorite_search_focus_membership_unverified");
+                for(int i=0;i<n;++i) {
+                    auto item=at(current_tree.get(),i); BOOL equal=FALSE;
+                    if(!item || c.uia->CompareElements(item.get(),reported.get(),&equal)!=S_OK)
+                        return focus_fail("favorite_search_focus_membership_unverified");
+                    if(equal) ++matches;
+                }
+                if(matches!=1) return focus_fail("favorite_search_focus_membership_unverified");
+            }
+            if(role==UIA_EditControlTypeId) {
+                BOOL exact=FALSE;
+                if(c.uia->CompareElements(edit.get(),reported.get(),&exact)!=S_OK || !exact)
+                    return focus_fail("favorite_search_focus_foreign_edit");
+            } else {
+                auto reported_value=pattern<IUIAutomationValuePattern>(reported.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+                BOOL readonly=TRUE;
+                IUnknown *text_edit_raw=nullptr;
+                const bool text_edit=reported->GetCurrentPattern(UIA_TextEditPatternId,&text_edit_raw)==S_OK && text_edit_raw;
+                if(text_edit_raw) text_edit_raw->Release();
+                if(explicit_bool(reported.get(),UIA_ValueIsReadOnlyPropertyId)==0 ||
+                   (reported_value && reported_value->get_CurrentIsReadOnly(&readonly)==S_OK && !readonly) ||
+                   explicit_bool(reported.get(),UIA_IsTextEditPatternAvailablePropertyId)==1 || text_edit)
+                    return focus_fail("favorite_search_focus_foreign_edit");
+                if(role!=UIA_WindowControlTypeId && role!=UIA_PaneControlTypeId &&
+                   role!=UIA_ListControlTypeId && role!=UIA_ListItemControlTypeId &&
+                   role!=UIA_DataGridControlTypeId && role!=UIA_DataItemControlTypeId &&
+                   role!=UIA_TabItemControlTypeId && role!=UIA_ButtonControlTypeId &&
+                   role!=UIA_TextControlTypeId && role!=UIA_HeaderControlTypeId &&
+                   role!=UIA_HeaderItemControlTypeId && role!=UIA_ImageControlTypeId)
+                    return focus_fail("favorite_search_focus_role_unverified");
+            }
+            return (composer_gui_focus(c)==current && same_edit() && typed_input_idle()) ||
+                focus_fail("favorite_search_focus_context_unverified");
         };
         auto standard_edit=[&] {
             wchar_t klass[24]{}; RECT actual{};
@@ -8398,7 +8540,8 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         // direct keyboard write when no safe cleanup transport is available.
         const bool standard=!setter && standard_edit();
         const bool selection=!setter && !standard && selection_supported();
-        if(!setter && !keyboard_guard()) return blocked("favorite_search_focus_unverified");
+        const bool acquire_focus=!setter && !keyboard_guard();
+        if(acquire_focus && !focus_request_safe()) return blocked(focus_reason);
         // A compact provider may expose exact document Value but no
         // selection API. For bounded short names, End+Backspace can clear
         // only the exact owned query with an independently verified prefix
@@ -8412,6 +8555,24 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         typed_control_reply("ready");
         if(std::getchar()!='1' || !fresh_unique(true) || !exact_value(previous) || !typed_input_idle())
             return blocked("favorite_search_predispatch_changed");
+        if(acquire_focus) {
+            // ACK authorizes this exact Edit's one focus request, not a
+            // coordinate click, another field, or any text dispatch.
+            if(!focus_request_safe()) return blocked(focus_reason);
+            if(!exact_value(previous)) return blocked("favorite_search_predispatch_changed");
+            const HRESULT focused_status=edit->SetFocus();
+            if(focused_status==E_NOTIMPL) return blocked("favorite_search_setfocus_unsupported");
+            if(focused_status!=S_OK) return blocked("favorite_search_setfocus_failed");
+            bool focused=false;
+            for(int i=0;i<4;++i) {
+                focus=composer_gui_focus(c);
+                if(keyboard_guard()) { focused=true; break; }
+                if(!same_edit()) break;
+                Sleep(50);
+            }
+            if(!focused || !fresh_unique(true) || !exact_value(previous) || !typed_input_idle() || !keyboard_guard())
+                return blocked("favorite_search_postfocus_unverified");
+        }
         if(setter) {
             if(value->get_CurrentIsReadOnly(&ro)!=S_OK || ro) return blocked("favorite_search_predispatch_changed");
             if(value->SetValue(requested.get())!=S_OK) return blocked("favorite_search_write_uncertain");
