@@ -4654,9 +4654,31 @@
       }
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
-      function disconnectLocal(){finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
+      function disconnectLocal(){resetInitialRecent();finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       const waiting=[];
-      let running=null;
+      let running=null,initialRecentAttempted=false,initialRecentIntent=null;
+      function resetInitialRecent(){initialRecentAttempted=false;initialRecentIntent=null;}
+      function expectInitialRecent(status){
+        if(initialRecentAttempted)return;
+        // Consume before scheduling. A failed/skipped first attempt never
+        // becomes another automatic native operation on a later poll.
+        initialRecentAttempted=true;
+        if(!session||!device||mode!=="general"||expires<=Date.now()/1000||sessionExpiry<=Date.now()/1000||
+           status?.server_send_active===true||status?.favorite_search_active===true||room||
+           waiting.some(job=>job.key&&job.key!=="recent-refresh")||
+           pending||pendingBroken||staged||uncertain||photo||ui.compose.value||pendingFavoriteChoice||running?.expired)return;
+        initialRecentIntent={session,epoch,scope:favoriteScope};
+      }
+      function scheduleInitialRecent(){
+        const intent=initialRecentIntent;
+        if(!intent||busy)return;
+        initialRecentIntent=null;
+        const current=()=>intent.session===session&&intent.epoch===epoch&&intent.scope===favoriteScope&&account==="logged_in"&&
+          mode==="general"&&device&&!!session&&expires>Date.now()/1000&&sessionExpiry>Date.now()/1000&&
+          !navigationLocked()&&!room&&!photo&&!ui.compose.value;
+        if(!current())return;
+        queueNavigation("초기 최근 채팅 확인",()=>{if(current())return roomsRead({initial:true});},"recent-refresh");
+      }
       function discardQueuedNavigation(message){
         const cancelled=waiting.splice(0);
         for(const next of cancelled)next.resolve();
@@ -4899,7 +4921,7 @@
             say("현재 카카오톡 작성란에서 줄바꿈 입력 기능을 확인하지 못했어요. 자동으로 다시 입력하거나 전송하지 않습니다.");
             draftNote("작성한 문구는 유지했습니다. 실제 카카오톡 작성란을 확인해 주세요.");
           }else if(rev===epoch)say("요청 결과를 확인하지 못했습니다 ("+(/^[a-z0-9_]{1,100}$/.test(e.message)?e.message:"network_error")+"). 자동 재시도하지 않습니다.");
-        }finally{busy=false;sync();}
+        }finally{busy=false;sync();scheduleInitialRecent();}
       }
       async function connect(readStatus=true){
         // A valid device is checked on each page load. Do not mint a second
@@ -4918,7 +4940,7 @@
         }catch(error){connectionPhase="error";sync();throw error;}
         connectionPhase="idle";
         resetFavoriteBindings();setFavoriteScope(d.favorite_scope_id===favoriteScope?d.favorite_scope_id:null);
-        session=d.session_token;sessionExpiry=Number(d.expires_at);
+        resetInitialRecent();session=d.session_token;sessionExpiry=Number(d.expires_at);
         clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();connectionPhase="error";sync();say("서버 세션이 만료되었습니다. 서버를 다시 연결해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
         say("서버 연결 완료");sync();
         const connectedSession=session,connectedEpoch=epoch;
@@ -4962,7 +4984,7 @@
         let detail,help;
         if(account==="logged_in"){
           detail="로그인 확인";help=backgroundAccount?
-            "카카오톡 로그인은 확인되었습니다. 다른 창을 유지하기 위해 최근 채팅 목록은 새로고침 버튼으로 열어 주세요.":
+            "카카오톡 로그인은 확인되었습니다. 첫 연결에서만 최근 채팅을 자동으로 확인하고 이후에는 새로고침 버튼을 사용해 주세요.":
             "카카오톡 계정 로그인이 확인되었습니다. 서버 연결 해제는 카카오톡 계정 로그아웃이 아닙니다.";
         }else if(account==="login_required"||account==="logged_out"){
           detail="로그인 필요 · 아래 화면 연결에서 직접 진행";help="아래 화면 연결에서 실제 카카오톡 창에 직접 로그인하고 상태 확인을 다시 눌러주세요.";
@@ -4997,8 +5019,9 @@
           markAccountUnverified();
           return;
         }
-        // Login/status checks are read-only. Only a deliberate list refresh
-        // may activate the main window and refresh its native row tickets.
+        // The first positively verified login schedules exactly one
+        // authenticated navigation job; later status/focus checks are read-only.
+        if(reason==="uia_verified")expectInitialRecent(d);
         if(!rows.length&&ui.recent.dataset.listState!=="verified")
           ui["rooms-status"].textContent=savedFavoritesHint();
         sync();
@@ -5521,7 +5544,7 @@
         if(navigation.has(reason))return "카카오톡 채팅 화면의 상태 또는 이동 결과를 확인하지 못했어요. "+refresh;
         return details.app_recent_unverified;
       }
-      async function roomsRead(){
+      async function roomsRead({initial=false}={}){
         if(!session||sessionExpiry<=Date.now()/1000||!device||expires<=Date.now()/1000)return;
         const receiptSession=session,receiptEpoch=epoch;
         const current=()=>receiptSession===session&&receiptEpoch===epoch&&!!session;
@@ -5534,7 +5557,7 @@
           let d=await request("/rooms/refresh",{});
           const valid=d=>d?.state==="recent"&&d.favorite_scope==="shared"&&Array.isArray(d.rooms)&&Array.isArray(d.favorites);
           if(!valid(d))throw Error("rooms_unverified");
-          if(await migrateFavorites()){
+          if(!initial&&await migrateFavorites()){
             if(!current())return;
             // Import changes the durable server favorites. A foreground-only
             // GET may read the result, but must never activate a native window.
@@ -5565,7 +5588,8 @@
       ui["rooms-refresh"].addEventListener("click",()=>{
         if(!session||sessionExpiry<=Date.now()/1000||!device||expires<=Date.now()/1000||navigationLocked())return;
         if(ui.compose.value||photo){say("작성 중인 문구나 선택한 사진을 먼저 확인해 주세요. 자동으로 지우지 않습니다.");return;}
-        return queueNavigation("목록 새로고침",roomsRead);
+        initialRecentAttempted=true;initialRecentIntent=null;
+        return queueNavigation("목록 새로고침",roomsRead,"recent-refresh");
       });
       async function readRoom(){
         const id=room;
@@ -5770,7 +5794,7 @@
           download:id=>buildFetch(buildPath+"/"+encodeURIComponent(id)+"/download",undefined,true,true)
         });
       }
-      window.addEventListener("pagehide",()=>{finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
+      window.addEventListener("pagehide",()=>{initialRecentIntent=null;finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
       if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
       say("브라우저 등록 상태 확인 중…");sync();
       run(async()=>{

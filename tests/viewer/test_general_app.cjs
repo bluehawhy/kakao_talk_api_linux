@@ -237,22 +237,22 @@ test("stale installed timeout stays unknown until fresh UIA account confirmation
   await f.el("status-refresh").fire("click");
   assert.match(f.el("install-status").textContent,/카카오톡 창 UIA 확인 · 로그인 확인/);
   assert.equal(f.el("chat-layout").hidden,false);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,0);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,1);
 });
-test("background verified account or active chat never auto-activates main through recent lookup",async()=>{
+test("background verified account or active chat activates main only for the first recent lookup",async()=>{
   for(const source of ["background_main","foreground_room"]){
     const f=fixture(true,{"/status":()=>({installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified",account_state_source:source})});
     await flush();
     assert.equal(f.el("chat-layout").hidden,false);
     assert.equal(f.calls.filter(c=>c.path==="/rooms").length,0);
-    assert.match(f.el("account-help").textContent,/다른 창을 유지/);
+    assert.match(f.el("account-help").textContent,/첫 연결에서만/);
     await f.el("status-refresh").fire("click");
     assert.equal(f.calls.filter(c=>c.path==="/rooms").length,0);
     await f.el("rooms-refresh").fire("click");
-    assert.equal(f.calls.filter(c=>c.rawPath==="/rooms/refresh"&&c.opts.method==="POST").length,1);
+    assert.equal(f.calls.filter(c=>c.rawPath==="/rooms/refresh"&&c.opts.method==="POST").length,2);
   }
 });
-test("foreground main status never refreshes recent; running and unknown labels remain distinct",async()=>{
+test("foreground main status performs only first verified initial refresh; running and unknown labels remain distinct",async()=>{
   let observation={installation:{client_ready:false,label:"설치 파일 있음 · 카카오톡 실행 중"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"running"};
   const f=fixture(true,{"/status":()=>observation});await flush();
   assert.match(f.el("install-status").textContent,/실행 중.*창을 확인하지 못했어요/);
@@ -264,7 +264,7 @@ test("foreground main status never refreshes recent; running and unknown labels 
   assert.doesNotMatch(f.el("install-status").textContent,/실행 안 됨/);
   observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified",account_state_source:"foreground_main"};
   await f.el("status-refresh").fire("click");
-  assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,0);await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh"&&c.opts.method==="POST").length,1);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms"||c.path==="/rooms/refresh").length,1);await flush();await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh"&&c.opts.method==="POST").length,2);
 });
 
 test("busy lifecycle, absent package and actual stopped process use distinct read-only guidance",async()=>{
@@ -507,7 +507,7 @@ test("manual recent refresh retains last successful metadata stale on account/re
   let observation={installation:{label:"확인",client_ready:true},account_state:"logged_in",account_state_reason:"uia_verified"};
   let verified=true;
   const f=fixture(true,{"/status":()=>observation,"/rooms":()=>listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:true}],[{id:row,name:"테스트 방",label:"테스트 방, 합성 최근 미리보기",can_open:true,favorite:true,favorite_id:serverFavorite}],verified?"read":"unverified")});
-  await flush();assert.equal(f.el("recent").children.length,0);
+  await flush();assert.equal(f.el("recent").children.length,1);
   await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").children.length,1);
   assert.match(f.el("recent").children[0].children[0].textContent,/합성 최근 미리보기/);
   observation={installation:{label:"미확인"},account_state:"unknown",account_state_reason:"uia_unverified"};
@@ -520,7 +520,7 @@ test("manual recent refresh retains last successful metadata stale on account/re
   await f.el("status-refresh").fire("click");assert.equal(f.el("recent").children[0].children[0].disabled,true);
   assert.equal(f.el("favorites").children[0].children[0].disabled,false);
   verified=false;await f.el("rooms-refresh").fire("click");assert.equal(f.el("recent").dataset.listState,"stale");assert.equal(f.el("recent").children.length,1);assert.equal(f.el("favorites").children.length,1);
-  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,2);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,3);
   assert.equal(f.calls.filter(c=>["open","favorite","unfavorite","rebind"].includes(c.body?.action)).length,0);
   await f.el("disconnect").fire("click");assert.equal(f.el("recent").children.length,0);assert.equal(f.el("favorites").children.length,0);
 });
