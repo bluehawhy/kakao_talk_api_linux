@@ -14,6 +14,7 @@ from app.desktop.desktop_control import DesktopError, _run, desktop_transaction
 from app.handler.internal_draft import DraftRejected, composer_rect, current_focus, paste_draft
 from app.selftest.internal_self_test import read_focused_draft
 from app.handler.internal_room_target import RoomTargetError, open_registered_room
+from app.handler.current_named_search import open_verified_named
 from app.handler.named_chat import NamedChatError
 from app.handler.room_send_button import RoomSendButton
 from app.handler import chat_actions
@@ -162,8 +163,22 @@ class CurrentChat:
         chat_actions.validate_room_name(name)
         with desktop_transaction(timeout=5):
             authorize()
-            focus = chat_actions.open_room(self.hybrid, name, authorize,
-                                           open_existing=open_registered_room, open_only=True)
+            try:
+                focus=open_registered_room(name,authorize=authorize)
+            except RoomTargetError as exc:
+                if exc.code!="room_not_found":
+                    raise
+                # The explicit developer open alone uses the same current
+                # native empty-Edit/row proof as the product favorites. No
+                # fallback to the old repeated search-focus shortcut.
+                focus,proof=open_verified_named(self.hybrid,name,authorize)
+                result=self._finish_open(focus,authorize)
+                if proof.get("self_search_verified") and result.get("state")=="opened":
+                    kind,source=result.get("room_kind"),result.get("room_kind_source")
+                    if not (kind=="self" and source in {"uia_type","msaa_type"} or
+                            kind=="unknown" and source=="metadata_missing"):
+                        raise NamedChatError("current_named_self_kind_unverified")
+                return {**result,**proof}
             return self._finish_open(focus, authorize)
 
     def open_selected(self, authorize):
