@@ -26,6 +26,16 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_focus_foreign_geometry","favorite_search_focus_compare_failed",
     "favorite_search_focus_ambiguous","favorite_search_focus_root_unverified",
     "favorite_search_focus_target_unverified",
+    "favorite_search_native_point_unverified",
+    "favorite_search_native_point_state_unverified",
+    "favorite_search_native_point_host_unverified",
+    "favorite_search_native_point_provider_conflict",
+    "favorite_search_native_point_provider_unavailable",
+    "favorite_search_native_point_tree_unverified",
+    "favorite_search_native_point_overlap",
+    "favorite_search_native_point_msaa_conflict",
+    "favorite_search_native_point_dispatch_unconfirmed",
+    "favorite_search_native_point_postfocus_unverified",
     "favorite_search_focus_role_unverified","favorite_search_setfocus_unsupported",
     "favorite_search_setfocus_failed","favorite_search_postfocus_unverified","favorite_search_predispatch_changed",
     "favorite_search_write_uncertain","favorite_search_complete_unverified",
@@ -111,7 +121,7 @@ def _edit(active, query=None):
 
 def _write(active, mode, receipt, data, row):
     _bind(active,receipt)
-    deadline=time.monotonic_ns()+15_000_000_000
+    deadline=time.monotonic_ns()+22_000_000_000
     child=None
     try:
         child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe',mode,receipt.query,
@@ -119,7 +129,7 @@ def _write(active, mode, receipt, data, row):
                                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
                                env=native_context_env(active.shell.id))
         method=_line(child.stdout,deadline,time.monotonic_ns)
-        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret"}:
+        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret","wine_native_search_point"}:
             raise SearchBlocked(_native_reason(method,'favorite_search_native_unverified'))
         print("KAKAO_WINE_UIA", "clear" if mode=="favorite_search_clear" else "write", method, flush=True)
         ready=_line(child.stdout,deadline,time.monotonic_ns)

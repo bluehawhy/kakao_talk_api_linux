@@ -38,10 +38,11 @@
 
 ## 창 전환과 검색 포커스
 
-서버용 접근성·채팅 탭 EXE는 시작할 때 ntdll의 `wine_get_version`을 확인합니다. Wine 런타임이 확인되지 않으면 창 조회·조작 전에 종료 코드 125를 반환합니다. 즐겨찾기 입력과 정리는 실제 UIA 트리와 기존 값을 확인한 후에만 `wine_uia_value`, `wine_uia_setfocus`, `wine_uia_caret` 중 하나를 알립니다. 이 기록은 선택된 방법을 뜻하며 이후 별도 READY/ACK와 실제 값 재확인이 필요합니다. 서버 로그의 `KAKAO_WINE_WINDOW`는 활성화·올리기 명령의 결과, ACK 시도 여부 및 허용 목록의 고정 원인 코드만 남깁니다.
+서버용 접근성·채팅 탭 EXE는 시작할 때 ntdll의 `wine_get_version`을 확인합니다. Wine 런타임이 확인되지 않으면 창 조회·조작 전에 종료 코드 125를 반환합니다. 즐겨찾기 입력과 정리는 실제 UIA 트리와 기존 값을 확인한 후에만 `wine_uia_value`, `wine_native_search_point`, `wine_uia_setfocus`, `wine_uia_caret` 중 하나를 알립니다. 이 기록은 선택된 방법을 뜻하며 이후 별도 READY/ACK와 실제 값 재확인이 필요합니다. 서버 로그의 `KAKAO_WINE_WINDOW`는 활성화·올리기 명령의 결과, ACK 시도 여부 및 허용 목록의 고정 원인 코드만 남깁니다.
 
 - 활성화·올리기 명령은 각각 한 번만 실행합니다. Win32 전경 창의 실제 신원/geometry를 75ms 간격 최대 24회 관측해 두 번 연속 동일한 경우 성공합니다. SetForegroundWindow가 실패 BOOL을 반환해도 한 번의 요청에 대한 WM의 지연된 전경 결과는 읽기만 합니다. 화면 활성화와 키보드 포커스는 별개입니다. 이후 검색어/일반 메시지 입력은 이전과 동일하게 실제 편집기와 caret 소유권을 검증해야 합니다. 메뉴·마우스 캡처·이동 중인 상태나 별도 팝업은 활성화 성공으로 인정하지 않습니다.
 - 검색 버튼 중앙에서 UIA가 요소를 반환하지 않거나 상위 창·패널만 반환할 때는 고유한 `통합검색 Ctrl+F` 버튼에 한해 MSAA로 실제 위치를 다시 확인합니다. 같은 소유 창 안에서 버튼 역할, 표시·활성 상태, 이름, 사각형이 전부 일치해야 합니다. UIA 위치 조회가 비어 있고 MSAA에서도 대상이 없거나 창 자체만 확인되면 메인 UIA 트리를 새로 읽습니다. 대상 중심점에 툴바 한 개와 동일한 버튼 한 개만 있고 Win32 소유권까지 일치해야 합니다. 다른 버튼이 잡히면 중단합니다. 기존 X11 포인터 검증과 ACK는 그대로 적용합니다.
+- 실제 Wine 11.8의 UIA client SetFocus는 E_NOTIMPL stub입니다. 따라서 고유 compact 검색 Edit의 정확한 public placeholder 및 실제 owned native HWND, 현재 live UIA tree의 중심점 점유·동명/보호/다른 컨트롤·MSAA 충돌을 검증한 native focus click을 ACK 전에 선택합니다. 실제 Win32 메시지 쌍은 그 HWND에 한 번만 전달하며 X11 cursor/키를 제어하지 않습니다. 별개의 native caret 및 검색값 proof 후에만 직접 Unicode 입력을 합니다.
 - 즐겨찾기 검색의 이전 포커스와 대상 Edit 검증은 [즐겨찾기 검색](favorite-search.md)을 참고하세요.
 
 ## 명확한 행동과 미확인 처리
