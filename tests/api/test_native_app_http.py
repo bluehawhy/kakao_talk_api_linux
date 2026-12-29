@@ -541,7 +541,7 @@ class NativeAppHttpTests(TestCase):
                 refresh_guard()
                 return {"state":"favorite_candidate","favorite_id":f,"confirmation_id":nonce}
             self.rooms.action.side_effect=stage
-            for body in (begin,confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},cancel):
+            for body in (begin,confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},{**confirm,"action":"favorite_open_recent"},cancel):
                 self.assertEqual(self.client.post(path,headers=headers,json=body).status_code,200)
                 args,kwargs=self.rooms.action.call_args
                 self.assertEqual(args[1:3],(body["action"],body["id"]))

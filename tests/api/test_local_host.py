@@ -254,7 +254,7 @@ class HostTests(TestCase):
         begin={"action":"favorite_open","id":favorite}
         confirm={"action":"favorite_confirm","id":nonce,"favorite_id":favorite}
         cancel={"action":"favorite_cancel","id":nonce,"favorite_id":favorite}
-        for body in (begin,confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},cancel):
+        for body in (begin,confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},{**confirm,"action":"favorite_open_recent"},cancel):
             response=self.client.post(P+"rooms",headers=self.auth,json=body)
             self.assertEqual(response.status_code,200)
             method,path,headers,raw=self.backend.calls[-1]

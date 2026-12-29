@@ -23,7 +23,7 @@ def favorite_request(method,path,body):
     action=data.get("action")
     if action=="favorite_open":
         return set(data)=={"action","id"}
-    if action in ("favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"):
+    if action in ("favorite_open_recent","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"):
         return (set(data)=={"action","id","favorite_id"} and isinstance(data.get("favorite_id"),str)
                 and _ID.fullmatch(data["favorite_id"]) is not None)
     return False
