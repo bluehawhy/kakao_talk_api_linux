@@ -322,17 +322,36 @@ class CurrentChatTests(TestCase):
 
     def test_open_named_falls_back_only_when_no_existing_room(self):
         # 이미 열린 방이 없을 때만 검색하며, 정확한 창 검증 후에도 전송은 하지 않는다.
-        with patch("app.handler.current_chat.open_registered_room", side_effect=RoomTargetError("room_not_found")):
-            self.h.open_uia.return_value = self.focus
-            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened","room_kind":"unknown","redraw":self.redraw_receipt})
-        self.h.open_uia.assert_called_once()
-        self.assertEqual(self.h.open_uia.call_args.args, ("이름🩷",))
-        self.assertNotIn("before_search",self.h.open_uia.call_args.kwargs)
-        self.assertTrue(self.h.open_uia.call_args.kwargs["open_only"])
+        proof={"search_cleanup_verified":True,"search_verification":"complete"}
+        with patch("app.handler.current_chat.open_registered_room", side_effect=RoomTargetError("room_not_found")), \
+             patch("app.handler.current_chat.open_verified_named",return_value=(self.focus,proof)) as search:
+            self.assertEqual(self.current.open_named("이름🩷", self.auth), {"state": "opened","room_kind":"unknown","redraw":self.redraw_receipt,**proof})
+        search.assert_called_once_with(self.h,"이름🩷",self.auth)
+        self.h.open_uia.assert_not_called()
         self.resize.assert_not_called()
         self.assertEqual(self.h._guard_room.call_args.args,(self.focus,self.auth))
         self.h.desktop.press.assert_not_called()
 
+
+    def test_verified_self_search_never_invents_kind_or_permits_conflict(self):
+        proof={"search_cleanup_verified":True,"search_verification":"visible_only","self_search_verified":True}
+        for kind,source,allowed in (("self","uia_type",True),("unknown","metadata_missing",True),
+                                    ("group","uia_member_count",False),("one_to_one","msaa_type",False),
+                                    ("unknown","conflict",False),("unknown",None,False)):
+            with self.subTest(kind=kind,source=source):
+                self.read_kind.return_value=(kind,source)
+                with patch("app.handler.current_chat.open_registered_room",side_effect=RoomTargetError("room_not_found")), \
+                     patch("app.handler.current_chat.open_verified_named",return_value=(self.focus,proof)) as search:
+                    if allowed:
+                        result=self.current.open_named(self.focus.title,self.auth)
+                        self.assertEqual(result["room_kind"],kind)
+                        self.assertEqual(result["room_kind_source"],source)
+                        self.assertTrue(result["self_search_verified"])
+                    else:
+                        with self.assertRaisesRegex(NamedChatError,"current_named_self_kind_unverified"):
+                            self.current.open_named(self.focus.title,self.auth)
+                    search.assert_called_once()
+                self.h.paste_accessibility.assert_not_called();self.h.desktop.press.assert_not_called()
 
     def test_read_only_room_status_never_opens_or_sends(self):
         from fastapi import HTTPException
