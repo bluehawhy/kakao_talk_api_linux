@@ -71,6 +71,11 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_open_cursor_clip_unverified",
     "favorite_search_open_cursor_move_unconfirmed",
     "favorite_search_open_cursor_position_unverified",
+    "favorite_search_open_cursor_root_changed",
+    "favorite_search_open_cursor_host_changed",
+    "favorite_search_open_cursor_hit_changed",
+    "favorite_search_open_cursor_input_busy",
+    "favorite_search_open_cursor_read_unverified",
     "favorite_search_open_first_click_unconfirmed",
     "favorite_search_open_double_window_unverified",
     "favorite_search_open_double_window_elapsed",
@@ -200,7 +205,11 @@ def _write(active, mode, receipt, data, row):
     # The departed window is a one-operation input-context witness, never
     # a destination and never accepted for query clear or result open.
     departure=_departed_spec(active,receipt) if mode=="favorite_search_write" else ""
-    deadline=time.monotonic_ns()+(30_000_000_000 if departure else 22_000_000_000)
+    from app.handler.favorite_request import bounded_room_timeout
+    budget=bounded_room_timeout(30.0 if departure else 22.0)
+    if budget<=0:
+        raise SearchBlocked('favorite_search_native_unconfirmed')
+    deadline=time.monotonic_ns()+int(budget*1_000_000_000)
     child=None
     try:
         child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe',mode,receipt.query,
@@ -559,7 +568,11 @@ def dispatch_open(shell,data,row,guard):
             fields.append(','.join(map(str,(ox+x,oy+y,ox+x+w,oy+y+h,role,checksum))))
         spec+=';'+'|'.join(fields)
     guard()
-    deadline=time.monotonic_ns()+22_000_000_000
+    from app.handler.favorite_request import bounded_room_timeout
+    budget=bounded_room_timeout(22.0)
+    if budget<=0:
+        raise SearchBlocked('favorite_search_open_dispatch_unconfirmed')
+    deadline=time.monotonic_ns()+int(budget*1_000_000_000)
     child=None
     try:
         child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe','favorite_search_open',

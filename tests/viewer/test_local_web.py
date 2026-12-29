@@ -57,8 +57,8 @@ class LocalWebTests(unittest.TestCase):
         for guard in (
             'id="app-room-access"', '읽기 전용 · 방 종류 미확인', '읽기 전용 · 검색어/목록 정리 미완료', 'favorite_opened_read_only', 'roomCleanupPending=true',
             'favorite_reactivated', 'favorite_existing_candidate', 'favorite_confirm_existing', 'roomExistingUnverified=readOnly',
-            'favorite_open_auto', '화면 밖 같은 이름의 방은 확인하지 못했어요',
-            'favorite_bind_search', 'favorite_confirm_write', 'exact_search_row', 'app-favorite-bind-write',
+            'favorite_prepare_auto', 'favorite_select_auto', 'favorite_cleanup_auto', '화면 밖 같은 이름의 방은 확인하지 못했어요',
+            'favorite_bind_search', 'favorite_select_write', 'favorite_cleanup_write', 'exact_search_row', 'app-favorite-bind-write',
             'favorite_open_recent', 'exact_recent_row', 'markRecentRevalidate', 'recent_revalidate===true',
             'id="app-favorite-choice"', 'await chooseFavorite(', 'finishFavoriteChoice(pendingFavoriteChoice,null)',
             'd.room_access!=="read_only"',

@@ -928,7 +928,7 @@ void MainWindow::chooseFavoriteAction(bool accepted){
     auto choice=std::move(favoriteChoice_);
     clearFavoriteChoice();choice(accepted);updateControls();
 }
-bool MainWindow::acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly){
+bool MainWindow::acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly,bool cleanup){
     const auto room=receipt.value("room_id").toString(),actual=receipt.value("room_kind").toString();
     const bool readOnly=receipt.value("room_access")=="read_only"&&validRoomKind(actual);
     const bool evidence=hasWriteEvidence(receipt);
@@ -937,14 +937,15 @@ bool MainWindow::acceptReactivated(const QJsonObject &receipt,const QString &id,
     if(receipt.value("state")!="favorite_reactivated"||receipt.value("favorite_id")!=id||receipt.value("name")!=name||
        !roomReceiptId(room)||(!readOnly&&!writable)||(requireReadOnly&&!readOnly)||
        (evidence&&(readOnly||requireReadOnly))||!recentRevalidationReceipt(receipt)||
+       (cleanup?receipt.value("cleanup")!=true||!readOnly||receipt.contains("recent_revalidate"):receipt.contains("cleanup"))||
        (requireReadOnly&&receipt.value("recent_revalidate")==true&&!recentRevalidate_)||
        (actual!="unknown"&&kind!="unknown"&&actual!=kind)||receipt.contains("recent")||receipt.contains("rooms")||
        receipt.contains("favorites")||receipt.contains("list_state")||receipt.contains("confirmation_id")||
        receipt.contains("verification")||receipt.contains("label"))return false;
     favoriteFlow_=false;resetRoom();markRoomsStale(receipt.value("recent_revalidate")==true);
-    roomId_=room;roomName_=name;roomReadOnly_=readOnly;roomReactivated_=true;openedRowId_=id;
+    roomId_=room;roomName_=name;roomReadOnly_=readOnly;roomReactivated_=true;roomCleanupPending_=cleanup;openedRowId_=id;
     roomTitle_->setText(name);status(tr("기존 대화창을 확인했습니다. 이전 최근 목록은 갱신되지 않았습니다."));
-    readRoom();return true;
+    readRoomImpl(cleanup);return true;
 }
 void MainWindow::openFavorite(QListWidgetItem *item){
     if(!accountLoggedIn_||roomCleanupPending_||!item||item->listWidget()!=favorites_||!connected_||!api_->hasDeviceToken()||!api_->hasViewerToken()||
@@ -958,11 +959,25 @@ void MainWindow::openFavorite(QListWidgetItem *item){
     // room token until the server completes the entire verified sequence.
     favoriteFlow_=true;favoriteAuthGeneration_=api_->authGeneration();installationTimer_->stop();resetRoom();markRoomsStale(true);
     status(tr("즐겨찾기 검색 후보를 확인 중…"));
-    request("POST","/v1/desktop-app/rooms",{{"action","favorite_open_auto"},{"id",id}},[this,id,name,kind](const ApiResult &r){
+    request("POST","/v1/desktop-app/rooms",{{"action","favorite_prepare_auto"},{"id",id}},[this,id,name,kind](const ApiResult &r){
+        handleFavoriteOpen(r,id,name,kind,false);
+    });
+}
+void MainWindow::handleFavoriteOpen(const ApiResult &r,const QString &id,const QString &name,const QString &kind,bool selectedSplit){
         if(!favoriteFlow_||!connected_||api_->authGeneration()!=favoriteAuthGeneration_){finishFavorite(tr("서버 연결 상태가 변경되었습니다. 채팅방을 열지 않았습니다."));return;}
         if(!r.ok()){finishFavorite(tr("즐겨찾기를 찾지 못했습니다. 자동 재시도하지 않습니다."));fail(r,tr("즐겨찾기 검색"));return;}
         const auto state=r.body.value("state").toString();
-        if(state=="favorite_reactivated"){if(!acceptReactivated(r.body,id,name,kind,false))finishFavorite(tr("기존 방 식별값 미확인. 작업을 중단합니다."));return;}
+        if(state=="favorite_ready"){
+            const auto confirmation=r.body.value("confirmation_id").toString();
+            if(selectedSplit||r.body.size()!=3||r.body.value("favorite_id")!=id||!roomReceiptId(confirmation)){
+                finishFavorite(tr("검색 준비 결과를 확인하지 못했습니다."));return;
+            }
+            status(tr("검색 결과 열기 중…"));
+            request("POST","/v1/desktop-app/rooms",{{"action","favorite_select_auto"},{"id",confirmation},{"favorite_id",id}},
+                [this,id,name,kind](const ApiResult &result){handleFavoriteOpen(result,id,name,kind,true);});
+            return;
+        }
+        if(state=="favorite_reactivated"){if(!acceptReactivated(r.body,id,name,kind,selectedSplit,selectedSplit))finishFavorite(tr("기존 방 식별값 미확인. 작업을 중단합니다."));return;}
         markRoomsStale();
         if(state=="favorite_partial"){finishFavorite(favoriteFailureMessage(r.body));return;}
         const auto confirmation=r.body.value("confirmation_id").toString();
@@ -986,7 +1001,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
             return;
         }
         const auto verification=r.body.value("verification").toString();
-        if(state=="opened"||state=="favorite_opened_read_only"){
+        if(!selectedSplit&&(state=="opened"||state=="favorite_opened_read_only")){
             const auto actual=r.body.value("room_kind").toString(),room=r.body.value("room_id").toString();
             if((verification!="visible_only"&&verification!="complete")||
                r.body.value("favorite_id")!=id||r.body.value("name")!=name||!roomReceiptId(room)||
@@ -1027,7 +1042,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
         }
         // The automatic endpoint never asks this client to confirm a search
         // candidate. An unlinked existing window is a distinct explicit choice.
-        if(state!="favorite_existing_candidate"||verification!="existing_window"||
+        if(selectedSplit||state!="favorite_existing_candidate"||verification!="existing_window"||
            r.body.value("favorite_id")!=id||r.body.value("name")!=name||hasWriteEvidence(r.body)||
            r.body.contains("recent_revalidate")||!roomReceiptId(confirmation)||r.body.contains("label")||
            r.body.contains("room_id")||r.body.contains("room_access")||r.body.contains("recent")){
@@ -1048,7 +1063,6 @@ void MainWindow::openFavorite(QListWidgetItem *item){
                     if(!acceptReactivated(result.body,id,name,kind,true))finishFavorite(tr("기존 창 읽기 전용 확인 실패. 작업을 중단합니다."));
                 });
         });
-    });
 }
 
 void MainWindow::bindFavoriteSearch(){
@@ -1087,7 +1101,7 @@ void MainWindow::bindFavoriteSearch(){
             (verify=="visible_only"?tr(" 화면 밖에 같은 이름의 방이 있을 수 있습니다."):QString())+
             QStringLiteral("\n")+tr("즐겨찾기: ")+name+QStringLiteral("\n")+tr("검색 후보: ")+label,
             tr("작성 연결"),tr("취소"),[this,id,name,kind,confirmation,verify](bool accepted){
-            request("POST","/v1/desktop-app/rooms",{{"action",accepted?"favorite_confirm_write":"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
+            request("POST","/v1/desktop-app/rooms",{{"action",accepted?"favorite_select_write":"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
                 [this,id,name,kind,accepted,verify](const ApiResult &result){
                     if(!favoriteFlow_||!connected_||api_->authGeneration()!=favoriteAuthGeneration_){finishFavorite(tr("서버 연결 상태가 변경되었습니다."));return;}
                     if(!result.ok()){finishFavorite(tr("작성 연결 결과 미확인. 자동 재시도하지 않습니다."));fail(result,tr("작성 연결"));return;}
@@ -1095,25 +1109,17 @@ void MainWindow::bindFavoriteSearch(){
                         tr("작성 연결을 취소했습니다."):tr("취소 상태 미확인."));return;}
                     const auto &body=result.body;
                     const auto actual=body.value("room_kind").toString(),room=body.value("room_id").toString();
-                    const auto recent=body.value("recent").toObject();
-                    const bool common=body.value("favorite_id")==id&&body.value("name")==name&&roomReceiptId(room)&&
-                        validRoomKind(actual)&&(actual=="unknown"||kind=="unknown"||actual==kind)&&!body.contains("recent_revalidate")&&
-                        !body.contains("confirmation_id")&&!body.contains("label");
-                    if(body.value("state")=="favorite_opened_read_only"){
-                        const QHash<QString,QString> reasons{{"clear_search","app_favorite_clear_unverified"},{"refresh_tabs","app_favorite_refresh_unverified"},
-                            {"recent","app_favorite_refresh_unverified"},{"reactivate","app_favorite_room_changed"}};
-                        const auto stage=body.value("stage").toString(),reason=body.value("reason").toString();
-                        if(!common||body.value("room_access")!="read_only"||hasWriteEvidence(body)||body.contains("recent")||
-                           body.value("verification")!=verify||!reasons.contains(stage)||reasons.value(stage)!=reason){finishFavorite(tr("작성 연결 정리 상태 미확인."));return;}
-                        favoriteFlow_=false;resetRoom();markRoomsStale();roomSearchVerification_=verify;roomCleanupPending_=roomReadOnly_=true;
-                    }else{
-                        if(!common||body.value("state")!="opened"||body.contains("room_access")||body.value("write_evidence")!="exact_search_row"||
-                           body.value("bound_kind")!=actual||(kind!="unknown"&&actual!=kind)||
-                           body.value("verification")!=verify||!validFavoriteRecent(recent,id,name,actual)){
-                            finishFavorite(tr("작성 연결 검증 미완료. 전송하지 않습니다."));return;}
-                        favoriteFlow_=false;resetRoom();applyRooms(recent);
+                    if(body.value("state")!="favorite_reactivated"||body.value("favorite_id")!=id||body.value("name")!=name||
+                       !roomReceiptId(room)||!validRoomKind(actual)||(kind!="unknown"&&actual!=kind)||
+                       body.value("room_access")!="read_only"||body.value("cleanup_write")!=true||body.value("verification")!=verify||
+                       hasWriteEvidence(body)||body.contains("recent")||body.contains("recent_revalidate")||body.contains("cleanup")||
+                       body.contains("confirmation_id")||body.contains("label")||body.contains("can_cancel")){
+                        finishFavorite(tr("작성 연결 검증 미완료. 전송하지 않습니다."));return;
                     }
-                    openedRowId_=id;roomId_=room;roomName_=name;roomTitle_->setText(name);readRoom();
+                    favoriteFlow_=false;resetRoom();markRoomsStale();roomSearchVerification_=verify;
+                    roomCleanupPending_=roomReadOnly_=roomReactivated_=true;
+                    openedRowId_=id;roomId_=room;roomName_=name;roomTitle_->setText(name);
+                    readRoomImpl(true,true,actual);
                 });
         });
     });
@@ -1168,17 +1174,59 @@ void MainWindow::rebindFavorite(){
     });
 }
 QString MainWindow::roomPath()const {return QStringLiteral("/v1/desktop-app/room?room_id=")+QString::fromLatin1(QUrl::toPercentEncoding(roomId_));}
-void MainWindow::readRoom(){
+void MainWindow::readRoom(){readRoomImpl(false);}
+void MainWindow::readRoomImpl(bool cleanup,bool writeCleanup,const QString &boundKind){
     if(!connected_||busy_||favoriteFlow_||(!roomsFresh_&&!roomCleanupPending_&&!roomReactivated_)||roomId_.isEmpty())return;
     roomReadVerified_=false;
     const auto readGeneration=api_->authGeneration();
-    request("GET",roomPath(),{},[this,readGeneration](const ApiResult &r){
-        if(!r.ok()){markRoomsStale();clearMessages();if(staged_){staged_=false;draftUncertain_=true;}fail(r,tr("채팅방 읽기"));return;}
+    const auto room=roomId_,id=openedRowId_;
+    request("GET",roomPath(),{},[this,readGeneration,cleanup,writeCleanup,boundKind,room,id](const ApiResult &r){
+        const bool finalWriteRead=!cleanup&&!boundKind.isEmpty();
+        const auto invalidateFinalWrite=[this,finalWriteRead]{
+            if(finalWriteRead){roomReadOnly_=true;roomCleanupPending_=true;}
+        };
+        if(!r.ok()){markRoomsStale();invalidateFinalWrite();clearMessages();if(staged_){staged_=false;draftUncertain_=true;}fail(r,tr("채팅방 읽기"));return;}
         if(r.body.value("room_id").toString()!=roomId_||r.body.value("name").toString()!=roomName_||
-           (roomReadOnly_?r.body.value("room_access")!="read_only":r.body.contains("room_access"))){markRoomsStale();clearMessages();staged_=false;draftUncertain_=true;status(tr("채팅방이 바뀌었거나 확인되지 않습니다. 전송하지 않습니다."));return;}
-        if(api_->authGeneration()!=readGeneration){markRoomsStale();clearMessages();return;}
+           (roomReadOnly_?r.body.value("room_access")!="read_only":r.body.contains("room_access"))){markRoomsStale();invalidateFinalWrite();clearMessages();staged_=false;draftUncertain_=true;status(tr("채팅방이 바뀌었거나 확인되지 않습니다. 전송하지 않습니다."));return;}
+        if(api_->authGeneration()!=readGeneration){markRoomsStale();invalidateFinalWrite();clearMessages();return;}
         roomReadVerified_=true;roomReadAuthGeneration_=readGeneration;
         renderMessages(r.body);status(roomCleanupPending_?tr("읽기 전용 · 검색어/목록 정리 미완료. 이전 목록은 갱신되지 않았습니다."):tr("현재 화면에 보이는 메시지만 표시합니다. 읽지 못한 항목이 있을 수 있습니다."));
+        if(cleanup&&roomCleanupPending_&&roomReadOnly_&&room==roomId_&&id==openedRowId_&&roomReceiptId(id)){
+            status(tr("대화 표시 완료 · 검색어 정리 중…"));
+            request("POST","/v1/desktop-app/rooms",{{"action",writeCleanup?"favorite_cleanup_write":"favorite_cleanup_auto"},{"id",room},{"favorite_id",id}},
+                [this,room,id,readGeneration,writeCleanup,boundKind](const ApiResult &result){
+                    if(!connected_||api_->authGeneration()!=readGeneration||room!=roomId_||id!=openedRowId_||!roomReadOnly_)return;
+                    if(writeCleanup){
+                        const auto &body=result.body;
+                        const auto newRoom=body.value("room_id").toString(),actual=body.value("room_kind").toString();
+                        if(!result.ok()||body.value("state")!="favorite_reactivated"||body.value("favorite_id")!=id||body.value("name")!=roomName_||
+                           !roomReceiptId(newRoom)||newRoom==room||!validRoomKind(actual)||actual!=boundKind||body.value("bound_kind")!=actual||
+                           body.value("write_evidence")!="exact_search_row"||body.contains("room_access")||body.contains("cleanup")||body.contains("cleanup_write")||
+                           body.value("verification")!=roomSearchVerification_||body.contains("recent")||body.contains("recent_revalidate")||body.contains("confirmation_id")||
+                           body.contains("label")||body.contains("can_cancel")){
+                            markRoomsStale();roomReadVerified_=false;
+                            status(tr("작성 연결 정리 결과 미확인. 읽기 전용을 유지합니다. 자동 재시도하지 않습니다."));
+                            if(result.status==401)fail(result,tr("작성 연결 정리"));
+                            return;
+                        }
+                        // Do not enable compose until the independent read
+                        // confirms the freshly issued writable room token.
+                        for(int i=0;i<favorites_->count();++i){
+                            auto *item=favorites_->item(i);auto saved=item->data(Qt::UserRole).toJsonObject();
+                            if(saved.value("id")==id){saved["kind"]=actual;item->setData(Qt::UserRole,saved);}
+                        }
+                        roomId_=newRoom;roomReadVerified_=false;roomReadOnly_=false;roomCleanupPending_=false;roomReactivated_=true;roomSearchVerification_.clear();
+                        readRoomImpl(false,false,actual);return;
+                    }
+                    if(!result.ok()||result.body.size()!=2||result.body.value("state")!="favorite_cleaned"||result.body.value("favorite_id")!=id){
+                        markRoomsStale();roomReadVerified_=false;
+                        status(tr("검색어 정리 결과 미확인. 이전 목록은 갱신하지 않았습니다. 자동 재시도하지 않습니다."));
+                        if(result.status==401)fail(result,tr("검색어 정리"));
+                        return;
+                    }
+                    roomCleanupPending_=false;status(tr("검색어 정리 완료 · 최근 목록은 새로고침해 주세요."));
+                });
+        }
     });
 }
 void MainWindow::clearMessages(){while(auto *item=messages_->takeAt(0)){if(item->widget())delete item->widget();delete item;}}

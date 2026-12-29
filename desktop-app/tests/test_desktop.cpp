@@ -22,6 +22,7 @@ QString recentId(int i){return QStringLiteral("recent-row-synthetic-%1").arg(i);
 const QString SavedId=QStringLiteral("saved-favorite-synthetic-id");
 const QString ConfirmationId=QStringLiteral("confirmation-synthetic-abc");
 const QString FavoriteRoomId=QStringLiteral("favorite-room-synthetic-abc");
+const QString WriteFinalRoomId=QStringLiteral("favorite-write-final-synthetic");
 }
 class FakeApi final : public ApiClient {
 public:
@@ -45,8 +46,11 @@ public:
     int writeEvidenceVariant=0, bindRecentCalls=0;
     QString bindRecentId,bindFavoriteId,recentLabel;
     bool mixedStaleRows=false;
-    int writeSearchVariant=0,writeSearchCalls=0,writeConfirmCalls=0;
+    int writeSearchVariant=0,writeSearchCalls=0,writeConfirmCalls=0,writeCleanupCalls=0;
+    QStringList writeOrder;
     bool writeSearchBound=false;
+    int splitVariant=-1, splitSelectCalls=0, splitCleanupCalls=0;
+    QStringList splitOrder;
     void request(const QString &method,const QString &path,const QJsonObject &body,
                  std::function<void(ApiResult)> done) override {
         ++calls;
@@ -97,9 +101,13 @@ public:
             if(roomListFailure){result.status=503;done(result);return;}
             if(roomListUnverified){result.body={{"state","recent"},{"list_state","unverified"},{"rooms",QJsonArray{}},{"favorites",QJsonArray{}}};done(result);return;}
             result.body=listing();
-        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_open_auto"){
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_prepare_auto"){
             ++favoriteOpenCalls;
             if(body.value("id")!=SavedId||favorite.isEmpty()||ambiguousFavorite){result.status=409;}
+            else if(splitVariant>=0){
+                splitOrder.append("prepare");
+                result.body={{"state","favorite_ready"},{"favorite_id",splitVariant==1?QString("wrong-favorite-id-abc"):SavedId},{"confirmation_id",ConfirmationId}};
+            }
             else if(reuseVariant==1||reuseVariant==2||reuseVariant==3){
                 chosen=SavedId;
                 result.body={{"state","favorite_reactivated"},{"favorite_id",SavedId},{"name","Unique room"},{"room_id",FavoriteRoomId},{"room_kind",reuseVariant==3?"group":reuseVariant==2?"unknown":"one_to_one"}};
@@ -136,19 +144,39 @@ public:
                     if(cleanupVariant!=4)result.body.remove("recent");
                 }
             }
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_select_auto"){
+            ++splitSelectCalls;splitOrder.append("select");chosen=SavedId;
+            result.body={{"state","favorite_reactivated"},{"favorite_id",SavedId},{"name","Unique room"},
+                {"room_id",FavoriteRoomId},{"room_kind","unknown"},{"room_access","read_only"},{"cleanup",true}};
+            if(splitVariant==2)result.body.remove("cleanup");
+            if(splitVariant==3){result.body.remove("room_access");result.body["room_kind"]="one_to_one";}
+            if(splitVariant==6||body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId)result.status=504;
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_cleanup_auto"){
+            ++splitCleanupCalls;splitOrder.append("cleanup");
+            result.body={{"state","favorite_cleaned"},{"favorite_id",splitVariant==7?QString("wrong-favorite-id-abc"):SavedId}};
+            if(splitVariant==4||body.value("id")!=FavoriteRoomId||body.value("favorite_id")!=SavedId)result.status=504;
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_bind_search"){
-            ++writeSearchCalls;
+            ++writeSearchCalls;writeOrder.append("search");
             result.body={{"state","favorite_write_candidate"},{"favorite_id",SavedId},{"name","Unique room"},
                 {"verification","visible_only"},{"confirmation_id",ConfirmationId},{"label","Unique room, <b>preview</b>"}};
             if(body.value("id")!=SavedId||writeSearchVariant==4)result.body["label"]="Unique room";
-        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_confirm_write"){
-            ++writeConfirmCalls;chosen=SavedId;
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_select_write"){
+            ++writeConfirmCalls;chosen=SavedId;writeOrder.append("select");
+            result.body={{"state","favorite_reactivated"},{"favorite_id",SavedId},{"name","Unique room"},{"room_id",FavoriteRoomId},
+                {"room_kind","one_to_one"},{"room_access","read_only"},{"cleanup_write",true},{"verification","visible_only"}};
+            if(writeSearchVariant==9)result.body.remove("cleanup_write");
+            if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId)result.status=409;
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_cleanup_write"){
+            ++writeCleanupCalls;writeOrder.append("cleanup");chosen=SavedId;
             staleFavorite=false;writeSearchBound=true;
-            result.body={{"state","opened"},{"favorite_id",SavedId},{"name","Unique room"},{"room_id",FavoriteRoomId},
-                {"room_kind","one_to_one"},{"bound_kind","one_to_one"},{"write_evidence","exact_search_row"},{"verification","visible_only"},{"recent",listing(true)}};
+            result.body={{"state","favorite_reactivated"},{"favorite_id",SavedId},{"name","Unique room"},{"room_id",WriteFinalRoomId},
+                {"room_kind","one_to_one"},{"bound_kind","one_to_one"},{"write_evidence","exact_search_row"},{"verification","visible_only"}};
+            if(writeSearchVariant==10)result.body["verification"]="complete";
             if(writeSearchVariant==2)result.body["bound_kind"]="unknown";
             if(writeSearchVariant==3)result.body["write_evidence"]="exact_recent_row";
-            if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId)result.status=409;
+            if(writeSearchVariant==6)result.status=504;
+            if(writeSearchVariant==7)result.body["room_id"]=FavoriteRoomId;
+            if(body.value("id")!=FavoriteRoomId||body.value("favorite_id")!=SavedId)result.status=409;
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_confirm_existing"){
             ++existingConfirmCalls;chosen=SavedId;
             if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId)result.status=409;
@@ -190,7 +218,12 @@ public:
             else{favorite.clear();result.body={{"state","unfavorite"}};}
         }else if(path.startsWith("/v1/desktop-app/room?")){
             ++readCalls;
-            result.body={{"room_id",wrongRoom?"incorrect":chosen==SavedId?FavoriteRoomId:"room-"+chosen},{"name","Unique room"},
+            if(splitVariant>=0){splitOrder.append("read");if(splitVariant==5){result.status=504;done(result);return;}}
+            if(writeConfirmCalls){
+                writeOrder.append(writeSearchBound?"final-read":"interim-read");
+                if(writeSearchBound&&writeSearchVariant==8){result.status=504;done(result);return;}
+            }
+            result.body={{"room_id",wrongRoom?"incorrect":chosen==SavedId?(writeSearchBound?WriteFinalRoomId:FavoriteRoomId):"room-"+chosen},{"name","Unique room"},
                          {"messages",QJsonArray{
                           QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
                           QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
@@ -542,10 +575,42 @@ private slots:
         QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
         if(variant==1||variant==3)QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
     }
+    void splitFavoriteProtocol_data(){
+        QTest::addColumn<int>("variant");
+        QTest::newRow("prepare-select-read-cleanup")<<0;QTest::newRow("wrong-ready-id")<<1;QTest::newRow("missing-cleanup")<<2;
+        QTest::newRow("unexpected-write")<<3;QTest::newRow("cleanup-timeout")<<4;QTest::newRow("read-timeout")<<5;
+        QTest::newRow("select-timeout")<<6;QTest::newRow("cleanup-wrong-id")<<7;
+    }
+    void splitFavoriteProtocol(){
+        QFETCH(int,variant);FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.splitVariant=variant;
+        MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/split-%1").arg(variant));
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");auto *recent=window.findChild<QListWidget*>("recentRooms");
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        const bool read=variant==0||variant==4||variant==5||variant==7;
+        const bool cleanup=variant==0||variant==4||variant==7;
+        QCOMPARE(api.favoriteOpenCalls,1);QCOMPARE(api.splitSelectCalls,variant==1?0:1);QCOMPARE(api.readCalls,read?1:0);
+        QCOMPARE(api.splitCleanupCalls,cleanup?1:0);QCOMPARE(api.favoriteConfirmCalls,0);
+        QStringList expected{"prepare"};if(variant!=1)expected.append("select");if(read)expected.append("read");if(cleanup)expected.append("cleanup");
+        QCOMPARE(api.splitOrder,expected);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());QVERIFY(!recent->isEnabled());
+        QVERIFY(!window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled());
+        QCOMPARE(btn("bindFavoriteSearch")->isVisible(),variant==0);
+        if(variant==4||variant==7){
+            QVERIFY(!favorites->isEnabled());
+            QCOMPARE(window.findChild<QLabel*>("roomTitle")->text(),QString("Unique room"));
+            QCOMPARE(window.findChildren<QLabel*>("bubbleBody").size(),2);
+            btn("refreshMessages")->click();QCOMPARE(api.splitCleanupCalls,1); // never retry uncertain cleanup
+        }
+        QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
+    }
     void optionalWriteSearch_data(){
         QTest::addColumn<int>("variant");
         QTest::newRow("confirm")<<0;QTest::newRow("cancel")<<1;QTest::newRow("bad-bound-kind")<<2;
         QTest::newRow("bad-evidence")<<3;QTest::newRow("bare-label-blocked")<<4;QTest::newRow("auth-change")<<5;
+        QTest::newRow("cleanup-timeout")<<6;QTest::newRow("same-token")<<7;QTest::newRow("final-read-timeout")<<8;QTest::newRow("interim-missing-cleanup")<<9;QTest::newRow("verification-mismatch")<<10;
     }
     void optionalWriteSearch(){
         QFETCH(int,variant);FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.writeSearchVariant=variant;
@@ -564,8 +629,12 @@ private slots:
             if(variant==5)api.setViewerToken("changed");
             btn(variant==1?"favoriteChoiceCancel":"favoriteChoiceConfirm")->click();
         }
-        QCOMPARE(api.writeConfirmCalls,variant==0||variant==2||variant==3?1:0);
-        QCOMPARE(api.favoriteCancelCalls,variant==1?1:0);QCOMPARE(api.readCalls,variant==0?2:1);
+        const bool selected=variant==0||variant==2||variant==3||variant>=6;
+        const bool cleaned=selected&&variant!=9;
+        QCOMPARE(api.writeConfirmCalls,selected?1:0);QCOMPARE(api.writeCleanupCalls,cleaned?1:0);
+        QCOMPARE(api.favoriteCancelCalls,variant==1?1:0);QCOMPARE(api.readCalls,variant==0||variant==8?3:cleaned?2:1);
+        QStringList order{"search"};if(selected)order.append("select");if(cleaned){order.append("interim-read");order.append("cleanup");}
+        if(variant==0||variant==8)order.append("final-read");QCOMPARE(api.writeOrder,order);
         QCOMPARE(window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled(),variant==0);
         QVERIFY(!btn("bindFavoriteSearch")->isVisible());QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
     }

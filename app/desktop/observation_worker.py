@@ -84,8 +84,13 @@ def observe(args, env, timeout):
                 _close(child)
             if len(_workers) >= 4:
                 _close(_workers.popitem(last=False)[1])
-            child = subprocess.Popen((*_PROGRAM, 'serve_observations'), env=env, bufsize=0,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                child = subprocess.Popen((*_PROGRAM, 'serve_observations'), env=env, bufsize=0,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                _retry_after = time.monotonic() + 60
+                print('KAKAO_UIA_WORKER unavailable', type(exc).__name__, flush=True)
+                return None  # pure read only, bounded legacy fallback
             print('KAKAO_UIA_WORKER started', flush=True)
         try:
             status, output = _exchange(child, packet, started + timeout)

@@ -45,6 +45,9 @@ class FavoriteAutoWriteTests(TestCase):
         self.begin.return_value=self.receipt
         self.verify=self.enterContext(patch("app.uia.favorite_search.verify_search",
                                            return_value=({},self.row)))
+        # The independent Wine context boundary is synthetic here. The
+        # separate favorite_search tests exercise actual _bind refusal.
+        self.bind=self.enterContext(patch("app.uia.favorite_search._bind"))
         data=frame()
         snap=("main","native","geometry",project(data))
         self.service._snapshot=Mock(return_value=(data,snap))
@@ -79,6 +82,129 @@ class FavoriteAutoWriteTests(TestCase):
         self.assertEqual(self.service.guard_room(owner,result["room_id"],self.auth,allow_read_only=True),self.rooms["Alpha"].focus)
         with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
             self.service.guard_room(owner,result["room_id"],self.auth)
+
+    def split_open(self):
+        ready=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual(ready["state"],"favorite_ready")
+        # Server-owned transport nonce is not the same thing as an
+        # explicit user confirmation, even if the visible row was complete.
+        refused=self.action("Alpha","favorite_confirm_visible",ready["confirmation_id"])
+        self.assertEqual(refused["state"],"favorite_blocked")
+        self.assertEqual(self.dispatched,0)
+        selected=self.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+        self.assert_readonly(selected)
+        self.assertTrue(selected["cleanup"])
+        self.assertFalse(self.service.favorite_search_active())
+        self.assertTrue(self.service.favorite_search_active(include_owned=True))
+        self.assertEqual(self.dispatched,1)
+        return selected
+
+    def test_split_auto_mode_nonce_cleanup_and_replay(self):
+        self.fixture()
+        selected=self.split_open()
+        self.clear.assert_not_called()
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_cleanup_write",selected["room_id"])
+        self.clear.assert_not_called()
+        result=self.action("Alpha","favorite_cleanup_auto",selected["room_id"])
+        self.assertEqual(result["state"],"favorite_cleaned")
+        self.assertFalse(self.service.favorite_search_active(include_owned=True))
+        self.clear.assert_called_once()
+        self.assert_readonly(selected)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_cleanup_auto",selected["room_id"])
+        self.assertEqual(self.dispatched,1)
+        self.no_message()
+
+    def test_split_auto_wrong_candidate_mode_and_uncertain_dispatch_no_owned_query(self):
+        self.fixture()
+        initial=self.action("Alpha","favorite_open")
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_select_auto",initial["confirmation_id"])
+        self.action("Alpha","favorite_cancel",initial["confirmation_id"])
+        ready=self.action("Alpha","favorite_prepare_auto")
+        self.current.hybrid.select_open.side_effect=SearchBlocked("favorite_search_open_first_click_unconfirmed")
+        result=self.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+        self.assertEqual(result["state"],"favorite_partial")
+        self.assertIsNone(self.session.owned_query)
+        self.assertNotIn("can_cancel",result)
+        self.no_message()
+
+    def test_explicit_refresh_abandons_same_session_existing_candidate_only(self):
+        self.fixture(existing_room=True)
+        candidate=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual(candidate["state"],"favorite_existing_candidate")
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_search_pending"):
+            self.service.list("other",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        result=self.service.list("owner",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.assertEqual(result["list_state"],"read")
+        self.clear.assert_not_called()
+        self.assertIsNone(self.session.favorite_search)
+        self.no_message()
+
+    def test_explicit_refresh_abandons_pending_owned_search_and_never_opens_row(self):
+        self.fixture()
+        ready=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual(ready["state"],"favorite_ready")
+        result=self.service.list("owner",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.assertEqual(result["list_state"],"read")
+        self.clear.assert_called_once_with(self.active,self.current.hybrid,self.receipt)
+        self.assertIsNone(self.session.favorite_search)
+        self.assertIsNone(self.session.owned_query)
+        self.assertEqual(self.dispatched,0)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+        self.no_message()
+
+    def test_split_write_select_is_readonly_and_cleanup_produces_new_write_token(self):
+        self.fixture()
+        first=self.split_open()
+        self.action("Alpha","favorite_cleanup_auto",first["room_id"])
+        candidate=self.begin_link()
+        self.assertEqual(candidate["state"],"favorite_write_candidate")
+        selected=self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
+        self.assertEqual((selected["state"],selected["cleanup_write"],selected["verification"]),
+                         ("favorite_reactivated",True,"visible_only"))
+        self.assert_readonly(selected)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_cleanup_auto",selected["room_id"])
+        written=self.action("Alpha","favorite_cleanup_write",selected["room_id"])
+        self.assertEqual((written["state"],written["write_evidence"],written["bound_kind"],written["verification"]),
+                         ("favorite_reactivated","exact_search_row","unknown","visible_only"))
+        self.assertNotEqual(written["room_id"],selected["room_id"])
+        self.assertNotIn("room_access",written)
+        self.assertEqual(self.service.guard_room("owner",written["room_id"],self.auth),self.original.focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_cleanup_write",selected["room_id"])
+        self.assertEqual(self.dispatched,2)
+        self.no_message()
+
+    def test_split_write_cleanup_unconfirmed_no_write_pin(self):
+        self.fixture()
+        first=self.split_open()
+        self.action("Alpha","favorite_cleanup_auto",first["room_id"])
+        candidate=self.begin_link()
+        selected=self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
+        self.assert_readonly(selected)
+        self.clear.side_effect=SearchBlocked("favorite_search_clear_unconfirmed")
+        with self.assertRaisesRegex(SearchBlocked,"favorite_search_clear_unconfirmed"):
+            self.action("Alpha","favorite_cleanup_write",selected["room_id"])
+        self.assertIsNone(self.session.owned_query)
+        self.assertFalse(self.session.favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.assertEqual(self.service.room_access("owner",selected["room_id"]),"read_only")
+        self.no_message()
+
+    def test_split_write_cleanup_conflicting_header_no_write_pin(self):
+        self.fixture()
+        first=self.split_open()
+        self.action("Alpha","favorite_cleanup_auto",first["room_id"])
+        candidate=self.begin_link()
+        selected=self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
+            self.action("Alpha","favorite_cleanup_write",selected["room_id"])
+        self.assertFalse(self.session.favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.no_message()
 
     def test_visible_single_auto_open_one_request_read_only_hidden_duplicates_not_excluded(self):
         self.fixture()

@@ -52,6 +52,8 @@ private:
     void clearRoomLists();
     void chooseRoom(QListWidgetItem *item);
     void openFavorite(QListWidgetItem *item);
+    void handleFavoriteOpen(const ApiResult &r,const QString &id,const QString &name,const QString &kind,bool selectedSplit);
+    void readRoomImpl(bool cleanup,bool writeCleanup=false,const QString &boundKind={});
     void openRecentRow(const QJsonObject &row,const QJsonObject &saved={});
     QJsonObject matchingFavorite(const QJsonObject &row) const;
     bool canRevalidateRecentRow(const QJsonObject &row) const;
@@ -60,7 +62,7 @@ private:
     void showFavoriteChoice(const QString &message,const QString &yes,const QString &no,std::function<void(bool)> choice);
     void clearFavoriteChoice();
     void chooseFavoriteAction(bool accepted);
-    bool acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly);
+    bool acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly,bool cleanup=false);
     void toggleFavorite();
     void bindFavoriteSearch();
     void rebindFavorite();

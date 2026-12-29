@@ -514,6 +514,72 @@ class NativeAppHttpTests(TestCase):
 
 
 
+    def test_registered_room_requests_are_fifo_and_never_overlap(self):
+        import asyncio,threading
+        import httpx
+        headers=[self.native(),self.native(),self.native()]
+        events=[]
+        entered=threading.Event()
+        release=threading.Event()
+        def stage(owner,action,ticket,auth,**kwargs):
+            events.append(("start",ticket[0]))
+            if ticket[0]=="A":
+                entered.set()
+                self.assertTrue(release.wait(3))
+            auth()
+            events.append(("end",ticket[0]))
+            return {"state":"opened"}
+        self.rooms.action.side_effect=stage
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="https://api.bluewaikiki.top") as web:
+                def request(i):
+                    return web.post(P+"/rooms",headers=headers[i],json={"action":"open","id":chr(65+i)*32})
+                first=asyncio.create_task(request(0))
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                second=asyncio.create_task(request(1))
+                await asyncio.sleep(.08)
+                third=asyncio.create_task(request(2))
+                await asyncio.sleep(.08)
+                self.assertEqual(events,[("start","A")])
+                release.set()
+                results=await asyncio.gather(first,second,third)
+                self.assertEqual([r.status_code for r in results],[200,200,200])
+                self.assertEqual(events,[("start","A"),("end","A"),("start","B"),("end","B"),("start","C"),("end","C")])
+        with patch.object(main,"_room_queue",asyncio.Lock()),              patch.object(main,"_explicit_room_navigation_guard",side_effect=lambda auth:auth()):
+            try: asyncio.run(check())
+            finally: release.set()
+
+    def test_queue_wait_expiry_never_dispatches_second_request(self):
+        import asyncio,threading
+        import httpx
+        headers=[self.native(),self.native()]
+        events=[];entered=threading.Event();release=threading.Event()
+        def stage(owner,action,ticket,auth,**kwargs):
+            events.append(ticket[0])
+            if ticket[0]=="A":
+                entered.set()
+                self.assertTrue(release.wait(3))
+            auth()
+            return {"state":"opened"}
+        self.rooms.action.side_effect=stage
+        async def check():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="https://api.bluewaikiki.top") as web:
+                def request(i):
+                    return web.post(P+"/rooms",headers=headers[i],json={"action":"open","id":chr(65+i)*32})
+                first=asyncio.create_task(request(0))
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                second=await request(1)
+                self.assertEqual(second.status_code,504)
+                self.assertEqual(second.json()["detail"]["code"],"room_queue_timeout")
+                self.assertEqual(events,["A"])
+                release.set()
+                self.assertEqual((await first).status_code,504)
+                self.assertEqual((await request(1)).status_code,200)
+                self.assertEqual(events,["A","B"])
+        with patch.object(main,"_room_queue",asyncio.Lock()),patch.object(main,"FAVORITE_DEADLINE",.4),              patch.object(main,"_explicit_room_navigation_guard",side_effect=lambda auth:auth()):
+            try: asyncio.run(check())
+            finally: release.set()
+
     def test_favorite_search_actions_binding_and_repeated_navigation_guards(self):
         headers=self.native()
         f="F"*32
@@ -541,7 +607,7 @@ class NativeAppHttpTests(TestCase):
                 refresh_guard()
                 return {"state":"favorite_candidate","favorite_id":f,"confirmation_id":nonce}
             self.rooms.action.side_effect=stage
-            for body in (begin,{**begin,"action":"favorite_open_auto"},{**begin,"action":"favorite_bind_search"},confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},{**confirm,"action":"favorite_open_recent"},{**confirm,"action":"favorite_confirm_write"},cancel):
+            for body in (begin,{**begin,"action":"favorite_open_auto"},{**begin,"action":"favorite_prepare_auto"},{**begin,"action":"favorite_bind_search"},confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},{**confirm,"action":"favorite_open_recent"},{**confirm,"action":"favorite_confirm_write"},{**confirm,"action":"favorite_select_auto"},{**confirm,"action":"favorite_cleanup_auto"},{**confirm,"action":"favorite_select_write"},{**confirm,"action":"favorite_cleanup_write"},cancel):
                 self.assertEqual(self.client.post(path,headers=headers,json=body).status_code,200)
                 args,kwargs=self.rooms.action.call_args
                 self.assertEqual(args[1:3],(body["action"],body["id"]))

@@ -87,6 +87,11 @@ _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_open_cursor_clip_unverified",
     "favorite_search_open_cursor_move_unconfirmed",
     "favorite_search_open_cursor_position_unverified",
+    "favorite_search_open_cursor_root_changed",
+    "favorite_search_open_cursor_host_changed",
+    "favorite_search_open_cursor_hit_changed",
+    "favorite_search_open_cursor_input_busy",
+    "favorite_search_open_cursor_read_unverified",
     "favorite_search_open_first_click_unconfirmed",
     "favorite_search_open_double_window_unverified",
     "favorite_search_open_double_window_elapsed",
@@ -280,6 +285,26 @@ class FavoriteWriteCandidate:
     target: Target
 
 
+@dataclass(frozen=True)
+class PreparedFavoriteAuto:
+    # A transport continuation is not an explicit legacy confirmation.
+    search: object
+
+
+@dataclass(frozen=True)
+class OwnedFavoriteQuery:
+    search: object
+    favorite_id: str
+    record: dict
+    expiry: float
+    room_id: str | None = None
+    target: Target | None = None
+    # Only an explicitly selected fresh composite raw row may carry a
+    # deferred write proof, never an automatic title-only candidate.
+    write_kind: str | None = None
+    verification: str | None = None
+
+
 @dataclass
 class Session:
     expiry: float
@@ -297,7 +322,7 @@ class Session:
     draft_pending: bool = False
     pending_request: str | None = None
     server_flow_request: str | None = None
-    owned_query: tuple | None = None
+    owned_query: OwnedFavoriteQuery | None = None
     favorite_search: tuple | None = None
     favorite_windows: dict = field(default_factory=dict)
     active_window_receipt: tuple | None = None
@@ -326,13 +351,49 @@ class AppRooms:
             self.sessions[key]=Session(now+3600)
         return self.sessions[key]
 
-    def favorite_search_active(self):
-        """Read-only busy/owned candidate receipt, including native phases."""
+    def favorite_search_active(self,*,include_owned=False):
+        """A manual lease includes split cleanup; interim GET may still read."""
         if self._favorite_running:
             return True
         now=self.clock()
-        return any(s.expiry>=now and s.favorite_search is not None and now<=s.favorite_search[-1]
+        return any(s.expiry>=now and (s.favorite_search is not None and now<=s.favorite_search[-1] or
+                   include_owned and s.owned_query is not None and now<=s.owned_query.expiry)
                    for s in tuple(self.sessions.values()))
+
+    def _expire_favorite_searches(self):
+        # Under the desktop transaction only. Expiring an opaque receipt
+        # never clicks, types, clears a query or grants a room capability.
+        now=self.clock()
+        for other in self.sessions.values():
+            if other.favorite_search is not None and now>other.favorite_search[-1]:
+                other.favorite_search=None
+            if other.owned_query is not None and now>other.owned_query.expiry:
+                other.owned_query=None
+
+    def _abandon_favorite_for_refresh(self,session,records):
+        # Explicit same-session refresh is a choice to leave a pending
+        # candidate. Existing-window candidates need NO desktop action.
+        # An undispatched search may be cleared only by the existing
+        # exact native owned-query verifier, never by its text alone.
+        if any(other is not session and other.favorite_search is not None
+               for other in self.sessions.values()):
+            reject("app_favorite_search_pending")
+        previous=session.favorite_search
+        if previous is None:
+            return
+        _,fid,record,receipt,expiry=previous
+        if records.get(fid)!=record or self.clock()>expiry:
+            reject("app_favorite_search_pending")
+        if isinstance(receipt,ExistingFavorite):
+            session.favorite_search=None
+            return
+        if isinstance(receipt,(PreparedFavoriteAuto,FavoriteWriteCandidate)):
+            receipt=receipt.search
+        from app.uia.favorite_search import SearchReceipt
+        if not isinstance(receipt,SearchReceipt):
+            reject("app_favorite_search_pending")
+        session.favorite_search=None
+        session.owned_query=OwnedFavoriteQuery(receipt,fid,record.copy(),expiry)
 
     @contextmanager
     def _favorite_operation(self):
@@ -431,8 +492,10 @@ class AppRooms:
         elif state in {"blocked","not_dispatched","already_present"} and session.pending_request==request_id:
             session.pending_request=None
 
-    def _guard_recent_refresh(self,session,authorize):
-        if self.favorite_search_active():
+    def _guard_recent_refresh(self,session,authorize,*,allow_owned_candidate=False):
+        if self.favorite_search_active() and not (allow_owned_candidate and
+                not self._favorite_running and session.favorite_search is not None and
+                not any(other is not session and other.favorite_search is not None for other in self.sessions.values())):
             reject("app_favorite_search_pending")
         if session.pending_request is not None or any(
                 other is not session and other.pending_request is not None for other in self.sessions.values()):
@@ -536,7 +599,9 @@ class AppRooms:
             session.ready=False
             session.revalidate_recent=False
             records=self.registry.list_favorites(principal)
-            if self.favorite_search_active():
+            self._expire_favorite_searches()
+            if self.favorite_search_active() and (not refresh or session.favorite_search is None or
+                    any(other is not session and other.favorite_search is not None for other in self.sessions.values())):
                 reject("app_favorite_search_pending")
             # Any observation invalidates the old list action proof on failure.
             # A read-only GET is not a request to leave the selected chat.
@@ -544,7 +609,8 @@ class AppRooms:
                 try:
                     if refresh_guard is not None:
                         refresh_guard()
-                    self._guard_recent_refresh(session,authorize)
+                    self._guard_recent_refresh(session,authorize,allow_owned_candidate=True)
+                    self._abandon_favorite_for_refresh(session,{r["id"]:r for r in records})
                 except Exception:
                     # Invalidate only list capabilities, including an
                     # authorization/backend failure; preserve room and draft.
@@ -565,10 +631,15 @@ class AppRooms:
                 active=self._refresh_main(authorize) if refresh else self._main(authorize,activate=False)
                 if refresh and session.owned_query:
                     from app.uia.favorite_search import clear_search
-                    receipt,until=session.owned_query
-                    session.owned_query=None
-                    if self.clock()<=until:
-                        clear_search(active,self.current.hybrid,receipt)
+                    owned=session.owned_query
+                    if (self.clock()<=owned.expiry and
+                            {r["id"]:r for r in records}.get(owned.favorite_id)==owned.record):
+                        # Consume before the possible native clear; never
+                        # replay an uncertain mutation automatically.
+                        session.owned_query=None
+                        clear_search(active,self.current.hybrid,owned.search)
+                    else:
+                        session.owned_query=None
                 stage="first"
                 try:
                     _,snapshot=self._snapshot(active)
@@ -686,7 +757,7 @@ class AppRooms:
         return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
 
     def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
-        if action in {"favorite_open","favorite_open_auto","favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto","favorite_bind_search","favorite_confirm_write",
+        if action in {"favorite_open","favorite_open_auto","favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto","favorite_bind_search","favorite_confirm_write","favorite_select_write","favorite_cleanup_write",
                       "favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
             try:
                 result=self._favorite_action(owner,action,ticket,authorize,principal=principal,
@@ -984,6 +1055,13 @@ class AppRooms:
             other.active=None
             other.active_window_receipt=None
             other.previews.clear()
+            if other.owned_query is not None and other.owned_query.room_id is not None:
+                # Unrelated navigation invalidates the pending room/write
+                # continuation. Only the exact prior query can remain for
+                # explicit refresh during its original bounded lifetime;
+                # no new room can inherit the cleanup/write authority.
+                q=other.owned_query
+                other.owned_query=OwnedFavoriteQuery(q.search,q.favorite_id,q.record,q.expiry)
 
     def _favorite_topmost(self,target,source,authorize):
         """Independently reject any viewable overlapping window above room.
@@ -1248,19 +1326,24 @@ class AppRooms:
         with desktop_transaction(timeout=5), self._favorite_operation():
             authorize()
             session=self._session(owner)
+            self._expire_favorite_searches()
             self._favorite_guard(session,authorize,refresh_guard)
             records={r["id"]:r.copy() for r in self.registry.list_favorites(principal)}
             automatic=action in {"favorite_open_auto","favorite_prepare_auto","favorite_select_auto"}
-            if action=="favorite_cleanup_auto":
+            if action in {"favorite_cleanup_auto","favorite_cleanup_write"}:
+                write_cleanup=action=="favorite_cleanup_write"
                 pair=session.active_window_receipt
+                owned=session.owned_query
                 if (not pair or pair[0]!=ticket or session.active!=(ticket,pair[1].focus,"read_only")
-                        or not session.owned_query or favorite_id not in records
+                        or not owned or owned.favorite_id!=favorite_id or owned.record!=records.get(favorite_id)
+                        or owned.room_id!=ticket or owned.target!=pair[1]
+                        or write_cleanup!=(owned.write_kind is not None)
                         or not self._matching_favorite_pin(session.favorite_windows.get(favorite_id),records[favorite_id],pair[1])
                         or any(s.favorite_search for s in self.sessions.values())):
                     reject("app_room_ticket_expired")
-                receipt,until=session.owned_query
+                receipt=owned.search
                 target=pair[1]
-                if self.clock()>until or _measure("room",target.focus.title,self.current.hybrid.desktop)!=target:
+                if self.clock()>owned.expiry or _measure("room",target.focus.title,self.current.hybrid.desktop)!=target:
                     reject("app_favorite_room_changed")
                 self._empty_foreground(authorize)
                 main=self._refresh_main(authorize)
@@ -1270,7 +1353,54 @@ class AppRooms:
                 self._favorite_guard(session,authorize,refresh_guard)
                 self._favorite_reactivate(target,authorize,source_target=source)
                 self._favorite_topmost(target,source,authorize)
-                return {"state":"favorite_cleaned","favorite_id":favorite_id}
+                if not write_cleanup:
+                    return {"state":"favorite_cleaned","favorite_id":favorite_id}
+                # Cleanup is a single-use continuation, not a new search,
+                # open or implicit write. Before granting a fresh token,
+                # repeat the current exact room and record proof. A changed
+                # header, target incarnation, draft or favorite is a veto.
+                self._favorite_guard(session,authorize,refresh_guard)
+                current=_measure("room",target.focus.title,self.current.hybrid.desktop)
+                record=records[favorite_id]
+                pin=session.favorite_windows.get(favorite_id)
+                if (not current.native.foreground or current.identity()!=target.identity() or
+                        current.focus!=target.focus or not _installed_main_mapping(current) or
+                        not self._matching_favorite_pin(pin,record,current) or not pin.read_only or
+                        {r["id"]:r for r in self.registry.list_favorites(principal)}.get(favorite_id)!=record):
+                    reject("app_favorite_room_changed")
+                # Type was independently read during the immediately
+                # preceding explicit search-row selection. Re-read it now
+                # without any additional row selection or key input.
+                result=self.current._finish_open(current.focus,authorize)
+                actual_kind,actual_source=result.get("room_kind"),result.get("room_kind_source")
+                kind=owned.write_kind
+                if (result.get("state")!="opened" or not (
+                        (actual_kind,actual_source) in _VERIFIED_KINDS and actual_kind==kind or
+                        actual_kind==kind=="unknown" and actual_source=="metadata_missing")):
+                    reject("app_favorite_rebind_unverified")
+                self.current.hybrid._guard_room(current.focus,authorize)
+                final=_measure("room",target.focus.title,self.current.hybrid.desktop)
+                if (final.identity()!=current.identity() or final.focus!=current.focus or not final.native.foreground or
+                        not _installed_main_mapping(final)):
+                    reject("app_favorite_room_changed")
+                self._favorite_topmost(final,source,authorize)
+                self._favorite_guard(session,authorize,refresh_guard)
+                if {r["id"]:r for r in self.registry.list_favorites(principal)}.get(favorite_id)!=record:
+                    reject("app_favorite_rebind_unverified")
+                if record["kind"]=="unknown" and kind!="unknown":
+                    self.registry.update_favorite_kind(principal,favorite_id,kind)
+                actual_record={r["id"]:r for r in self.registry.list_favorites(principal)}.get(favorite_id)
+                if (actual_record!={**record,"kind":kind} or
+                        not self._remember_favorite_window(session,actual_record,final,kind,False,search_row=True)):
+                    reject("app_favorite_rebind_unverified")
+                new_room_id=secrets.token_urlsafe(24)
+                session.previews.clear()
+                session.active=(new_room_id,final.focus)
+                session.active_window_receipt=(new_room_id,final)
+                print("KAKAO_APP_FAVORITE write_evidence exact_search_row",flush=True)
+                return {"state":"favorite_reactivated","favorite_id":favorite_id,"room_id":new_room_id,
+                        "name":final.focus.title,"room_kind":kind,"bound_kind":kind,
+                        "write_evidence":"exact_search_row","verification":owned.verification}
             selection=[]  # single-call only, never persist UIA frames in a session
             start_write=action=="favorite_bind_search"
             write_candidate=None
@@ -1282,9 +1412,6 @@ class AppRooms:
                 print("KAKAO_APP_FAVORITE_LATENCY",stage,int((now-stage_started)*1000),flush=True)
                 stage_started=now
             if action in {"favorite_open","favorite_open_auto","favorite_prepare_auto","favorite_bind_search"}:
-                for other in self.sessions.values():
-                    if other.favorite_search is not None and self.clock()>other.favorite_search[-1]:
-                        other.favorite_search=None
                 if any(other.favorite_search is not None for other in self.sessions.values()):
                     # This is an unresolved previous search/confirmation,
                     # not a stored-vs-actual room kind mismatch. Preserve
@@ -1377,8 +1504,6 @@ class AppRooms:
                     session.favorite_search=(nonce,ticket,record.copy(),exc.receipt,self.clock()+120)
                     return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified",
                             "favorite_id":ticket,"confirmation_id":nonce,"can_cancel":True}
-                if action=="favorite_prepare_auto":
-                    session.owned_query=(receipt,self.clock()+120)
                 timing("search_candidate")
                 visibility=getattr(receipt,"visibility","complete")
                 if automatic or start_write:
@@ -1406,7 +1531,11 @@ class AppRooms:
                     # No nonce, no second client call, no write/rebind.
                     if action=="favorite_prepare_auto":
                         nonce=secrets.token_urlsafe(24)
-                        session.favorite_search=(nonce,ticket,record.copy(),receipt,self.clock()+30)
+                        # This nonce grants only the auto-select (read-only)
+                        # continuation or explicit cancel, never legacy
+                        # confirm/write. The candidate itself is server-owned.
+                        session.owned_query=OwnedFavoriteQuery(receipt,ticket,record.copy(),self.clock()+120)
+                        session.favorite_search=(nonce,ticket,record.copy(),PreparedFavoriteAuto(receipt),self.clock()+30)
                         return {"state":"favorite_ready","favorite_id":ticket,"confirmation_id":nonce}
                     fid=ticket
                 else:
@@ -1423,8 +1552,16 @@ class AppRooms:
                 if self.clock()>expiry or records.get(fid)!=record:
                     session.favorite_search=None
                     reject("app_room_ticket_expired")
-                if action=="favorite_select_auto" and (not session.owned_query or
-                        session.owned_query[0] is not receipt or not self._automatic_search_receipt(receipt,record)):
+                if isinstance(receipt,PreparedFavoriteAuto):
+                    if action not in {"favorite_select_auto","favorite_cancel"}:
+                        return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
+                                "favorite_id":fid,"confirmation_id":ticket,"can_cancel":True}
+                    owned=session.owned_query
+                    receipt=receipt.search
+                    if (not owned or owned.search is not receipt or owned.favorite_id!=fid or owned.record!=record or
+                            self.clock()>owned.expiry or not self._automatic_search_receipt(receipt,record)):
+                        reject("app_room_ticket_expired")
+                elif action=="favorite_select_auto":
                     reject("app_room_ticket_expired")
                 if isinstance(receipt,ExistingFavorite):
                     if action not in {"favorite_confirm_existing","favorite_cancel"}:
@@ -1435,16 +1572,16 @@ class AppRooms:
                         return {"state":"favorite_cancelled","favorite_id":fid}
                     return self._reuse_favorite(session,record,receipt.target,receipt.source,authorize,refresh_guard,principal)
                 if isinstance(receipt,FavoriteWriteCandidate):
-                    if action not in {"favorite_confirm_write","favorite_cancel"}:
+                    if action not in {"favorite_confirm_write","favorite_select_write","favorite_cancel"}:
                         return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
                                 "favorite_id":fid,"confirmation_id":ticket,"can_cancel":True}
                     write_candidate=(receipt.pin,receipt.target)
                     receipt=receipt.search
-                    write_bind=action=="favorite_confirm_write"
+                    write_bind=action in {"favorite_confirm_write","favorite_select_write"}
                     if write_bind and not self._automatic_search_receipt(receipt,record,write=True):
                         return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
                                 "favorite_id":fid,"confirmation_id":ticket,"can_cancel":True}
-                elif action in {"favorite_confirm_existing","favorite_confirm_write"}:
+                elif action in {"favorite_confirm_existing","favorite_confirm_write","favorite_select_write"}:
                     return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
                             "favorite_id":fid}
                 visibility=getattr(receipt,"visibility","complete")
@@ -1456,6 +1593,12 @@ class AppRooms:
                             "confirmation_id":ticket,"can_cancel":True}
             # Consume before any possible native mutation; no second dispatch.
             session.favorite_search=None
+            if action=="favorite_select_auto":
+                # A later native dispatch may be uncertain. No stale
+                # query-clear authority survives until open success is
+                # independently proven; pre-press failures create their
+                # existing explicit cancel-only receipt instead.
+                session.owned_query=None
             stage="search_recheck"
             opened=False
             target=None
@@ -1466,8 +1609,8 @@ class AppRooms:
                     active=self._main(authorize,activate=False)
                 active.resizes=2
                 if action=="favorite_cancel":
-                    clear_search(active,self.current.hybrid,receipt)
                     session.owned_query=None
+                    clear_search(active,self.current.hybrid,receipt)
                     return {"state":"favorite_cancelled","favorite_id":fid}
                 def link_guard():
                     if write_bind:
@@ -1491,7 +1634,7 @@ class AppRooms:
                     if {r["id"]:r for r in self.registry.list_favorites(principal)}.get(fid)!=record:
                         reject("app_favorite_rebind_unverified")
                     link_guard()
-                    if action=="favorite_select_auto":
+                    if action in {"favorite_select_auto","favorite_select_write"}:
                         # verify_search just rebuilt the entire proof. Native dispatch
                         # independently checks query and row digests around ACK.
                         from app.uia.favorite_search import _bind
@@ -1545,7 +1688,7 @@ class AppRooms:
                 # From this point the exact room is already positively
                 # opened. Cleanup/navigation may be refused to protect an
                 # existing draft; the room can still be read, never changed.
-                if action=="favorite_select_auto":
+                if action in {"favorite_select_auto","favorite_select_write"}:
                     self._favorite_guard(session,authorize,refresh_guard)
                     self.current.hybrid._guard_room(focus,authorize)
                     if (_measure("room",focus.title,self.current.hybrid.desktop)!=target or
@@ -1554,8 +1697,11 @@ class AppRooms:
                     room_id=secrets.token_urlsafe(24)
                     session.active=(room_id,focus,"read_only")
                     session.active_window_receipt=(room_id,target)
+                    session.owned_query=OwnedFavoriteQuery(receipt,fid,record.copy(),self.clock()+120,room_id,target,
+                            verified_kind if write_bind else None,visibility)
                     return {"state":"favorite_reactivated","favorite_id":fid,"name":focus.title,
-                            "room_id":room_id,"room_kind":verified_kind,"room_access":"read_only","cleanup":True}
+                            "room_id":room_id,"room_kind":verified_kind,"room_access":"read_only",
+                            **({"cleanup_write":True,"verification":visibility} if write_bind else {"cleanup":True})}
                 stage="clear_search"
                 self._favorite_guard(session,authorize,refresh_guard)
                 self._empty_foreground(authorize)
@@ -1677,7 +1823,12 @@ class AppRooms:
                         stage=="search_recheck" or stage=="open" and exc.code in {
                             "favorite_search_open_cursor_clip_unverified",
                             "favorite_search_open_cursor_move_unconfirmed",
-                            "favorite_search_open_cursor_position_unverified"}):
+                            "favorite_search_open_cursor_position_unverified",
+                            "favorite_search_open_cursor_root_changed",
+                            "favorite_search_open_cursor_host_changed",
+                            "favorite_search_open_cursor_hit_changed",
+                            "favorite_search_open_cursor_input_busy",
+                            "favorite_search_open_cursor_read_unverified"}):
                     from dataclasses import replace
                     nonce=secrets.token_urlsafe(24)
                     session.favorite_search=(nonce,fid,record.copy(),replace(receipt,candidate=None),self.clock()+120)

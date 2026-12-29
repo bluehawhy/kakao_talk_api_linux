@@ -113,7 +113,7 @@ app.add_middleware(
 # Fair lock across registered browser sessions in this desktop process.
 # Keep it until the synchronous handler returns, even after a browser abort.
 _room_queue = asyncio.Lock()
-_room_deadline = ContextVar("room_deadline", default=None)
+from app.handler.favorite_request import ROOM_DEADLINE as _room_deadline
 _ROOM_REQUESTS = {"/v1/desktop-app/"+route for route in ("rooms", "rooms/refresh", "room", "status")}
 
 
@@ -2518,7 +2518,7 @@ _app_photos = AppPhotos(_app_rooms,_current_chat)
 
 class AppRoomRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["open", "favorite", "unfavorite", "rebind", "favorite_open_recent", "favorite_open", "favorite_open_auto","favorite_prepare_auto", "favorite_bind_search", "favorite_select_auto","favorite_cleanup_auto","favorite_confirm_write", "favorite_confirm", "favorite_confirm_visible", "favorite_confirm_existing", "favorite_cancel"]
+    action: Literal["open", "favorite", "unfavorite", "rebind", "favorite_open_recent", "favorite_open", "favorite_open_auto","favorite_prepare_auto", "favorite_bind_search", "favorite_select_auto","favorite_cleanup_auto","favorite_select_write","favorite_cleanup_write","favorite_confirm_write", "favorite_confirm", "favorite_confirm_visible", "favorite_confirm_existing", "favorite_cancel"]
     id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
     favorite_id: StrictStr|None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
 
@@ -2546,14 +2546,14 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        if (body.action in {"rebind","favorite_open_recent","favorite_select_auto","favorite_cleanup_auto","favorite_confirm_write","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"})!=(body.favorite_id is not None):
+        if (body.action in {"rebind","favorite_open_recent","favorite_select_auto","favorite_cleanup_auto","favorite_select_write","favorite_cleanup_write","favorite_confirm_write","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"})!=(body.favorite_id is not None):
             raise NamedChatError("invalid_chat_request",422)
         # The new explicit favorite workflow can move multiple windows. A
         # valid device/session alone does not authorize moving the desktop
         # while another screen/developer lease, send worker or lifecycle
         # operation is active. Repeat this check at each native proof/ACK,
         # not only at HTTP entry.
-        if body.action in {"favorite_open_recent","favorite_open","favorite_open_auto","favorite_prepare_auto","favorite_bind_search","favorite_select_auto","favorite_cleanup_auto","favorite_confirm_write","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
+        if body.action in {"favorite_open_recent","favorite_open","favorite_open_auto","favorite_prepare_auto","favorite_bind_search","favorite_select_auto","favorite_cleanup_auto","favorite_select_write","favorite_cleanup_write","favorite_confirm_write","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
             deadline=_favorite_clock()+FAVORITE_DEADLINE
             def guard():
                 if _favorite_clock()>=deadline:
@@ -3701,7 +3701,7 @@ def create_privileged_viewer(body: AppSessionRequest,request: Request):
             # A favorite candidate retains only the operation-owned search
             # query until a bounded confirmation/cancel. Do not grant manual
             # control during that receipt's lifetime.
-            if _app_rooms.favorite_search_active():
+            if _app_rooms.favorite_search_active(include_owned=True):
                 raise HTTPException(409,detail={"code":"app_favorite_search_pending"})
             receipt,screen=privileged_viewers.create(context)
     except DesktopError:
@@ -3925,7 +3925,7 @@ def native_app_status(authorization: str|None=Header(default=None)):
     data.update(account_state=observed,account_state_reason=reason,
                 account_state_source=account_source,client_process_state=process,
                 client_window_state=window,server_send_active=_server_send_flow.busy(),
-                favorite_search_active=_app_rooms.favorite_search_active())
+                favorite_search_active=_app_rooms.favorite_search_active(include_owned=True))
     return JSONResponse(data,headers=NO_STORE)
 
 

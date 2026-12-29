@@ -1,3 +1,18 @@
+// Wine may acknowledge a single cursor warp before its position observation
+// settles. Only repeat a READ while all non-position witnesses remain valid.
+// No second warp/click and no tolerance for a neighboring or foreign point.
+enum class FavoritePointerObservation { ready, position_pending, blocked };
+template<class Observe,class Pause>
+static bool favorite_pointer_settle(Observe observe,Pause pause) {
+    for(unsigned i=0;i<5;++i) {
+        const auto state=observe();
+        if(state==FavoritePointerObservation::ready) return true;
+        if(state!=FavoritePointerObservation::position_pending || i==4) return false;
+        pause(50);
+    }
+    return false;
+}
+
 // One native double-click gesture. Kept independent of Win32 so a
 // deterministic fixture can verify timing/stop semantics without Kakao,
 // a GUI, or synthetic messages to any real chat.

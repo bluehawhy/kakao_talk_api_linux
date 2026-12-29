@@ -130,12 +130,22 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0,
         options["env"] = native_context_env(expected_xid, main_xid=main_xid)
     elif main_xid is not None:
         raise DesktopError("native_window_context_unverified")
+    from app.handler.favorite_request import bounded_room_timeout
+    timeout=bounded_room_timeout(timeout)
+    started=time.monotonic()
     try:
+        if timeout<=0:
+            raise subprocess.TimeoutExpired(args[:2],timeout)
         result = None
         if input_bytes is None and expected_xid is not None and main_xid is None:
             from app.desktop.observation_worker import observe
             result = observe(args, options["env"], timeout)
         if result is None:
+            # A failed pooled observation may fall back only within the
+            # original pure-read budget; it is not a new full timeout.
+            remaining=bounded_room_timeout(timeout-(time.monotonic()-started))
+            if remaining<=0:
+                raise subprocess.TimeoutExpired(args[:2],timeout)
             result = subprocess.run(
                 args,
                 input=input_bytes,
@@ -144,7 +154,7 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0,
                 # pipe open in that background process.
                 stdout=subprocess.DEVNULL if input_bytes is not None and not capture_with_input else subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=timeout,
+                timeout=remaining,
                 check=False,
                 **options,
             )
