@@ -86,6 +86,9 @@ done:
 }
 
 int wmain(int argc, wchar_t **argv) {
+    // These helpers inspect and operate the server's Wine desktop only.
+    HMODULE ntdll=GetModuleHandleW(L"ntdll.dll");
+    if(!ntdll || !GetProcAddress(ntdll,"wine_get_version")) return 125;
     int x, y, sx, sy, width, height;
     int search = argc == 8 && !wcscmp(argv[7], L"search");
     int query = argc == 9 && !wcscmp(argv[7], L"query");
