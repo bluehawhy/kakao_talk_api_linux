@@ -31,7 +31,7 @@ public:
     int rebindCalls=0, migratedFavoriteCount=0, recentCount=6;
     int favoriteOpenCalls=0,favoriteConfirmCalls=0,favoriteCancelCalls=0,favoriteVisibleConfirmCalls=0;
     bool favoriteVisibleOnly=false;
-    int readOnlyVariant=0;
+    int readOnlyVariant=0,cleanupVariant=0;
     bool favoriteBlocked=false,favoritePartial=false,favoriteBadId=false,favoriteBadKind=false,favoriteBadRecent=false,favoriteBadCandidate=false;
     QString favoriteStoredKind="one_to_one";
     int explicitRefreshCalls=0,foregroundReadCalls=0,legacyRoomReadCalls=0;
@@ -96,6 +96,13 @@ public:
                 result.body={{"state","opened"},{"favorite_id",favoriteBadId?QString("different-favorite-id-abc"):SavedId},
                     {"room_id",FavoriteRoomId},{"name","Unique room"},{"room_kind",readOnlyVariant&&readOnlyVariant!=3?"unknown":favoriteBadKind?"group":"one_to_one"},{"recent",recent}};
                 if(readOnlyVariant&&readOnlyVariant!=2)result.body["room_access"]=readOnlyVariant==4?"invalid":"read_only";
+                if(cleanupVariant){
+                    result.body["state"]="favorite_opened_read_only";result.body["stage"]="clear_search";
+                    result.body["reason"]=cleanupVariant==3?"app_favorite_room_changed":"app_favorite_clear_unverified";
+                    result.body["room_access"]="read_only";
+                    result.body["room_kind"]=cleanupVariant==2?"group":"unknown";
+                    if(cleanupVariant!=4)result.body.remove("recent");
+                }
             }
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="open"){
             ++openCalls;chosen=body.value("id").toString();
@@ -117,7 +124,7 @@ public:
                          {"messages",QJsonArray{
                           QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
                           QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
-            if(readOnlyVariant==1)result.body["room_access"]="read_only";
+            if(readOnlyVariant==1||cleanupVariant==1)result.body["room_access"]="read_only";
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="draft"){
             ++draftCalls;draftText=body.value("text").toString();result.body={{"state","draft_verified"}};
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="send"){
@@ -465,6 +472,31 @@ private slots:
         btn("inputDraft")->click();btn("sendMessage")->click();
         QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
         if(variant==1)QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
+    }
+    void incompleteCleanupReadOnly_data(){
+        QTest::addColumn<int>("variant");
+        QTest::newRow("valid")<<1;QTest::newRow("kind-mismatch")<<2;
+        QTest::newRow("reason-mismatch")<<3;QTest::newRow("unexpected-recent")<<4;
+    }
+    void incompleteCleanupReadOnly(){
+        QFETCH(int,variant);FakeApi api;api.favorite=recentId(2);api.staleFavorite=true;api.cleanupVariant=variant;
+        MainWindow window(&api);window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/partial-%1").arg(variant));
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        QTimer::singleShot(0,&window,[]{auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(dialog)dialog->button(QMessageBox::Yes)->click();});
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QCOMPARE(api.readCalls,variant==1?1:0);
+        QVERIFY(!window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled());
+        QVERIFY(!btn("sendMessage")->isEnabled());QVERIFY(!btn("inputDraft")->isEnabled());
+        if(variant==1){
+            QVERIFY(!favorites->isEnabled());QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("정리 미완료")));
+            auto *refresh=btn("refreshMessages");QVERIFY(refresh);QVERIFY(refresh->isEnabled());refresh->click();QCOMPARE(api.readCalls,2);
+        }
+        QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
     }
     void sharedMigrationOverflowRemainsVisible(){
         FakeApi api;

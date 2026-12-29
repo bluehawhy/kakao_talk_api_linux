@@ -4329,7 +4329,7 @@
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
       let connectionPhase="idle";
-      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomReadOnly=false,roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
+      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomReadOnly=false,roomCleanupPending=false,roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
       // Only fixed enum-derived labels are allowed in this diagnostic badge.
@@ -4602,7 +4602,7 @@
         if(finishPhoto()){draftNote("확인 잠금을 해제했어요. 사진을 다시 전송하지 않았습니다.");if(!room)await statusRead();}
       }));
       function draftNote(t){ui["draft-status"].textContent=t;}
-      function clearRoom(){clearPhoto();clearMedia();room="";roomReadOnly=false;roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
+      function clearRoom(){clearPhoto();clearMedia();room="";roomReadOnly=false;roomCleanupPending=false;roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
       function disconnectLocal(){flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
@@ -4624,6 +4624,7 @@
         ui["chat-layout"].hidden=!connected;
         ui["rooms-refresh"].disabled=!connected||locked();ui["room-refresh"].disabled=!accountReady||!room||busy;
         ui["room-access"].hidden=!roomReadOnly;
+        ui["room-access"].textContent=roomCleanupPending?"읽기 전용 · 검색어/목록 정리 미완료":"읽기 전용 · 방 종류 미확인";
         ui.compose.disabled=roomReadOnly||!accountReady||!room||roomNeedsReview||locked()||!!photo;
         get("pick-photo").disabled=ui.compose.disabled||!!ui.compose.value;
         get("archive").disabled=get("archive-status").disabled=!connected||busy;
@@ -4642,7 +4643,7 @@
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
         for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||locked()||ui.recent.dataset.listState==="stale"||button.dataset.proven==="no";
         // Saved favorite actions use durable server IDs, not stale row tickets.
-        for(const button of ui.favorites.querySelectorAll("button"))button.disabled=!accountReady||!connected||locked()||button.dataset.proven==="no";
+        for(const button of ui.favorites.querySelectorAll("button"))button.disabled=roomCleanupPending||!accountReady||!connected||locked()||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
         windowsBuildPanel?.setConnected(connected&&mode==="general");
       }
@@ -4998,7 +4999,7 @@
         return true;
       }
       async function openSavedFavorite(saved,stillCurrent){
-        if(!stillCurrent()||!favs.includes(saved)||!favoriteKind(saved.kind)||!canLeaveRoom())return;
+        if(roomCleanupPending||!stillCurrent()||!favs.includes(saved)||!favoriteKind(saved.kind)||!canLeaveRoom())return;
         // Search may change native focus even when it does not open a room.
         // Keep the former conversation and local compose until success.
         if(room)roomNeedsReview=true;
@@ -5029,6 +5030,19 @@
             return;
           }
           if(await handleFavoriteFailure(d,saved,stillCurrent,stale))return;
+          if(d?.state==="favorite_opened_read_only"){
+            const cleanupReasons={clear_search:"app_favorite_clear_unverified",refresh_tabs:"app_favorite_refresh_unverified",recent:"app_favorite_refresh_unverified",reactivate:"app_favorite_room_changed"};
+            if(!Object.hasOwn(cleanupReasons,d.stage)||cleanupReasons[d.stage]!==d.reason||
+               d.favorite_id!==saved.id||d.name!==saved.name||!safeId(d.room_id)||d.room_access!=="read_only"||
+               !favoriteKind(d.room_kind)||(d.room_kind!=="unknown"&&saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
+               Object.hasOwn(d,"recent"))throw Error("favorite_result_unverified");
+            clearRoom();room=d.room_id;roomReadOnly=true;roomCleanupPending=true;roomNeedsReview=true;
+            ui["room-title"].textContent=d.name;
+            const warning="읽기 전용 · 검색어/목록 정리 미완료. 기존 목록은 갱신되지 않았어요. "+favoritePartialHint(d);
+            markListStale(warning);say(warning);
+            try{await readRoom();}catch(_){if(stillCurrent())say(warning+" 대화 내용은 다시 확인해 주세요.");}
+            return;
+          }
           const readOnly=d?.room_access==="read_only"&&d.room_kind==="unknown";
           const writable=d?.room_access===undefined&&favoriteKind(d.room_kind)&&d.room_kind!=="unknown"&&
             (saved.kind==="unknown"||d.room_kind===saved.kind);
@@ -5093,7 +5107,7 @@
               room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
             }));
             star.addEventListener("click",()=>run(async()=>{
-              if(!stillCurrent()||account!=="logged_in"||(!isFavoriteList&&ui.recent.dataset.listState!=="verified")||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no"||!(isFavoriteList?favs:rows).includes(row))return;
+              if(roomCleanupPending||!stillCurrent()||account!=="logged_in"||(!isFavoriteList&&ui.recent.dataset.listState!=="verified")||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no"||!(isFavoriteList?favs:rows).includes(row))return;
               if(favorite&&!window.confirm("이 즐겨찾기를 해제할까요?"))return;
               const action=favorite?"unfavorite":"favorite";
               const receipt=await request("/rooms",{action,id:favorite?favoriteId:row.id});

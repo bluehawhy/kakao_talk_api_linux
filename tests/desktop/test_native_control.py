@@ -92,6 +92,23 @@ class NativeControlTests(unittest.TestCase):
             self.child.stdin.write.assert_called_once_with(b"1")
             self.launch.assert_called_once()
 
+    def test_same_owner_activation_context_and_outcome_receipts(self):
+        self.line.side_effect=["precondition_unverified:window_same_owner_context_unverified"]
+        self.assertEqual(control.window_action("activate",self.target,99,self.auth),
+                         control.ControlReceipt("precondition_unverified",False,"window_same_owner_context_unverified"))
+        self.child.stdin.write.assert_not_called()
+        for outcome,reason in (("window_action_sent","window_same_owner_activation_verified"),
+                               ("dispatch_unconfirmed","window_same_owner_windowpos_rejected"),
+                               ("dispatch_unconfirmed","window_same_owner_foreground_unconfirmed"),
+                               ("dispatch_unconfirmed","window_same_owner_source_changed"),
+                               ("predispatch_changed","window_same_owner_context_unverified")):
+            self.child.reset_mock();self.launch.reset_mock()
+            self.line.side_effect=["ready",outcome+":"+reason]
+            self.assertEqual(control.window_action("activate",self.target,99,self.auth),
+                             control.ControlReceipt(outcome,True,reason))
+            self.child.stdin.write.assert_called_once_with(b"1")
+            self.launch.assert_called_once()
+
     def test_native_button_point_approval_only_closed_and_one_ack(self):
         ready="ready_button_point,290,50,274,34,306,66"
         self.line.side_effect=[ready,"search_button_clicked"]

@@ -9884,7 +9884,10 @@ static int exact_window_action(const wchar_t *mode,const wchar_t *title,const wc
     const HWND target=reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd));
     WindowContextReceipt first{};
     MONITORINFO work{}; work.cbSize=sizeof(work);
-    bool zoomed=false,covering=false;
+    bool zoomed=false,covering=false,same_owner_activation=false;
+    WindowContextReceipt first_source{};
+    DWORD first_source_thread=0;
+    wchar_t first_source_title[128]{};
     const auto same_target=[&](const WindowContextReceipt &r) {
         return r.hwnd==target && r.pid==pid && r.process_start==start && IsWindowVisible(target) && !IsIconic(target);
     };
@@ -9892,7 +9895,59 @@ static int exact_window_action(const wchar_t *mode,const wchar_t *title,const wc
         return foreground && GetAncestor(foreground,GA_ROOT)==foreground && IsWindowVisible(foreground) &&
                whole_window_xid(foreground)==source && GetForegroundWindow()==foreground;
     };
+    // Wine 11.8 server/queue.c:set_foreground_window can reject an
+    // unrelated helper's foreground request when the foreground process has
+    // newer user input. Its win32u/window.c routes SWP_ASYNCWINDOWPOS to
+    // the target owning thread, where an activating SetWindowPos calls
+    // set_foreground_window as the already foreground *application*.
+    // Select that method up front ONLY for a proved same-owner pair; never
+    // replay a rejected foreground request, attach input threads, synthesize
+    // keyboard/mouse input, or bypass a native modal/capture restriction.
+    const auto same_owner_source=[&](HWND foreground,bool initial,bool &same_owner) {
+        same_owner=false;
+        if(!activate) return true;
+        DWORD source_pid=0;
+        const DWORD thread=GetWindowThreadProcessId(foreground,&source_pid);
+        if(!thread || !source_pid || !source_matches(foreground)) return false;
+        if(source_pid!=pid) return initial || !same_owner_activation;
+        wchar_t caption[128]{};
+        WindowContextReceipt observed{};
+        if(!GetWindowTextW(foreground,caption,ARRAYSIZE(caption)) ||
+           !read_window_context(source,caption,observed) || observed.hwnd!=foreground ||
+           observed.foreground!=foreground || observed.pid!=pid || observed.process_start!=start ||
+           !IsWindowEnabled(foreground) || IsIconic(foreground) || !IsWindowEnabled(target)) return false;
+        GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
+        const auto no_foreign_gui=[&](HWND window) {
+            DWORD gui_pid=0;
+            return !window || (GetWindowThreadProcessId(window,&gui_pid) && gui_pid==pid);
+        };
+        // The action is only visual activation of an exact native root.
+        // A same-process stale focus wrapper is not keyboard authorization
+        // or proof of a different active foreground. Foreign GUI state
+        // and capture/menu/move-size still veto.
+        if(!GetGUIThreadInfo(thread,&gui) || !no_foreign_gui(gui.hwndActive) ||
+           !no_foreign_gui(gui.hwndFocus) ||
+           gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+           (gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE))) return false;
+        const HWND popup=GetLastActivePopup(target);
+        // The current separately verified Kakao room can be the main's
+        // last active owned popup. It is not a blocking modal if both
+        // roots are enabled. Any other visible target popup blocks.
+        if(popup && popup!=target && IsWindowVisible(popup) && popup!=foreground) return false;
+        if(initial) {
+            first_source=observed; first_source_thread=thread;
+            wcscpy(first_source_title,caption);
+        } else if(!same_owner_activation || first_source_thread!=thread ||
+                  first_source.hwnd!=observed.hwnd || first_source.pid!=observed.pid ||
+                  first_source.process_start!=observed.process_start ||
+                  !EqualRect(&first_source.rect,&observed.rect) ||
+                  wcscmp(first_source_title,caption)) return false;
+        same_owner=true;
+        return source_matches(foreground) && typed_input_idle();
+    };
+    bool source_context_unverified=false;
     const auto observe=[&](bool initial) {
+        source_context_unverified=false;
         WindowContextReceipt observed{};
         if(!read_window_context(xid,title,observed) || !same_target(observed) ||
            !EqualRect(&expected,&observed.rect) || !source_matches(observed.foreground) || !typed_input_idle()) return false;
@@ -9905,16 +9960,27 @@ static int exact_window_action(const wchar_t *mode,const wchar_t *title,const wc
             tab_delta(a.right,expected.right)<=16 && tab_delta(a.bottom,expected.bottom)<=16;
         if(maximize && (current_zoom || covers)) return false;
         if(restore && !current_zoom && !covers) return false;
-        if(initial) { first=observed; work=now; zoomed=current_zoom; covering=covers; }
-        else if(observed.foreground!=first.foreground || current_zoom!=zoomed || covers!=covering ||
+        bool same_owner=false;
+        if(!same_owner_source(observed.foreground,initial,same_owner)) {
+            source_context_unverified=true;return false;
+        }
+        if(initial) {
+            first=observed; work=now; zoomed=current_zoom; covering=covers;
+            same_owner_activation=same_owner;
+        } else if(observed.foreground!=first.foreground || current_zoom!=zoomed || covers!=covering ||
+                same_owner!=same_owner_activation ||
                 (covering && !EqualRect(&now.rcWork,&work.rcWork))) return false;
         return source_matches(observed.foreground) && typed_input_idle();
     };
-    if(!observe(true)) return typed_control_reply("precondition_unverified");
+    if(!observe(true)) return typed_control_reply(source_context_unverified?
+        "precondition_unverified:window_same_owner_context_unverified":"precondition_unverified");
     typed_control_reply("ready");
-    if(std::getchar()!='1' || !observe(false)) return typed_control_reply("predispatch_changed");
+    if(std::getchar()!='1' || !observe(false)) return typed_control_reply(source_context_unverified?
+        "predispatch_changed:window_same_owner_context_unverified":"predispatch_changed");
     BOOL issued=FALSE;
-    if(activate) issued=SetForegroundWindow(target);
+    if(activate && same_owner_activation)
+        issued=SetWindowPos(target,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS);
+    else if(activate) issued=SetForegroundWindow(target);
     else if(raise) issued=SetWindowPos(target,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS);
     else if(maximize) issued=ShowWindowAsync(target,SW_MAXIMIZE);
     else if(restore && zoomed) issued=ShowWindowAsync(target,SW_RESTORE);
@@ -9933,23 +9999,46 @@ static int exact_window_action(const wchar_t *mode,const wchar_t *title,const wc
     // an exact stable foreground twice even if SetForegroundWindow returned
     // false while Wine's X11 WM processed the single activation request.
     bool previous_foreground=false;
-    const char *activation_reason=issued?"window_foreground_unconfirmed":"window_activation_rejected";
+    const char *activation_reason=same_owner_activation?
+        (issued?"window_same_owner_foreground_unconfirmed":"window_same_owner_windowpos_rejected"):
+        (issued?"window_foreground_unconfirmed":"window_activation_rejected");
     for(int i=0;i<24;++i) {
         WindowContextReceipt after{};
         const HWND active=GetForegroundWindow();
         if(active!=target && (!activate || active!=first.foreground || !source_matches(active)))
             return typed_control_reply("dispatch_unconfirmed");
+        if(active!=target && same_owner_activation) {
+            DWORD active_pid=0; unsigned long long active_start=0;
+            if(GetWindowThreadProcessId(active,&active_pid)!=first_source_thread ||
+               active_pid!=pid || !window_process_start(active_pid,active_start) || active_start!=start)
+                return typed_control_reply("dispatch_unconfirmed:window_same_owner_source_changed");
+        }
         if(read_window_context(xid,title,after) && same_target(after) && after.foreground==target) {
             if(activate || raise) {
                 if(!EqualRect(&expected,&after.rect)) return typed_control_reply("dispatch_unconfirmed:window_geometry_changed");
                 GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
                 const DWORD thread=GetWindowThreadProcessId(target,nullptr);
                 const HWND popup=GetLastActivePopup(target);
-                if(thread && GetGUIThreadInfo(thread,&gui) &&
+                const bool gui_known=thread && GetGUIThreadInfo(thread,&gui);
+                bool modal_safe=!popup || popup==target || !IsWindowVisible(popup);
+                if(!modal_safe && gui_known && gui.hwndActive==target && IsWindowEnabled(target) &&
+                   (!gui.hwndFocus || GetAncestor(gui.hwndFocus,GA_ROOT)==target)) {
+                    DWORD popup_pid=0; unsigned long long popup_start=0;
+                    // An inactive, same-owner, enabled-root owned top-level
+                    // can remain visible (e.g. another Kakao conversation).
+                    // Do not require its disappearance or activate it.
+                    modal_safe=GetAncestor(popup,GA_ROOT)==popup &&
+                        GetAncestor(popup,GA_ROOTOWNER)==target &&
+                        GetWindowThreadProcessId(popup,&popup_pid) && popup_pid==pid &&
+                        window_process_start(popup_pid,popup_start) && popup_start==start &&
+                        GetForegroundWindow()==target;
+                }
+                if(gui_known && IsWindowEnabled(target) &&
                    !gui.hwndCapture && !gui.hwndMenuOwner && !gui.hwndMoveSize &&
                    !(gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)) &&
-                   (!popup || popup==target || !IsWindowVisible(popup)) && GetForegroundWindow()==target) {
-                    if(previous_foreground) return typed_control_reply("window_action_sent");
+                   modal_safe && GetForegroundWindow()==target) {
+                    if(previous_foreground) return typed_control_reply(same_owner_activation?
+                        "window_action_sent:window_same_owner_activation_verified":"window_action_sent");
                     previous_foreground=true;
                 } else {
                     previous_foreground=false;
@@ -9963,7 +10052,9 @@ static int exact_window_action(const wchar_t *mode,const wchar_t *title,const wc
         Sleep(75);
     }
     return typed_control_reply(activate || raise?
-        (!std::strcmp(activation_reason,"window_activation_rejected")?"dispatch_unconfirmed:window_activation_rejected":
+        (!std::strcmp(activation_reason,"window_same_owner_windowpos_rejected")?"dispatch_unconfirmed:window_same_owner_windowpos_rejected":
+         !std::strcmp(activation_reason,"window_same_owner_foreground_unconfirmed")?"dispatch_unconfirmed:window_same_owner_foreground_unconfirmed":
+         !std::strcmp(activation_reason,"window_activation_rejected")?"dispatch_unconfirmed:window_activation_rejected":
          !std::strcmp(activation_reason,"window_foreground_modal_or_busy")?"dispatch_unconfirmed:window_foreground_modal_or_busy":
          "dispatch_unconfirmed:window_foreground_unconfirmed"):"dispatch_unconfirmed");
 }
