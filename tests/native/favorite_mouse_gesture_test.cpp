@@ -40,6 +40,10 @@ struct FocusFixture {
 };
 
 int main() {
+    using O=FavoritePointerObservation;
+    { unsigned reads=0,paused=0; assert(favorite_pointer_settle([&]{return ++reads==3?O::ready:O::position_pending;},[&](unsigned t){paused+=t;}) && reads==3 && paused==100); }
+    { unsigned reads=0,paused=0; assert(!favorite_pointer_settle([&]{++reads;return O::position_pending;},[&](unsigned t){paused+=t;}) && reads==5 && paused==200); }
+    { unsigned reads=0,paused=0; assert(!favorite_pointer_settle([&]{return ++reads==2?O::blocked:O::position_pending;},[&](unsigned t){paused+=t;}) && reads==2 && paused==50); }
     using R=FavoriteMouseResult;
     { Fixture f; assert(f.run()==R::double_dispatched && f.clicks==2 && f.post_reads==2 && !f.edit_focus && f.now==80); }
     { Fixture f; f.first_opens=true; assert(f.run()==R::first_dispatched && f.clicks==1 && !f.post_reads); }

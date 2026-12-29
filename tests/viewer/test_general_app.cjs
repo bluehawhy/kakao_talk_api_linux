@@ -806,6 +806,7 @@ test("inline favorite confirmation expires, ignores stale or duplicate button cl
     const f=fixture(true,{"/rooms":body=>{
       if(body?.action==="favorite_prepare_auto")return existingCandidate();
       if(body?.action==="favorite_confirm_existing")return existingOpened();
+      if(body?.action==="favorite_cancel")return {state:"favorite_cancelled",favorite_id:serverFavorite};
       return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}]);
     }});
     await flush();await f.el("rooms-refresh").fire("click");
@@ -828,7 +829,7 @@ test("inline favorite confirmation expires, ignores stale or duplicate button cl
     assert.equal(f.el("favorite-choice-actions").children.length,0);
     oldYes.fire("click");await flush();
     if(invalidation==="session_expiry")assert.equal(f.el("chat-layout").hidden,true);
-    assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),invalidation==="duplicate"?["favorite_prepare_auto","favorite_confirm_existing"]:["favorite_prepare_auto"]);
+    assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),invalidation==="duplicate"?["favorite_prepare_auto","favorite_confirm_existing"]:invalidation==="expiry"?["favorite_prepare_auto","favorite_cancel"]:["favorite_prepare_auto"]);
     if(invalidation==="expiry"){
       const next=f.el("favorites").children[0].children[0].fire("click");await flush();
       oldYes.fire("click");assert.equal(f.el("favorite-choice").hidden,false);
@@ -1053,9 +1054,9 @@ test("delayed automatic favorite result is ignored after session expiry or pageh
  }
 });
 
-test("optional favorite writing link requires separate exact search candidate and fresh writable read; auto opening never prompts",async()=>{
- for(const variant of ["valid","unknown_saved","known_missing","mismatch","wrong_evidence","wrong_bound","readonly","cancel","partial","wrong_candidate","count_only","bad_verification","missing_recent","missing_echo","wrong_echo"]){
-  const saved={id:serverFavorite,name:"테스트 방",kind:variant==="unknown_saved"?"unknown":"group",can_open:false},writeRoom="W".repeat(32);
+test("optional favorite writing link uses intermediate read-only token and separate exact writable cleanup receipt",async()=>{
+ for(const variant of ["valid","unknown_saved","known_missing","mismatch","wrong_evidence","wrong_bound","readonly","cancel","partial","wrong_candidate","count_only","bad_verification","missing_echo","wrong_echo","bad_interim","same_token","bad_final_read"]){
+  const saved={id:serverFavorite,name:"테스트 방",kind:variant==="unknown_saved"?"unknown":"group",can_open:false},interim="I".repeat(32),writeRoom="W".repeat(32);
   const autoRecent=listed([saved],[{id:row,name:saved.name,label:saved.name+", preview",can_open:true,favorite:false}]);
   const f=fixture(true,{"/rooms":body=>{
    if(!body)return autoRecent;
@@ -1067,39 +1068,41 @@ test("optional favorite writing link requires separate exact search candidate an
     if(variant==="bad_verification")c.verification="invalid";
     return c;
    }
-   assert.deepEqual(body,{action:variant==="cancel"?"favorite_cancel":"favorite_confirm_write",id:confirmation,favorite_id:saved.id});
-   if(variant==="cancel")return {state:"favorite_cancelled",favorite_id:saved.id};
-   if(variant==="partial")return {state:"favorite_opened_read_only",favorite_id:saved.id,name:saved.name,room_id:writeRoom,room_kind:"unknown",room_access:"read_only",stage:"clear_search",reason:"app_favorite_clear_unverified",verification:"visible_only"};
-   const d={state:"opened",favorite_id:saved.id,name:saved.name,room_id:writeRoom,room_kind:"group",bound_kind:"group",write_evidence:"exact_search_row",recent:listed([{...saved,kind:"group",can_open:true}]),verification:"visible_only"};
-   if(variant==="known_missing")d.room_kind=d.bound_kind="unknown";
+   if(body.action==="favorite_cancel")return {state:"favorite_cancelled",favorite_id:saved.id};
+   if(body.action==="favorite_select_write"){
+    assert.deepEqual(body,{action:"favorite_select_write",id:confirmation,favorite_id:saved.id});
+    const d={state:"favorite_reactivated",favorite_id:saved.id,name:saved.name,room_id:interim,room_kind:"group",room_access:"read_only",cleanup_write:true,verification:"visible_only"};
+    if(variant==="bad_interim")delete d.room_access;
+    if(variant==="known_missing")d.room_kind="unknown";
+    return d;
+   }
+   assert.deepEqual(body,{action:"favorite_cleanup_write",id:interim,favorite_id:saved.id});
+   assert.equal(f.el("compose").disabled,true);assert.match(f.el("messages").textContent,/interim/);
+   if(variant==="partial")return {state:"favorite_partial",stage:"clear_search",reason:"app_favorite_clear_unverified"};
+   const d={state:"favorite_reactivated",favorite_id:saved.id,name:saved.name,room_id:writeRoom,room_kind:"group",bound_kind:"group",write_evidence:"exact_search_row",verification:"visible_only"};
    if(variant==="mismatch")d.room_kind=d.bound_kind="self";
    if(variant==="wrong_evidence")d.write_evidence="exact_recent_row";
    if(variant==="wrong_bound")d.bound_kind="self";
    if(variant==="readonly")d.room_access="read_only";
-   if(variant==="missing_recent")delete d.recent;
    if(variant==="missing_echo")delete d.verification;
    if(variant==="wrong_echo")d.verification="complete";
+   if(variant==="same_token")d.room_id=interim;
    return d;
-  },["/room?room_id="+room]:autoRead,["/room?room_id="+writeRoom]:()=>({state:"room",room_id:writeRoom,name:saved.name,...(variant==="partial"?{room_access:"read_only"}:{}),messages:[{status:"read",direction:"incoming",text:"linked synthetic"}]})});
-  await flush();await f.el("rooms-refresh").fire("click");
-  f.world.window.confirm=()=>{throw Error("unexpected Chrome modal");};
-  assert.equal(await selectFavorite(f),undefined);
-  assert.equal(f.el("favorite-bind-write").hidden,false);
-  assert.equal(f.el("compose").disabled,true);
+  },["/room?room_id="+room]:autoRead,["/room?room_id="+interim]:()=>({state:"room",room_id:interim,name:saved.name,room_access:"read_only",messages:[{status:"read",direction:"incoming",text:"interim"}]}),
+   ["/room?room_id="+writeRoom]:()=>({state:"room",room_id:writeRoom,name:saved.name,...(variant==="bad_final_read"?{room_access:"read_only"}:{}),messages:[{status:"read",direction:"incoming",text:"linked synthetic"}]})});
+  await flush();await f.el("rooms-refresh").fire("click");f.world.window.confirm=()=>{throw Error("unexpected Chrome modal");};
+  assert.equal(await selectFavorite(f),undefined);assert.equal(f.el("favorite-bind-write").hidden,false);assert.equal(f.el("compose").disabled,true);
   const work=f.el("favorite-bind-write").fire("click");await flush();
   const invalidCandidate=["wrong_candidate","count_only","bad_verification"].includes(variant);
+  const interimAllowed=!invalidCandidate&&!["cancel","bad_interim","known_missing"].includes(variant);
   assert.equal(f.el("favorite-choice").hidden===false,!invalidCandidate);
-  if(!invalidCandidate){
-   assert.match(f.el("favorite-choice-text").textContent,/literal <b> preview/);
-   assert.equal(f.el("favorite-choice-text").children.length,0);
-   f.el("favorite-choice-actions").children[variant==="cancel"?1:0].fire("click");
-  }
+  if(!invalidCandidate){assert.match(f.el("favorite-choice-text").textContent,/literal <b> preview/);f.el("favorite-choice-actions").children[variant==="cancel"?1:0].fire("click");}
   await work;
   const valid=["valid","unknown_saved"].includes(variant);
-  assert.equal(f.el("compose").disabled,!valid);
-  assert.equal(f.el("favorite-bind-write").hidden,true);
-  assert.equal(f.calls.filter(c=>c.path==="/room?room_id="+writeRoom).length,valid||variant==="partial"?1:0);
-  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),invalidCandidate?["favorite_prepare_auto","favorite_bind_search"]:["favorite_prepare_auto","favorite_bind_search",variant==="cancel"?"favorite_cancel":"favorite_confirm_write"]);
+  assert.equal(f.el("compose").disabled,!valid);assert.equal(f.el("favorite-bind-write").hidden,true);
+  assert.equal(f.calls.filter(c=>c.path==="/room?room_id="+interim).length,interimAllowed?1:0);
+  assert.equal(f.calls.filter(c=>c.path==="/room?room_id="+writeRoom).length,valid||variant==="bad_final_read"?1:0);
+  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_prepare_auto","favorite_bind_search",...(!invalidCandidate?[variant==="cancel"?"favorite_cancel":"favorite_select_write"]:[]),...(interimAllowed?["favorite_cleanup_write"]:[])]);
   assert.equal(f.calls.filter(c=>["/send-flow","/action","/photo"].includes(c.path)).length,0);
  }
 });
@@ -1133,4 +1136,108 @@ test("queued favorite verifies a single-use selection and reads before cleanup",
  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto"]);
  assert.equal(f.el("compose").disabled,true);
  assert.match(f.el("status").textContent,/검색어 정리 완료/);
+});
+
+test("queued human existing-window confirmation survives old 30s request timer, then only explicit choice resumes",async()=>{
+ for(const consent of [true,false,null]){
+  const f=fixture(true,{"/rooms":body=>{
+   if(!body)return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}]);
+   if(body.action==="favorite_prepare_auto")return existingCandidate();
+   if(body.action==="favorite_cancel")return {state:"favorite_cancelled",favorite_id:serverFavorite};
+   assert.equal(body.action,"favorite_confirm_existing");return existingOpened();
+  },["/room?room_id="+room]:autoRead});
+  await flush();await f.el("rooms-refresh").fire("click");
+  const work=f.el("favorites").children[0].children[0].fire("click");await flush();
+  const oldTimer=f.scheduled.findLast(t=>t.ms===30000);
+  oldTimer.fn();await flush(); // stale native request timeout must not dismiss human choice
+  assert.equal(f.el("favorite-choice").hidden,false);
+  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_prepare_auto"]);
+  if(consent===null)f.scheduled.findLast(t=>t.ms>30000&&t.ms<=90000).fn();
+  else f.el("favorite-choice-actions").children[consent?0:1].fire("click");
+  await work;
+  assert.equal(f.el("favorite-choice").hidden,true);
+  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_prepare_auto",consent?"favorite_confirm_existing":"favorite_cancel"]);
+ }
+});
+test("actual queued request timeout rejects late result and discards subsequent native navigation without replay",async()=>{
+ let finish;
+ const other="G".repeat(32);
+ const f=fixture(true,{"/rooms":body=>{
+   if(!body)return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false},{id:other,name:"다른 방",kind:"group",can_open:false}]);
+   assert.equal(body.id,serverFavorite);
+   return new Promise(resolve=>finish=resolve);
+ },["/room?room_id="+room]:autoRead});
+ await flush();await f.el("rooms-refresh").fire("click");
+ const first=f.el("favorites").children[0].children[0].fire("click");await flush();
+ const second=f.el("favorites").children[1].children[0].fire("click");await flush();
+ assert.match(f.el("queue").textContent,/대기 1건/);
+ f.scheduled.findLast(t=>t.ms===30000).fn();finish(existingOpened());
+ await Promise.all([first,second]);await flush();
+ assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_prepare_auto"]);
+ assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);
+ assert.equal(f.el("recent").dataset.listState,"stale");
+ assert.match(f.el("status").textContent,/30초 시간 초과.*대기 1건/);
+});
+test("queued select/read/cleanup each receive independent request deadline; failed cleanup retains read-only warning",async()=>{
+ let select,clean;
+ const f=fixture(true,{"/rooms":body=>{
+  if(!body)return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}]);
+  if(body.action==="favorite_prepare_auto")return {state:"favorite_ready",favorite_id:serverFavorite,confirmation_id:confirmation};
+  if(body.action==="favorite_select_auto")return new Promise(resolve=>select=resolve);
+  assert.equal(body.action,"favorite_cleanup_auto");
+  return new Promise(resolve=>clean=resolve);
+ },["/room?room_id="+room]:autoRead});
+ await flush();await f.el("rooms-refresh").fire("click");
+ const work=f.el("favorites").children[0].children[0].fire("click");await flush();
+ const priorTimer=f.scheduled.filter(t=>t.ms===30000).at(-2);priorTimer.fn();
+ select({...existingOpened(),cleanup:true});await flush();
+ assert.equal(f.el("messages").children.length,1);
+ f.scheduled.findLast(t=>t.ms===30000).fn();
+ clean({state:"favorite_cleaned",favorite_id:serverFavorite});await work;
+ assert.match(f.el("room-access").textContent,/정리 미완료/);
+ assert.equal(f.el("favorite-bind-write").hidden,true);assert.equal(f.el("compose").disabled,true);
+ assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto"]);
+});
+
+test("human choice expiry releases only nonmutating existing nonce; unresolved cleanup drops queued work",async()=>{
+ for(const variant of ["existing_cancel_failure","owned_search"]){
+  const other="G".repeat(32);let finish;
+  const f=fixture(true,{"/rooms":body=>{
+   if(!body)return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false},{id:other,name:"다른 방",kind:"group",can_open:false}]);
+   if(body.action==="favorite_prepare_auto"){assert.equal(body.id,serverFavorite);return new Promise(resolve=>finish=resolve);}
+   assert.deepEqual(body,{action:"favorite_cancel",id:confirmation,favorite_id:serverFavorite});
+   throw Error("network_error");
+  }});
+  await flush();await f.el("rooms-refresh").fire("click");
+  const first=f.el("favorites").children[0].children[0].fire("click");await flush();
+  const second=f.el("favorites").children[1].children[0].fire("click");await flush();
+  finish(variant==="owned_search"?{state:"favorite_blocked",stage:"search",reason:"app_favorite_search_unverified",favorite_id:serverFavorite,confirmation_id:confirmation,can_cancel:true}:existingCandidate());
+  await flush();assert.equal(f.el("favorite-choice").hidden,false);
+  f.scheduled.findLast(t=>t.ms>30000&&t.ms<=90000).fn();
+  await Promise.all([first,second]);await flush();
+  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),variant==="owned_search"?["favorite_prepare_auto"]:["favorite_prepare_auto","favorite_cancel"]);
+  assert.match(f.el("status").textContent,/대기 1건은 취소/);
+  assert.equal(f.el("recent").dataset.listState,"stale");
+ }
+});
+
+test("favorite B remains queueable while ordinary A is genuinely pending and duplicate B is not replayed",async()=>{
+ let finishA,finishB;
+ const fav={id:serverFavorite,name:"즐겨찾기 B",kind:"group",can_open:false},roomB="V".repeat(32);
+ const f=fixture(true,{"/rooms":body=>{
+  if(!body)return listed([fav],[{id:row,name:"테스트 방",label:"테스트 방, preview",can_open:true}]);
+  if(body.action==="open"){assert.equal(body.id,row);return new Promise(resolve=>finishA=resolve);}
+  assert.deepEqual(body,{action:"favorite_prepare_auto",id:fav.id});return new Promise(resolve=>finishB=resolve);
+ },["/room?room_id="+roomB]:()=>({state:"room",room_id:roomB,name:fav.name,room_access:"read_only",messages:[{status:"read",direction:"incoming",text:"B"}]})});
+ await flush();await f.el("rooms-refresh").fire("click");
+ const a=f.el("recent").children[0].children[0].fire("click");await flush();
+ const bButton=f.el("favorites").children[0].children[0];assert.equal(bButton.disabled,false);
+ const b=bButton.fire("click");await flush();assert.match(f.el("queue").textContent,/대기 1건/);
+ assert.equal(bButton.disabled,true);await bButton.fire("click");
+ assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["open"]);
+ finishA({state:"opened",room_id:room,name:"테스트 방",room_kind:"group"});await a;await flush();
+ assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["open","favorite_prepare_auto"]);
+ finishB({state:"favorite_reactivated",favorite_id:fav.id,name:fav.name,room_id:roomB,room_kind:"group",room_access:"read_only"});await b;
+ assert.equal(f.el("room-title").textContent,fav.name);assert.equal(f.el("messages").children.length,1);
+ assert.equal(f.calls.filter(c=>c.body?.action==="favorite_prepare_auto").length,1);
 });

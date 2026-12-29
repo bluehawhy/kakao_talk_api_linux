@@ -4622,6 +4622,7 @@
         get("favorite-choice").hidden=true;
         get("favorite-choice-text").textContent="";
         get("favorite-choice-actions").replaceChildren();
+        if(valid&&value!==null)expected.resume?.();
         expected.resolve(valid?value:null);
       }
       function chooseFavorite(message,stillCurrent,yes="열기",no="취소",allowDismiss=false){
@@ -4629,8 +4630,11 @@
         if(pendingFavoriteChoice||!current())return Promise.resolve(null);
         return new Promise(resolve=>{
           const deadline=Math.min(Date.now()+90000,sessionExpiry*1000,expires*1000);
-          const choice={resolve,current,deadline,timer:null};
+          const job=running;
+          const choice={resolve,current,deadline,timer:null,
+            resume:job?()=>{if(running===job&&!job.expired)job.phase(job.label);}:null};
           if(deadline<=Date.now()){resolve(null);return;}
+          job?.pause();
           pendingFavoriteChoice=choice;
           const panel=get("favorite-choice"),actions=get("favorite-choice-actions");
           get("favorite-choice-text").textContent=message;
@@ -4653,8 +4657,14 @@
       function disconnectLocal(){finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       const waiting=[];
       let running=null;
+      function discardQueuedNavigation(message){
+        const cancelled=waiting.splice(0);
+        for(const next of cancelled)next.resolve();
+        if(cancelled.length)message+=" 대기 "+cancelled.length+"건은 취소했습니다.";
+        showQueue(message);return message;
+      }
       function navigationLocked(){
-        return (busy&&!running)||!!pendingFavoriteChoice||!!staged||uncertain||!!pending||pendingBroken;
+        return (busy&&!running)||!!running?.expired||(busy&&(!!ui.compose.value||!!photo))||!!pendingFavoriteChoice||!!staged||uncertain||!!pending||pendingBroken;
       }
       function showQueue(message=""){
         const line=get("queue");
@@ -4680,18 +4690,20 @@
           running=job;
           job.controller=typeof AbortController==="function"?new AbortController():null;
           const started=Date.now();
-          let timer;
+          let timer,generation=0;
+          job.pause=()=>{++generation;clearTimeout(timer);};
           job.phase=label=>{
             if(job.expired||running!==job)throw Error("room_queue_timeout");
-            clearTimeout(timer);
+            job.pause();
             job.label=label;
             showQueue();
+            const activeGeneration=generation;
             timer=setTimeout(()=>{
-            if(running!==job)return;
-            job.expired=true;
-            job.controller?.abort();
-            finishFavoriteChoice(pendingFavoriteChoice,null);
-          },30000);
+              if(running!==job||activeGeneration!==generation)return;
+              job.expired=true;
+              job.controller?.abort();
+              finishFavoriteChoice(pendingFavoriteChoice,null);
+            },30000);
           };
           job.phase(job.label);
           try{await run(job.work);}
@@ -4701,7 +4713,8 @@
               lastTime="처리 시간 "+((Date.now()-started)/1000).toFixed(1)+"초";
             if(job.expired&&session===job.session&&epoch===job.epoch){
               if(room)roomNeedsReview=true;
-              notice=job.label+" · 30초 시간 초과. 자동 재시도하지 않았어요.";
+              markListStale("이전 요청 결과가 불확실해요. 목록 새로고침으로 확인해 주세요.");
+              notice=discardQueuedNavigation(job.label+" · 30초 시간 초과. 자동 재시도하지 않았어요.");
               say(notice);
             }
             running=null;
@@ -4752,7 +4765,7 @@
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
         for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||(button.dataset.recentAction==="open"?(navigationLocked()||button.dataset.queueKey===(waiting.at(-1)||running)?.key):locked())||!["verified","revalidate"].includes(ui.recent.dataset.listState)||(ui.recent.dataset.listState==="revalidate"&&(button.dataset.recentAction!=="open"||button.dataset.revalidate!=="yes"))||button.dataset.proven==="no";
         // Saved favorite actions use durable server IDs, not stale row tickets.
-        for(const button of ui.favorites.querySelectorAll("button"))button.disabled=roomCleanupPending||!accountReady||!connected||(button.dataset.recentAction==="open"?(navigationLocked()||button.dataset.queueKey===(waiting.at(-1)||running)?.key):locked())||button.dataset.proven==="no";
+        for(const button of ui.favorites.querySelectorAll("button"))button.disabled=(roomCleanupPending&&!running)||!accountReady||!connected||(button.dataset.recentAction==="open"?(navigationLocked()||button.dataset.queueKey===(waiting.at(-1)||running)?.key):locked())||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
         windowsBuildPanel?.setConnected(connected&&mode==="general");
       }
@@ -4839,6 +4852,7 @@
       async function request(path,body,binaryHeaders=null,signal=null){
         const job=running;
         if(job?.expired)throw Error("room_queue_timeout");
+        job?.phase(job.label); // each actual request, not human comparison time
         signal=signal||job?.controller?.signal;
         const headers=authHeaders(path),requestEpoch=epoch;
         const connectionRoute=["/device/check","/session","/session/logout","/device/forget","/enroll"].includes(path);
@@ -5079,7 +5093,7 @@
         };
         try{
           return typeof navigator!=="undefined"&&typeof navigator.locks?.request==="function"?
-            await navigator.locks.request(key,{mode:"exclusive"},work):await work();
+            await navigator.locks.request(key,{mode:"exclusive",...(running?.controller?{signal:running.controller.signal}:{})},work):await work();
         }catch(_){migrationWarning="기존 브라우저 즐겨찾기 이전을 확인하지 못했어요. 원본은 보존합니다. 서버 목록은 그대로 사용할 수 있습니다.";return false;}
       }
       function favoritePartialHint(data){
@@ -5128,9 +5142,9 @@
           // This receipt proves only our query may be cleared. It cannot
           // authorize an open and is never cleaned up without explicit consent.
           const choice=await chooseFavorite(hint+"\n이번 요청에서 확인된 검색어만 지울까요? 방을 열지 않습니다.",stillCurrent,"검색어 지우기","유지");
-          if(choice===null){stale(hint+" 확인이 종료되어 검색어를 유지했습니다.");return true;}
+          if(choice===null){stale(discardQueuedNavigation(hint+" 확인이 종료되어 검색어를 유지했습니다."));return true;}
           if(!choice){
-            stale(hint+" 검색어는 유지했습니다. 120초가 지난 뒤 화면 연결에서 직접 확인해 주세요.");
+            stale(discardQueuedNavigation(hint+" 검색어는 유지했습니다. 120초가 지난 뒤 화면 연결에서 직접 확인해 주세요."));
             return true;
           }
           if(!stillCurrent())return true;
@@ -5206,8 +5220,10 @@
       }
       get("favorite-bind-write").addEventListener("click",()=>{
         if(!canBindFavoriteWrite())return;
-        return run(async()=>{
-          const saved=favs.find(f=>f.id===currentFavoriteId),selected=room,boundSession=session,rev=epoch,scope=favoriteScope;
+        return queueNavigation("작성 연결 검색",async()=>{
+          if(!canBindFavoriteWrite(false))return;
+          const saved=favs.find(f=>f.id===currentFavoriteId),boundSession=session,rev=epoch,scope=favoriteScope;
+          let selected=room;
           const current=()=>room===selected&&currentFavoriteId===saved.id&&roomReadOnly&&session===boundSession&&rev===epoch&&
             favoriteScope===scope&&mode==="general"&&account==="logged_in"&&device&&expires>Date.now()/1000&&sessionExpiry>Date.now()/1000;
           const stale=message=>{if(current()){markListStale(message);say(message);}};
@@ -5227,36 +5243,44 @@
               "\n연결만 하고 메시지는 입력하거나 전송하지 않습니다.",current,"작성 연결","취소");
             if(accepted===null){stale("작성 연결 확인이 종료되었습니다. 읽기 전용은 유지됩니다.");return;}
             if(!current())return;
-            const d=await request("/rooms",{action:accepted?"favorite_confirm_write":"favorite_cancel",id:candidate.confirmation_id,favorite_id:saved.id});
+            running.phase("작성 연결 선택");
+            const d=await request("/rooms",{action:accepted?"favorite_select_write":"favorite_cancel",id:candidate.confirmation_id,favorite_id:saved.id});
             if(!current())return;
             if(!accepted){
               if(d?.state!=="favorite_cancelled"||d.favorite_id!==saved.id)throw Error("favorite_cancel_unverified");
               stale("작성 연결을 취소했습니다. 읽기 전용은 유지됩니다.");return;
             }
             if(await handleFavoriteFailure(d,saved,current,stale))return;
-            if(d?.state==="favorite_opened_read_only"){
-              const cleanupReasons={clear_search:"app_favorite_clear_unverified",refresh_tabs:"app_favorite_refresh_unverified",recent:"app_favorite_refresh_unverified",reactivate:"app_favorite_room_changed"};
-              if(!Object.hasOwn(cleanupReasons,d.stage)||cleanupReasons[d.stage]!==d.reason||
-                 d.favorite_id!==saved.id||d.name!==saved.name||!safeId(d.room_id)||d.room_access!=="read_only"||
-                 !favoriteKind(d.room_kind)||(saved.kind!=="unknown"&&d.room_kind!=="unknown"&&d.room_kind!==saved.kind)||
-                 Object.hasOwn(d,"recent")||hasFavoriteEvidence(d)||Object.hasOwn(d,"recent_revalidate")||
-                 d.verification!==candidate.verification||["confirmation_id","label","can_cancel"].some(key=>Object.hasOwn(d,key)))throw Error("favorite_result_unverified");
-              clearRoom();room=d.room_id;roomReadOnly=true;roomCleanupPending=true;roomNeedsReview=true;
-              ui["room-title"].textContent=d.name;
-              markListStale("읽기 전용 · 검색어/목록 정리 미완료. "+favoritePartialHint(d));await readRoom();return;
-            }
-            if(d?.state!=="opened"||!safeId(d.room_id)||d.room_access!==undefined||d.favorite_id!==saved.id||d.name!==saved.name||
-               d.write_evidence!=="exact_search_row"||!favoriteKind(d.room_kind)||d.bound_kind!==d.room_kind||
-               (saved.kind!=="unknown"&&d.room_kind!==saved.kind)||Object.hasOwn(d,"recent_revalidate")||
-               d.verification!==candidate.verification||["confirmation_id","label","can_cancel"].some(key=>Object.hasOwn(d,key))||
-               !verifiedFavoriteRecent(d.recent,saved,d.room_kind))throw Error("favorite_result_unverified");
-            clearRoom();rows=d.recent.rooms;favs=d.recent.favorites;favoriteLoadState="verified";
-            ui.recent.dataset.listState="verified";ui["rooms-status"].textContent="작성 연결을 확인했습니다.";
-            room=d.room_id;roomNeedsReview=true;ui["room-title"].textContent=d.name;
-            renderRooms();await readRoom();say("작성 연결을 확인했습니다. 전송은 버튼으로만 실행합니다.");
+            if(d?.state!=="favorite_reactivated"||d.cleanup_write!==true||d.room_access!=="read_only"||
+               d.favorite_id!==saved.id||d.name!==saved.name||!safeId(d.room_id)||d.room_id===selected||
+               !favoriteKind(d.room_kind)||(saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
+               d.verification!==candidate.verification||hasFavoriteEvidence(d)||
+               ["recent","recent_revalidate","confirmation_id","label","can_cancel","cleanup"].some(key=>Object.hasOwn(d,key)))
+              throw Error("favorite_result_unverified");
+            clearRoom();room=d.room_id;selected=room;currentFavoriteId=saved.id;roomReadOnly=true;
+            roomCleanupPending=true;roomNeedsReview=true;ui["room-title"].textContent=d.name;
+            markListStale("읽기 전용 · 작성 연결 정리 중입니다.");
+            running.phase("작성 연결 대화 읽기");
+            await readRoom();
+            if(!current())return;
+            running.phase("작성 연결 검색어 정리");
+            const final=await request("/rooms",{action:"favorite_cleanup_write",id:selected,favorite_id:saved.id});
+            if(!current())return;
+            if(final?.state!=="favorite_reactivated"||final.favorite_id!==saved.id||final.name!==saved.name||
+               !safeId(final.room_id)||final.room_id===selected||final.room_access!==undefined||
+               final.write_evidence!=="exact_search_row"||!favoriteKind(final.room_kind)||final.bound_kind!==final.room_kind||
+               (saved.kind!=="unknown"&&final.room_kind!==saved.kind)||(d.room_kind!=="unknown"&&final.room_kind!==d.room_kind)||
+               final.verification!==candidate.verification||
+               ["recent","recent_revalidate","confirmation_id","label","can_cancel","cleanup","cleanup_write"].some(key=>Object.hasOwn(final,key)))
+              throw Error("favorite_result_unverified");
+            clearRoom();room=final.room_id;roomNeedsReview=true;ui["room-title"].textContent=final.name;
+            if(saved.kind==="unknown"&&final.bound_kind!=="unknown")favs=favs.map(f=>f.id===saved.id?{...f,kind:final.bound_kind}:f);
+            markListStale("작성 연결 확인 · 최근 채팅은 목록 새로고침으로 확인해 주세요.");
+            running.phase("작성 연결 대화 재확인");
+            await readRoom();say("작성 연결을 확인했습니다. 전송은 버튼으로만 실행합니다.");
           }catch(error){
-            if(current())stale(favoritePartialHint({reason:error?.message}));
-            else if(session===boundSession&&rev===epoch&&room) say("작성 연결 또는 대화 내용 확인을 완료하지 못했어요.");
+            if(current())stale(discardQueuedNavigation(favoritePartialHint({reason:error?.message})));
+            else if(session===boundSession&&rev===epoch&&room) say(discardQueuedNavigation("작성 연결 또는 대화 내용 확인을 완료하지 못했어요."));
           }
         });
       });
@@ -5273,8 +5297,11 @@
         try{
           let candidate=await request("/rooms",{action:"favorite_prepare_auto",id:saved.id});
           if(!stillCurrent())return;
+          let selectedAuto=false;
           if(candidate?.state==="favorite_ready"){
-            if(candidate.favorite_id!==saved.id||!safeId(candidate.confirmation_id))throw Error("favorite_candidate_unverified");
+            if(candidate.favorite_id!==saved.id||!safeId(candidate.confirmation_id)||
+               ["room_id","room_access","write_evidence","bound_kind","cleanup","label"].some(key=>Object.hasOwn(candidate,key)))throw Error("favorite_candidate_unverified");
+            selectedAuto=true;
             running.phase("검색 결과 열기");
             candidate=await request("/rooms",{action:"favorite_select_auto",id:candidate.confirmation_id,favorite_id:saved.id});
             if(candidate?.state==="favorite_reactivated"&&(candidate.cleanup!==true||candidate.room_access!=="read_only"))
@@ -5283,15 +5310,18 @@
           if(!stillCurrent())return;
           if(await handleFavoriteFailure(candidate,saved,stillCurrent,stale))return;
           if(candidate?.state==="favorite_reactivated"){
-            if(candidate.cleanup===true)running.phase("대화 읽기");
+            if(selectedAuto?(candidate.cleanup!==true||candidate.room_access!=="read_only"||hasFavoriteEvidence(candidate)||Object.hasOwn(candidate,"recent_revalidate")):Object.hasOwn(candidate,"cleanup"))
+              throw Error("favorite_result_unverified");
+            if(selectedAuto)running.phase("대화 읽기");
             await acceptReactivatedFavorite(candidate,saved,stillCurrent);
-            if(candidate.cleanup===true&&stillCurrent()&&room===candidate.room_id){
+            if(selectedAuto&&stillCurrent()&&room===candidate.room_id){
+              roomCleanupPending=true;
               running.phase("검색어 정리");
               try{
                 const cleaned=await request("/rooms",{action:"favorite_cleanup_auto",id:room,favorite_id:saved.id});
                 if(cleaned?.state!=="favorite_cleaned"||cleaned.favorite_id!==saved.id)throw Error("cleanup");
-                if(stillCurrent())say("검색어 정리 완료 · 최근 목록은 새로고침해 주세요.");
-              }catch(_){if(stillCurrent()){roomNeedsReview=true;say("검색어 정리를 확인하지 못했어요. 목록을 새로고침해 주세요.");}}
+                if(stillCurrent()){roomCleanupPending=false;say("검색어 정리 완료 · 최근 목록은 새로고침해 주세요.");}
+              }catch(_){if(stillCurrent()){roomNeedsReview=true;markListStale("읽기 전용 · 검색어 정리 미완료. 목록을 새로고침해 주세요.");say(discardQueuedNavigation("검색어 정리를 확인하지 못했어요. 목록을 새로고침해 주세요."));}}
             }
             return;
           }
@@ -5300,7 +5330,18 @@
                !safeId(candidate.confirmation_id)||["label","recent","room_id","room_kind","room_access"].some(key=>Object.hasOwn(candidate,key)))
               throw Error("favorite_candidate_unverified");
             const accepted=await chooseFavorite("같은 이름의 열린 대화창을 찾았지만 저장한 즐겨찾기 방과의 연결은 확인되지 않았습니다. "+saved.name+" 창이 맞나요? 확인하면 이 창만 읽기 전용으로 열립니다. 새로운 검색이나 메시지 전송은 하지 않습니다.",stillCurrent);
-            if(accepted===null){stale("확인 시간이 지났거나 연결이 변경되어 방을 열지 않았어요.");return;}
+            if(accepted===null){
+              // An existing-window candidate owns no query or native action.
+              // Release only its exact current-session nonce on human timeout.
+              if(!stillCurrent())return;
+              try{
+                const cancelled=await request("/rooms",{action:"favorite_cancel",id:candidate.confirmation_id,favorite_id:saved.id});
+                if(!stillCurrent())return;
+                if(cancelled?.state!=="favorite_cancelled"||cancelled.favorite_id!==saved.id)throw Error("favorite_cancel_unverified");
+                stale("확인 시간이 지나 기존 대화창 열기를 취소했어요.");
+              }catch(_){if(stillCurrent())stale(discardQueuedNavigation("기존 대화창 확인이 종료됐지만 취소를 확인하지 못했어요. 목록을 새로고침해 주세요."));}
+              return;
+            }
             if(!stillCurrent())return;
             const d=await request("/rooms",{action:accepted?"favorite_confirm_existing":"favorite_cancel",
               id:candidate.confirmation_id,favorite_id:saved.id});

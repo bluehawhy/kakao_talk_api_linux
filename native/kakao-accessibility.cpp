@@ -9798,13 +9798,26 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 ScreenToClient(target,&local) && GetClientRect(target,&client) &&
                 PtInRect(&client,local) && local.x==client_point.x && local.y==client_point.y;
         };
-        const auto same_pointer=[&]() {
+        const auto observe_pointer=[&]() {
+            using O=FavoritePointerObservation;
             POINT cursor{}; RECT clip{};
-            return c.guard() && same_host() && hit_host==target &&
-                GetClipCursor(&clip) && PtInRect(&clip,point) &&
-                GetCursorPos(&cursor) && cursor.x==point.x && cursor.y==point.y &&
-                WindowFromPoint(point)==target && native_owned_point(c,point) && typed_input_idle();
+            reason="favorite_search_open_cursor_root_changed";
+            if(!c.guard()) return O::blocked;
+            reason="favorite_search_open_cursor_host_changed";
+            if(!same_host() || hit_host!=target) return O::blocked;
+            reason="favorite_search_open_cursor_clip_unverified";
+            if(!GetClipCursor(&clip) || !PtInRect(&clip,point)) return O::blocked;
+            reason="favorite_search_open_cursor_hit_changed";
+            if(WindowFromPoint(point)!=target || !native_owned_point(c,point)) return O::blocked;
+            reason="favorite_search_open_cursor_input_busy";
+            if(!typed_input_idle()) return O::blocked;
+            reason="favorite_search_open_cursor_read_unverified";
+            if(!GetCursorPos(&cursor)) return O::blocked;
+            reason="favorite_search_open_cursor_position_unverified";
+            if(cursor.x!=point.x || cursor.y!=point.y) return O::position_pending;
+            return O::ready;
         };
+        const auto same_pointer=[&]() {return observe_pointer()==FavoritePointerObservation::ready;};
         if(!c.guard() || !same_host() || WindowFromPoint(point)!=target || !typed_input_idle())
             return blocked("favorite_search_open_point_host_unverified");
         RECT clip{};
@@ -9816,9 +9829,11 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         if(!SetCursorPos(point.x,point.y))
             return blocked("favorite_search_open_cursor_move_unconfirmed");
         Sleep(50);
-        if(!same_pointer()) return blocked("favorite_search_open_cursor_position_unverified");
+        if(!favorite_pointer_settle(observe_pointer,[](DWORD delay){Sleep(delay);})) return blocked(reason);
         if(!prove()) return blocked(reason);
-        if(!same_pointer()) return blocked("favorite_search_open_cursor_position_unverified");
+        // Once the fresh row/overlap evidence has been acquired, a new
+        // pointer change is evidence to stop, not to move again or wait.
+        if(!same_pointer()) return blocked(reason);
 
         INPUT click[2]{};
         click[0].type=click[1].type=INPUT_MOUSE;
@@ -9901,7 +9916,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             [](DWORD delay){Sleep(delay);},same_pointer,main_left,interclick,dispatch_pair);
         switch(gesture) {
         case FavoriteMouseResult::cursor_changed:
-            return blocked("favorite_search_open_cursor_position_unverified");
+            return blocked(reason);
         case FavoriteMouseResult::first_uncertain:
             return blocked("favorite_search_open_first_click_unconfirmed");
         case FavoriteMouseResult::first_dispatched:
