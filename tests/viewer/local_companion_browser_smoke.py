@@ -57,8 +57,10 @@ def smoke(executable):
             es.enter_context(patch.dict("os.environ",{"KAKAO_LOCAL_INSTANCE":"isolated-v1","KAKAO_LOCAL_BRIDGE_TOKEN":BRIDGE}))
             es.enter_context(case.status_fixture())
             es.enter_context(patch.object(main,"reinstall_in_progress",return_value=False))
-            def logged(*args,report_source):
-                report_source("foreground_main");return "logged_in"
+            def logged(*args,report_source,initial_recent=None):
+                report_source("foreground_main")
+                if initial_recent is not None:initial_recent("synthetic-main")
+                return "logged_in"
             es.enter_context(patch.object(main,"account_state",side_effect=logged))
             case.rooms.list.return_value={
                 "state":"recent","list_state":"read","favorite_scope":"shared",
@@ -67,6 +69,10 @@ def smoke(executable):
                           "can_open":True,"favorite":False} for i in range(1,6)],
                 "favorites":[{"id":"F"*32,"name":"synthetic favorite","label":"synthetic favorite",
                               "favorite":True,"kind":"one_to_one","can_open":False}]}
+            case.rooms.capture_initial_recent.side_effect=[
+                {"initial_recent_state":"ready","initial_recent":case.rooms.list.return_value},
+                {"initial_recent_state":"fallback"}]
+            case.rooms.complete_initial_status.return_value={"initial_recent_state":"fallback"}
             favorite_calls=[]
             def action(owner,kind,token,auth,**kw):
                 auth()
@@ -129,7 +135,7 @@ def smoke(executable):
                     page.goto(ORIGIN+"/#"+BOOT,wait_until="domcontentloaded")
                     expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료",timeout=12000)
                     expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
-                    assert calls.count(("POST","rooms/refresh"))==1,calls
+                    assert calls.count(("POST","status"))==1 and calls.count(("POST","rooms/refresh"))==0,calls
                     assert page.url==ORIGIN+"/"
                     assert not page.locator("#app-register-code").is_visible()
                     expect(page.locator("#app-connection-badge")).to_have_text("로컬 연결 완료")
@@ -163,7 +169,7 @@ def smoke(executable):
                     expect(page.locator("#app-favorite-choice")).to_be_hidden()
                     assert not received,received
                     assert favorite_calls==[("favorite_prepare_auto","F"*32,None),("favorite_select_auto","A"*32,"F"*32),("favorite_cleanup_auto","Q"*32,"F"*32),("favorite_bind_search","F"*32,None),("favorite_select_write","C"*32,"F"*32),("favorite_cleanup_write","I"*32,"F"*32)]
-                    assert calls.count(("POST","rooms/refresh"))==1
+                    assert calls.count(("POST","rooms/refresh"))==0
                     page.locator("#local-screen-start").click()
                     expect(page.locator("#local-screen-frame iframe")).to_have_count(1,timeout=10000)
                     frame=page.frame_locator("#local-screen-frame iframe")
@@ -178,12 +184,12 @@ def smoke(executable):
                     expect(page.locator("#app-recent > li")).to_have_count(5,timeout=12000)
                     expect(page.locator("#local-screen-frame iframe")).to_have_count(0)
                     assert calls.count(("POST","session"))==2,calls
-                    assert calls.count(("POST","rooms/refresh"))==2,calls
+                    assert calls.count(("POST","status"))==2 and calls.count(("POST","rooms/refresh"))==1,calls
                     assert not any(method=="GET" and path.startswith("rooms") for method,path in calls)
                     assert not offsite and not errors,(len(offsite),errors)
                     assert case.current.draft.call_count==0 and case.current.send.call_count==0
                     assert not any(path in {"enroll","action","photo"} for method,path in calls)
-                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; room_read=2; auto_favorite_search=1; explicit_write_link=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
+                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; initial_fast=1; initial_fallback=1; room_read=2; auto_favorite_search=1; explicit_write_link=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
                 finally:b.close()
             revoke(BRIDGE,data["device_id"],data["device_token"],registry=case.registry)
     finally:

@@ -10,7 +10,7 @@ import hashlib
 LOCAL_ORIGIN = "http://127.0.0.1:8080"
 LOCAL_API_BASE = LOCAL_ORIGIN + "/local/api"
 # Re-audit every production frontend change before accepting its rendered copy.
-SOURCE_SHA256 = "086fc884abba362c74bba759357681bf40173d33b5fb60416c78b2fd2cb7716a"
+SOURCE_SHA256 = "8834a301499295b25f8fc4b5a38f1481abdd311ad412abf0718f45ccfc39bedc"
 
 
 def _once(source: str, anchor: str, replacement: str) -> str:
@@ -207,10 +207,14 @@ def render_local_web(source: str) -> str:
                    '...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"same-origin"});}')
     source = _block(source, "      async function migrateFavorites(){", "      function favoritePartialHint(data){",
                     "      async function migrateFavorites(){return false;}\n")
-    status_anchor = ('        const d=await readAppStatus().catch(error=>{\n'
-                     '          if(session){account="unknown";windowOnly=false;markAccountUnverified();}\n'
+    status_anchor = ('        const d=await readAppStatus(bootstrap).catch(error=>{\n'
+                     '          if(session===boundSession&&epoch===boundEpoch&&session){\n'
+                     '            if(bootstrap){initialRecentAttempted=true;initialRecentIntent=null;}\n'
+                     '            account="unknown";windowOnly=false;markAccountUnverified();\n'
+                     '          }\n'
                      '          throw error;\n'
-                     '        }),i=d.installation||{},reason=d.account_state_reason;')
+                     '        }).finally(()=>{if(session===boundSession&&epoch===boundEpoch)initialBootstrapInFlight=false;}),i=d.installation||{},reason=d.account_state_reason;\n'
+                     '        if(session!==boundSession||epoch!==boundEpoch||!session)return;')
     source = _once(source, status_anchor,
                    '        localStartProof=null;\n'+status_anchor+'\n        rememberLocalStartStatus(d);')
     source = _once(source, '      if(typeof createWindowsBuildPanel==="function"){',

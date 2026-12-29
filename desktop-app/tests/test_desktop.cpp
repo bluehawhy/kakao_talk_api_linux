@@ -38,6 +38,7 @@ public:
     int explicitRefreshCalls=0,foregroundReadCalls=0,legacyRoomReadCalls=0,initialFavoritesCalls=0,initialFavoritesVariant=0,statusCalls=0;
     bool roomListFailure=false,roomListUnverified=false,statusFailure=false;
     bool deferStatus=false,deferRecent=false,serverSendActive=false,favoriteSearchActive=false;
+    int bootstrapVariant=0,statusPostCalls=0,statusGetCalls=0;
     QString loginReason="uia_verified";
     std::function<void()> pendingStatusReply,pendingRecentReply;
     int installationStage=3,wineCalls=0,kakaoCalls=0,startCalls=0,loginCalls=0;
@@ -79,6 +80,9 @@ public:
         }
         else if(path=="/v1/desktop-app/status") {
             ++statusCalls;
+            if(method=="POST"){++statusPostCalls;if(!body.isEmpty()){result.status=422;done(result);return;}
+                if(bootstrapVariant==7){result.status=405;done(result);return;}}
+            else if(method=="GET")++statusGetCalls;
             if(statusFailure){result.status=503;done(result);return;}
             result.body={{"installation",QJsonObject{
                 {"client_ready",installationStage==3},{"wine_install_available",installationStage==0},
@@ -88,6 +92,21 @@ public:
                 {"server_send_active",serverSendActive},{"favorite_search_active",favoriteSearchActive}};
             if(!processState.isEmpty())result.body["client_process_state"]=processState;
             if(!windowState.isEmpty())result.body["client_window_state"]=windowState;
+            if(method=="POST"&&bootstrapVariant&&bootstrapVariant!=7){
+                if(!loggedIn)result.body["initial_recent_state"]="pending";
+                else if(bootstrapVariant==2)result.body["initial_recent_state"]="fallback";
+                else if(bootstrapVariant==3)result.body["initial_recent_state"]="blocked";
+                else if(bootstrapVariant==4)result.body["initial_recent_state"]="consumed";
+                else {
+                    auto recent=listing(true);auto rows=recent.value("rooms").toArray();auto saved=recent.value("favorites").toArray();
+                    for(int i=0;i<rows.size();++i){auto row=rows.at(i).toObject();if(!row.contains("favorite"))row["favorite"]=false;rows.replace(i,row);}
+                    for(int i=0;i<saved.size();++i){auto row=saved.at(i).toObject();row["label"]=row.value("name");saved.replace(i,row);}
+                    if(bootstrapVariant==9&&!rows.isEmpty())rows.replace(1,rows.at(0));
+                    recent["rooms"]=rows;recent["favorites"]=saved;
+                    if(bootstrapVariant==5)recent["list_state"]="unverified";
+                    result.body["initial_recent_state"]="ready";result.body["initial_recent"]=recent;
+                }
+            }
         }
         else if(path=="/v1/desktop-app/wine/install"){++wineCalls;}
         else if(path=="/v1/desktop-app/kakao/install"){++kakaoCalls;}
@@ -1018,6 +1037,43 @@ private slots:
             btn("refreshRooms")->click();QCOMPARE(api.explicitRefreshCalls,2);
         }
         QCOMPARE(recent->count(),5);QCOMPARE(api.foregroundReadCalls,0);
+        QCOMPARE(api.openCalls,0);QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
+    }
+    void initialStatusBootstrap_data(){
+        QTest::addColumn<int>("variant");
+        QTest::newRow("ready-no-extra-refresh")<<1;QTest::newRow("fallback-one-refresh")<<2;
+        QTest::newRow("blocked-no-retry")<<3;QTest::newRow("consumed-no-retry")<<4;
+        QTest::newRow("malformed-ready-no-retry")<<5;QTest::newRow("login-pending-then-ready")<<6;
+        QTest::newRow("legacy-http405")<<7;QTest::newRow("stale-ready-auth")<<8;QTest::newRow("duplicate-ready-row")<<9;
+    }
+    void initialStatusBootstrap(){
+        QFETCH(int,variant);FakeApi api;api.favorite=recentId(2);api.bootstrapVariant=variant;
+        api.loggedIn=variant!=6;api.windowState="main";api.deferStatus=variant==8;
+        MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/bootstrap-%1").arg(variant));
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();
+        auto *recent=window.findChild<QListWidget*>("recentRooms");
+        QCOMPARE(api.statusPostCalls,1);
+        if(variant==8){
+            QCOMPARE(recent->count(),0);api.setViewerToken("changed-session");api.deferStatus=false;api.pendingStatusReply();
+            QCOMPARE(recent->count(),0);QVERIFY(!recent->isEnabled());QCOMPARE(api.explicitRefreshCalls,0);return;
+        }
+        if(variant==7){
+            QCOMPARE(recent->count(),0);QCOMPARE(api.statusGetCalls,0);QCOMPARE(api.explicitRefreshCalls,0);
+            btn("refreshInstallation")->click();QCOMPARE(api.statusGetCalls,1);QCOMPARE(api.statusPostCalls,1);
+        }
+        if(variant==6){
+            QCOMPARE(recent->count(),0);QCOMPARE(api.explicitRefreshCalls,0);api.loggedIn=true;
+            btn("refreshInstallation")->click();QCOMPARE(api.statusPostCalls,2);
+        }
+        const bool loaded=variant==1||variant==2||variant==6||variant==7;
+        const int refreshes=variant==2||variant==7?1:0;
+        QCOMPARE(recent->count(),loaded?5:0);QCOMPARE(api.explicitRefreshCalls,refreshes);
+        const int posts=api.statusPostCalls,gets=api.statusGetCalls;
+        btn("refreshInstallation")->click();btn("refreshInstallation")->click();
+        QCOMPARE(api.statusPostCalls,posts);QCOMPARE(api.statusGetCalls,gets+2);QCOMPARE(api.explicitRefreshCalls,refreshes);
+        btn("refreshRooms")->click();QCOMPARE(api.explicitRefreshCalls,refreshes+1);QCOMPARE(recent->count(),5);
         QCOMPARE(api.openCalls,0);QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
     }
     void manualRecentRefreshAndStaleList(){

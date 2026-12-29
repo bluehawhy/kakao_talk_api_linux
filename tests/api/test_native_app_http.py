@@ -94,6 +94,60 @@ class NativeAppHttpTests(TestCase):
                 process.assert_not_called()
                 write.assert_not_called()
 
+    def test_initial_status_http_auth_ready_and_ordinary_get_never_bootstraps(self):
+        self.assertEqual(self.client.post(P+"/status",json={}).status_code,401)
+        self.rooms.capture_initial_recent.assert_not_called()
+        headers=self.native()
+        recent={"state":"recent","list_state":"read","rooms":[],"favorites":[],"favorite_scope":"shared"}
+        self.rooms.capture_initial_recent.return_value={"initial_recent_state":"ready","initial_recent":recent}
+        def account(*args,report_source,initial_recent=None):
+            report_source("foreground_main")
+            if initial_recent is not None:initial_recent("synthetic-target")
+            return "logged_in"
+        with self.status_fixture(),patch.object(main,"account_state",side_effect=account) as observe:
+            response=self.client.post(P+"/status",headers=headers,json={})
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.headers["Cache-Control"],"no-store")
+            data=response.json();self.assertEqual(data["account_state"],"logged_in")
+            self.assertEqual(data["initial_recent_state"],"ready");self.assertEqual(data["initial_recent"],recent)
+            self.assertEqual(self.rooms.capture_initial_recent.call_count,1)
+            self.rooms.complete_initial_status.assert_not_called()
+            self.assertIn("initial_recent",observe.call_args.kwargs)
+            data=self.client.get(P+"/status",headers=headers).json()
+            self.assertNotIn("initial_recent_state",data);self.assertNotIn("initial_recent",observe.call_args.kwargs)
+            self.assertEqual(self.rooms.capture_initial_recent.call_count,1)
+            self.assertEqual(self.client.post(P+"/status",headers=headers,json={"force":True}).status_code,422)
+            self.rooms.list.assert_not_called();self.current.send.assert_not_called()
+
+    def test_initial_status_non_login_does_not_consume_and_behind_main_falls_back(self):
+        headers=self.native()
+        self.rooms.complete_initial_status.return_value={"initial_recent_state":"fallback"}
+        def positive(*args,report_source,**kwargs):
+            report_source("background_main");return "logged_in"
+        with self.status_fixture(),patch.object(main,"account_state",return_value="login_required") as observe:
+            data=self.client.post(P+"/status",headers=headers,json={}).json()
+            self.assertEqual(data["account_state"],"login_required");self.assertNotIn("initial_recent_state",data)
+            self.rooms.complete_initial_status.assert_not_called()
+            observe.side_effect=positive
+            data=self.client.post(P+"/status",headers=headers,json={}).json()
+            self.assertEqual(data["account_state_source"],"background_main")
+            self.assertEqual(data["initial_recent_state"],"fallback");self.assertNotIn("initial_recent",data)
+            self.rooms.complete_initial_status.assert_called_once()
+            self.rooms.capture_initial_recent.assert_not_called();self.rooms.list.assert_not_called()
+
+    def test_initial_status_lifecycle_change_drops_ready_receipt(self):
+        headers=self.native()
+        self.rooms.capture_initial_recent.return_value={"initial_recent_state":"ready","initial_recent":{"state":"recent"}}
+        with self.status_fixture() as raw,patch.object(main,"account_state") as observe:
+            def changes(*args,report_source,initial_recent=None):
+                report_source("foreground_main");initial_recent("synthetic-target")
+                raw["installation"]["stage"]="launching"
+                return "logged_in"
+            observe.side_effect=changes
+            data=self.client.post(P+"/status",headers=headers,json={}).json()
+            self.assertEqual(data["account_state"],"unknown")
+            self.assertNotIn("initial_recent",data);self.assertNotIn("initial_recent_state",data)
+
     def test_status_unknown_never_infers_ready_from_process(self):
         headers=self.native()
         with self.status_fixture() as raw, patch.object(main,"account_state",return_value="unknown"), \

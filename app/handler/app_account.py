@@ -17,7 +17,7 @@ from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain
 
 
-def _main_state(target, desktop, authorize):
+def _main_state(target, desktop, authorize, *, initial_recent=None):
     focus=target.focus
     shell=shell_identity(focus.window,focused=True)
     authorize()
@@ -35,6 +35,13 @@ def _main_state(target, desktop, authorize):
     authorize()
     if _measure("main",None,desktop)!=target:
         return "unknown"
+    # An explicit first-session bootstrap may substitute a freshly verified
+    # signed-in Chats Name capture for the public-only panel observation.
+    # The independent login-form exclusion above still runs. The callback
+    # can only succeed with two identical exact-root recent snapshots.
+    if not form and initial_recent is not None and initial_recent(target):
+        authorize()
+        return "logged_in"
     # Keep the normal header/list path. Some Wine providers expose only
     # a named List or DataGrid, which is sufficient for status, not actions.
     try:
@@ -82,7 +89,7 @@ def _main_list_state(target,desktop,authorize):
     return receipt["state"] if receipt["state"] in {"logged_in","login_required"} else "unknown"
 
 
-def account_state(current,authorize,*,report_source=lambda source:None):
+def account_state(current,authorize,*,report_source=lambda source:None,initial_recent=None):
     """Fresh foreground or exact mapped background-main UIA; never activate.
 
     A hidden/minimized main, popup, ambiguous owner, or unavailable provider
@@ -103,7 +110,7 @@ def account_state(current,authorize,*,report_source=lambda source:None):
             except (DesktopError,ValueError,OSError,KeyError):
                 main=None
             if main is not None and main.native.foreground and main.focus.window==active:
-                return verified(_main_state(main,desktop,authorize),"foreground_main")
+                return verified(_main_state(main,desktop,authorize,initial_recent=initial_recent),"foreground_main")
             try:
                 focus=current_focus()
                 if focus.window==active:

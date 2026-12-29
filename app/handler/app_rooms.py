@@ -318,6 +318,9 @@ class Session:
     # Old exact recent rows are display receipts only until a new explicit
     # row selection fully revalidates the selected composite Name/root.
     revalidate_recent: bool = False
+    # One explicit initial status bootstrap per authenticated viewer, never
+    # a polling permission or a cached native observation.
+    initial_status_consumed: bool = False
     previews: set = field(default_factory=set)
     draft_pending: bool = False
     pending_request: str | None = None
@@ -592,6 +595,135 @@ class AppRooms:
         return {"id":ticket,"name":entry.name,"label":entry.label,"favorite":favorite,
                 "can_open":valid and sum(e.name==entry.name for e in entries)==1}
 
+    @staticmethod
+    def _initial_status_result(state,reason=None,recent=None):
+        result={"initial_recent_state":state}
+        if reason is not None:
+            result["initial_recent_reason"]=reason
+        if state=="ready":
+            result["initial_recent"]=recent
+        return result
+
+    def _initial_status_consumed(self,session):
+        return bool(session.initial_status_consumed or session.snapshot is not None or session.tickets or
+                    session.ready or session.revalidate_recent or session.active is not None)
+
+    def complete_initial_status(self,owner,authorize,*,result=None,refresh_guard=None):
+        """Consume first positively verified login even when fast read was unavailable."""
+        with desktop_transaction(timeout=.3):
+            authorize()
+            session=self._session(owner)
+            if self._initial_status_consumed(session):
+                session.initial_status_consumed=True
+                return self._initial_status_result("consumed")
+            session.initial_status_consumed=True
+            if result is not None and result.get("initial_recent_state")=="blocked":
+                return result
+            try:
+                if refresh_guard is not None:
+                    refresh_guard()
+                authorize()
+                self._expire_favorite_searches()
+                if self.favorite_search_active(include_owned=True) or session.owned_query is not None:
+                    reject("app_favorite_search_pending")
+                if session.draft_pending:
+                    reject("app_recent_draft_pending")
+                self._guard_recent_refresh(session,authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                authorize()
+                return self._initial_status_result("blocked",_safe_list_reason(exc))
+            return result or self._initial_status_result("fallback")
+
+    def capture_initial_recent(self,owner,target,authorize,*,principal=None,refresh_guard=None):
+        """Read two exact Chats snapshots in the status transaction, without native actions.
+
+        Called only after the account probe has excluded the protected login
+        form and measured the same actual foreground main Native target. A
+        regular status poll never calls this. No previous-session snapshot,
+        query clearing, tab switch or foreground/raise command is permitted.
+        """
+        started=time.monotonic()
+        phase="eligibility"
+        def mark(name):
+            nonlocal started
+            now=time.monotonic()
+            print("KAKAO_APP_BOOTSTRAP_LATENCY",name,int((now-started)*1000),flush=True)
+            started=now
+        def end(state,reason=None,recent=None):
+            print("KAKAO_APP_BOOTSTRAP",state,phase,reason or "none",flush=True)
+            return self._initial_status_result(state,reason,recent)
+        def protected(session):
+            if refresh_guard is not None:
+                refresh_guard()
+            authorize()
+            self._expire_favorite_searches()
+            if self.favorite_search_active(include_owned=True) or session.owned_query is not None:
+                reject("app_favorite_search_pending")
+            if session.draft_pending:
+                reject("app_recent_draft_pending")
+            self._guard_recent_refresh(session,authorize)
+        with desktop_transaction(timeout=.3):
+            authorize()
+            session=self._session(owner)
+            if self._initial_status_consumed(session):
+                session.initial_status_consumed=True
+                return end("consumed")
+            try:
+                protected(session)
+                desktop=self.current.hybrid.desktop
+                if (not isinstance(target,Target) or target.scope!="main" or not target.native.foreground or
+                        not _installed_main_mapping(target) or _x11_foreground()!=target.focus.window):
+                    return end("fallback")
+                # Active and topmost are independent facts. Never raise a
+                # covered/reordered main on this read-only fast path.
+                stack=_stacking()
+                if not stack or stack[-1]!=target.focus.window:
+                    return end("fallback")
+                shell=shell_identity(target.focus.window,focused=True)
+                if (shell.id,shell.pid,shell.process_start,shell.title)!=(target.focus.window,target.focus.pid,
+                        target.focus.process_start,target.focus.title):
+                    return end("blocked","app_room_list_changed")
+                active=ActiveMain(shell,authorize,desktop)
+                active._check_identity((target.native.hwnd,target.native.pid))
+                if active.geometry!=target.rect:
+                    return end("blocked","app_room_list_changed")
+                def capture():
+                    # Native mode refuses non-Chats and uncertain/nonempty
+                    # search state *before* collecting any private row Names.
+                    data=active.snapshot_recent_names()
+                    return (active.shell,active.identity,active.geometry,project(data))
+                mark("eligibility")
+                phase="first_snapshot"
+                first=capture();mark(phase)
+                phase="second_snapshot"
+                protected(session)
+                second=capture();mark(phase)
+                phase="final_identity"
+                protected(session)
+                if (first!=second or _measure("main",None,desktop)!=target or not _installed_main_mapping(target) or
+                        _stacking()!=stack or _x11_foreground()!=target.focus.window):
+                    reject("app_room_list_changed")
+                protected(session)
+                mark(phase)
+                phase="publication"
+                records=self.registry.list_favorites(principal)
+                authorize()
+                receipt=self._publish_recent(session,first,records,authorize)
+                session.initial_status_consumed=True
+                mark(phase)
+                return end("ready",recent=receipt)
+            except (NamedChatError,DesktopError,OSError,ValueError,KeyError,TypeError) as exc:
+                authorize()
+                code=getattr(exc,"code",str(exc))
+                # Only a pre-dispatch unavailable/other Chats tab observation
+                # may use the existing standard initial refresh. A known
+                # nonempty query, changed proof, guard or later failed sample
+                # never earns an automatic second attempt.
+                if phase=="first_snapshot" and code in {"initial_recent_not_chats","initial_recent_search_unverified",
+                        "navigation_uia_unavailable","app_chat_list_required","app_search_edit_missing"}:
+                    return end("fallback")
+                return end("blocked",_safe_list_reason(exc))
+
     def list(self,owner,authorize,*,principal=None,foreground_only=False,refresh=False,refresh_guard=None):
         with desktop_transaction(timeout=5):
             authorize()
@@ -606,6 +738,7 @@ class AppRooms:
             # Any observation invalidates the old list action proof on failure.
             # A read-only GET is not a request to leave the selected chat.
             if refresh:
+                session.initial_status_consumed=True
                 try:
                     if refresh_guard is not None:
                         refresh_guard()

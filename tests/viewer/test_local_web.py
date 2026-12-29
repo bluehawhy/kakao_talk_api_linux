@@ -42,7 +42,7 @@ class LocalWebTests(unittest.TestCase):
         # preserving its own independently proven start-button eligibility.
         self.assertIn('id="app-account-diagnostic"',self.local)
         self.assertIn('launching:"창 확인 중 · 계정 확인 대기"',self.local)
-        self.assertIn('localStartProof=null;\n        const d=await readAppStatus()',self.local)
+        self.assertIn('localStartProof=null;\n        const d=await readAppStatus(bootstrap)',self.local)
         self.assertIn('rememberLocalStartStatus(d);',self.local)
         self.assertIn('credentials:"same-origin"', self.local)
         self.assertIn('pendingKey="kakaoGeneralPending-v1"', self.local)
@@ -50,7 +50,7 @@ class LocalWebTests(unittest.TestCase):
         for guard in ('request("/rooms/refresh",{})','if(ui.compose.value||photo)', 'normalizeChatMessage(ui.compose.value)===flowText',
                       'roomNeedsReview||staged||uncertain||pending||pendingBroken||photo',
                       'request("/send/"+pending)', 'requestFlow("/send-flow",{room_id:selected,text,request_id:id})','request("/photo",file',
-                      'rows=d.rooms.slice(0,5);favs=d.favorites;', 'expectInitialRecent(d)', 'scheduleInitialRecent()', 'roomsRead({initial:true})', 'await loadSavedFavorites();', 'await request("/favorites")', 'favorite_metadata_unverified'):
+                      'rows=d.rooms.slice(0,5);favs=d.favorites;', 'completeInitialRecent(d,bootstrap)', 'request("/status",bootstrap?{}:undefined)', 'scheduleInitialRecent()', 'roomsRead({initial:true})', 'await loadSavedFavorites();', 'await request("/favorites")', 'favorite_metadata_unverified'):
             self.assertIn(guard, self.local)
 
     def test_read_only_favorite_capability_and_compose_photo_send_fences_survive_local_transform(self):

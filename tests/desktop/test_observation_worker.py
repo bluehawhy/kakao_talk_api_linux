@@ -28,6 +28,17 @@ class ObservationWorkerTests(TestCase):
         self.assertIsNone(worker.observe(self.args,{**self.env,"KAKAO_MAIN_CONTEXT_XID":"12"},2.0))
         self.assertIsNone(worker.observe(self.args,{**self.env,"KAKAO_UIA_WORKER":"0"},2.0))
         self.assertEqual(self.exchange.call_count,2)
+    def test_recent_bootstrap_mode_reuses_read_only_worker_and_propagates_refusal(self):
+        worker.observe(self.args,self.env,2.0)
+        self.exchange.return_value=(95,b"")
+        result=worker.observe((*worker._PROGRAM,"inspect_recent_panel","가"),self.env,2.0)
+        self.assertEqual(result.returncode,95)
+        self.assertEqual(result.stdout,b"")
+        self.launch.assert_called_once()
+        self.assertEqual(self.exchange.call_count,2)
+        self.assertIsNone(worker.observe((*worker._PROGRAM,"inspect_recent_panel","가","extra"),self.env,2.0))
+        self.assertEqual(self.exchange.call_count,2)
+
     def test_worker_start_failure_and_timeout(self):
         self.launch.side_effect=OSError("synthetic")
         self.assertIsNone(worker.observe(self.args,self.env,2.0))

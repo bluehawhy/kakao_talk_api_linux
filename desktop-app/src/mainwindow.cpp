@@ -289,6 +289,31 @@ bool validFavoriteRecent(const QJsonObject &receipt,const QString &id,const QStr
     return selected==1;
 }
 
+bool validInitialRecent(const QJsonObject &receipt){
+    if(receipt.value("state")!="recent"||receipt.value("list_state")!="read"||receipt.value("favorite_scope")!="shared"||
+       !receipt.value("rooms").isArray()||!receipt.value("favorites").isArray())return false;
+    const auto rows=receipt.value("rooms").toArray();
+    if(rows.size()>5)return false;
+    QHash<QString,QString> favoriteNames;
+    QSet<QString> rowIds;
+    for(const auto &value:receipt.value("favorites").toArray()){
+        const auto row=value.toObject();const auto id=row.value("id").toString();
+        if(!validFavoriteRow(row)||row.value("label")!=row.value("name")||!row.value("can_open").isBool()||favoriteNames.contains(id))return false;
+        favoriteNames.insert(id,row.value("name").toString());
+    }
+    for(const auto &value:rows){
+        const auto row=value.toObject();const auto id=row.value("id").toString(),name=row.value("name").toString(),label=row.value("label").toString();
+        if(!roomReceiptId(id)||rowIds.contains(id)||!validRoomTitle(name)||label.isEmpty()||label.toUcs4().size()>4096||
+           !row.value("can_open").isBool()||!row.value("favorite").isBool())return false;
+        rowIds.insert(id);
+        if(row.value("favorite")==true){
+            const auto fid=row.value("favorite_id").toString();
+            if(!favoriteNames.contains(fid)||favoriteNames.value(fid)!=name)return false;
+        }else if(row.contains("favorite_id"))return false;
+    }
+    return true;
+}
+
 // Match the server's scalar limit and printable-character contract. LF
 // represents a message line break; only an actual CRLF pair is normalized.
 bool normalizeMessage(const QString &text,QString *normalized,bool requireBody=true){
@@ -622,7 +647,7 @@ void MainWindow::connectServer(){
     request("POST","/v1/desktop-app/session",{},[this](const ApiResult &r){
         const QString token=r.body.value("session_token").toString();
         if(!r.ok()||token.isEmpty()){fail(r,tr("서버 연결"));return;}
-        api_->setViewerToken(token.toUtf8());connectionAuthGeneration_=api_->authGeneration();initialRecentAttempted_=false;resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 저장된 즐겨찾기 확인 중…"));readInitialFavorites();
+        api_->setViewerToken(token.toUtf8());connectionAuthGeneration_=api_->authGeneration();initialRecentAttempted_=false;initialBootstrapAvailable_=true;resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 저장된 즐겨찾기 확인 중…"));readInitialFavorites();
     });
 }
 void MainWindow::disconnectServer(){
@@ -640,9 +665,17 @@ void MainWindow::disconnectServer(){
 void MainWindow::refreshInstallation(){
     if(!connected_||busy_||favoriteFlow_||connectionAuthGeneration_!=api_->authGeneration()||!api_->hasDeviceToken()||!api_->hasViewerToken())return;
     const auto generation=connectionAuthGeneration_;
-    request("GET","/v1/desktop-app/status",{},[this,generation](const ApiResult &r){
+    const bool bootstrap=!initialRecentAttempted_&&initialBootstrapAvailable_&&!prepareFlow_&&roomId_.isEmpty()&&
+        !staged_&&!draftUncertain_&&pendingId_.isEmpty()&&composerText(compose_).isEmpty();
+    request(bootstrap?"POST":"GET","/v1/desktop-app/status",{},[this,generation,bootstrap](const ApiResult &r){
         if(!connected_||generation!=connectionAuthGeneration_)return;
         if(generation!=api_->authGeneration()){accountLoggedIn_=false;markRoomsStale();return;}
+        if(bootstrap&&(r.status==404||r.status==405)){
+            // Older server has GET status only. Do not dispatch any
+            // automatic second request after failure. The next explicit
+            // status check can safely use GET with legacy one-shot logic.
+            initialBootstrapAvailable_=false;
+        }
         if(!r.ok()){installationTimer_->stop();accountLoggedIn_=false;markRoomsStale();fail(r,tr("설치 상태 조회"));return;}
         const bool previouslyLoggedIn=accountLoggedIn_;
         auto data=r.body.value("installation").toObject();clientReady_=data.value("client_ready").toBool();accountLoggedIn_=clientReady_&&r.body.value("account_state").toString()=="logged_in";
@@ -654,7 +687,7 @@ void MainWindow::refreshInstallation(){
         installation_->setText(data.value("label").toString(tr("설치 상태 미확인"))+ (clientReady_?(accountLoggedIn_?tr(" · 로그인 확인"):tr(" · 실행 확인 (로그인 미확인)")):QString()));
         if(prepareFlow_){
             if(accountLoggedIn_){clearPrepareFlow();installationTimer_->stop();status(tr("이미 로그인되어 있습니다. 최근 채팅 목록을 조회하세요."));
-                if(r.body.value("client_window_state")!="unknown")maybeInitialRecent(r.body);return;}
+                if(r.body.value("client_window_state")!="unknown")maybeInitialRecent(r.body,bootstrap);return;}
             if(data.value("result").toString()=="failed"&&(wineRequested_||kakaoRequested_||startRequested_)){
                 clearPrepareFlow();installationTimer_->stop();status(tr("설치 또는 실행 실패. 상태를 확인하고 다시 준비 요청하세요."));return;
             }
@@ -670,7 +703,7 @@ void MainWindow::refreshInstallation(){
         else if(process=="running")status(tr("카카오톡은 실행 중입니다. 창과 로그인 상태를 확인하지 못했습니다."));
         else if(process=="unknown"&&data.value("package_installed").toBool())status(tr("카카오톡 실행/로그인 상태를 확인하지 못했습니다."));
         else if(!clientReady_&&(wineInstall_||kakaoInstall_))status(tr("서버 설치가 필요합니다. 카카오톡 준비를 눌러 주세요."));
-        if(accountLoggedIn_&&r.body.value("client_window_state")!="unknown")maybeInitialRecent(r.body);
+        if(accountLoggedIn_&&r.body.value("client_window_state")!="unknown")maybeInitialRecent(r.body,bootstrap);
     });
 }
 void MainWindow::clearPrepareFlow(){
@@ -779,7 +812,7 @@ void MainWindow::readInitialFavorites(){
         refreshInstallation();
     });
 }
-void MainWindow::maybeInitialRecent(const QJsonObject &receipt){
+void MainWindow::maybeInitialRecent(const QJsonObject &receipt,bool bootstrapRequested){
     // A new authenticated session gets one initial foreground read only
     // after positive account evidence. No retry after dispatch, including
     // failure, until the user explicitly refreshes or creates a new session.
@@ -790,6 +823,24 @@ void MainWindow::maybeInitialRecent(const QJsonObject &receipt){
        busy_||favoriteFlow_||prepareFlow_||!roomId_.isEmpty()||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()){
         status(tr("현재 작업 상태를 보호하기 위해 자동 조회를 건너뜁니다. 이후 목록 새로고침을 눌러 주세요."));
         return;
+    }
+    const auto marker=receipt.value("initial_recent_state");
+    if(!marker.isUndefined()){
+        if(!bootstrapRequested||!marker.isString()){
+            status(tr("초기 최근 채팅 조회 결과를 확인하지 못했습니다. 목록 새로고침을 눌러 주세요."));return;
+        }
+        if(marker=="ready"){
+            const auto recent=receipt.value("initial_recent").toObject();
+            if(!validInitialRecent(recent)){
+                status(tr("초기 최근 채팅 목록을 검증하지 못했습니다. 목록 새로고침을 눌러 주세요."));return;
+            }
+            resetRoom();applyRooms(recent);return;
+        }
+        if(marker!="fallback"||receipt.contains("initial_recent")){
+            status(tr("자동 최근 채팅 조회를 건너뜁니다. 목록 새로고침을 눌러 주세요."));return;
+        }
+    }else if(receipt.contains("initial_recent")){
+        status(tr("초기 최근 채팅 조회 결과를 확인하지 못했습니다. 목록 새로고침을 눌러 주세요."));return;
     }
     loadRooms(true);
 }

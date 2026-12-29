@@ -224,9 +224,16 @@ class ActiveMain:
         except DesktopCommandError as exc:
             # Keep the public mode and exit status, never the argument or output.
             print("KAKAO_UIA_PANEL_FAILURE",mode,exc.kind,"exit",exc.returncode,flush=True)
-            if mode in {"inspect_names_panel","inspect_names_for_title_panel"} and exc.kind=="exit" and exc.returncode==92:
-                self.guard()
-                raise DesktopError("navigation_uia_unavailable") from exc
+            if exc.kind=="exit":
+                refusal=None
+                if mode in {"inspect_names_panel","inspect_names_for_title_panel","inspect_recent_panel"} and exc.returncode==92:
+                    refusal="navigation_uia_unavailable"
+                elif mode=="inspect_recent_panel":
+                    refusal={93:"initial_recent_not_chats",94:"initial_recent_search_unverified",
+                             95:"app_clear_chat_search",96:"app_room_list_changed"}.get(exc.returncode)
+                if refusal is not None:
+                    self.guard()
+                    raise DesktopError(refusal) from exc
             raise DesktopError("navigation_native_probe_failed") from exc
         try:
             data=parse(raw,include_names=names,include_panel=True)
@@ -312,6 +319,15 @@ class ActiveMain:
         if data.get("name_scope")!="signed_in_main":
             print("KAKAO_SEARCH_NAMES scope_unavailable",data.get("_native_view"),flush=True)
             raise DesktopError("navigation_uia_unavailable")
+        return self._bind_frame(data)
+
+    def snapshot_recent_names(self):
+        """Read Names only from this proven, currently unfiltered Chats panel."""
+        data=self._frame("inspect_recent_panel","가",names=True)
+        if data.get("name_scope")!="signed_in_main":
+            raise DesktopError("navigation_uia_unavailable")
+        if data.get("_native_view")!="chats":
+            raise DesktopError("initial_recent_not_chats")
         return self._bind_frame(data)
 
     def tab_row(self, target, data):
