@@ -95,6 +95,11 @@ class MediaParentRowsTests(TestCase):
         self.assertEqual(result["surface"],"uia_media_rows")
         self.assertEqual(result["media_count"],1)
         self.assertEqual(result["items"],[])
+        self.assertEqual(service.existing_room_structure_evidence(result,FOCUS.title),"scoped_media_row")
+        for invalid in ({**result,"media_count":0},{**result,"media_count":True},{**result,"media_count":25},
+                        {**result,"media_count":"1"},{**result,"surface":"detected_shapes"},
+                        {**result,"state":"read"},{**result,"room_name":"other-room"}):
+            self.assertIsNone(service.existing_room_structure_evidence(invalid,FOCUS.title))
         self.assertNotIn("합성발신자",str(result))
         pixels.assert_not_called();resize.assert_not_called()
 

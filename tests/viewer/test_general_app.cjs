@@ -19,10 +19,11 @@ const flowKey="kakaoPendingSendFlow-v1";
 const scope="a".repeat(64),favoriteKey="kakaoGeneralFavorites-v1:"+scope;
 function fixture(registered=false,reply={},stored={}){
   const nodes={},calls=[],manual=[],events={},scheduled=[],get=id=>nodes[id]??=new Node();
+  const fixtureExpiry=expiry();
   const routes={
-    "/device/check":()=>({registered,expires_at:expiry(),favorite_scope_id:registered?scope:undefined}),
-    "/enroll":()=>({registered:true,expires_at:expiry(),favorite_scope_id:scope}),
-    "/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:scope}),
+    "/device/check":()=>({registered,expires_at:fixtureExpiry,favorite_scope_id:registered?scope:undefined}),
+    "/enroll":()=>({registered:true,expires_at:fixtureExpiry,favorite_scope_id:scope}),
+    "/session":()=>({session_token:session,expires_at:fixtureExpiry,favorite_scope_id:scope}),
     "/privileged/session":()=>({session_token:privilege,expires_at:expiry()}),
     "/favorites":()=>({state:"favorites",favorite_scope:"shared",favorites:[]}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
@@ -843,4 +844,50 @@ test("inline favorite confirmation expires, ignores stale or duplicate button cl
       assert.equal(f.calls.filter(c=>c.body?.action==="favorite_confirm").length,0);
     }
   }
+});
+
+test("confirmed existing favorite partial UIA read displays literal raw parent, photo and unresolved placeholder without sending",async()=>{
+  const saved={id:serverFavorite,name:"테스트 방",kind:"group",can_open:false};
+  const raw="합성 발신자, <b>합성 접근성 원문</b>\n오전 9:18";
+  let opens=0;
+  const reactivated=()=>({state:"favorite_reactivated",favorite_id:saved.id,name:saved.name,room_id:room,room_kind:"unknown",room_access:"read_only"});
+  const f=fixture(true,{"/rooms":body=>{
+    if(!body)return listed([saved]);
+    if(body.action==="favorite_open"){
+      opens++;
+      return opens===1?{state:"favorite_existing_candidate",verification:"existing_window",favorite_id:saved.id,name:saved.name,confirmation_id:confirmation}:reactivated();
+    }
+    assert.deepEqual(body,{action:"favorite_confirm_existing",id:confirmation,favorite_id:saved.id});
+    return reactivated();
+  },["/room?room_id="+room]:()=>({state:"room",room_id:room,name:saved.name,room_access:"read_only",read_state:"partial",messages:[
+    {direction:"incoming",status:"provider_conflict",text:null,raw_parent_name:raw,date:"not-a-verified-date",timestamp:"not-a-verified-time"},
+    {direction:"outgoing",status:"photo",text:null,date:null,timestamp:null},
+    {direction:null,status:"provider_conflict",text:null,date:null,timestamp:null}
+  ]})});
+  await flush();await f.el("rooms-refresh").fire("click");
+  f.world.window.confirm=()=>{throw Error("unexpected Chrome prompt");};
+  assert.match(await selectFavorite(f),/읽기 전용/);
+  for(const turn of [1,2]){
+    if(turn===2)assert.equal(await selectFavorite(f),undefined);
+    const bubbles=f.el("messages").children;
+    assert.equal(bubbles.length,3);
+    assert.equal(bubbles[0].children[0].textContent,"접근성 원문(본문 분리 미확인)");
+    assert.equal(bubbles[0].children[1].textContent,raw);
+    assert.equal(bubbles[0].children[1].children.length,0);
+    assert.equal(bubbles[0].children.length,2);
+    assert.equal(bubbles[1].children[0].textContent,"사진 · 미리보기 없음");
+    assert.equal(bubbles[1].children.length,1);
+    assert.equal(bubbles[2].children[0].textContent,"읽을 수 없는 메시지");
+    assert.equal(bubbles[2].children.length,1);
+    assert.match(f.el("room-access").textContent,/읽기 전용/);
+    assert.equal(f.el("compose").disabled,true);
+    assert.equal(f.el("pick-photo").disabled,true);
+    assert.equal(f.el("send").disabled,true);
+    assert.equal(f.el("photo-send").disabled,true);
+  }
+  f.el("compose").value="injected";await f.el("compose").fire("input");
+  await f.el("send").fire("click");await f.el("photo-send").fire("click");
+  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_open","favorite_confirm_existing","favorite_open"]);
+  assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,2);
+  assert.equal(f.calls.filter(c=>["/send-flow","/action","/photo"].includes(c.path)).length,0);
 });

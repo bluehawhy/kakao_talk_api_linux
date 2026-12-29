@@ -68,7 +68,7 @@
 {"state":"favorite_reactivated","favorite_id":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","room_id":"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR","name":"합성 대화방","room_kind":"unknown","room_access":"read_only"}
 ```
 
-이미 열린 정확한 이름의 고유 창은 있으나 현재 레코드와 연결하는 강한 증거가 없다면 `favorite_existing_candidate`, `verification:"existing_window"`, `favorite_id`, `confirmation_id`, `name`을 반환합니다. 아직 어떤 창도 활성화하지 않았습니다. 명시적으로 화면 내 해당 창을 확인했을 때만 `favorite_confirm_existing` (id=confirmation_id, favorite_id=저장 ID)을 요청하며 읽기 전용으로 제한합니다. 취소는 동일 `favorite_cancel`이고 기존 창 확인에는 검색어 변경이 없습니다. 동명·권한 변경·새 native incarnation은 자동 연결하지 않습니다. 서버가 재시작하면 과거 native pin은 소멸합니다.
+이미 열린 정확한 이름의 고유 창은 있으나 현재 레코드와 연결하는 강한 증거가 없다면 `favorite_existing_candidate`, `verification:"existing_window"`, `favorite_id`, `confirmation_id`, `name`을 반환합니다. 아직 어떤 창도 활성화하지 않았습니다. 명시적으로 화면 내 해당 창을 확인했을 때만 `favorite_confirm_existing` (id=confirmation_id, favorite_id=저장 ID)을 요청하며 읽기 전용으로 제한합니다. 실제 chat 구조를 native로 검증하는 단계에서 본문 해석 실패와 창 식별을 분리합니다. 동일 native scope/행/원문 재확인을 거친 unresolved 부모 Name이나 긍정적으로 증명된 media 행은 실제 chat 구조 증거로 인정할 수 있으나, 원문 자체를 `status:read`로 변환하거나 어떤 내용도 추정하지 않습니다. 본문 미확인/사진은 GET /room의 partial 데이터·원문 구분·placeholder로 표시합니다. 동일 foreground·렌더·방 종류 증거 및 권한 가드 불충족은 계속 차단합니다. 취소는 동일 `favorite_cancel`이고 기존 창 확인에는 검색어 변경이 없습니다. 동명·권한 변경·새 native incarnation은 자동 연결하지 않습니다. 서버가 재시작하면 과거 native pin은 소멸합니다.
 
 열린 창이 없으면 등록 서버의 저장 제목만 사용하여 정확한 메인 창의 빈 검색란을 확인한 뒤 native setter 또는 정확한 focused Edit를 대상으로 제한된 직접 입력을 한 번 수행합니다. 실제 UIA Value/문서/MSAA가 일치해야 하고 작업 검색어만 정확히 정리할 수 있어야 합니다. 완전히 확인된 유일한 실제 결과는 다음처럼 반환하며 아직 방을 열지 않았습니다.
 

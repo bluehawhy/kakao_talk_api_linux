@@ -986,9 +986,12 @@ class AppRooms:
             # A freshly confirmed unlinked window must first prove it
             # actually is a chat, not an arbitrary same-title popup.
             # Missing List/Document structure in Wine may be resolved by
-            # positively recognized native scoped bubbles (no text logs).
-            # Do not call _finish_open, which records a verified room, until
-            # this independent proof exists.
+            # positively scoped native conversation rows, independent of
+            # complete message-body readability. An exact repeated raw
+            # parent Name or independently proven media-only association
+            # corroborates chat structure but never parsed content or write
+            # rights. _finish_open still verifies the same actual painted
+            # room; type, foreground/stack and ownership fences remain.
             if pin is None:
                 from app.history import visible_bubbles
                 current=measured()
@@ -999,10 +1002,11 @@ class AppRooms:
                 if structure!=b"room_structure verified":
                     bubbles=visible_bubbles.capture(self.current.hybrid,target.focus.title,permitted,
                                                     expected_focus=target.focus)
-                    if not any(item.get("status") in {"read","photo","video","file"} and
-                               item.get("direction") in {"incoming","outgoing"} for item in bubbles.get("items",[])):
+                    evidence=visible_bubbles.existing_room_structure_evidence(bubbles,target.focus.title)
+                    if evidence is None:
                         reject("app_favorite_open_unconfirmed")
                     measured()
+                    print("KAKAO_APP_FAVORITE existing_window_structure",evidence,flush=True)
             # Positive previous pin or independently verified chat structure,
             # then the usual painted-bubble/room-kind verification.
             result=self.current._finish_open(target.focus,permitted)
