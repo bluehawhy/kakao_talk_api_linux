@@ -29,7 +29,8 @@ public:
     QString chosen, favorite, removed, draftText, sentText;
     bool staleFavorite=false, ambiguousFavorite=false;
     int rebindCalls=0, migratedFavoriteCount=0, recentCount=6;
-    int favoriteOpenCalls=0,favoriteConfirmCalls=0,favoriteCancelCalls=0;
+    int favoriteOpenCalls=0,favoriteConfirmCalls=0,favoriteCancelCalls=0,favoriteVisibleConfirmCalls=0;
+    bool favoriteVisibleOnly=false;
     bool favoriteBlocked=false,favoritePartial=false,favoriteBadId=false,favoriteBadKind=false,favoriteBadRecent=false,favoriteBadCandidate=false;
     QString favoriteStoredKind="one_to_one";
     int explicitRefreshCalls=0,foregroundReadCalls=0,legacyRoomReadCalls=0;
@@ -76,15 +77,17 @@ public:
             ++favoriteOpenCalls;
             if(body.value("id")!=SavedId||favorite.isEmpty()||ambiguousFavorite){result.status=409;}
             else if(favoriteBlocked)result.body={{"state","favorite_blocked"},{"stage","search"},{"reason","app_favorite_rebind_unverified"},{"can_cancel",true},{"favorite_id",SavedId},{"confirmation_id",ConfirmationId}};
-            else result.body={{"state","favorite_candidate"},{"favorite_id",SavedId},{"confirmation_id",ConfirmationId},
+            else result.body={{"state",favoriteVisibleOnly?"favorite_visible_candidate":"favorite_candidate"},
+                {"verification",favoriteVisibleOnly?"visible_only":"complete"},{"favorite_id",SavedId},{"confirmation_id",ConfirmationId},
                 {"name",favoriteBadCandidate?"Other room":"Unique room"},{"label","Unique room, <b>plain candidate</b>"}};
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_cancel"){
             ++favoriteCancelCalls;
             if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId){result.status=409;}
             else result.body={{"state","favorite_cancelled"},{"favorite_id",SavedId}};
-        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_confirm"){
-            ++favoriteConfirmCalls;
-            if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId){result.status=409;}
+        }else if(path=="/v1/desktop-app/rooms" && (body.value("action")=="favorite_confirm"||body.value("action")=="favorite_confirm_visible")){
+            const bool visible=body.value("action")=="favorite_confirm_visible";
+            if(visible)++favoriteVisibleConfirmCalls;else ++favoriteConfirmCalls;
+            if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId||visible!=favoriteVisibleOnly){result.status=409;}
             else if(favoritePartial)result.body={{"state","favorite_partial"},{"stage","reactivate"},{"reason","app_favorite_room_changed"}};
             else{
                 staleFavorite=false;chosen=SavedId;
@@ -355,6 +358,30 @@ private slots:
         QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
         QVERIFY(btn("toggleFavorite")->isEnabled());
         btn("toggleFavorite")->click();QCOMPARE(api.removed,SavedId);QCOMPARE(favorites->count(),0);
+    }
+    void visibleFavoriteWarnsAboutUnseenDuplicateAndUsesExplicitAction(){
+        FakeApi api;api.favorite=recentId(2);api.staleFavorite=true;api.favoriteVisibleOnly=true;
+        api.loggedIn=true;api.windowState="main";
+        MainWindow window(&api);window.show();
+        auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText("https://synthetic.invalid/visible-favorite");
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        bool warning=false;
+        QTimer::singleShot(0,&window,[&]{
+            auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(dialog){warning=dialog->text().contains(QStringLiteral("화면 밖에 같은 이름"));
+                dialog->button(QMessageBox::No)->click();}
+        });
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QVERIFY(warning);QCOMPARE(api.favoriteCancelCalls,1);QCOMPARE(api.favoriteVisibleConfirmCalls,0);
+        QTimer::singleShot(0,&window,[&]{
+            auto *dialog=qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if(dialog)dialog->button(QMessageBox::Yes)->click();
+        });
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QCOMPARE(api.favoriteVisibleConfirmCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.readCalls,1);
     }
     void blockedFavoriteSearchCleanupOnlyOnExplicitApproval(){
         FakeApi api;api.favorite=recentId(2);api.staleFavorite=true;api.favoriteBlocked=true;

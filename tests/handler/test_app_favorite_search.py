@@ -70,6 +70,28 @@ class FavoriteSearchTests(unittest.TestCase):
             self.action("favorite_confirm",nonce,fid=self.fid)
         self.assertEqual(self.current.hybrid.select_open.call_count,1)
 
+    def test_visible_only_receipt_needs_distinct_explicit_confirmation(self):
+        self.receipt.visibility="visible_only"
+        result=self.action("favorite_open",self.fid)
+        self.assertEqual(result["state"],"favorite_visible_candidate")
+        self.assertEqual(result["verification"],"visible_only")
+        nonce=result["confirmation_id"]
+        refused=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual(refused["state"],"favorite_blocked")
+        self.current.hybrid.select_open.assert_not_called()
+        opened=self.action("favorite_confirm_visible",nonce,fid=self.fid)
+        self.assertEqual(opened["state"],"opened")
+        self.current.hybrid.select_open.assert_called_once()
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("favorite_confirm_visible",nonce,fid=self.fid)
+
+    def test_regular_candidate_cannot_be_confirmed_as_visible_only(self):
+        nonce=self.candidate()
+        refused=self.action("favorite_confirm_visible",nonce,fid=self.fid)
+        self.assertEqual(refused["state"],"favorite_blocked")
+        self.current.hybrid.select_open.assert_not_called()
+        self.assertEqual(self.action("favorite_cancel",nonce,fid=self.fid)["state"],"favorite_cancelled")
+
     def test_cross_session_and_wrong_nonce_are_not_authorized(self):
         nonce=self.candidate()
         for owner,token in [("other",nonce),("owner","other")]:

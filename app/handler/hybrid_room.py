@@ -2008,7 +2008,15 @@ class HybridRoom:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            if direct_only:
+            if favorite:
+                from app.uia.favorite_search import dispatch_open
+                def exact_guard():
+                    authorize()
+                    self._guard_shell(shell,data)
+                    selection_guard()
+                    self._guard_shell(shell,data)
+                dispatch_open(shell,data,row,exact_guard)
+            elif direct_only:
                 self._invoke_reviewed_result(shell,data,row,authorize)
             else:
                 self._click_verified_result(shell,data,row,authorize,name=name,**({"selection_guard":selection_guard} if selection_guard is not None else {}))

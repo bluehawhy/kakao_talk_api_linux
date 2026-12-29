@@ -1,5 +1,6 @@
 """Private one-use favorite search evidence; never a visible-count guess."""
 from dataclasses import dataclass, replace
+import hashlib
 import re
 import time
 import subprocess
@@ -41,6 +42,10 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_write_uncertain","favorite_search_complete_unverified",
     "favorite_search_complete_pane_unverified","favorite_search_complete_scroll_unverified",
     "favorite_search_complete_rows_unverified","favorite_search_complete_count_unverified",
+    "favorite_search_complete_walker_unavailable",
+    "favorite_search_visible_unverified","favorite_search_open_target_unverified",
+    "favorite_search_open_label_changed","favorite_search_open_point_unverified",
+    "favorite_search_open_dispatch_unconfirmed",
 })
 
 def _native_reason(value,default):
@@ -63,6 +68,7 @@ class SearchReceipt:
     baseline: tuple = ()
     entries: tuple = ()
     candidate: tuple | None = None
+    visibility: str = "complete"
 
 
 class SearchBlocked(DesktopError):
@@ -166,20 +172,35 @@ def _own_value(active, hybrid, receipt):
     return data,row
 
 
-def _complete(active, receipt, data, row, entries):
-    raw=_command(active,'favorite_search_complete',receipt.query,data,row)
+def _enumerated(active, receipt, data, row, entries, *, visible=False):
+    mode='favorite_search_visible' if visible else 'favorite_search_complete'
+    verified=b'favorite_search_visible_verified' if visible else b'favorite_search_complete_verified'
+    failure='favorite_search_visible_unverified' if visible else 'favorite_search_complete_unverified'
+    raw=_command(active,mode,receipt.query,data,row)
     lines=raw.splitlines()
-    if not lines or lines[0]!=b'favorite_search_complete_verified' or not 1<=len(lines)-1<=12:
-        raise SearchBlocked(_native_reason(raw,'favorite_search_complete_unverified'))
+    if not lines or lines[0]!=verified or not 1<=len(lines)-1<=12:
+        raise SearchBlocked(_native_reason(raw,failure))
     absolute=[]
     for line in lines[1:]:
         if not re.fullmatch(rb'-?\d{1,6},-?\d{1,6},\d{1,5},\d{1,5},500(?:07|29)',line):
-            raise SearchBlocked('favorite_search_complete_unverified')
+            raise SearchBlocked(failure)
         absolute.append(tuple(map(int,line.split(b','))))
     ox,oy=data['bounds'][:2]
     expected=tuple((ox+key[0],oy+key[1],*key[2:]) for key,_ in entries)
     if tuple(absolute)!=expected or len(set(absolute))!=len(absolute):
-        raise SearchBlocked('favorite_search_complete_unverified')
+        raise SearchBlocked(failure)
+
+
+def _complete(active, receipt, data, row, entries):
+    _enumerated(active,receipt,data,row,entries)
+
+
+def _visible(active, receipt, data, row, entries):
+    # Explicitly NOT proof of all results. Only one actual fully visible
+    # row, with the current exact query and no other visible candidate.
+    if len(entries)!=1 or entries[0][1]!='exact':
+        raise SearchBlocked('favorite_search_visible_unverified')
+    _enumerated(active,receipt,data,row,entries,visible=True)
 
 
 def _named(active, receipt):
@@ -235,8 +256,19 @@ def _result(active,hybrid,receipt):
     # on this identical viewport a contraction or a newly exact known match.
     if not _fresh_filtered_list(receipt.baseline,entries):
         raise SearchBlocked('favorite_search_filter_unverified')
-    _complete(active,receipt,data,row,entries)
-    # Bracket complete enumeration with the same actual visible label and list.
+    visibility="complete"
+    try:
+        _complete(active,receipt,data,row,entries)
+    except SearchBlocked as exc:
+        # Only provider completeness limitations, never an ambiguous row,
+        # mismatched query/geometry, or unknown list/pane, can reach this.
+        if exc.code not in {"favorite_search_complete_scroll_unverified",
+                            "favorite_search_complete_count_unverified",
+                            "favorite_search_complete_walker_unavailable"}:
+            raise
+        _visible(active,receipt,data,row,entries)
+        visibility="visible_only"
+    # Bracket native enumeration with the same actual visible label and list.
     fresh=_named(active,receipt)
     if fresh[2]!=entries or fresh[3]!=label:
         raise SearchBlocked('favorite_search_results_changed')
@@ -249,7 +281,9 @@ def _result(active,hybrid,receipt):
     if proof is None:
         raise SearchBlocked('favorite_search_results_unverified')
     selected={**selected,'_query_list_proof':replace(proof,favorite_filtered=True)}
-    return {**selected,'_uia_exact_result':tuple(row[1:6])},row,entries,label
+    return {**selected,'_uia_exact_result':tuple(row[1:6]),
+            '_favorite_result_visibility':visibility,
+            '_favorite_row_digest':hashlib.sha256(label.encode('utf-16-le','surrogatepass')).hexdigest()},row,entries,label
 
 
 def begin_search(active, hybrid, name):
@@ -289,7 +323,8 @@ def begin_search(active, hybrid, name):
     try:
         time.sleep(.35)
         data,row,entries,label=_result(active,hybrid,receipt)
-        return replace(receipt,entries=entries,candidate=tuple(row[1:6]),label=label)
+        return replace(receipt,entries=entries,candidate=tuple(row[1:6]),label=label,
+                       visibility=data.get('_favorite_result_visibility','complete'))
     except (DesktopError,OSError,ValueError) as exc:
         raise SearchBlocked(getattr(exc,'code','favorite_search_results_unverified'),receipt) from None
 
@@ -298,7 +333,8 @@ def verify_search(active, hybrid, receipt):
     if not isinstance(receipt,SearchReceipt) or receipt.candidate is None:
         raise SearchBlocked('favorite_search_results_unverified')
     data,row,entries,label=_result(active,hybrid,receipt)
-    if entries!=receipt.entries or label!=receipt.label or tuple(row[1:6])!=receipt.candidate:
+    if (entries!=receipt.entries or label!=receipt.label or tuple(row[1:6])!=receipt.candidate or
+            data.get('_favorite_result_visibility','complete')!=receipt.visibility):
         raise SearchBlocked('favorite_search_results_changed')
     return data,row
 
@@ -313,3 +349,52 @@ def clear_search(active, hybrid, receipt):
     if tuple(edit[1:6])!=receipt.edit or edit[10]&1536!=512:
         raise SearchBlocked('favorite_search_clear_unconfirmed')
     _bind(active,receipt)
+
+
+def dispatch_open(shell,data,row,guard):
+    """Open ONLY the server-confirmed current native row. No blind replay."""
+    from app.uia.automatic_navigation import FilteredListProof
+    proof=data.get('_query_list_proof')
+    digest=data.get('_favorite_row_digest')
+    if (not isinstance(proof,FilteredListProof) or not proof.favorite_filtered or
+            proof.shell!=shell or tuple(row[1:6])!=data.get('_uia_exact_result') or
+            data.get('_favorite_result_visibility') not in {'complete','visible_only'} or
+            not isinstance(digest,str) or not re.fullmatch(r'[0-9a-f]{64}',digest) or row[5] not in {50007,50029}):
+        raise SearchBlocked('favorite_search_open_target_unverified')
+    ox,oy=data['bounds'][:2]
+    ex,ey,ew,eh,_role=proof.edit
+    x,y,w,h=row[1:5]
+    edit=(ox+ex,oy+ey,ox+ex+ew,oy+ey+eh)
+    target=(ox+x,oy+y,ox+x+w,oy+y+h,row[5])
+    spec=','.join(map(str,edit))+';'+','.join(map(str,target))+';'+digest
+    guard()
+    deadline=time.monotonic_ns()+22_000_000_000
+    child=None
+    try:
+        child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe','favorite_search_open',
+                                proof.search_text,spec],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL,bufsize=0,env=native_context_env(shell.id))
+        ready=_line(child.stdout,deadline,time.monotonic_ns)
+        if ready!='ready':
+            raise SearchBlocked(_native_reason(ready,'favorite_search_open_target_unverified'))
+        guard()
+        if time.monotonic_ns()>=deadline or child.stdin.write(b'1')!=1:
+            raise SearchBlocked('favorite_search_open_dispatch_unconfirmed')
+        child.stdin.close()
+        result=_line(child.stdout,deadline,time.monotonic_ns)
+        if result!='favorite_search_open_dispatched':
+            raise SearchBlocked(_native_reason(result,'favorite_search_open_dispatch_unconfirmed'))
+        print("KAKAO_APP_FAVORITE_NATIVE row_open_dispatched",flush=True)
+        # The caller must independently verify the actual new foreground
+        # room's exact title, process/start/XID and stored kind before
+        # exposing any messages; a click receipt is not a room receipt.
+    except (OSError,ValueError) as exc:
+        raise SearchBlocked('favorite_search_open_dispatch_unconfirmed') from exc
+    finally:
+        if child is not None:
+            child.stdin.close()
+            try: child.wait(timeout=.1)
+            except subprocess.TimeoutExpired:
+                if child.poll() is None: child.kill()
+                child.wait()
+            child.stdout.close()

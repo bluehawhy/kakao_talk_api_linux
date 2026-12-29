@@ -738,12 +738,16 @@ void MainWindow::openFavorite(QListWidgetItem *item){
                 });
             return;
         }
-        if(state!="favorite_candidate"||r.body.value("favorite_id").toString()!=id||r.body.value("name").toString()!=name||
+        const auto visibility=r.body.value("verification").toString();
+        const bool visibleOnly=state=="favorite_visible_candidate"&&visibility=="visible_only";
+        if((!visibleOnly&&state!="favorite_candidate")||(state=="favorite_candidate"&&!visibility.isEmpty()&&visibility!="complete")||
+           r.body.value("favorite_id").toString()!=id||r.body.value("name").toString()!=name||
            !roomReceiptId(confirmation)||label.isEmpty()||label.toUcs4().size()>2048||r.body.contains("room_id")){
             finishFavorite(tr("검색 후보를 검증하지 못했습니다. 채팅방을 열지 않았습니다."));return;
         }
         updateControls();
         QMessageBox confirm(QMessageBox::Question,tr("즐겨찾기 검색 결과 확인"),
+            visibleOnly?tr("현재 화면에 보이는 검색 결과 1개만 확인했습니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있습니다. 전체 유일성을 확인하지 못했으므로 아래 항목이 맞는지 직접 확인하세요."):
             tr("저장된 즐겨찾기와 현재 카카오톡 검색 결과가 같은 채팅방인지 직접 확인하세요. 이름만으로 동일성을 확정하지 않습니다."),
             QMessageBox::Yes|QMessageBox::No,this);
         confirm.setTextFormat(Qt::PlainText);confirm.setInformativeText(tr("즐겨찾기: ")+name+QStringLiteral("\n")+tr("검색 후보: ")+label);
@@ -757,7 +761,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
         }
         status(accepted?tr("선택한 방과 최근 목록을 다시 검증 중…"):tr("검색 취소 확인 중…"));
         request("POST","/v1/desktop-app/rooms",
-            {{"action",accepted?"favorite_confirm":"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
+            {{"action",accepted?(visibleOnly?"favorite_confirm_visible":"favorite_confirm"):"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
             [this,id,name,kind,accepted](const ApiResult &result){
                 if(!result.ok()){finishFavorite(tr("즐겨찾기 동작을 확인하지 못했습니다. 자동으로 반복하지 않습니다."));fail(result,tr("즐겨찾기 동작"));return;}
                 const auto state=result.body.value("state").toString();
