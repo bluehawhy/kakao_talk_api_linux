@@ -98,6 +98,20 @@ class ServerSendFlowTests(TestCase):
         self.current.draft.assert_not_called()
         self.current.send_button.dispatch.assert_not_called()
 
+    def test_read_only_favorite_token_never_reaches_composer_or_native_send(self):
+        from app.handler.app_rooms import AppRooms
+        from tests.handler.test_app_rooms import Registry
+        self.rooms=AppRooms(self.current,registry=Registry())
+        self.rooms._session(self.owner).active=(self.room,self.focus,"read_only")
+        self.flow.rooms=self.rooms
+        result=self.run_job()
+        self.assertEqual((result["state"],result["reason"]),("blocked","app_room_read_only"))
+        self.current.focus.assert_not_called()
+        self.h._snapshot_native_composer.assert_not_called()
+        self.current.draft.assert_not_called()
+        self.current.send_button.dispatch.assert_not_called()
+        self.assertEqual(self.ledger.read(self.key)[1],"blocked")
+
     def test_wrong_room_after_typing_no_dispatch_and_replay_status_only(self):
         next_focus=Focus(11,10,"another",20,"synthetic start")
         self.rooms.guard_room.side_effect=lambda *args: self.focus if self.rooms.guard_room.call_count==1 else next_focus

@@ -28,7 +28,7 @@ from app.uia import tab_retry
 _FAILURES = (NamedChatError, RoomTargetError, DesktopError, DraftRejected, OSError, ValueError, HTTPException)
 _ACTIVE = frozenset({"queued", "running", "verifying"})
 _BLOCK_REASONS = frozenset({
-    "app_room_changed", "app_room_ticket_expired", "strict_direct_room_changed",
+    "app_room_changed", "app_room_ticket_expired", "app_room_read_only", "strict_direct_room_changed",
     "server_send_existing_draft", "server_send_retry_unverified", "server_send_tail_changed",
     "server_send_deadline", "app_draft_binding_unverified", "app_send_tail_unverified",
     "hybrid_frame_changed", "hybrid_window_geometry_changed", "hybrid_composer_not_empty",

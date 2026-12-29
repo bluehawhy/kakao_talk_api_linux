@@ -3926,7 +3926,8 @@ def read_app_room(request: Request,room_id: str=Query(pattern=r"^[A-Za-z0-9_-]{2
         authorize_viewer_session(authorization)
     try:
         with desktop_transaction(timeout=5):
-            focus=_app_rooms.guard_room(request.state.app_owner,room_id,auth)
+            focus=_app_rooms.guard_room(request.state.app_owner,room_id,auth,allow_read_only=True)
+            access=_app_rooms.room_access(request.state.app_owner,room_id)
             result=visible_bubbles.capture(_current_chat.hybrid,focus.title,auth,expected_focus=focus,include_photos=True)
             items=[]
             previews=[]
@@ -3944,7 +3945,8 @@ def read_app_room(request: Request,room_id: str=Query(pattern=r"^[A-Za-z0-9_-]{2
             _app_rooms.bind_previews(request.state.app_owner,room_id,previews)
         return JSONResponse({"state":"room","room_id":room_id,"name":focus.title,
                              "messages":items,"read_state":result["state"],
-                             "media_count":result.get("media_count",0)},headers=NO_STORE)
+                             "media_count":result.get("media_count",0),
+                             **({"room_access":"read_only"} if access=="read_only" else {})},headers=NO_STORE)
     except (NamedChatError,RoomTargetError,DesktopError,OSError,ValueError) as exc:
         return _named_chat_error(exc)
 

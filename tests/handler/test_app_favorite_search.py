@@ -141,6 +141,64 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertEqual((result["state"],result["reason"]),("favorite_partial","app_favorite_rebind_unverified"))
         self.clear.assert_not_called()
 
+    def test_metadata_missing_allows_only_exact_read_only_favorite_after_full_cleanup(self):
+        for saved_kind in ("group","unknown"):
+            with self.subTest(saved_kind=saved_kind):
+                self.record["kind"]=saved_kind
+                self.current._finish_open.return_value={"state":"opened","room_kind":"unknown",
+                                                        "room_kind_source":"metadata_missing"}
+                result=self.action("favorite_confirm",self.candidate(),fid=self.fid)
+                self.assertEqual((result["state"],result["room_kind"],result["room_access"]),
+                                 ("opened","unknown","read_only"))
+                self.assertEqual(result["recent"]["list_state"],"read")
+                saved=next(f for f in result["recent"]["favorites"] if f["id"]==self.fid)
+                self.assertEqual(saved["kind"],saved_kind)
+                self.assertFalse(saved["can_open"])
+                self.assertEqual(self.registry.entries["device"][self.fid]["kind"],saved_kind)
+                session=self.service._session("owner")
+                self.assertEqual(session.active,(result["room_id"],self.focus,"read_only"))
+                self.assertNotIn(self.fid,session.favorites)
+                self.current.focus.return_value=self.focus
+                self.current.focus.reset_mock()
+                with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
+                    self.service.guard_room("owner",result["room_id"],self.auth)
+                self.current.focus.assert_not_called()  # no native inspection/action for write
+                self.assertEqual(self.service.guard_room("owner",result["room_id"],self.auth,
+                                                       allow_read_only=True),self.focus)
+                self.assertEqual(self.service.room_access("owner",result["room_id"]),"read_only")
+                self.service.bind_previews("owner",result["room_id"],["fixture-preview"])
+                self.service.guard_preview("owner",result["room_id"],"fixture-preview",self.auth)
+                with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+                    self.service.guard_room("other-owner",result["room_id"],self.auth,allow_read_only=True)
+                self.current.focus.return_value=SimpleNamespace(window=99,title="Different")
+                with self.assertRaisesRegex(NamedChatError,"app_room_changed"):
+                    self.service.guard_room("owner",result["room_id"],self.auth,allow_read_only=True)
+                self.assertIsNone(session.active)
+        self.assertEqual(self.clear.call_count,2)
+        self.assertEqual(self.service._favorite_reactivate.call_count,2)
+
+    def test_metadata_conflict_or_incomplete_type_still_blocks_any_room_receipt(self):
+        for kind,source in (("unknown","conflict"),("unknown",None),
+                            ("one_to_one","uia_type"),("group","invalid")):
+            with self.subTest(kind=kind,source=source):
+                self.current._finish_open.return_value={"state":"opened","room_kind":kind,"room_kind_source":source}
+                result=self.action("favorite_confirm",self.candidate(),fid=self.fid)
+                self.assertEqual((result["state"],result["reason"]),("favorite_partial","app_favorite_rebind_unverified"))
+                self.assertNotIn("room_id",result)
+                self.assertIsNone(self.service._session("owner").active)
+        self.clear.assert_not_called()
+        self.service._favorite_reactivate.assert_not_called()
+
+    def test_read_only_candidate_partial_cleanup_still_never_publishes(self):
+        self.current._finish_open.return_value={"state":"opened","room_kind":"unknown",
+                                                "room_kind_source":"metadata_missing"}
+        self.clear.side_effect=DesktopError("fixture")
+        result=self.action("favorite_confirm",self.candidate(),fid=self.fid)
+        self.assertEqual((result["state"],result["stage"]),("favorite_partial","clear_search"))
+        self.assertNotIn("room_id",result)
+        self.assertNotIn("room_access",result)
+        self.assertIsNone(self.service._session("owner").active)
+
     def test_cancel_only_receipt_cannot_confirm(self):
         from app.uia.favorite_search import SearchBlocked
         receipt=SimpleNamespace(candidate=None)

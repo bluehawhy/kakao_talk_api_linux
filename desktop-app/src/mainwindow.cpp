@@ -502,17 +502,18 @@ void MainWindow::updateControls(){
     favorite_->setText(selectedRow.value("favorite").toBool()?tr("즐겨찾기 제거"):tr("즐겨찾기 추가"));
     rebind_->setEnabled(roomNavigation&&!rebindCandidate().isEmpty());
     refreshMessages_->setEnabled(active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty());
-    compose_->setEnabled(active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft);
+    compose_->setEnabled(!roomReadOnly_&&active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft);
     const auto text=composerText(compose_);
-    input_->setEnabled(active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&validMessage(text));
+    input_->setEnabled(!roomReadOnly_&&active&&roomsFresh_&&!prepareFlow_&&!roomId_.isEmpty()&&!protectedDraft&&validMessage(text));
     QString normalized;const bool exactDraft=normalizeMessage(text,&normalized)&&normalized==verifiedDraft_;
-    send_->setEnabled(active&&roomsFresh_&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&exactDraft);
+    send_->setEnabled(!roomReadOnly_&&active&&roomsFresh_&&!roomId_.isEmpty()&&staged_&&!draftUncertain_&&pendingId_.isEmpty()&&exactDraft);
     pending_->setEnabled(active&&!pendingId_.isEmpty());
     resolve_->setEnabled(active&&draftUncertain_&&(pendingId_.isEmpty()||dispatchKnown_));
-    if(!protectedDraft&&!text.isEmpty()&&!validMessage(text))draftStatus_->setText(tr("최대 512자, 공백만 입력할 수 없으며 줄바꿈(LF) 외 제어문자는 사용할 수 없습니다."));
+    if(roomReadOnly_)draftStatus_->setText(tr("읽기 전용 · 방 종류 미확인"));
+    else if(!protectedDraft&&!text.isEmpty()&&!validMessage(text))draftStatus_->setText(tr("최대 512자, 공백만 입력할 수 없으며 줄바꿈(LF) 외 제어문자는 사용할 수 없습니다."));
     else if(!protectedDraft&&!text.isEmpty())draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));
 }
-void MainWindow::resetRoom(){dispatchKnown_=false;roomId_.clear();roomName_.clear();openedRowId_.clear();staged_=draftUncertain_=false;verifiedDraft_.clear();compose_->clear();clearMessages();roomTitle_->setText(tr("채팅방을 선택해 주세요."));draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));}
+void MainWindow::resetRoom(){dispatchKnown_=false;roomId_.clear();roomReadOnly_=false;roomName_.clear();openedRowId_.clear();staged_=draftUncertain_=false;verifiedDraft_.clear();compose_->clear();clearMessages();roomTitle_->setText(tr("채팅방을 선택해 주세요."));draftStatus_->setText(tr("먼저 메시지를 입력하고 서버 작성란 확인 후 전송하세요."));}
 void MainWindow::enrollDevice(){
     if(busy_||connected_||api_->hasDeviceToken())return;
     QUrl url(server_->text().trimmed());
@@ -687,7 +688,7 @@ void MainWindow::chooseRoom(QListWidgetItem *item){
     resetRoom();openedRowId_=rowId;status(tr("선택한 채팅방의 동일성 확인 중…"));
     request("POST","/v1/desktop-app/rooms",{{"action","open"},{"id",row.value("id")}},[this](const ApiResult &r){
         if(!r.ok()){markRoomsStale();fail(r,tr("채팅방 열기"));return;}
-        if(r.body.value("state")!="opened"||r.body.value("room_id").toString().isEmpty()||r.body.value("name").toString().isEmpty()){status(tr("채팅방 식별값 미확인. 작업을 중단합니다."));return;}
+        if(r.body.value("state")!="opened"||r.body.contains("room_access")||r.body.value("room_id").toString().isEmpty()||r.body.value("name").toString().isEmpty()){status(tr("채팅방 식별값 미확인. 작업을 중단합니다."));return;}
         roomId_=r.body.value("room_id").toString();roomName_=r.body.value("name").toString();roomTitle_->setText(roomName_);readRoom();
     });
 }
@@ -750,6 +751,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
             visibleOnly?tr("현재 화면에 보이는 검색 결과 1개만 확인했습니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있습니다. 전체 유일성을 확인하지 못했으므로 아래 항목이 맞는지 직접 확인하세요."):
             tr("저장된 즐겨찾기와 현재 카카오톡 검색 결과가 같은 채팅방인지 직접 확인하세요. 이름만으로 동일성을 확정하지 않습니다."),
             QMessageBox::Yes|QMessageBox::No,this);
+        confirm.setText(confirm.text()+tr("\n방 종류를 확인하지 못하면 읽기 전용으로 열립니다."));
         confirm.setTextFormat(Qt::PlainText);confirm.setInformativeText(tr("즐겨찾기: ")+name+QStringLiteral("\n")+tr("검색 후보: ")+label);
         confirm.setDefaultButton(QMessageBox::No);
         const bool accepted=confirm.exec()==QMessageBox::Yes;
@@ -775,13 +777,26 @@ void MainWindow::openFavorite(QListWidgetItem *item){
                 }
                 const auto actual=result.body.value("room_kind").toString(),room=result.body.value("room_id").toString();
                 const auto recent=result.body.value("recent").toObject();
+                const bool readOnly=result.body.value("room_access")=="read_only"&&actual=="unknown";
+                const bool writable=!result.body.contains("room_access")&&validRoomKind(actual)&&actual!="unknown"&&
+                    (kind=="unknown"||actual==kind);
+                bool binding=false;
+                if(readOnly){
+                    for(const auto &value:recent.value("favorites").toArray()){
+                        const auto row=value.toObject();
+                        if(row.value("id")==id&&row.value("can_open")!=false)binding=true;
+                    }
+                    for(const auto &value:recent.value("rooms").toArray())
+                        if(value.toObject().value("favorite_id")==id)binding=true;
+                }
                 if(state!="opened"||result.body.value("favorite_id").toString()!=id||
-                   result.body.value("name").toString()!=name||!roomReceiptId(room)||!validRoomKind(actual)||
-                   (kind!="unknown"&&actual!=kind)||!validFavoriteRecent(recent,id,name,actual)){
+                   result.body.value("name").toString()!=name||!roomReceiptId(room)||(!readOnly&&!writable)||
+                   binding||!validFavoriteRecent(recent,id,name,readOnly?kind:actual)){
                     finishFavorite(tr("선택한 방 또는 최신 목록을 정확히 검증하지 못했습니다. 읽기와 전송을 차단합니다."));return;
                 }
                 favoriteFlow_=false;
-                resetRoom();applyRooms(recent);openedRowId_=id;roomId_=room;roomName_=name;roomTitle_->setText(name);
+                resetRoom();applyRooms(recent);openedRowId_=id;roomId_=room;roomName_=name;roomReadOnly_=readOnly;roomTitle_->setText(name);
+                if(roomReadOnly_)draftStatus_->setText(tr("읽기 전용 · 방 종류 미확인"));
                 // Restore selection by the exact durable ID, without emitting
                 // itemClicked and starting another search.
                 for(int i=0;i<favorites_->count();++i)
@@ -845,7 +860,8 @@ void MainWindow::readRoom(){
     if(!connected_||busy_||favoriteFlow_||!roomsFresh_||roomId_.isEmpty())return;
     request("GET",roomPath(),{},[this](const ApiResult &r){
         if(!r.ok()){markRoomsStale();clearMessages();if(staged_){staged_=false;draftUncertain_=true;}fail(r,tr("채팅방 읽기"));return;}
-        if(r.body.value("room_id").toString()!=roomId_||r.body.value("name").toString()!=roomName_){markRoomsStale();clearMessages();staged_=false;draftUncertain_=true;status(tr("채팅방이 바뀌었거나 확인되지 않습니다. 전송하지 않습니다."));return;}
+        if(r.body.value("room_id").toString()!=roomId_||r.body.value("name").toString()!=roomName_||
+           (roomReadOnly_?r.body.value("room_access")!="read_only":r.body.contains("room_access"))){markRoomsStale();clearMessages();staged_=false;draftUncertain_=true;status(tr("채팅방이 바뀌었거나 확인되지 않습니다. 전송하지 않습니다."));return;}
         renderMessages(r.body);status(tr("현재 화면에 보이는 메시지만 표시합니다. 읽지 못한 항목이 있을 수 있습니다."));
     });
 }
@@ -880,7 +896,7 @@ void MainWindow::renderMessages(const QJsonObject &data){
     QTimer::singleShot(0,this,[this]{scroll_->verticalScrollBar()->setValue(scroll_->verticalScrollBar()->maximum());});
 }
 void MainWindow::inputDraft(){
-    if(!input_->isEnabled())return;
+    if(roomReadOnly_||!input_->isEnabled())return;
     QString text;if(!normalizeMessage(composerText(compose_),&text))return;status(tr("실제 카카오톡 작성란에 동일성 검수 후 입력 중…"));
     request("POST","/v1/desktop-app/action",{{"action","draft"},{"room_id",roomId_},{"text",text}},[this,text](const ApiResult &r){
         if(!r.ok()){draftUncertain_=true;draftStatus_->setText(tr("작성란 결과 미확인. 서버 화면에서 기존 내용을 확인하기 전에는 입력/전송하지 않습니다."));fail(r,tr("작성란 입력"));return;}
@@ -894,7 +910,7 @@ bool MainWindow::rememberPending(const QString &id){
     pendingId_=id;return true;
 }
 void MainWindow::sendDraft(){
-    if(!send_->isEnabled())return;
+    if(roomReadOnly_||!send_->isEnabled())return;
     dispatchKnown_=false;const QString id=makeId();if(!rememberPending(id)){status(tr("전송 요청 기록을 저장하지 못했습니다. 전송하지 않습니다."));return;}
     draftStatus_->setText(tr("전송 확인 중. 같은 요청을 반복하지 않습니다."));
     request("POST","/v1/desktop-app/action",{{"action","send"},{"room_id",roomId_},{"request_id",id},{"text",verifiedDraft_}},[this](const ApiResult &r){

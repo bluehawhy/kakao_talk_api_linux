@@ -796,7 +796,16 @@ class AppRooms:
                     ("one_to_one","uia_type"),("one_to_one","msaa_type"),
                     ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),
                     ("self","uia_type"),("self","msaa_type")} else "unknown"
-                if verified_kind=="unknown" or (record["kind"]!="unknown" and verified_kind!=record["kind"]):
+                # A completed native header inspection can report that
+                # type metadata is missing (not contradictory). The user
+                # explicitly confirmed this exact raw search row, we have
+                # the exact separately opened native title/identity, and
+                # _finish_open has proved drawn bubbles. This permits
+                # reading that *selected* room only, not claiming its
+                # durable type or granting any draft/send/rebind proof.
+                read_only=kind=="unknown" and source=="metadata_missing"
+                if not read_only and (verified_kind=="unknown" or
+                        (record["kind"]!="unknown" and verified_kind!=record["kind"])):
                     reject("app_favorite_rebind_unverified")
                 target=_measure("room",focus.title,self.current.hybrid.desktop)
                 if target.focus!=focus or not target.native.foreground:
@@ -823,7 +832,7 @@ class AppRooms:
                 current_records={r["id"]:r for r in self.registry.list_favorites(principal)}
                 if current_records.get(fid)!=record:
                     reject("app_favorite_rebind_unverified")
-                if record["kind"]=="unknown" and verified_kind!="unknown":
+                if not read_only and record["kind"]=="unknown" and verified_kind!="unknown":
                     self.registry.update_favorite_kind(principal,fid,verified_kind)
                 records=list(self.registry.list_favorites(principal))
                 staged=Session(session.expiry)
@@ -835,9 +844,15 @@ class AppRooms:
                 session.snapshot,session.tickets,session.kinds,session.favorites,session.ready=(
                     staged.snapshot,staged.tickets,staged.kinds,staged.favorites,staged.ready)
                 room_id=secrets.token_urlsafe(24)
-                session.active=(room_id,focus)
+                # The third element is a server-owned read-only
+                # capability marker, never a client-supplied access flag.
+                # Ordinary action tokens keep their existing two fields.
+                session.active=(room_id,focus,"read_only") if read_only else (room_id,focus)
+                if read_only:
+                    print("KAKAO_APP_FAVORITE read_only metadata_missing",flush=True)
                 return {"state":"opened","room_id":room_id,"name":focus.title,
-                        "room_kind":verified_kind,"favorite_id":fid,"recent":listing}
+                        "room_kind":verified_kind,"favorite_id":fid,"recent":listing,
+                        **({"room_access":"read_only"} if read_only else {})}
             except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 if isinstance(exc,SearchBlocked):
                     _favorite_native_cause(stage,exc)
@@ -1052,18 +1067,33 @@ class AppRooms:
         session.previews=set(previews)
 
     def guard_preview(self,owner,room_id,media_id,authorize):
-        self.guard_room(owner,room_id,authorize)
+        self.guard_room(owner,room_id,authorize,allow_read_only=True)
         if media_id not in self._session(owner).previews:
             reject("app_room_changed")
 
-    def guard_room(self,owner,room_id,authorize):
-        """Caller holds desktop transaction; verify opaque token and actual Focus."""
-        authorize()
+    def _active_session(self,owner,room_id):
         session=self._session(owner)
+        if (not isinstance(session.active,tuple) or len(session.active) not in {2,3} or
+                (len(session.active)==3 and session.active[2]!="read_only") or
+                not secrets.compare_digest(room_id,session.active[0])):
+            reject("app_room_ticket_expired")
+        return session
+
+    def room_access(self,owner,room_id):
+        """Read the already bound capability under the desktop transaction."""
+        session=self._active_session(owner,room_id)
+        return "read_only" if len(session.active)==3 else "read_write"
+
+    def guard_room(self,owner,room_id,authorize,*,allow_read_only=False):
+        """Default is the existing action guard; only GET reads opt in."""
+        authorize()
         if self.favorite_search_active():
             reject("app_favorite_search_pending")
-        if session.active is None or not secrets.compare_digest(room_id,session.active[0]):
-            reject("app_room_ticket_expired")
+        session=self._active_session(owner,room_id)
+        if len(session.active)==3 and not allow_read_only:
+            # All draft, text/photo send and server flow guards call the
+            # default path. Refuse before any composer/input/action lookup.
+            reject("app_room_read_only")
         expected=session.active[1]
         actual=self.current.focus(authorize)
         if expected!=actual:

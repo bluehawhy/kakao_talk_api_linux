@@ -391,6 +391,11 @@ class CurrentChatTests(TestCase):
             (b"group uia_member_count\n",("group","uia_member_count")),
             (b"self uia_type\n",("self","uia_type")),
             (b"unknown\n",("unknown",None)),(b"2",("unknown",None)),
+            (b"unknown metadata_missing\nroom_kind_meta 6 0 0 0 0 0 0 0\n",("unknown","metadata_missing")),
+            (b"unknown conflict\nroom_kind_meta 6 2 0 1 1 0 0 0\n",("unknown","conflict")),
+            (b"unknown metadata_missing\n",("unknown",None)),
+            (b"unknown metadata_missing\nroom_kind_meta 0 0 0 0 0 0 0 0\n",("unknown",None)),
+            (b"unknown metadata_missing\nroom_kind_meta untrusted\n",("unknown",None)),
             (b"group title fixture",("unknown",None)),
         ):
             with self.subTest(receipt=receipt),patch.object(m,"_run",return_value=receipt) as run:

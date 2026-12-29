@@ -68,7 +68,7 @@ private:
     bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false,roomsFresh_=false;
     bool wineInstall_=false,kakaoInstall_=false,startAvailable_=false,staged_=false,draftUncertain_=false,dispatchKnown_=false;
     QString roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
-    bool favoriteFlow_=false;
+    bool favoriteFlow_=false,roomReadOnly_=false;
     bool prepareFlow_=false, wineRequested_=false, kakaoRequested_=false, startRequested_=false;
     QLineEdit *server_, *deviceCode_;
     QLabel *status_, *roomTitle_, *installation_, *draftStatus_, *deviceStatus_, *loginGuidance_, *recentListStatus_;
