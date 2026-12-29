@@ -128,6 +128,53 @@ class SnapshotTests(TestCase):
         hybrid.desktop.scroll.assert_not_called()
         hybrid.desktop.press.assert_not_called()
 
+    def test_acknowledged_normal_geometry_rebind_reads_only_same_verified_incarnation(self):
+        from app.desktop import window_maximize as wm
+        from app.desktop.window_switch import Native,Target
+        focus=Focus(17,17,TITLE,51,"start");auth=Mock()
+        before=(10,20,853,600);after=(10,20,861,634)
+        observed=Target("room",focus,Native(1717,208,"123456",after,True),after)
+        witness=wm._RenderResizeWitness(observed,wm.Geometry((0,0,1280,800),
+                    (10,20,871,654),after[2:],after[:2]))
+        initial={"state":"no_detected_text","surface":"flat_blue","items":[]}
+        read={"state":"read","items":[{"text":"verified fixture","status":"read"}]}
+        for variant in ("read","still_blue","partial","wrong_root","wrong_bounds","missing_witness",
+                        "missing_flag","late_identity_change","mode_conflict","same_size","other_reason"):
+            with self.subTest(variant=variant):
+                hybrid=Mock()
+                later=initial if variant=="still_blue" else {"state":"partial","items":[{"status":"provider_unavailable"}]} if variant=="partial" else read
+                proof=witness
+                if variant=="wrong_root":
+                    other=Focus(19,19,TITLE,51,"start")
+                    proof=wm._RenderResizeWitness(Target("room",other,observed.native,after),witness.geometry)
+                if variant=="missing_witness":proof=None
+                size=before[2:] if variant=="same_size" else after[2:]
+                result={"state":"blocked","mode":"partial" if variant=="mode_conflict" else "normal",
+                    "stage":"native_maximize","reason":"window_native_action_unconfirmed" if variant=="other_reason" else "window_maximize_not_applied",
+                    "geometry":{"before":list(before[2:]),"after":list(size)},"render_resize_verified":variant!="missing_flag",
+                    "_render_resize_witness":proof}
+                crop=(10,20,862,634) if variant=="wrong_bounds" else after
+                with (patch.object(service,"desktop_transaction",return_value=nullcontext()),
+                      patch.object(service,"current_focus",return_value=focus),
+                      patch.object(service,"_capture_once",side_effect=[initial,later]) as sample,
+                      patch.object(service,"_owned_geometry",side_effect=[(before,before),(crop,crop)]),
+                      patch.object(service,"_geometry",side_effect=lambda shell:shell),
+                      patch.object(wm,"display_mode",side_effect=[{"state":"observed","mode":"normal","geometry":{"after":list(before[2:])}},result]) as mode,
+                      patch.object(wm,"_render_resize_current",side_effect=[True,True,True,False] if variant=="late_identity_change" else None,return_value=True),
+                      patch.object(service.time,"sleep"),patch.object(service,"_ocr_text") as ocr):
+                    if variant in {"read","still_blue","partial"}:
+                        self.assertEqual(service.capture(hybrid,TITLE,auth),later)
+                        self.assertEqual(sample.call_count,2)
+                        self.assertEqual(sample.call_args.kwargs["binding"][1],after)
+                    else:
+                        with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
+                            service.capture(hybrid,TITLE,auth)
+                    self.assertEqual(mode.call_count,2)
+                    self.assertEqual(mode.call_args.args[1],"maximize")
+                    self.assertTrue(mode.call_args.kwargs["verify_render_resize"])
+                    ocr.assert_not_called()
+                hybrid.desktop.press.assert_not_called();hybrid.desktop.scroll.assert_not_called();hybrid.desktop.click.assert_not_called()
+
     def test_own_verified_resize_rebinds_actual_crop_when_provider_omits_values(self):
         # Same room survives a normal/full/normal transition. Different native
         # decoration sizes are not reused as X11 client/visible bubble geometry.
@@ -136,7 +183,7 @@ class SnapshotTests(TestCase):
         active=[normal]
         hybrid.desktop.window_geometry.side_effect=lambda xid:{"width":active[0][2],"height":active[0][3]}
         hybrid.desktop.capture_foreground_png.side_effect=lambda **kw:self.make(*active[0][2:])
-        def mode(authorize,action=None,*,expected):
+        def mode(authorize,action=None,*,expected,verify_render_resize=False):
             self.assertEqual(expected.xid,focus.window)
             before=list(active[0][2:])
             if action is None:

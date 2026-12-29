@@ -390,7 +390,81 @@ class FavoriteAutoWriteTests(TestCase):
         self.begin.assert_called_once()
         self.current.hybrid.select_open.assert_called_once()
         self.clear.assert_not_called()
+        self.assertIsNone(self.session.owned_query)
         self.no_message()
+
+    def render_failure_fixture(self):
+        from app.handler.closed_room_target import Shell
+        self.fixture()
+        shell=Shell(self.main.focus.window,self.main.focus.pid,self.main.focus.process_start,
+                    self.main.focus.title,*self.main.rect[2:])
+        self.receipt=replace(self.receipt,shell=shell,identity=(self.main.native.hwnd,self.main.native.pid),
+                             native=self.main.native,geometry=self.main.rect)
+        self.active.shell=shell;self.begin.return_value=self.receipt
+        self.current._finish_open.side_effect=lambda focus,auth:{"state":"opened_render_unconfirmed","room_kind":"unknown"}
+        self.current.verified_open_focus.side_effect=lambda:self.rooms["Alpha"].focus
+
+    def test_auto_render_only_failure_retains_query_for_one_explicit_refresh(self):
+        self.render_failure_fixture()
+        ready=self.action("Alpha","favorite_prepare_auto")
+        result=self.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+        self.assertEqual((result["state"],result["stage"]),("favorite_partial","open"))
+        self.assertTrue(result["cleanup_pending"]);self.assertNotIn("room_id",result)
+        self.assertFalse(self.session.favorite_windows);self.assertIsNone(self.session.active)
+        owned=self.session.owned_query;self.assertIsNotNone(owned)
+        self.assertIsNone(owned.room_id);self.assertIsNone(owned.write_kind);self.assertIsNone(owned.search.candidate)
+        self.assertEqual(owned.search.query,self.receipt.query)
+        self.clear.assert_not_called()
+        # Read-only GET never clears the query. Only explicitly requested
+        # same-session refresh consumes the proof and verifies the exact Edit.
+        self.service.list("owner",self.auth,principal="device")
+        self.clear.assert_not_called();self.assertEqual(self.session.owned_query,owned)
+        # A different registered viewer's refresh cannot consume or clear
+        # somebody else's proof, even though Favorites are shared.
+        self.service.list("other",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.clear.assert_not_called();self.assertEqual(self.session.owned_query,owned)
+        self.service.list("owner",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.clear.assert_called_once();self.assertIs(self.clear.call_args.args[2],owned.search)
+        self.assertIsNone(self.session.owned_query)
+        self.assertEqual(self.dispatched,1);self.current.hybrid.select_open.assert_called_once()
+        self.no_message()
+
+    def test_auto_render_only_failure_does_not_retain_changed_main_or_read_uncertainty(self):
+        for case in ("main_hwnd","main_geometry","foreign","no_open_proof","wrong_result"):
+            with self.subTest(case=case):
+                # An independent test instance avoids redispatching the
+                # previous opaque receipt or changing another room's proof.
+                other=FavoriteAutoWriteTests(methodName="runTest");other.setUp()
+                try:
+                    other.render_failure_fixture()
+                    def finish(focus,auth):
+                        if case=="main_hwnd":other.main=replace(other.main,native=replace(other.main.native,hwnd=8888))
+                        elif case=="main_geometry":other.main=replace(other.main,rect=(441,80,400,640))
+                        elif case=="foreign":other.foreground=12
+                        elif case=="no_open_proof":other.current.verified_open_focus.side_effect=None;other.current.verified_open_focus.return_value=None
+                        return {"state":"opened_render_unconfirmed" if case!="wrong_result" else "opening_uncertain","room_kind":"unknown"}
+                    other.current._finish_open.side_effect=finish
+                    ready=other.action("Alpha","favorite_prepare_auto")
+                    result=other.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+                    self.assertEqual(result["state"],"favorite_partial")
+                    self.assertNotIn("cleanup_pending",result);self.assertNotIn("room_id",result)
+                    self.assertIsNone(other.session.owned_query)
+                    other.clear.assert_not_called();other.no_message()
+                finally:other.doCleanups()
+
+    def test_auto_render_failed_query_changed_on_refresh_is_not_retried(self):
+        self.render_failure_fixture()
+        ready=self.action("Alpha","favorite_prepare_auto")
+        result=self.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+        self.assertTrue(result["cleanup_pending"])
+        # Existing clear_search refuses a changed value/root; the proof is
+        # consumed before the attempt and cannot be replayed.
+        self.clear.side_effect=SearchBlocked("favorite_search_query_changed")
+        result=self.service.list("owner",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.assertEqual(result["list_state"],"unverified")
+        self.assertIsNone(self.session.owned_query)
+        self.service.list("owner",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.clear.assert_called_once();self.assertEqual(self.dispatched,1);self.no_message()
 
     def test_auto_cleanup_partial_readonly_has_verification_no_recent_or_write(self):
         self.fixture()
