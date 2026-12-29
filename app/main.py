@@ -3568,6 +3568,24 @@ class AppFavoriteMigrationRequest(BaseModel):
     items: list[AppFavoriteMigrationItem] = Field(max_length=20)
 
 
+@app.get("/v1/desktop-app/favorites")
+def list_saved_app_favorites(request: Request,authorization: str | None=Header(default=None)):
+    """Read only the registered user's shared saved preferences.
+
+    No desktop transaction or native UIA, focus, room selection, recent
+    snapshot, ticket, preview, input, send or screen grant. The durable
+    favorite IDs are preferences, not verified currently visible rooms.
+    """
+    authorize_viewer_session(authorization)
+    principal=request.state.app_principal
+    records=device_registry.list_favorites(principal)
+    authorize_viewer_session(authorization)
+    favorites=[{"id":record["id"],"favorite_id":record["id"],"name":record["name"],
+                "label":record["name"],"kind":record["kind"],"favorite":True,
+                "can_open":False} for record in records]
+    return JSONResponse({"state":"favorites","favorite_scope":"shared","favorites":favorites},headers=NO_STORE)
+
+
 @app.post("/v1/desktop-app/favorites/migrate")
 def migrate_app_browser_favorites(body: AppFavoriteMigrationRequest,request: Request,
                                   authorization: str | None=Header(default=None)):

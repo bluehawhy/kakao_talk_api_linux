@@ -260,7 +260,9 @@
     #general-app .app-rooms li button[aria-label="즐겨찾기 해제"] { color:#996900;border-color:#e2d39a;background:#fff5d4; }
     #general-app .app-rooms li small,#general-app .app-sidebar > small { color:#52677f;font-size:12px;line-height:1.55; }
     #general-app .app-rooms:empty::after { content:"표시할 항목이 없습니다";color:#667b90;font-size:12px;padding:10px 2px; }
-    #general-app #app-favorites:empty::after { content:"최근 채팅 옆 ☆를 눌러 추가하세요."; }
+    #general-app #app-favorites:empty::after { content:"저장된 즐겨찾기를 확인하지 못했어요."; }
+    #general-app #app-favorites[data-load-state="loading"]:empty::after { content:"저장된 즐겨찾기 확인 중…"; }
+    #general-app #app-favorites[data-load-state="verified"]:empty::after { content:"최근 채팅 옆 ☆를 눌러 추가하세요."; }
     #general-app #app-recent[data-list-state="unverified"]:empty::after { content:"확인된 최근 채팅만 표시합니다."; }
     #general-app #app-recent[data-list-state="loading"]:empty::after { content:"목록 확인 중…"; }
     #general-app #app-rooms-status { color:#4d627a;font-size:12px;line-height:1.6;margin:10px 0 0;overflow-wrap:anywhere; }
@@ -4793,7 +4795,11 @@
         resetFavoriteBindings();setFavoriteScope(d.favorite_scope_id===favoriteScope?d.favorite_scope_id:null);
         session=d.session_token;sessionExpiry=Number(d.expires_at);
         clearTimeout(sessionTimer);sessionTimer=setTimeout(()=>{disconnectLocal();connectionPhase="error";sync();say("서버 세션이 만료되었습니다. 서버를 다시 연결해 주세요.");},Math.min((sessionExpiry-Date.now()/1000)*1000,2147483647));
-        say("서버 연결 완료");sync();if(readStatus)await statusRead();
+        say("서버 연결 완료");sync();
+        const connectedSession=session,connectedEpoch=epoch;
+        await loadSavedFavorites();
+        if(readStatus&&session===connectedSession&&epoch===connectedEpoch&&device&&
+           sessionExpiry>Date.now()/1000&&expires>Date.now()/1000&&mode==="general")await statusRead();
       }
       ui.enroll.addEventListener("click",()=>run(async()=>{
         const code=ui["register-code"].value.trim();ui["register-code"].value="";
@@ -4868,8 +4874,8 @@
         }
         // Login/status checks are read-only. Only a deliberate list refresh
         // may activate the main window and refresh its native row tickets.
-        if(!rows.length&&!favs.length&&ui.recent.dataset.listState!=="verified")
-          ui["rooms-status"].textContent="목록 새로고침을 눌러 최근 채팅과 즐겨찾기를 확인해 주세요.";
+        if(!rows.length&&ui.recent.dataset.listState!=="verified")
+          ui["rooms-status"].textContent=savedFavoritesHint();
         sync();
       }
       function markAccountUnverified(){
@@ -4901,14 +4907,41 @@
       }
       // The server is authoritative. Local metadata is read only for one-time
       // migration, never used as an action target or automatic room binding.
-      let favoriteScope="",migrationWarning="",migrationAttempted=false;
+      let favoriteScope="",migrationWarning="",migrationAttempted=false,favoriteLoadState="unverified";
       const favoriteKey=()=>favoriteScope?"kakaoGeneralFavorites-v1:"+favoriteScope:"";
       const favoriteKind=k=>["unknown","one_to_one","group","self"].includes(k);
       const favoriteName=n=>typeof n==="string"&&n===n.trim()&&[...n].length<=120&&!/[\r\n]/.test(n)&&normalizeChatMessage(n)!==null;
-      function resetFavoriteBindings(){rows=[];favs=[];migrationAttempted=false;migrationWarning="";ui.recent.dataset.listState="";}
+      function resetFavoriteBindings(){rows=[];favs=[];favoriteLoadState="unverified";migrationAttempted=false;migrationWarning="";ui.recent.dataset.listState="";}
       function setFavoriteScope(id){
         const next=typeof id==="string"&&/^[0-9a-f]{64}$/.test(id)?id:"";
         if(next!==favoriteScope){resetFavoriteBindings();favoriteScope=next;}
+      }
+      function savedFavoritesHint(){
+        return favoriteLoadState==="verified"?"저장된 즐겨찾기 "+favs.length+"개 · 최근 채팅은 목록 새로고침으로 확인해 주세요.":
+          "저장된 즐겨찾기를 확인하지 못했어요. 목록 새로고침으로 다시 확인해 주세요.";
+      }
+      async function loadSavedFavorites(){
+        const boundSession=session,boundScope=favoriteScope,boundEpoch=epoch;
+        const current=()=>!!boundSession&&boundSession===session&&boundScope===favoriteScope&&boundEpoch===epoch&&
+          device&&expires>Date.now()/1000&&sessionExpiry>Date.now()/1000&&mode==="general";
+        try{
+          if(!current())return;
+          favoriteLoadState="loading";renderRooms();
+          const d=await request("/favorites");
+          if(!current())return;
+          if(!d||Object.keys(d).sort().join(",")!=="favorite_scope,favorites,state"||
+             d.state!=="favorites"||d.favorite_scope!=="shared"||!Array.isArray(d.favorites)||
+             d.favorites.some(f=>!f||Object.keys(f).sort().join(",")!=="can_open,favorite,favorite_id,id,kind,label,name"||
+               !safeId(f.id)||f.favorite_id!==f.id||!favoriteName(f.name)||f.label!==f.name||!favoriteKind(f.kind)||
+               f.favorite!==true||f.can_open!==false)||new Set(d.favorites.map(f=>f.id)).size!==d.favorites.length)
+            throw Error("favorite_metadata_unverified");
+          favs=d.favorites;favoriteLoadState="verified";
+        }catch(_){if(!current())return;favoriteLoadState="unverified";}
+        if(!current())return;
+        // Metadata only. No native row tickets, list refresh, migration or activation.
+        ui.recent.dataset.listState="unverified";
+        ui["rooms-status"].textContent=savedFavoritesHint();
+        renderRooms();sync();
       }
       async function migrateFavorites(){
         if(migrationAttempted||!favoriteKey())return false;
@@ -5085,7 +5118,7 @@
                d.recent.rooms.some(r=>r.favorite_id===saved.id))))throw Error("favorite_result_unverified");
           // Both native open and resulting list receipt are verified together;
           // do not merge a partial result or guess an update by title.
-          clearRoom();rows=d.recent.rooms;favs=d.recent.favorites;
+          clearRoom();rows=d.recent.rooms;favs=d.recent.favorites;favoriteLoadState="verified";
           ui.recent.dataset.listState="verified";ui["rooms-status"].textContent="";
           renderRooms();sayRoomCounts({refresh:true});
           room=d.room_id;roomReadOnly=readOnly;ui["room-title"].textContent=d.name;roomNeedsReview=true;
@@ -5097,6 +5130,7 @@
         }
       }
       function renderRooms(){
+        ui.favorites.dataset.loadState=favoriteLoadState;
         for(const [target,items,isFavoriteList] of [[ui.recent,rows,false],[ui.favorites,favs,true]]){
           target.replaceChildren();
           for(const row of items){
@@ -5217,7 +5251,7 @@
           }
           clearRoom();
           ui.recent.dataset.listState="verified";
-          rows=d.rooms.slice(0,5);favs=d.favorites;
+          rows=d.rooms.slice(0,5);favs=d.favorites;favoriteLoadState="verified";
           renderRooms();
           ui["rooms-status"].textContent=migrationWarning;
           if(account!=="logged_in")await statusRead();

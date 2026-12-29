@@ -59,6 +59,10 @@ class FakeBackend:
             assert headers["Authorization"]=="Bearer "+NATIVE
             if path=="status":
                 value={"state":"fixture","server_send_active":self.send_active,"favorite_search_active":self.favorite_active}
+            elif path=="favorites":
+                value={"state":"favorites","favorite_scope":"shared","favorites":[
+                    {"id":"F"*32,"favorite_id":"F"*32,"name":"Synthetic favorite","label":"Synthetic favorite",
+                     "kind":"unknown","favorite":True,"can_open":False}]}
             elif path=="send-flow" or path.startswith("send-flow/"):
                 if self.flow_fail:
                     import httpx
@@ -225,6 +229,23 @@ class HostTests(TestCase):
         self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,409)
         self.backend.send_active=False
         self.assertEqual(self.client.post("/local/screen/start",headers=self.auth,json={}).status_code,200)
+
+    def test_read_saved_favorites_only_after_local_session_and_no_native_list(self):
+        self.assertEqual(self.client.get(P+"favorites",headers=self.h).status_code,401)
+        self.connect()
+        result=self.client.get(P+"favorites",headers=self.auth)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(result.json()["state"],"favorites")
+        self.assertFalse(result.json()["favorites"][0]["can_open"])
+        self.assertEqual(result.headers["Cache-Control"],"no-store")
+        method,path,headers,raw=self.backend.calls[-1]
+        self.assertEqual((method,path,raw),("GET","favorites",None))
+        self.assertEqual(headers["Authorization"],"Bearer "+NATIVE)
+        self.assertEqual([call[1] for call in self.backend.calls],["device/check","session","favorites"])
+        self.assertEqual(self.client.get(P+"favorites",headers=self.h).status_code,401)
+        self.assertEqual(self.client.post(P+"favorites",headers=self.auth,json={}).status_code,404)
+        self.assertEqual(self.client.get(P+"favorites?foreground_only=true",headers=self.auth).status_code,422)
+        self.assertEqual(len(self.backend.calls),3)
 
     def test_local_favorite_candidate_fences_screen_and_routes_only_explicit_action(self):
         self.connect()
