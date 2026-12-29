@@ -116,13 +116,64 @@ class FavoriteSearchTests(unittest.TestCase):
                 f._complete(self.active,self.receipt,self.frame,self.edit,self.entries)
 
     def test_clear_requires_owned_query_and_exact_empty_post(self):
-        with patch.object(f,'_own_value',side_effect=f.SearchBlocked('favorite_search_query_changed')),patch.object(f,'_write') as write:
+        self.edit[10]=1024
+        with patch.object(f,'_bind'),patch.object(f,'_own_value',side_effect=f.SearchBlocked('favorite_search_query_changed')),patch.object(f,'_write') as write:
             with self.assertRaises(f.SearchBlocked): f.clear_search(self.active,None,self.receipt)
         write.assert_not_called()
         self.edit[10]=1024
         with patch.object(f,'_bind'),patch.object(f,'_own_value',return_value=(self.frame,self.edit)),patch.object(f,'_write') as write:
             with self.assertRaisesRegex(f.SearchBlocked,'clear_unconfirmed'): f.clear_search(self.active,None,self.receipt)
         write.assert_called_once()
+
+    def test_already_empty_requires_native_explicit_empty_and_stable_panel_no_write(self):
+        relocated=[1,120,83,164,19,50004,0,1,0,0,512]
+        for row in (self.edit,relocated):
+            self.active._structural_search_edit.return_value=row
+            with patch.object(f,'_bind'),patch.object(f,'_command',return_value=b'favorite_search_empty_verified') as command,patch.object(f,'_write') as write:
+                f.clear_search(self.active,None,self.receipt)
+            command.assert_called_once_with(self.active,'favorite_search_empty','Alpha',self.frame,row)
+            write.assert_not_called()
+        for reply in (b'favorite_search_query_unverified',b'favorite_search_value_verified',b''):
+            with patch.object(f,'_bind'),patch.object(f,'_command',return_value=reply),patch.object(f,'_write') as write,self.assertRaises(f.SearchBlocked):
+                f.clear_search(self.active,None,self.receipt)
+            write.assert_not_called()
+        self.active._structural_search_edit.side_effect=[relocated,[*relocated[:10],1024]]
+        with patch.object(f,'_bind'),patch.object(f,'_command',return_value=b'favorite_search_empty_verified'),patch.object(f,'_write') as write,self.assertRaises(f.SearchBlocked):
+            f.clear_search(self.active,None,self.receipt)
+        write.assert_not_called()
+
+    def test_relocated_query_must_match_explicitly_before_exact_slot_clear(self):
+        relocated=[1,120,83,164,19,50004,0,1,0,0,1024]
+        empty=[*relocated[:10],512]
+        self.active._structural_search_edit.side_effect=[relocated,relocated,empty]
+        with patch.object(f,'_bind'),patch.object(f,'_command',return_value=b'favorite_search_value_verified') as command,patch.object(f,'_write') as write:
+            f.clear_search(self.active,None,self.receipt)
+        command.assert_called_once_with(self.active,'favorite_search_relocated_read','Alpha',self.frame,relocated)
+        write.assert_called_once_with(self.active,'favorite_search_relocated_clear',
+            replace(self.receipt,edit=tuple(relocated[1:6])),self.frame,relocated)
+        for reply in (b'favorite_search_query_unverified',b'favorite_search_relocated_edit_unverified',b''):
+            self.active._structural_search_edit.side_effect=[relocated]
+            with patch.object(f,'_bind'),patch.object(f,'_command',return_value=reply),patch.object(f,'_write') as write,self.assertRaises(f.SearchBlocked):
+                f.clear_search(self.active,None,self.receipt)
+            write.assert_not_called()
+        for changed in (empty,[1,122,83,164,19,50004,0,1,0,0,1024]):
+            self.active._structural_search_edit.side_effect=[relocated,changed]
+            with patch.object(f,'_bind'),patch.object(f,'_command',return_value=b'favorite_search_value_verified'),patch.object(f,'_write') as write,self.assertRaises(f.SearchBlocked):
+                f.clear_search(self.active,None,self.receipt)
+            write.assert_not_called()
+
+    def test_native_relocated_and_empty_probes_are_read_only_before_any_writer(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        self.assertIn('relocated && !public_search_label(edit.get())',native)
+        self.assertIn('relocated && !public_search_label(item)',native)
+        self.assertIn('!wcscmp(mode,L"favorite_search_relocated_clear")',native)
+        reads=native.split('if(!wcscmp(mode,L"favorite_search_relocated_read")) {',1)[1].split('if(!result_mode)',1)[0]
+        self.assertEqual(reads.count('!fresh_unique(false)'),4)
+        self.assertEqual(reads.count('!exact_value(query)'),2)
+        self.assertEqual(reads.count('!exact_value(L"")'),2)
+        for action in ('SendInput','SetValue','SetFocus','getchar','VK_DELETE','click_room_native_point'):
+            self.assertNotIn(action,reads)
 
     def test_native_categorical_receipts_are_allowlisted_and_never_raw(self):
         self.assertEqual(f._native_reason(b"favorite_search_focus_unverified","fallback"),"favorite_search_focus_unverified")

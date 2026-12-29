@@ -8470,6 +8470,8 @@ static int inspect_active_window_names(const Client &c) {
 static bool favorite_search_mode(const wchar_t *mode) {
     return !wcscmp(mode,L"favorite_search_write") || !wcscmp(mode,L"favorite_search_clear") ||
            !wcscmp(mode,L"favorite_search_complete") || !wcscmp(mode,L"favorite_search_read") ||
+           !wcscmp(mode,L"favorite_search_empty") || !wcscmp(mode,L"favorite_search_relocated_read") ||
+           !wcscmp(mode,L"favorite_search_relocated_clear") ||
            !wcscmp(mode,L"favorite_search_visible") || !wcscmp(mode,L"favorite_search_open");
 }
 static int favorite_search_operation(const Client &c,const wchar_t *mode,const wchar_t *query,const wchar_t *encoded) {
@@ -8493,7 +8495,15 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     } else if(wcslen(encoded)>63 ||
        swscanf(encoded,L"%ld,%ld,%ld,%ld%lc",&rect.left,&rect.top,&rect.right,&rect.bottom,&extra)!=4)
         return blocked("favorite_search_window_unverified");
-    const bool clear=!wcscmp(mode,L"favorite_search_clear");
+    const bool relocated=!wcscmp(mode,L"favorite_search_relocated_read") ||
+                         !wcscmp(mode,L"favorite_search_relocated_clear");
+    const bool clear=!wcscmp(mode,L"favorite_search_clear") ||
+                     !wcscmp(mode,L"favorite_search_relocated_clear");
+    auto public_search_label=[](IUIAutomationElement *element) {
+        auto label=accessible_name(element);
+        return same(label.get(),L"채팅방, 참여자 검색") ||
+               same(label.get(),L"채팅방 및 참여자 검색");
+    };
     auto tree=all_controls(c);
     const auto scope=semantic_main_name_scope(c,tree.get());
     if(!scope.verified() || scope.kind!=2 || count(tree.get())<1 || count(tree.get())>4096) return blocked("favorite_search_window_unverified");
@@ -8518,6 +8528,11 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         }
     }
     if(!edit) return blocked("favorite_search_edit_unverified");
+    // A relocated toolbar search may acquire a different rectangle on
+    // main activation. Never infer ownership from geometry or a Name
+    // placeholder: require the explicit public label and exact old Value.
+    if(relocated && !public_search_label(edit.get()))
+        return blocked("favorite_search_relocated_edit_unverified");
     unsigned long long started=0;
     if(!window_process_start(c.pid,started)) return blocked("favorite_search_window_unverified");
     auto value=pattern<IUIAutomationValuePattern>(edit.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
@@ -8531,7 +8546,8 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     // public label contradiction still rejects this operation.
     auto same_slot=[&](IUIAutomationElement *item,const RECT &r) {
         UIA_HWND handle=nullptr;
-        if(!EqualRect(&r,&rect) || !named_panel_search_safe(c,item,r) || !writable_composer(item)) return false;
+        if(!EqualRect(&r,&rect) || !named_panel_search_safe(c,item,r) || !writable_composer(item) ||
+           (relocated && !public_search_label(item))) return false;
         if(item->get_CurrentNativeWindowHandle(&handle)==S_OK && handle &&
            (!room_owns_hwnd(c,reinterpret_cast<HWND>(handle)) ||
             (original_hwnd && handle!=original_hwnd))) return false;
@@ -8592,6 +8608,23 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     if(!wcscmp(mode,L"favorite_search_read")) {
         if(!exact_value(query)) return blocked("favorite_search_query_unverified");
         return typed_control_reply("favorite_search_value_verified");
+    }
+    if(!wcscmp(mode,L"favorite_search_relocated_read")) {
+        if(!fresh_unique(false) || !exact_value(query) ||
+           !fresh_unique(false) || !exact_value(query))
+            return blocked("favorite_search_query_unverified");
+        return typed_control_reply("favorite_search_value_verified");
+    }
+    if(!wcscmp(mode,L"favorite_search_empty")) {
+        // Kakao can clear its search automatically when a room is opened.
+        // This operation is deliberately read-only: neither a placeholder
+        // Name nor lack of a Value provider proves an empty query. Require
+        // explicit empty values, no provider contradiction, in two unique
+        // live Edit samples under the exact signed-in main root.
+        if(!fresh_unique(false) || !exact_value(L"") ||
+           !fresh_unique(false) || !exact_value(L""))
+            return blocked("favorite_search_query_unverified");
+        return typed_control_reply("favorite_search_empty_verified");
     }
     if(!result_mode) {
         const wchar_t *previous=clear?query:L"",*next=clear?L"":query;

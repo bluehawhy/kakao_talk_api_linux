@@ -17,6 +17,7 @@ from app.uia.tab_keyboard import _line
 _NATIVE_REASONS=frozenset({
     "favorite_search_window_unverified","favorite_search_edit_unverified",
     "favorite_search_query_unverified","favorite_search_writer_unverified",
+    "favorite_search_relocated_edit_unverified",
     "favorite_search_focus_unverified",
     "favorite_search_focus_acquisition_unverified","favorite_search_focus_acquisition_unconfirmed",
     "favorite_search_focus_context_unverified","favorite_search_focusability_unverified",
@@ -172,7 +173,7 @@ def _write(active, mode, receipt, data, row):
         method=_line(child.stdout,deadline,time.monotonic_ns)
         if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret","wine_native_search_point"}:
             raise SearchBlocked(_native_reason(method,'favorite_search_native_unverified'))
-        print("KAKAO_WINE_UIA", "clear" if mode=="favorite_search_clear" else "write", method, flush=True)
+        print("KAKAO_WINE_UIA", "clear" if mode in {"favorite_search_clear","favorite_search_relocated_clear"} else "write", method, flush=True)
         ready=_line(child.stdout,deadline,time.monotonic_ns)
         if ready!='ready':
             raise SearchBlocked(_native_reason(ready,'favorite_search_native_unverified'))
@@ -377,8 +378,48 @@ def verify_search(active, hybrid, receipt):
 def clear_search(active, hybrid, receipt):
     if not isinstance(receipt,SearchReceipt):
         raise SearchBlocked('favorite_search_query_unverified')
-    data,row=_own_value(active,hybrid,receipt)
-    _write(active,'favorite_search_clear',receipt,data,row)
+    _bind(active,receipt)
+    data,row=_edit(active)
+    if row[10]&1536==512:
+        # The app itself may clear the search when opening its selected
+        # room. The trusted native panel flag is an explicit empty
+        # Value/Text observation, not a placeholder. Recheck this same
+        # unique public Edit in an independent native no-input operation
+        # and another fresh panel. A moved empty Edit is harmless; it
+        # never authorizes deleting content at its new position.
+        value=_command(active,'favorite_search_empty',receipt.query,data,row)
+        if value!=b'favorite_search_empty_verified':
+            raise SearchBlocked(_native_reason(value,'favorite_search_query_unverified'))
+        _bind(active,receipt)
+        _,fresh=_edit(active)
+        if tuple(fresh[1:6])!=tuple(row[1:6]) or fresh[10]&1536!=512:
+            raise SearchBlocked('favorite_search_clear_unconfirmed')
+        _bind(active,receipt)
+        print("KAKAO_APP_FAVORITE_NATIVE clear_search already_empty_verified no_write",flush=True)
+        return
+    mode='favorite_search_clear'
+    if tuple(row[1:6])!=receipt.edit:
+        # Opening a room can move the search Edit from a compact toolbar
+        # into an expanded header. Same main root is still mandatory.
+        # The native reader requires the public search label, unique
+        # owned writable Edit and exact old query across fresh trees.
+        # This is not a general coordinate remapping or search selection.
+        value=_command(active,'favorite_search_relocated_read',receipt.query,data,row)
+        if value!=b'favorite_search_value_verified':
+            raise SearchBlocked(_native_reason(value,'favorite_search_query_unverified'))
+        _bind(active,receipt)
+        fresh,edit=_edit(active)
+        if tuple(edit[1:6])!=tuple(row[1:6]) or edit[10]&1536==512:
+            raise SearchBlocked('favorite_search_query_changed')
+        receipt=replace(receipt,edit=tuple(edit[1:6]))
+        data,row=fresh,edit
+        mode='favorite_search_relocated_clear'
+        print("KAKAO_APP_FAVORITE_NATIVE clear_search relocated_owned_query_verified",flush=True)
+    else:
+        data,row=_own_value(active,hybrid,receipt)
+    # Independent native pre/post-ACK checks still require the actual
+    # exact previous query, now at this proven slot; never erase another.
+    _write(active,mode,receipt,data,row)
     _bind(active,receipt)
     fresh,edit=_edit(active)
     if tuple(edit[1:6])!=receipt.edit or edit[10]&1536!=512:
