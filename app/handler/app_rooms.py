@@ -12,7 +12,7 @@ from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
 from app.desktop.window_switch import Target, _require_control, _measure, _x11_foreground, _stacking
-from app.handler.internal_room_target import RoomTargetError
+from app.handler.internal_room_target import RoomTargetError, _client_ids, _window_title
 from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
@@ -318,6 +318,9 @@ class Session:
     # Old exact recent rows are display receipts only until a new explicit
     # row selection fully revalidates the selected composite Name/root.
     revalidate_recent: bool = False
+    # One explicit initial status bootstrap per authenticated viewer, never
+    # a polling permission or a cached native observation.
+    initial_status_consumed: bool = False
     previews: set = field(default_factory=set)
     draft_pending: bool = False
     pending_request: str | None = None
@@ -592,6 +595,135 @@ class AppRooms:
         return {"id":ticket,"name":entry.name,"label":entry.label,"favorite":favorite,
                 "can_open":valid and sum(e.name==entry.name for e in entries)==1}
 
+    @staticmethod
+    def _initial_status_result(state,reason=None,recent=None):
+        result={"initial_recent_state":state}
+        if reason is not None:
+            result["initial_recent_reason"]=reason
+        if state=="ready":
+            result["initial_recent"]=recent
+        return result
+
+    def _initial_status_consumed(self,session):
+        return bool(session.initial_status_consumed or session.snapshot is not None or session.tickets or
+                    session.ready or session.revalidate_recent or session.active is not None)
+
+    def complete_initial_status(self,owner,authorize,*,result=None,refresh_guard=None):
+        """Consume first positively verified login even when fast read was unavailable."""
+        with desktop_transaction(timeout=.3):
+            authorize()
+            session=self._session(owner)
+            if self._initial_status_consumed(session):
+                session.initial_status_consumed=True
+                return self._initial_status_result("consumed")
+            session.initial_status_consumed=True
+            if result is not None and result.get("initial_recent_state")=="blocked":
+                return result
+            try:
+                if refresh_guard is not None:
+                    refresh_guard()
+                authorize()
+                self._expire_favorite_searches()
+                if self.favorite_search_active(include_owned=True) or session.owned_query is not None:
+                    reject("app_favorite_search_pending")
+                if session.draft_pending:
+                    reject("app_recent_draft_pending")
+                self._guard_recent_refresh(session,authorize)
+            except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                authorize()
+                return self._initial_status_result("blocked",_safe_list_reason(exc))
+            return result or self._initial_status_result("fallback")
+
+    def capture_initial_recent(self,owner,target,authorize,*,principal=None,refresh_guard=None):
+        """Read two exact Chats snapshots in the status transaction, without native actions.
+
+        Called only after the account probe has excluded the protected login
+        form and measured the same actual foreground main Native target. A
+        regular status poll never calls this. No previous-session snapshot,
+        query clearing, tab switch or foreground/raise command is permitted.
+        """
+        started=time.monotonic()
+        phase="eligibility"
+        def mark(name):
+            nonlocal started
+            now=time.monotonic()
+            print("KAKAO_APP_BOOTSTRAP_LATENCY",name,int((now-started)*1000),flush=True)
+            started=now
+        def end(state,reason=None,recent=None):
+            print("KAKAO_APP_BOOTSTRAP",state,phase,reason or "none",flush=True)
+            return self._initial_status_result(state,reason,recent)
+        def protected(session):
+            if refresh_guard is not None:
+                refresh_guard()
+            authorize()
+            self._expire_favorite_searches()
+            if self.favorite_search_active(include_owned=True) or session.owned_query is not None:
+                reject("app_favorite_search_pending")
+            if session.draft_pending:
+                reject("app_recent_draft_pending")
+            self._guard_recent_refresh(session,authorize)
+        with desktop_transaction(timeout=.3):
+            authorize()
+            session=self._session(owner)
+            if self._initial_status_consumed(session):
+                session.initial_status_consumed=True
+                return end("consumed")
+            try:
+                protected(session)
+                desktop=self.current.hybrid.desktop
+                if (not isinstance(target,Target) or target.scope!="main" or not target.native.foreground or
+                        not _installed_main_mapping(target) or _x11_foreground()!=target.focus.window):
+                    return end("fallback")
+                # Active and topmost are independent facts. Never raise a
+                # covered/reordered main on this read-only fast path.
+                stack=_stacking()
+                if not stack or stack[-1]!=target.focus.window:
+                    return end("fallback")
+                shell=shell_identity(target.focus.window,focused=True)
+                if (shell.id,shell.pid,shell.process_start,shell.title)!=(target.focus.window,target.focus.pid,
+                        target.focus.process_start,target.focus.title):
+                    return end("blocked","app_room_list_changed")
+                active=ActiveMain(shell,authorize,desktop)
+                active._check_identity((target.native.hwnd,target.native.pid))
+                if active.geometry!=target.rect:
+                    return end("blocked","app_room_list_changed")
+                def capture():
+                    # Native mode refuses non-Chats and uncertain/nonempty
+                    # search state *before* collecting any private row Names.
+                    data=active.snapshot_recent_names()
+                    return (active.shell,active.identity,active.geometry,project(data))
+                mark("eligibility")
+                phase="first_snapshot"
+                first=capture();mark(phase)
+                phase="second_snapshot"
+                protected(session)
+                second=capture();mark(phase)
+                phase="final_identity"
+                protected(session)
+                if (first!=second or _measure("main",None,desktop)!=target or not _installed_main_mapping(target) or
+                        _stacking()!=stack or _x11_foreground()!=target.focus.window):
+                    reject("app_room_list_changed")
+                protected(session)
+                mark(phase)
+                phase="publication"
+                records=self.registry.list_favorites(principal)
+                authorize()
+                receipt=self._publish_recent(session,first,records,authorize)
+                session.initial_status_consumed=True
+                mark(phase)
+                return end("ready",recent=receipt)
+            except (NamedChatError,DesktopError,OSError,ValueError,KeyError,TypeError) as exc:
+                authorize()
+                code=getattr(exc,"code",str(exc))
+                # Only a pre-dispatch unavailable/other Chats tab observation
+                # may use the existing standard initial refresh. A known
+                # nonempty query, changed proof, guard or later failed sample
+                # never earns an automatic second attempt.
+                if phase=="first_snapshot" and code in {"initial_recent_not_chats","initial_recent_search_unverified",
+                        "navigation_uia_unavailable","app_chat_list_required","app_search_edit_missing"}:
+                    return end("fallback")
+                return end("blocked",_safe_list_reason(exc))
+
     def list(self,owner,authorize,*,principal=None,foreground_only=False,refresh=False,refresh_guard=None):
         with desktop_transaction(timeout=5):
             authorize()
@@ -606,6 +738,7 @@ class AppRooms:
             # Any observation invalidates the old list action proof on failure.
             # A read-only GET is not a request to leave the selected chat.
             if refresh:
+                session.initial_status_consumed=True
                 try:
                     if refresh_guard is not None:
                         refresh_guard()
@@ -949,6 +1082,80 @@ class AppRooms:
                 _measure("room",record["name"],desktop)!=target):
             reject("app_favorite_room_changed")
         authorize()
+        return target
+
+    def _favorite_closed_inventory(self,record,pins,authorize):
+        """Independent exact managed-window absence; never activates/reads a room."""
+        desktop=self.current.hybrid.desktop
+        deadline=time.monotonic()+5
+        old_ids={pin.target.focus.window for pin in pins}
+        def stop(reason):
+            # Fixed diagnostic only: no title, ID or private Name.
+            print("KAKAO_APP_FAVORITE closed_inventory",reason,flush=True)
+            return False
+        try:
+            authorize()
+            main=_measure("main",None,desktop)
+            source=self._favorite_source(main,authorize)
+            if (not isinstance(main,Target) or main.scope!="main" or
+                    not _installed_main_mapping(main) or not source.native.foreground or
+                    not self._same_instance(main,source)):
+                return stop("main_source_unverified")
+            def snapshot():
+                authorize()
+                ids=_client_ids(deadline)
+                stack=tuple(_stacking())
+                if not ids or len(ids)!=len(set(ids)) or set(ids)!=set(stack):
+                    raise RoomTargetError("room_lookup_unavailable")
+                names={xid:_window_title(xid,deadline) for xid in ids}
+                if any(not isinstance(name,str) or not name for name in names.values()):
+                    raise RoomTargetError("room_lookup_unavailable")
+                if set(_client_ids(deadline))!=set(ids) or tuple(_stacking())!=stack:
+                    raise RoomTargetError("room_lookup_unavailable")
+                return names,stack
+            first=snapshot()
+            if any(xid in first[0] or xid in first[1] for xid in old_ids):
+                return stop("old_pin_present")
+            if record["name"] in first[0].values():
+                return stop("exact_title_present")
+            if (main.focus.window not in first[0] or source.focus.window not in first[0] or
+                    _x11_foreground()!=source.focus.window):
+                return stop("main_source_unverified")
+            second=snapshot()
+            if first!=second or _measure("main",None,desktop)!=main or self._favorite_source(main,authorize)!=source:
+                return stop("inventory_changed")
+            if time.monotonic()>deadline:
+                return stop("inventory_timeout")
+            authorize()
+            print("KAKAO_APP_FAVORITE closed_inventory verified_absent",flush=True)
+            return True
+        except (NamedChatError,DesktopError,OSError,ValueError):
+            authorize()
+            return stop("inventory_unverified")
+
+    def _favorite_target_for_auto_open(self,record,authorize):
+        """Fallback only from a read-only preflight; never after dispatch."""
+        fid=record["id"]
+        pins=[session.favorite_windows[fid] for session in self.sessions.values() if fid in session.favorite_windows]
+        shared=self._shared_favorite_windows.get(fid)
+        if shared is not None:
+            pins.append(shared)
+        try:
+            target=self._favorite_existing_target(record,authorize)
+        except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+            code=getattr(exc,"code",None)
+            if not pins or code in {"app_favorite_search_ambiguous","room_ambiguous","invalid_room_name","room_unverified",
+                        "app_favorite_deadline","room_queue_timeout"}:
+                raise
+            authorize()
+            if not self._favorite_closed_inventory(record,pins,authorize):
+                reject("app_favorite_room_changed")
+            return None
+        # Ordinary unpinned exact room_not_found already used a stable
+        # managed client-list scan. A historic pin must independently prove
+        # its old XID is actually gone, rather than renamed or minimized.
+        if target is None and pins and not self._favorite_closed_inventory(record,pins,authorize):
+            reject("app_favorite_room_changed")
         return target
 
     def _favorite_source(self,target,authorize):
@@ -1430,7 +1637,15 @@ class AppRooms:
                 # or native incarnation changed, require explicit inline
                 # confirmation without performing any native action yet.
                 try:
-                    target=self._favorite_existing_target(record,authorize)
+                    target=(self._favorite_target_for_auto_open(record,authorize) if automatic
+                            else self._favorite_existing_target(record,authorize))
+                except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                    authorize()
+                    code=getattr(exc,"code",None)
+                    reason=code if code in {"app_favorite_search_ambiguous","app_favorite_rebind_unverified"} else "app_favorite_room_changed"
+                    print("KAKAO_APP_FAVORITE existing_preflight blocked",reason,flush=True)
+                    return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":ticket}
+                try:
                     if start_write:
                         # Explicit one-time link action is allowed only
                         # from a current, positively verified read-only

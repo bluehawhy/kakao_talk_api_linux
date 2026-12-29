@@ -5,6 +5,7 @@ from unittest.mock import Mock,patch
 
 from app.handler.app_rooms import project
 from app.handler.named_chat import NamedChatError
+from app.handler.internal_room_target import RoomTargetError
 from app.desktop.desktop_control import DesktopError
 from app.uia.favorite_search import SearchReceipt, SearchBlocked
 from tests.handler import test_app_favorite_existing as existing
@@ -98,6 +99,82 @@ class FavoriteAutoWriteTests(TestCase):
         self.assertTrue(self.service.favorite_search_active(include_owned=True))
         self.assertEqual(self.dispatched,1)
         return selected
+
+    def closed_inventory_fixture(self):
+        self.pin("Alpha")
+        self.fixture(known="group")
+        self.ids=self.enterContext(patch("app.handler.app_rooms._client_ids",side_effect=lambda deadline:tuple(self.stack)))
+        self.titles=self.enterContext(patch("app.handler.app_rooms._window_title",side_effect=lambda xid,deadline:self.by_xid(xid).focus.title))
+
+    def test_stale_closed_pin_pure_lookup_failure_recovers_into_readonly_auto_search(self):
+        self.closed_inventory_fixture()
+        fid=self.records["Alpha"]["id"]
+        with patch.object(self.service,"_favorite_existing_target",side_effect=RoomTargetError("room_lookup_unavailable")):
+            ready=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual(ready["state"],"favorite_ready")
+        self.assertNotIn(fid,self.session.favorite_windows)
+        self.assertNotIn(fid,self.service._shared_favorite_windows)
+        self.assertGreaterEqual(self.ids.call_count,4)
+        self.begin.assert_called_once()
+        self.native.assert_not_called()
+        self.assertEqual(self.dispatched,0)
+        selected=self.action("Alpha","favorite_select_auto",ready["confirmation_id"])
+        self.assert_readonly(selected)
+        self.assertEqual(self.dispatched,1)
+        self.no_message()
+
+    def test_stale_closed_pin_positive_not_found_requires_raw_inventory_and_preserves_readonly(self):
+        self.closed_inventory_fixture()
+        ready=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual(ready["state"],"favorite_ready")
+        self.assertGreaterEqual(self.ids.call_count,4)
+        self.assertEqual(self.dispatched,0)
+        self.native.assert_not_called()
+
+    def test_unpinned_preflight_error_does_not_broaden_retry_scope(self):
+        self.fixture()
+        with (patch.object(self.service,"_favorite_existing_target",side_effect=RoomTargetError("room_lookup_unavailable")),
+              patch.object(self.service,"_favorite_closed_inventory") as proof):
+            blocked=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual(blocked["state"],"favorite_blocked")
+        proof.assert_not_called()
+        self.begin.assert_not_called()
+        self.native.assert_not_called()
+        self.no_message()
+
+    def test_stale_pin_inventory_present_or_incomplete_never_searches(self):
+        for case in ("old_xid_reused","title_present","partial","changed","read_error","ambiguous"):
+            with self.subTest(case=case):
+                # Rebuild the isolated state because each blocked attempt
+                # deliberately preserves the previous historical pin.
+                if case=="old_xid_reused":
+                    self.closed_inventory_fixture()
+                self.ids.reset_mock();self.titles.reset_mock()
+                self.stack=[12,100]
+                self.ids.side_effect=lambda deadline:tuple(self.stack)
+                self.titles.side_effect=lambda xid,deadline:self.by_xid(xid).focus.title
+                if case=="old_xid_reused":
+                    self.stack.insert(0,11)
+                    self.titles.side_effect=lambda xid,deadline:"Unrelated" if xid==11 else self.by_xid(xid).focus.title
+                elif case=="title_present":
+                    self.titles.side_effect=lambda xid,deadline:"Alpha" if xid==12 else self.by_xid(xid).focus.title
+                elif case=="partial":
+                    self.ids.side_effect=lambda deadline:(100,)
+                elif case=="changed":
+                    self.ids.side_effect=[(12,100),(100,)]
+                elif case=="read_error":
+                    self.titles.side_effect=RoomTargetError("room_lookup_unavailable")
+                error="room_ambiguous" if case=="ambiguous" else "room_lookup_unavailable"
+                with patch.object(self.service,"_favorite_existing_target",side_effect=RoomTargetError(error)):
+                    result=self.action("Alpha","favorite_prepare_auto")
+                self.assertEqual(result["state"],"favorite_blocked")
+                self.assertNotIn("room_id",result)
+                self.assertIn(self.records["Alpha"]["id"],self.session.favorite_windows)
+                if case=="ambiguous":self.ids.assert_not_called()
+                self.begin.assert_not_called()
+                self.native.assert_not_called()
+                self.assertEqual(self.dispatched,0)
+        self.no_message()
 
     def test_split_auto_mode_nonce_cleanup_and_replay(self):
         self.fixture()

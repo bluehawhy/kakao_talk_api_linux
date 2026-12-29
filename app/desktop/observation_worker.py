@@ -9,7 +9,7 @@ import threading
 import time
 from collections import OrderedDict
 
-_PANEL = {"probe_window_context", "inspect_panel", "inspect_names_panel",
+_PANEL = {"probe_window_context", "inspect_panel", "inspect_names_panel", "inspect_recent_panel",
           "inspect_names_for_title_panel", "inspect_target_panel",
           "probe_room_structure", "inspect_room_kind"}
 _SEARCH = {"favorite_search_read", "favorite_search_empty", "favorite_search_relocated_read",

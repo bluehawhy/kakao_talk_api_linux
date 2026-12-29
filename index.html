@@ -4373,11 +4373,12 @@
         }
         return "account_unknown";
       }
-      async function readAppStatus(){
+      async function readAppStatus(bootstrap=false){
         const previous=session,rev=epoch;setAppDiagnostic("checking");
         try{
-          const d=await request("/status");
-          if(previous===session&&rev===epoch)setAppDiagnostic(appDiagnostic(d));
+          const d=await request("/status",bootstrap?{}:undefined);
+          if(previous!==session||rev!==epoch)throw Error("session_changed");
+          setAppDiagnostic(appDiagnostic(d));
           return d;
         }catch(error){
           if(previous===session&&rev===epoch)setAppDiagnostic(session?"error":"disconnected");
@@ -4656,8 +4657,42 @@
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
       function disconnectLocal(){resetInitialRecent();finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       const waiting=[];
-      let running=null,initialRecentAttempted=false,initialRecentIntent=null;
-      function resetInitialRecent(){initialRecentAttempted=false;initialRecentIntent=null;}
+      let running=null,initialRecentAttempted=false,initialRecentIntent=null,initialStatusIntent=null,initialBootstrapInFlight=false;
+      function resetInitialRecent(){initialRecentAttempted=false;initialRecentIntent=null;initialStatusIntent=null;initialBootstrapInFlight=false;}
+      function initialBootstrapSafe(){
+        return !initialRecentAttempted&&!!session&&device&&mode==="general"&&expires>Date.now()/1000&&sessionExpiry>Date.now()/1000&&
+          !pending&&!pendingBroken&&!staged&&!uncertain&&!photo&&!ui.compose.value&&!room&&!pendingFavoriteChoice&&!running?.expired;
+      }
+      function scheduleInitialStatus(){
+        const intent=initialStatusIntent;
+        if(!intent||busy)return;
+        initialStatusIntent=null;
+        if(intent.session!==session||intent.epoch!==epoch||intent.scope!==favoriteScope||!initialBootstrapSafe())return;
+        queueNavigation("초기 로그인·최근 채팅 확인",statusRead,"initial-status");
+      }
+      function completeInitialRecent(status,bootstrap){
+        if(initialRecentAttempted)return false;
+        if(!bootstrap){expectInitialRecent(status);return false;}
+        const marker=status.initial_recent_state;
+        if(marker===undefined){expectInitialRecent(status);return false;}
+        if(marker==="fallback"&&!Object.hasOwn(status,"initial_recent")){expectInitialRecent(status);return false;}
+        initialRecentAttempted=true;initialRecentIntent=null;
+        const d=status.initial_recent;
+        if(marker==="ready"&&d?.state==="recent"&&d.list_state==="read"&&d.favorite_scope==="shared"&&
+           Array.isArray(d.rooms)&&d.rooms.length<=5&&Array.isArray(d.favorites)&&
+           d.rooms.every(r=>r&&safeId(r.id)&&favoriteName(r.name)&&typeof r.can_open==="boolean"&&
+             (r.favorite_id===undefined||safeId(r.favorite_id)&&d.favorites.some(f=>f&&f.id===r.favorite_id&&f.name===r.name)))&&
+           d.favorites.every(f=>f&&safeId(f.id)&&favoriteName(f.name)&&favoriteKind(f.kind)&&typeof f.can_open==="boolean")&&
+           new Set(d.rooms.map(r=>r.id)).size===d.rooms.length&&new Set(d.favorites.map(f=>f.id)).size===d.favorites.length&&
+           !room&&!photo&&!ui.compose.value&&!pending&&!pendingBroken&&!staged&&!uncertain&&mode==="general"&&
+           status.server_send_active!==true&&status.favorite_search_active!==true){
+          clearRoom();rows=d.rooms;favs=d.favorites;favoriteLoadState="verified";
+          ui.recent.dataset.listState="verified";ui["rooms-status"].textContent="";
+          renderRooms();sayRoomCounts({refresh:true});return true;
+        }
+        markListStale("초기 최근 채팅을 확인하지 못했어요. 목록 새로고침으로 다시 확인해 주세요.");
+        return true;
+      }
       function expectInitialRecent(status){
         if(initialRecentAttempted)return;
         // Consume before scheduling. A failed/skipped first attempt never
@@ -4763,7 +4798,7 @@
         const accountReady=account==="logged_in";
         ui["recover-draft"].disabled=!accountReady||busy||!!pending||pendingBroken||!!staged;
         ui["chat-layout"].hidden=!connected;
-        ui["rooms-refresh"].disabled=!connected||navigationLocked();ui["room-refresh"].disabled=!accountReady||!room||(busy&&(!running||!!pendingFavoriteChoice));
+        ui["rooms-refresh"].disabled=!connected||navigationLocked()||initialBootstrapInFlight;ui["room-refresh"].disabled=!accountReady||!room||(busy&&(!running||!!pendingFavoriteChoice));
         const writeLink=get("favorite-bind-write");
         writeLink.hidden=!canBindFavoriteWrite(false);
         writeLink.disabled=writeLink.hidden||locked();
@@ -4921,7 +4956,7 @@
             say("현재 카카오톡 작성란에서 줄바꿈 입력 기능을 확인하지 못했어요. 자동으로 다시 입력하거나 전송하지 않습니다.");
             draftNote("작성한 문구는 유지했습니다. 실제 카카오톡 작성란을 확인해 주세요.");
           }else if(rev===epoch)say("요청 결과를 확인하지 못했습니다 ("+(/^[a-z0-9_]{1,100}$/.test(e.message)?e.message:"network_error")+"). 자동 재시도하지 않습니다.");
-        }finally{busy=false;sync();scheduleInitialRecent();}
+        }finally{busy=false;sync();scheduleInitialStatus();scheduleInitialRecent();}
       }
       async function connect(readStatus=true){
         // A valid device is checked on each page load. Do not mint a second
@@ -4946,7 +4981,10 @@
         const connectedSession=session,connectedEpoch=epoch;
         await loadSavedFavorites();
         if(readStatus&&session===connectedSession&&epoch===connectedEpoch&&device&&
-           sessionExpiry>Date.now()/1000&&expires>Date.now()/1000&&mode==="general")await statusRead();
+           sessionExpiry>Date.now()/1000&&expires>Date.now()/1000&&mode==="general"){
+          if(initialBootstrapSafe())initialStatusIntent={session,epoch,scope:favoriteScope};
+          else await statusRead();
+        }
       }
       ui.enroll.addEventListener("click",()=>run(async()=>{
         const code=ui["register-code"].value.trim();ui["register-code"].value="";
@@ -4970,10 +5008,16 @@
         try{await request("/session/logout",{});connectionPhase="idle";}finally{disconnectLocal();say("서버 연결 해제 · 카카오톡 계정은 로그아웃되지 않았습니다.");}
       }));
       async function statusRead(){
-        const d=await readAppStatus().catch(error=>{
-          if(session){account="unknown";windowOnly=false;markAccountUnverified();}
+        const boundSession=session,boundEpoch=epoch,bootstrap=!!running&&initialBootstrapSafe();
+        if(bootstrap){initialBootstrapInFlight=true;sync();}
+        const d=await readAppStatus(bootstrap).catch(error=>{
+          if(session===boundSession&&epoch===boundEpoch&&session){
+            if(bootstrap){initialRecentAttempted=true;initialRecentIntent=null;}
+            account="unknown";windowOnly=false;markAccountUnverified();
+          }
           throw error;
-        }),i=d.installation||{},reason=d.account_state_reason;
+        }).finally(()=>{if(session===boundSession&&epoch===boundEpoch)initialBootstrapInFlight=false;}),i=d.installation||{},reason=d.account_state_reason;
+        if(session!==boundSession||epoch!==boundEpoch||!session)return;
         const backgroundAccount=["background_main","foreground_room"].includes(d.account_state_source);
         account=["logged_in","login_required","logged_out"].includes(d.account_state)?d.account_state:"unknown";
         // A contradictory lifecycle/probe result must not promote stale account evidence.
@@ -5016,13 +5060,14 @@
         ui["account-help"].textContent=help;
         ui["account-help"].dataset.compact=reason==="uia_verified"&&account==="logged_in"&&!backgroundAccount?"yes":"no";
         if(account!=="logged_in"){
+          if(bootstrap&&Object.hasOwn(d,"initial_recent_state")){initialRecentAttempted=true;initialRecentIntent=null;}
           markAccountUnverified();
           return;
         }
         // The first positively verified login schedules exactly one
         // authenticated navigation job; later status/focus checks are read-only.
-        if(reason==="uia_verified")expectInitialRecent(d);
-        if(!rows.length&&ui.recent.dataset.listState!=="verified")
+        const applied=reason==="uia_verified"?completeInitialRecent(d,bootstrap):false;
+        if(!applied&&!rows.length&&ui.recent.dataset.listState!=="verified")
           ui["rooms-status"].textContent=savedFavoritesHint();
         sync();
       }
@@ -5586,7 +5631,7 @@
         }
       }
       ui["rooms-refresh"].addEventListener("click",()=>{
-        if(!session||sessionExpiry<=Date.now()/1000||!device||expires<=Date.now()/1000||navigationLocked())return;
+        if(!session||sessionExpiry<=Date.now()/1000||!device||expires<=Date.now()/1000||navigationLocked()||initialBootstrapInFlight)return;
         if(ui.compose.value||photo){say("작성 중인 문구나 선택한 사진을 먼저 확인해 주세요. 자동으로 지우지 않습니다.");return;}
         initialRecentAttempted=true;initialRecentIntent=null;
         return queueNavigation("목록 새로고침",roomsRead,"recent-refresh");
@@ -5794,7 +5839,7 @@
           download:id=>buildFetch(buildPath+"/"+encodeURIComponent(id)+"/download",undefined,true,true)
         });
       }
-      window.addEventListener("pagehide",()=>{initialRecentIntent=null;finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
+      window.addEventListener("pagehide",()=>{initialRecentIntent=null;initialStatusIntent=null;initialBootstrapInFlight=false;finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
       if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
       say("브라우저 등록 상태 확인 중…");sync();
       run(async()=>{

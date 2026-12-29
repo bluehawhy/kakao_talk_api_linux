@@ -45,7 +45,7 @@ private:
     void clearPrepareFlow();
     void setAuthCollapsed(bool collapsed);
     void refreshRooms();
-    void maybeInitialRecent(const QJsonObject &receipt);
+    void maybeInitialRecent(const QJsonObject &receipt,bool bootstrapRequested);
     void readRoomsForeground();
     void readInitialFavorites();
     void loadRooms(bool explicitRefresh);
@@ -81,7 +81,7 @@ private:
     bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false,roomsFresh_=false,recentRevalidate_=false;
     bool wineInstall_=false,kakaoInstall_=false,startAvailable_=false,staged_=false,draftUncertain_=false,dispatchKnown_=false;
     QString roomSearchVerification_, roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
-    bool initialRecentAttempted_=false;
+    bool initialRecentAttempted_=false,initialBootstrapAvailable_=true;
     quint64 connectionAuthGeneration_=0;
     int initialFavoritesState_=0; // 0 unknown, 1 metadata received, 2 unavailable
     bool favoriteFlow_=false,roomReadOnly_=false,roomCleanupPending_=false,roomReactivated_=false,roomReadVerified_=false;

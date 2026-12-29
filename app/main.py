@@ -3844,6 +3844,20 @@ def _app_window_presence(authorization,authorize):
 
 @app.get("/v1/desktop-app/status")
 def native_app_status(authorization: str|None=Header(default=None)):
+    return _native_app_status(authorization)
+
+
+@app.post("/v1/desktop-app/status")
+def native_app_initial_status(body: AppRoomRefreshRequest,request: Request,authorization: str|None=Header(default=None)):
+    owner=getattr(request.state,"app_owner",None)
+    if not isinstance(owner,str) or not owner:
+        raise HTTPException(401,detail={"code":"app_device_grant_required"})
+    return _native_app_status(authorization,initial_context=(owner,request.state.app_principal))
+
+
+def _native_app_status(authorization,*,initial_context=None):
+    started=time.monotonic()
+    initial_recent=None
     def auth():
         authorize_viewer_session(authorization)
     auth()
@@ -3868,8 +3882,23 @@ def native_app_status(authorization: str|None=Header(default=None)):
             def source(value):
                 nonlocal account_source
                 account_source=value
-            observed=account_state(_current_chat,guarded_auth,report_source=source)
+            def capture(target):
+                nonlocal initial_recent
+                owner,principal=initial_context
+                initial_recent=_app_rooms.capture_initial_recent(owner,target,guarded_auth,principal=principal,
+                    refresh_guard=lambda:_explicit_room_navigation_guard(guarded_auth))
+                return initial_recent.get("initial_recent_state")=="ready"
+            observed=account_state(_current_chat,guarded_auth,report_source=source,
+                                   **({"initial_recent":capture} if initial_context is not None else {}))
             guarded_auth()
+            if (initial_context is not None and observed=="logged_in" and
+                    (initial_recent is None or initial_recent.get("initial_recent_state") not in {"ready","consumed"})):
+                try:
+                    initial_recent=_app_rooms.complete_initial_status(initial_context[0],guarded_auth,result=initial_recent,
+                        refresh_guard=lambda:_explicit_room_navigation_guard(guarded_auth))
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    guarded_auth()
+                    initial_recent={"initial_recent_state":"blocked","initial_recent_reason":"app_recent_unverified"}
             # Process mapping is a diagnostic only. Do not infer sign-in or
             # readiness from a live executable without the exact UIA proof.
             if observed=="unknown":
@@ -3926,6 +3955,11 @@ def native_app_status(authorization: str|None=Header(default=None)):
                 account_state_source=account_source,client_process_state=process,
                 client_window_state=window,server_send_active=_server_send_flow.busy(),
                 favorite_search_active=_app_rooms.favorite_search_active(include_owned=True))
+    if initial_context is not None:
+        if observed=="logged_in" and reason=="uia_verified" and initial_recent is not None:
+            data.update(initial_recent)
+        print("KAKAO_APP_BOOTSTRAP_LATENCY","status_total",int((time.monotonic()-started)*1000),
+              data.get("initial_recent_state","waiting"),flush=True)
     return JSONResponse(data,headers=NO_STORE)
 
 

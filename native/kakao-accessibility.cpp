@@ -3103,7 +3103,10 @@ static NamedPanelSearchState named_panel_search_state(const Client &c,IUIAutomat
 static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=false,
                    const wchar_t *expected_text=nullptr,const wchar_t *title_key=nullptr,
                    bool include_names=false,bool include_bubbles=false,bool panel=false,bool panel_only=false,
-                   const wchar_t *requested_title=nullptr,bool provider_diag=false,bool main_diag=false) {
+                   const wchar_t *requested_title=nullptr,bool provider_diag=false,bool main_diag=false,
+                   bool recent_only=false) {
+    if(recent_only && (!include_names || !panel || room || panel_only || main_diag || provider_diag ||
+                       include_bubbles || self_name || expected_text || title_key || requested_title)) return 30;
     if(main_diag && (room || !include_names || !c.expected_xid || !c.guard())) return 32;
     if(provider_diag && (!room || !include_bubbles || !include_names || !c.expected_xid || !c.guard())) return 32;
     if(panel && (room || !c.expected_xid || !c.guard())) return 32;
@@ -3132,6 +3135,15 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         semantic_scope.verified() && semantic_scope.kind==2;
     const auto before_search=named_chat_panel?
         named_panel_search_state(c,controls.get(),semantic_scope):NamedPanelSearchState{};
+    if(recent_only) {
+        // A bootstrap may read Names only from a verified unfiltered Chats
+        // panel. Refuse before collecting any private list-row labels.
+        if(!semantic_scope.verified() || !c.guard()) return 92;
+        if(semantic_scope.kind==1) return 93;
+        if(semantic_scope.kind!=2) return 92;
+        if(before_search.flags==1024) return 95;
+        if(before_search.index<0 || before_search.flags!=512) return 94;
+    }
     int scoped_rows=0,blocked_rows=0,readable_rows=0;
     std::vector<DiagnosticName> names;
     RoomBubbleDiagnostics bubbles;
@@ -3535,6 +3547,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             ++n;
         }
     }
+    bool search_state_confirmed=false;
     if(named_chat_panel && before_search.index>=0 && before_search.flags) {
         // Re-prove the same unique search Edit before publishing flags.
         // The initial and terminal samples bracket every row Name read.
@@ -3546,10 +3559,14 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             for(int i=0;i<emitted;++i)
                 if(rows[i][0]==before_search.index+1 && rows[i][5]==50004 && rows[i][7]) {
                     rows[i][10]|=before_search.flags;
+                    search_state_confirmed=true;
                     break;
                 }
         }
     }
+    // Discard all collected Names if the empty-search proof changed during
+    // the scan or the verified Edit was not in the emitted panel geometry.
+    if(recent_only && !search_state_confirmed) return 96;
     if(include_names && !room) {
         const bool stable=!semantic_scope.verified() ||
             same_semantic_main_scope(semantic_scope,semantic_main_name_scope(c,controls.get()));
@@ -3557,7 +3574,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
                      semantic_scope.headers,semantic_scope.lists,semantic_scope.matching_lists.size(),
                      readable_rows,blocked_rows,scoped_rows,int(semantic_scope.verified()),
                      int(action_signed_in),int(stable));
-        if(!stable) return 92;
+        if(!stable) return recent_only?96:92;
     }
     if(!c.guard()) return 32;
     std::printf("{\"bounds\":[%ld,%ld,%ld,%ld],\"total\":%d,",
@@ -10012,6 +10029,7 @@ static int act(Client &c,const wchar_t *mode,const wchar_t *name,const wchar_t *
     if(!wcscmp(mode,L"inspect_panel")) return inspect(c,nullptr,false,nullptr,nullptr,false,false,true);
     if(!wcscmp(mode,L"inspect_target_panel")) return inspect(c,name,false,nullptr,nullptr,false,false,true);
     if(!wcscmp(mode,L"inspect_names_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true);
+    if(!wcscmp(mode,L"inspect_recent_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true,false,nullptr,false,false,true);
     if(!wcscmp(mode,L"inspect_names_for_title_panel")) return inspect(c,nullptr,false,nullptr,nullptr,true,false,true,false,name);
     if(!wcscmp(mode,L"inspect")) return inspect(c);
     if(!wcscmp(mode,L"inspect_names")) return inspect(c,nullptr,false,nullptr,nullptr,true);
@@ -10718,6 +10736,7 @@ static int run_command(int argc,wchar_t **argv) {
                                    !wcscmp(mode,L"staged_public_search_edit_probe") || !wcscmp(mode,L"read_search_value");
     const bool main_diag_mode=!wcscmp(mode,L"inspect_main_provider_diagnostics");
     const bool names_title_mode=!wcscmp(mode,L"inspect_names_for_title_panel");
+    const bool recent_panel_mode=!wcscmp(mode,L"inspect_recent_panel");
     const bool result_title_mode=!wcscmp(mode,L"inspect_result_titles");
     const bool diagnostic_action=!wcscmp(mode,L"diagnostic_uia_action");
     const bool input_compare=!wcscmp(mode,L"diagnose_input_compare");
@@ -10770,7 +10789,7 @@ static int run_command(int argc,wchar_t **argv) {
         !wcscmp(mode,L"login_submit") || !wcscmp(mode,L"login_status");
     if((clip_main && wcscmp(argv[2],L"채팅")) ||
        ((clip_room || composer) && reserved_room_title(argv[2]))) return 30;
-    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !names_title_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
+    if(!clip_mode && !native_window && !composer && !login_mode && !replace_search_mode && !result_title_mode && !names_title_mode && !recent_panel_mode && !main_search_focus && !direct_open_mode && !input_compare && !diagnostic_action && !public_tab_probe && wcscmp(mode,L"tab") && wcscmp(mode,L"search") &&
         wcscmp(mode,L"query") && wcscmp(mode,L"open_selected") && wcscmp(mode,L"open") && wcscmp(mode,L"probe") &&
         wcscmp(mode,L"observe_chat_tab_state") && wcscmp(mode,L"observe_friends_tab_state") && !keyboard_tab && !search_shortcut && wcscmp(mode,L"inspect") && !main_diag_mode && wcscmp(mode,L"inspect_names") && wcscmp(mode,L"observe_main_panel") && wcscmp(mode,L"inspect_panel") && wcscmp(mode,L"inspect_target_panel") && wcscmp(mode,L"inspect_names_panel") && wcscmp(mode,L"inspect_login") && wcscmp(mode,L"inspect_owner") && wcscmp(mode,L"inspect_target")) return 30;
     if(search_clipboard_mode) search_clip_step("foreground");
@@ -10778,7 +10797,7 @@ static int run_command(int argc,wchar_t **argv) {
     Client c{GetForegroundWindow(),0,(composer||native_window||clip_room)?argv[2]:nullptr,{}, {},{}};
     if(!context_xid(L"KAKAO_EXPECTED_XID",c.expected_xid) ||
        !context_xid(L"KAKAO_MAIN_CONTEXT_XID",c.main_context_xid) ||
-       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || search_shortcut || favorite_search_mode(mode) || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
+       ((active_name_mode || room_structure_mode || room_bubbles_mode || input_compare || names_title_mode || recent_panel_mode || direct_search_mode || direct_room_mode || direct_login_mode || main_diag_mode || search_shortcut || favorite_search_mode(mode) || exact_send_button_mode(mode) || !wcscmp(mode,L"read_visible_bubbles_readonly")) && !c.expected_xid) ||
        (c.main_context_xid && (!room_names_mode || !c.expected_xid || c.main_context_xid==c.expected_xid))) return 30;
     if(!owner(c.hwnd,c.pid,c.title) || !GetWindowRect(c.hwnd,&c.bounds) || !c.guard())
         return search_shortcut?typed_control_reply("precondition_unverified:invalid_context"):32;
@@ -10841,7 +10860,7 @@ int wmain(int argc,wchar_t **argv) {
         }
         const auto mode=fields[0];
         const bool panel=!wcscmp(mode,L"probe_window_context") || !wcscmp(mode,L"inspect_panel") ||
-            !wcscmp(mode,L"inspect_names_panel") || !wcscmp(mode,L"inspect_names_for_title_panel") ||
+            !wcscmp(mode,L"inspect_names_panel") || !wcscmp(mode,L"inspect_recent_panel") || !wcscmp(mode,L"inspect_names_for_title_panel") ||
             !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"probe_room_structure") ||
             !wcscmp(mode,L"inspect_room_kind");
         const bool search=!wcscmp(mode,L"favorite_search_read") || !wcscmp(mode,L"favorite_search_empty") ||

@@ -279,3 +279,53 @@ test("delayed initial recent response after pagehide cannot repopulate stale vie
  assert.equal(f.el("recent").children.length,0);
  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
 });
+
+test("initial bootstrap ready applies verified recent once without separate refresh; later status GET and manual refresh remain distinct",async()=>{
+ const favorite=metadataFavorite();
+ const initial={...list(),favorites:[favorite]};
+ const f=fixture({"/favorites":()=>metadataList([favorite]),"/status":body=>body?{...ready(),initial_recent_state:"ready",initial_recent:initial}:ready()});
+ await flush();
+ assert.equal(f.el("recent").children.length,1);assert.equal(f.el("favorites").children.length,1);
+ assert.equal(f.el("recent").dataset.listState,"verified");
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+ assert.deepEqual(f.calls.filter(c=>c.path==="/status").map(c=>c.opts.method),["POST"]);
+ await f.el("status-refresh").fire("click");assert.deepEqual(f.calls.filter(c=>c.path==="/status").map(c=>c.opts.method),["POST","GET"]);
+ await f.el("rooms-refresh").fire("click");assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+ await f.el("disconnect").fire("click");await f.el("connect").fire("click");await flush();
+ assert.deepEqual(f.calls.filter(c=>c.path==="/status").map(c=>c.opts.method),["POST","GET","POST"]);
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
+});
+test("initial status fallback only once; blocked consumed and invalid ready never fall through to automatic refresh",async()=>{
+ for(const variant of ["fallback","blocked","consumed","bad_id","bad_rows","bad_scope","duplicate","payload_on_fallback","unknown"]){
+  const d={...ready(),initial_recent_state:variant};
+  if(["bad_id","bad_rows","bad_scope","duplicate"].includes(variant)){
+   d.initial_recent_state="ready";d.initial_recent=list();
+   if(variant==="bad_id")d.initial_recent.rooms[0].id="bad";
+   if(variant==="bad_rows")d.initial_recent.rooms=Array(6).fill(d.initial_recent.rooms[0]);
+   if(variant==="bad_scope")d.initial_recent.favorite_scope="wrong";
+   if(variant==="duplicate")d.initial_recent.rooms.push(d.initial_recent.rooms[0]);
+  }
+  if(variant==="payload_on_fallback"){d.initial_recent_state="fallback";d.initial_recent=list();}
+  const f=fixture({"/status":body=>body?d:ready()});await flush();
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,variant==="fallback"?1:0);
+  assert.equal(f.el("recent").children.length,variant==="fallback"?1:0);
+  await f.el("status-refresh").fire("click");assert.deepEqual(f.calls.filter(c=>c.path==="/status").map(c=>c.opts.method),["POST","GET"]);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,variant==="fallback"?1:0);
+ }
+});
+test("initial POST waits for verified login, ambiguous transport result is consumed, and pagehide rejects late ready receipt",async()=>{
+ let logged=false;
+ const f=fixture({"/status":body=>logged?{...ready(),initial_recent_state:"ready",initial_recent:list()}:{account_state:"login_required",account_state_reason:"uia_verified"}});
+ await flush();assert.equal(f.el("recent").children.length,0);logged=true;await f.el("status-refresh").fire("click");await flush();
+ assert.equal(f.el("recent").children.length,1);await f.el("status-refresh").fire("click");assert.deepEqual(f.calls.filter(c=>c.path==="/status").map(c=>c.opts.method),["POST","POST","GET"]);
+ assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+ let failed=true;
+ const ambiguous=fixture({"/status":body=>failed?http(503,{detail:{code:"unavailable"}}):ready()});await flush();failed=false;
+ await ambiguous.el("status-refresh").fire("click");assert.deepEqual(ambiguous.calls.filter(c=>c.path==="/status").map(c=>c.opts.method),["POST","GET"]);
+ assert.equal(ambiguous.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+ let finish;
+ const stale=fixture({"/status":()=>new Promise(resolve=>finish=resolve)});await flush();
+ assert.equal(stale.el("rooms-refresh").disabled,true);await stale.el("rooms-refresh").fire("click");
+ stale.events.pagehide();finish({...ready(),initial_recent_state:"ready",initial_recent:list()});await flush();
+ assert.equal(stale.el("recent").children.length,0);assert.equal(stale.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+});

@@ -64,7 +64,7 @@ async function selectFavorite(f,button=f.el("favorites").children[0].children[0]
 test("general starts default, cookie-only device check then enroll and scoped session",async()=>{
   assert.match(html,/<main id="general-app">/);assert.match(html,/<main id="developer-app"[^>]*hidden>/);
   const f=fixture();await flush();assert.deepEqual(f.calls.map(x=>x.path),["/device/check"]);assert.equal(f.el("registration-guide").hidden,false);
-  f.el("register-code").value="synthetic-code";await f.el("enroll").fire("click");
+  f.el("register-code").value="synthetic-code";await f.el("enroll").fire("click");await flush();
   assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/favorites","/status"]);
   for(const c of f.calls){assert.equal(c.opts.credentials,"include");assert.equal(c.opts.redirect,"error");assert.equal(c.opts.headers["X-Kakao-App-Browser"],"1");assert.equal(c.opts.headers["X-Kakao-Device-Authorization"],undefined);}
   assert.equal(f.calls[3].opts.headers.Authorization,"Bearer "+session);
@@ -232,7 +232,7 @@ test("stale installed timeout stays unknown until fresh UIA account confirmation
   assert.match(f.el("account-help").textContent,/아래 화면 연결에서 실제 카카오톡 창을 열고 상태 확인/);
   assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("rooms-refresh").disabled,false);
   const before=f.calls.length;await f.el("status-refresh").fire("click");
-  assert.deepEqual(f.calls.slice(before).map(c=>[c.opts.method,c.path]),[["GET","/status"]]);
+  assert.deepEqual(f.calls.slice(before).map(c=>[c.opts.method,c.path]),[["POST","/status"]]);
   observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인",readiness_source:"fresh_uia"},account_state:"logged_in",account_state_reason:"uia_verified",client_process_state:"running"};
   await f.el("status-refresh").fire("click");
   assert.match(f.el("install-status").textContent,/카카오톡 창 UIA 확인 · 로그인 확인/);
@@ -279,7 +279,7 @@ test("busy lifecycle, absent package and actual stopped process use distinct rea
   observation={installation:{client_ready:false,label:"설치됨"},account_state:"unknown",account_state_reason:"uia_unverified",client_process_state:"stopped"};
   await f.el("status-refresh").fire("click");
   assert.match(f.el("install-status").textContent,/실행되지 않았습니다/);
-  assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session"]);
+  assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/status","/status","/status"]);
 });
 test("loss of fresh account proof invalidates unsent local room without dispatch or retry",async()=>{
   let observation={installation:{client_ready:true,label:"카카오톡 창 UIA 확인"},account_state:"logged_in",account_state_reason:"uia_verified"};
@@ -339,7 +339,7 @@ test("unverified recent reason is precise; only proven nonempty asks to clear se
     assert.doesNotMatch(text,/private provider detail/);
     assert.equal(f.el("recent").dataset.listState,"unverified");
     assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,1);
-    assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/rooms/refresh"]);
+    assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/status","/rooms/refresh"]);
   }
 });
 test("unverified recent cannot open returned stale rows; durable favorite metadata remains without rebind",async()=>{
@@ -418,7 +418,7 @@ test("registered-only panel silently obtains app and shared privilege, closes sc
   const f=fixture(true);await flush();
   const developer=f.el("developer-disclosure"),screen=f.el("screen-disclosure");
   developer.open=true;await developer.fire("toggle");await flush();
-  assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/privileged/session"]);
+  assert.deepEqual(f.calls.filter(c=>c.opts.method==="POST").map(c=>c.path),["/session","/status","/privileged/session"]);
   const call=f.calls.find(c=>c.path==="/privileged/session");
   assert.equal(call.opts.headers.Authorization,"Bearer "+session);
   assert.equal(call.opts.headers["X-Kakao-App-Browser"],"1");
