@@ -26,6 +26,7 @@ public:
     virtual bool hasViewerToken() const;
     virtual bool hasDeviceToken() const;
     virtual bool restoreDeviceToken();
+    quint64 authGeneration() const{return authGeneration_;}
     virtual bool devicePersisted() const {return persisted_;}
     virtual void reset();
 private:
@@ -35,4 +36,5 @@ private:
     QByteArray device_,viewer_;
     QNetworkAccessManager network_;
     bool persisted_=false;
+    quint64 authGeneration_=0;
 };

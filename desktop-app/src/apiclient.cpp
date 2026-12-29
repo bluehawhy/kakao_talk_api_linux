@@ -62,14 +62,14 @@ ApiClient::ApiClient(QObject *parent):QObject(parent),network_(this){}
 void ApiClient::setBaseUrl(const QUrl &value){
     const auto url=value.adjusted(QUrl::StripTrailingSlash);
     if(base_==url)return;
-    device_.clear();viewer_.clear();persisted_=false;
+    ++authGeneration_;device_.clear();viewer_.clear();persisted_=false;
     base_=secureBase(url)?url:QUrl();
 }
 bool ApiClient::hasViewerToken() const{return !viewer_.isEmpty();}
 bool ApiClient::hasDeviceToken() const{return !device_.isEmpty();}
-void ApiClient::setViewerToken(const QByteArray &token){viewer_=safeToken(token)?token:QByteArray();}
+void ApiClient::setViewerToken(const QByteArray &token){const auto next=safeToken(token)?token:QByteArray();if(next!=viewer_)++authGeneration_;viewer_=next;}
 void ApiClient::setDeviceToken(const QByteArray &token){
-    device_=safeToken(token)?token:QByteArray();
+    ++authGeneration_;device_=safeToken(token)?token:QByteArray();
     viewer_.clear();persisted_=storeDeviceToken();
 }
 QString ApiClient::storageKey() const{
@@ -95,13 +95,13 @@ bool ApiClient::restoreDeviceToken(){
     QSettings settings;const auto encrypted=settings.value(key).toByteArray();
     const auto plain=protectedBytes(encrypted,base_.toEncoded(),false);
     if(plain.size()!=43||!safeToken(plain))return false;
-    device_=plain;viewer_.clear();persisted_=true;return true;
+    ++authGeneration_;device_=plain;viewer_.clear();persisted_=true;return true;
 #else
     return false;
 #endif
 }
 void ApiClient::reset(){
-    viewer_.clear();device_.clear();persisted_=false;
+    ++authGeneration_;viewer_.clear();device_.clear();persisted_=false;
 #ifdef Q_OS_WIN
     const auto key=storageKey();
     if(!key.isEmpty()){QSettings settings;settings.remove(key);settings.sync();}

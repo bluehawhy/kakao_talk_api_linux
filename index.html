@@ -260,6 +260,9 @@
     #general-app .app-rooms li button[aria-label="즐겨찾기 해제"] { color:#996900;border-color:#e2d39a;background:#fff5d4; }
     #general-app .app-rooms li small,#general-app .app-sidebar > small { color:#52677f;font-size:12px;line-height:1.55; }
     #general-app .app-rooms:empty::after { content:"표시할 항목이 없습니다";color:#667b90;font-size:12px;padding:10px 2px; }
+    #general-app .app-favorite-choice { margin:10px 0; padding:12px; border:1px solid var(--line,#aab8cf); border-radius:12px; background:rgba(255,255,255,.65); }
+    #general-app .app-favorite-choice p { white-space:pre-wrap; overflow-wrap:anywhere; }
+    #general-app .app-favorite-choice h3 { margin:0; }
     #general-app #app-favorites:empty::after { content:"저장된 즐겨찾기를 확인하지 못했어요."; }
     #general-app #app-favorites[data-load-state="loading"]:empty::after { content:"저장된 즐겨찾기 확인 중…"; }
     #general-app #app-favorites[data-load-state="verified"]:empty::after { content:"최근 채팅 옆 ☆를 눌러 추가하세요."; }
@@ -658,6 +661,11 @@
         <small id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 5개 표시합니다. 확인된 항목이 적으면 더 적게 표시돼요.</small>
         <ul id="app-recent" class="app-rooms" tabindex="0" aria-labelledby="app-recent-heading" aria-describedby="app-recent-hint"></ul>
         <h2>즐겨찾기</h2><ul id="app-favorites" class="app-rooms"></ul>
+        <section id="app-favorite-choice" class="app-favorite-choice" aria-labelledby="app-favorite-choice-title" hidden>
+          <h3 id="app-favorite-choice-title">즐겨찾기 확인</h3>
+          <p id="app-favorite-choice-text" role="status" aria-live="polite"></p>
+          <div id="app-favorite-choice-actions" class="controls"></div>
+        </section>
         <small>즐겨찾기는 등록된 기기끼리 공유되며 서버에 최대 20개 저장돼요.</small>
       </section>
       <section id="app-conversation" class="card app-card app-conversation" aria-label="채팅 내용">
@@ -4605,11 +4613,41 @@
       }));
       function draftNote(t){ui["draft-status"].textContent=t;}
       function clearRoom(){clearPhoto();clearMedia();room="";roomReadOnly=false;roomCleanupPending=false;roomExistingUnverified=false;roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
+      let pendingFavoriteChoice=null;
+      function finishFavoriteChoice(expected,value){
+        if(!expected||pendingFavoriteChoice!==expected)return;
+        const valid=expected.current()&&Date.now()<expected.deadline;
+        pendingFavoriteChoice=null;clearTimeout(expected.timer);
+        get("favorite-choice").hidden=true;
+        get("favorite-choice-text").textContent="";
+        get("favorite-choice-actions").replaceChildren();
+        expected.resolve(valid?value:null);
+      }
+      function chooseFavorite(message,stillCurrent,yes="열기",no="취소"){
+        const current=()=>stillCurrent()&&account==="logged_in";
+        if(pendingFavoriteChoice||!current())return Promise.resolve(null);
+        return new Promise(resolve=>{
+          const deadline=Math.min(Date.now()+90000,sessionExpiry*1000,expires*1000);
+          const choice={resolve,current,deadline,timer:null};
+          if(deadline<=Date.now()){resolve(null);return;}
+          pendingFavoriteChoice=choice;
+          const panel=get("favorite-choice"),actions=get("favorite-choice-actions");
+          get("favorite-choice-text").textContent=message;
+          const accept=document.createElement("button"),cancel=document.createElement("button");
+          accept.type=cancel.type="button";accept.textContent=yes;cancel.textContent=no;
+          accept.addEventListener("click",()=>finishFavoriteChoice(choice,true));
+          cancel.addEventListener("click",()=>finishFavoriteChoice(choice,false));
+          actions.replaceChildren();actions.append(accept,cancel);
+          panel.hidden=false;choice.timer=setTimeout(()=>finishFavoriteChoice(choice,null),Math.max(0,deadline-Date.now()));
+          sync();cancel.focus?.();
+        });
+      }
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
-      function disconnectLocal(){flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
+      function disconnectLocal(){finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function sync(){
+        if(pendingFavoriteChoice&&(!pendingFavoriteChoice.current()||Date.now()>=pendingFavoriteChoice.deadline))finishFavoriteChoice(pendingFavoriteChoice,null);
         const connected=!!session&&sessionExpiry>Date.now()/1000&&!!device&&expires>Date.now()/1000,registered=!!device&&expires>Date.now()/1000;
         const badge=get("connection-badge");
         const state=connectionPhase==="error"?"error":connected?"connected":checkingDevice||connectionPhase==="connecting"?"connecting":registered?"disconnected":"unregistered";
@@ -5016,7 +5054,9 @@
         if(data.state==="favorite_blocked"&&data.can_cancel===true&&data.favorite_id===saved.id&&safeId(data.confirmation_id)){
           // This receipt proves only our query may be cleared. It cannot
           // authorize an open and is never cleaned up without explicit consent.
-          if(!window.confirm(hint+"\n이번 요청에서 확인된 검색어만 지울까요? 방을 열지 않습니다.")){
+          const choice=await chooseFavorite(hint+"\n이번 요청에서 확인된 검색어만 지울까요? 방을 열지 않습니다.",stillCurrent,"검색어 지우기","유지");
+          if(choice===null){stale(hint+" 확인이 종료되어 검색어를 유지했습니다.");return true;}
+          if(!choice){
             stale(hint+" 검색어는 유지했습니다. 120초가 지난 뒤 화면 연결에서 직접 확인해 주세요.");
             return true;
           }
@@ -5046,7 +5086,11 @@
         try{await readRoom();}catch(_){if(stillCurrent())say(message+" 대화 내용은 다시 확인해 주세요.");}
       }
       async function openSavedFavorite(saved,stillCurrent){
-        if(roomCleanupPending||!stillCurrent()||!favs.includes(saved)||!favoriteKind(saved.kind)||!canLeaveRoom())return;
+        if(roomCleanupPending||!stillCurrent()||!favs.includes(saved)||!favoriteKind(saved.kind))return;
+        if(ui.compose.value||photo){
+          const discard=await chooseFavorite("작성 중인 메시지와 선택한 사진은 방을 열 때 지워집니다. 계속할까요?",stillCurrent,"계속","취소");
+          if(discard!==true||!stillCurrent())return;
+        }
         // Search may change native focus even when it does not open a room.
         // Keep the former conversation and local compose until success.
         if(room)roomNeedsReview=true;
@@ -5062,7 +5106,8 @@
             if(candidate.verification!=="existing_window"||candidate.favorite_id!==saved.id||candidate.name!==saved.name||
                !safeId(candidate.confirmation_id)||["label","recent","room_id","room_kind","room_access"].some(key=>Object.hasOwn(candidate,key)))
               throw Error("favorite_candidate_unverified");
-            const accepted=window.confirm("같은 이름의 열린 대화창을 찾았지만 저장한 즐겨찾기 방과의 연결은 확인되지 않았습니다. "+saved.name+" 창이 맞나요? 확인하면 이 창만 읽기 전용으로 열립니다. 새로운 검색이나 메시지 전송은 하지 않습니다.");
+            const accepted=await chooseFavorite("같은 이름의 열린 대화창을 찾았지만 저장한 즐겨찾기 방과의 연결은 확인되지 않았습니다. "+saved.name+" 창이 맞나요? 확인하면 이 창만 읽기 전용으로 열립니다. 새로운 검색이나 메시지 전송은 하지 않습니다.",stillCurrent);
+            if(accepted===null){stale("확인 시간이 지났거나 연결이 변경되어 방을 열지 않았어요.");return;}
             if(!stillCurrent())return;
             const d=await request("/rooms",{action:accepted?"favorite_confirm_existing":"favorite_cancel",
               id:candidate.confirmation_id,favorite_id:saved.id});
@@ -5081,10 +5126,11 @@
              !safeId(candidate.confirmation_id)||typeof candidate.label!=="string"||!candidate.label||
              [...candidate.label].length>4096)throw Error("favorite_candidate_unverified");
           // Native confirmation is plain text: provider text is never HTML.
-          const accepted=window.confirm((visibleOnly
+          const accepted=await chooseFavorite((visibleOnly
             ?"현재 화면에 보이는 검색 결과 중 이름이 정확히 일치하는 항목은 1개입니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있어 전체 결과의 유일성은 확인하지 못했습니다. 아래 항목이 저장한 즐겨찾기 방인지 직접 확인한 뒤에만 열어 주세요.\n"
             :"검색에서 확인한 다음 항목이 저장한 즐겨찾기 방인가요?\n")
-            +candidate.label+"\n확인하면 이 항목만 열고 최근 목록을 다시 확인합니다. 방 종류를 확인하지 못하면 읽기 전용으로 열립니다.");
+            +candidate.label+"\n확인하면 이 항목만 열고 최근 목록을 다시 확인합니다. 방 종류를 확인하지 못하면 읽기 전용으로 열립니다.",stillCurrent);
+          if(accepted===null){stale("확인 시간이 지났거나 연결이 변경되어 방을 열지 않았어요.");return;}
           if(!stillCurrent())return;
           const d=await request("/rooms",{action:accepted?(visibleOnly?"favorite_confirm_visible":"favorite_confirm"):"favorite_cancel",
             id:candidate.confirmation_id,favorite_id:saved.id});
@@ -5464,7 +5510,7 @@
           download:id=>buildFetch(buildPath+"/"+encodeURIComponent(id)+"/download",undefined,true,true)
         });
       }
-      window.addEventListener("pagehide",()=>{flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
+      window.addEventListener("pagehide",()=>{finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";clearPhoto();clearMedia();windowsBuildPanel?.dispose();++epoch;++manualGeneration;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();session="";staged="";});
       if(pending||pendingBroken)draftNote("이전 전송 요청 미확인 · 결과 확인 전에는 새 메시지를 보낼 수 없습니다.");
       say("브라우저 등록 상태 확인 중…");sync();
       run(async()=>{

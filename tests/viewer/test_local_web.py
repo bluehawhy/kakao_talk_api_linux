@@ -57,6 +57,7 @@ class LocalWebTests(unittest.TestCase):
         for guard in (
             'id="app-room-access"', '읽기 전용 · 방 종류 미확인', '읽기 전용 · 검색어/목록 정리 미완료', 'favorite_opened_read_only', 'roomCleanupPending=true',
             'favorite_reactivated', 'favorite_existing_candidate', 'favorite_confirm_existing', 'roomExistingUnverified=readOnly',
+            'id="app-favorite-choice"', 'await chooseFavorite(', 'finishFavoriteChoice(pendingFavoriteChoice,null)',
             'd?.room_access==="read_only"&&d.room_kind==="unknown"',
             'roomReadOnly=readOnly', 'ui.compose.disabled=roomReadOnly||',
             'ui.send.disabled=roomReadOnly||', 'get("photo-send").disabled=roomReadOnly||',

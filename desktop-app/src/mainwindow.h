@@ -2,6 +2,7 @@
 #include <QMainWindow>
 #include <QJsonObject>
 #include <QString>
+#include <QDeadlineTimer>
 #include <functional>
 
 class ApiClient;
@@ -53,6 +54,9 @@ private:
     void openFavorite(QListWidgetItem *item);
     void applyRooms(const QJsonObject &receipt);
     void finishFavorite(const QString &message);
+    void showFavoriteChoice(const QString &message,const QString &yes,const QString &no,std::function<void(bool)> choice);
+    void clearFavoriteChoice();
+    void chooseFavoriteAction(bool accepted);
     bool acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly);
     void toggleFavorite();
     void rebindFavorite();
@@ -82,6 +86,13 @@ private:
     QScrollArea *scroll_;
     QVBoxLayout *messages_;
     QTimer *installationTimer_, *prepareDeadline_;
+    QWidget *favoriteChoicePanel_=nullptr;
+    QLabel *favoriteChoiceText_=nullptr;
+    QPushButton *favoriteChoiceYes_=nullptr,*favoriteChoiceNo_=nullptr;
+    QTimer *favoriteChoiceTimer_=nullptr;
+    QDeadlineTimer favoriteChoiceDeadline_;
+    quint64 favoriteAuthGeneration_=0;
+    std::function<void(bool)> favoriteChoice_;
     QBoxLayout *authCards_=nullptr;
     QScrollArea *authScroll_=nullptr;
     QWidget *quickBar_=nullptr;
