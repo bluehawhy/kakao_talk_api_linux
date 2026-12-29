@@ -133,6 +133,25 @@ class FavoriteSearchTests(unittest.TestCase):
             with self.assertRaisesRegex(f.SearchBlocked,'favorite_search_edit_unverified'):
                 f._own_value(self.active,None,self.receipt)
 
+    def test_fresh_search_slot_rebinds_provider_before_focus_and_observes_value(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        slot=native.split('auto same_slot=',1)[1].split('auto same_edit=',1)[0]
+        for proof in ('EqualRect(&r,&rect)','named_panel_search_safe','writable_composer',
+                      'room_owns_hwnd','handle!=original_hwnd','original_name'):
+            self.assertIn(proof,slot)
+        fresh=native.split('auto fresh_unique=',1)[1].split('auto exact_value=',1)[0]
+        self.assertIn('same_semantic_main_scope(scope,latest)',fresh)
+        self.assertIn('++candidates!=1 || !same_slot',fresh)
+        self.assertIn('edit=std::move(replacement)',fresh)
+        self.assertIn('value=std::move(fresh_value)',fresh)
+        self.assertNotIn('CompareElements',fresh)
+        focus=native.split('if(acquire_focus) {',1)[1].split('if(setter) {',1)[0]
+        self.assertLess(focus.index('exact_value(previous)'),focus.index('edit->SetFocus()'))
+        self.assertIn('!focused || !fresh_unique(true) || !exact_value(previous)',focus)
+        self.assertIn('direct_unicode_keys(query,false,keyboard_guard,true)',native)
+        self.assertIn('fresh_unique(false) && exact_value(next)',native)
+
     def test_native_contract_no_retry_and_complete_provider(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
         native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]

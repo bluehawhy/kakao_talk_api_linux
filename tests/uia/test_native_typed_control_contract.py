@@ -66,7 +66,7 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('return typed_control_reply("search_button_clicked")',click)
         self.assertLess(self.search.index('!observe(false)'),self.search.index('const UINT delivered=SendInput(ARRAYSIZE(click)'))
 
-    def test_hidden_or_clipped_rooted_nonedit_can_only_choose_button(self):
+    def test_hidden_or_clipped_nonedit_without_verified_root_accelerator_chooses_button(self):
         self.assertIn('benign_button=closed && ordinary_native && ordinary_role && rooted && !gui.hwndCaret',self.search)
         branch=self.search.split('} else if(focus_offscreen || focus_clipped || !rect_available) {',1)[1].split('} else if(root_focus',1)[0]
         self.assertIn('if(benign_button)',branch)
@@ -103,7 +103,7 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('chosen=Method::button_point',route)
         self.assertNotIn('Method::root_shortcut',route)
         self.assertIn('prior_independent_point!=independent_point',self.search)
-        self.assertIn('if(!independent_point && (bool(prior_focused)!=bool(selected)',self.search)
+        self.assertIn('if(!independent_point && !root_accelerator && (bool(prior_focused)!=bool(selected)',self.search)
         self.assertIn('c.uia->CompareElements(prior_button.get(),button.get(),&same)',self.search)
         self.assertIn('prior_independent_point && gui.hwndActive!=c.hwnd',self.search)
 
@@ -120,8 +120,30 @@ class NativeTypedControlContractTests(unittest.TestCase):
             self.assertLess(ack,self.window.index(event))
         for forbidden in ('AttachThreadInput', 'SendInput(', 'HWND_TOPMOST', 'SW_MINIMIZE', 'TerminateProcess', 'PostMessageW('):
             self.assertNotIn(forbidden,self.window)
-        self.assertLess(self.window.index('if(!issued)'),self.window.index('for(int i=0;i<14;++i)'))
+        self.assertLess(self.window.index('if(!issued && !activate)'),self.window.index('for(int i=0;i<24;++i)'))
+        self.assertIn('if(previous_foreground)',self.window)
+        self.assertIn('window_foreground_modal_or_busy',self.window)
+        self.assertIn('window_activation_rejected',self.window)
         self.assertIn('same_target(after) && after.foreground==target', self.window)
+
+    def test_public_integrated_accelerator_uses_exact_native_root_not_point_provider(self):
+        # The fixed existing app shortcut is authorized only with verified
+        # native root focus, unique actual button, and all conflict vetoes.
+        verify=self.search.split('RECT accelerator_rect{};',1)[1].split('for(int i=0;i<n;++i)',2)[1]
+        self.assertIn('L"통합검색 Ctrl+F"',verify)
+        self.assertIn('scoped_diagnostic_name_member',verify)
+        self.assertIn('UIA_IsEnabledPropertyId)==1',verify)
+        self.assertIn('UIA_IsOffscreenPropertyId)==0',verify)
+        self.assertIn('accelerator_count==1 && accelerator_valid',verify)
+        gate=self.search.split('if(point_context && accelerator_unique && ordinary_role && !disjoint)',1)[1].split('} else if(matches>1)',1)[0]
+        self.assertIn('chosen=Method::root_shortcut; root_accelerator=true',gate)
+        self.assertNotIn('ElementFromPoint',gate)
+        for veto in ('return fail("focus_password")','return fail("focus_foreign")',
+                     'return fail("focus_editable")','return fail("focus_edit")'):
+            self.assertLess(self.search.index(veto),self.search.index('if(point_context && accelerator_unique'))
+        self.assertIn('!EqualRect(&prior_accelerator_rect,&accelerator_rect)',self.search)
+        self.assertIn('prior_root_accelerator!=root_accelerator',self.search)
+        self.assertIn('shortcut_sent:root_accelerator_verified',self.search)
 
     def test_modes_are_only_explicitly_routed(self):
         for mode in ('window_maximize_exact','window_restore_exact','window_activate_exact','window_raise_exact'):
