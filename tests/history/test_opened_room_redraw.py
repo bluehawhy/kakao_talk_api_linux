@@ -82,6 +82,44 @@ class OpenedRoomRedrawTests(TestCase):
         self.assertEqual((result["before"],result["after"]),(list(self.normal),list(self.full)))
         self.assertEqual(h.desktop.capture_foreground_png.call_count,4)
 
+    def test_fitted_native_covering_room_repaints_at_verified_normal_size(self):
+        from app.desktop import window_maximize as wm
+        hybrid=Mock()
+        near=wm.Geometry((0,0,1280,800),(0,0,1264,784),(1264,784),(0,0))
+        normal=wm.Geometry(near.area,(0,0,853,600),(853,600),(0,0))
+        active=[near]
+        expected=wm.Window(17,51,"start",self.focus.title)
+        def geometry(_):
+            return (0,0,*active[0].client_size)
+        def size(_):
+            w,h=active[0].client_size
+            return {"width":w,"height":h}
+        hybrid.desktop.window_geometry.side_effect=size
+        hybrid.desktop.capture_foreground_png.side_effect=[
+            self.frame(near.client_size,"blue"),self.frame(normal.client_size,"shapes"),
+            self.frame(normal.client_size,"shapes")]
+        def dispatch(target,action,approve):
+            self.assertEqual((target,action),(expected,"restore"))
+            approve()
+            active[0]=normal
+            return True
+        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(service,"_geometry",side_effect=geometry), \
+             patch.object(wm,"desktop_transaction",return_value=nullcontext()), \
+             patch.object(wm,"foreground_kakao",return_value=expected), \
+             patch.object(wm,"_safe_geometry",side_effect=lambda _:active[0]), \
+             patch.object(wm,"_window_axes",return_value=frozenset()), \
+             patch.object(wm,"_native_window",side_effect=lambda target,action:
+                          b"covering" if active[0]==near else b"normal"), \
+             patch.object(wm,"_exact_native_mode",side_effect=dispatch) as mutate, \
+             patch.object(wm,"_run") as x11,patch.object(service.time,"sleep"):
+            result=service.redraw_after_open(hybrid,self.focus,self.auth)
+        self.assertEqual((result["resize_confirmed"],result["before_surface"],result["reason"],result["count"]),
+                         (True,"flat_blue","detected_shapes",2))
+        self.assertEqual((result["before"],result["after"]),([1264,784],[853,600]))
+        mutate.assert_called_once()
+        x11.assert_not_called()
+
     def test_already_maximized_must_restore_and_not_repeat(self):
         result,_=self.path(self.full,self.normal)
         self.assertTrue(result["resize_confirmed"])

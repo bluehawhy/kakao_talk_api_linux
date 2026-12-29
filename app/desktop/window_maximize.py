@@ -217,6 +217,19 @@ def _physically_full(geometry):
     return geometry.covers() or (abs(cw-w)<=3 and abs(ch-h)<=3 and _overlaps_workarea(geometry))
 
 
+def _near_native_cover(geometry):
+    """X11 corroboration of a possible Wine covering-but-not-zoomed frame.
+
+    The native window_state and exact restore contract both use 16px edge
+    tolerance. The measured client must still be completely visible. A
+    near-full size or position alone never authorizes a restore.
+    """
+    if geometry is None or not geometry.client_visible():
+        return False
+    x,y,w,h=geometry.area
+    return all(abs(a-b)<=16 for a,b in zip(geometry.outer,(x,y,x+w,y+h)))
+
+
 def _exact_native_mode(target,action,approve):
     """Verify the exact foreground Win32 receipt; native command once only."""
     from app.desktop.window_switch import Target, _native_probe, _x11_foreground, _require_control
@@ -247,12 +260,18 @@ def _native_window(target, action):
                 "window_" + action, target.title, timeout=3,expected_xid=target.xid).strip()
 
 
-def _native_zoomed(target):
+def _native_position(target):
+    """Exact HWND state, without conflating covering with the IsZoomed bit."""
     try:
         value = _native_window(target, "state")
-        return True if value == b"zoomed" else False if value in {b"normal",b"covering"} else None
+        return value.decode("ascii") if value in {b"zoomed",b"covering",b"normal"} else None
     except (DesktopError, OSError):
         return None
+
+
+def _native_zoomed(target):
+    state=_native_position(target)
+    return True if state=="zoomed" else False if state in {"normal","covering"} else None
 
 
 def close_active(approve):
@@ -294,7 +313,22 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
             guard()
             return value
 
-        def observe(geometry):
+        def native_cover(geometry):
+            # Wine can report a fitted normal frame [8,8,1264,784] on a
+            # [1280,800] workarea as "covering". The exact native maximize
+            # action intentionally rejects that geometry; its counterpart
+            # restore shrinks it. Positively corroborate both layers before
+            # exposing its effective full-size mode to recovery callers.
+            if _physically_full(geometry) or not _near_native_cover(geometry):
+                return False
+            guard()
+            state=_native_position(target)
+            guard()
+            if measure()!=geometry:
+                raise NamedChatError("window_geometry_changed")
+            return state=="covering"
+
+        def observe(geometry, covering=None):
             guard()
             try:
                 axes=_window_axes(target.xid)
@@ -305,7 +339,7 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
                     raise
                 axes=None
             guard()
-            if _physically_full(geometry):
+            if _physically_full(geometry) or (native_cover(geometry) if covering is None else covering):
                 return _FULL_AXES
             if axes is not None:
                 return axes
@@ -320,7 +354,8 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
         baseline=measure()
         if expected_geometry is not None and baseline != expected_geometry:
             raise NamedChatError("window_geometry_changed")
-        before=observe(baseline)
+        baseline_covering=native_cover(baseline)
+        before=observe(baseline,covering=baseline_covering)
         native_before=None
         if action!="maximize" or before!=_FULL_AXES:
             native_before=_native_zoomed(target)
@@ -337,7 +372,9 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
                       "after":list(latest.client_size) if latest else None,
                       "workarea":list(latest.area[2:]) if latest else None}
             receipt={"action":action or "observe","stage":last_stage,"state":state,
-                     "mode":mode,**evidence,**({"reason":reason} if reason else {})}
+                     "mode":mode,**evidence,
+                     **({"native_covering_before":True} if baseline_covering else {}),
+                     **({"reason":reason} if reason else {})}
             print("KAKAO_WINDOW_MODE "+json.dumps(receipt,separators=(",",":")),flush=True)
             return {"state":state,"mode":mode,"stage":last_stage,"geometry":evidence,
                     **({"reason":reason} if reason else {})}
@@ -349,7 +386,7 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
             return result("blocked",before,"window_geometry_unverified")
         maximize=action=="maximize"
         wanted=_FULL_AXES if maximize else frozenset()
-        if (maximize and baseline.covers() and baseline.client_visible()) or (
+        if (maximize and (baseline.covers() or baseline_covering) and baseline.client_visible()) or (
                 not maximize and not before and not baseline.covers()):
             last_stage="already_positioned"
             return result("unchanged",wanted)
@@ -362,8 +399,12 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
                 after=observe(latest)
                 if (after==wanted and _client_resize(baseline,latest,maximize=maximize)
                         and latest.client_visible()):
-                    if (not maximize and native_before is True and
-                            _native_zoomed(target) is not False):
+                    if not maximize and (
+                            (native_before is True and _native_zoomed(target) is not False) or
+                            (baseline_covering and _native_position(target)!="normal")):
+                        # A covering-but-not-zoomed restore must result in
+                        # actual normal native mode as well as material
+                        # X11 shrink; no atom/size-only success.
                         guard()
                         time.sleep(.1)
                         continue

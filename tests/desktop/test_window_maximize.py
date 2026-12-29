@@ -225,6 +225,68 @@ class DisplayModeTests(unittest.TestCase):
         self.exact.assert_called_once_with(self.target,"restore",ANY)
         self.run.assert_not_called()
 
+    def test_live_fitted_covering_frame_restores_instead_of_rejected_maximize(self):
+        # 실제 1264×784 @8,8 / 1280×800 workarea: Python must agree with
+        # native covering without misreporting IsZoomed or blindly resizing.
+        near=wm.Geometry(self.full.area,(8,8,1272,792),(1264,784),(8,8))
+        restored=wm.Geometry(self.full.area,(213,100,1066,700),(853,600),(213,100))
+        self.native.return_value=near
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=False
+        with patch.object(wm,"_native_window",side_effect=lambda target,action:
+                          b"covering" if self.native.return_value==near else b"normal"):
+            observed=wm.display_mode(self.auth)
+            self.assertEqual((observed["state"],observed["mode"]),("observed","maximized"))
+            self.assertEqual(observed["geometry"]["after"],[1264,784])
+            self.assertEqual(wm.display_mode(self.auth,"maximize")["state"],"unchanged")
+            self.exact.assert_not_called()
+            self.exact.side_effect=lambda t,a,p:self.apply_mode(t,a,p,restored,axes=frozenset(),zoomed=False)
+            result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["mode"],result["stage"]),("changed","normal","native_restore"))
+        self.assertEqual(result["geometry"]["before"],[1264,784])
+        self.assertEqual(result["geometry"]["after"],[853,600])
+        self.exact.assert_called_once_with(self.target,"restore",ANY)
+        self.run.assert_not_called()
+
+    def test_near_geometry_alone_does_not_prove_native_covering(self):
+        near=wm.Geometry(self.full.area,(8,8,1272,792),(1264,784),(8,8))
+        self.native.return_value=near
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=False
+        for mode in (b"normal",b"",b"invalid"):
+            with self.subTest(mode=mode),patch.object(wm,"_native_window",return_value=mode):
+                self.assertEqual(wm.display_mode(self.auth)["mode"],"normal")
+                self.assertEqual(wm.display_mode(self.auth,"restore")["state"],"unchanged")
+        # An off-area or genuinely small window cannot be admitted by a
+        # contradictory native covering status.
+        self.native.return_value=self.normal
+        with patch.object(wm,"_native_window",return_value=b"covering"):
+            self.assertEqual(wm.display_mode(self.auth)["mode"],"normal")
+        self.exact.assert_not_called()
+
+    def test_covering_restore_requires_native_normal_not_resize_only(self):
+        near=wm.Geometry(self.full.area,(8,8,1272,792),(1264,784),(8,8))
+        self.native.return_value=near
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=False
+        self.exact.side_effect=lambda t,a,p:self.apply_mode(t,a,p,self.normal)
+        # The resize receipt and X11 shrink alone cannot override contrary
+        # native state; no second dispatch/recovery is performed.
+        with patch.object(wm,"_native_window",return_value=b"covering"):
+            result=wm.display_mode(self.auth,"restore")
+        self.assertEqual((result["state"],result["reason"]),("blocked","window_restore_not_applied"))
+        self.exact.assert_called_once_with(self.target,"restore",ANY)
+        self.run.assert_not_called()
+
+    def test_covering_probe_detects_geometry_change_before_dispatch(self):
+        near=wm.Geometry(self.full.area,(8,8,1272,792),(1264,784),(8,8))
+        self.native.side_effect=[near,self.normal]
+        self.axes.return_value=frozenset()
+        with patch.object(wm,"_native_window",return_value=b"covering"), \
+             self.assertRaisesRegex(NamedChatError,"window_geometry_changed"):
+            wm.display_mode(self.auth,"restore")
+        self.exact.assert_not_called()
+
     def test_workarea_only_native_position_is_tried_exactly_once(self):
         self.native.return_value=self.full
         self.axes.return_value=frozenset()

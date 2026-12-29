@@ -162,7 +162,8 @@ def window_action(action, target, source_xid, approve):
         raise DesktopError("native_window_context_unverified")
     spec=",".join(map(str,(native.hwnd,native.pid,native.process_start,*native.rect,source_xid)))
     receipt=_dispatch(_WINDOW_MODES[action],target.focus.title,spec,target.focus.window,approve)
-    if action in {"activate","raise"}:
-        print("KAKAO_WINE_WINDOW",action,receipt.outcome,"ack",int(receipt.attempted),
-              "reason",receipt.reason or "none",flush=True)
+    # Include mode requests as well as activation/raise. Fixed fields
+    # only; no title/spec/HWND or private message data in these logs.
+    print("KAKAO_WINE_WINDOW",action,receipt.outcome,"ack",int(receipt.attempted),
+          "reason",receipt.reason or "none",flush=True)
     return receipt
