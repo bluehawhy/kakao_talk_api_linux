@@ -9450,53 +9450,65 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         const auto main_left=[&]() {
             return GetForegroundWindow()!=c.hwnd && same_host();
         };
-        // The entire root and conflicts were checked immediately before
-        // the first down. Between the two clicks only re-read fresh list
-        // rows (not every toolbar/child in the UIA tree), the owned query
-        // and the native busy/foreground/point checks. This is still an
-        // exact-row recheck; never rely merely on a cached rectangle or
-        // an assumed selected state. The real double-click clock below
-        // bounds this work if the provider is unexpectedly slow.
-        const auto still_exact_row=[&]() {
-            if(!gui_safe()) return false;
-            reason="favorite_search_open_after_first_changed";
-            if(!same_pointer() || !exact_value(query)) return false;
-            std::vector<std::pair<RECT,CONTROLTYPEID>> actual;
-            Ptr<IUIAutomationElement> selected;
-            for(const CONTROLTYPEID role:{UIA_ListItemControlTypeId,UIA_DataItemControlTypeId}) {
-                VARIANT property{}; V_VT(&property)=VT_I4; V_I4(&property)=role;
-                auto items=c.find(c.root.get(),UIA_ControlTypePropertyId,property);
-                const int n=count(items.get());
-                if(n<0 || n>12) return false;
-                for(int i=0;i<n;++i) {
-                    auto item=at(items.get(),i); CONTROLTYPEID seen=0; RECT r{};
-                    if(!item || item->get_CurrentControlType(&seen)!=S_OK || seen!=role) return false;
-                    if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
-                    // Do not accept an overlapping or newly exposed row
-                    // from another part of the same native window.
-                    if(item->get_CurrentBoundingRectangle(&r)!=S_OK ||
-                       !ordinary_name_member(c,item.get(),r,role,true) ||
-                       r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right ||
-                       r.bottom>pane_rect.bottom || !native_owned_point(c,result_title_point(r)) ||
-                       actual.size()>=12) return false;
-                    actual.emplace_back(r,role);
-                    if(role==selected_role && EqualRect(&r,&selected_rect)) {
-                        if(selected) return false;
-                        selected=std::move(item);
-                    }
-                }
+        // The entire exact raw row, query, list and overlapping UIA/MSAA
+        // controls were proved after hover immediately before the first
+        // click. Selecting it can naturally remove the Edit's caret or
+        // focus-related Value provider. Requiring a second UIA query
+        // within one physical double-click is not a valid precondition.
+        // Do not re-enumerate, refocus, retype, or reposition here. Stop
+        // on a changed actual Win32 root, host, point, popup, or input.
+        const auto interclick=[&]() {
+            using Post=FavoriteMousePost;
+            reason="favorite_search_open_interclick_root_changed";
+            if(!c.guard()) return Post::blocked;
+            reason="favorite_search_open_interclick_host_changed";
+            if(!same_host() || hit_host!=target) return Post::blocked;
+            RECT clip{};POINT cursor{};
+            reason="favorite_search_open_interclick_clip_changed";
+            if(!GetClipCursor(&clip) || !PtInRect(&clip,point)) return Post::blocked;
+            reason="favorite_search_open_interclick_cursor_changed";
+            if(!GetCursorPos(&cursor) || cursor.x!=point.x || cursor.y!=point.y) return Post::blocked;
+            reason="favorite_search_open_interclick_hit_changed";
+            if(WindowFromPoint(point)!=target || !native_owned_point(c,point)) return Post::blocked;
+            reason="favorite_search_open_interclick_input_busy";
+            if(!physical_modifiers_idle()) return Post::blocked;
+            for(const int key:{VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2,int('F')})
+                if(GetAsyncKeyState(key)&0x8000) return Post::blocked;
+
+            reason="favorite_search_open_interclick_gui_changed";
+            GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
+            const DWORD thread=GetWindowThreadProcessId(c.hwnd,nullptr);
+            if(!thread || !IsWindowEnabled(c.hwnd) || !IsWindowVisible(c.hwnd) ||
+               !GetGUIThreadInfo(thread,&gui) || (gui.hwndActive && gui.hwndActive!=c.hwnd) ||
+               (gui.hwndFocus && !room_owns_hwnd(c,gui.hwndFocus)) ||
+               gui.hwndMenuOwner || gui.hwndMoveSize ||
+               (gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)))
+                return Post::blocked;
+            // A foreign capture is never ours. A capture inside the same
+            // proved root, or our just-queued button-up still processing,
+            // must settle before a second press; never release a real
+            // foreign input or dispatch a second click while captured.
+            reason="favorite_search_open_interclick_capture_conflict";
+            if(gui.hwndCapture && !room_owns_hwnd(c,gui.hwndCapture)) return Post::blocked;
+            reason="favorite_search_open_interclick_release_unconfirmed";
+            if(gui.hwndCapture || (GetAsyncKeyState(VK_LBUTTON)&0x8000)) return Post::release_pending;
+            if(!gui_safe()) {
+                reason=std::strcmp(reason,"favorite_search_open_point_popup_conflict")==0?
+                    "favorite_search_open_interclick_popup_conflict":"favorite_search_open_interclick_gui_changed";
+                return Post::blocked;
             }
-            std::sort(actual.begin(),actual.end(),[](const auto &x,const auto &y){return x.first.top<y.first.top;});
-            if(!selected || actual.size()!=rows.size() ||
-               explicit_bool(selected.get(),UIA_IsEnabledPropertyId)==0) return false;
-            for(size_t i=0;i<rows.size();++i)
-                if(actual[i].second!=rows[i].second || !EqualRect(&actual[i].first,&rows[i].first)) return false;
-            ListNameProviderReceipt receipt; bool action_label=false;
-            const auto label=read_scoped_list_name(c,selected.get(),selected_rect,receipt,action_label);
-            if(!label_equal(label.text.get())) {reason="favorite_search_open_label_changed";return false;}
-            if(!gui_safe()) return false;
-            reason="favorite_search_open_after_first_changed";
-            return same_pointer();
+            // The checks above may take native calls. Check actual identity
+            // and cursor again without any UIA/COM provider call.
+            reason="favorite_search_open_interclick_root_changed";
+            if(!c.guard()) return Post::blocked;
+            reason="favorite_search_open_interclick_hit_changed";
+            if(!same_host() || WindowFromPoint(point)!=target || !native_owned_point(c,point))
+                return Post::blocked;
+            reason="favorite_search_open_interclick_cursor_changed";
+            if(!GetCursorPos(&cursor) || cursor.x!=point.x || cursor.y!=point.y) return Post::blocked;
+            reason="favorite_search_open_interclick_input_busy";
+            if(!typed_input_idle()) return Post::blocked;
+            return Post::ready;
         };
         if(!gui_safe()) return blocked(reason);
         // An actual native gesture, with no WM_LBUTTON message fallback.
@@ -9504,7 +9516,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         // or retry a click after an uncertain transport.
         const auto gesture=favorite_mouse_gesture(
             []{return GetDoubleClickTime();},[]{return GetTickCount64();},
-            [](DWORD delay){Sleep(delay);},same_pointer,main_left,still_exact_row,dispatch_pair);
+            [](DWORD delay){Sleep(delay);},same_pointer,main_left,interclick,dispatch_pair);
         switch(gesture) {
         case FavoriteMouseResult::cursor_changed:
             return blocked("favorite_search_open_cursor_position_unverified");
@@ -9513,9 +9525,9 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         case FavoriteMouseResult::first_dispatched:
             return typed_control_reply("favorite_search_open_first_click_dispatched");
         case FavoriteMouseResult::after_first_changed:
-            return blocked("favorite_search_open_after_first_changed");
-        case FavoriteMouseResult::row_changed:
             return blocked(reason);
+        case FavoriteMouseResult::release_unconfirmed:
+            return blocked("favorite_search_open_interclick_release_unconfirmed");
         case FavoriteMouseResult::interval_unverified:
             return blocked("favorite_search_open_double_window_unverified");
         case FavoriteMouseResult::interval_elapsed:
