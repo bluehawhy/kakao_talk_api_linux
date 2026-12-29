@@ -4329,7 +4329,7 @@
       const safeId=s=>typeof s==="string"&&/^[A-Za-z0-9_-]{20,80}$/.test(s);
       const uuid=s=>typeof s==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(s);
       let connectionPhase="idle";
-      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomReadOnly=false,roomCleanupPending=false,roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
+      let device=false,checkingDevice=true,session="",expires=0,sessionExpiry=0,busy=false,mode="general",room="",roomReadOnly=false,roomCleanupPending=false,roomExistingUnverified=false,roomNeedsReview=false,staged="",uncertain=false,pending="",pendingBroken=false,account="unknown",windowOnly=false,rows=[],favs=[],timer=null,epoch=0,sessionTimer=null;
       try {pending=localStorage.getItem(pendingKey)||"";pendingBroken=!!pending&&!uuid(pending); }catch(_){pendingBroken=true;}
       function say(t){ui.status.textContent=t;}
       // Only fixed enum-derived labels are allowed in this diagnostic badge.
@@ -4602,7 +4602,7 @@
         if(finishPhoto()){draftNote("확인 잠금을 해제했어요. 사진을 다시 전송하지 않았습니다.");if(!room)await statusRead();}
       }));
       function draftNote(t){ui["draft-status"].textContent=t;}
-      function clearRoom(){clearPhoto();clearMedia();room="";roomReadOnly=false;roomCleanupPending=false;roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
+      function clearRoom(){clearPhoto();clearMedia();room="";roomReadOnly=false;roomCleanupPending=false;roomExistingUnverified=false;roomNeedsReview=false;staged="";ui["room-title"].textContent="채팅방 선택";ui.messages.replaceChildren();ui.compose.value="";}
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
       function disconnectLocal(){flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
@@ -4624,7 +4624,7 @@
         ui["chat-layout"].hidden=!connected;
         ui["rooms-refresh"].disabled=!connected||locked();ui["room-refresh"].disabled=!accountReady||!room||busy;
         ui["room-access"].hidden=!roomReadOnly;
-        ui["room-access"].textContent=roomCleanupPending?"읽기 전용 · 검색어/목록 정리 미완료":"읽기 전용 · 방 종류 미확인";
+        ui["room-access"].textContent=roomCleanupPending?"읽기 전용 · 검색어/목록 정리 미완료":roomExistingUnverified?"읽기 전용 · 방 종류 또는 기존 방 연결 미확인":"읽기 전용 · 방 종류 미확인";
         ui.compose.disabled=roomReadOnly||!accountReady||!room||roomNeedsReview||locked()||!!photo;
         get("pick-photo").disabled=ui.compose.disabled||!!ui.compose.value;
         get("archive").disabled=get("archive-status").disabled=!connected||busy;
@@ -4998,6 +4998,20 @@
         }else stale(hint);
         return true;
       }
+      async function acceptReactivatedFavorite(d,saved,stillCurrent,existingConfirmed=false){
+        const readOnly=d?.room_access==="read_only";
+        const writable=d?.room_access===undefined&&!existingConfirmed&&d?.room_kind!=="unknown"&&d?.room_kind===saved.kind;
+        if(d?.state!=="favorite_reactivated"||d.favorite_id!==saved.id||d.name!==saved.name||
+           !safeId(d.room_id)||!favoriteKind(d.room_kind)||(!readOnly&&!writable)||
+           (d.room_kind!=="unknown"&&saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
+           ["recent","confirmation_id","verification","label"].some(key=>Object.hasOwn(d,key)))
+          throw Error("favorite_result_unverified");
+        clearRoom();room=d.room_id;roomReadOnly=readOnly;roomExistingUnverified=readOnly;roomNeedsReview=true;
+        ui["room-title"].textContent=d.name;
+        const message=readOnly?"기존 대화창을 읽기 전용으로 열었습니다. 최근 목록은 갱신되지 않았어요.":"기존 대화창을 열었습니다. 최근 목록은 갱신되지 않았어요.";
+        markListStale(message);say(message);
+        try{await readRoom();}catch(_){if(stillCurrent())say(message+" 대화 내용은 다시 확인해 주세요.");}
+      }
       async function openSavedFavorite(saved,stillCurrent){
         if(roomCleanupPending||!stillCurrent()||!favs.includes(saved)||!favoriteKind(saved.kind)||!canLeaveRoom())return;
         // Search may change native focus even when it does not open a room.
@@ -5008,6 +5022,25 @@
           const candidate=await request("/rooms",{action:"favorite_open",id:saved.id});
           if(!stillCurrent())return;
           if(await handleFavoriteFailure(candidate,saved,stillCurrent,stale))return;
+          if(candidate?.state==="favorite_reactivated"){
+            await acceptReactivatedFavorite(candidate,saved,stillCurrent);return;
+          }
+          if(candidate?.state==="favorite_existing_candidate"){
+            if(candidate.verification!=="existing_window"||candidate.favorite_id!==saved.id||candidate.name!==saved.name||
+               !safeId(candidate.confirmation_id)||["label","recent","room_id","room_kind","room_access"].some(key=>Object.hasOwn(candidate,key)))
+              throw Error("favorite_candidate_unverified");
+            const accepted=window.confirm("같은 이름의 열린 대화창을 찾았지만 저장한 즐겨찾기 방과의 연결은 확인되지 않았습니다. "+saved.name+" 창이 맞나요? 확인하면 이 창만 읽기 전용으로 열립니다. 새로운 검색이나 메시지 전송은 하지 않습니다.");
+            if(!stillCurrent())return;
+            const d=await request("/rooms",{action:accepted?"favorite_confirm_existing":"favorite_cancel",
+              id:candidate.confirmation_id,favorite_id:saved.id});
+            if(!stillCurrent())return;
+            if(!accepted){
+              if(d?.state!=="favorite_cancelled"||d.favorite_id!==saved.id)throw Error("favorite_cancel_unverified");
+              stale("기존 대화창 열기를 취소했습니다. 검색어는 변경하지 않았습니다.");return;
+            }
+            if(await handleFavoriteFailure(d,saved,stillCurrent,stale))return;
+            await acceptReactivatedFavorite(d,saved,stillCurrent,true);return;
+          }
           const visibleOnly=candidate?.state==="favorite_visible_candidate"&&candidate.verification==="visible_only";
           if((!visibleOnly&&candidate?.state!=="favorite_candidate")||
              (candidate?.state==="favorite_candidate"&&candidate.verification&&candidate.verification!=="complete")||

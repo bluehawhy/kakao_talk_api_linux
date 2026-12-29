@@ -706,3 +706,89 @@ test("incomplete favorite cleanup displays only exact read-only receipt, keeps s
     assert.equal(f.calls.filter(c=>["/send-flow","/photo","/action"].includes(c.path)).length,0);
   }
 });
+
+test("pinned favorites switch directly twice, preserving stale recent and selectable favorite rows",async()=>{
+  const other="G".repeat(32),secondRoom="Q".repeat(32);
+  const favs=[{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false},{id:other,name:"다른 방",kind:"self",can_open:false}];
+  const f=fixture(true,{"/rooms":body=>{
+    if(!body)return listed(favs);
+    assert.equal(body.action,"favorite_open");
+    const saved=favs.find(x=>x.id===body.id);
+    return {state:"favorite_reactivated",favorite_id:saved.id,name:saved.name,room_id:saved.id===other?secondRoom:room,room_kind:saved.kind,room_access:"read_only"};
+  },...Object.fromEntries(favs.map((saved,i)=>["/room?room_id="+(i?secondRoom:room),()=>({state:"room",room_id:i?secondRoom:room,name:saved.name,room_access:"read_only",messages:[{status:"read",direction:"incoming",text:saved.name}]})]))});
+  await flush();await f.el("rooms-refresh").fire("click");
+  f.world.window.confirm=()=>{throw Error("unexpected confirmation");};
+  for(const i of [0,1,0]){
+    assert.equal(f.el("favorites").children[i].children[0].disabled,false);
+    await f.el("favorites").children[i].children[0].fire("click");
+    assert.equal(f.el("room-title").textContent,favs[i].name);
+    assert.equal(f.el("messages").children.length,1);
+    assert.equal(f.el("recent").dataset.listState,"stale");
+    assert.equal(f.el("recent").children[0].children[0].disabled,true);
+    assert.equal(f.el("compose").disabled,true);
+    assert.equal(f.el("send").disabled,true);
+  }
+  assert.deepEqual(f.calls.filter(c=>c.body?.action).map(c=>c.body.action),["favorite_open","favorite_open","favorite_open"]);
+  assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,3);
+});
+test("existing exact title requires explicit distinct consent, can cancel and may only open read-only",async()=>{
+  for(const variant of ["accept","cancel","wrong_verification","candidate_label","candidate_id","candidate_room","writable","mismatch","extra_recent","wrong_marker","wrong_name","read_mismatch"]){
+    const saved={id:serverFavorite,name:"테스트 방",kind:"group",can_open:false};
+    const f=fixture(true,{"/rooms":body=>{
+      if(!body)return listed([saved]);
+      if(body.action==="favorite_open"){
+        const d={state:"favorite_existing_candidate",verification:"existing_window",favorite_id:saved.id,name:saved.name,confirmation_id:confirmation};
+        if(variant==="wrong_verification")d.verification="complete";
+        if(variant==="candidate_label")d.label="unexpected raw";
+        if(variant==="candidate_id")d.favorite_id="X".repeat(32);
+        if(variant==="candidate_room")d.room_id=room;
+        return d;
+      }
+      assert.deepEqual(body,{action:variant==="cancel"?"favorite_cancel":"favorite_confirm_existing",id:confirmation,favorite_id:saved.id});
+      if(variant==="cancel")return {state:"favorite_cancelled",favorite_id:saved.id};
+      const d={state:"favorite_reactivated",favorite_id:saved.id,name:saved.name,room_id:room,room_kind:"group",room_access:"read_only"};
+      if(variant==="writable")delete d.room_access;
+      if(variant==="mismatch")d.room_kind="self";
+      if(variant==="extra_recent")d.recent=null;
+      if(variant==="wrong_marker")d.room_access="invalid";
+      if(variant==="wrong_name")d.name="wrong";
+      return d;
+    },["/room?room_id="+room]:()=>({state:"room",name:saved.name,room_id:room,...(variant==="read_mismatch"?{}:{room_access:"read_only"}),messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
+    await flush();await f.el("rooms-refresh").fire("click");let prompts=0;
+    f.world.window.confirm=msg=>{prompts++;assert.match(msg,/연결은 확인되지 않았습니다/);assert.match(msg,/읽기 전용/);return variant!=="cancel";};
+    await f.el("favorites").children[0].children[0].fire("click");
+    const invalidCandidate=["wrong_verification","candidate_label","candidate_id","candidate_room"].includes(variant);
+    assert.equal(prompts,invalidCandidate?0:1);
+    assert.equal(f.calls.filter(c=>c.body?.action).length,invalidCandidate?1:2);
+    assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,["accept","read_mismatch"].includes(variant)?1:0);
+    assert.equal(f.el("messages").children.length,variant==="accept"?1:0);
+    f.el("compose").value="injected";await f.el("compose").fire("input");
+    assert.equal(f.el("compose").disabled,true);assert.equal(f.el("send").disabled,true);
+    await f.el("send").fire("click");await f.el("photo-send").fire("click");
+    assert.equal(f.calls.filter(c=>["/send-flow","/photo","/action"].includes(c.path)).length,0);
+  }
+});
+test("direct reactivation requires known exact saved kind for writable capability and no extra receipt fields",async()=>{
+  for(const variant of ["valid","unknown_saved","unknown_actual","mismatch","confirmation","recent","invalid_room","wrong_id","wrong_name","bad_marker"]){
+    const saved={id:serverFavorite,name:"테스트 방",kind:variant==="unknown_saved"?"unknown":"group",can_open:false};
+    const f=fixture(true,{"/rooms":body=>{
+      if(!body)return listed([saved]);
+      assert.equal(body.action,"favorite_open");
+      const d={state:"favorite_reactivated",favorite_id:saved.id,name:saved.name,room_id:room,room_kind:"group"};
+      if(variant==="unknown_actual")d.room_kind="unknown";
+      if(variant==="mismatch")d.room_kind="self";
+      if(variant==="confirmation")d.confirmation_id=confirmation;
+      if(variant==="recent")d.recent=null;
+      if(variant==="invalid_room")d.room_id="invalid";
+      if(variant==="wrong_id")d.favorite_id="X".repeat(32);
+      if(variant==="wrong_name")d.name="wrong";
+      if(variant==="bad_marker")d.room_access="bad";
+      return d;
+    }});
+    await flush();await f.el("rooms-refresh").fire("click");
+    f.world.window.confirm=()=>{throw Error("unexpected confirmation");};
+    await f.el("favorites").children[0].children[0].fire("click");
+    assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,variant==="valid"?1:0);
+    assert.equal(f.el("compose").disabled,variant!=="valid");
+  }
+});

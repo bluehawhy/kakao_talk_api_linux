@@ -242,6 +242,7 @@ class RegisteredPrivilegeHttpTests(TestCase):
                 ("POST",path,{"action":"favorite_open","id":"F"*32},120.0),
                 ("POST",path,{"action":"favorite_confirm","id":"C"*32,"favorite_id":"F"*32},120.0),
                 ("POST",path,{"action":"favorite_confirm_visible","id":"C"*32,"favorite_id":"F"*32},120.0),
+                ("POST",path,{"action":"favorite_confirm_existing","id":"C"*32,"favorite_id":"F"*32},120.0),
                 ("POST",path,{"action":"favorite_cancel","id":"C"*32,"favorite_id":"F"*32},120.0),
                 ("POST",path,{"action":"open","id":"F"*32},30.0),
                 ("POST",path,{"action":"favorite_open","id":"F"*32,"query":"synthetic"},30.0),
