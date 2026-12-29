@@ -23,6 +23,9 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_focus_native_unverified","favorite_search_focus_foreign_edit",
     "favorite_search_focus_uia_unavailable","favorite_search_focus_password_unverified",
     "favorite_search_focus_membership_unverified","favorite_search_focus_foreign_window",
+    "favorite_search_focus_foreign_geometry","favorite_search_focus_compare_failed",
+    "favorite_search_focus_ambiguous","favorite_search_focus_root_unverified",
+    "favorite_search_focus_target_unverified",
     "favorite_search_focus_role_unverified","favorite_search_setfocus_unsupported",
     "favorite_search_setfocus_failed","favorite_search_postfocus_unverified","favorite_search_predispatch_changed",
     "favorite_search_write_uncertain","favorite_search_complete_unverified",
@@ -115,6 +118,10 @@ def _write(active, mode, receipt, data, row):
                                 ','.join(map(str,_rect(data,row)))],stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
                                env=native_context_env(active.shell.id))
+        method=_line(child.stdout,deadline,time.monotonic_ns)
+        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret"}:
+            raise SearchBlocked(_native_reason(method,'favorite_search_native_unverified'))
+        print("KAKAO_WINE_UIA", "clear" if mode=="favorite_search_clear" else "write", method, flush=True)
         ready=_line(child.stdout,deadline,time.monotonic_ns)
         if ready!='ready':
             raise SearchBlocked(_native_reason(ready,'favorite_search_native_unverified'))
