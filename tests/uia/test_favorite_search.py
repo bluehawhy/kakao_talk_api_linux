@@ -243,6 +243,71 @@ class FavoriteSearchTests(unittest.TestCase):
         for forbidden in ('SetCursorPos(', 'mouse_event(', 'VK_RETURN'):
             self.assertNotIn(forbidden,writer)
 
+    def test_stale_caret_recovery_is_native_click_only_and_foreign_caret_still_vetoes(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        stale=native.split('auto same_root_stale_caret=',1)[1].split('auto focus_request_safe=',1)[0]
+        for proof in ('clear || !public_focus_slot || !exact_value(L"")',
+                      'room_owns_hwnd(c,gui.hwndCaret)','native_composer_control_safe(gui.hwndCaret)',
+                      'GetClassNameW(gui.hwndCaret','RichEdit','ComboBox','#32770',
+                      'same_semantic_main_scope(scope,semantic_main_name_scope',
+                      '++edits!=1 || !same_slot(item.get(),r)','login_password_kind(item.get())',
+                      'stable_caret_source(current,gui)'):
+            self.assertIn(proof,stale)
+        for forbidden in ('SendInput','SetCursorPos','SetValue','VK_RETURN','direct_unicode_keys','SetFocus('):
+            self.assertNotIn(forbidden,stale)
+        request=native.split('auto focus_request_safe=',1)[1].split('const POINT focus_point',1)[0]
+        self.assertIn('if(!room_owns_hwnd(c,gui.hwndCaret))',request)
+        self.assertIn('favorite_search_focus_foreign_caret',request)
+        self.assertIn('native_class',request)
+        self.assertIn('requested_caret!=gui.hwndCaret',request)
+        self.assertIn('EqualRect(&requested_caret_rect,&gui.rcCaret)',request)
+        self.assertIn('!scoped || !same_slot(reported.get(),r)',request)
+        self.assertIn('favorite_search_focus_foreign_edit',request)
+        self.assertIn('gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize',request)
+        decision=native.split('const bool acquire_focus=',1)[1].split('typed_control_reply("ready")',1)[0]
+        self.assertIn('requested_stale_caret && !native_point',decision)
+        self.assertIn('wine_native_search_recover_point',decision)
+        after=native.split("if(std::getchar()!='1'",1)[1].split('if(setter)',1)[0]
+        self.assertIn('favorite_search_focus_click(c,focus_point,point_host',after)
+        self.assertIn('focus_request_safe() && requested_stale_caret',after)
+        self.assertIn('point_proof(false) && composer_gui_focus(c)==requested_from',after)
+        self.assertIn('!focused || !fresh_unique(true) || !exact_value(previous)',after)
+        self.assertIn('!typed_input_idle() || !keyboard_guard()',after)
+        self.assertLess(after.index('favorite_search_focus_click('),after.index('if(keyboard_guard())'))
+        helper=source.split('static FavoriteFocusClickResult favorite_search_focus_click(',1)[1].split('static int favorite_search_operation',1)[0]
+        for proof in ('room_owns_hwnd(c,host)','ScreenToClient(host,&p)','WindowFromPoint(point)==host',
+                      'GetClipCursor','GetCursorPos','SetCursorPos','typed_input_idle()',
+                      'if(delivered==1) SendInput(1,&inputs[1],sizeof(INPUT))',
+                      'favorite_focus_click(prove,move,'):
+            self.assertIn(proof,helper)
+        for forbidden in ('WM_LBUTTON','VK_RETURN','direct_unicode_keys'):
+            self.assertNotIn(forbidden,helper)
+
+    def test_stale_caret_native_method_once_and_failure_never_replays(self):
+        child=Mock();child.stdin.write.return_value=1
+        for code in ("favorite_search_value_verified","favorite_search_focus_recovery_dispatch_unconfirmed",
+                     "favorite_search_focus_recovery_postfocus_unverified",
+                     "favorite_search_focus_recovery_pointer_unverified"):
+            child.reset_mock()
+            with patch.object(f,'_bind'),patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',side_effect=["wine_native_search_recover_point","ready",code]):
+                if code=="favorite_search_value_verified":
+                    f._write(self.active,'favorite_search_write',self.receipt,self.frame,self.edit)
+                else:
+                    with self.assertRaisesRegex(f.SearchBlocked,code):
+                        f._write(self.active,'favorite_search_write',self.receipt,self.frame,self.edit)
+            child.stdin.write.assert_called_once_with(b'1')
+            launch.assert_called_once()
+        for code in ("favorite_search_focus_foreign_caret","favorite_search_focus_caret_scope_unverified",
+                     "favorite_search_focus_caret_native_editor","favorite_search_focus_caret_slot_conflict"):
+            child.reset_mock()
+            with patch.object(f,'_bind'),patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',return_value=code),self.assertRaisesRegex(f.SearchBlocked,code):
+                f._write(self.active,'favorite_search_write',self.receipt,self.frame,self.edit)
+            child.stdin.write.assert_not_called()
+            launch.assert_called_once()
+
     def test_visible_partial_requires_one_exact_row_and_independent_native_receipt(self):
         with patch.object(f,'_command',return_value=b'favorite_search_visible_verified\n80,110,300,65,50007'):
             f._visible(self.active,self.receipt,self.frame,self.edit,self.entries)

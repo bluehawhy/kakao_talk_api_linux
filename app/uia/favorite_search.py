@@ -22,6 +22,10 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_focus_acquisition_unverified","favorite_search_focus_acquisition_unconfirmed",
     "favorite_search_focus_context_unverified","favorite_search_focusability_unverified",
     "favorite_search_focus_modal_unverified","favorite_search_focus_foreign_caret",
+    "favorite_search_focus_caret_scope_unverified","favorite_search_focus_recovery_pointer_unverified",
+    "favorite_search_focus_caret_native_editor","favorite_search_focus_caret_hit_conflict",
+    "favorite_search_focus_caret_tree_unverified","favorite_search_focus_caret_slot_conflict",
+    "favorite_search_focus_recovery_dispatch_unconfirmed","favorite_search_focus_recovery_postfocus_unverified",
     "favorite_search_focus_native_unverified","favorite_search_focus_foreign_edit",
     "favorite_search_focus_uia_unavailable","favorite_search_focus_password_unverified",
     "favorite_search_focus_membership_unverified","favorite_search_focus_foreign_window",
@@ -171,7 +175,7 @@ def _write(active, mode, receipt, data, row):
                                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,bufsize=0,
                                env=native_context_env(active.shell.id))
         method=_line(child.stdout,deadline,time.monotonic_ns)
-        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret","wine_native_search_point"}:
+        if method not in {"wine_uia_value","wine_uia_setfocus","wine_uia_caret","wine_native_search_point","wine_native_search_recover_point"}:
             raise SearchBlocked(_native_reason(method,'favorite_search_native_unverified'))
         print("KAKAO_WINE_UIA", "clear" if mode in {"favorite_search_clear","favorite_search_relocated_clear"} else "write", method, flush=True)
         ready=_line(child.stdout,deadline,time.monotonic_ns)
