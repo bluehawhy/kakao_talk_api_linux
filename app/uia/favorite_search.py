@@ -46,6 +46,24 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_visible_unverified","favorite_search_open_target_unverified",
     "favorite_search_open_label_changed","favorite_search_open_point_unverified",
     "favorite_search_open_dispatch_unconfirmed",
+    "favorite_search_open_point_scope_conflict",
+    "favorite_search_open_point_row_conflict",
+    "favorite_search_open_point_action_conflict",
+    "favorite_search_open_point_content_conflict",
+    "favorite_search_open_point_container_conflict",
+    "favorite_search_open_point_gui_state",
+    "favorite_search_open_point_popup_conflict",
+    "favorite_search_open_point_provider_conflict",
+    "favorite_search_open_point_host_unverified",
+    "favorite_search_open_point_disabled",
+    "favorite_search_open_point_client_geometry",
+    "favorite_search_open_point_msaa_conflict",
+    "favorite_search_open_ack_missing",
+    "favorite_search_open_first_down_unconfirmed",
+    "favorite_search_open_first_up_unconfirmed",
+    "favorite_search_open_after_first_changed",
+    "favorite_search_open_double_down_unconfirmed",
+    "favorite_search_open_double_up_unconfirmed",
 })
 
 def _native_reason(value,default):
@@ -377,9 +395,11 @@ def dispatch_open(shell,data,row,guard):
         ready=_line(child.stdout,deadline,time.monotonic_ns)
         if ready!='ready':
             raise SearchBlocked(_native_reason(ready,'favorite_search_open_target_unverified'))
+        print("KAKAO_APP_FAVORITE_NATIVE row_open_preflight_verified ack 0",flush=True)
         guard()
         if time.monotonic_ns()>=deadline or child.stdin.write(b'1')!=1:
             raise SearchBlocked('favorite_search_open_dispatch_unconfirmed')
+        print("KAKAO_APP_FAVORITE_NATIVE row_open_acknowledged ack 1",flush=True)
         child.stdin.close()
         result=_line(child.stdout,deadline,time.monotonic_ns)
         if result!='favorite_search_open_dispatched':
