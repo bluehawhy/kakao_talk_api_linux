@@ -45,3 +45,24 @@ static FavoriteMouseResult favorite_mouse_gesture(Period period,Clock clock,Paus
     if(!dispatch()) return FavoriteMouseResult::double_uncertain;
     return FavoriteMouseResult::double_dispatched;
 }
+
+
+// A one-click focus acquisition is a different gesture from selecting a
+// search result. The source caret may be stale, but only the independently
+// verified destination can be clicked. No second press or key dispatch.
+enum class FavoriteFocusClickResult { preflight_blocked, cursor_unconfirmed, target_changed,
+                                      dispatch_unconfirmed, dispatched };
+template<class Proof,class Move,class Pause,class Pointer,class Dispatch>
+static FavoriteFocusClickResult favorite_focus_click(Proof proof,Move move,Pause pause,
+        Pointer pointer,Dispatch dispatch) {
+    if(!proof()) return FavoriteFocusClickResult::preflight_blocked;
+    if(!move()) return FavoriteFocusClickResult::cursor_unconfirmed;
+    pause();
+    if(!pointer()) return FavoriteFocusClickResult::cursor_unconfirmed;
+    // Hover may expose an overlay or a different control. Prove the target
+    // and current source again once, then verify the actual cursor before
+    // the sole native button pair. Never retry an uncertain down/up.
+    if(!proof() || !pointer()) return FavoriteFocusClickResult::target_changed;
+    if(!dispatch()) return FavoriteFocusClickResult::dispatch_unconfirmed;
+    return FavoriteFocusClickResult::dispatched;
+}

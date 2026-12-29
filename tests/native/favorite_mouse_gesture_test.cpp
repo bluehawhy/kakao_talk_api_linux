@@ -27,6 +27,18 @@ struct Fixture {
     }
 };
 
+struct FocusFixture {
+    int proofs=0,moves=0,pauses=0,positions=0,clicks=0;
+    int fail_proof=0,fail_position=0;
+    bool move_ok=true,click_ok=true;
+    FavoriteFocusClickResult run() {
+        return favorite_focus_click([&]{return ++proofs!=fail_proof;},
+            [&]{++moves;return move_ok;},[&]{++pauses;},
+            [&]{return ++positions!=fail_position;},
+            [&]{++clicks;return click_ok;});
+    }
+};
+
 int main() {
     using R=FavoriteMouseResult;
     { Fixture f; assert(f.run()==R::double_dispatched && f.clicks==2 && f.post_reads==2 && !f.edit_focus && f.now==80); }
@@ -47,4 +59,12 @@ int main() {
     { Fixture f; f.change_time=true; assert(f.run()==R::interval_elapsed && f.clicks==1); }
     { Fixture f; f.fail_click_on=1; assert(f.run()==R::first_uncertain && f.clicks==1 && !f.post_reads); }
     { Fixture f; f.fail_click_on=2; assert(f.run()==R::double_uncertain && f.clicks==2); }
+    using F=FavoriteFocusClickResult;
+    { FocusFixture f; assert(f.run()==F::dispatched && f.clicks==1 && f.proofs==2 && f.positions==2 && f.moves==1); }
+    { FocusFixture f; f.fail_proof=1; assert(f.run()==F::preflight_blocked && !f.moves && !f.clicks); }
+    { FocusFixture f; f.move_ok=false; assert(f.run()==F::cursor_unconfirmed && f.moves==1 && !f.clicks); }
+    { FocusFixture f; f.fail_position=1; assert(f.run()==F::cursor_unconfirmed && !f.clicks && f.proofs==1); }
+    { FocusFixture f; f.fail_proof=2; assert(f.run()==F::target_changed && f.moves==1 && !f.clicks); }
+    { FocusFixture f; f.fail_position=2; assert(f.run()==F::target_changed && !f.clicks); }
+    { FocusFixture f; f.click_ok=false; assert(f.run()==F::dispatch_unconfirmed && f.clicks==1 && f.moves==1); }
 }
