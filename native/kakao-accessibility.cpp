@@ -8581,8 +8581,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         // while the actual Edit has keyboard focus and an owned Win32 caret.
         auto owned_search_caret=[&](HWND current) {
             return current && win32_owned_search_hit(c,current,rect) &&
-                !composer_hit(c,edit.get(),rect) && focus_is(edit.get()) &&
-                explicit_bool(edit.get(),UIA_HasKeyboardFocusPropertyId)==1 &&
+                !composer_hit(c,edit.get(),rect) &&
                 composer_gui_focus(c)==current && same_edit();
         };
         auto keyboard_guard=[&] {
@@ -8593,13 +8592,24 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                (popup && popup!=c.hwnd && IsWindowVisible(popup)) ||
                !same_edit() || !win32_owned_search_hit(c,focus,rect) || composer_hit(c,edit.get(),rect)) return false;
             IUIAutomationElement *raw_focus=nullptr;
-            if(c.uia->GetFocusedElement(&raw_focus)!=S_OK || !raw_focus) return false;
+            const HRESULT focus_hr=c.uia->GetFocusedElement(&raw_focus);
             Ptr<IUIAutomationElement> reported(raw_focus);
+            // The Win32 caret is an actual GUI input target. The owning
+            // native window and the unique current search Edit were proved
+            // independently; absence of the UIA focus proxy alone is not
+            // an input ambiguity. A positively conflicting proxy still vetoes.
+            if(focus_hr!=S_OK || !reported) return !reported && owned_search_caret(focus);
             int role=0; const char *why=nullptr;
             if(search_focus_alias(c,edit.get(),reported.get(),focus,rect,role,why))
                 return composer_gui_focus(c)==focus;
+            if(role==UIA_EditControlTypeId) {
+                RECT r{};
+                return reported->get_CurrentBoundingRectangle(&r)==S_OK &&
+                    same_slot(reported.get(),r) && owned_search_caret(focus);
+            }
             if(role!=UIA_WindowControlTypeId && role!=UIA_PaneControlTypeId &&
-               role!=UIA_ListControlTypeId && role!=UIA_ListItemControlTypeId) return false;
+               role!=UIA_ListControlTypeId && role!=UIA_ListItemControlTypeId &&
+               role!=UIA_ToolBarControlTypeId && role!=UIA_GroupControlTypeId) return false;
             RECT r{},intersection{};
             UIA_HWND concrete=nullptr;
             int pid=0,root_pid=0;
@@ -8609,9 +8619,19 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                !(c.root->get_CurrentProcessId(&root_pid)==S_OK && root_pid==pid)) return false;
             if(reported->get_CurrentBoundingRectangle(&r)==S_OK && !IsRectEmpty(&r) &&
                !IntersectRect(&intersection,&r,&c.bounds)) return false;
-            return login_password_kind(reported.get())==0 && !focus_is(reported.get()) &&
+            auto reported_value=pattern<IUIAutomationValuePattern>(reported.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
+            BOOL readonly=TRUE,password=FALSE;
+            IUnknown *text_edit_raw=nullptr;
+            const bool text_edit=reported->GetCurrentPattern(UIA_TextEditPatternId,&text_edit_raw)==S_OK && text_edit_raw;
+            if(text_edit_raw) text_edit_raw->Release();
+            // A window/list/toolbar wrapper can itself be reported focused
+            // by Wine. The actual caret inside the independently proved Edit
+            // is authoritative only if that wrapper is not another editor.
+            return login_password_kind(reported.get())!=1 &&
+                !(reported->get_CurrentIsPassword(&password)==S_OK && password) &&
                 explicit_bool(reported.get(),UIA_ValueIsReadOnlyPropertyId)!=0 &&
-                explicit_bool(reported.get(),UIA_IsTextEditPatternAvailablePropertyId)!=1 &&
+                explicit_bool(reported.get(),UIA_IsTextEditPatternAvailablePropertyId)!=1 && !text_edit &&
+                !(reported_value && reported_value->get_CurrentIsReadOnly(&readonly)==S_OK && !readonly) &&
                 owned_search_caret(focus);
         };
         // Explicitly focus only this exact verified compact search Edit.
@@ -8734,6 +8754,147 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             return (composer_gui_focus(c)==current && same_edit() && typed_input_idle()) ||
                 focus_fail("favorite_search_focus_context_unverified");
         };
+        // Wine 11.8 IUIAutomationElement::SetFocus is E_NOTIMPL. Choose
+        // one native focus click before the ACK when the exact live search
+        // Edit is proved at its point. No global cursor move or X11 action.
+        const POINT focus_point{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
+        HWND point_host=nullptr;
+        const char *point_reason="favorite_search_native_point_unverified";
+        const auto point_fail=[&](const char *reason) { point_reason=reason; return false; };
+        const auto public_placeholder=[](BSTR label) {
+            return same(label,L"채팅방, 참여자 검색") || same(label,L"채팅방 및 참여자 검색");
+        };
+        const bool semantic_point=public_placeholder(original_name.get());
+        const auto contains_edit=[&](const RECT &r) {
+            return r.left<=rect.left && r.top<=rect.top && r.right>=rect.right && r.bottom>=rect.bottom;
+        };
+        const auto inside_edit=[&](const RECT &r) {
+            return r.left>=rect.left && r.top>=rect.top && r.right<=rect.right && r.bottom<=rect.bottom;
+        };
+        // Only a larger known noninteractive container or the exact public
+        // placeholder can share this point. A second Edit, button, list
+        // item, image, link, unknown role or foreign HWND vetoes the click.
+        const auto passive_wrapper=[&](IUIAutomationElement *item,CONTROLTYPEID role) {
+            if(role!=UIA_WindowControlTypeId && role!=UIA_PaneControlTypeId &&
+               role!=UIA_GroupControlTypeId && role!=UIA_ToolBarControlTypeId &&
+               role!=UIA_TabControlTypeId) return false;
+            if(login_password_kind(item)==1 || explicit_bool(item,UIA_IsPasswordPropertyId)==1 ||
+               explicit_bool(item,UIA_ValueIsReadOnlyPropertyId)==0 ||
+               explicit_bool(item,UIA_IsTextEditPatternAvailablePropertyId)==1 ||
+               pattern<IUIAutomationInvokePattern>(item,UIA_InvokePatternId,IID_IUIAutomationInvokePattern)) return false;
+            UIA_HWND native=nullptr;
+            if(item->get_CurrentNativeWindowHandle(&native)==S_OK && native &&
+               !room_owns_hwnd(c,reinterpret_cast<HWND>(native))) return false;
+            int provider=0,root_provider=0;
+            if(item->get_CurrentProcessId(&provider)==S_OK && provider>0 && DWORD(provider)!=c.pid &&
+               !(c.root->get_CurrentProcessId(&root_provider)==S_OK && root_provider==provider)) return false;
+            return c.guard();
+        };
+        const auto passive_point=[&](IUIAutomationElement *item,CONTROLTYPEID role,const RECT &r) {
+            if(!scoped_diagnostic_name_member(c,item,r) || login_password_kind(item)==1) return false;
+            if(role==UIA_TextControlTypeId)
+                return semantic_point && inside_edit(r) && public_placeholder(accessible_name(item).get()) &&
+                    explicit_bool(item,UIA_ValueIsReadOnlyPropertyId)!=0 &&
+                    explicit_bool(item,UIA_IsTextEditPatternAvailablePropertyId)!=1 &&
+                    !pattern<IUIAutomationInvokePattern>(item,UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
+            return passive_wrapper(item,role) && contains_edit(r) && !EqualRect(&r,&rect);
+        };
+        const auto point_proof=[&](bool rebind) {
+            if((rebind && !fresh_unique(true)) || !same_edit() || !exact_value(previous) ||
+               !typed_input_idle()) return point_fail("favorite_search_native_point_state_unverified");
+            const HWND host=WindowFromPoint(focus_point);
+            if(!room_owns_hwnd(c,host) || !native_composer_control_safe(host) ||
+               (point_host && host!=point_host)) return point_fail("favorite_search_native_point_host_unverified");
+            POINT client_point=focus_point; RECT client{};
+            if(!ScreenToClient(host,&client_point) || !GetClientRect(host,&client) ||
+               !PtInRect(&client,client_point)) return point_fail("favorite_search_native_point_host_unverified");
+            // Reject a meaningful, contradictory UIA point result. A
+            // missing result or a same-root passive container is not proof
+            // of the target; use the complete bounded live root tree below.
+            IUIAutomationElement *point_raw=nullptr;
+            const HRESULT point_status=c.uia->ElementFromPoint(focus_point,&point_raw);
+            Ptr<IUIAutomationElement> under(point_raw);
+            bool exact_point=false;
+            if(under && point_status==S_OK) {
+                CONTROLTYPEID role=0; RECT r{};
+                if(under->get_CurrentControlType(&role)!=S_OK)
+                    return point_fail("favorite_search_native_point_provider_conflict");
+                const bool located=under->get_CurrentBoundingRectangle(&r)==S_OK && !IsRectEmpty(&r);
+                BOOL equal=FALSE;
+                exact_point=located && role==UIA_EditControlTypeId && same_slot(under.get(),r) &&
+                    ((c.uia->CompareElements(edit.get(),under.get(),&equal)==S_OK && equal) || semantic_point);
+                if(!exact_point && !(located?passive_point(under.get(),role,r):passive_wrapper(under.get(),role)))
+                    return point_fail("favorite_search_native_point_provider_conflict");
+            }
+            // On Wine the same-root Qt wrapper or a missing result can cover
+            // the whole native client. Only the known exact public search
+            // placeholder may use independent visual-tree slot proof there.
+            if(!exact_point && !semantic_point)
+                return point_fail("favorite_search_native_point_provider_unavailable");
+            auto current=all_controls(c);
+            if(count(current.get())<1 || count(current.get())>4096 ||
+               !same_semantic_main_scope(scope,semantic_main_name_scope(c,current.get())))
+                return point_fail("favorite_search_native_point_tree_unverified");
+            int targets=0;
+            for(int i=0;i<count(current.get());++i) {
+                auto item=at(current.get(),i); RECT r{}; CONTROLTYPEID role=0;
+                if(!item || item->get_CurrentControlType(&role)!=S_OK)
+                    return point_fail("favorite_search_native_point_tree_unverified");
+                if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
+                if(item->get_CurrentBoundingRectangle(&r)!=S_OK)
+                    return point_fail("favorite_search_native_point_tree_unverified");
+                if(!PtInRect(&r,focus_point)) continue;
+                if(role==UIA_EditControlTypeId) {
+                    if(!same_slot(item.get(),r) || ++targets!=1)
+                        return point_fail("favorite_search_native_point_overlap");
+                } else if(!passive_point(item.get(),role,r))
+                    return point_fail("favorite_search_native_point_overlap");
+            }
+            // When MSAA has actual point data, foreign or unrelated
+            // roles must never be overridden by the UIA-tree fallback.
+            VARIANT child{},role{},state{};
+            IAccessible *raw_acc=nullptr;
+            const HRESULT acc_status=AccessibleObjectFromPoint(focus_point,&raw_acc,&child);
+            Ptr<IAccessible> acc(raw_acc);
+            bool msaa_conflict=false;
+            if(acc && acc_status==S_OK) {
+                HWND owner=nullptr; LONG x=0,y=0,w=0,h=0;
+                const bool owner_known=WindowFromAccessibleObject(acc.get(),&owner)==S_OK && owner;
+                const bool owner_ok=owner_known && room_owns_hwnd(c,owner) &&
+                    (owner==host || IsChild(owner,host) || IsChild(host,owner));
+                if(owner_known && !owner_ok) msaa_conflict=true;
+                else if(acc->get_accRole(child,&role)==S_OK && role.vt==VT_I4) {
+                    if(!owner_ok && role.lVal!=ROLE_SYSTEM_CLIENT && role.lVal!=ROLE_SYSTEM_WINDOW)
+                        msaa_conflict=true;
+                    if(acc->get_accState(child,&state)==S_OK && state.vt==VT_I4 &&
+                       (state.lVal&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN)))
+                        msaa_conflict=true;
+                    if(acc->accLocation(&x,&y,&w,&h,child)==S_OK && w>0 && h>0) {
+                        const RECT r{x,y,x+w,y+h};
+                        if(role.lVal==ROLE_SYSTEM_TEXT) {
+                            if(!EqualRect(&r,&rect) || (state.vt==VT_I4 && (state.lVal&STATE_SYSTEM_READONLY)))
+                                msaa_conflict=true;
+                        } else if(role.lVal==ROLE_SYSTEM_STATICTEXT) {
+                            BSTR label=nullptr;
+                            if(!semantic_point || !inside_edit(r) ||
+                               acc->get_accName(child,&label)!=S_OK || !public_placeholder(label))
+                                msaa_conflict=true;
+                            SysFreeString(label);
+                        } else if((role.lVal!=ROLE_SYSTEM_CLIENT && role.lVal!=ROLE_SYSTEM_WINDOW &&
+                                   role.lVal!=ROLE_SYSTEM_PANE && role.lVal!=ROLE_SYSTEM_GROUPING &&
+                                   role.lVal!=ROLE_SYSTEM_TOOLBAR) || !contains_edit(r) || EqualRect(&r,&rect))
+                            msaa_conflict=true;
+                    } else if(role.lVal!=ROLE_SYSTEM_CLIENT && role.lVal!=ROLE_SYSTEM_WINDOW)
+                        msaa_conflict=true;
+                }
+            } else if(acc) msaa_conflict=true;
+            VariantClear(&state); VariantClear(&role); VariantClear(&child);
+            if(msaa_conflict) return point_fail("favorite_search_native_point_msaa_conflict");
+            if(targets!=1 || WindowFromPoint(focus_point)!=host || !same_edit() || !c.guard())
+                return point_fail("favorite_search_native_point_state_unverified");
+            point_host=host;
+            return true;
+        };
         auto standard_edit=[&] {
             wchar_t klass[24]{}; RECT actual{};
             if(!keyboard_guard() || focus==c.hwnd || !IsWindowUnicode(focus) ||
@@ -8769,10 +8930,18 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         const bool standard=!setter && standard_edit();
         const bool selection=!setter && !standard && selection_supported();
         const bool acquire_focus=!setter && !keyboard_guard();
-        // Report how this live UIA Edit would be addressed. No names,
-        // handles, Edit contents or user-provided arguments on this line.
-        typed_control_reply(setter?"wine_uia_value":acquire_focus?"wine_uia_setfocus":"wine_uia_caret");
-        if(acquire_focus && !focus_request_safe()) return blocked(focus_reason);
+        bool native_point=false;
+        if(acquire_focus) {
+            if(!focus_request_safe()) return blocked(focus_reason);
+            // A compact public search slot has an exact native point
+            // transport; use it rather than Wine's unsupported SetFocus.
+            native_point=point_proof(false);
+            if(!native_point && semantic_point) return blocked(point_reason);
+        }
+        // Exactly one transport is selected before READY. No fallback
+        // after a possible pointer/focus dispatch.
+        typed_control_reply(setter?"wine_uia_value":acquire_focus?
+            (native_point?"wine_native_search_point":"wine_uia_setfocus"):"wine_uia_caret");
         // A compact provider may expose exact document Value but no
         // selection API. For bounded short names, End+Backspace can clear
         // only the exact owned query with an independently verified prefix
@@ -8792,9 +8961,23 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             if(!focus_request_safe()) return blocked(focus_reason);
             if(!exact_value(previous) || composer_gui_focus(c)!=requested_from || !typed_input_idle())
                 return blocked("favorite_search_predispatch_changed");
-            const HRESULT focused_status=edit->SetFocus();
-            if(focused_status==E_NOTIMPL) return blocked("favorite_search_setfocus_unsupported");
-            if(focused_status!=S_OK) return blocked("favorite_search_setfocus_failed");
+            if(native_point) {
+                if(!point_proof(true) || composer_gui_focus(c)!=requested_from)
+                    return blocked(point_reason);
+                // The message pair is delivered only to the proved Win32
+                // child/root at this point. The callback must survive a
+                // change to the input focus caused by mouse-down itself;
+                // no character or submit key is dispatched by this action.
+                const int clicked=click_room_native_point(c,focus_point,[&] {
+                    return same_edit() && exact_value(previous) &&
+                           WindowFromPoint(focus_point)==point_host && c.guard();
+                });
+                if(clicked!=0) return blocked("favorite_search_native_point_dispatch_unconfirmed");
+            } else {
+                const HRESULT focused_status=edit->SetFocus();
+                if(focused_status==E_NOTIMPL) return blocked("favorite_search_setfocus_unsupported");
+                if(focused_status!=S_OK) return blocked("favorite_search_setfocus_failed");
+            }
             bool focused=false;
             for(int i=0;i<4;++i) {
                 focus=composer_gui_focus(c);
@@ -8803,7 +8986,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 Sleep(50);
             }
             if(!focused || !fresh_unique(true) || !exact_value(previous) || !typed_input_idle() || !keyboard_guard())
-                return blocked("favorite_search_postfocus_unverified");
+                return blocked(native_point?"favorite_search_native_point_postfocus_unverified":"favorite_search_postfocus_unverified");
         }
         if(setter) {
             if(value->get_CurrentIsReadOnly(&ro)!=S_OK || ro) return blocked("favorite_search_predispatch_changed");

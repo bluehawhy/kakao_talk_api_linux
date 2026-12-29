@@ -133,6 +133,64 @@ class FavoriteSearchTests(unittest.TestCase):
             with self.assertRaisesRegex(f.SearchBlocked,'favorite_search_edit_unverified'):
                 f._own_value(self.active,None,self.receipt)
 
+    def test_one_native_focus_point_handshake_and_uncertain_dispatch_never_replay(self):
+        child=Mock(); child.stdin.write.return_value=1
+        for result,expected in (("favorite_search_value_verified",None),
+                                ("favorite_search_native_point_dispatch_unconfirmed","favorite_search_native_point_dispatch_unconfirmed"),
+                                ("favorite_search_native_point_postfocus_unverified","favorite_search_native_point_postfocus_unverified")):
+            child.reset_mock()
+            with patch.object(f,'_bind'),patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',side_effect=["wine_native_search_point","ready",result]):
+                if expected:
+                    with self.assertRaisesRegex(f.SearchBlocked,expected):
+                        f._write(self.active,'favorite_search_write',self.receipt,self.frame,self.edit)
+                else:
+                    f._write(self.active,'favorite_search_write',self.receipt,self.frame,self.edit)
+            child.stdin.write.assert_called_once_with(b'1')
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0][-3:],['favorite_search_write','Alpha','80,65,330,90'])
+
+    def test_focus_point_provider_conflict_and_overlap_never_ack(self):
+        child=Mock(); child.stdin.write.return_value=1
+        for reason in ('favorite_search_native_point_provider_conflict',
+                       'favorite_search_native_point_overlap',
+                       'favorite_search_native_point_msaa_conflict',
+                       'favorite_search_native_point_host_unverified',
+                       'favorite_search_native_point_state_unverified'):
+            child.reset_mock()
+            with patch.object(f,'_bind'),patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',return_value=reason),self.assertRaisesRegex(f.SearchBlocked,reason):
+                f._write(self.active,'favorite_search_write',self.receipt,self.frame,self.edit)
+            launch.assert_called_once()
+            child.stdin.write.assert_not_called()
+
+    def test_native_focus_point_requires_unique_owned_slot_and_vetoes_conflicts(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        proof=native.split('const auto point_proof=',1)[1].split('auto standard_edit=',1)[0]
+        for token in ('fresh_unique(true)','exact_value(previous)','room_owns_hwnd(c,host)',
+                      'WindowFromPoint(focus_point)','ScreenToClient(host','ElementFromPoint(focus_point',
+                      'same_slot(under.get(),r)','passive_point(under.get(),role,r)',
+                      'same_semantic_main_scope(scope,semantic_main_name_scope',
+                      '++targets!=1','favorite_search_native_point_overlap',
+                      'AccessibleObjectFromPoint','msaa_conflict','targets!=1'):
+            self.assertIn(token,proof)
+        self.assertIn('if(!exact_point && !semantic_point)',proof)
+        decision=native.split('const bool acquire_focus=',1)[1].split('typed_control_reply("ready")',1)[0]
+        self.assertIn('native_point=point_proof(false)',decision)
+        self.assertIn('if(!native_point && semantic_point) return blocked(point_reason)',decision)
+        self.assertIn('wine_native_search_point',decision)
+        focus=native.split('if(acquire_focus) {',2)[2].split('if(setter) {',1)[0]
+        self.assertIn('point_proof(true)',focus)
+        self.assertIn('click_room_native_point(c,focus_point',focus)
+        self.assertEqual(focus.count('click_room_native_point('),1)
+        self.assertLess(native.index("std::getchar()!='1'"),native.index('click_room_native_point(c,focus_point'))
+        self.assertIn('if(clicked!=0) return blocked',focus)
+        self.assertIn('!focused || !fresh_unique(true) || !exact_value(previous)',focus)
+        self.assertLess(native.index('click_room_native_point(c,focus_point'),native.index('direct_unicode_keys(query,false'))
+        for forbidden in ('SetCursorPos(', 'mouse_event(', 'VK_RETURN'):
+            self.assertNotIn(forbidden,native)
+
     def test_fresh_search_slot_rebinds_provider_before_focus_and_observes_value(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
         native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
