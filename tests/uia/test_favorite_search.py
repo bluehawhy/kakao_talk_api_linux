@@ -237,7 +237,7 @@ class FavoriteSearchTests(unittest.TestCase):
               '_favorite_result_visibility':'visible_only','_favorite_row_digest':'a'*64}
         child=Mock();child.stdin.write.return_value=1;guard=Mock()
         with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
-             patch.object(f,'_line',side_effect=['ready','favorite_search_open_dispatched']):
+             patch.object(f,'_line',side_effect=['ready','favorite_search_open_double_click_dispatched']):
             f.dispatch_open(self.active.shell,data,self.row,guard)
         self.assertEqual(launch.call_args.args[0][2:4],['favorite_search_open','Alpha'])
         self.assertTrue(launch.call_args.args[0][-1].endswith(';'+'a'*64))
@@ -268,14 +268,24 @@ class FavoriteSearchTests(unittest.TestCase):
                  patch.object(f,'_line',return_value=reason),self.assertRaisesRegex(f.SearchBlocked,reason):
                 f.dispatch_open(self.active.shell,data,self.row,Mock())
             child.stdin.write.assert_not_called();launch.assert_called_once()
-        for reason in ('favorite_search_open_first_down_unconfirmed','favorite_search_open_first_up_unconfirmed',
-                       'favorite_search_open_after_first_changed','favorite_search_open_double_down_unconfirmed',
-                       'favorite_search_open_double_up_unconfirmed'):
+        for reason in ('favorite_search_open_cursor_clip_unverified',
+                       'favorite_search_open_cursor_move_unconfirmed',
+                       'favorite_search_open_cursor_position_unverified',
+                       'favorite_search_open_first_click_unconfirmed',
+                       'favorite_search_open_after_first_changed',
+                       'favorite_search_open_double_window_unverified',
+                       'favorite_search_open_double_window_elapsed',
+                       'favorite_search_open_double_click_unconfirmed'):
             child.reset_mock()
             with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
                  patch.object(f,'_line',side_effect=['ready',reason]),self.assertRaisesRegex(f.SearchBlocked,reason):
                 f.dispatch_open(self.active.shell,data,self.row,Mock())
             child.stdin.write.assert_called_once_with(b'1');launch.assert_called_once()
+        child.reset_mock()
+        with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+             patch.object(f,'_line',side_effect=['ready','favorite_search_open_first_click_dispatched']):
+            f.dispatch_open(self.active.shell,data,self.row,Mock())
+        child.stdin.write.assert_called_once_with(b'1');launch.assert_called_once()
 
     def test_native_visible_and_open_proof_distinct_from_full_list(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
@@ -291,21 +301,37 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('at_selected_point',opener)
         self.assertIn('ElementFromPoint(point',opener)
         ack=opener.index("std::getchar()!='1'")
-        first=opener.index('emit(WM_LBUTTONDOWN,MK_LBUTTON)')
-        double=opener.index('emit(WM_LBUTTONDBLCLK,MK_LBUTTON)')
-        self.assertLess(ack,first)
-        self.assertLess(first,double)
-        self.assertEqual(opener.count('emit(WM_LBUTTONDOWN,MK_LBUTTON)'),1)
-        self.assertEqual(opener.count('emit(WM_LBUTTONDBLCLK,MK_LBUTTON)'),1)
-        self.assertIn('if(c.guard()) {',opener)
-        self.assertIn('if(!prove()) return blocked("favorite_search_open_after_first_changed")',opener)
-        self.assertIn('SendMessageTimeoutW(target,message,keys,where',opener)
+        move=opener.index('SetCursorPos(point.x,point.y)')
+        hover=opener.index('if(!prove()) return blocked(reason)',move)
+        self.assertLess(ack,move)
+        self.assertLess(move,hover)
+        self.assertLess(hover,opener.index('const UINT sent=SendInput(ARRAYSIZE(click),click,sizeof(INPUT))'))
+        self.assertEqual(opener.count('SetCursorPos('),1)
+        self.assertIn('GetCursorPos(&cursor)',opener)
+        self.assertIn('GetClipCursor(&clip)',opener)
+        self.assertIn('GetDoubleClickTime()',opener)
+        self.assertIn('GetTickCount64()',opener)
+        self.assertIn('same_pointer,main_left,still_exact_row,dispatch_pair',opener)
+        self.assertIn('c.find(c.root.get(),UIA_ControlTypePropertyId,property)',opener)
         self.assertIn('ScreenToClient(target,&local)',opener)
         self.assertIn('room_owns_hwnd(c,target)',opener)
         self.assertIn('window_process_start(c.pid,now)',opener)
         self.assertIn('GetGUIThreadInfo(thread,&gui)',opener)
-        for forbidden in ('SetCursorPos(', 'SendInput(', 'search_key(', 'VK_RETURN'):
+        self.assertIn('if(sent==1) SendInput(1,&click[1],sizeof(INPUT))',opener)
+        for forbidden in ('SendMessageTimeoutW(', 'WM_LBUTTONDBLCLK','search_key(', 'VK_RETURN','ClipCursor(nullptr'):
             self.assertNotIn(forbidden,opener)
+
+    def test_native_mouse_gesture_timing_and_stop_fixtures(self):
+        import shutil,subprocess,tempfile
+        compiler=shutil.which('c++')
+        if compiler is None:
+            self.skipTest('C++ compiler unavailable')
+        source=Path(__file__).resolve().parents[1]/'native/favorite_mouse_gesture_test.cpp'
+        with tempfile.TemporaryDirectory() as path:
+            exe=Path(path)/'favorite-mouse-gesture-test'
+            subprocess.run([compiler,'-std=c++17','-Wall','-Wextra','-Werror',str(source),'-o',str(exe)],
+                           check=True,timeout=20)
+            subprocess.run([str(exe)],check=True,timeout=3)
 
     def test_fresh_search_slot_rebinds_provider_before_focus_and_observes_value(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()

@@ -2034,8 +2034,12 @@ class HybridRoom:
                     if prior is not None and prior!=focus:
                         _reject("hybrid_window_unverified")
                     self._guard_room(focus,authorize)
+                    if favorite:
+                        print("KAKAO_APP_FAVORITE_NATIVE row_open_room_foreground_verified",flush=True)
                     return focus
                 time.sleep(.15)
+            if favorite:
+                print("KAKAO_APP_FAVORITE_NATIVE row_open_room_foreground_unverified",flush=True)
             _reject("direct_uia_open_unconfirmed" if direct_only else "hybrid_window_unverified")
 
     def _invoke_reviewed_result(self,shell,data,row,authorize):

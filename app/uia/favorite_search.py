@@ -59,6 +59,13 @@ _NATIVE_REASONS=frozenset({
     "favorite_search_open_point_client_geometry",
     "favorite_search_open_point_msaa_conflict",
     "favorite_search_open_ack_missing",
+    "favorite_search_open_cursor_clip_unverified",
+    "favorite_search_open_cursor_move_unconfirmed",
+    "favorite_search_open_cursor_position_unverified",
+    "favorite_search_open_first_click_unconfirmed",
+    "favorite_search_open_double_window_unverified",
+    "favorite_search_open_double_window_elapsed",
+    "favorite_search_open_double_click_unconfirmed",
     "favorite_search_open_first_down_unconfirmed",
     "favorite_search_open_first_up_unconfirmed",
     "favorite_search_open_after_first_changed",
@@ -402,9 +409,11 @@ def dispatch_open(shell,data,row,guard):
         print("KAKAO_APP_FAVORITE_NATIVE row_open_acknowledged ack 1",flush=True)
         child.stdin.close()
         result=_line(child.stdout,deadline,time.monotonic_ns)
-        if result!='favorite_search_open_dispatched':
+        gesture={"favorite_search_open_first_click_dispatched":"first_click",
+                 "favorite_search_open_double_click_dispatched":"double_click"}.get(result)
+        if gesture is None:
             raise SearchBlocked(_native_reason(result,'favorite_search_open_dispatch_unconfirmed'))
-        print("KAKAO_APP_FAVORITE_NATIVE row_open_dispatched",flush=True)
+        print("KAKAO_APP_FAVORITE_NATIVE row_open_dispatched native_mouse",gesture,flush=True)
         # The caller must independently verify the actual new foreground
         # room's exact title, process/start/XID and stored kind before
         # exposing any messages; a click receipt is not a room receipt.
