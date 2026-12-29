@@ -62,6 +62,7 @@ private:
     void chooseFavoriteAction(bool accepted);
     bool acceptReactivated(const QJsonObject &receipt,const QString &id,const QString &name,const QString &kind,bool requireReadOnly);
     void toggleFavorite();
+    void bindFavoriteSearch();
     void rebindFavorite();
     QJsonObject rebindCandidate() const;
     void readRoom();
@@ -76,14 +77,14 @@ private:
     ApiClient *api_;
     bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false,roomsFresh_=false,recentRevalidate_=false;
     bool wineInstall_=false,kakaoInstall_=false,startAvailable_=false,staged_=false,draftUncertain_=false,dispatchKnown_=false;
-    QString roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
+    QString roomSearchVerification_, roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
     int initialFavoritesState_=0; // 0 unknown, 1 metadata received, 2 unavailable
-    bool favoriteFlow_=false,roomReadOnly_=false,roomCleanupPending_=false,roomReactivated_=false;
+    bool favoriteFlow_=false,roomReadOnly_=false,roomCleanupPending_=false,roomReactivated_=false,roomReadVerified_=false;
     bool prepareFlow_=false, wineRequested_=false, kakaoRequested_=false, startRequested_=false;
     QLineEdit *server_, *deviceCode_;
     QLabel *status_, *roomTitle_, *installation_, *draftStatus_, *deviceStatus_, *loginGuidance_, *recentListStatus_;
     QPushButton *connect_, *disconnect_, *prepare_, *kakaoLogout_, *cancelPrepare_, *openLoginWeb_, *refreshInstall_, *refreshRooms_,
-                *favorite_, *rebind_, *refreshMessages_, *input_, *send_, *pending_, *resolve_, *registerDevice_, *enroll_, *forgetDevice_;
+                *favorite_, *rebind_, *refreshMessages_, *bindSearch_, *input_, *send_, *pending_, *resolve_, *registerDevice_, *enroll_, *forgetDevice_;
     QListWidget *recent_, *favorites_;
     QPlainTextEdit *compose_;
     QScrollArea *scroll_;
@@ -94,7 +95,7 @@ private:
     QPushButton *favoriteChoiceYes_=nullptr,*favoriteChoiceNo_=nullptr,*favoriteChoiceDismiss_=nullptr;
     QTimer *favoriteChoiceTimer_=nullptr;
     QDeadlineTimer favoriteChoiceDeadline_;
-    quint64 favoriteAuthGeneration_=0;
+    quint64 favoriteAuthGeneration_=0,roomReadAuthGeneration_=0;
     std::function<void(bool)> favoriteChoice_;
     QBoxLayout *authCards_=nullptr;
     QScrollArea *authScroll_=nullptr;

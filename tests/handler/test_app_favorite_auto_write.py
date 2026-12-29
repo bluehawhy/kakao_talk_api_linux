@@ -1,0 +1,331 @@
+"""Actual AppRooms auto-open and explicit search-link boundaries."""
+from dataclasses import replace
+from unittest import TestCase
+from unittest.mock import Mock,patch
+
+from app.handler.app_rooms import project
+from app.handler.named_chat import NamedChatError
+from app.desktop.desktop_control import DesktopError
+from app.uia.favorite_search import SearchReceipt, SearchBlocked
+from tests.handler import test_app_favorite_existing as existing
+from tests.handler.test_app_rooms import frame
+
+
+class FavoriteAutoWriteTests(TestCase):
+    setUp=existing.ExistingFavoriteTests.setUp
+    target=staticmethod(existing.ExistingFavoriteTests.target)
+    by_xid=existing.ExistingFavoriteTests.by_xid
+    measure=existing.ExistingFavoriteTests.measure
+    control=existing.ExistingFavoriteTests.control
+    action=existing.ExistingFavoriteTests.action
+    pin=existing.ExistingFavoriteTests.pin
+
+    def fixture(self,*,visibility="visible_only",existing_room=False,known="unknown"):
+        self.records["Alpha"]["kind"]=known
+        self.original=self.rooms["Alpha"]
+        if not existing_room:
+            self.rooms.pop("Alpha")
+            self.stack.remove(self.original.focus.window)
+        self.active=Mock(shell="synthetic-main")
+        self.active.view.return_value="chats"
+        self.active.ensure_tab.return_value=1
+        self.service._main=Mock(return_value=self.active)
+        def refresh(auth):
+            self.foreground=self.main.focus.window
+            self.stack.remove(self.foreground);self.stack.append(self.foreground)
+            return self.active
+        self.service._refresh_main.side_effect=refresh
+        self.service._favorite_main_source=Mock(side_effect=lambda main,auth:self.measure("main",None,None))
+        shape=(70,100,300,55,50007)
+        self.row=[1,*shape]
+        self.receipt=SearchReceipt(self.active.shell,(1,2),object(),(0,0,400,640),"Alpha",
+                                   "Alpha, literal preview, now","Alpha",(80,30,100,22,50004),
+                                   entries=((shape,"exact"),((70,155,300,55,50007),"different")),
+                                   candidate=shape,visibility=visibility)
+        self.begin.return_value=self.receipt
+        self.verify=self.enterContext(patch("app.uia.favorite_search.verify_search",
+                                           return_value=({},self.row)))
+        data=frame()
+        snap=("main","native","geometry",project(data))
+        self.service._snapshot=Mock(return_value=(data,snap))
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        self.dispatched=0
+        def select(shell,data,row,name,*,authorize,selection_guard):
+            selection_guard()
+            self.dispatched+=1
+            self.rooms[name]=self.original
+            self.foreground=self.original.focus.window
+            if self.foreground in self.stack:self.stack.remove(self.foreground)
+            self.stack.append(self.foreground)
+            return self.original.focus
+        self.current.hybrid.select_open.side_effect=select
+
+    def auto(self,owner="owner"):
+        return self.action("Alpha","favorite_open_auto",owner=owner)
+
+    def begin_link(self,owner="owner"):
+        return self.action("Alpha","favorite_bind_search",owner=owner)
+
+    def confirm_link(self,nonce,owner="owner"):
+        return self.action("Alpha","favorite_confirm_write",nonce,owner=owner)
+
+    def no_message(self):
+        self.current.draft.assert_not_called()
+        self.current.send.assert_not_called()
+
+    def assert_readonly(self,result,owner="owner"):
+        self.assertEqual(result["room_access"],"read_only")
+        self.assertNotIn("write_evidence",result)
+        self.assertEqual(self.service.guard_room(owner,result["room_id"],self.auth,allow_read_only=True),self.rooms["Alpha"].focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
+            self.service.guard_room(owner,result["room_id"],self.auth)
+
+    def test_visible_single_auto_open_one_request_read_only_hidden_duplicates_not_excluded(self):
+        self.fixture()
+        result=self.auto()
+        self.assertEqual((result["state"],result["verification"],result["room_kind"]),("opened","visible_only","unknown"))
+        self.assertNotIn("confirmation_id",result)
+        self.assertEqual(result["recent"]["list_state"],"read")
+        self.assert_readonly(result)
+        self.assertEqual(self.dispatched,1)
+        self.assertIsNone(self.session.favorite_search)
+        self.assertFalse(self.service.favorite_search_active())
+        self.assertFalse(self.service._shared_favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.begin.assert_called_once();self.clear.assert_called_once()
+        self.no_message()
+
+    def test_complete_auto_open_typed_header_does_not_silently_bind_or_update_unknown(self):
+        self.fixture(visibility="complete")
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        result=self.auto()
+        self.assertEqual((result["state"],result["verification"],result["room_kind"]),("opened","complete","group"))
+        self.assertEqual(self.records["Alpha"]["kind"],"unknown")
+        self.assert_readonly(result)
+        self.assertEqual(self.dispatched,1)
+        direct=self.auto(owner="other")
+        self.assertEqual(direct["state"],"favorite_reactivated")
+        self.assert_readonly(direct,owner="other")
+        self.assertEqual(self.dispatched,1)  # direct reuse, not a second search
+        self.no_message()
+
+    def test_auto_for_known_kind_matching_positive_is_still_read_only(self):
+        self.fixture(known="group")
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.assert_readonly(self.auto())
+        self.assertEqual(self.records["Alpha"]["kind"],"group")
+        self.no_message()
+
+    def test_auto_known_kind_conflict_or_incomplete_header_no_room_token(self):
+        for kind,source,known in (("one_to_one","uia_type","group"),("unknown","conflict","unknown"),
+                                  ("unknown",None,"unknown")):
+            with self.subTest(kind=kind,source=source,known=known):
+                # Each previous attempt did not publish a pin. The mock
+                # native room is removed only in this isolated fixture.
+                if hasattr(self,"original"):
+                    self.rooms["Alpha"]=self.original
+                    if self.original.focus.window not in self.stack:self.stack.append(self.original.focus.window)
+                    self.foreground=100
+                self.fixture(known=known)
+                self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":kind,"room_kind_source":source}
+                result=self.auto()
+                self.assertEqual((result["state"],result["reason"]),("favorite_partial","app_favorite_rebind_unverified"))
+                self.assertNotIn("room_id",result)
+                self.assertIsNone(self.session.active)
+                self.assertNotIn(self.records["Alpha"]["id"],self.service._shared_favorite_windows)
+        self.no_message()
+
+    def test_auto_multiple_exact_unknown_or_missing_proof_never_dispatches(self):
+        self.fixture()
+        shape=self.receipt.candidate
+        for entries in (((shape,"exact"),((70,155,300,55,50007),"exact")),
+                        ((shape,"exact"),((70,155,300,55,50007),"unknown")),
+                        ((shape,"different"),)):
+            with self.subTest(entries=entries):
+                self.begin.return_value=replace(self.receipt,entries=entries)
+                result=self.auto()
+                self.assertEqual(result["state"],"favorite_blocked")
+                self.assertNotIn("room_id",result)
+                self.assertTrue(result["can_cancel"])
+                self.assertEqual(self.action("Alpha","favorite_cancel",result["confirmation_id"])["state"],"favorite_cancelled")
+        self.current.hybrid.select_open.assert_not_called()
+        self.no_message()
+
+    def test_auto_stale_raw_or_geometry_recheck_no_retry(self):
+        self.fixture()
+        self.verify.side_effect=SearchBlocked("favorite_search_results_changed")
+        result=self.auto()
+        self.assertEqual((result["state"],result["stage"]),("favorite_blocked","search_recheck"))
+        self.assertNotIn("room_id",result)
+        self.current.hybrid.select_open.assert_not_called()
+        self.begin.assert_called_once()
+        self.assertTrue(result["can_cancel"])
+        self.assertIsNone(self.session.favorite_search[3].candidate)
+        self.no_message()
+
+    def test_auto_prepointer_failure_offers_only_owned_cancel_never_second_open(self):
+        self.fixture()
+        self.current.hybrid.select_open.side_effect=SearchBlocked("favorite_search_open_cursor_position_unverified")
+        result=self.auto()
+        self.assertEqual((result["state"],result["stage"]),("favorite_blocked","open"))
+        self.assertTrue(result["can_cancel"])
+        self.assertNotIn("room_id",result)
+        nonce=result["confirmation_id"]
+        self.assertIsNone(self.session.favorite_search[3].candidate)
+        self.assertEqual(self.action("Alpha","favorite_confirm_visible",nonce)["state"],"favorite_blocked")
+        self.clear.assert_not_called()
+        self.assertEqual(self.action("Alpha","favorite_cancel",nonce)["state"],"favorite_cancelled")
+        self.clear.assert_called_once()
+        self.current.hybrid.select_open.assert_called_once()
+        self.no_message()
+
+    def test_auto_uncertain_native_dispatch_never_retries(self):
+        self.fixture()
+        self.current.hybrid.select_open.side_effect=SearchBlocked("favorite_search_open_first_click_unconfirmed")
+        result=self.auto()
+        self.assertEqual((result["state"],result["stage"]),("favorite_partial","open"))
+        self.assertNotIn("room_id",result)
+        self.begin.assert_called_once()
+        self.current.hybrid.select_open.assert_called_once()
+        self.clear.assert_not_called()
+        self.no_message()
+
+    def test_auto_cleanup_partial_readonly_has_verification_no_recent_or_write(self):
+        self.fixture()
+        self.service._empty_foreground.side_effect=[None,DesktopError("fixture composer")]
+        result=self.auto()
+        self.assertEqual((result["state"],result["stage"],result["verification"]),
+                         ("favorite_opened_read_only","clear_search","visible_only"))
+        self.assertNotIn("recent",result)
+        self.assert_readonly(result)
+        self.assertEqual(self.dispatched,1)
+        self.no_message()
+
+    def test_auto_existing_unlinked_requires_existing_confirmation_not_title_only(self):
+        self.fixture(existing_room=True)
+        result=self.auto()
+        self.assertEqual(result["state"],"favorite_existing_candidate")
+        self.assertNotIn("room_id",result)
+        self.begin.assert_not_called()
+        self.native.assert_not_called()
+        self.no_message()
+
+    def test_explicit_fresh_search_link_same_incarnation_then_shared_fresh_write(self):
+        self.fixture()
+        first=self.auto()
+        self.assert_readonly(first)
+        initial=self.dispatched
+        candidate=self.begin_link()
+        self.assertEqual((candidate["state"],candidate["verification"]),("favorite_write_candidate","visible_only"))
+        self.assertEqual(candidate["label"],self.receipt.label)
+        self.assertEqual(self.dispatched,initial)
+        nonce=candidate["confirmation_id"]
+        refused=self.action("Alpha","favorite_confirm_visible",nonce)
+        self.assertEqual(refused["state"],"favorite_blocked")
+        self.assertEqual(self.dispatched,initial)
+        written=self.confirm_link(nonce)
+        self.assertEqual((written["state"],written["verification"],written["write_evidence"],written["bound_kind"],written["room_kind"]),
+                         ("opened","visible_only","exact_search_row","unknown","unknown"))
+        self.assertNotIn("room_access",written)
+        self.assertEqual(self.dispatched,initial+1)
+        self.assertEqual(self.service.guard_room("owner",written["room_id"],self.auth),self.original.focus)
+        self.assertTrue(self.service._shared_favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.assertFalse(self.service._shared_favorite_windows[self.records["Alpha"]["id"]].recent_row)
+        self.assertIsNone(self.session.favorite_search)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.confirm_link(nonce)
+        reopened=self.auto(owner="other")
+        self.assertEqual((reopened["state"],reopened["write_evidence"]),("favorite_reactivated","exact_search_row"))
+        self.assertNotIn("room_access",reopened)
+        self.assertNotEqual(reopened["room_id"],written["room_id"])
+        self.assertEqual(self.service.guard_room("other",reopened["room_id"],self.auth),self.original.focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.service.guard_room("owner",written["room_id"],self.auth)
+        self.assertEqual(self.dispatched,initial+1)
+        self.no_message()
+
+    def test_write_link_requires_current_readonly_room_no_title_only_binding(self):
+        self.fixture(existing_room=True)
+        result=self.begin_link()
+        self.assertEqual(result["state"],"favorite_blocked")
+        self.begin.assert_not_called()
+        self.native.assert_not_called()
+        self.no_message()
+
+    def test_write_link_bare_title_member_count_and_known_duplicate_block(self):
+        self.fixture()
+        self.assert_readonly(self.auto())
+        for label,entries in (("Alpha",self.receipt.entries),("Alpha, 2명",self.receipt.entries),
+                              ("Alpha, preview",((self.receipt.candidate,"exact"),((70,155,300,55,50007),"exact")))):
+            with self.subTest(label=label):
+                self.begin.return_value=replace(self.receipt,label=label,entries=entries)
+                result=self.begin_link()
+                self.assertEqual(result["state"],"favorite_blocked")
+                self.assertTrue(result["can_cancel"])
+                self.action("Alpha","favorite_cancel",result["confirmation_id"])
+                self.assert_readonly(self.auto())  # exact existing direct, no search
+        self.assertEqual(self.dispatched,1)
+        self.assertFalse(self.service._shared_favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.no_message()
+
+    def test_write_link_requires_known_current_kind_if_saved_kind_known(self):
+        self.fixture(known="group")
+        self.assert_readonly(self.auto())
+        candidate=self.begin_link()
+        result=self.confirm_link(candidate["confirmation_id"])
+        self.assertEqual((result["state"],result["reason"]),("favorite_partial","app_favorite_rebind_unverified"))
+        self.assertNotIn("room_id",result)
+        self.assertFalse(self.service._shared_favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.no_message()
+
+    def test_write_link_expiry_wrong_nonce_wrong_session_and_changed_native_incarnation(self):
+        self.fixture()
+        self.assert_readonly(self.auto())
+        candidate=self.begin_link()
+        nonce=candidate["confirmation_id"]
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.confirm_link("incorrect")
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.confirm_link(nonce,owner="other")
+        # Same title, different native HWND: old pin must not authorize
+        # selecting or granting a writable association now.
+        self.rooms["Alpha"]=replace(self.original,native=replace(self.original.native,hwnd=55555))
+        result=self.confirm_link(nonce)
+        self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
+        self.assertNotIn("room_id",result)
+        self.assertEqual(self.dispatched,1)
+        self.no_message()
+
+    def test_write_link_expired_receipt_does_not_dispatch(self):
+        self.fixture()
+        self.assert_readonly(self.auto())
+        candidate=self.begin_link()
+        expiry=self.session.favorite_search[-1]
+        self.service.clock=lambda:expiry+1
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.confirm_link(candidate["confirmation_id"])
+        self.assertEqual(self.dispatched,1)
+        self.no_message()
+
+    def test_write_link_newly_observed_type_conflict_vetoes_previous_exact_header(self):
+        self.fixture()
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.assert_readonly(self.auto())
+        self.assertEqual(self.records["Alpha"]["kind"],"unknown")
+        candidate=self.begin_link()
+        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
+        result=self.confirm_link(candidate["confirmation_id"])
+        self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
+        self.assertNotIn("room_id",result)
+        self.assertEqual(self.records["Alpha"]["kind"],"unknown")
+        self.no_message()
+
+    def test_write_link_cleanup_failure_degrades_readonly_no_write_pin(self):
+        self.fixture()
+        self.assert_readonly(self.auto())
+        candidate=self.begin_link()
+        self.service._empty_foreground.side_effect=DesktopError("fixture composer")
+        result=self.confirm_link(candidate["confirmation_id"])
+        self.assertEqual((result["state"],result["verification"]),("favorite_opened_read_only","visible_only"))
+        self.assert_readonly(result)
+        self.assertFalse(self.service._shared_favorite_windows[self.records["Alpha"]["id"]].search_row)
+        self.no_message()

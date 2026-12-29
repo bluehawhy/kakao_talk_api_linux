@@ -262,12 +262,22 @@ class FavoriteWindow:
     # recent-row receipt and this exact native window opened after dispatch.
     # This is native identity evidence, not a transferable room token.
     recent_row: bool = False
+    # Independently selected, explicitly linked exact composite search
+    # row leading back to the already verified same native incarnation.
+    search_row: bool = False
 
 
 @dataclass(frozen=True)
 class ExistingFavorite:
     target: Target
     source: Target
+
+
+@dataclass(frozen=True)
+class FavoriteWriteCandidate:
+    search: object
+    pin: FavoriteWindow
+    target: Target
 
 
 @dataclass
@@ -669,7 +679,8 @@ class AppRooms:
         return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
 
     def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
-        if action in {"favorite_open","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
+        if action in {"favorite_open","favorite_open_auto","favorite_bind_search","favorite_confirm_write",
+                      "favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
             try:
                 result=self._favorite_action(owner,action,ticket,authorize,principal=principal,
                                              favorite_id=favorite_id,refresh_guard=refresh_guard)
@@ -885,10 +896,20 @@ class AppRooms:
         return source
 
     @staticmethod
-    def _favorite_pin_kind(record,kind,read_only,recent_row):
+    def _favorite_pin_kind(record,kind,read_only,linked_row):
         if kind=="unknown":
-            return (record["kind"]=="unknown" if recent_row else read_only)
+            return (record["kind"]=="unknown" if linked_row else read_only)
         return kind in {"one_to_one","group","self"} and record["kind"] in {"unknown",kind}
+
+    @staticmethod
+    def _favorite_write_evidence(pin):
+        if not isinstance(pin,FavoriteWindow):
+            return None
+        if pin.recent_row:
+            return "exact_recent_row"
+        if pin.search_row:
+            return "exact_search_row"
+        return None
 
     @staticmethod
     def _matching_favorite_pin(pin,record,target):
@@ -900,15 +921,15 @@ class AppRooms:
                 isinstance(target,Target) and pin.target.scope==target.scope=="room" and pin.target.native.foreground and
                 pin.record==record and pin.target.focus.title==target.focus.title==record["name"] and
                 pin.target.identity()==target.identity() and
-                AppRooms._favorite_pin_kind(record,pin.kind,pin.read_only,pin.recent_row))
+                AppRooms._favorite_pin_kind(record,pin.kind,pin.read_only,pin.recent_row or pin.search_row))
 
-    def _remember_favorite_window(self,session,record,target,kind,read_only,*,recent_row=False):
+    def _remember_favorite_window(self,session,record,target,kind,read_only,*,recent_row=False,search_row=False):
         # A pin is ephemeral native evidence, never a durable title-only
         # rebind. A positively verified prior open/explicit user selection
         # may survive a browser reconnect but not a new native incarnation.
         if (isinstance(target,Target) and target.scope=="room" and target.native.foreground and
                 target.focus.title==record["name"] and
-                self._favorite_pin_kind(record,kind,read_only,recent_row)):
+                self._favorite_pin_kind(record,kind,read_only,recent_row or search_row)):
             fid=record["id"]
             previous=self._shared_favorite_windows.get(fid)
             if previous is not None:
@@ -928,10 +949,11 @@ class AppRooms:
                     # incarnation does not discard the previous explicit
                     # recent-row proof. It does not transfer any room token.
                     recent_row=recent_row or previous.recent_row
+                    search_row=search_row or previous.search_row
             session.favorite_windows.pop(fid,None)
             while len(session.favorite_windows)>=20:
                 session.favorite_windows.pop(next(iter(session.favorite_windows)))
-            session.favorite_windows[fid]=FavoriteWindow(record.copy(),target,kind,read_only,recent_row)
+            session.favorite_windows[fid]=FavoriteWindow(record.copy(),target,kind,read_only,recent_row,search_row)
             self._shared_favorite_windows.pop(fid,None)
             # Bounded to allow old imported registries but never an
             # unbounded store. All entries are memory-only; they share
@@ -940,7 +962,7 @@ class AppRooms:
             # association evidence can support a new writable token.
             while len(self._shared_favorite_windows)>=64:
                 self._shared_favorite_windows.pop(next(iter(self._shared_favorite_windows)))
-            self._shared_favorite_windows[fid]=FavoriteWindow(record.copy(),target,kind,True,recent_row)
+            self._shared_favorite_windows[fid]=FavoriteWindow(record.copy(),target,kind,True,recent_row,search_row)
             return True
         return False
 
@@ -1092,14 +1114,15 @@ class AppRooms:
             # for a fresh write token when metadata is missing or across
             # sessions. A display-only search/visible/existing association
             # never upgrades merely because another header read succeeds.
-            strong_recent=(pin is not None and pin.recent_row and
-                           (record["kind"]=="unknown" or pin.kind==record["kind"]))
-            read_only=not strong_recent and (shared or pin is None or pin.read_only or missing or record["kind"]=="unknown")
+            evidence=self._favorite_write_evidence(pin)
+            strong=bool(evidence and (record["kind"]=="unknown" or pin.kind==record["kind"]))
+            read_only=not strong and (shared or pin is None or pin.read_only or missing or record["kind"]=="unknown")
             # Preserve the previous independently observed type witness to
             # veto contradictions; never infer a current kind from title.
             pin_kind=pin.kind if pin is not None and verified=="unknown" else verified
             if not self._remember_favorite_window(session,record,active,pin_kind,read_only,
-                                                  recent_row=strong_recent):
+                                                  recent_row=strong and pin.recent_row,
+                                                  search_row=strong and pin.search_row):
                 reject("app_favorite_rebind_unverified")
             room_id=secrets.token_urlsafe(24)
             session.active=(room_id,active.focus,"read_only") if read_only else (room_id,active.focus)
@@ -1110,11 +1133,11 @@ class AppRooms:
             # No background list refresh. A previously displayed composite
             # row can request its own fresh exact revalidation on click.
             retained=self._retain_recent_revalidation(session,retained_recent)
-            if strong_recent:
-                print("KAKAO_APP_FAVORITE write_evidence exact_recent_row",flush=True)
+            if strong:
+                print("KAKAO_APP_FAVORITE write_evidence",evidence,flush=True)
             return {"state":"favorite_reactivated","favorite_id":fid,"name":active.focus.title,
                     "room_id":room_id,"room_kind":verified,**({"room_access":"read_only"} if read_only else {}),
-                    **({"write_evidence":"exact_recent_row","bound_kind":pin_kind} if strong_recent else {}),
+                    **({"write_evidence":evidence,"bound_kind":pin_kind} if strong else {}),
                     **({"recent_revalidate":True} if retained else {})}
         except (NamedChatError,DesktopError,OSError,ValueError,KeyError) as exc:
             # An attempted native action already invalidated all tokens.
@@ -1190,9 +1213,27 @@ class AppRooms:
         # returned. Only this session may read the already opened room.
         room_id=secrets.token_urlsafe(24)
         session.active=(room_id,target.focus,"read_only")
+        if isinstance(target,Target):
+            session.active_window_receipt=(room_id,target)
         print("KAKAO_APP_FAVORITE partial_read_only",stage,reason,flush=True)
         return {"state":"favorite_opened_read_only","stage":stage,"reason":reason,"favorite_id":fid,
                 "room_id":room_id,"name":target.focus.title,"room_kind":verified_kind,"room_access":"read_only"}
+
+    @staticmethod
+    def _automatic_search_receipt(receipt,record,*,write=False):
+        from app.uia.favorite_search import SearchReceipt, _known_visible_entries
+        # Only a real freshly verified exact native search result can be
+        # used in the single-click path. Never accept a count, title or
+        # opaque candidate field from a client.
+        if (not isinstance(receipt,SearchReceipt) or receipt.name!=record["name"] or
+                receipt.visibility not in {"complete","visible_only"} or
+                not isinstance(receipt.label,str) or not receipt.label or
+                receipt.candidate is None or not _known_visible_entries(receipt.entries) or
+                [key for key,state in receipt.entries if state=="exact"]!=[receipt.candidate]):
+            return False
+        # An optional writing association compares the full actual row,
+        # not a bare title or participant badge.
+        return not write or composite_row_receipt(Entry(receipt.candidate,receipt.name,receipt.label))
 
     def _favorite_action(self,owner,action,ticket,authorize,*,principal,favorite_id,refresh_guard):
         from app.uia.favorite_search import begin_search,verify_search,clear_search,SearchBlocked
@@ -1201,8 +1242,18 @@ class AppRooms:
             authorize()
             session=self._session(owner)
             self._favorite_guard(session,authorize,refresh_guard)
-            records={r["id"]:r for r in self.registry.list_favorites(principal)}
-            if action=="favorite_open":
+            records={r["id"]:r.copy() for r in self.registry.list_favorites(principal)}
+            automatic=action=="favorite_open_auto"
+            start_write=action=="favorite_bind_search"
+            write_candidate=None
+            write_bind=False
+            stage_started=time.monotonic()
+            def timing(stage):
+                nonlocal stage_started
+                now=time.monotonic()
+                print("KAKAO_APP_FAVORITE_LATENCY",stage,int((now-stage_started)*1000),flush=True)
+                stage_started=now
+            if action in {"favorite_open","favorite_open_auto","favorite_bind_search"}:
                 for other in self.sessions.values():
                     if other.favorite_search is not None and self.clock()>other.favorite_search[-1]:
                         other.favorite_search=None
@@ -1225,7 +1276,21 @@ class AppRooms:
                 # confirmation without performing any native action yet.
                 try:
                     target=self._favorite_existing_target(record,authorize)
-                    if target is not None:
+                    if start_write:
+                        # Explicit one-time link action is allowed only
+                        # from a current, positively verified read-only
+                        # favorite window. Search afresh even though the
+                        # window exists; a historic pin is not a row proof.
+                        pin=session.favorite_windows.get(ticket)
+                        if (target is None or not self._matching_favorite_pin(pin,record,target) or
+                                not pin.read_only or self._favorite_write_evidence(pin) is not None or
+                                not session.active or len(session.active)!=3 or session.active[2]!="read_only" or
+                                session.active[1]!=target.focus or not target.native.foreground or
+                                self._favorite_source(target,authorize)!=target or
+                                self.current.focus(authorize)!=target.focus):
+                            reject("app_favorite_rebind_unverified")
+                        write_candidate=(pin,target)
+                    elif target is not None:
                         source=self._favorite_source(target,authorize)
                         pinned_shared=self._shared_favorite_windows.get(ticket)
                         if pinned_shared is not None and (
@@ -1234,22 +1299,30 @@ class AppRooms:
                             pinned_shared=None
                         pin=session.favorite_windows.get(ticket)
                         if (self._matching_favorite_pin(pin,record,target) and
-                                not (pinned_shared is not None and pinned_shared.recent_row and not pin.recent_row)):
-                            return self._reuse_favorite(session,record,target,source,authorize,refresh_guard,principal,pin=pin)
+                                not (pinned_shared is not None and self._favorite_write_evidence(pinned_shared) and
+                                     not self._favorite_write_evidence(pin))):
+                            reused=self._reuse_favorite(session,record,target,source,authorize,refresh_guard,principal,pin=pin)
+                            timing("existing_reuse")
+                            return reused
                         session.favorite_windows.pop(ticket,None)
                         if pinned_shared is not None:
-                            return self._reuse_favorite(session,record,target,source,authorize,refresh_guard,principal,
+                            reused=self._reuse_favorite(session,record,target,source,authorize,refresh_guard,principal,
                                                         pin=pinned_shared,shared=True)
+                            timing("existing_reuse")
+                            return reused
                         nonce=secrets.token_urlsafe(24)
                         session.favorite_search=(nonce,ticket,record.copy(),ExistingFavorite(target,source),self.clock()+120)
                         print("KAKAO_APP_FAVORITE existing_window_candidate verified",flush=True)
                         return {"state":"favorite_existing_candidate","favorite_id":ticket,"confirmation_id":nonce,
                                 "name":record["name"],"verification":"existing_window"}
-                    self._forget_favorite_window(ticket)
+                    else:
+                        self._forget_favorite_window(ticket)
                 except (NamedChatError,DesktopError,OSError,ValueError) as exc:
-                    self._forget_favorite_window(ticket)
+                    if not start_write:
+                        self._forget_favorite_window(ticket)
                     authorize()
-                    reason="app_favorite_search_ambiguous" if getattr(exc,"code",None)=="app_favorite_search_ambiguous" else "app_favorite_room_changed"
+                    code=getattr(exc,"code",None)
+                    reason=code if code in {"app_favorite_search_ambiguous","app_favorite_rebind_unverified"} else "app_favorite_room_changed"
                     return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":ticket}
                 departed=self._favorite_departed_room(session,records,authorize)
                 if departed is None or not departed[1]:
@@ -1263,6 +1336,7 @@ class AppRooms:
                 except (NamedChatError,DesktopError,OSError,ValueError):
                     authorize()
                     return {"state":"favorite_blocked","stage":"search","reason":"app_main_activation_unverified","favorite_id":ticket}
+                timing("main_activation")
                 try:
                     receipt=begin_search(active,self.current.hybrid,record["name"],
                                          **({"departed_room":departed[0]} if departed is not None else {}))
@@ -1274,42 +1348,74 @@ class AppRooms:
                     session.favorite_search=(nonce,ticket,record.copy(),exc.receipt,self.clock()+120)
                     return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified",
                             "favorite_id":ticket,"confirmation_id":nonce,"can_cancel":True}
-                nonce=secrets.token_urlsafe(24)
-                session.favorite_search=(nonce,ticket,record.copy(),receipt,self.clock()+120)
+                timing("search_candidate")
                 visibility=getattr(receipt,"visibility","complete")
-                state="favorite_visible_candidate" if visibility=="visible_only" else "favorite_candidate"
-                return {"state":state,"favorite_id":ticket,"confirmation_id":nonce,
-                        "name":record["name"],"label":receipt.label,"verification":visibility}
-            previous=session.favorite_search
-            if previous is None or not secrets.compare_digest(ticket,previous[0]) or favorite_id!=previous[1]:
-                reject("app_room_ticket_expired")
-            _,fid,record,receipt,expiry=previous
-            if self.clock()>expiry or records.get(fid)!=record:
-                session.favorite_search=None
-                reject("app_room_ticket_expired")
-            if isinstance(receipt,ExistingFavorite):
-                if action not in {"favorite_confirm_existing","favorite_cancel"}:
+                if automatic or start_write:
+                    if not self._automatic_search_receipt(receipt,record,write=start_write):
+                        # A known owned query may be cleared explicitly,
+                        # but an invalid/ambiguous candidate never opens.
+                        from dataclasses import replace
+                        from app.uia.favorite_search import SearchReceipt
+                        if isinstance(receipt,SearchReceipt):
+                            nonce=secrets.token_urlsafe(24)
+                            session.favorite_search=(nonce,ticket,record.copy(),replace(receipt,candidate=None),self.clock()+120)
+                            return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified",
+                                    "favorite_id":ticket,"confirmation_id":nonce,"can_cancel":True}
+                        return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified",
+                                "favorite_id":ticket}
+                    if start_write:
+                        nonce=secrets.token_urlsafe(24)
+                        candidate=FavoriteWriteCandidate(receipt,*write_candidate)
+                        session.favorite_search=(nonce,ticket,record.copy(),candidate,self.clock()+120)
+                        print("KAKAO_APP_FAVORITE write_candidate verified",flush=True)
+                        return {"state":"favorite_write_candidate","favorite_id":ticket,"confirmation_id":nonce,
+                                "name":record["name"],"label":receipt.label,"verification":visibility}
+                    # Explicit favorite click is sufficient to open one
+                    # uniquely visible verified result for display only.
+                    # No nonce, no second client call, no write/rebind.
+                    fid=ticket
+                else:
+                    nonce=secrets.token_urlsafe(24)
+                    session.favorite_search=(nonce,ticket,record.copy(),receipt,self.clock()+120)
+                    state="favorite_visible_candidate" if visibility=="visible_only" else "favorite_candidate"
+                    return {"state":state,"favorite_id":ticket,"confirmation_id":nonce,
+                            "name":record["name"],"label":receipt.label,"verification":visibility}
+            else:
+                previous=session.favorite_search
+                if previous is None or not secrets.compare_digest(ticket,previous[0]) or favorite_id!=previous[1]:
+                    reject("app_room_ticket_expired")
+                _,fid,record,receipt,expiry=previous
+                if self.clock()>expiry or records.get(fid)!=record:
+                    session.favorite_search=None
+                    reject("app_room_ticket_expired")
+                if isinstance(receipt,ExistingFavorite):
+                    if action not in {"favorite_confirm_existing","favorite_cancel"}:
+                        return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
+                                "favorite_id":fid}
+                    session.favorite_search=None
+                    if action=="favorite_cancel":
+                        return {"state":"favorite_cancelled","favorite_id":fid}
+                    return self._reuse_favorite(session,record,receipt.target,receipt.source,authorize,refresh_guard,principal)
+                if isinstance(receipt,FavoriteWriteCandidate):
+                    if action not in {"favorite_confirm_write","favorite_cancel"}:
+                        return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
+                                "favorite_id":fid,"confirmation_id":ticket,"can_cancel":True}
+                    write_candidate=(receipt.pin,receipt.target)
+                    receipt=receipt.search
+                    write_bind=action=="favorite_confirm_write"
+                    if write_bind and not self._automatic_search_receipt(receipt,record,write=True):
+                        return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
+                                "favorite_id":fid,"confirmation_id":ticket,"can_cancel":True}
+                elif action in {"favorite_confirm_existing","favorite_confirm_write"}:
                     return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
                             "favorite_id":fid}
-                session.favorite_search=None
-                if action=="favorite_cancel":
-                    return {"state":"favorite_cancelled","favorite_id":fid}
-                # Unlike a query receipt there is no native search state to
-                # clear. This one-use receipt binds both exact roots before
-                # any native mutation and can never authorize writable access.
-                return self._reuse_favorite(session,record,receipt.target,receipt.source,authorize,refresh_guard,principal)
-            if action=="favorite_confirm_existing":
-                return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
-                        "favorite_id":fid}
-            # A cancel-only proof cannot authorize open; preserve its sole
-            # cleanup option until explicit cancellation/expiry.
-            visibility=getattr(receipt,"visibility","complete")
-            if (action!="favorite_cancel" and (receipt.candidate is None or
-                    visibility not in {"complete","visible_only"} or
-                    (action=="favorite_confirm_visible")!=(visibility=="visible_only"))):
-                return {"state":"favorite_blocked","stage":"search_recheck",
-                        "reason":"app_favorite_search_unverified","favorite_id":fid,
-                        "confirmation_id":ticket,"can_cancel":True}
+                visibility=getattr(receipt,"visibility","complete")
+                if (action!="favorite_cancel" and (receipt.candidate is None or
+                        visibility not in {"complete","visible_only"} or
+                        not write_bind and (action=="favorite_confirm_visible")!=(visibility=="visible_only"))):
+                    return {"state":"favorite_blocked","stage":"search_recheck",
+                            "reason":"app_favorite_search_unverified","favorite_id":fid,
+                            "confirmation_id":ticket,"can_cancel":True}
             # Consume before any possible native mutation; no second dispatch.
             session.favorite_search=None
             stage="search_recheck"
@@ -1323,18 +1429,31 @@ class AppRooms:
                 if action=="favorite_cancel":
                     clear_search(active,self.current.hybrid,receipt)
                     return {"state":"favorite_cancelled","favorite_id":fid}
+                def link_guard():
+                    if write_bind:
+                        old_pin,old_target=write_candidate
+                        observed=self._favorite_existing_target(record,authorize)
+                        if (session.favorite_windows.get(fid)!=old_pin or
+                                observed is None or observed.identity()!=old_target.identity() or
+                                not self._matching_favorite_pin(old_pin,record,observed)):
+                            reject("app_favorite_rebind_unverified")
+                link_guard()
                 data,row=verify_search(active,self.current.hybrid,receipt)
+                timing("search_recheck")
                 def check():
                     self._favorite_guard(session,authorize,refresh_guard)
                     if {r["id"]:r for r in self.registry.list_favorites(principal)}.get(fid)!=record:
                         reject("app_favorite_rebind_unverified")
+                    link_guard()
                     verify_search(active,self.current.hybrid,receipt)
                 stage="open"
                 data["_uia_exact_result"]=tuple(row[1:6])
                 focus=self.current.hybrid.select_open(active.shell,data,row,record["name"],
                     authorize=authorize,selection_guard=check)
                 opened=True
+                timing("native_select")
                 result=self.current._finish_open(focus,authorize)
+                timing("render_kind")
                 if result.get("state")!="opened":
                     reject("app_room_open_unconfirmed")
                 kind,source=result.get("room_kind"),result.get("room_kind_source")
@@ -1349,13 +1468,28 @@ class AppRooms:
                 # _finish_open has proved drawn bubbles. This permits
                 # reading that *selected* room only, not claiming its
                 # durable type or granting any draft/send/rebind proof.
-                read_only=kind=="unknown" and source=="metadata_missing"
-                if not read_only and (verified_kind=="unknown" or
-                        (record["kind"]!="unknown" and verified_kind!=record["kind"])):
+                missing=kind=="unknown" and source=="metadata_missing"
+                if (not missing and verified_kind=="unknown" or verified_kind!="unknown" and
+                        record["kind"] not in {"unknown",verified_kind}):
                     reject("app_favorite_rebind_unverified")
+                read_only=automatic or (missing and not write_bind)
                 target=_measure("room",focus.title,self.current.hybrid.desktop)
                 if target.focus!=focus or not target.native.foreground:
                     reject("app_favorite_room_changed")
+                if write_bind:
+                    old_pin,old_target=write_candidate
+                    if (target.identity()!=old_target.identity() or old_pin.record!=record or
+                            session.favorite_windows.get(fid)!=old_pin or
+                            old_pin.kind!="unknown" and verified_kind!="unknown" and old_pin.kind!=verified_kind or
+                            record["kind"]!="unknown" and verified_kind!=record["kind"]):
+                        # A newly opened different incarnation, contradiction,
+                        # or unavailable previously known type cannot grant
+                        # a new writable search association.
+                        reject("app_favorite_rebind_unverified")
+                if automatic or write_bind:
+                    if not _installed_main_mapping(target):
+                        reject("app_favorite_room_changed")
+                    self._favorite_topmost(target,target,authorize)
                 # From this point the exact room is already positively
                 # opened. Cleanup/navigation may be refused to protect an
                 # existing draft; the room can still be read, never changed.
@@ -1365,18 +1499,29 @@ class AppRooms:
                 main=self._refresh_main(authorize)
                 cleanup_main=self._favorite_main_source(main,authorize)
                 clear_search(main,self.current.hybrid,receipt)
+                timing("search_cleanup")
                 stage="refresh_tabs"
                 with tab_retry.operation_policy(retry=False):
                     if main.view()!="chats" or main.ensure_tab("friends")!=1 or main.ensure_tab("chats")!=1:
                         reject("app_room_list_changed")
+                timing("tab_refresh")
                 stage="recent"
                 _,snapshot=self._snapshot(main)
                 _,second=self._snapshot(main)
                 if snapshot!=second:
                     reject("app_room_list_changed")
+                timing("recent_projection")
                 stage="reactivate"
                 self._favorite_guard(session,authorize,refresh_guard)
                 self._favorite_reactivate(target,authorize)
+                if automatic or write_bind:
+                    active_target=_measure("room",focus.title,self.current.hybrid.desktop)
+                    if (active_target.identity()!=target.identity() or active_target.focus!=focus or
+                            not active_target.native.foreground or not _installed_main_mapping(active_target)):
+                        reject("app_favorite_room_changed")
+                    self._favorite_topmost(active_target,cleanup_main,authorize)
+                    target=active_target
+                timing("reactivate")
                 # Publication takes place only after the same exact room is
                 # foreground again, never from a partial cleanup or reload.
                 current_records={r["id"]:r for r in self.registry.list_favorites(principal)}
@@ -1399,20 +1544,36 @@ class AppRooms:
                 # The third element is a server-owned read-only
                 # capability marker, never a client-supplied access flag.
                 # Ordinary action tokens keep their existing two fields.
-                session.active=(room_id,focus,"read_only") if read_only else (room_id,focus)
                 actual_record=next((r for r in records if r["id"]==fid),None)
-                if actual_record is not None:
+                evidence={}
+                if automatic or write_bind:
+                    expected_record={**record,"kind":verified_kind} if write_bind and record["kind"]=="unknown" else record
+                    self._favorite_guard(session,authorize,refresh_guard)
+                    if (actual_record!=expected_record or
+                            _measure("room",focus.title,self.current.hybrid.desktop)!=target or
+                            not self._remember_favorite_window(session,actual_record,target,verified_kind,read_only,
+                                                               search_row=write_bind)):
+                        reject("app_favorite_rebind_unverified")
+                    session.active_window_receipt=(room_id,target)
+                    if write_bind:
+                        evidence={"write_evidence":"exact_search_row","bound_kind":verified_kind}
+                        print("KAKAO_APP_FAVORITE write_evidence exact_search_row",flush=True)
+                elif actual_record is not None:
                     self._remember_favorite_window(session,actual_record,target,verified_kind,read_only)
+                session.active=(room_id,focus,"read_only") if read_only else (room_id,focus)
                 if read_only:
-                    print("KAKAO_APP_FAVORITE read_only metadata_missing",flush=True)
+                    print("KAKAO_APP_FAVORITE read_only","automatic_search" if automatic else "metadata_missing",flush=True)
                 return {"state":"opened","room_id":room_id,"name":focus.title,
                         "room_kind":verified_kind,"favorite_id":fid,"recent":listing,
-                        **({"room_access":"read_only"} if read_only else {})}
+                        **({"room_access":"read_only"} if read_only else {}),**evidence,
+                        **({"verification":visibility} if automatic or write_bind else {})}
             except (NamedChatError,DesktopError,OSError,ValueError) as exc:
                 if isinstance(exc,SearchBlocked):
                     _favorite_native_cause(stage,exc)
+                timing(stage+"_blocked")
                 self._invalidate_list(session)
                 session.active=None
+                session.active_window_receipt=None
                 session.previews.clear()
                 # Selection may have dispatched even if immediate open
                 # verification failed; never repeat or report a room token.
@@ -1425,12 +1586,30 @@ class AppRooms:
                         "reactivate":"app_favorite_room_changed"}[stage]
                 if getattr(exc,"code",None)=="app_favorite_rebind_unverified":
                     reason="app_favorite_rebind_unverified"
+                # A positively identified PRE-PRESS failure did not
+                # dispatch a row click. Keep only a fresh cancel-only
+                # receipt for the operation's proven query; never re-open
+                # it or clear without explicit user choice and exact
+                # fresh main/Edit/value verification. A first/unconfirmed
+                # click or downstream failure is deliberately excluded.
+                if (automatic or write_bind) and not opened and isinstance(exc,SearchBlocked) and (
+                        stage=="search_recheck" or stage=="open" and exc.code in {
+                            "favorite_search_open_cursor_clip_unverified",
+                            "favorite_search_open_cursor_move_unconfirmed",
+                            "favorite_search_open_cursor_position_unverified"}):
+                    from dataclasses import replace
+                    nonce=secrets.token_urlsafe(24)
+                    session.favorite_search=(nonce,fid,record.copy(),replace(receipt,candidate=None),self.clock()+120)
+                    return {"state":"favorite_blocked","stage":stage,"reason":reason,"favorite_id":fid,
+                            "confirmation_id":nonce,"can_cancel":True}
                 # Distinguish a confirmed room surviving a failed cleanup
                 # from a failed open. No list/capability upgrade is implied.
                 if opened and target is not None:
                     display=self._favorite_partial_read(session,target,record,fid,verified_kind,stage,reason,
                                                         authorize,refresh_guard,principal,cleanup_main)
                     if display is not None:
+                        if automatic or write_bind:
+                            display["verification"]=visibility
                         return display
                 return {"state":"favorite_partial" if opened or stage!="search_recheck" else "favorite_blocked",
                         "stage":stage,"reason":reason,"favorite_id":fid}
