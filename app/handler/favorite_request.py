@@ -6,8 +6,8 @@ belong to the Desktop API. No caller-controlled timeout or native parameters.
 import json
 import re
 
-FAVORITE_DEADLINE=105.0
-FAVORITE_PROXY_TIMEOUT=120.0
+FAVORITE_DEADLINE=30.0
+FAVORITE_PROXY_TIMEOUT=35.0
 _ID=re.compile(r"[A-Za-z0-9_-]{20,80}\Z",re.ASCII)
 
 

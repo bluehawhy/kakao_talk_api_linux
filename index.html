@@ -657,6 +657,7 @@
     <div id="app-chat-layout" class="app-layout" hidden>
       <section class="card app-card app-sidebar" aria-label="채팅 목록">
         <div class="controls"><h2 id="app-recent-heading">최근 채팅 최대 5개</h2><button id="app-rooms-refresh" type="button">목록 새로고침</button></div>
+        <p id="app-queue" class="subtitle" role="status" aria-live="polite" hidden></p>
         <p id="app-rooms-status" role="status" aria-live="polite"></p>
         <small id="app-recent-hint">서버 화면에서 실제 확인된 최근 채팅만 최대 5개 표시합니다. 확인된 항목이 적으면 더 적게 표시돼요.</small>
         <ul id="app-recent" class="app-rooms" tabindex="0" aria-labelledby="app-recent-heading" aria-describedby="app-recent-hint"></ul>
@@ -4650,6 +4651,59 @@
       function clearCredentials(){ui["register-code"].value="";}
       function forgetDevice(){device=false;expires=0;setFavoriteScope(null);}
       function disconnectLocal(){finishFavoriteChoice(pendingFavoriteChoice,null);flowRoom=flowSession=flowText="";setAppDiagnostic("disconnected");resetFavoriteBindings();++manualGeneration;if(token||mode==="manual")closePrivileged("일반 서버 연결을 먼저 확인해 주세요.");session="";sessionExpiry=0;account="unknown";windowOnly=false;clearTimeout(timer);clearTimeout(sessionTimer);clearCredentials();clearRoom();rows=[];favs=[];ui.recent.dataset.listState="";ui["rooms-status"].textContent="";renderRooms();sync();}
+      const waiting=[];
+      let running=null;
+      function navigationLocked(){
+        return (busy&&!running)||!!pendingFavoriteChoice||!!staged||uncertain||!!pending||pendingBroken;
+      }
+      function showQueue(message=""){
+        const line=get("queue");
+        line.hidden=!running&&!message;
+        line.textContent=running?running.label+" 진행 중 · 대기 "+waiting.length+"건":message;
+      }
+      function queueNavigation(label,work,key=""){
+        if(mode!=="general"||!session||navigationLocked())return;
+        return new Promise(resolve=>{
+          if(key&&(waiting.at(-1)||running)?.key===key){resolve();return;}
+          waiting.push({label,work,resolve,session,epoch,key});
+          if(running){showQueue();sync();}else drainNavigation();
+        });
+      }
+      async function drainNavigation(){
+        let notice="",lastTime="";
+        while(waiting.length){
+          const job=waiting.shift();
+          if(job.session!==session||job.epoch!==epoch||mode!=="general"||navigationLocked()||
+             sessionExpiry<=Date.now()/1000||expires<=Date.now()/1000){
+            job.resolve();continue;
+          }
+          running=job;
+          job.controller=typeof AbortController==="function"?new AbortController():null;
+          const started=Date.now();
+          const timer=setTimeout(()=>{
+            if(running!==job)return;
+            job.expired=true;
+            job.controller?.abort();
+            finishFavoriteChoice(pendingFavoriteChoice,null);
+          },30000);
+          showQueue();
+          try{await run(job.work);}
+          finally{
+            clearTimeout(timer);
+            if(!job.expired&&session===job.session&&epoch===job.epoch)
+              lastTime="처리 시간 "+((Date.now()-started)/1000).toFixed(1)+"초";
+            if(job.expired&&session===job.session&&epoch===job.epoch){
+              if(room)roomNeedsReview=true;
+              notice=job.label+" · 30초 시간 초과. 자동 재시도하지 않았어요.";
+              say(notice);
+            }
+            running=null;
+            job.resolve();
+            sync();
+          }
+        }
+        showQueue(notice||lastTime);
+      }
       function locked(){return busy||!!staged||uncertain||!!pending||pendingBroken;}
       function sync(){
         if(pendingFavoriteChoice&&(!pendingFavoriteChoice.current()||Date.now()>=pendingFavoriteChoice.deadline))finishFavoriteChoice(pendingFavoriteChoice,null);
@@ -4662,12 +4716,12 @@
         ui.enroll.disabled=busy||registered||checkingDevice||!ui["register-code"].value.trim();
         ui.connect.hidden=!registered||connected;ui.connect.disabled=busy||!registered;
         ui.disconnect.hidden=!connected;ui.disconnect.disabled=busy;ui.forget.hidden=!registered;ui.forget.disabled=busy||!!pending||pendingBroken||!!staged||uncertain;
-        ui["account-panel"].hidden=!connected;ui["status-refresh"].disabled=busy;
+        ui["account-panel"].hidden=!connected;ui["status-refresh"].disabled=busy&&(!running||!!pendingFavoriteChoice);
         ui["recover-draft"].hidden=!uncertain||!!pending||pendingBroken;
         const accountReady=account==="logged_in";
         ui["recover-draft"].disabled=!accountReady||busy||!!pending||pendingBroken||!!staged;
         ui["chat-layout"].hidden=!connected;
-        ui["rooms-refresh"].disabled=!connected||locked();ui["room-refresh"].disabled=!accountReady||!room||busy;
+        ui["rooms-refresh"].disabled=!connected||navigationLocked();ui["room-refresh"].disabled=!accountReady||!room||(busy&&(!running||!!pendingFavoriteChoice));
         const writeLink=get("favorite-bind-write");
         writeLink.hidden=!canBindFavoriteWrite(false);
         writeLink.disabled=writeLink.hidden||locked();
@@ -4689,9 +4743,9 @@
         ui.stage.hidden=true;ui.stage.disabled=true;
         ui.send.disabled=roomReadOnly||!accountReady||!room||roomNeedsReview||locked()||!!photo||normalized===null;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
-        for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||locked()||!["verified","revalidate"].includes(ui.recent.dataset.listState)||(ui.recent.dataset.listState==="revalidate"&&(button.dataset.recentAction!=="open"||button.dataset.revalidate!=="yes"))||button.dataset.proven==="no";
+        for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||(button.dataset.recentAction==="open"?(navigationLocked()||button.dataset.queueKey===(waiting.at(-1)||running)?.key):locked())||!["verified","revalidate"].includes(ui.recent.dataset.listState)||(ui.recent.dataset.listState==="revalidate"&&(button.dataset.recentAction!=="open"||button.dataset.revalidate!=="yes"))||button.dataset.proven==="no";
         // Saved favorite actions use durable server IDs, not stale row tickets.
-        for(const button of ui.favorites.querySelectorAll("button"))button.disabled=roomCleanupPending||!accountReady||!connected||locked()||button.dataset.proven==="no";
+        for(const button of ui.favorites.querySelectorAll("button"))button.disabled=roomCleanupPending||!accountReady||!connected||(button.dataset.recentAction==="open"?(navigationLocked()||button.dataset.queueKey===(waiting.at(-1)||running)?.key):locked())||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
         windowsBuildPanel?.setConnected(connected&&mode==="general");
       }
@@ -4776,6 +4830,9 @@
         return {...browser,Authorization:"Bearer "+session};
       }
       async function request(path,body,binaryHeaders=null,signal=null){
+        const job=running;
+        if(job?.expired)throw Error("room_queue_timeout");
+        signal=signal||job?.controller?.signal;
         const headers=authHeaders(path),requestEpoch=epoch;
         const connectionRoute=["/device/check","/session","/session/logout","/device/forget","/enroll"].includes(path);
         let res;
@@ -4783,6 +4840,7 @@
           ...(body!==undefined?{body:binaryHeaders?body:JSON.stringify(body)}:{}),...(signal?{signal}:{}),cache:"no-store",redirect:"error",credentials:"include"});}
         catch(error){if((connectionRoute||path==="/status")&&requestEpoch===epoch)connectionPhase="error";throw error;}
         const data=await res.json().catch(()=>({}));
+        if(job?.expired)throw Error("room_queue_timeout");
         if(requestEpoch!==epoch)throw Error("page_changed");
         if(!res.ok){
           if(res.status===401&&path==="/device/check"){forgetDevice();return {registered:false};}
@@ -4938,7 +4996,7 @@
         ui["rooms-status"].textContent=message;
         renderRooms();
       }
-      function refreshStatus(){if(!session||mode!=="general")return;return run(statusRead);}
+      function refreshStatus(){if(!session||mode!=="general")return;return queueNavigation("상태 확인",statusRead);}
       ui["status-refresh"].addEventListener("click",refreshStatus);
       ui["recover-draft"].addEventListener("click",()=>{
         if(account!=="logged_in"||busy||!uncertain||pending||pendingBroken||staged)return;
@@ -5278,6 +5336,7 @@
             const favorite=isFavoriteList||row.favorite===true;
             const favoriteId=isFavoriteList?row.id:row.favorite_id;
             const openId=row.id;
+            open.dataset.queueKey=(isFavoriteList?"favorite:":"recent:")+openId;
             open.type=star.type="button";open.dataset.recentAction="open";star.dataset.recentAction="star";
             const title=document.createElement("strong"),detail=document.createElement("small");
             title.textContent=row.name;open.title=row.name;open.append(title);
@@ -5300,7 +5359,16 @@
             star.title=favorite?"즐겨찾기 해제":"즐겨찾기 추가";
             star.setAttribute("aria-label",star.title);
             star.setAttribute("aria-pressed",String(favorite));
-            open.addEventListener("click",()=>run(async()=>{
+            const selectedRow=row;
+            open.addEventListener("click",()=>queueNavigation("채팅방 열기",async()=>{
+              // A refresh replaces row tickets. Match the complete displayed
+              // receipt, never the row position or a room title alone.
+              const itemsNow=isFavoriteList?favs:rows;
+              const candidates=itemsNow.filter(r=>r.name===selectedRow.name&&
+                (isFavoriteList?r.id===selectedRow.id&&r.kind===selectedRow.kind:
+                 r.label===selectedRow.label&&r.favorite_id===selectedRow.favorite_id&&r.can_open===true));
+              if(candidates.length!==1){say("대기 중 목록이 바뀌었어요. 방을 다시 선택해 주세요.");return;}
+              const row=candidates[0],openId=row.id;
               if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||!safeId(openId))return;
               if(isFavoriteList)return openSavedFavorite(row,stillCurrent);
               const listState=ui.recent.dataset.listState;
@@ -5338,7 +5406,7 @@
                 if(stillCurrent())markListStale("채팅방을 확인하지 못했어요. 목록 새로고침을 눌러 주세요.");
                 throw error;
               }
-            }));
+            },open.dataset.queueKey));
             star.addEventListener("click",()=>run(async()=>{
               if(roomCleanupPending||!stillCurrent()||account!=="logged_in"||(!isFavoriteList&&ui.recent.dataset.listState!=="verified")||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no"||!(isFavoriteList?favs:rows).includes(row))return;
               if(favorite&&!window.confirm("이 즐겨찾기를 해제할까요?"))return;
@@ -5429,9 +5497,9 @@
         }
       }
       ui["rooms-refresh"].addEventListener("click",()=>{
-        if(!session||sessionExpiry<=Date.now()/1000||!device||expires<=Date.now()/1000||locked())return;
+        if(!session||sessionExpiry<=Date.now()/1000||!device||expires<=Date.now()/1000||navigationLocked())return;
         if(ui.compose.value||photo){say("작성 중인 문구나 선택한 사진을 먼저 확인해 주세요. 자동으로 지우지 않습니다.");return;}
-        return run(roomsRead);
+        return queueNavigation("목록 새로고침",roomsRead);
       });
       async function readRoom(){
         const id=room;
@@ -5467,7 +5535,13 @@
         if(!d.messages.length)ui.messages.textContent="현재 화면에 확인 가능한 메시지가 없습니다.";
         ui.messages.scrollTop=ui.messages.scrollHeight;
       }
-      ui["room-refresh"].addEventListener("click",()=>run(readRoom));
+      ui["room-refresh"].addEventListener("click",()=>{
+        const expected=room;
+        return queueNavigation("대화 새로고침",()=>{
+          if(!expected||room!==expected){say("선택한 방이 바뀌어 대화 새로고침을 건너뛰었어요.");return;}
+          return readRoom();
+        });
+      });
       function remember(id){
         try{if(id)localStorage.setItem(pendingKey,id);else localStorage.removeItem(pendingKey);pending=id;return true;}
         catch(_){pendingBroken=true;return false;}

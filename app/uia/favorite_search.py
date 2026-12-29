@@ -409,7 +409,7 @@ def _result(active,hybrid,receipt):
             '_favorite_row_digest':_row_digest(label)},row,entries,label
 
 
-def begin_search(active, hybrid, name, *, departed_room=None):
+def begin_search(active, hybrid, name, *, departed_room=None, selection=None):
     query=search_text_for_room(name)
     try:
         data,row=_edit(active)
@@ -447,8 +447,18 @@ def begin_search(active, hybrid, name, *, departed_room=None):
     # No later verify, cancel, clear or room open receives the departure proof.
     receipt=replace(receipt,departed_room=None)
     try:
-        time.sleep(.35)
-        data,row,entries,label=_result(active,hybrid,receipt)
+        # Check immediately. Only a still-unfiltered pane can be observed
+        # again, never repeat the input or retry conflicting evidence.
+        until=time.monotonic()+.35
+        try:
+            data,row,entries,label=_result(active,hybrid,receipt)
+        except SearchBlocked as exc:
+            if exc.code!='favorite_search_filter_unverified' or time.monotonic()>=until:
+                raise
+            time.sleep(.15)
+            data,row,entries,label=_result(active,hybrid,receipt)
+        if selection is not None:
+            selection.append((data,row))
         return replace(receipt,entries=entries,candidate=tuple(row[1:6]),label=label,
                        visibility=data.get('_favorite_result_visibility','complete'))
     except (DesktopError,OSError,ValueError) as exc:
