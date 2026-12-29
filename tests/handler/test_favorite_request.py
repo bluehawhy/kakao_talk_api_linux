@@ -10,7 +10,7 @@ class FavoriteRequestTests(TestCase):
         begin={"action":"favorite_open","id":"F"*32}
         confirm={"action":"favorite_confirm","id":"C"*32,"favorite_id":"F"*32}
         cancel={**confirm,"action":"favorite_cancel"}
-        for body in (begin,confirm,{**confirm,"action":"favorite_confirm_visible"},cancel):
+        for body in (begin,confirm,{**confirm,"action":"favorite_confirm_visible"},{**confirm,"action":"favorite_confirm_existing"},cancel):
             self.assertTrue(favorite_request("POST",path,json.dumps(body).encode()))
         for body in ({**begin,"query":"synthetic"},{**begin,"id":"x"},
                      {**confirm,"favorite_id":None},{**confirm,"action":"open"},

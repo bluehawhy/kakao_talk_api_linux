@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
+import re
 import secrets
 import time
 
@@ -10,7 +11,8 @@ from app.handler.auto_self_room import _main_shell
 from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
-from app.desktop.window_switch import _require_control, _measure, _x11_foreground, _stacking
+from app.desktop.window_switch import Target, _require_control, _measure, _x11_foreground, _stacking
+from app.handler.internal_room_target import RoomTargetError
 from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
@@ -18,6 +20,13 @@ from app.uia.search_row_names import list_room_title, _NAME_SOURCES
 
 
 RECENT_VISIBLE_LIMIT=5
+# Access is only retained for this short-lived registered viewer session.
+# No stored display title is a durable native room ID.
+_VERIFIED_KINDS=frozenset({
+    ("one_to_one","uia_type"),("one_to_one","msaa_type"),
+    ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),
+    ("self","uia_type"),("self","msaa_type")
+})
 
 
 def reject(code):
@@ -236,6 +245,20 @@ def refreshed_target(prior,fresh,entry):
     return candidate
 
 
+@dataclass(frozen=True)
+class FavoriteWindow:
+    record: dict
+    target: Target
+    kind: str
+    read_only: bool
+
+
+@dataclass(frozen=True)
+class ExistingFavorite:
+    target: Target
+    source: Target
+
+
 @dataclass
 class Session:
     expiry: float
@@ -250,6 +273,8 @@ class Session:
     pending_request: str | None = None
     server_flow_request: str | None = None
     favorite_search: tuple | None = None
+    favorite_windows: dict = field(default_factory=dict)
+    active_window_receipt: tuple | None = None
 
 
 class AppRooms:
@@ -618,7 +643,7 @@ class AppRooms:
         return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
 
     def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
-        if action in {"favorite_open","favorite_confirm","favorite_confirm_visible","favorite_cancel"}:
+        if action in {"favorite_open","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
             try:
                 result=self._favorite_action(owner,action,ticket,authorize,principal=principal,
                                              favorite_id=favorite_id,refresh_guard=refresh_guard)
@@ -709,9 +734,10 @@ class AppRooms:
             def preactivate():
                 if sample()!=before or _x11_foreground()!=source:
                     reject("app_favorite_room_changed")
-                if source_target is not None and (source_target.scope!="main" or
+                if source_target is not None and (source_target.scope not in {"main","room"} or
                         source_target.focus.window!=source or not source_target.native.foreground or
-                        _measure("main",None,desktop)!=source_target or not _installed_main_mapping(source_target)):
+                        _measure(source_target.scope,source_target.focus.title if source_target.scope=="room" else None,
+                                 desktop)!=source_target or not _installed_main_mapping(source_target)):
                     reject("app_favorite_room_changed")
             _require_control("activate",before,source,preactivate)
         active=sample()
@@ -726,6 +752,226 @@ class AppRooms:
                 (source not in stack or stack.index(target.focus.window)<=stack.index(source))):
             reject("app_favorite_room_changed")
         self.current.hybrid._guard_room(target.focus,authorize)
+
+    @staticmethod
+    def _same_instance(first,second):
+        return (first.focus.pid,first.focus.process_start,first.native.pid,first.native.process_start)==(
+                second.focus.pid,second.focus.process_start,second.native.pid,second.native.process_start)
+
+    def _favorite_existing_target(self,record,authorize):
+        """Read ONLY identity of a unique existing window, not its content."""
+        authorize()
+        desktop=self.current.hybrid.desktop
+        try:
+            target=_measure("room",record["name"],desktop)
+        except RoomTargetError as exc:
+            if exc.code=="room_not_found":
+                return None
+            # A same-title duplicate/unavailable inventory is not a safe
+            # activation target, nor permission for a blind search retry.
+            if exc.code=="room_ambiguous":
+                reject("app_favorite_search_ambiguous")
+            raise
+        main=_measure("main",None,desktop)
+        if (target.scope!="room" or target.focus.title!=record["name"] or
+                not self._same_instance(main,target) or
+                not _installed_main_mapping(main) or not _installed_main_mapping(target) or
+                _measure("room",record["name"],desktop)!=target):
+            reject("app_favorite_room_changed")
+        authorize()
+        return target
+
+    def _favorite_source(self,target,authorize):
+        """An exact foreground Kakao root from the same verified instance."""
+        authorize()
+        desktop=self.current.hybrid.desktop
+        source_id=_x11_foreground()
+        main=_measure("main",None,desktop)
+        if main.focus.window==source_id:
+            source=main
+        else:
+            focus=self.current.focus(authorize)
+            if focus.window!=source_id:
+                reject("app_favorite_room_changed")
+            source=_measure("room",focus.title,desktop)
+            if source.focus!=focus:
+                reject("app_favorite_room_changed")
+        if (not source.native.foreground or source.focus.window!=source_id or
+                not self._same_instance(main,source) or not self._same_instance(target,source) or
+                not _installed_main_mapping(source) or not _installed_main_mapping(main) or
+                _x11_foreground()!=source_id):
+            reject("app_favorite_room_changed")
+        return source
+
+    def _remember_favorite_window(self,session,record,target,kind,read_only):
+        # A pin is an ephemeral exact receipt, never a title-only durable
+        # rebind. The user-confirmed record, process generations and both
+        # native window IDs travel together. At most 20 durable favorites.
+        if (isinstance(target,Target) and target.scope=="room" and target.native.foreground and
+                target.focus.title==record["name"] and
+                (kind=="unknown" and read_only or kind in {"one_to_one","group","self"} and
+                 record["kind"] in {"unknown",kind})):
+            fid=record["id"]
+            session.favorite_windows.pop(fid,None)
+            while len(session.favorite_windows)>=20:
+                session.favorite_windows.pop(next(iter(session.favorite_windows)))
+            session.favorite_windows[fid]=FavoriteWindow(record.copy(),target,kind,read_only)
+
+    def _forget_favorite_window(self,fid):
+        for other in self.sessions.values():
+            other.favorite_windows.pop(fid,None)
+
+    def _invalidate_all_room_bindings(self):
+        for other in self.sessions.values():
+            self._invalidate_list(other)
+            other.active=None
+            other.active_window_receipt=None
+            other.previews.clear()
+
+    def _favorite_topmost(self,target,source,authorize):
+        """Independently reject any viewable overlapping window above room.
+
+        A native activation receipt alone is not a z-order observation.
+        Hidden/minimized EWMH entries or non-overlapping top panels do not
+        cover this room; unknown mapping/geometry is not proof of visibility.
+        This is only X11 observation, never an X11 action.
+        """
+        authorize()
+        stack=_stacking()
+        xid=target.focus.window
+        if xid not in stack or (source.focus.window!=xid and
+                (source.focus.window not in stack or stack.index(xid)<=stack.index(source.focus.window))):
+            reject("app_favorite_room_changed")
+        x,y,w,h=target.rect
+        above=stack[stack.index(xid)+1:]
+        if len(above)>8:
+            reject("app_favorite_room_changed")
+        for other in above:
+            authorize()
+            raw=_run("env","LC_ALL=C","xwininfo","-id",hex(other),timeout=1)
+            states=re.findall(rb"^\s*Map State:\s*(IsViewable|IsUnMapped|IsUnviewable)\s*$",raw,re.M)
+            if len(states)!=1:
+                reject("app_favorite_room_changed")
+            if states[0]==b"IsViewable":
+                geometry=self.current.hybrid.desktop.window_geometry(other)
+                ox,oy,ow,oh=(geometry[key] for key in ("x","y","width","height"))
+                if (any(type(v) is not int for v in (ox,oy,ow,oh)) or ow<=0 or oh<=0 or
+                        x<ox+ow and ox<x+w and y<oy+oh and oy<y+h):
+                    reject("app_favorite_room_changed")
+        if _stacking()!=stack or _x11_foreground()!=xid:
+            reject("app_favorite_room_changed")
+        authorize()
+
+    def _reuse_favorite(self,session,record,target,source,authorize,refresh_guard,principal,*,pin=None):
+        """One native return to the exact existing window; no search or send.
+
+        A cached pin is from an explicit verified prior open. Without it the
+        operator must confirm selecting the exact candidate window first and
+        receives display-only access, never a durable binding or write grant.
+        """
+        fid=record["id"]
+        desktop=self.current.hybrid.desktop
+        def permitted():
+            self._favorite_guard(session,authorize,refresh_guard)
+            records={r["id"]:r for r in self.registry.list_favorites(principal)}
+            if records.get(fid)!=record or sum(r["name"]==record["name"] for r in records.values())!=1:
+                reject("app_favorite_rebind_unverified")
+            if pin is not None and session.favorite_windows.get(fid)!=pin:
+                reject("app_favorite_room_changed")
+        def measured():
+            permitted()
+            # _measure independently proves unique exact native identity
+            # and geometry. The already pinned target binds the main process
+            # generation; no repeated background main scan for each read.
+            actual=_measure("room",record["name"],desktop)
+            if (actual.identity()!=target.identity() or not actual.native.foreground or
+                    not _installed_main_mapping(actual)):
+                reject("app_favorite_room_changed")
+            return actual
+        try:
+            permitted()
+            if self._favorite_existing_target(record,authorize)!=target or self._favorite_source(target,authorize)!=source:
+                reject("app_favorite_room_changed")
+            if pin is not None and (pin.record!=record or pin.target.identity()!=target.identity()):
+                reject("app_favorite_room_changed")
+            # No source composer inspection: a native window switch does
+            # not clear/discard its draft. The shared permission guard
+            # refuses any staged/pending input/send/manual-viewer activity.
+            self._invalidate_all_room_bindings()
+            self._favorite_reactivate(target,authorize,source_target=source,operation_guard=permitted)
+            active=measured()
+            if active.rect!=target.rect or active.native.rect!=target.native.rect:
+                reject("app_favorite_room_changed")
+            # A freshly confirmed unlinked window must first prove it
+            # actually is a chat, not an arbitrary same-title popup.
+            # Missing List/Document structure in Wine may be resolved by
+            # positively recognized native scoped bubbles (no text logs).
+            # Do not call _finish_open, which records a verified room, until
+            # this independent proof exists.
+            if pin is None:
+                from app.history import visible_bubbles
+                current=measured()
+                structure=_run("wine","/opt/kakao/kakao-accessibility.exe","probe_room_structure",target.focus.title,
+                               expected_xid=target.focus.window,timeout=3).strip()
+                if measured()!=current:
+                    reject("app_favorite_room_changed")
+                if structure!=b"room_structure verified":
+                    bubbles=visible_bubbles.capture(self.current.hybrid,target.focus.title,permitted,
+                                                    expected_focus=target.focus)
+                    if not any(item.get("status") in {"read","photo","video","file"} and
+                               item.get("direction") in {"incoming","outgoing"} for item in bubbles.get("items",[])):
+                        reject("app_favorite_open_unconfirmed")
+                    measured()
+            # Positive previous pin or independently verified chat structure,
+            # then the usual painted-bubble/room-kind verification.
+            result=self.current._finish_open(target.focus,permitted)
+            if result.get("state")!="opened":
+                reject("app_favorite_open_unconfirmed")
+            kind,kind_source=result.get("room_kind"),result.get("room_kind_source")
+            verified=kind if (kind,kind_source) in _VERIFIED_KINDS else "unknown"
+            missing=kind=="unknown" and kind_source=="metadata_missing"
+            if (not missing and verified=="unknown" or
+                    verified!="unknown" and record["kind"] not in {"unknown",verified} or
+                    pin is not None and pin.kind!="unknown" and verified!="unknown" and pin.kind!=verified):
+                reject("app_favorite_rebind_unverified")
+            active=measured()
+            self.current.hybrid._guard_room(active.focus,permitted)
+            if measured()!=active:
+                reject("app_favorite_room_changed")
+            self._favorite_topmost(active,source,permitted)
+            if measured()!=active:
+                reject("app_favorite_room_changed")
+            permitted()
+            # Once display-only, always display-only for this pin. Type
+            # metadata missing may narrow rights, never upgrade them.
+            # Unlinked explicit existing windows never grant compose/send.
+            read_only=pin is None or pin.read_only or missing or record["kind"]=="unknown"
+            # A temporary metadata omission does not erase the previous
+            # positive type witness used to veto a later contradiction.
+            pin_kind=pin.kind if pin is not None and verified=="unknown" else verified
+            self._remember_favorite_window(session,record,active,pin_kind,read_only)
+            room_id=secrets.token_urlsafe(24)
+            session.active=(room_id,active.focus,"read_only") if read_only else (room_id,active.focus)
+            session.active_window_receipt=(room_id,active)
+            print("KAKAO_APP_FAVORITE existing_window_verified",
+                  "confirmed" if pin is None else "pinned",
+                  "read_only" if read_only else "read_write",flush=True)
+            # No recent list was observed/refreshed. Browser retains the
+            # old visible preferences but disables stale recent tickets.
+            return {"state":"favorite_reactivated","favorite_id":fid,"name":active.focus.title,
+                    "room_id":room_id,"room_kind":verified,**({"room_access":"read_only"} if read_only else {})}
+        except (NamedChatError,DesktopError,OSError,ValueError,KeyError) as exc:
+            # An attempted native action already invalidated all tokens.
+            # A guard failure BEFORE that point must not discard an
+            # unrelated current draft or its recovery binding.
+            session.favorite_windows.pop(fid,None)
+            authorize()
+            reason=getattr(exc,"code",None)
+            if reason not in {"app_favorite_rebind_unverified","app_favorite_open_unconfirmed"}:
+                reason="app_favorite_room_changed"
+            print("KAKAO_APP_FAVORITE existing_window_blocked",reason,flush=True)
+            # May already have dispatched. No fallback search or retry.
+            return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":fid}
 
     def _favorite_partial_read(self,session,target,record,fid,verified_kind,stage,reason,
                                authorize,refresh_guard,principal,cleanup_main=None):
@@ -810,11 +1056,31 @@ class AppRooms:
                 record=records[ticket]
                 if sum(r["name"]==record["name"] for r in records.values())!=1:
                     reject("app_favorite_rebind_unverified")
+                # Before exposing the main search UI, locate an exact
+                # existing native window. Only a valid prior favorite pin
+                # allows one-click reuse. An unlinked window requires a
+                # distinct confirmation by the user (no query/action yet).
+                try:
+                    target=self._favorite_existing_target(record,authorize)
+                    if target is not None:
+                        source=self._favorite_source(target,authorize)
+                        pin=session.favorite_windows.get(ticket)
+                        if pin is not None and pin.record==record and pin.target.identity()==target.identity():
+                            return self._reuse_favorite(session,record,target,source,authorize,refresh_guard,principal,pin=pin)
+                        session.favorite_windows.pop(ticket,None)
+                        nonce=secrets.token_urlsafe(24)
+                        session.favorite_search=(nonce,ticket,record.copy(),ExistingFavorite(target,source),self.clock()+120)
+                        print("KAKAO_APP_FAVORITE existing_window_candidate verified",flush=True)
+                        return {"state":"favorite_existing_candidate","favorite_id":ticket,"confirmation_id":nonce,
+                                "name":record["name"],"verification":"existing_window"}
+                    session.favorite_windows.pop(ticket,None)
+                except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                    session.favorite_windows.pop(ticket,None)
+                    authorize()
+                    reason="app_favorite_search_ambiguous" if getattr(exc,"code",None)=="app_favorite_search_ambiguous" else "app_favorite_room_changed"
+                    return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":ticket}
                 self._empty_foreground(authorize)
-                for s in self.sessions.values():
-                    self._invalidate_list(s)
-                    s.active=None
-                    s.previews.clear()
+                self._invalidate_all_room_bindings()
                 try:
                     active=self._refresh_main(authorize)
                 except (NamedChatError,DesktopError,OSError,ValueError):
@@ -843,6 +1109,20 @@ class AppRooms:
             if self.clock()>expiry or records.get(fid)!=record:
                 session.favorite_search=None
                 reject("app_room_ticket_expired")
+            if isinstance(receipt,ExistingFavorite):
+                if action not in {"favorite_confirm_existing","favorite_cancel"}:
+                    return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
+                            "favorite_id":fid}
+                session.favorite_search=None
+                if action=="favorite_cancel":
+                    return {"state":"favorite_cancelled","favorite_id":fid}
+                # Unlike a query receipt there is no native search state to
+                # clear. This one-use receipt binds both exact roots before
+                # any native mutation and can never authorize writable access.
+                return self._reuse_favorite(session,record,receipt.target,receipt.source,authorize,refresh_guard,principal)
+            if action=="favorite_confirm_existing":
+                return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
+                        "favorite_id":fid}
             # A cancel-only proof cannot authorize open; preserve its sole
             # cleanup option until explicit cancellation/expiry.
             visibility=getattr(receipt,"visibility","complete")
@@ -940,6 +1220,9 @@ class AppRooms:
                 # capability marker, never a client-supplied access flag.
                 # Ordinary action tokens keep their existing two fields.
                 session.active=(room_id,focus,"read_only") if read_only else (room_id,focus)
+                actual_record=next((r for r in records if r["id"]==fid),None)
+                if actual_record is not None:
+                    self._remember_favorite_window(session,actual_record,target,verified_kind,read_only)
                 if read_only:
                     print("KAKAO_APP_FAVORITE read_only metadata_missing",flush=True)
                 return {"state":"opened","room_id":room_id,"name":focus.title,
@@ -972,6 +1255,20 @@ class AppRooms:
                 return {"state":"favorite_partial" if opened or stage!="search_recheck" else "favorite_blocked",
                         "stage":stage,"reason":reason,"favorite_id":fid}
 
+    def _remember_recent_favorite(self,session,record,focus,kind,authorize):
+        """Only an explicit previously bound exact recent row can create a pin."""
+        if kind=="unknown" or record["kind"]!=kind or record["name"]!=focus.title:
+            return
+        try:
+            target=self._favorite_existing_target(record,authorize)
+            if target is not None and target.focus==focus and target.native.foreground:
+                self._remember_favorite_window(session,record,target,kind,False)
+        except (NamedChatError,DesktopError,OSError,ValueError):
+            authorize()
+            # A pin is an optimization; never reinterpret an unverified
+            # native context as an existing-window receipt.
+            session.favorite_windows.pop(record["id"],None)
+
     def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None):
         with desktop_transaction(timeout=5):
             authorize()
@@ -988,6 +1285,7 @@ class AppRooms:
                 authorize()
                 self.registry.delete_favorite(principal,fid)
                 session.favorites.pop(fid,None)
+                self._forget_favorite_window(fid)
                 return {"state":"unfavorite"}
             from_favorite=ticket if action=="open" and ticket in durable else None
             if from_favorite is not None:
@@ -1125,6 +1423,7 @@ class AppRooms:
                     reject("app_favorite_rebind_unverified")
                 session.favorites[favorite_id]=ticket
                 session.kinds[ticket]=verified_kind
+                self._remember_recent_favorite(session,durable[favorite_id],focus,verified_kind,authorize)
                 session.ready=True
                 # Rebind only: no action-capable current-room token is
                 # issued. The user explicitly opens it from the new list.
@@ -1147,6 +1446,9 @@ class AppRooms:
                 if prior=="unknown" and verified_kind!="unknown":
                     authorize()
                     self.registry.update_favorite_kind(principal,fid,verified_kind)
+                actual_record=next((r for r in self.registry.list_favorites(principal) if r["id"]==fid),None)
+                if actual_record is not None and verified_kind!="unknown":
+                    self._remember_recent_favorite(session,actual_record,focus,verified_kind,authorize)
             authorize()
             self.current.hybrid._guard_room(focus,authorize)
             room_id=secrets.token_urlsafe(24)
@@ -1199,4 +1501,15 @@ class AppRooms:
             session.active=None
             reject("app_room_changed")
         self.current.hybrid._guard_room(expected,authorize)
+        receipt=session.active_window_receipt
+        if receipt is not None and receipt[0]==room_id:
+            actual=_measure("room",expected.title,self.current.hybrid.desktop)
+            if (actual.identity()!=receipt[1].identity() or not actual.native.foreground or
+                    not _installed_main_mapping(actual)):
+                session.active=None
+                session.active_window_receipt=None
+                reject("app_room_changed")
+            # Fresh geometry may follow an independently measured user
+            # resize, but cannot change the bound HWND, XID or PID/start.
+            authorize()
         return expected
