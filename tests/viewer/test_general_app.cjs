@@ -667,3 +667,42 @@ test("explicit read-only favorite preserves durable kind and bars text/photo wri
     assert.equal(f.calls.filter(c=>["/send-flow","/photo","/action"].includes(c.path)).length,0);
   }
 });
+
+test("incomplete favorite cleanup displays only exact read-only receipt, keeps stale lists and bars all writes",async()=>{
+  for(const variant of ["valid","known","mismatch","bad_stage","bad_reason","recent","marker","id","name","room","read_mismatch"]){
+    const saved={id:serverFavorite,name:"테스트 방",kind:"group",can_open:false};
+    const f=fixture(true,{"/rooms":body=>{
+      if(body?.action==="favorite_open")return favoriteCandidate();
+      if(body?.action==="favorite_confirm"){
+        const result={state:"favorite_opened_read_only",stage:"clear_search",reason:"app_favorite_clear_unverified",favorite_id:serverFavorite,name:saved.name,room_id:room,room_kind:"unknown",room_access:"read_only"};
+        if(variant==="known")result.room_kind="group";
+        if(variant==="mismatch")result.room_kind="self";
+        if(variant==="bad_stage")result.stage="open";
+        if(variant==="bad_reason")result.reason="app_favorite_room_changed";
+        if(variant==="recent")result.recent=null;
+        if(variant==="marker")delete result.room_access;
+        if(variant==="id")result.favorite_id="X".repeat(32);
+        if(variant==="name")result.name="wrong";
+        if(variant==="room")result.room_id="invalid";
+        return result;
+      }
+      return listed([saved]);
+    },["/room?room_id="+room]:()=>({state:"room",room_id:room,name:saved.name,...(variant==="read_mismatch"?{}:{room_access:"read_only"}),messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
+    await flush();await f.el("rooms-refresh").fire("click");await f.el("favorites").children[0].children[0].fire("click");
+    const accepted=["valid","known","read_mismatch"].includes(variant);
+    assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,accepted?1:0);
+    assert.equal(f.el("recent").dataset.listState,"stale");
+    assert.equal(f.el("messages").children.length,["valid","known"].includes(variant)?1:0);
+    if(accepted){
+      assert.match(f.el("room-access").textContent,/정리 미완료/);
+      assert.equal(f.el("favorites").children[0].children[0].disabled,true);
+      assert.equal(f.el("favorites").children[0].children[1].disabled,true);
+      await f.el("room-refresh").fire("click");
+      assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,2);
+    }
+    f.el("compose").value="injected";f.el("compose").fire("input");
+    assert.equal(f.el("compose").disabled,true);assert.equal(f.el("send").disabled,true);assert.equal(f.el("pick-photo").disabled,true);
+    await f.el("send").fire("click");await f.el("photo-send").fire("click");
+    assert.equal(f.calls.filter(c=>["/send-flow","/photo","/action"].includes(c.path)).length,0);
+  }
+});

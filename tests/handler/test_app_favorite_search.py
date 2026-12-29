@@ -112,6 +112,91 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertFalse(self.service._session("owner").ready)
         self.current.hybrid.select_open.assert_called_once()
 
+    def test_same_room_survives_failed_cleanup_activation_read_only_without_recent_or_rebind(self):
+        self.current._finish_open.return_value={"state":"opened","room_kind":"unknown",
+                                                "room_kind_source":"metadata_missing"}
+        nonce=self.candidate()
+        self.current.focus.return_value=self.focus
+        self.service._refresh_main.side_effect=NamedChatError("app_main_activation_unverified")
+        with patch("app.handler.app_rooms._x11_foreground",return_value=self.focus.window), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True):
+            result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"],result["reason"]),
+                         ("favorite_opened_read_only","clear_search","app_favorite_clear_unverified"))
+        self.assertEqual((result["name"],result["room_kind"],result["room_access"]),
+                         ("Alpha","unknown","read_only"))
+        self.assertNotIn("recent",result)
+        session=self.service._session("owner")
+        self.assertFalse(session.ready)
+        self.assertEqual(session.favorites,{})
+        self.assertEqual(session.tickets,{})
+        self.assertEqual(session.active,(result["room_id"],self.focus,"read_only"))
+        self.assertEqual(self.registry.entries["device"][self.fid]["kind"],"group")
+        self.clear.assert_not_called()
+        self.service._favorite_reactivate.assert_not_called()
+        self.current.hybrid.select_open.assert_called_once()
+        self.current.hybrid._snapshot_native_composer.assert_not_called()
+        self.current.focus.return_value=self.focus
+        self.assertEqual(self.service.guard_room("owner",result["room_id"],self.auth,allow_read_only=True),self.focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
+            self.service.guard_room("owner",result["room_id"],self.auth)
+
+    def test_same_room_survives_known_kind_cleanup_failure_without_durable_kind_update(self):
+        self.record["kind"]="unknown"
+        nonce=self.candidate()
+        self.current.focus.return_value=self.focus
+        self.clear.side_effect=DesktopError("fixture")
+        with patch("app.handler.app_rooms._x11_foreground",return_value=self.focus.window), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True):
+            result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["room_kind"],result["room_access"]),
+                         ("favorite_opened_read_only","group","read_only"))
+        self.assertEqual(self.registry.entries["device"][self.fid]["kind"],"unknown")
+        self.assertNotIn("recent",result)
+        self.clear.assert_called_once()
+
+    def test_unavailable_native_composer_does_not_block_existing_read_only_history(self):
+        self.current.focus.return_value=self.focus
+        nonce=self.candidate()
+        # The native composer is unverified or contains a user's own draft,
+        # so leaving/clearing is forbidden. Viewing the already opened
+        # exact history does not discard or inspect that draft.
+        self.service._empty_foreground.side_effect=DesktopError("fixture composer")
+        self.current.hybrid._snapshot_native_composer.side_effect=DesktopError("must not inspect composer for read")
+        with patch("app.handler.app_rooms._x11_foreground",return_value=self.focus.window), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True):
+            result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"],result["room_access"]),
+                         ("favorite_opened_read_only","clear_search","read_only"))
+        self.current.hybrid._snapshot_native_composer.assert_not_called()
+        self.clear.assert_not_called()
+        self.service._favorite_reactivate.assert_not_called()
+
+    def test_cleanup_failure_foreign_foreground_or_draft_never_publishes_partial_read(self):
+        for scenario in ("foreign","mapping","pending","record"):
+            with self.subTest(scenario=scenario):
+                self.record["kind"]="group"
+                self.service._session("other").draft_pending=False
+                self.current.hybrid._snapshot_native_composer.side_effect=None
+                self.current.focus.return_value=self.focus
+                self.service._refresh_main.side_effect=None
+                self.service._refresh_main.return_value=self.active
+                nonce=self.candidate()
+                def failed(*args,**kw):
+                    if scenario=="pending":
+                        self.service._session("other").draft_pending=True
+                    elif scenario=="record":
+                        self.record["kind"]="self"
+                    raise DesktopError("fixture")
+                self.clear.side_effect=failed
+                with patch("app.handler.app_rooms._x11_foreground",return_value=99 if scenario=="foreign" else self.focus.window), \
+                     patch("app.handler.app_rooms._installed_main_mapping",return_value=scenario!="mapping"):
+                    result=self.action("favorite_confirm",nonce,fid=self.fid)
+                self.assertEqual((result["state"],result["stage"]),("favorite_partial","clear_search"))
+                self.assertNotIn("room_id",result)
+                self.assertIsNone(self.service._session("owner").active)
+        self.service._favorite_reactivate.assert_not_called()
+
     def test_mismatch_kind_never_clears_or_reactivates(self):
         nonce=self.candidate()
         self.current._finish_open.return_value={"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}

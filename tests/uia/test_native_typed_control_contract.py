@@ -126,6 +126,29 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('window_activation_rejected',self.window)
         self.assertIn('same_target(after) && after.foreground==target', self.window)
 
+    def test_same_owner_activation_is_preselected_not_a_replay(self):
+        source=self.window.split('const auto same_owner_source=',1)[1].split('bool source_context_unverified',1)[0]
+        for evidence in ('GetWindowThreadProcessId(foreground,&source_pid)',
+                         'read_window_context(source,caption,observed)', 'observed.hwnd!=foreground',
+                         'observed.foreground!=foreground', 'observed.pid!=pid', 'observed.process_start!=start',
+                         'IsWindowEnabled(foreground)', 'IsWindowEnabled(target)',
+                         'GetGUIThreadInfo(thread,&gui)', 'no_foreign_gui',
+                         'gui.hwndCapture', 'gui.hwndMenuOwner','gui.hwndMoveSize',
+                         'first_source_thread!=thread', 'EqualRect(&first_source.rect,&observed.rect)'):
+            self.assertIn(evidence,source)
+        gesture='SetWindowPos(target,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_ASYNCWINDOWPOS)'
+        self.assertEqual(self.window.count(gesture),1)
+        self.assertLess(self.window.index('same_owner!=same_owner_activation'),
+                        self.window.index("std::getchar()!='1'"))
+        self.assertLess(self.window.index("std::getchar()!='1'"),self.window.index(gesture))
+        self.assertIn('if(activate && same_owner_activation)',self.window)
+        self.assertIn('else if(activate) issued=SetForegroundWindow(target);',self.window)
+        self.assertIn('window_same_owner_source_changed',self.window)
+        self.assertIn('window_same_owner_context_unverified',self.window)
+        self.assertIn('window_same_owner_activation_verified',self.window)
+        self.assertIn('window_same_owner_windowpos_rejected',self.window)
+        self.assertIn('window_same_owner_foreground_unconfirmed',self.window)
+
     def test_public_integrated_accelerator_uses_exact_native_root_not_point_provider(self):
         # The fixed existing app shortcut is authorized only with verified
         # native root focus, unique actual button, and all conflict vetoes.

@@ -707,6 +707,51 @@ class AppRooms:
             reject("app_favorite_room_changed")
         self.current.hybrid._guard_room(target.focus,authorize)
 
+    def _favorite_partial_read(self,session,target,record,fid,verified_kind,stage,reason,
+                               authorize,refresh_guard,principal):
+        """Publish only the still-foreground exact room, never the failed list.
+
+        A user-confirmed search and positively rendered separate room were
+        already verified. Housekeeping is a distinct operation. If it failed
+        but the same room is still foreground, an independently rechecked
+        read-only token preserves what was actually opened. Never activate,
+        resize, clear a query, retry, issue a favorite binding, or amend its
+        kind here. If the main/another window became active, return nothing.
+        """
+        if target is None or stage not in {"clear_search","refresh_tabs","recent","reactivate"} or reason not in {
+                "app_favorite_clear_unverified","app_favorite_refresh_unverified","app_favorite_room_changed"}:
+            return None
+        def guard():
+            self._favorite_guard(session,authorize,refresh_guard)
+            if {r["id"]:r for r in self.registry.list_favorites(principal)}.get(fid)!=record:
+                reject("app_favorite_rebind_unverified")
+            if _x11_foreground()!=target.focus.window or self.current.focus(authorize)!=target.focus:
+                reject("app_favorite_room_changed")
+            actual=_measure("room",target.focus.title,self.current.hybrid.desktop)
+            if actual!=target or not actual.native.foreground or not _installed_main_mapping(actual):
+                reject("app_favorite_room_changed")
+            self.current.hybrid._guard_room(target.focus,authorize)
+        try:
+            guard()
+            # A read-only token never clears, types, sends, or even focuses
+            # an Edit. The navigation guard still protects all tracked
+            # pending/staged drafts and external viewer activity. Do not
+            # require a private composer Value provider merely to display
+            # the existing verified history: it may be unavailable, or the
+            # user's existing native draft may remain untouched.
+            guard()
+        except (NamedChatError,DesktopError,OSError,ValueError):
+            authorize()
+            return None
+        # Keep the previous durable favorites and unresolved query untouched.
+        # The list is intentionally invalidated and no recent payload is
+        # returned. Only this session may read the already opened room.
+        room_id=secrets.token_urlsafe(24)
+        session.active=(room_id,target.focus,"read_only")
+        print("KAKAO_APP_FAVORITE partial_read_only",stage,reason,flush=True)
+        return {"state":"favorite_opened_read_only","stage":stage,"reason":reason,"favorite_id":fid,
+                "room_id":room_id,"name":target.focus.title,"room_kind":verified_kind,"room_access":"read_only"}
+
     def _favorite_action(self,owner,action,ticket,authorize,*,principal,favorite_id,refresh_guard):
         from app.uia.favorite_search import begin_search,verify_search,clear_search,SearchBlocked
         from app.uia import tab_retry
@@ -771,6 +816,8 @@ class AppRooms:
             session.favorite_search=None
             stage="search_recheck"
             opened=False
+            target=None
+            verified_kind="unknown"
             try:
                 active=self._main(authorize,activate=False)
                 active.resizes=2
@@ -810,9 +857,12 @@ class AppRooms:
                 target=_measure("room",focus.title,self.current.hybrid.desktop)
                 if target.focus!=focus or not target.native.foreground:
                     reject("app_favorite_room_changed")
+                # From this point the exact room is already positively
+                # opened. Cleanup/navigation may be refused to protect an
+                # existing draft; the room can still be read, never changed.
+                stage="clear_search"
                 self._favorite_guard(session,authorize,refresh_guard)
                 self._empty_foreground(authorize)
-                stage="clear_search"
                 main=self._refresh_main(authorize)
                 clear_search(main,self.current.hybrid,receipt)
                 stage="refresh_tabs"
@@ -870,6 +920,13 @@ class AppRooms:
                         "reactivate":"app_favorite_room_changed"}[stage]
                 if getattr(exc,"code",None)=="app_favorite_rebind_unverified":
                     reason="app_favorite_rebind_unverified"
+                # Distinguish a confirmed room surviving a failed cleanup
+                # from a failed open. No list/capability upgrade is implied.
+                if opened and target is not None:
+                    display=self._favorite_partial_read(session,target,record,fid,verified_kind,stage,reason,
+                                                        authorize,refresh_guard,principal)
+                    if display is not None:
+                        return display
                 return {"state":"favorite_partial" if opened or stage!="search_recheck" else "favorite_blocked",
                         "stage":stage,"reason":reason,"favorite_id":fid}
 

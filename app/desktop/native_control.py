@@ -20,7 +20,10 @@ _WINDOW_MODES = {
 _PREKEY = {"precondition_unverified", "predispatch_changed", "not_authorized"}
 _POSTKEY = {"shortcut_sent", "window_action_sent", "predispatch_changed", "dispatch_unconfirmed"}
 _WINDOW_CAUSES = frozenset({"window_activation_rejected","window_foreground_unconfirmed",
-                            "window_foreground_modal_or_busy","window_geometry_changed"})
+                            "window_foreground_modal_or_busy","window_geometry_changed",
+                            "window_same_owner_windowpos_rejected","window_same_owner_foreground_unconfirmed",
+                            "window_same_owner_source_changed","window_same_owner_activation_verified",
+                            "window_same_owner_context_unverified"})
 _SEARCH_CAUSES = frozenset({
     "invalid_context","invalid_spec","process_identity","member_tree","chat_scope",
     "edit_role","edit_password","edit_visibility","edit_conflict","edit_missing",
@@ -100,7 +103,10 @@ def _dispatch(mode, title, spec, xid, approve, *, clock=time.monotonic_ns):
         if ready!="ready" and point is None:
             if search:
                 return _search_receipt(ready,False)
-            return ControlReceipt(ready if ready in _PREKEY else "precondition_unverified",False)
+            outcome,separator,reason=ready.partition(":")
+            if outcome in _PREKEY and (not separator or reason in _WINDOW_CAUSES):
+                return ControlReceipt(outcome,False,reason if separator else None)
+            return ControlReceipt("precondition_unverified",False)
         if clock()>=deadline:
             return ControlReceipt("precondition_unverified",False,"approval_deadline" if search else None)
         if point is not None:
