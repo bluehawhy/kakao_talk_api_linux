@@ -439,14 +439,15 @@ class AutomaticNavigationTests(unittest.TestCase):
         focus=Focus(4567,4567,"Alpha",self.shell.pid,self.shell.process_start)
         guard=Mock()
         action={**fresh,"_uia_exact_result":tuple(row[1:6])}
-        def guarded_click(shell,data,row,authorize,**kwargs):
-            kwargs["selection_guard"]()
+        def guarded_native(shell,data,row,authorize):
+            authorize()
         with patch("app.handler.hybrid_room._unique_candidate",return_value=focus), \
                 patch("app.handler.hybrid_room.verified_new_foreground",return_value=focus), \
-                patch.object(room,"_guard_room"), \
-                patch.object(room,"_click_verified_result",side_effect=guarded_click) as click:
+                patch.object(room,"_guard_room"),patch.object(room,"_guard_shell"), \
+                patch.object(room,"_click_verified_result") as x11_click, \
+                patch("app.uia.favorite_search.dispatch_open",side_effect=guarded_native) as native:
             self.assertEqual(room.select_open(self.shell,action,row,"Alpha",authorize=Mock(),selection_guard=guard),focus)
-        guard.assert_called_once();click.assert_called_once()
+        guard.assert_called_once();native.assert_called_once();x11_click.assert_not_called()
         for flags in (0,512,1536):
             bad={**data,"rows":[[*data["rows"][0][:10],flags],*data["rows"][1:]]}
             with patch.object(self.active,"snapshot_names",return_value=bad),self.assertRaisesRegex(DesktopError,"search_query_changed"):

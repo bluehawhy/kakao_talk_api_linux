@@ -29,7 +29,7 @@
 | POST | /kakao/logout | {confirm:boolean}의 명시 확인 경로가 존재하나 검증된 실제 로그아웃 동작이 없어 차단 |
 | GET | /rooms | 읽기 전용: 이미 활성화된 정확한 메인 채팅 목록의 최근 최대5개와 공유 즐겨찾기. `foreground_only=true` 호환 query 포함 모두 창 활성화/탭 변경/검색창 펼침 없음. |
 | POST | /rooms/refresh | JSON `{}`. 등록 기기+앱 세션의 **명시적 목록 새로고침**만 실행: 정확한 메인 창을 검증해 상단 활성화·필요한 채팅 탭/검색 구조 확인 후 최근 목록을 갱신. `/rooms`와 같은 목록 응답. |
-| POST | /rooms | 기존 {action:"open"/"favorite"/"unfavorite",id}, {action:"rebind",id,favorite_id}; 신규 명시 즐겨찾기 검색 {action:"favorite_open",id}, 확인·취소 {action:"favorite_confirm"/"favorite_cancel",id,favorite_id}. 아래 상태 계약 참고 |
+| POST | /rooms | 기존 {action:"open"/"favorite"/"unfavorite",id}, {action:"rebind",id,favorite_id}; 신규 명시 즐겨찾기 검색 {action:"favorite_open",id}, 확인·취소 {action:"favorite_confirm"/"favorite_confirm_visible"/"favorite_cancel",id,favorite_id}. 아래 상태 계약 참고 |
 | POST | /favorites/migrate | 등록 웹 전용 {scope_id,items:[{id,name,kind}]} 최대 20개, 기존 로컬 자료 이전. 결과 state:migrated, imported, already_handled. 로컬 ID는 이전 수신 확인 전용 |
 | GET | /room?room_id=… | 해당 세션의 실제 활성 방에서 가시 말풍선 조회. messages, read_state, media_count 등 |
 | POST | /send-flow | **일반 웹/localhost 원클릭 텍스트 전송**: `{room_id,text,request_id:UUID4}`. 서버가 영속 ID 예약 후 순차 작성·검증·전송·빈 작성란+신규 발신 확인, HTTP202 접수/상태. |
@@ -51,7 +51,7 @@
 - 새 명시 refresh는 서버의 실제 desktop transaction을 사용하며 활성 설치/재시작 및 live 개발자·화면 grant, 알려진 미해결 전송/현재 작성란 상태가 충돌하면 차단합니다. 주요 오류: `app_recent_manual_active`, `app_recent_lifecycle_busy`, `app_recent_send_pending`, `app_recent_draft_pending`, `app_main_activation_unverified`. 실제 이전 초안/연결 증거를 임의 삭제하거나 전송하지 않습니다. 이런 차단 시 HTTP409 또는 unverified 목록 응답으로 판단; 기존 UI를 유지하며 사용자가 원인을 해소 후 명시 refresh. 서버 재시작 뒤 메모리의 과거 방/초안 티켓을 자동 복원하는 기능은 아니며 기존 영속 전송 원장과 실제 작성란 가드는 유지합니다.
 - recent의 id는 현재 등록 기기+세션의 정확한 행 티켓입니다. name/label/favorite/can_open 및 필요 시 favorite_id를 반환합니다. 공유 favorite ID는 영구 저장된 설정 ID이며 새 세션에서 자동 연결되지 않습니다.
 - open 동작은 정확한 현재 행·원문·유일한 실제 이름·동일 네이티브 창·실제 포인터 소유권을 다시 확인합니다. 이미 유효한 즐겨찾기 티켓이 있으면 최신 실제 증거로 선택 행을 재검증하며, 관련 없는 목록 미리보기 변화만으로 행을 추측하지 않습니다.
-- 기존 open/rebind는 호환용 정확한 현재 행 티켓 경로를 유지합니다. 새 일반 웹/Qt의 즐겨찾기 제목 클릭은 최근 목록에 없어도 별도의 **명시 검색** 경로를 사용하며 자동/백그라운드 검색은 하지 않습니다. 공유 즐겨찾기 ID는 카카오 내부 방 ID가 아니므로 실제 검색 후보의 정확한 원문을 확인하고 사용자가 한 번 확인해야 합니다. 숨은 동명 결과의 부재, 목록 완전성, 검색어 값 또는 방 종류를 확인할 수 없으면 열지 않습니다.
+- 기존 open/rebind는 호환용 정확한 현재 행 티켓 경로를 유지합니다. 새 일반 웹/Qt의 즐겨찾기 제목 클릭은 최근 목록에 없어도 별도의 **명시 검색** 경로를 사용하며 자동/백그라운드 검색은 하지 않습니다. 공유 즐겨찾기 ID는 카카오 내부 방 ID가 아니므로 실제 검색 후보의 정확한 원문을 확인하고 사용자가 한 번 확인해야 합니다. 전체 목록 공급자가 미지원이면 보이는 정확한 단일 후보만 별도 경고와 확인으로 열 수 있습니다. 실제 검색어 값이나 방 종류, 정확한 후보의 원문이 확인되지 않으면 열지 않습니다.
 
 #### 즐겨찾기 검색 → 방 열기 → 최근 목록 복귀
 
@@ -64,7 +64,7 @@
 등록 서버의 저장 제목만 사용하여 정확한 메인 창의 빈 검색란을 확인한 뒤 native setter 또는 정확한 focused Edit를 대상으로 제한된 직접 입력을 한 번 수행합니다. 실제 UIA Value/문서/MSAA가 일치해야 하고 작업 검색어만 정확히 정리할 수 있어야 합니다. 완전히 확인된 유일한 실제 결과는 다음처럼 반환하며 아직 방을 열지 않았습니다.
 
 ```json
-{"state":"favorite_candidate","favorite_id":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","confirmation_id":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","name":"합성 대화방","label":"합성 대화방, 합성 미리보기"}
+{"state":"favorite_candidate","verification":"complete","favorite_id":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF","confirmation_id":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","name":"합성 대화방","label":"합성 대화방, 합성 미리보기"}
 ```
 
 사용자가 실제 반환 원문을 비교하여 명시 확인할 때만 다음 요청을 보냅니다. 취소는 같은 ID의 `action:"favorite_cancel"`입니다. 후보 토큰은 같은 앱 세션에서 120초간 유효하고 한 번만 소비합니다.
@@ -72,6 +72,8 @@
 ```json
 {"action":"favorite_confirm","id":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC","favorite_id":"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"}
 ```
+
+Wine 11.8에서 전체 검색 목록의 Scroll/Grid/RawViewWalker 같은 공급자 증명이 미제공될 경우, 동일 검색어의 정확하고 온전히 노출된 실제 후보가 화면에 **오직 한 행**일 때만 별도 상태가 나올 수 있습니다: `favorite_visible_candidate`, `verification:"visible_only"`. 전체 결과의 유일성을 의미하지 않으며 화면 밖에 같은 이름이 있을 수 있다는 경고와 raw label을 보여 준 뒤 명시 확인한 클라이언트는 `favorite_confirm_visible`을 사용해야 합니다. 기존 `favorite_confirm`으로 이 토큰을 열 수 없고 그 반대도 금지됩니다. 오래된 클라이언트는 해당 상태를 열지 못합니다. 후보 확인에 실패하면 `favorite_cancel`만 할 수 있습니다. 동일한 query/실제 행/원문이 변경되면 두 상태 모두 차단됩니다.
 
 - 완료 `state:"opened",favorite_id,room_id,name,room_kind,recent`: 독립 실제 방 종류 일치, 이 작업의 검색어만 정확히 비운 증거, 친구 → 채팅 탭 각각의 전환 증거, 최근 목록의 두 동일한 검증 스냅샷, 처음 열린 동일 방의 실제 전경/stack 증거가 모두 확보되어야 room_id를 발급합니다. `recent`는 위 목록 응답과 동일한 구조입니다. 이후 명시 방 읽기 GET으로 말풍선을 가져옵니다.
 - 취소 `state:"favorite_cancelled",favorite_id`: 작업이 소유한 정확한 검색어만 명시 취소로 정리했습니다.

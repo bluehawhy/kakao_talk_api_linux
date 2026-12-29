@@ -188,8 +188,87 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('if(clicked!=0) return blocked',focus)
         self.assertIn('!focused || !fresh_unique(true) || !exact_value(previous)',focus)
         self.assertLess(native.index('click_room_native_point(c,focus_point'),native.index('direct_unicode_keys(query,false'))
+        writer=native.split('if(!result_mode) {',1)[1].split('if(!pane)',1)[0]
         for forbidden in ('SetCursorPos(', 'mouse_event(', 'VK_RETURN'):
-            self.assertNotIn(forbidden,native)
+            self.assertNotIn(forbidden,writer)
+
+    def test_visible_partial_requires_one_exact_row_and_independent_native_receipt(self):
+        with patch.object(f,'_command',return_value=b'favorite_search_visible_verified\n80,110,300,65,50007'):
+            f._visible(self.active,self.receipt,self.frame,self.edit,self.entries)
+        for bad in ((),self.before,self.entries+self.before):
+            with patch.object(f,'_command') as command,self.assertRaises(f.SearchBlocked):
+                f._visible(self.active,self.receipt,self.frame,self.edit,bad)
+            command.assert_not_called()
+
+    def test_complete_provider_limit_can_return_visible_candidate_but_not_other_error(self):
+        from app.uia.automatic_navigation import FilteredListProof
+        data={**self.frame,'_query_list_proof':FilteredListProof(self.active.shell,self.active.identity,self.active.geometry,
+            'Alpha','Alpha',self.receipt.edit,self.entries)}
+        self.active.existing_result.return_value=data
+        receipt=replace(self.receipt,baseline=self.before)
+        for cause in ('favorite_search_complete_scroll_unverified','favorite_search_complete_count_unverified',
+                      'favorite_search_complete_walker_unavailable'):
+            with patch.object(f,'_own_value'),patch.object(f,'_named',return_value=(data,self.edit,self.entries,'Alpha, raw')), \
+                 patch.object(f,'_complete',side_effect=f.SearchBlocked(cause)),patch.object(f,'_visible') as visible, \
+                 patch.object(f,'_uia_result_choice',return_value=self.row):
+                result,selected,entries,label=f._result(self.active,None,receipt)
+            self.assertEqual(result['_favorite_result_visibility'],'visible_only')
+            self.assertEqual(selected,self.row)
+            self.assertEqual(label,'Alpha, raw')
+            self.assertEqual(len(result['_favorite_row_digest']),64)
+            visible.assert_called_once()
+        with patch.object(f,'_own_value'),patch.object(f,'_named',return_value=(data,self.edit,self.entries,'Alpha, raw')), \
+             patch.object(f,'_complete',side_effect=f.SearchBlocked('favorite_search_complete_rows_unverified')), \
+             patch.object(f,'_visible') as visible,self.assertRaises(f.SearchBlocked):
+            f._result(self.active,None,receipt)
+        visible.assert_not_called()
+
+    def test_confirmation_visibility_change_requires_new_ticket(self):
+        proven=replace(self.receipt,candidate=tuple(self.row[1:6]),entries=self.entries,label='Alpha, raw')
+        with patch.object(f,'_result',return_value=({'_favorite_result_visibility':'visible_only'},self.row,self.entries,'Alpha, raw')), \
+             self.assertRaisesRegex(f.SearchBlocked,'results_changed'):
+            f.verify_search(self.active,None,proven)
+
+    def test_exact_native_row_open_uses_one_ack_no_replay_no_unverified_candidate(self):
+        from app.uia.automatic_navigation import FilteredListProof
+        proof=FilteredListProof(self.active.shell,self.active.identity,self.active.geometry,'Alpha','Alpha',
+            self.receipt.edit,self.entries,favorite_filtered=True)
+        data={**self.frame,'_query_list_proof':proof,'_uia_exact_result':tuple(self.row[1:6]),
+              '_favorite_result_visibility':'visible_only','_favorite_row_digest':'a'*64}
+        child=Mock();child.stdin.write.return_value=1;guard=Mock()
+        with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+             patch.object(f,'_line',side_effect=['ready','favorite_search_open_dispatched']):
+            f.dispatch_open(self.active.shell,data,self.row,guard)
+        self.assertEqual(launch.call_args.args[0][2:4],['favorite_search_open','Alpha'])
+        self.assertTrue(launch.call_args.args[0][-1].endswith(';'+'a'*64))
+        child.stdin.write.assert_called_once_with(b'1');launch.assert_called_once()
+        self.assertEqual(guard.call_count,2)
+        with patch.object(f.subprocess,'Popen') as launch,self.assertRaises(f.SearchBlocked):
+            f.dispatch_open(self.active.shell,{**data,'_favorite_row_digest':'not-a-digest'},self.row,guard)
+        launch.assert_not_called()
+        child.reset_mock()
+        with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+             patch.object(f,'_line',side_effect=['ready','favorite_search_open_dispatch_unconfirmed']),self.assertRaises(f.SearchBlocked):
+            f.dispatch_open(self.active.shell,data,self.row,guard)
+        child.stdin.write.assert_called_once_with(b'1');launch.assert_called_once()
+
+    def test_native_visible_and_open_proof_distinct_from_full_list(self):
+        source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
+        native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
+        self.assertIn('favorite_search_visible_verified',native)
+        self.assertIn('if(rows.size()!=1)',native)
+        self.assertIn('standard_list_count()',native)
+        self.assertIn('GetScrollInfo(hwnd,bar,&info)',native)
+        self.assertIn('get_CurrentVerticalScrollPercent',native)
+        self.assertIn('get_accChildCount',native)
+        opener=native.split('auto label_equal=',1)[1].split('// The visual/provider tree alone',1)[0]
+        self.assertIn('label_equal(label.text.get())',opener)
+        self.assertIn('at_selected_point',opener)
+        self.assertIn('ElementFromPoint(point',opener)
+        self.assertLess(opener.index("std::getchar()!='1'"),opener.index('SetCursorPos(point.x,point.y)'))
+        self.assertLess(opener.index('prove(true)'),opener.index('SendInput(ARRAYSIZE(click)'))
+        self.assertEqual(opener.count('SendInput(ARRAYSIZE(click)'),1)
+        self.assertNotIn('search_key(',opener)
 
     def test_fresh_search_slot_rebinds_provider_before_focus_and_observes_value(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()

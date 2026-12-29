@@ -157,6 +157,24 @@ test("favorite search uses durable ID despite stale recent; known kind mismatch 
   assert.equal(f.calls.filter(c=>c.path.startsWith("/room?")).length,0);
   assert.equal(f.el("recent").dataset.listState,"stale");assert.match(f.el("recent").children[0].children[0].textContent,/다른 방/);
 });
+test("visible-only favorite explicitly warns about hidden duplicate rows and uses distinct confirmation",async()=>{
+  for(const accepted of [true,false]){
+    const f=fixture(true,{"/rooms":body=>{
+      if(body?.action==="favorite_open")return {...favoriteCandidate(),state:"favorite_visible_candidate",verification:"visible_only"};
+      if(body?.action==="favorite_confirm_visible")return favoriteOpened();
+      if(body?.action==="favorite_cancel")return {state:"favorite_cancelled",favorite_id:serverFavorite};
+      if(body)throw Error("unexpected action");
+      return listed([{id:serverFavorite,name:"테스트 방",kind:"group",can_open:false}]);
+    }});
+    await flush();await f.el("rooms-refresh").fire("click");
+    let prompt;f.world.window.confirm=text=>{prompt=text;return accepted;};
+    await f.el("favorites").children[0].children[0].fire("click");
+    assert.match(prompt,/화면 밖에 같은 이름/);
+    assert.match(prompt,/전체 결과의 유일성은 확인하지 못했습니다/);
+    assert.match(prompt,/합성 서버 검색 미리보기/);
+    assert.deepEqual(f.calls.filter(c=>c.path==="/rooms"&&c.body).map(c=>c.body.action),["favorite_open",accepted?"favorite_confirm_visible":"favorite_cancel"]);
+  }
+});
 test("ambiguous server search stops without confirmation; durable favorite remains explicitly removable",async()=>{
   let saved=true;const other="G".repeat(32);
   const f=fixture(true,{"/rooms":body=>{

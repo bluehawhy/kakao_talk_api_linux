@@ -5006,13 +5006,19 @@
           const candidate=await request("/rooms",{action:"favorite_open",id:saved.id});
           if(!stillCurrent())return;
           if(await handleFavoriteFailure(candidate,saved,stillCurrent,stale))return;
-          if(candidate?.state!=="favorite_candidate"||candidate.favorite_id!==saved.id||candidate.name!==saved.name||
+          const visibleOnly=candidate?.state==="favorite_visible_candidate"&&candidate.verification==="visible_only";
+          if((!visibleOnly&&candidate?.state!=="favorite_candidate")||
+             (candidate?.state==="favorite_candidate"&&candidate.verification&&candidate.verification!=="complete")||
+             candidate.favorite_id!==saved.id||candidate.name!==saved.name||
              !safeId(candidate.confirmation_id)||typeof candidate.label!=="string"||!candidate.label||
              [...candidate.label].length>4096)throw Error("favorite_candidate_unverified");
           // Native confirmation is plain text: provider text is never HTML.
-          const accepted=window.confirm("검색에서 확인한 다음 항목이 저장한 즐겨찾기 방인가요?\n"+candidate.label+"\n확인하면 방을 열고 최근 목록을 다시 확인합니다.");
+          const accepted=window.confirm((visibleOnly
+            ?"현재 화면에 보이는 검색 결과 1개만 확인했습니다. 화면 밖에 같은 이름의 채팅방이 있을 수 있어 전체 결과의 유일성은 확인하지 못했습니다. 아래 항목이 저장한 즐겨찾기 방인지 직접 확인한 뒤에만 열어 주세요.\n"
+            :"검색에서 확인한 다음 항목이 저장한 즐겨찾기 방인가요?\n")
+            +candidate.label+"\n확인하면 이 항목만 열고 최근 목록을 다시 확인합니다.");
           if(!stillCurrent())return;
-          const d=await request("/rooms",{action:accepted?"favorite_confirm":"favorite_cancel",
+          const d=await request("/rooms",{action:accepted?(visibleOnly?"favorite_confirm_visible":"favorite_confirm"):"favorite_cancel",
             id:candidate.confirmation_id,favorite_id:saved.id});
           if(!stillCurrent())return;
           if(!accepted){

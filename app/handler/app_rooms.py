@@ -57,6 +57,10 @@ _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_filter_unverified","favorite_search_complete_unverified",
     "favorite_search_complete_pane_unverified","favorite_search_complete_scroll_unverified",
     "favorite_search_complete_rows_unverified","favorite_search_complete_count_unverified",
+    "favorite_search_complete_walker_unavailable",
+    "favorite_search_visible_unverified","favorite_search_open_target_unverified",
+    "favorite_search_open_label_changed","favorite_search_open_point_unverified",
+    "favorite_search_open_dispatch_unconfirmed",
     "favorite_search_results_unverified","favorite_search_results_ambiguous",
     "favorite_search_results_changed","favorite_search_label_unverified",
     "favorite_search_window_unverified","favorite_search_window_changed",
@@ -578,7 +582,7 @@ class AppRooms:
         return {"state":"recent","list_state":"read","rooms":recent,"favorites":favorites,"favorite_scope":"shared"}
 
     def action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
-        if action in {"favorite_open","favorite_confirm","favorite_cancel"}:
+        if action in {"favorite_open","favorite_confirm","favorite_confirm_visible","favorite_cancel"}:
             try:
                 result=self._favorite_action(owner,action,ticket,authorize,principal=principal,
                                              favorite_id=favorite_id,refresh_guard=refresh_guard)
@@ -708,8 +712,10 @@ class AppRooms:
                             "favorite_id":ticket,"confirmation_id":nonce,"can_cancel":True}
                 nonce=secrets.token_urlsafe(24)
                 session.favorite_search=(nonce,ticket,record.copy(),receipt,self.clock()+120)
-                return {"state":"favorite_candidate","favorite_id":ticket,"confirmation_id":nonce,
-                        "name":record["name"],"label":receipt.label}
+                visibility=getattr(receipt,"visibility","complete")
+                state="favorite_visible_candidate" if visibility=="visible_only" else "favorite_candidate"
+                return {"state":state,"favorite_id":ticket,"confirmation_id":nonce,
+                        "name":record["name"],"label":receipt.label,"verification":visibility}
             previous=session.favorite_search
             if previous is None or not secrets.compare_digest(ticket,previous[0]) or favorite_id!=previous[1]:
                 reject("app_room_ticket_expired")
@@ -719,7 +725,10 @@ class AppRooms:
                 reject("app_room_ticket_expired")
             # A cancel-only proof cannot authorize open; preserve its sole
             # cleanup option until explicit cancellation/expiry.
-            if action=="favorite_confirm" and receipt.candidate is None:
+            visibility=getattr(receipt,"visibility","complete")
+            if (action!="favorite_cancel" and (receipt.candidate is None or
+                    visibility not in {"complete","visible_only"} or
+                    (action=="favorite_confirm_visible")!=(visibility=="visible_only"))):
                 return {"state":"favorite_blocked","stage":"search_recheck",
                         "reason":"app_favorite_search_unverified","favorite_id":fid,
                         "confirmation_id":ticket,"can_cancel":True}
