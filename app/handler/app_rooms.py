@@ -116,6 +116,8 @@ _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_focus_acquisition_unverified","favorite_search_focus_acquisition_unconfirmed",
     "favorite_search_focus_context_unverified","favorite_search_focusability_unverified",
     "favorite_search_focus_modal_unverified","favorite_search_focus_foreign_caret",
+    "favorite_search_departed_room_unverified","favorite_search_focus_departed_caret_unverified",
+    "favorite_search_focus_departed_caret_other_root",
     "favorite_search_focus_caret_scope_unverified","favorite_search_focus_recovery_pointer_unverified",
     "favorite_search_focus_caret_native_editor","favorite_search_focus_caret_hit_conflict",
     "favorite_search_focus_caret_tree_unverified","favorite_search_focus_caret_slot_conflict",
@@ -762,6 +764,32 @@ class AppRooms:
         return (first.focus.pid,first.focus.process_start,first.native.pid,first.native.process_start)==(
                 second.focus.pid,second.focus.process_start,second.native.pid,second.native.process_start)
 
+    def _favorite_departed_room(self,session,records,authorize):
+        """One-operation receipt of the exact favorite room we are leaving.
+
+        The source is an existing *current* favorite token and previous
+        complete native-window pin of this registered viewer, not any
+        same-title background window. A read-only source is not edited or
+        closed by a main activation/search, so do not demand its composer
+        Value provider just to switch away. All shared pending/draft/screen
+        guards still run before this receipt and each actual operation.
+        """
+        if not session.active or not session.favorite_windows:
+            return None
+        focus=session.active[1]
+        candidates=[pin for fid,pin in session.favorite_windows.items()
+                    if records.get(fid)==pin.record and pin.target.focus==focus]
+        if len(candidates)!=1 or _x11_foreground()!=focus.window:
+            return None
+        pin=candidates[0]
+        authorize()
+        observed=self._favorite_existing_target(pin.record,authorize)
+        if (observed is None or observed.identity()!=pin.target.identity() or
+                not observed.native.foreground or self.current.focus(authorize)!=focus):
+            reject("app_favorite_room_changed")
+        readonly=(len(session.active)==3 and session.active[2]=="read_only" and pin.read_only)
+        return observed,readonly
+
     def _favorite_existing_target(self,record,authorize):
         """Read ONLY identity of a unique existing window, not its content."""
         authorize()
@@ -1083,7 +1111,12 @@ class AppRooms:
                     authorize()
                     reason="app_favorite_search_ambiguous" if getattr(exc,"code",None)=="app_favorite_search_ambiguous" else "app_favorite_room_changed"
                     return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":ticket}
-                self._empty_foreground(authorize)
+                departed=self._favorite_departed_room(session,records,authorize)
+                if departed is None or not departed[1]:
+                    self._empty_foreground(authorize)
+                # The exact verified active read-only source remains open.
+                # Revisit its identity after bringing main forward, but
+                # never read or mutate the source composer for focus transfer.
                 self._invalidate_all_room_bindings()
                 try:
                     active=self._refresh_main(authorize)
@@ -1091,7 +1124,8 @@ class AppRooms:
                     authorize()
                     return {"state":"favorite_blocked","stage":"search","reason":"app_main_activation_unverified","favorite_id":ticket}
                 try:
-                    receipt=begin_search(active,self.current.hybrid,record["name"])
+                    receipt=begin_search(active,self.current.hybrid,record["name"],
+                                         **({"departed_room":departed[0]} if departed is not None else {}))
                 except SearchBlocked as exc:
                     _favorite_native_cause("search",exc)
                     if exc.receipt is None:
