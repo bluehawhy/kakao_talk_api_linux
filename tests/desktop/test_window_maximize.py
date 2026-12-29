@@ -203,6 +203,79 @@ class DisplayModeTests(unittest.TestCase):
         self.assertEqual(self.exact.call_args_list,[call(self.target,"maximize",ANY),call(self.target,"restore",ANY)])
         self.run.assert_not_called()
 
+    def test_private_render_observation_normal_size_change_does_not_claim_maximized(self):
+        # Live room B: exact native maximize ACK, but Openbox settles normal
+        # at 861x634 instead of 853x600. Geometry and identity alone only
+        # permit a subsequent read-only paint check, not maximize success.
+        self.target=wm.Window(17,62,"start","synthetic room");self.active.return_value=self.target
+        focus=Focus(17,17,self.target.title,62,"start")
+        before=wm.Geometry(self.full.area,(213,100,1066,700),(853,600),(213,100))
+        after=wm.Geometry(self.full.area,(0,0,861,634),(861,634),(0,0))
+        native_before=ws.Native(101,32,"123456",(213,100,861,634),True)
+        native_after=ws.Native(101,32,"123456",(0,0,861,634),True)
+        bound=ws.Target("room",focus,native_before,before.client_origin+before.client_size)
+        self.axes.return_value=frozenset()
+        self.native_zoom.return_value=False
+        def dispatch(target,action,approve):
+            self.dispatch_mode(target,action,approve)
+            self.native.return_value=after
+            return bound
+        self.exact.side_effect=dispatch
+        for enabled in (False,True):
+            self.native.return_value=before
+            with patch.object(wm,"_native_position",return_value="normal"), \
+                 patch.object(ws,"_native_probe",return_value=native_after) as probe, \
+                 patch.object(ws,"_x11_foreground",return_value=17), \
+                 patch.object(app_account,"_installed_main_mapping",return_value=True):
+                result=wm.display_mode(self.auth,"maximize",verify_render_resize=enabled)
+            self.assertEqual((result["state"],result["mode"],result["reason"]),
+                             ("blocked","normal","window_maximize_not_applied"))
+            self.assertEqual(result["geometry"]["before"],[853,600])
+            self.assertEqual(result["geometry"]["after"],[861,634])
+            if enabled:
+                self.assertTrue(result["render_resize_verified"])
+                self.assertIsInstance(result["_render_resize_witness"],wm._RenderResizeWitness)
+                self.assertEqual(result["_render_resize_witness"].target.native,native_after)
+                self.assertGreaterEqual(probe.call_count,3)
+            else:
+                self.assertNotIn("render_resize_verified",result)
+                self.assertNotIn("_render_resize_witness",result)
+                probe.assert_not_called()
+        self.assertEqual(self.exact.call_count,2)  # one per independent invocation
+        self.run.assert_not_called()
+
+    def test_private_render_observation_rejects_wrong_identity_and_unsettled_geometry(self):
+        self.target=wm.Window(17,62,"start","synthetic room");self.active.return_value=self.target
+        focus=Focus(17,17,self.target.title,62,"start")
+        before=wm.Geometry(self.full.area,(213,100,1066,700),(853,600),(213,100))
+        after=wm.Geometry(self.full.area,(0,0,861,634),(861,634),(0,0))
+        original=ws.Native(101,32,"123456",(213,100,861,634),True)
+        actual=ws.Native(101,32,"123456",(0,0,861,634),True)
+        bound=ws.Target("room",focus,original,before.client_origin+before.client_size)
+        self.native.return_value=after
+        for changed in (ws.Native(102,32,"123456",actual.rect,True),
+                        ws.Native(101,99,"123456",actual.rect,True),
+                        ws.Native(101,32,"654321",actual.rect,True),
+                        ws.Native(101,32,"123456",actual.rect,False),
+                        ws.Native(101,32,"123456",(300,0,861,634),True)):
+            with patch.object(wm,"_native_position",return_value="normal"), \
+                 patch.object(ws,"_native_probe",return_value=changed), \
+                 patch.object(ws,"_x11_foreground",return_value=17), \
+                 patch.object(app_account,"_installed_main_mapping",return_value=True):
+                self.assertIsNone(wm._normal_render_resize_witness(self.target,before,after,bound,self.auth))
+        for invalid in (before,
+                        wm.Geometry(before.area,(0,0,860,607),(860,607),(0,0)),
+                        wm.Geometry(before.area,(500,200,1361,834),(861,634),(500,200)),
+                        self.full):
+            with patch.object(ws,"_native_probe") as probe:
+                self.assertIsNone(wm._normal_render_resize_witness(self.target,before,invalid,bound,self.auth))
+                probe.assert_not_called()
+        with patch.object(wm,"_native_position",return_value="normal"), \
+             patch.object(ws,"_native_probe",return_value=actual), \
+             patch.object(ws,"_x11_foreground",return_value=99), \
+             patch.object(app_account,"_installed_main_mapping",return_value=True):
+            self.assertIsNone(wm._normal_render_resize_witness(self.target,before,after,bound,self.auth))
+
     def test_focus_change_does_not_resize_new_window(self):
         self.active.side_effect = [self.target, self.target, self.target, wm.Window(18,62,"start","다른 창")]
         self.axes.return_value = frozenset()
