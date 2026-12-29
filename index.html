@@ -4680,13 +4680,20 @@
           running=job;
           job.controller=typeof AbortController==="function"?new AbortController():null;
           const started=Date.now();
-          const timer=setTimeout(()=>{
+          let timer;
+          job.phase=label=>{
+            if(job.expired||running!==job)throw Error("room_queue_timeout");
+            clearTimeout(timer);
+            job.label=label;
+            showQueue();
+            timer=setTimeout(()=>{
             if(running!==job)return;
             job.expired=true;
             job.controller?.abort();
             finishFavoriteChoice(pendingFavoriteChoice,null);
           },30000);
-          showQueue();
+          };
+          job.phase(job.label);
           try{await run(job.work);}
           finally{
             clearTimeout(timer);
@@ -5264,11 +5271,29 @@
         if(room)roomNeedsReview=true;
         const stale=message=>{if(stillCurrent()){markListStale(message);say(message);}};
         try{
-          const candidate=await request("/rooms",{action:"favorite_open_auto",id:saved.id});
+          let candidate=await request("/rooms",{action:"favorite_prepare_auto",id:saved.id});
+          if(!stillCurrent())return;
+          if(candidate?.state==="favorite_ready"){
+            if(candidate.favorite_id!==saved.id||!safeId(candidate.confirmation_id))throw Error("favorite_candidate_unverified");
+            running.phase("검색 결과 열기");
+            candidate=await request("/rooms",{action:"favorite_select_auto",id:candidate.confirmation_id,favorite_id:saved.id});
+            if(candidate?.state==="favorite_reactivated"&&(candidate.cleanup!==true||candidate.room_access!=="read_only"))
+              throw Error("favorite_result_unverified");
+          }
           if(!stillCurrent())return;
           if(await handleFavoriteFailure(candidate,saved,stillCurrent,stale))return;
           if(candidate?.state==="favorite_reactivated"){
-            await acceptReactivatedFavorite(candidate,saved,stillCurrent);return;
+            if(candidate.cleanup===true)running.phase("대화 읽기");
+            await acceptReactivatedFavorite(candidate,saved,stillCurrent);
+            if(candidate.cleanup===true&&stillCurrent()&&room===candidate.room_id){
+              running.phase("검색어 정리");
+              try{
+                const cleaned=await request("/rooms",{action:"favorite_cleanup_auto",id:room,favorite_id:saved.id});
+                if(cleaned?.state!=="favorite_cleaned"||cleaned.favorite_id!==saved.id)throw Error("cleanup");
+                if(stillCurrent())say("검색어 정리 완료 · 최근 목록은 새로고침해 주세요.");
+              }catch(_){if(stillCurrent()){roomNeedsReview=true;say("검색어 정리를 확인하지 못했어요. 목록을 새로고침해 주세요.");}}
+            }
+            return;
           }
           if(candidate?.state==="favorite_existing_candidate"){
             if(candidate.verification!=="existing_window"||candidate.favorite_id!==saved.id||candidate.name!==saved.name||
