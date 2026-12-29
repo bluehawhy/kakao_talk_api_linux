@@ -494,7 +494,7 @@ void MainWindow::updateControls(){
     refreshRooms_->setEnabled(canRefresh);
     recent_->setEnabled(roomNavigation);
     // A saved ID may request a fresh explicit search, never reuse an old room ticket.
-    favorites_->setEnabled(canRefresh&&!roomCleanupPending_);
+    favorites_->setEnabled(accountLoggedIn_&&canRefresh&&!roomCleanupPending_);
     auto selected=recent_->selectedItems();if(selected.isEmpty())selected=favorites_->selectedItems();
     const auto selectedRow=selected.size()==1?selected.first()->data(Qt::UserRole).toJsonObject():QJsonObject();
     const bool canChange=!selectedRow.isEmpty()&&(selectedRow.value("favorite").toBool()||selectedRow.value("can_open").toBool());
@@ -539,7 +539,7 @@ void MainWindow::connectServer(){
     request("POST","/v1/desktop-app/session",{},[this](const ApiResult &r){
         const QString token=r.body.value("session_token").toString();
         if(!r.ok()||token.isEmpty()){fail(r,tr("서버 연결"));return;}
-        api_->setViewerToken(token.toUtf8());resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 설치 상태 확인 중…"));refreshInstallation();
+        api_->setViewerToken(token.toUtf8());resetRoom();clearRoomLists();connected_=true;status(tr("등록 기기 서버 연결 완료. 저장된 즐겨찾기 확인 중…"));readInitialFavorites();
     });
 }
 void MainWindow::disconnectServer(){
@@ -628,10 +628,43 @@ void MainWindow::markRoomsStale(){
         auto *item=favorites_->item(i);auto row=item->data(Qt::UserRole).toJsonObject();
         row["can_open"]=false;item->setData(Qt::UserRole,row);
     }
-    recentListStatus_->setText(recent_->count()||favorites_->count()?tr("이전 목록 · 목록 새로고침 필요"):tr("목록 새로고침을 눌러 주세요."));
+    recentListStatus_->setText(initialFavoritesState_==2?tr("저장된 즐겨찾기를 확인하지 못했습니다. 목록 새로고침 필요"):
+        recent_->count()?tr("이전 목록 · 목록 새로고침 필요"):
+        initialFavoritesState_==1?tr("저장된 즐겨찾기 %1개 · 최근 목록 새로고침 필요").arg(favorites_->count()):
+        favorites_->count()?tr("이전 목록 · 목록 새로고침 필요"):tr("목록 새로고침을 눌러 주세요."));
 }
 void MainWindow::clearRoomLists(){
-    recent_->clear();favorites_->clear();markRoomsStale();
+    initialFavoritesState_=0;recent_->clear();favorites_->clear();markRoomsStale();
+}
+void MainWindow::readInitialFavorites(){
+    if(!connected_||busy_||!api_->hasViewerToken())return;
+    request("GET","/v1/desktop-app/favorites",{},[this](const ApiResult &r){
+        const auto saved=r.body.value("favorites").toArray();
+        bool valid=r.ok()&&r.body.size()==3&&r.body.value("state")=="favorites"&&r.body.value("favorite_scope")=="shared"&&
+            r.body.value("favorites").isArray();
+        QSet<QString> seen;
+        for(const auto &value:saved){
+            const auto row=value.toObject();const auto id=row.value("id").toString();
+            if(!value.isObject()||row.size()!=7||!validFavoriteRow(row)||row.value("label")!=row.value("name")||
+                !row.value("can_open").isBool()||row.value("can_open")!=false||seen.contains(id)){valid=false;break;}
+            seen.insert(id);
+        }
+        if(valid){
+            favorites_->clear();
+            for(const auto &value:saved){
+                const auto row=value.toObject();const auto title=row.value("name").toString();
+                auto *item=new QListWidgetItem(QStringLiteral("★ ")+title,favorites_);
+                item->setData(Qt::UserRole,row);item->setData(Qt::AccessibleTextRole,tr("즐겨찾기: %1").arg(title));
+            }
+            initialFavoritesState_=1;
+        }else{
+            initialFavoritesState_=2;
+        }
+        // Metadata does not establish a live recent-list or native-window ticket.
+        markRoomsStale();
+        if(!r.ok()&&r.status==401)fail(r,tr("저장된 즐겨찾기 조회"));
+        refreshInstallation();
+    });
 }
 void MainWindow::refreshRooms(){loadRooms(true);}
 void MainWindow::readRoomsForeground(){loadRooms(false);}
@@ -675,7 +708,7 @@ void MainWindow::applyRooms(const QJsonObject &receipt){
     recent_->clear();favorites_->clear();
     const auto saved=receipt.value("favorites").toArray();
     populate(recent_,receipt.value("rooms").toArray(),5,false);populate(favorites_,saved,saved.size(),true);
-    roomsFresh_=true;installationTimer_->stop();
+    initialFavoritesState_=1;roomsFresh_=true;installationTimer_->stop();
     const auto note=tr("최근 채팅 %1개 확인 (최대 5개)").arg(recent_->count());
     recentListStatus_->setText(note);status(note+tr(". 확인된 항목을 선택하면 채팅방이 열립니다."));
 }
@@ -713,7 +746,7 @@ bool MainWindow::acceptReactivated(const QJsonObject &receipt,const QString &id,
     readRoom();return true;
 }
 void MainWindow::openFavorite(QListWidgetItem *item){
-    if(roomCleanupPending_||!item||item->listWidget()!=favorites_||!connected_||!api_->hasDeviceToken()||!api_->hasViewerToken()||
+    if(!accountLoggedIn_||roomCleanupPending_||!item||item->listWidget()!=favorites_||!connected_||!api_->hasDeviceToken()||!api_->hasViewerToken()||
        busy_||favoriteFlow_||prepareFlow_||staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty())return;
     const auto row=item->data(Qt::UserRole).toJsonObject();
     if(!validFavoriteRow(row)){status(tr("즐겨찾기 등록 정보가 정확하지 않습니다. 목록을 새로고침하세요."));return;}
@@ -743,7 +776,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
             if(clearQuery.exec()!=QMessageBox::Yes){
                 finishFavorite(tr("검색어를 정리하지 않았습니다. 화면 연결에서 확인해 주세요."));return;
             }
-            if(!favoriteFlow_||!connected_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
+            if(!favoriteFlow_||!connected_||!accountLoggedIn_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
                staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()){
                 finishFavorite(tr("서버 연결 또는 작성 상태가 변경되었습니다. 검색어를 정리하지 않습니다."));return;
             }
@@ -776,7 +809,7 @@ void MainWindow::openFavorite(QListWidgetItem *item){
         const bool accepted=confirm.exec()==QMessageBox::Yes;
         // The session/selection cannot change within this modal flow; the
         // server also consumes an exact, one-use confirmation bound to it.
-        if(!favoriteFlow_||!connected_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
+        if(!favoriteFlow_||!connected_||!accountLoggedIn_||!api_->hasDeviceToken()||!api_->hasViewerToken()||busy_||
            staged_||draftUncertain_||!pendingId_.isEmpty()||!composerText(compose_).isEmpty()){
             finishFavorite(tr("서버 연결 또는 작성 상태가 변경되었습니다. 채팅방을 열지 않았습니다."));return;
         }

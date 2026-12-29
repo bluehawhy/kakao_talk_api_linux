@@ -21,20 +21,20 @@ const list=()=>({state:"recent",list_state:"read",favorite_scope:"shared",rooms:
 const http=(status,data)=>({httpStatus:status,data});
 const flush=()=>new Promise(resolve=>setImmediate(resolve));
 function fixture(overrides={},initialStorage={},navigatorMock=undefined){
-  const nodes={},calls=[],stored={...initialStorage},get=id=>nodes[id]??=new Node(),el=id=>get("app-"+id);
-  const routes={"/device/check":validDevice,"/session":sessionReceipt,"/status":ready,"/rooms":list,"/session/logout":()=>({logged_out:true}),...overrides};
+  const nodes={},calls=[],events={},stored={...initialStorage},get=id=>nodes[id]??=new Node(),el=id=>get("app-"+id);
+  const routes={"/device/check":validDevice,"/session":sessionReceipt,"/favorites":()=>({state:"favorites",favorite_scope:"shared",favorites:[]}),"/status":ready,"/rooms":list,"/session/logout":()=>({logged_out:true}),...overrides};
   const world={Date,URL,navigator:navigatorMock,token:"",manualRetryButtons:[get("screen-privilege-retry"),get("developer-privilege-retry")],privilegeCleanup:Promise.resolve(),manualStatus(){},validPrivilegeReceipt:()=>false,setSession(){},closePrivileged:()=>Promise.resolve(),queuePrivilegeLogout:()=>Promise.resolve(),destroyViewerFrame(){},connectViewer(){},
-    location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",localStorage:{getItem:k=>stored[k]??null,setItem:(k,v)=>stored[k]=String(v),removeItem:k=>delete stored[k]},document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(){}},crypto:{randomUUID:()=>pending},clearTimeout(){},setTimeout(){},
+    location:{origin:"https://app.bluewaikiki.top"},apiBase:"https://api.bluewaikiki.top/kakao_talk",localStorage:{getItem:k=>stored[k]??null,setItem:(k,v)=>stored[k]=String(v),removeItem:k=>delete stored[k]},document:{getElementById:get,createElement:()=>new Node()},window:{confirm:()=>true,addEventListener(name,fn){events[name]=fn;}},crypto:{randomUUID:()=>pending},clearTimeout(){},setTimeout(){},
     fetch:async(url,opts)=>{const rawPath=url.split("/v1/desktop-app")[1],path=rawPath==="/rooms?foreground_only=true"?"/rooms":rawPath,body=opts.body?JSON.parse(opts.body):undefined;calls.push({path,rawPath,body,opts,chatHidden:el("chat-layout").hidden});const result=await (path==="/rooms/refresh"?(routes[path]?.(body,opts)??routes["/rooms"]?.(undefined,opts)):routes[path]?.(body,opts));const code=result?.httpStatus|| (result?200:404);return {ok:code>=200&&code<300,status:code,json:async()=>result?.data||result||{detail:{code:"not_found"}}};}};
-  vm.createContext(world);vm.runInContext(normalize+general,world);return {el,calls,stored,world};
+  vm.createContext(world);vm.runInContext(normalize+general,world);return {el,calls,stored,world,events};
 }
 const paths=f=>f.calls.map(c=>c.path);
 function assertNoOpenOrSend(f){assert.equal(f.calls.filter(c=>c.body?.action||c.path==="/action").length,0);}
 test("valid registered cookie auto-connects once, list only after explicit refresh",async()=>{
   let complete;const f=fixture({"/rooms":()=>new Promise(resolve=>complete=resolve)});await flush();
-  assert.deepEqual(paths(f),["/device/check","/session","/status"]);
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);
   const refresh=f.el("rooms-refresh").fire("click");await flush();
-  assert.deepEqual(paths(f),["/device/check","/session","/status","/rooms/refresh"]);
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status","/rooms/refresh"]);
   assert.equal(f.calls.at(-1).chatHidden,false,"verified login reveals chat before the list reply");
   assert.equal(f.calls.at(-1).rawPath,"/rooms/refresh");assert.deepEqual(f.calls.at(-1).body,{});
   assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("compose").disabled,true);assert.equal(f.el("recent").dataset.listState,"loading");
@@ -74,15 +74,15 @@ test("changed registration scope between check and session never loads another s
 });
 test("unverified account never opens or lists chat automatically; manual status confirmation reveals ready workspace",async()=>{
   let loaded=false;const f=fixture({"/status":()=>loaded?ready():{installation:{client_ready:true,label:"대기"},account_state:"login_required",account_state_reason:"uia_verified"}});await flush();
-  assert.deepEqual(paths(f),["/device/check","/session","/status"]);assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("rooms-refresh").disabled,false);
-  loaded=true;await f.el("status-refresh").fire("click");assert.deepEqual(paths(f),["/device/check","/session","/status","/status"]);assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);assert.equal(f.el("chat-layout").hidden,false);assert.equal(f.el("rooms-refresh").disabled,false);
+  loaded=true;await f.el("status-refresh").fire("click");assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status","/status"]);assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
 });
 test("explicit disconnect remains effective until a manual connect or the next load",async()=>{
   const f=fixture();await flush();await f.el("disconnect").fire("click");await flush();assert.equal(f.el("connect").hidden,false);assert.equal(f.el("chat-layout").hidden,true);assert.equal(f.calls.filter(c=>c.path==="/session").length,1);assert.equal(f.calls.filter(c=>c.path==="/session/logout").length,1);
   await f.el("connect").fire("click");assert.equal(f.calls.filter(c=>c.path==="/session").length,2);assert.equal(f.el("chat-layout").hidden,false);assertNoOpenOrSend(f);
 });
 test("reload with previous uncertain send auto-connects only to status; no automatic list/open/send or pending removal",async()=>{
-  const f=fixture({}, {"kakaoGeneralPending-v1":pending});await flush();assert.deepEqual(paths(f),["/device/check","/session","/status"]);assert.equal(f.el("check-send").disabled,false);assert.equal(f.el("send").disabled,true);assert.equal(f.stored["kakaoGeneralPending-v1"],pending);assertNoOpenOrSend(f);
+  const f=fixture({}, {"kakaoGeneralPending-v1":pending});await flush();assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);assert.equal(f.el("check-send").disabled,false);assert.equal(f.el("send").disabled,true);assert.equal(f.stored["kakaoGeneralPending-v1"],pending);assertNoOpenOrSend(f);
 });
 
 test("connection badge reflects transport state, never localized room/account status",async()=>{
@@ -157,4 +157,83 @@ test("successful status header groups title, diagnostic, state and status contro
   for(const id of ["app-account-diagnostic","app-install-status","app-archive-status","app-status-refresh"])assert.ok(header.includes('id="'+id+'"'));
   assert.match(header,/aria-describedby="app-account-help"/);
   assert.match(html,/#general-app #app-account-help\[data-compact="yes"\].*clip:rect/);
+});
+
+const metadataFavorite=(id="F".repeat(32),name="저장된 합성 방",kind="group")=>({id,favorite_id:id,name,label:name,kind,favorite:true,can_open:false});
+const metadataList=(items=[metadataFavorite()])=>({state:"favorites",favorite_scope:"shared",favorites:items});
+test("initial connection loads metadata before login status, no native rooms action and login guard remains",async()=>{
+  let finishStatus,readyNow=false;
+  const f=fixture({"/favorites":()=>metadataList(),"/status":()=>readyNow?ready():new Promise(resolve=>finishStatus=resolve)});
+  await flush();
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);
+  assert.equal(f.calls[2].opts.method,"GET");assert.equal(f.calls[2].opts.headers.Authorization,"Bearer "+session);
+  assert.equal(f.el("favorites").children[0].children[0].textContent,"저장된 합성 방");
+  assert.equal(f.el("favorites").children[0].children[0].disabled,true);
+  assert.equal(f.el("recent").children.length,0);assert.notEqual(f.el("recent").dataset.listState,"verified");
+  finishStatus({account_state:"login_required",account_state_reason:"uia_verified"});await flush();
+  assert.equal(f.el("favorites").children[0].children[0].disabled,true);
+  await f.el("favorites").children[0].children[0].fire("click");assertNoOpenOrSend(f);
+  readyNow=true;await f.el("status-refresh").fire("click");
+  assert.equal(f.el("favorites").children[0].children[0].disabled,false);
+  assert.equal(f.calls.filter(c=>c.path.startsWith("/rooms")).length,0);
+});
+test("initial saved favorite is usable before manual refresh and reloaded on explicit reconnect",async()=>{
+  const id="F".repeat(32),rid="R".repeat(32);let loaded=0;
+  const f=fixture({"/favorites":()=>{loaded++;return metadataList([metadataFavorite(id,"저장된 합성 방")]);},
+    "/rooms":body=>{assert.deepEqual(body,{action:"favorite_open",id});return {state:"favorite_reactivated",favorite_id:id,name:"저장된 합성 방",room_id:rid,room_kind:"group",room_access:"read_only"};},
+    ["/room?room_id="+rid]:()=>({state:"room",room_id:rid,name:"저장된 합성 방",room_access:"read_only",messages:[{status:"read",text:"synthetic",direction:"incoming"}]})});
+  await flush();assert.equal(f.el("favorites").children[0].children[0].disabled,false);
+  await f.el("favorites").children[0].children[0].fire("click");
+  assert.equal(f.el("messages").children.length,1);assert.equal(f.el("send").disabled,true);
+  assert.equal(f.calls.filter(c=>c.path==="/rooms/refresh").length,0);
+  await f.el("disconnect").fire("click");assert.equal(f.el("favorites").children.length,0);
+  await f.el("connect").fire("click");assert.equal(loaded,2);
+  assert.equal(f.el("favorites").children.length,1);assert.equal(f.el("recent").children.length,0);
+});
+test("malformed or unavailable initial metadata never proves empty or triggers native reads; 401 fails closed",async()=>{
+  const f0=metadataFavorite(),variants=[
+    {...metadataList(),rooms:[]},metadataList([f0,f0]),metadataList([{...f0,favorite_id:"X".repeat(32)}]),
+    metadataList([{...f0,label:"private preview"}]),metadataList([{...f0,name:"bad\nname"}]),
+    metadataList([{...f0,kind:"bad"}]),metadataList([{...f0,can_open:true}]),
+    metadataList([{...f0,favorite:false}]),metadataList([{...f0,id:"bad",favorite_id:"bad"}]),
+    http(503,{detail:{code:"unavailable"}})];
+  for(const result of variants){
+    const f=fixture({"/favorites":()=>result});await flush();
+    assert.equal(f.el("favorites").children.length,0);assert.equal(f.el("chat-layout").hidden,false);
+    assert.match(f.el("rooms-status").textContent,/확인하지 못했어요/);
+    assert.equal(f.calls.filter(c=>c.path==="/status").length,1);
+    assert.equal(f.calls.filter(c=>c.path.startsWith("/rooms")).length,0);
+  }
+  const denied=fixture({"/favorites":()=>http(401,{detail:{code:"app_session_required"}})});await flush();
+  assert.equal(denied.el("chat-layout").hidden,true);assert.equal(denied.calls.filter(c=>c.path==="/status").length,0);
+});
+test("late initial favorites response cannot render or read native status after page session epoch changes",async()=>{
+  let finish;
+  const f=fixture({"/favorites":()=>new Promise(resolve=>finish=resolve)});
+  await flush();assert.deepEqual(paths(f),["/device/check","/session","/favorites"]);
+  f.events.pagehide();finish(metadataList());await flush();
+  assert.equal(f.el("favorites").children.length,0);
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites"]);
+});
+test("initial metadata preserves all legacy migrated favorites even above the new-add limit",async()=>{
+  const items=Array.from({length:21},(_,i)=>metadataFavorite(String(i).padStart(32,"F"),"저장된 합성 방 "+i));
+  const f=fixture({"/favorites":()=>metadataList(items)});await flush();
+  assert.equal(f.el("favorites").children.length,21);
+  assert.equal(f.el("favorites").children[20].children[0].textContent,"저장된 합성 방 20");
+  assert.match(f.el("rooms-status").textContent,/21개/);
+  assert.deepEqual(paths(f),["/device/check","/session","/favorites","/status"]);
+  assertNoOpenOrSend(f);
+});
+test("favorites empty affordance appears only after a verified metadata or manual list receipt",async()=>{
+  const selector='#general-app #app-favorites[data-load-state="verified"]:empty::after { content:"최근 채팅 옆 ☆를 눌러 추가하세요."; }';
+  assert.ok(html.includes(selector));assert.doesNotMatch(html,/#app-favorites:empty::after \{ content:"최근 채팅 옆/);
+  let finish;
+  const f=fixture({"/favorites":()=>new Promise(resolve=>finish=resolve)});
+  await flush();assert.equal(f.el("favorites").dataset.loadState,"loading");
+  finish(http(503,{detail:{code:"unavailable"}}));await flush();
+  assert.equal(f.el("favorites").dataset.loadState,"unverified");
+  await f.el("rooms-refresh").fire("click");assert.equal(f.el("favorites").dataset.loadState,"verified");
+  await f.el("disconnect").fire("click");assert.equal(f.el("favorites").dataset.loadState,"unverified");
+  const empty=fixture();await flush();assert.equal(empty.el("favorites").dataset.loadState,"verified");
+  assert.equal(empty.el("favorites").children.length,0);
 });

@@ -24,6 +24,7 @@ function fixture(registered=false,reply={},stored={}){
     "/enroll":()=>({registered:true,expires_at:expiry(),favorite_scope_id:scope}),
     "/session":()=>({session_token:session,expires_at:expiry(),favorite_scope_id:scope}),
     "/privileged/session":()=>({session_token:privilege,expires_at:expiry()}),
+    "/favorites":()=>({state:"favorites",favorite_scope:"shared",favorites:[]}),
     "/status":()=>({installation:{client_ready:true,label:"완료"},account_state:"logged_in"}),
     "/rooms":(body)=>body?{state:"opened",room_id:room,name:"테스트 방"}:{state:"recent",favorite_scope:"shared",list_state:"read",rooms:[{id:row,name:"테스트 방",label:"테스트 방",can_open:true,favorite:false}],favorites:[]},
     ["/room?room_id="+room]:()=>({state:"room",room_id:room,name:"테스트 방",messages:[{status:"read",direction:"incoming",text:"<test>",timestamp:"오후 1:00"}]}),
@@ -50,7 +51,7 @@ test("general starts default, cookie-only device check then enroll and scoped se
   assert.match(html,/<main id="general-app">/);assert.match(html,/<main id="developer-app"[^>]*hidden>/);
   const f=fixture();await flush();assert.deepEqual(f.calls.map(x=>x.path),["/device/check"]);assert.equal(f.el("registration-guide").hidden,false);
   f.el("register-code").value="synthetic-code";await f.el("enroll").fire("click");
-  assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/status"]);
+  assert.deepEqual(f.calls.map(x=>x.path),["/device/check","/enroll","/session","/favorites","/status"]);
   for(const c of f.calls){assert.equal(c.opts.credentials,"include");assert.equal(c.opts.redirect,"error");assert.equal(c.opts.headers["X-Kakao-App-Browser"],"1");assert.equal(c.opts.headers["X-Kakao-Device-Authorization"],undefined);}
   assert.equal(f.calls[3].opts.headers.Authorization,"Bearer "+session);
   assert.deepEqual(f.calls[2].body,{});assert.match(f.el("install-status").textContent,/로그인 확인/);

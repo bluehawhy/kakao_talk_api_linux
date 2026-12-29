@@ -608,6 +608,59 @@ class NativeAppHttpTests(TestCase):
         self.assertNotIn("favorite_scope_id",receipt.json())
 
 
+    def test_initial_saved_favorites_metadata_only_requires_live_registered_viewer(self):
+        path=P+"/favorites"
+        self.assertEqual(upstream_for(path.lstrip("/")),DESKTOP_URL)
+        with patch.object(main,"desktop_transaction",side_effect=AssertionError("no native transaction")), \
+             patch.object(main,"account_state",side_effect=AssertionError("no account UIA")):
+            self.assertEqual(self.client.get(path).status_code,401)
+            headers=self.native()
+            principal=self.registry.authorize(headers["X-Kakao-Device-Authorization"])
+            a=self.registry.add_favorite(principal,"Synthetic A","unknown")
+            b=self.registry.add_favorite(principal,"Synthetic B","group")
+            expected={"state":"favorites","favorite_scope":"shared","favorites":[
+                {"id":r["id"],"favorite_id":r["id"],"name":r["name"],"label":r["name"],
+                 "kind":r["kind"],"favorite":True,"can_open":False}
+                for r in self.registry.list_favorites(principal)]}
+            self.assertEqual(self.client.get(path,headers={"X-Kakao-Device-Authorization":headers["X-Kakao-Device-Authorization"]}).status_code,401)
+            reply=self.client.get(path,headers=headers)
+            self.assertEqual(reply.status_code,200,reply.text)
+            self.assertEqual(reply.json(),expected)
+            self.assertEqual(reply.headers["Cache-Control"],"no-store")
+            self.assertNotIn("room_id",reply.text)
+            self.assertNotIn("created_at",reply.text)
+            self.assertEqual(self.client.post(path,headers=headers,json={}).status_code,405)
+            other=self.native()
+            self.assertEqual(self.client.get(path,headers=other).json(),expected)
+            bad={**headers,"Authorization":other["Authorization"]}
+            self.assertEqual(self.client.get(path,headers=bad).status_code,401)
+            self.registry.revoke(principal.subject)
+            self.assertEqual(self.client.get(path,headers=headers).status_code,401)
+            self.assertEqual(self.client.get(path,headers=other).json(),expected)
+        self.rooms.list.assert_not_called()
+        self.rooms.action.assert_not_called()
+        self.current.assert_not_called()
+        self.assertNotEqual(a["id"],b["id"])
+
+    def test_initial_saved_favorites_browser_origin_cookie_and_session(self):
+        path=P+"/favorites"
+        response=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
+        self.assertEqual(response.status_code,200)
+        principal=self.registry.authorize("Bearer "+self.client.cookies.get("__Host-kakao_app_device"))
+        self.registry.add_favorite(principal,"Synthetic browser favorite","self")
+        self.assertEqual(self.client.get(path,headers=BROWSER).status_code,401)
+        viewer=self.client.post(P+"/session",headers=BROWSER,json={}).json()["session_token"]
+        headers={**BROWSER,"Authorization":"Bearer "+viewer}
+        self.assertEqual(self.client.get(path,headers={**headers,"Origin":"https://wrong.invalid"}).status_code,403)
+        result=self.client.get(path,headers=headers)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertEqual(len(result.json()["favorites"]),1)
+        self.assertFalse(result.json()["favorites"][0]["can_open"])
+        self.client.post(P+"/session",headers=BROWSER,json={})
+        self.assertEqual(self.client.get(path,headers=headers).status_code,401)
+        self.rooms.list.assert_not_called()
+        self.rooms.action.assert_not_called()
+
     def test_browser_local_favorite_import_scope_receipt_cross_device_and_tombstone(self):
         enrolled=self.client.post(P+"/enroll",headers=BROWSER,json={"code":self.issue()})
         scope=enrolled.json()["favorite_scope_id"]
