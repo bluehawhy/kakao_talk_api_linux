@@ -12,7 +12,7 @@ from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
 from app.desktop.window_switch import Target, _require_control, _measure, _x11_foreground, _stacking
-from app.handler.internal_room_target import RoomTargetError
+from app.handler.internal_room_target import RoomTargetError, _client_ids, _window_title
 from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
@@ -951,6 +951,80 @@ class AppRooms:
         authorize()
         return target
 
+    def _favorite_closed_inventory(self,record,pins,authorize):
+        """Independent exact managed-window absence; never activates/reads a room."""
+        desktop=self.current.hybrid.desktop
+        deadline=time.monotonic()+5
+        old_ids={pin.target.focus.window for pin in pins}
+        def stop(reason):
+            # Fixed diagnostic only: no title, ID or private Name.
+            print("KAKAO_APP_FAVORITE closed_inventory",reason,flush=True)
+            return False
+        try:
+            authorize()
+            main=_measure("main",None,desktop)
+            source=self._favorite_source(main,authorize)
+            if (not isinstance(main,Target) or main.scope!="main" or
+                    not _installed_main_mapping(main) or not source.native.foreground or
+                    not self._same_instance(main,source)):
+                return stop("main_source_unverified")
+            def snapshot():
+                authorize()
+                ids=_client_ids(deadline)
+                stack=tuple(_stacking())
+                if not ids or len(ids)!=len(set(ids)) or set(ids)!=set(stack):
+                    raise RoomTargetError("room_lookup_unavailable")
+                names={xid:_window_title(xid,deadline) for xid in ids}
+                if any(not isinstance(name,str) or not name for name in names.values()):
+                    raise RoomTargetError("room_lookup_unavailable")
+                if set(_client_ids(deadline))!=set(ids) or tuple(_stacking())!=stack:
+                    raise RoomTargetError("room_lookup_unavailable")
+                return names,stack
+            first=snapshot()
+            if any(xid in first[0] or xid in first[1] for xid in old_ids):
+                return stop("old_pin_present")
+            if record["name"] in first[0].values():
+                return stop("exact_title_present")
+            if (main.focus.window not in first[0] or source.focus.window not in first[0] or
+                    _x11_foreground()!=source.focus.window):
+                return stop("main_source_unverified")
+            second=snapshot()
+            if first!=second or _measure("main",None,desktop)!=main or self._favorite_source(main,authorize)!=source:
+                return stop("inventory_changed")
+            if time.monotonic()>deadline:
+                return stop("inventory_timeout")
+            authorize()
+            print("KAKAO_APP_FAVORITE closed_inventory verified_absent",flush=True)
+            return True
+        except (NamedChatError,DesktopError,OSError,ValueError):
+            authorize()
+            return stop("inventory_unverified")
+
+    def _favorite_target_for_auto_open(self,record,authorize):
+        """Fallback only from a read-only preflight; never after dispatch."""
+        fid=record["id"]
+        pins=[session.favorite_windows[fid] for session in self.sessions.values() if fid in session.favorite_windows]
+        shared=self._shared_favorite_windows.get(fid)
+        if shared is not None:
+            pins.append(shared)
+        try:
+            target=self._favorite_existing_target(record,authorize)
+        except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+            code=getattr(exc,"code",None)
+            if not pins or code in {"app_favorite_search_ambiguous","room_ambiguous","invalid_room_name","room_unverified",
+                        "app_favorite_deadline","room_queue_timeout"}:
+                raise
+            authorize()
+            if not self._favorite_closed_inventory(record,pins,authorize):
+                reject("app_favorite_room_changed")
+            return None
+        # Ordinary unpinned exact room_not_found already used a stable
+        # managed client-list scan. A historic pin must independently prove
+        # its old XID is actually gone, rather than renamed or minimized.
+        if target is None and pins and not self._favorite_closed_inventory(record,pins,authorize):
+            reject("app_favorite_room_changed")
+        return target
+
     def _favorite_source(self,target,authorize):
         """An exact foreground Kakao root from the same verified instance."""
         authorize()
@@ -1430,7 +1504,15 @@ class AppRooms:
                 # or native incarnation changed, require explicit inline
                 # confirmation without performing any native action yet.
                 try:
-                    target=self._favorite_existing_target(record,authorize)
+                    target=(self._favorite_target_for_auto_open(record,authorize) if automatic
+                            else self._favorite_existing_target(record,authorize))
+                except (NamedChatError,DesktopError,OSError,ValueError) as exc:
+                    authorize()
+                    code=getattr(exc,"code",None)
+                    reason=code if code in {"app_favorite_search_ambiguous","app_favorite_rebind_unverified"} else "app_favorite_room_changed"
+                    print("KAKAO_APP_FAVORITE existing_preflight blocked",reason,flush=True)
+                    return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":ticket}
+                try:
                     if start_write:
                         # Explicit one-time link action is allowed only
                         # from a current, positively verified read-only

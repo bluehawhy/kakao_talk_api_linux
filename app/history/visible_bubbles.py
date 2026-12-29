@@ -307,6 +307,64 @@ def _render_surface(frame):
     return ("detected_shapes" if boxes else _surface_without_boxes(page)),len(boxes),page
 
 
+def _late_render_target(hybrid,focus,authorize):
+    """Independently bind the exact unique native/X11 chat, without actions."""
+    from app.desktop.window_switch import _measure,Target
+    from app.handler.app_account import _installed_main_mapping
+    try:
+        authorize()
+        target=_measure("room",focus.title,hybrid.desktop)
+        if (not isinstance(target,Target) or target.focus!=focus or
+                not target.native.foreground or not _installed_main_mapping(target)):
+            return None
+        hybrid._guard_room(focus,authorize)
+        return target
+    except (DesktopError,NamedChatError,OSError,ValueError,TypeError,KeyError):
+        authorize()
+        return None
+
+
+def _late_paint_after_unconfirmed_resize(hybrid,focus,authorize,prior,measured,receipt):
+    """An unconfirmed resize is NOT proof of failure to paint.
+
+    Only read the same native incarnation at the independently observed
+    post-command geometry. Never issue another resize, click, or key. Two
+    consecutive unchanged positive conversation frames prove paint, not
+    that the requested maximize/restore succeeded.
+    """
+    if (prior is None or measured.get("before")!=receipt["before"] or
+            not isinstance(measured.get("after"),list) or len(measured["after"])!=2):
+        return False
+    baseline=None
+    previous=None
+    for _ in range(4):
+        time.sleep(.30)
+        actual=_late_render_target(hybrid,focus,authorize)
+        if (actual is None or actual.identity()!=prior.identity() or actual.focus!=prior.focus or
+                list(actual.rect[2:])!=measured["after"] or
+                (baseline is not None and actual!=baseline)):
+            return False
+        if baseline is None:
+            baseline=actual
+        shell,geo=_owned_geometry(hybrid,focus,authorize)
+        if geo!=actual.rect:
+            return False
+        frame=_owned_frame(hybrid,focus,authorize,shell,geo)
+        if _late_render_target(hybrid,focus,authorize)!=actual:
+            return False
+        state,count,page=_render_surface(frame)
+        if (state=="detected_shapes" and count>0 and previous is not None and
+                state==previous[0] and count==previous[1] and page is not None and
+                previous[2] is not None and _same(previous[2],page)):
+            hybrid._guard_room(focus,authorize)
+            receipt.update(after=list(actual.rect[2:]),surface=state,count=count,
+                           requested_mode_confirmed=False,paint_after_unconfirmed_resize=True)
+            # Never label this as a successful resize or maximized state.
+            return True
+        previous=(state,count,page)
+    return False
+
+
 def redraw_after_open(hybrid,focus,authorize):
     """After an explicit verified Open, resize only if paint is unverified.
 
@@ -348,6 +406,13 @@ def redraw_after_open(hybrid,focus,authorize):
                     mode.get("geometry",{}).get("after")!=receipt["before"] or _geometry(shell)!=geo):
                 return finish("render_resize_unconfirmed")
             hybrid._guard_room(focus,authorize)
+            # For an actual blue pane retain one additional independent
+            # cross-namespace target witness before the native resize.
+            # It can authorize a later *read only* if the command is
+            # unconfirmed but the exact same room paints asynchronously.
+            prior=_late_render_target(hybrid,focus,authorize) if state=="flat_blue" else None
+            if prior is not None and prior.rect!=geo:
+                return finish("render_window_changed")
             # No later retry if the action or its effect is uncertain.
             result=window_maximize.display_mode(authorize,action,expected=expected,
                 **({"verify_render_resize":True} if action=="maximize" else {}))
@@ -361,6 +426,12 @@ def redraw_after_open(hybrid,focus,authorize):
             if ((not confirmed_mode and not verified_normal) or
                     measured.get("before")!=receipt["before"] or measured.get("after") is None or
                     measured["after"]==receipt["before"]):
+                if (state=="flat_blue" and result.get("state")=="blocked" and
+                        result.get("stage")=="native_"+action and
+                        result.get("reason")=="window_native_action_unconfirmed" and
+                        result.get("mode") in {"normal","maximized"} and
+                        _late_paint_after_unconfirmed_resize(hybrid,focus,authorize,prior,measured,receipt)):
+                    return finish("detected_shapes")
                 return finish("render_resize_unconfirmed")
             receipt["resize_confirmed"]=True
             receipt["requested_mode_confirmed"]=confirmed_mode

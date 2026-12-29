@@ -18,6 +18,10 @@ class OpenedRoomRedrawTests(TestCase):
     normal=(380,640)
     full=(1280,800)
 
+    def setUp(self):
+        # Synthetic frames must never interrogate a real X11/native window.
+        self.late=self.enterContext(patch.object(service,"_late_render_target",return_value=None))
+
     def frame(self,size,kind="blue"):
         w,h=size
         image=Image.new("RGB",size,"white")
@@ -132,6 +136,55 @@ class OpenedRoomRedrawTests(TestCase):
                     if variant in {"unverified","mode_conflict","no_material_change"}:
                         self.assertFalse(result["resize_confirmed"])
                         self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,1)
+
+    def test_unconfirmed_maximize_late_same_window_paint_does_not_claim_resize(self):
+        from app.desktop.window_switch import Target,Native
+        before=(885,736);after=(893,770)
+        for variant in ("painted","same_size_painted","blue","one_frame","foreign_hwnd","wrong_geometry","moving_root","unknown_before","partial_mode","other_reason"):
+            with self.subTest(variant=variant):
+                hybrid=Mock();active=[before]
+                target_after=before if variant=="same_size_painted" else after
+                stable=[self.frame(target_after,"shapes")]*4
+                if variant=="blue":stable=[self.frame(target_after,"blue")]*4
+                if variant=="one_frame":stable=[self.frame(target_after,"shapes"),self.frame(target_after,"blue"),self.frame(target_after,"shapes"),self.frame(target_after,"blue")]
+                hybrid.desktop.window_geometry.side_effect=lambda _:{"width":active[0][0],"height":active[0][1]}
+                hybrid.desktop.capture_foreground_png.side_effect=[self.frame(before,"blue")]+stable
+                def mode(auth,action=None,*,expected,verify_render_resize=False):
+                    if action is None:
+                        return {"state":"observed","mode":"normal","geometry":{"after":list(before)}}
+                    self.assertEqual(action,"maximize")
+                    active[0]=target_after
+                    return {"state":"blocked","mode":"partial" if variant=="partial_mode" else "normal",
+                        "stage":"native_maximize","reason":"window_geometry_unverified" if variant=="other_reason" else "window_native_action_unconfirmed",
+                        "geometry":{"before":list(before),"after":list(target_after)}}
+                calls=[0]
+                def late(*_):
+                    calls[0]+=1
+                    if variant=="unknown_before" and calls[0]==1:return None
+                    hwnd=1818 if variant=="foreign_hwnd" and calls[0]>1 or variant=="moving_root" and calls[0]>2 else 1717
+                    rect=(0,0,*active[0])
+                    if variant=="wrong_geometry" and calls[0]>1:rect=(0,0,892,770)
+                    return Target("room",self.focus,Native(hwnd,208,"123456",rect,True),rect)
+                self.late.side_effect=late
+                with (patch.object(service,"desktop_transaction",return_value=nullcontext()),
+                      patch.object(service,"_geometry",side_effect=lambda _:(0,0,*active[0])),
+                      patch.object(service.window_maximize,"display_mode",side_effect=mode) as display,
+                      patch.object(service.time,"sleep"),patch.object(service,"_native_text") as native,
+                      patch.object(service,"_ocr_text") as ocr):
+                    receipt=service.redraw_after_open(hybrid,self.focus,self.auth)
+                display.assert_called();self.assertEqual(display.call_count,2)
+                native.assert_not_called();ocr.assert_not_called()
+                self.assertFalse(receipt["resize_confirmed"])
+                if variant in {"painted","same_size_painted"}:
+                    self.assertEqual(receipt["reason"],"detected_shapes")
+                    self.assertTrue(receipt["paint_after_unconfirmed_resize"])
+                    self.assertFalse(receipt["requested_mode_confirmed"])
+                    self.assertEqual(receipt["after"],list(target_after))
+                else:
+                    self.assertNotEqual(receipt["reason"],"detected_shapes")
+                    self.assertNotIn("paint_after_unconfirmed_resize",receipt)
+                self.assertTrue(all(not any(a in str(c) for a in ("paste","press","scroll","click")) for c in hybrid.mock_calls))
+        self.late.side_effect=None
 
     def test_fitted_native_covering_room_repaints_at_verified_normal_size(self):
         from app.desktop import window_maximize as wm
