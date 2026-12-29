@@ -31,8 +31,8 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('if(password==1 || (selected->get_CurrentIsPassword(&protected_property)==S_OK && protected_property)) return fail("focus_password")',self.search)
         self.assertIn('explicit_bool(selected.get(),UIA_IsOffscreenPropertyId)==1',self.search)
         self.assertIn('root_focus && ordinary_role && password<0',self.search)
-        self.assertIn('rooted && rect_available && scoped_diagnostic_name_member(c,selected.get(),selected_rect)',self.search)
-        self.assertIn('if(matches>1) return fail("focus_scope")',self.search)
+        self.assertIn('rooted && scoped',self.search)
+        self.assertIn('if(matches>1) {',self.search)
         self.assertIn('method==Method::root_shortcut?"shortcut_sent:root_focus_verified":"shortcut_sent"',self.search)
         self.assertIn('!room_owns_hwnd(c,reinterpret_cast<HWND>(concrete))',self.search)
         self.assertIn('!search || !win32_owned_search_hit(c,current,expected)',self.search)
@@ -49,7 +49,7 @@ class NativeTypedControlContractTests(unittest.TestCase):
         self.assertIn('return typed_control_reply("search_button_invoked")',self.search)
         self.assertIn('std::printf("%s:%s\\n",stage,reason)',self.search)
 
-    def test_point_plan_requires_positive_benign_rooted_focus_and_x11_handshake(self):
+    def test_point_plan_requires_rooted_focus_or_independent_exact_root_and_x11_handshake(self):
         self.assertIn('const bool rooted=concrete || root_member || matches==1',self.search)
         self.assertIn('if(!selected) return fail("button_invoke_unavailable")',self.search)
         self.assertIn('if(!closed || !ordinary_native || gui.hwndCaret || !no_modal())',self.search)
@@ -68,16 +68,44 @@ class NativeTypedControlContractTests(unittest.TestCase):
 
     def test_hidden_or_clipped_rooted_nonedit_can_only_choose_button(self):
         self.assertIn('benign_button=closed && ordinary_native && ordinary_role && rooted && !gui.hwndCaret',self.search)
-        branch=self.search.split('if(focus_offscreen || focus_clipped || !rect_available) {',1)[1].split('} else if(root_focus',1)[0]
-        self.assertIn('if(!benign_button)',branch)
+        branch=self.search.split('} else if(focus_offscreen || focus_clipped || !rect_available) {',1)[1].split('} else if(root_focus',1)[0]
+        self.assertIn('if(benign_button)',branch)
         self.assertIn('choose_button=true',branch)
         self.assertNotIn('Method::root_shortcut',branch)
         self.assertIn('return fail("focus_editable")',self.search)
-        guard=self.search.split('const auto button_safe=',1)[1].split('const auto point_safe=',1)[0]
+        guard=self.search.split('const auto button_problem=',1)[1].split('const auto point_safe=',1)[0]
         self.assertIn('login_password_kind(e)',guard)
         self.assertIn('get_CurrentIsPassword(&protected_property)',guard)
         self.assertIn('native_composer_control_safe(hit)',guard)
         self.assertIn('CompareElements(e,point_element.get(),&equal)!=S_OK',guard)
+
+    def test_independent_point_does_not_authorize_keyboard_or_invoke_from_unknown_focus(self):
+        context=self.search.split('const bool point_context=',1)[1].split('IUIAutomationElement *raw=',1)[0]
+        self.assertIn('root_focus && room_owns_hwnd(c,current)',context)
+        for requirement in ('!gui.hwndCapture','!gui.hwndMenuOwner','!gui.hwndMoveSize','no_modal()'):
+            self.assertIn(requirement,context)
+        gate=self.search.split('const auto use_independent_point=',1)[1].split('const char *scope_failure=',1)[0]
+        self.assertIn('focus_scope_foreign_geometry',gate)
+        self.assertIn('!ordinary_role',gate)
+        self.assertIn('!point_context',gate)
+        self.assertIn('independent_point=true',gate)
+        self.assertNotIn('Method::',gate)
+        self.assertLess(self.search.index('return fail("focus_password")'),self.search.index('const auto use_independent_point='))
+        self.assertLess(self.search.index('return fail("focus_editable")'),self.search.index('const auto use_independent_point='))
+        self.assertLess(self.search.index('return fail("focus_foreign")'),self.search.index('const auto use_independent_point='))
+        self.assertIn('UIA_IsTextEditPatternAvailablePropertyId)==1',self.search)
+        self.assertIn('focus_scope_native_focus',self.search)
+        self.assertIn('focus_scope_multiple',self.search)
+        self.assertIn('focus_scope_missing',self.search)
+        route=self.search.split('if(independent_point) {',1)[1].split('} else if(pattern<IUIAutomationInvokePattern>',1)[0]
+        self.assertIn('::same(button_name.get(),L"통합검색 Ctrl+F")',route)
+        self.assertIn('point_safe(button.get(),button_rect,false)',route)
+        self.assertIn('chosen=Method::button_point',route)
+        self.assertNotIn('Method::root_shortcut',route)
+        self.assertIn('prior_independent_point!=independent_point',self.search)
+        self.assertIn('if(!independent_point && (bool(prior_focused)!=bool(selected)',self.search)
+        self.assertIn('c.uia->CompareElements(prior_button.get(),button.get(),&same)',self.search)
+        self.assertIn('prior_independent_point && gui.hwndActive!=c.hwnd',self.search)
 
     def test_window_exact_identity_source_and_ack_before_single_action(self):
         for proof in ('read_window_context(xid,title,observed)', 'r.hwnd==target && r.pid==pid && r.process_start==start',
