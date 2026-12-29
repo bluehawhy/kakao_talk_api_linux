@@ -252,6 +252,31 @@ class FavoriteSearchTests(unittest.TestCase):
             f.dispatch_open(self.active.shell,data,self.row,guard)
         child.stdin.write.assert_called_once_with(b'1');launch.assert_called_once()
 
+    def test_native_open_preflight_conflicts_do_not_ack_and_post_ack_no_retry(self):
+        from app.uia.automatic_navigation import FilteredListProof
+        proof=FilteredListProof(self.active.shell,self.active.identity,self.active.geometry,'Alpha','Alpha',
+            self.receipt.edit,self.entries,favorite_filtered=True)
+        data={**self.frame,'_query_list_proof':proof,'_uia_exact_result':tuple(self.row[1:6]),
+              '_favorite_result_visibility':'visible_only','_favorite_row_digest':'a'*64}
+        child=Mock();child.stdin.write.return_value=1
+        for reason in ('favorite_search_open_point_scope_conflict','favorite_search_open_point_row_conflict',
+                       'favorite_search_open_point_action_conflict','favorite_search_open_point_container_conflict',
+                       'favorite_search_open_point_gui_state','favorite_search_open_point_host_unverified',
+                       'favorite_search_open_point_client_geometry','favorite_search_open_point_msaa_conflict'):
+            child.reset_mock()
+            with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',return_value=reason),self.assertRaisesRegex(f.SearchBlocked,reason):
+                f.dispatch_open(self.active.shell,data,self.row,Mock())
+            child.stdin.write.assert_not_called();launch.assert_called_once()
+        for reason in ('favorite_search_open_first_down_unconfirmed','favorite_search_open_first_up_unconfirmed',
+                       'favorite_search_open_after_first_changed','favorite_search_open_double_down_unconfirmed',
+                       'favorite_search_open_double_up_unconfirmed'):
+            child.reset_mock()
+            with patch.object(f.subprocess,'Popen',return_value=child) as launch, \
+                 patch.object(f,'_line',side_effect=['ready',reason]),self.assertRaisesRegex(f.SearchBlocked,reason):
+                f.dispatch_open(self.active.shell,data,self.row,Mock())
+            child.stdin.write.assert_called_once_with(b'1');launch.assert_called_once()
+
     def test_native_visible_and_open_proof_distinct_from_full_list(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
         native=source.split('static int favorite_search_operation(',1)[1].split('static int act(',1)[0]
@@ -265,10 +290,22 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('label_equal(label.text.get())',opener)
         self.assertIn('at_selected_point',opener)
         self.assertIn('ElementFromPoint(point',opener)
-        self.assertLess(opener.index("std::getchar()!='1'"),opener.index('SetCursorPos(point.x,point.y)'))
-        self.assertLess(opener.index('prove(true)'),opener.index('SendInput(ARRAYSIZE(click)'))
-        self.assertEqual(opener.count('SendInput(ARRAYSIZE(click)'),1)
-        self.assertNotIn('search_key(',opener)
+        ack=opener.index("std::getchar()!='1'")
+        first=opener.index('emit(WM_LBUTTONDOWN,MK_LBUTTON)')
+        double=opener.index('emit(WM_LBUTTONDBLCLK,MK_LBUTTON)')
+        self.assertLess(ack,first)
+        self.assertLess(first,double)
+        self.assertEqual(opener.count('emit(WM_LBUTTONDOWN,MK_LBUTTON)'),1)
+        self.assertEqual(opener.count('emit(WM_LBUTTONDBLCLK,MK_LBUTTON)'),1)
+        self.assertIn('if(c.guard()) {',opener)
+        self.assertIn('if(!prove()) return blocked("favorite_search_open_after_first_changed")',opener)
+        self.assertIn('SendMessageTimeoutW(target,message,keys,where',opener)
+        self.assertIn('ScreenToClient(target,&local)',opener)
+        self.assertIn('room_owns_hwnd(c,target)',opener)
+        self.assertIn('window_process_start(c.pid,now)',opener)
+        self.assertIn('GetGUIThreadInfo(thread,&gui)',opener)
+        for forbidden in ('SetCursorPos(', 'SendInput(', 'search_key(', 'VK_RETURN'):
+            self.assertNotIn(forbidden,opener)
 
     def test_fresh_search_slot_rebinds_provider_before_focus_and_observes_value(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()

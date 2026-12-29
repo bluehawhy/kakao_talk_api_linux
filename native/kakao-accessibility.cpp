@@ -9206,25 +9206,51 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             return item.second==selected_role && EqualRect(&item.first,&selected_rect);
         })!=1) return blocked("favorite_search_open_target_unverified");
         const POINT point=result_title_point(selected_rect);
+        const char *point_conflict="favorite_search_open_point_scope_conflict";
         const auto at_selected_point=[&](IUIAutomationElement *item,CONTROLTYPEID role,const RECT &r) {
+            point_conflict="favorite_search_open_point_scope_conflict";
             if(!PtInRect(&r,point) || !scoped_diagnostic_name_member(c,item,r) ||
                login_password_kind(item)==1) return false;
-            if(role==UIA_ListItemControlTypeId || role==UIA_DataItemControlTypeId)
+            if(role==UIA_ListItemControlTypeId || role==UIA_DataItemControlTypeId) {
+                point_conflict="favorite_search_open_point_row_conflict";
                 return role==selected_role && EqualRect(&r,&selected_rect);
-            if(explicit_bool(item,UIA_ValueIsReadOnlyPropertyId)==0 ||
-               explicit_bool(item,UIA_IsTextEditPatternAvailablePropertyId)==1) return false;
-            if(role==UIA_TextControlTypeId || role==UIA_ImageControlTypeId)
-                return r.left>=selected_rect.left && r.top>=selected_rect.top &&
-                    r.right<=selected_rect.right && r.bottom<=selected_rect.bottom &&
-                    !pattern<IUIAutomationInvokePattern>(item,UIA_InvokePatternId,IID_IUIAutomationInvokePattern);
-            if(role!=UIA_ListControlTypeId && role!=UIA_DataGridControlTypeId &&
-               role!=UIA_WindowControlTypeId && role!=UIA_PaneControlTypeId && role!=UIA_GroupControlTypeId) return false;
-            return r.left<=selected_rect.left && r.top<=selected_rect.top &&
+            }
+            // UIA read-only=false on a non-edit container alone is not a
+            // positive editable provider. Only an actual Edit/Value/TextEdit
+            // or other advertised action may veto the proven row point.
+            const bool value_edit=explicit_bool(item,UIA_IsValuePatternAvailablePropertyId)==1 &&
+                explicit_bool(item,UIA_ValueIsReadOnlyPropertyId)==0;
+            const bool other_action=explicit_bool(item,UIA_IsInvokePatternAvailablePropertyId)==1 ||
+                explicit_bool(item,UIA_IsTogglePatternAvailablePropertyId)==1 ||
+                explicit_bool(item,UIA_IsExpandCollapsePatternAvailablePropertyId)==1;
+            if(role==UIA_EditControlTypeId || value_edit ||
+               explicit_bool(item,UIA_IsTextEditPatternAvailablePropertyId)==1 || other_action) {
+                point_conflict="favorite_search_open_point_action_conflict";return false;
+            }
+            const bool inside=r.left>=selected_rect.left && r.top>=selected_rect.top &&
+                r.right<=selected_rect.right && r.bottom<=selected_rect.bottom;
+            const bool contains=r.left<=selected_rect.left && r.top<=selected_rect.top &&
                 r.right>=selected_rect.right && r.bottom>=selected_rect.bottom;
+            if(role==UIA_TextControlTypeId || role==UIA_ImageControlTypeId) {
+                point_conflict="favorite_search_open_point_content_conflict";
+                return inside;
+            }
+            if(role==UIA_ListControlTypeId || role==UIA_DataGridControlTypeId ||
+               role==UIA_WindowControlTypeId || role==UIA_PaneControlTypeId ||
+               role==UIA_GroupControlTypeId) {
+                point_conflict="favorite_search_open_point_container_conflict";
+                // Actual main Pane and Chats List can contain the whole
+                // row. A passive in-row Pane/Group is also harmless. Do
+                // not require a point-provider COM identity for these.
+                return contains || (inside && (role==UIA_PaneControlTypeId || role==UIA_GroupControlTypeId));
+            }
+            point_conflict="favorite_search_open_point_action_conflict";
+            return false;
         };
         HWND hit_host=nullptr;
+        POINT client_point{};
         const char *reason="favorite_search_open_target_unverified";
-        auto prove=[&](bool cursor) {
+        auto prove=[&]() {
             reason="favorite_search_open_target_unverified";
             if(!fresh_unique(false) || !exact_value(query) || !typed_input_idle()) return false;
             auto current=all_controls(c);
@@ -9239,7 +9265,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
                 const bool located=item->get_CurrentBoundingRectangle(&r)==S_OK && !IsRectEmpty(&r);
                 if(located && PtInRect(&r,point) && !at_selected_point(item.get(),role,r)) {
-                    reason="favorite_search_open_point_unverified";return false;
+                    reason=point_conflict;return false;
                 }
                 if(role==UIA_ListControlTypeId || role==UIA_DataGridControlTypeId) {
                     if(located && scoped_diagnostic_name_member(c,item.get(),r) && r.top>=rect.bottom &&
@@ -9267,43 +9293,153 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             ListNameProviderReceipt receipt; bool action_label=false;
             const auto label=read_scoped_list_name(c,selected.get(),selected_rect,receipt,action_label);
             if(!label_equal(label.text.get())) {reason="favorite_search_open_label_changed";return false;}
-            reason="favorite_search_open_point_unverified";
-            GUITHREADINFO gui{}; const HWND popup=GetLastActivePopup(c.hwnd);
+
+            GUITHREADINFO gui{}; gui.cbSize=sizeof(gui);
+            const DWORD thread=GetWindowThreadProcessId(c.hwnd,nullptr);
+            // A native mouse message targets the exact host, not whichever
+            // UIA editor currently has focus. Require actual foreground
+            // identity and a nonbusy native queue, not a keyboard caret.
+            reason="favorite_search_open_point_gui_state";
+            if(!thread || !GetGUIThreadInfo(thread,&gui) ||
+               (gui.hwndActive && gui.hwndActive!=c.hwnd) ||
+               (gui.hwndFocus && !room_owns_hwnd(c,gui.hwndFocus)) ||
+               gui.hwndCapture || gui.hwndMenuOwner || gui.hwndMoveSize ||
+               (gui.flags&(GUI_INMOVESIZE|GUI_INMENUMODE|GUI_SYSTEMMENUMODE|GUI_POPUPMENUMODE)))
+                return false;
+            const HWND popup=GetLastActivePopup(c.hwnd);
+            if(popup && popup!=c.hwnd && IsWindowVisible(popup)) {
+                reason="favorite_search_open_point_popup_conflict";
+                RECT popup_rect{},intersection{}; wchar_t popup_class[64]{};
+                DWORD popup_pid=0;
+                // An off-row, inactive owned surface cannot receive these
+                // direct Win32 messages. A blocking modal/foreign/overlap
+                // still vetoes. The root must remain positively enabled
+                // and foreground with its actual native queue active.
+                const bool tooltip=GetClassNameW(popup,popup_class,ARRAYSIZE(popup_class)) &&
+                    !_wcsicmp(popup_class,L"tooltips_class32") &&
+                    (GetWindowLongPtrW(popup,GWL_EXSTYLE)&WS_EX_NOACTIVATE);
+                const bool inactive_owned=GetAncestor(popup,GA_ROOTOWNER)==c.hwnd &&
+                    GetWindowThreadProcessId(popup,&popup_pid) && popup_pid==c.pid &&
+                    gui.hwndActive==c.hwnd && IsWindowEnabled(c.hwnd) &&
+                    (!gui.hwndFocus || room_owns_hwnd(c,gui.hwndFocus));
+                if(!GetWindowRect(popup,&popup_rect) || IsRectEmpty(&popup_rect) ||
+                   IntersectRect(&intersection,&popup_rect,&selected_rect) ||
+                   !(tooltip || inactive_owned)) return false;
+            }
             const HWND host=WindowFromPoint(point);
+            reason="favorite_search_open_point_provider_conflict";
             IUIAutomationElement *observed_raw=nullptr;
             const HRESULT observed_status=c.uia->ElementFromPoint(point,&observed_raw);
             Ptr<IUIAutomationElement> observed(observed_raw);
             if(observed && observed_status==S_OK) {
                 RECT r{}; CONTROLTYPEID role=0;
                 if(observed->get_CurrentControlType(&role)!=S_OK ||
-                   observed->get_CurrentBoundingRectangle(&r)!=S_OK ||
-                   !at_selected_point(observed.get(),role,r)) return false;
+                   observed->get_CurrentBoundingRectangle(&r)!=S_OK) return false;
+                if(!at_selected_point(observed.get(),role,r)) {reason=point_conflict;return false;}
             }
-            if(!composer_gui_focus(c,&gui) || gui.hwndActive!=c.hwnd || gui.hwndCapture || gui.hwndMenuOwner ||
-               gui.hwndMoveSize || (popup && popup!=c.hwnd && IsWindowVisible(popup)) ||
-               !room_owns_hwnd(c,host) || !native_composer_control_safe(host) ||
-               (hit_host && hit_host!=host) || !native_owned_point(c,point) ||
-               (explicit_bool(selected.get(),UIA_IsEnabledPropertyId)==0)) return false;
-            if(cursor) {POINT now{}; if(!GetCursorPos(&now) || now.x!=point.x || now.y!=point.y) return false;}
-            hit_host=host;
+            reason="favorite_search_open_point_host_unverified";
+            if(!room_owns_hwnd(c,host) || !native_composer_control_safe(host) ||
+               (hit_host && hit_host!=host) || !native_owned_point(c,point)) return false;
+            reason="favorite_search_open_point_disabled";
+            if(explicit_bool(selected.get(),UIA_IsEnabledPropertyId)==0) return false;
+            POINT local=point; RECT client{};
+            reason="favorite_search_open_point_client_geometry";
+            if(!ScreenToClient(host,&local) || !GetClientRect(host,&client) ||
+               !PtInRect(&client,local) || local.x<0 || local.y<0 || local.x>32767 || local.y>32767) return false;
+            // An actual selected row and root point are already independently
+            // proved. Treat positive contrary MSAA controls as vetoes;
+            // unavailable MSAA role/bounds do not manufacture identities.
+            VARIANT child{},role{},state{}; IAccessible *raw_acc=nullptr;
+            const HRESULT acc_hr=AccessibleObjectFromPoint(point,&raw_acc,&child);
+            Ptr<IAccessible> acc(raw_acc);
+            bool msaa_conflict=false;
+            if(acc_hr==S_OK && acc) {
+                HWND owner=nullptr;
+                if(WindowFromAccessibleObject(acc.get(),&owner)==S_OK && owner &&
+                   !room_owns_hwnd(c,owner)) msaa_conflict=true;
+                if(acc->get_accRole(child,&role)==S_OK && role.vt==VT_I4) {
+                    if(role.lVal==ROLE_SYSTEM_PUSHBUTTON || role.lVal==ROLE_SYSTEM_CHECKBUTTON ||
+                       role.lVal==ROLE_SYSTEM_RADIOBUTTON || role.lVal==ROLE_SYSTEM_COMBOBOX ||
+                       role.lVal==ROLE_SYSTEM_LINK || role.lVal==ROLE_SYSTEM_MENUITEM) msaa_conflict=true;
+                    if(role.lVal==ROLE_SYSTEM_LISTITEM) {
+                        LONG x=0,y=0,w=0,h=0;
+                        if(acc->accLocation(&x,&y,&w,&h,child)==S_OK && w>0 && h>0) {
+                            const RECT r{x,y,x+w,y+h};
+                            if(!EqualRect(&r,&selected_rect)) {
+                                // A distinct provider can expose the same
+                                // row with extra list-padding. Accept only
+                                // a full containing row in the same pane
+                                // with the exact confirmed raw label.
+                                BSTR raw_label=nullptr;
+                                const bool same_row=r.left<=selected_rect.left && r.top<=selected_rect.top &&
+                                    r.right>=selected_rect.right && r.bottom>=selected_rect.bottom &&
+                                    r.left>=pane_rect.left && r.top>=pane_rect.top &&
+                                    r.right<=pane_rect.right && r.bottom<=pane_rect.bottom &&
+                                    acc->get_accName(child,&raw_label)==S_OK && label_equal(raw_label);
+                                SysFreeString(raw_label);
+                                if(!same_row) msaa_conflict=true;
+                            }
+                        }
+                    }
+                }
+                if(acc->get_accState(child,&state)==S_OK && state.vt==VT_I4 &&
+                   (state.lVal&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE))) msaa_conflict=true;
+            }
+            VariantClear(&state);VariantClear(&role);VariantClear(&child);
+            if(msaa_conflict) {reason="favorite_search_open_point_msaa_conflict";return false;}
+            if(hit_host && (local.x!=client_point.x || local.y!=client_point.y)) {
+                reason="favorite_search_open_point_client_geometry";return false;
+            }
+            hit_host=host;client_point=local;
+            reason="favorite_search_open_target_unverified";
             return exact_value(query) && c.guard() && WindowFromPoint(point)==host && typed_input_idle();
         };
-        if(!prove(false)) return blocked(reason);
+        if(!prove()) return blocked(reason);
         typed_control_reply("ready");
-        if(std::getchar()!='1' || !prove(false)) return blocked(reason);
-        // Single native gesture. Move the native cursor only once to the
-        // verified current row anchor, and re-prove AFTER any hover/layout
-        // change before dispatching a double-click through Win32 SendInput.
-        if(!SetCursorPos(point.x,point.y) || !prove(true)) return blocked("favorite_search_open_point_unverified");
-        POINT now{};
-        if(!GetCursorPos(&now) || now.x!=point.x || now.y!=point.y ||
-           WindowFromPoint(point)!=hit_host || !c.guard() || !typed_input_idle())
-            return blocked("favorite_search_open_point_unverified");
-        INPUT click[4]{};
-        for(int i=0;i<4;++i) {click[i].type=INPUT_MOUSE;click[i].mi.dwFlags=i%2?MOUSEEVENTF_LEFTUP:MOUSEEVENTF_LEFTDOWN;}
-        const UINT sent=SendInput(ARRAYSIZE(click),click,sizeof(INPUT));
-        if(sent==1 || sent==3) SendInput(1,&click[1],sizeof(INPUT));
-        if(sent!=ARRAYSIZE(click)) return blocked("favorite_search_open_dispatch_unconfirmed");
+        if(std::getchar()!='1') return blocked("favorite_search_open_ack_missing");
+        if(!prove()) return blocked(reason);
+        // A cursor-independent native gesture. Windows double click is
+        // DOWN/UP/DBLCLK/UP on the very same verified native HWND and local
+        // coordinate. A second click is never dispatched to a new room or
+        // another HWND after the main changes. No global cursor movement,
+        // native keyboard/Enter inference, X11, or retry is performed.
+        const HWND target=hit_host;
+        const LPARAM where=MAKELPARAM(client_point.x,client_point.y);
+        const UINT flags=SMTO_ABORTIFHUNG|SMTO_BLOCK|SMTO_ERRORONEXIT;
+        const auto same_host=[&]() {
+            unsigned long long now=0;
+            POINT local=point; RECT client{};
+            return c.bound() && window_process_start(c.pid,now) && now==started &&
+                room_owns_hwnd(c,target) && native_composer_control_safe(target) &&
+                ScreenToClient(target,&local) && GetClientRect(target,&client) &&
+                PtInRect(&client,local) && local.x==client_point.x && local.y==client_point.y;
+        };
+        const auto emit=[&](UINT message,WPARAM keys) {
+            DWORD_PTR ignored=0;
+            return same_host() && SendMessageTimeoutW(target,message,keys,where,flags,400,&ignored)!=0;
+        };
+        if(!c.guard() || WindowFromPoint(point)!=target || !typed_input_idle())
+            return blocked("favorite_search_open_point_host_unverified");
+        if(!emit(WM_LBUTTONDOWN,MK_LBUTTON)) {
+            // Only release the potential button-down on the same HWND.
+            // Never send another press or attempt a new target.
+            emit(WM_LBUTTONUP,0);
+            return blocked("favorite_search_open_first_down_unconfirmed");
+        }
+        if(!emit(WM_LBUTTONUP,0)) return blocked("favorite_search_open_first_up_unconfirmed");
+        // Some clients open on the first click. If main lost foreground,
+        // let Python verify the actual room; do not send any second click.
+        if(c.guard()) {
+            if(!prove()) return blocked("favorite_search_open_after_first_changed");
+            if(!c.guard() || hit_host!=target || WindowFromPoint(point)!=target || !typed_input_idle())
+                return blocked("favorite_search_open_after_first_changed");
+            if(!emit(WM_LBUTTONDBLCLK,MK_LBUTTON)) {
+                emit(WM_LBUTTONUP,0);
+                return blocked("favorite_search_open_double_down_unconfirmed");
+            }
+            if(!emit(WM_LBUTTONUP,0)) return blocked("favorite_search_open_double_up_unconfirmed");
+        } else if(GetForegroundWindow()==c.hwnd || !same_host())
+            return blocked("favorite_search_open_after_first_changed");
         // The initiating main may no longer be foreground. The caller
         // verifies the actual exclusive room before returning any token.
         return typed_control_reply("favorite_search_open_dispatched");
