@@ -1244,6 +1244,7 @@ class AppRooms:
             self._favorite_guard(session,authorize,refresh_guard)
             records={r["id"]:r.copy() for r in self.registry.list_favorites(principal)}
             automatic=action=="favorite_open_auto"
+            selection=[]  # single-call only, never persist UIA frames in a session
             start_write=action=="favorite_bind_search"
             write_candidate=None
             write_bind=False
@@ -1339,6 +1340,7 @@ class AppRooms:
                 timing("main_activation")
                 try:
                     receipt=begin_search(active,self.current.hybrid,record["name"],
+                                         **({"selection":selection} if automatic else {}),
                                          **({"departed_room":departed[0]} if departed is not None else {}))
                 except SearchBlocked as exc:
                     _favorite_native_cause("search",exc)
@@ -1424,7 +1426,8 @@ class AppRooms:
             cleanup_main=None
             verified_kind="unknown"
             try:
-                active=self._main(authorize,activate=False)
+                if not selection:
+                    active=self._main(authorize,activate=False)
                 active.resizes=2
                 if action=="favorite_cancel":
                     clear_search(active,self.current.hybrid,receipt)
@@ -1438,7 +1441,13 @@ class AppRooms:
                                 not self._matching_favorite_pin(old_pin,record,observed)):
                             reject("app_favorite_rebind_unverified")
                 link_guard()
-                data,row=verify_search(active,self.current.hybrid,receipt)
+                # Immediate auto-open has no intervening client round trip.
+                # Both preflight and pre-ACK guards still revalidate the row.
+                if selection:
+                    active.guard()
+                    data,row=selection.pop()
+                else:
+                    data,row=verify_search(active,self.current.hybrid,receipt)
                 timing("search_recheck")
                 def check():
                     self._favorite_guard(session,authorize,refresh_guard)
@@ -1501,15 +1510,33 @@ class AppRooms:
                 clear_search(main,self.current.hybrid,receipt)
                 timing("search_cleanup")
                 stage="refresh_tabs"
-                with tab_retry.operation_policy(retry=False):
-                    if main.view()!="chats" or main.ensure_tab("friends")!=1 or main.ensure_tab("chats")!=1:
+                snapshot=None
+                # Only skip the tab round trip if the empty chat list has
+                # returned to its known pre-search shape and classification.
+                baseline=getattr(receipt,"baseline",())
+                if baseline and baseline!=receipt.entries:
+                    try:
+                        frame,first=self._snapshot(main)
+                        if _filtered_list_observation(frame,receipt.name)==baseline:
+                            _,second=self._snapshot(main)
+                            if first==second:
+                                snapshot=first
+                    except NamedChatError as exc:
+                        if exc.code not in {"app_recent_rows_unverified","app_recent_name_unverified",
+                                            "app_search_edit_missing","app_recent_geometry_unverified"}:
+                            raise
+                if snapshot is None:
+                    with tab_retry.operation_policy(retry=False):
+                        if main.view()!="chats" or main.ensure_tab("friends")!=1 or main.ensure_tab("chats")!=1:
+                            reject("app_room_list_changed")
+                    timing("tab_refresh")
+                    stage="recent"
+                    _,snapshot=self._snapshot(main)
+                    _,second=self._snapshot(main)
+                    if snapshot!=second:
                         reject("app_room_list_changed")
-                timing("tab_refresh")
-                stage="recent"
-                _,snapshot=self._snapshot(main)
-                _,second=self._snapshot(main)
-                if snapshot!=second:
-                    reject("app_room_list_changed")
+                else:
+                    timing("tabs_skipped_stable_recent")
                 timing("recent_projection")
                 stage="reactivate"
                 self._favorite_guard(session,authorize,refresh_guard)

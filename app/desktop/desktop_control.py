@@ -131,18 +131,23 @@ def _run(*args: str, input_bytes: bytes | None = None, timeout: float = 5.0,
     elif main_xid is not None:
         raise DesktopError("native_window_context_unverified")
     try:
-        result = subprocess.run(
-            args,
-            input=input_bytes,
-            stdin=subprocess.DEVNULL if input_bytes is None else None,
-            # xclip -in forks a clipboard owner; do not leave a captured stdout
-            # pipe open in that background process.
-            stdout=subprocess.DEVNULL if input_bytes is not None and not capture_with_input else subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-            check=False,
-            **options,
-        )
+        result = None
+        if input_bytes is None and expected_xid is not None and main_xid is None:
+            from app.desktop.observation_worker import observe
+            result = observe(args, options["env"], timeout)
+        if result is None:
+            result = subprocess.run(
+                args,
+                input=input_bytes,
+                stdin=subprocess.DEVNULL if input_bytes is None else None,
+                # xclip -in forks a clipboard owner; do not leave a captured stdout
+                # pipe open in that background process.
+                stdout=subprocess.DEVNULL if input_bytes is not None and not capture_with_input else subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                check=False,
+                **options,
+            )
     except subprocess.TimeoutExpired as exc:
         raise DesktopCommandError(f"{operation} timed out after {timeout:.1f}s", kind="timeout") from exc
     except OSError as exc:

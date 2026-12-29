@@ -10668,7 +10668,7 @@ static int probe_main_account(const wchar_t *title,bool foreground) {
     return status;
 }
 
-int wmain(int argc,wchar_t **argv) {
+static int run_command(int argc,wchar_t **argv) {
     // These helpers inspect and operate the server's Wine desktop only.
     HMODULE ntdll=GetModuleHandleW(L"ntdll.dll");
     if(!ntdll || !GetProcAddress(ntdll,"wine_get_version")) return 125;
@@ -10792,4 +10792,52 @@ int wmain(int argc,wchar_t **argv) {
     CoUninitialize();
     if(search_shortcut && result==31) return typed_control_reply("precondition_unverified:member_tree");
     return result;
+}
+
+// Private inherited pipes only. Never dispatch input, clipboard or window actions.
+// Each worker inherits one immutable XID. Keep COM warm, but reacquire the
+// foreground HWND, UIA root and all elements on every observation.
+static bool read_exact(void *dst,unsigned count) {
+    char *cursor=static_cast<char *>(dst);
+    while(count) {
+        int n=_read(_fileno(stdin),cursor,count);
+        if(n<=0) return false;
+        cursor+=n;
+        count-=static_cast<unsigned>(n);
+    }
+    return true;
+}
+
+int wmain(int argc,wchar_t **argv) {
+    if(argc!=2 || wcscmp(argv[1],L"serve_observations")) return run_command(argc,argv);
+    unsigned long long xid=0;
+    if(!context_xid(L"KAKAO_EXPECTED_XID",xid) || !xid ||
+       _setmode(_fileno(stdin),_O_BINARY)==-1 || _setmode(_fileno(stdout),_O_BINARY)==-1) return 30;
+    SetProcessDPIAware();
+    if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return 31;
+    for(;;) {
+        uint16_t sizes[3]{};
+        if(!read_exact(sizes,sizeof sizes)) break;
+        wchar_t fields[3][513]{};
+        wchar_t *params[]={argv[0],fields[0],fields[1],fields[2],nullptr};
+        for(int i=0;i<3;++i) {
+            if(sizes[i]>512 || !read_exact(fields[i],sizes[i]*sizeof(wchar_t)) ||
+               wcslen(fields[i])!=sizes[i]) return 30;
+        }
+        const auto mode=fields[0];
+        const bool panel=!wcscmp(mode,L"probe_window_context") || !wcscmp(mode,L"inspect_panel") ||
+            !wcscmp(mode,L"inspect_names_panel") || !wcscmp(mode,L"inspect_names_for_title_panel") ||
+            !wcscmp(mode,L"inspect_target_panel") || !wcscmp(mode,L"probe_room_structure") ||
+            !wcscmp(mode,L"inspect_room_kind");
+        const bool search=!wcscmp(mode,L"favorite_search_read") || !wcscmp(mode,L"favorite_search_empty") ||
+            !wcscmp(mode,L"favorite_search_relocated_read") || !wcscmp(mode,L"favorite_search_complete") ||
+            !wcscmp(mode,L"favorite_search_visible");
+        if(!sizes[1] || !(sizes[2]?search:panel)) return 30;
+        const int status=run_command(sizes[2]?4:3,params);
+        // Probe output is text without NUL. A truncated frame is never accepted.
+        if(std::putchar(0)==EOF || std::fwrite(&status,sizeof status,1,stdout)!=1 ||
+           std::fflush(stdout)!=0) break;
+    }
+    CoUninitialize();
+    return 0;
 }

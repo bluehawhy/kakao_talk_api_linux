@@ -110,6 +110,13 @@ app.add_middleware(
     expose_headers=["X-Kakao-Window-Id", "X-Kakao-Window-Region"],
 )
 
+# Fair lock across registered browser sessions in this desktop process.
+# Keep it until the synchronous handler returns, even after a browser abort.
+_room_queue = asyncio.Lock()
+_room_deadline = ContextVar("room_deadline", default=None)
+_ROOM_REQUESTS = {"/v1/desktop-app/"+route for route in ("rooms", "rooms/refresh", "room", "status")}
+
+
 @app.middleware("http")
 async def strip_public_api_prefix(request, call_next):
     """Accept project-slug-prefixed requests from the dashboard's pass-through proxy."""
@@ -187,7 +194,20 @@ async def strip_public_api_prefix(request, call_next):
     privileged_token=_privileged_viewer_context.set(privilege)
     try:
         with automated_uia_only(), tab_retry.operation_policy(retry=False):
-            response=await call_next(request)
+            if path in _ROOM_REQUESTS and context is not None:
+                deadline=time.monotonic()+FAVORITE_DEADLINE
+                try:
+                    await asyncio.wait_for(_room_queue.acquire(),timeout=FAVORITE_DEADLINE)
+                except asyncio.TimeoutError:
+                    return JSONResponse({"detail":{"code":"room_queue_timeout"}},status_code=504,headers=NO_STORE)
+                budget=_room_deadline.set(deadline)
+                try:
+                    response=await call_next(request)
+                finally:
+                    _room_deadline.reset(budget)
+                    _room_queue.release()
+            else:
+                response=await call_next(request)
             if is_app or privilege is not None:
                 response.headers["Cache-Control"]="no-store"
             return response
@@ -293,6 +313,9 @@ def authorize_viewer_session(authorization: str | None) -> None:
         return
     context=_app_viewer_context.get()
     if context is not None:
+        deadline=_room_deadline.get()
+        if deadline is not None and time.monotonic()>=deadline:
+            raise HTTPException(504,detail={"code":"room_queue_timeout"})
         app_viewers.check(context,authorization)
         return
     token = (authorization or "")
