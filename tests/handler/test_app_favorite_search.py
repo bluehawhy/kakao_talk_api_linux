@@ -30,6 +30,9 @@ class FavoriteSearchTests(unittest.TestCase):
         self.service._refresh_main=Mock(return_value=self.active)
         self.service._main=Mock(return_value=self.active)
         self.service._empty_foreground=Mock()
+        self.cleanup_main=SimpleNamespace(scope="main",focus=SimpleNamespace(window=100,title="KakaoTalk"),
+                                         native=SimpleNamespace(foreground=True))
+        self.service._favorite_main_source=Mock(return_value=self.cleanup_main)
         self.service._favorite_reactivate=Mock()
         self.current.hybrid.select_open.side_effect=self.select
         self.current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
@@ -196,6 +199,111 @@ class FavoriteSearchTests(unittest.TestCase):
                 self.assertNotIn("room_id",result)
                 self.assertIsNone(self.service._session("owner").active)
         self.service._favorite_reactivate.assert_not_called()
+
+    def test_cleanup_failed_on_exact_our_main_returns_once_and_reads_only(self):
+        self.current._finish_open.return_value={"state":"opened","room_kind":"unknown",
+                                                "room_kind_source":"metadata_missing"}
+        nonce=self.candidate()
+        self.current.focus.return_value=self.focus
+        foreground=[self.cleanup_main.focus.window]
+        self.clear.side_effect=DesktopError("fixture")
+        def measure(scope,name,desktop):
+            return self.cleanup_main if scope=="main" else self.target
+        def reactivate(target,authorize,*,source_target,operation_guard):
+            self.assertIs(target,self.target)
+            self.assertIs(source_target,self.cleanup_main)
+            operation_guard()
+            foreground[0]=self.focus.window
+        self.service._favorite_reactivate.side_effect=reactivate
+        with patch("app.handler.app_rooms._measure",side_effect=measure), \
+             patch("app.handler.app_rooms._x11_foreground",side_effect=lambda:foreground[0]), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True):
+            result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual((result["state"],result["stage"],result["room_kind"],result["room_access"]),
+                         ("favorite_opened_read_only","clear_search","unknown","read_only"))
+        self.assertNotIn("recent",result)
+        self.assertEqual(self.service._session("owner").active,(result["room_id"],self.focus,"read_only"))
+        self.assertEqual(self.registry.entries["device"][self.fid]["kind"],"group")
+        self.clear.assert_called_once()
+        self.service._favorite_reactivate.assert_called_once()
+        self.current.hybrid.select_open.assert_called_once()
+        self.service._snapshot.assert_not_called()
+
+    def test_failed_return_never_replays_or_publishes_inactive_room(self):
+        nonce=self.candidate()
+        self.current.focus.return_value=self.focus
+        self.clear.side_effect=DesktopError("fixture")
+        self.service._favorite_reactivate.side_effect=DesktopError("dispatched_unconfirmed")
+        with patch("app.handler.app_rooms._measure",side_effect=lambda scope,*args:self.cleanup_main if scope=="main" else self.target), \
+             patch("app.handler.app_rooms._x11_foreground",return_value=self.cleanup_main.focus.window), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True):
+            result=self.action("favorite_confirm",nonce,fid=self.fid)
+        self.assertEqual(result["state"],"favorite_partial")
+        self.assertNotIn("room_id",result)
+        self.service._favorite_reactivate.assert_called_once()
+        self.clear.assert_called_once()
+        self.current.hybrid.select_open.assert_called_once()
+
+    def test_no_return_from_changed_main_or_after_original_reactivation_attempt(self):
+        self.current.focus.return_value=self.focus
+        for stage in ("clear_search","reactivate"):
+            with self.subTest(stage=stage):
+                self.service._favorite_reactivate.reset_mock()
+                self.clear.side_effect=DesktopError("fixture") if stage=="clear_search" else None
+                self.service._favorite_reactivate.side_effect=DesktopError("already attempted")
+                nonce=self.candidate()
+                with patch("app.handler.app_rooms._measure",side_effect=lambda scope,*args:SimpleNamespace() if scope=="main" else self.target), \
+                     patch("app.handler.app_rooms._x11_foreground",return_value=self.cleanup_main.focus.window), \
+                     patch("app.handler.app_rooms._installed_main_mapping",return_value=True):
+                    result=self.action("favorite_confirm",nonce,fid=self.fid)
+                self.assertEqual((result["state"],result["stage"]),("favorite_partial",stage))
+                self.assertNotIn("room_id",result)
+                self.assertEqual(self.service._favorite_reactivate.call_count,0 if stage=="clear_search" else 1)
+
+    def test_pinned_native_cleanup_source_and_reactivation_scope_are_live(self):
+        from dataclasses import replace
+        from app.desktop.window_switch import Target,Native
+        from app.handler.internal_draft import Focus
+        main=Target("main",Focus(100,100,"KakaoTalk",20,"linux-start"),
+                    Native(1000,200,"win-start",(440,80,400,640),True),(440,80,400,640))
+        target=Target("room",Focus(11,11,"Alpha",20,"linux-start"),
+                      Native(1011,200,"win-start",(213,100,853,600),True),(213,100,853,600))
+        self.active.shell=SimpleNamespace(id=100,pid=20,process_start="linux-start",title="KakaoTalk")
+        self.active.identity=(1000,200)
+        self.active.geometry=main.rect
+        self.service._favorite_main_source=AppRooms._favorite_main_source.__get__(self.service)
+        self.service._favorite_reactivate=AppRooms._favorite_reactivate.__get__(self.service)
+        foreground=[100]
+        observed_main=[main]
+        mutations=[]
+        def measure(scope,name,desktop):
+            current=observed_main[0] if scope=="main" else target
+            return replace(current,native=replace(current.native,foreground=foreground[0]==current.focus.window))
+        def control(action,current,source,guard):
+            # Emulate native pre-ACK server guard with an independent fresh
+            # measurement; the source can change after the first receipt.
+            guard()
+            self.assertEqual(current.identity(),target.identity())
+            if action=="activate":
+                foreground[0]=11
+            mutations.append(action)
+            return True
+        with patch("app.handler.app_rooms._measure",side_effect=measure), \
+             patch("app.handler.app_rooms._x11_foreground",side_effect=lambda:foreground[0]), \
+             patch("app.handler.app_rooms._installed_main_mapping",return_value=True), \
+             patch("app.handler.app_rooms._require_control",side_effect=control), \
+             patch("app.handler.app_rooms._stacking",return_value=[100,11]):
+            captured=self.service._favorite_main_source(self.active,self.auth)
+            self.assertEqual(captured,main)
+            self.service._favorite_reactivate(target,self.auth,source_target=captured,operation_guard=self.guard)
+            self.assertEqual(mutations,["activate","raise"])
+            foreground[0]=100
+            observed_main[0]=replace(main,native=replace(main.native,hwnd=999))
+            with self.assertRaisesRegex(NamedChatError,"app_favorite_room_changed"):
+                self.service._favorite_reactivate(target,self.auth,source_target=captured,operation_guard=self.guard)
+            self.assertEqual(mutations,["activate","raise"])
+            with self.assertRaisesRegex(NamedChatError,"app_main_activation_unverified"):
+                self.service._favorite_main_source(self.active,self.auth)
 
     def test_mismatch_kind_never_clears_or_reactivates(self):
         nonce=self.candidate()

@@ -102,6 +102,7 @@ _FAVORITE_NATIVE_CAUSES=frozenset({
     "favorite_search_edit_unverified","favorite_search_native_unverified",
     "favorite_search_native_unconfirmed","favorite_search_query_changed",
     "favorite_search_query_unverified","favorite_search_clear_unconfirmed",
+    "favorite_search_relocated_edit_unverified",
     "favorite_search_writer_unverified","favorite_search_focus_unverified",
     "favorite_search_focus_acquisition_unverified","favorite_search_focus_acquisition_unconfirmed",
     "favorite_search_focus_context_unverified","favorite_search_focusability_unverified",
@@ -678,11 +679,26 @@ class AppRooms:
         self.current.hybrid._snapshot_native_composer(
             focus,authorize,require="empty",max_attempts=1,allow_focus_recovery=False)
 
-    def _favorite_reactivate(self,target,authorize):
+    def _favorite_main_source(self,main,authorize):
+        """Record the exact verified main we intentionally brought forward."""
+        main.guard()
+        source=_measure("main",None,self.current.hybrid.desktop)
+        shell=main.shell
+        if (source.scope!="main" or not source.native.foreground or source.rect!=main.geometry or
+                (source.focus.window,source.focus.pid,source.focus.process_start,source.focus.title)!=
+                (shell.id,shell.pid,shell.process_start,shell.title) or
+                (source.native.hwnd,source.native.pid)!=main.identity or not _installed_main_mapping(source)):
+            reject("app_main_activation_unverified")
+        main.guard()
+        return source
+
+    def _favorite_reactivate(self,target,authorize,*,source_target=None,operation_guard=None):
         desktop=self.current.hybrid.desktop
         source=_x11_foreground()
         def sample():
             authorize()
+            if operation_guard is not None:
+                operation_guard()
             observed=_measure("room",target.focus.title,desktop)
             if (observed.identity()!=target.identity() or observed.rect!=target.rect or
                     observed.native.rect!=target.native.rect or not _installed_main_mapping(observed)):
@@ -692,6 +708,10 @@ class AppRooms:
         if source!=target.focus.window:
             def preactivate():
                 if sample()!=before or _x11_foreground()!=source:
+                    reject("app_favorite_room_changed")
+                if source_target is not None and (source_target.scope!="main" or
+                        source_target.focus.window!=source or not source_target.native.foreground or
+                        _measure("main",None,desktop)!=source_target or not _installed_main_mapping(source_target)):
                     reject("app_favorite_room_changed")
             _require_control("activate",before,source,preactivate)
         active=sample()
@@ -708,23 +728,25 @@ class AppRooms:
         self.current.hybrid._guard_room(target.focus,authorize)
 
     def _favorite_partial_read(self,session,target,record,fid,verified_kind,stage,reason,
-                               authorize,refresh_guard,principal):
-        """Publish only the still-foreground exact room, never the failed list.
+                               authorize,refresh_guard,principal,cleanup_main=None):
+        """Publish the exact verified room only, never the failed list.
 
-        A user-confirmed search and positively rendered separate room were
-        already verified. Housekeeping is a distinct operation. If it failed
-        but the same room is still foreground, an independently rechecked
-        read-only token preserves what was actually opened. Never activate,
-        resize, clear a query, retry, issue a favorite binding, or amend its
-        kind here. If the main/another window became active, return nothing.
+        Housekeeping is distinct from the already verified open. If it
+        moved us to our pinned main and failed BEFORE reactivation, one
+        native return to that exact opened room is part of the original
+        confirmed operation. Never return from a foreign/changed source,
+        retry a dispatched reactivation, resize, clear, rebind or amend kind.
+        Always independently verify the final exact foreground room.
         """
         if target is None or stage not in {"clear_search","refresh_tabs","recent","reactivate"} or reason not in {
                 "app_favorite_clear_unverified","app_favorite_refresh_unverified","app_favorite_room_changed"}:
             return None
-        def guard():
+        def permission_guard():
             self._favorite_guard(session,authorize,refresh_guard)
             if {r["id"]:r for r in self.registry.list_favorites(principal)}.get(fid)!=record:
                 reject("app_favorite_rebind_unverified")
+        def guard():
+            permission_guard()
             if _x11_foreground()!=target.focus.window or self.current.focus(authorize)!=target.focus:
                 reject("app_favorite_room_changed")
             actual=_measure("room",target.focus.title,self.current.hybrid.desktop)
@@ -732,6 +754,24 @@ class AppRooms:
                 reject("app_favorite_room_changed")
             self.current.hybrid._guard_room(target.focus,authorize)
         try:
+            permission_guard()
+            source=_x11_foreground()
+            if source!=target.focus.window:
+                if (stage=="reactivate" or cleanup_main is None or cleanup_main.scope!="main" or
+                        source!=cleanup_main.focus.window or not cleanup_main.native.foreground or
+                        _measure("main",None,self.current.hybrid.desktop)!=cleanup_main or
+                        not _installed_main_mapping(cleanup_main)):
+                    return None
+                # Native exact activation only, no cleanup retry/other room.
+                # If activate/raise fails after dispatch, never replay;
+                # the independent final read guard may still prove success.
+                try:
+                    self._favorite_reactivate(target,authorize,source_target=cleanup_main,
+                                              operation_guard=permission_guard)
+                    print("KAKAO_APP_FAVORITE partial_return_native_verified",stage,flush=True)
+                except (NamedChatError,DesktopError,OSError,ValueError):
+                    authorize()
+                    print("KAKAO_APP_FAVORITE partial_return_native_unconfirmed",stage,flush=True)
             guard()
             # A read-only token never clears, types, sends, or even focuses
             # an Edit. The navigation guard still protects all tracked
@@ -817,6 +857,7 @@ class AppRooms:
             stage="search_recheck"
             opened=False
             target=None
+            cleanup_main=None
             verified_kind="unknown"
             try:
                 active=self._main(authorize,activate=False)
@@ -864,6 +905,7 @@ class AppRooms:
                 self._favorite_guard(session,authorize,refresh_guard)
                 self._empty_foreground(authorize)
                 main=self._refresh_main(authorize)
+                cleanup_main=self._favorite_main_source(main,authorize)
                 clear_search(main,self.current.hybrid,receipt)
                 stage="refresh_tabs"
                 with tab_retry.operation_policy(retry=False):
@@ -924,7 +966,7 @@ class AppRooms:
                 # from a failed open. No list/capability upgrade is implied.
                 if opened and target is not None:
                     display=self._favorite_partial_read(session,target,record,fid,verified_kind,stage,reason,
-                                                        authorize,refresh_guard,principal)
+                                                        authorize,refresh_guard,principal,cleanup_main)
                     if display is not None:
                         return display
                 return {"state":"favorite_partial" if opened or stage!="search_recheck" else "favorite_blocked",
