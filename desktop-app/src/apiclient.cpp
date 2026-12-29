@@ -169,6 +169,6 @@ void ApiClient::request(const QString &method,const QString &path,const QJsonObj
     // This only changes its response deadline; the client never retries.
     const auto action=body.value("action").toString();
     const bool favorite=method=="POST" && endpoint=="/v1/desktop-app/rooms" &&
-        (action=="favorite_open" || action=="favorite_confirm" || action=="favorite_confirm_visible" || action=="favorite_confirm_existing" || action=="favorite_cancel");
+        (action=="favorite_open" || action=="favorite_open_recent" || action=="favorite_confirm" || action=="favorite_confirm_visible" || action=="favorite_confirm_existing" || action=="favorite_cancel");
     timer->start(favorite?125000:45000);
 }

@@ -2495,7 +2495,7 @@ _app_photos = AppPhotos(_app_rooms,_current_chat)
 
 class AppRoomRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    action: Literal["open", "favorite", "unfavorite", "rebind", "favorite_open", "favorite_confirm", "favorite_confirm_visible", "favorite_confirm_existing", "favorite_cancel"]
+    action: Literal["open", "favorite", "unfavorite", "rebind", "favorite_open_recent", "favorite_open", "favorite_confirm", "favorite_confirm_visible", "favorite_confirm_existing", "favorite_cancel"]
     id: StrictStr = Field(pattern=r"^[A-Za-z0-9_-]{20,80}$")
     favorite_id: StrictStr|None=Field(default=None,pattern=r"^[A-Za-z0-9_-]{20,80}$")
 
@@ -2523,14 +2523,14 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
         owner=getattr(request.state,"app_owner",None)
         if not isinstance(owner,str) or not owner:
             raise HTTPException(status_code=401,detail={"code":"app_device_grant_required"})
-        if (body.action in {"rebind","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"})!=(body.favorite_id is not None):
+        if (body.action in {"rebind","favorite_open_recent","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"})!=(body.favorite_id is not None):
             raise NamedChatError("invalid_chat_request",422)
         # The new explicit favorite workflow can move multiple windows. A
         # valid device/session alone does not authorize moving the desktop
         # while another screen/developer lease, send worker or lifecycle
         # operation is active. Repeat this check at each native proof/ACK,
         # not only at HTTP entry.
-        if body.action in {"favorite_open","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
+        if body.action in {"favorite_open_recent","favorite_open","favorite_confirm","favorite_confirm_visible","favorite_confirm_existing","favorite_cancel"}:
             deadline=_favorite_clock()+FAVORITE_DEADLINE
             def guard():
                 if _favorite_clock()>=deadline:
@@ -2540,6 +2540,15 @@ def app_room_action(body: AppRoomRequest, request: Request, authorization: str |
             return JSONResponse(_app_rooms.action(owner,body.action,body.id,guard,
                                                   principal=request.state.app_principal,
                                                   favorite_id=body.favorite_id,
+                                                  refresh_guard=guard),headers=NO_STORE)
+        if body.action=="open":
+            # A retained recent display receipt may only perform a fresh
+            # explicit exact-row open under current navigation permissions.
+            def guard():
+                _explicit_room_navigation_guard(auth)
+            guard()
+            return JSONResponse(_app_rooms.action(owner,body.action,body.id,guard,
+                                                  principal=request.state.app_principal,
                                                   refresh_guard=guard),headers=NO_STORE)
         return JSONResponse(_app_rooms.action(owner,body.action,body.id,auth,
                                               principal=request.state.app_principal,

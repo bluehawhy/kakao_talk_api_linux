@@ -10,7 +10,7 @@ import hashlib
 LOCAL_ORIGIN = "http://127.0.0.1:8080"
 LOCAL_API_BASE = LOCAL_ORIGIN + "/local/api"
 # Re-audit every production frontend change before accepting its rendered copy.
-SOURCE_SHA256 = "b037569abd81f634e1c1fe9271a9dbf04035c647c3e780e236e98320fb07c688"
+SOURCE_SHA256 = "4713fe0c0997824a0b7656f41cb0c84d4c2536c8ce95596e4337f223ae3cde05"
 
 
 def _once(source: str, anchor: str, replacement: str) -> str:

@@ -4623,7 +4623,7 @@
         get("favorite-choice-actions").replaceChildren();
         expected.resolve(valid?value:null);
       }
-      function chooseFavorite(message,stillCurrent,yes="열기",no="취소"){
+      function chooseFavorite(message,stillCurrent,yes="열기",no="취소",allowDismiss=false){
         const current=()=>stillCurrent()&&account==="logged_in";
         if(pendingFavoriteChoice||!current())return Promise.resolve(null);
         return new Promise(resolve=>{
@@ -4638,8 +4638,13 @@
           accept.addEventListener("click",()=>finishFavoriteChoice(choice,true));
           cancel.addEventListener("click",()=>finishFavoriteChoice(choice,false));
           actions.replaceChildren();actions.append(accept,cancel);
+          let focus=cancel;
+          if(allowDismiss){
+            const dismiss=document.createElement("button");dismiss.type="button";dismiss.textContent="취소";
+            dismiss.addEventListener("click",()=>finishFavoriteChoice(choice,null));actions.append(dismiss);focus=dismiss;
+          }
           panel.hidden=false;choice.timer=setTimeout(()=>finishFavoriteChoice(choice,null),Math.max(0,deadline-Date.now()));
-          sync();cancel.focus?.();
+          sync();focus.focus?.();
         });
       }
       function clearCredentials(){ui["register-code"].value="";}
@@ -4681,7 +4686,7 @@
         ui.stage.hidden=true;ui.stage.disabled=true;
         ui.send.disabled=roomReadOnly||!accountReady||!room||roomNeedsReview||locked()||!!photo||normalized===null;
         ui["check-send"].disabled=!connected||busy||!uuid(pending);
-        for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||locked()||ui.recent.dataset.listState==="stale"||button.dataset.proven==="no";
+        for(const button of ui.recent.querySelectorAll("button"))button.disabled=!accountReady||!connected||locked()||!["verified","revalidate"].includes(ui.recent.dataset.listState)||(ui.recent.dataset.listState==="revalidate"&&(button.dataset.recentAction!=="open"||button.dataset.revalidate!=="yes"))||button.dataset.proven==="no";
         // Saved favorite actions use durable server IDs, not stale row tickets.
         for(const button of ui.favorites.querySelectorAll("button"))button.disabled=roomCleanupPending||!accountReady||!connected||locked()||button.dataset.proven==="no";
         for(const button of manualRetryButtons)button.disabled=!registered||mode!=="manual"||!!token||manualIssuing;
@@ -5071,18 +5076,58 @@
         }else stale(hint);
         return true;
       }
+      function recentRevalidationAvailable(d){
+        return d?.recent_revalidate===true&&rows.length>0&&["verified","revalidate"].includes(ui.recent.dataset.listState);
+      }
+      function validRevalidationMarker(d){
+        return d?.recent_revalidate===undefined||d.recent_revalidate===true;
+      }
+      function markRecentRevalidate(message){
+        ui.recent.dataset.listState="revalidate";
+        ui["rooms-status"].textContent=message+" 최근 채팅은 선택 시 서버에서 다시 검증합니다.";
+        renderRooms();
+      }
+      function exactFavoriteWrite(d,saved,freshRecent=false){
+        return !!saved&&d?.room_access===undefined&&d.favorite_id===saved.id&&d.name===saved.name&&
+          d.write_evidence==="exact_recent_row"&&favoriteKind(d.bound_kind)&&favoriteKind(d.room_kind)&&
+          (saved.kind==="unknown"||d.bound_kind===saved.kind)&&
+          (freshRecent?d.room_kind===d.bound_kind:(d.room_kind==="unknown"||d.room_kind===d.bound_kind));
+      }
+      function compositeRecentPreview(name,label,prefix){
+        if(prefix===undefined||[...label].length>4096)return false;
+        let remainder=label.slice(prefix.length+name.length+2);
+        if(prefix==="오픈채팅, "){
+          const separator=remainder.indexOf(", ");
+          if(separator<0)return false;
+          remainder=remainder.slice(separator+2);
+        }
+        const evidence=remainder.replace(/^[ ,\r\n\t]+|[ ,\r\n\t]+$/g,"");
+        return !!evidence&&!/^\p{Nd}+명$/u.test(evidence);
+      }
+      function hasFavoriteEvidence(d){
+        return Object.hasOwn(d,"write_evidence")||Object.hasOwn(d,"bound_kind");
+      }
+      function recordExactFavorite(row,saved,d){
+        // Only a successful server receipt may associate a row ticket with a
+        // favorite. Never infer a binding or new kind from title alone.
+        favs=favs.map(f=>f===saved?{...f,kind:d.bound_kind}:f);
+        if(row)rows=rows.map(r=>r===row?{...r,favorite:true,favorite_id:saved.id}:r);
+      }
       async function acceptReactivatedFavorite(d,saved,stillCurrent,existingConfirmed=false){
         const readOnly=d?.room_access==="read_only";
-        const writable=d?.room_access===undefined&&!existingConfirmed&&d?.room_kind!=="unknown"&&d?.room_kind===saved.kind;
+        const evidence=!!d&&hasFavoriteEvidence(d);
+        const strong=!existingConfirmed&&exactFavoriteWrite(d,saved);
+        const writable=d?.room_access===undefined&&!existingConfirmed&&(strong||(!evidence&&d?.room_kind!=="unknown"&&d?.room_kind===saved.kind));
         if(d?.state!=="favorite_reactivated"||d.favorite_id!==saved.id||d.name!==saved.name||
-           !safeId(d.room_id)||!favoriteKind(d.room_kind)||(!readOnly&&!writable)||
-           (d.room_kind!=="unknown"&&saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
+           !safeId(d.room_id)||!favoriteKind(d.room_kind)||(!readOnly&&!writable)||(evidence&&!strong)||
+           !validRevalidationMarker(d)||(d.room_kind!=="unknown"&&saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
            ["recent","confirmation_id","verification","label"].some(key=>Object.hasOwn(d,key)))
           throw Error("favorite_result_unverified");
         clearRoom();room=d.room_id;roomReadOnly=readOnly;roomExistingUnverified=readOnly;roomNeedsReview=true;
         ui["room-title"].textContent=d.name;
         const message=readOnly?"기존 대화창을 읽기 전용으로 열었습니다. 최근 목록은 갱신되지 않았어요.":"기존 대화창을 열었습니다. 최근 목록은 갱신되지 않았어요.";
-        markListStale(message);say(message);
+        if(recentRevalidationAvailable(d))markRecentRevalidate(message);else markListStale(message);
+        say(message);
         try{await readRoom();}catch(_){if(stillCurrent())say(message+" 대화 내용은 다시 확인해 주세요.");}
       }
       async function openSavedFavorite(saved,stillCurrent){
@@ -5147,7 +5192,7 @@
             if(!Object.hasOwn(cleanupReasons,d.stage)||cleanupReasons[d.stage]!==d.reason||
                d.favorite_id!==saved.id||d.name!==saved.name||!safeId(d.room_id)||d.room_access!=="read_only"||
                !favoriteKind(d.room_kind)||(d.room_kind!=="unknown"&&saved.kind!=="unknown"&&d.room_kind!==saved.kind)||
-               Object.hasOwn(d,"recent"))throw Error("favorite_result_unverified");
+               Object.hasOwn(d,"recent")||hasFavoriteEvidence(d)||Object.hasOwn(d,"recent_revalidate"))throw Error("favorite_result_unverified");
             clearRoom();room=d.room_id;roomReadOnly=true;roomCleanupPending=true;roomNeedsReview=true;
             ui["room-title"].textContent=d.name;
             const warning="읽기 전용 · 검색어/목록 정리 미완료. 기존 목록은 갱신되지 않았어요. "+favoritePartialHint(d);
@@ -5159,7 +5204,7 @@
           const writable=d?.room_access===undefined&&favoriteKind(d.room_kind)&&d.room_kind!=="unknown"&&
             (saved.kind==="unknown"||d.room_kind===saved.kind);
           if(d?.state!=="opened"||!safeId(d.room_id)||d.name!==saved.name||(!readOnly&&!writable)||
-             d.favorite_id!==saved.id||!verifiedFavoriteRecent(d.recent,saved,readOnly?saved.kind:d.room_kind)||
+             d.favorite_id!==saved.id||hasFavoriteEvidence(d)||Object.hasOwn(d,"recent_revalidate")||!verifiedFavoriteRecent(d.recent,saved,readOnly?saved.kind:d.room_kind)||
              (readOnly&&(d.recent.favorites.find(f=>f.id===saved.id)?.can_open!==false||
                d.recent.rooms.some(r=>r.favorite_id===saved.id))))throw Error("favorite_result_unverified");
           // Both native open and resulting list receipt are verified together;
@@ -5188,11 +5233,14 @@
             const favorite=isFavoriteList||row.favorite===true;
             const favoriteId=isFavoriteList?row.id:row.favorite_id;
             const openId=row.id;
-            open.type=star.type="button";
+            open.type=star.type="button";open.dataset.recentAction="open";star.dataset.recentAction="star";
             const title=document.createElement("strong"),detail=document.createElement("small");
             title.textContent=row.name;open.title=row.name;open.append(title);
             const label=typeof row.label==="string"?row.label:"";
             const prefix=["오픈채팅, ","나와의 채팅, ",""].find(p=>label.startsWith(p+row.name+", "));
+            const revalidateEligible=()=>row.can_open===true&&rows.filter(r=>r.name===row.name).length===1&&
+              compositeRecentPreview(row.name,label,prefix);
+            if(!isFavoriteList)open.dataset.revalidate=revalidateEligible()?"yes":"no";
             if(!isFavoriteList&&ui.recent.dataset.listState!=="stale"&&(row.can_open!==true||!safeId(openId))){
               open.dataset.proven="no";
               detail.textContent="같은 이름의 방이 여러 개예요";
@@ -5210,14 +5258,41 @@
             open.addEventListener("click",()=>run(async()=>{
               if(!stillCurrent()||account!=="logged_in"||staged||uncertain||pending||pendingBroken||!safeId(openId))return;
               if(isFavoriteList)return openSavedFavorite(row,stillCurrent);
-              if(ui.recent.dataset.listState!=="verified"||!rows.includes(row)||row.can_open!==true||!canLeaveRoom())return;
-              clearRoom();const d=await request("/rooms",{action:"open",id:openId});
-              if(!stillCurrent()||d.state!=="opened"||d.room_access!==undefined||!safeId(d.room_id)||d.name!==row.name)throw Error("room_unverified");
+              const listState=ui.recent.dataset.listState;
+              if(!["verified","revalidate"].includes(listState)||!rows.includes(row)||row.can_open!==true||
+                 (listState==="revalidate"&&!revalidateEligible())||!canLeaveRoom())return;
               const saved=favoriteId?favs.find(f=>f.id===favoriteId):null;
-              if(saved&&favoriteKind(saved.kind)&&saved.kind!=="unknown"&&d.room_kind!==saved.kind){
-                markListStale("즐겨찾기 방을 확인하지 못했어요. 목록 새로고침을 눌러 주세요.");throw Error("app_favorite_rebind_unverified");
+              const matching=favs.filter(f=>f.name===row.name&&safeId(f.id)&&favoriteKind(f.kind));
+              let link=null;
+              if(listState==="verified"&&!favorite&&!favoriteId&&matching.length===1&&
+                 rows.filter(r=>r.name===row.name).length===1&&!rows.some(r=>r.favorite_id===matching[0].id)&&
+                 compositeRecentPreview(row.name,label,prefix)){
+                const agree=await chooseFavorite("저장된 즐겨찾기와 이름이 같은 최근 채팅입니다. 이름만으로 같은 방인지 판단할 수 없어요. 아래 항목을 직접 비교한 뒤 이 방을 연결해 주세요.\n"+label+
+                  "\n연결하면 이 최근 채팅을 서버에서 다시 검증한 뒤 엽니다. 일반 열기는 즐겨찾기에 연결하지 않습니다.",stillCurrent,"연결해 열기","일반 열기",true);
+                if(agree===null||!stillCurrent())return;
+                if(agree)link=matching[0];
               }
-              room=d.room_id;ui["room-title"].textContent=d.name;await readRoom();
+              const target=link||saved;
+              try{
+                if(room)roomNeedsReview=true;
+                const d=await request("/rooms",link?{action:"favorite_open_recent",id:openId,favorite_id:link.id}:{action:"open",id:openId});
+                if(!stillCurrent())return;
+                if(d?.state!=="opened"||d.room_access!==undefined||!safeId(d.room_id)||d.name!==row.name||
+                   !validRevalidationMarker(d)||(listState==="revalidate"&&d.recent_revalidate!==true)||Object.hasOwn(d,"recent"))throw Error("room_unverified");
+                const evidence=hasFavoriteEvidence(d);
+                const strong=exactFavoriteWrite(d,target,true);
+                if((link&&!strong)||(evidence&&!strong)||(Object.hasOwn(d,"favorite_id")&&!strong)||
+                   (target&&!strong&&favoriteKind(target.kind)&&target.kind!=="unknown"&&d.room_kind!==target.kind))
+                  throw Error("app_favorite_rebind_unverified");
+                clearRoom();room=d.room_id;ui["room-title"].textContent=d.name;roomNeedsReview=true;
+                if(strong)recordExactFavorite(row,target,d);
+                if(recentRevalidationAvailable(d))markRecentRevalidate("최근 채팅을 다시 확인해 열었습니다.");
+                else if(strong)renderRooms();
+                await readRoom();
+              }catch(error){
+                if(stillCurrent())markListStale("채팅방을 확인하지 못했어요. 목록 새로고침을 눌러 주세요.");
+                throw error;
+              }
             }));
             star.addEventListener("click",()=>run(async()=>{
               if(roomCleanupPending||!stillCurrent()||account!=="logged_in"||(!isFavoriteList&&ui.recent.dataset.listState!=="verified")||staged||uncertain||pending||pendingBroken||star.dataset.proven==="no"||!(isFavoriteList?favs:rows).includes(row))return;

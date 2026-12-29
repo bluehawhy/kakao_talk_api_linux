@@ -4,9 +4,16 @@
 
 ## 이미 열린 검증된 창: 팝업 없이 바로 활성화
 
-명시적인 즐겨찾기 클릭마다 등록 기기/현재 앱 세션, 실제 공유 즐겨찾기 레코드 ID/이름/종류, 정확히 같은 Kakao desktop 프로세스, 유일한 native 창, foreground 및 작업 보호를 다시 확인합니다. 이전 명시 확인으로 얻은 exact XID/HWND/Linux·Win32 PID/start/title/종류 증거는 Desktop 프로세스 내 임시 공유 pin으로 보존합니다. **이미 검증된 그 실제 창**은 다른 등록 브라우저나 새 viewer 세션에서도 별도 확인 없이 활성화합니다. 새로운 room_id는 그 세션에만 발급하고 기존 다른 세션의 전송·작성 grant는 공유하지 않으므로 shared pin 재사용은 읽기 전용입니다. 자기 세션의 이전 action-capable pin은 같은 검증 조건을 유지하며, 읽기 전용 pin은 자동 승격하지 않습니다. 최근 목록을 자동 갱신하거나 검색어를 바꾸지 않습니다.
+명시적인 즐겨찾기 클릭마다 등록 기기/현재 앱 세션, 실제 공유 즐겨찾기 레코드 ID/이름/종류, 정확히 같은 Kakao desktop 프로세스, 유일한 native 창, foreground 및 작업 보호를 다시 확인합니다. 이전 명시 확인으로 얻은 exact XID/HWND/Linux·Win32 PID/start/title/종류 증거는 Desktop 프로세스 내 임시 공유 pin으로 보존합니다. **이미 검증된 그 실제 창**은 다른 등록 브라우저나 새 viewer 세션에서도 별도 확인 없이 활성화합니다. 새로운 room_id는 그 세션에만 발급하고 기존 다른 세션의 전송·작성 grant는 공유하지 않습니다. 검색/기존 미확인 창의 공유 pin은 읽기 전용이고 자기 세션의 이전 action-capable pin은 기존 검증 조건을 유지합니다. 아래 정확 recent 행의 명시 연결로 얻은 독립 native 증거를 재검증한 경우에만 다른 등록 세션에도 새 쓰기 토큰을 발급할 수 있습니다. 읽기 전용 pin을 이름이나 누락된 방 종류만으로 자동 승격하지 않습니다. 최근 목록을 자동 갱신하거나 검색어를 바꾸지 않습니다.
 
 이 pin은 영구 저장된 카카오 방 ID가 아닙니다. native 창/프로세스 incarnation 또는 저장 record가 바뀌거나 동명/종류 충돌이 관측되면 자동 연결하지 않습니다. 프로세스 재시작이나 삭제 시 과거 pin을 보존하지 않습니다. 실제 열린 창은 존재하지만 아직 정확한 record 결합을 검증하지 못했으면 `favorite_existing_candidate`를 반환하고 웹/Qt 화면 **내** 확인/취소 버튼에서 사용자 명시 선택을 기다립니다. 확인 후에도 읽기 전용이며 자동 입력/전송은 없습니다. 실제 창의 history/composer structure 검증에서 Wine의 List/Document가 미제공인 경우에는 별도로 검증된 네이티브 대화 행도 구조의 근거가 됩니다. 완전한 본문이 읽힌 행, 동일 native scope/geometry/원문이 두 번 독립 표본에서 반복된 raw 부모 Name의 미확인 행 또는 긍정적으로 검증한 media 행이 이에 해당합니다. 본문 분리 실패만으로 동일 실제 채팅창 전환 자체를 차단하지 않되, 단순한 이름/미확인 UIA/픽셀 또는 다른 root만으로 창을 인정하지 않습니다. 이전과 동일한 정확 foreground/paint·종류 충돌 검증 뒤 읽기 전용으로 열고, 원문은 `접근성 원문(본문 분리 미확인)`, 사진과 미확인 행은 실제 확인 수준에 맞는 표시로 유지합니다. 확인되지 않은 본문·보낸이·시각을 재구성하거나 발신 검증 성공으로 세지 않습니다. 미검증 상태는 모달 팝업으로 처리하지 않습니다.
+
+## 즐겨찾기 작성 가능 연결과 최근 행 선택
+
+1. 기존 즐겨찾기가 읽기 전용이면 **목록 새로고침**을 눌러 최근 채팅을 확인하고 해당 실제 방을 선택합니다. 같은 이름의 저장 즐겨찾기와 전체 recent 원문이 있는 경우에만 인라인 **연결해 열기 / 일반 열기 / 취소**를 제공합니다. 이름 또는 인원수 표시만으로 연결하지 않습니다. 사용자가 정확한 대화방임을 직접 비교하고 연결해 열기를 선택해야 합니다.
+2. 서버의 `favorite_open_recent`는 명시한 저장 record ID 및 현재 세션의 표시 row ticket, 모든 후보 유일성과 전체 읽힌 composite Name을 재확인하고 동일 main root에서 실제 행 클릭 직전 다시 검증합니다. 기존에 명시적으로 별을 추가/재연결한 exact record/row ticket의 직접 recent open도 이 강한 검증을 사용할 수 있습니다. 실제 native foreground 별도 창, 렌더, stack, XID/HWND/PID/start 일치가 필요합니다. 저장 kind가 알려지면 독립 현재 메타데이터도 일치해야 합니다. 실제 header 검사에서 metadata_missing이며 저장 kind unknown인 경우 종류는 unknown 그대로 유지합니다. 충돌/검사 실패는 차단합니다.
+3. 새 연결에서 같은 native 창을 다시 검증하여 `write_evidence:exact_recent_row`가 있는 fresh token을 받은 경우에만 해당 연결에서 작성 가능 상태가 됩니다. 검색/미확인 기존 창의 단순 읽기 전용 pin은 승격하지 않습니다. 서버 재시작이나 native 창 교체/저장 레코드 변경 후에는 동일 강한 증거를 다시 확인해야 합니다. 이 선택 자체가 메시지를 입력하거나 보내지는 않습니다.
+4. 이미 검증된 기존 창 직접 전환의 성공 응답에 `recent_revalidate:true`가 있으면 이전 정상 최근 목록을 보존합니다. 별 추가/재연결은 잠긴 채 사용자가 직접 이전 행을 선택할 때만 동일 메인·전체 원문·유일성·fresh geometry를 검사하고 열 수 있습니다. 결과가 바뀌었거나 사라졌으면 열지 않고 목록 새로고침을 안내합니다. 새 목록을 자동 조회하거나 stale 행 좌표를 실행하지 않습니다.
 
 ## 새 방의 서버 검색 순서
 
@@ -28,7 +35,7 @@ Wine이 보고한 이전 UIA 요소가 목록 등 비편집 요소이고 위치�
 - 검색 실행 중 또는 후보가 유효한 동안 다른 목록/방 조작·일반 보내기와 새 개발자/화면 lease를 차단합니다. 로컬호스트의 별도 화면도 같은 상태를 확인합니다. 시간이 만료되면 작업 임의 반복 대신 화면에서 수동으로 확인하고 남은 검색어를 직접 정리해야 할 수 있습니다. 다른 수동/외부 GUI를 원자적으로 통제할 수 있다는 뜻은 아닙니다. 이전 NativeDraft 증거가 남은 상태는 단순 만료만으로 해제하지 않으므로, 정확한 기존 작성란과 미해결 전송 상태의 명시 확인이 필요할 수 있습니다.
 - 로그의 KAKAO_APP_FAVORITE result/native_blocked와 KAKAO_APP_FAVORITE_NATIVE row_open_preflight_verified/row_open_acknowledged/row_open_dispatched에는 고정 상태·단계·ACK·원인 코드만 남깁니다. 점 검증은 scope/다른 행/interactive overlap/GUI state/popup/host/client geometry/MSAA 등 구체적인 차단 원인을 구분합니다. 첫 down/up 또는 double down/up 미확인 시 반복하지 않습니다. 이름·원문·query·토큰은 기록하지 않습니다. favorite_search_baseline_unverified/filter_unverified/complete_pane_unverified/complete_scroll_unverified/complete_rows_unverified/complete_count_unverified 같은 공급자 증명 부족은 별도로 구분합니다.
 - 방 열림 후 검색 정리·탭·최근 목록·재활성화가 실패하면 고정 stage/reason의 부분 결과입니다. 새 room_id를 받지 못하며, 클라이언트의 이전 목록은 읽기 전용으로 남습니다. 재실행이나 방 닫기/검색어 추정 삭제는 없습니다.
-- 요청은 동기 방식이며 후보 확인은 별도 명시 POST입니다. 신규 세 action에만 서버 단계 deadline 105초, Gateway/로컬 HTTP 120초, Qt 125초를 사용합니다. 다른 API의 timeout 변경 없습니다. 전체 상위 프록시 지연 경계/Wine 실제 실행 시간을 검수하지 않았고, 서버 연결이 도중 끊기는 경우 비동기 작업 조회는 아직 제공하지 않습니다. 불확실 응답은 동작하지 않았다는 증거가 아니며 자동 반복하지 않습니다.
+- 요청은 동기 방식이며 후보 확인은 별도 명시 POST입니다. 명시 즐겨찾기 검색/확인 및 recent 연결 action에만 서버 단계 deadline 105초, Gateway/로컬 HTTP 120초, Qt 125초를 사용합니다. 다른 API의 timeout 변경 없습니다. 전체 상위 프록시 지연 경계/Wine 실제 실행 시간을 검수하지 않았고, 서버 연결이 도중 끊기는 경우 비동기 작업 조회는 아직 제공하지 않습니다. 불확실 응답은 동작하지 않았다는 증거가 아니며 자동 반복하지 않습니다.
 - 오래된 open/rebind API의 현재 행 티켓 방식은 호환용으로 유지합니다. 새 일반 UI의 저장 즐겨찾기 제목 클릭은 위 흐름입니다. 자동 검색이나 자동 발송은 없습니다.
 
 ## 소스 및 실기 검수

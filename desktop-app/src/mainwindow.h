@@ -48,10 +48,13 @@ private:
     void readRoomsForeground();
     void readInitialFavorites();
     void loadRooms(bool explicitRefresh);
-    void markRoomsStale();
+    void markRoomsStale(bool retainRecent=false);
     void clearRoomLists();
     void chooseRoom(QListWidgetItem *item);
     void openFavorite(QListWidgetItem *item);
+    void openRecentRow(const QJsonObject &row,const QJsonObject &saved={});
+    QJsonObject matchingFavorite(const QJsonObject &row) const;
+    bool canRevalidateRecentRow(const QJsonObject &row) const;
     void applyRooms(const QJsonObject &receipt);
     void finishFavorite(const QString &message);
     void showFavoriteChoice(const QString &message,const QString &yes,const QString &no,std::function<void(bool)> choice);
@@ -71,7 +74,7 @@ private:
     bool rememberPending(const QString &id);
     QString roomPath() const;
     ApiClient *api_;
-    bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false,roomsFresh_=false;
+    bool connected_=false,busy_=false,clientReady_=false,accountLoggedIn_=false,roomsFresh_=false,recentRevalidate_=false;
     bool wineInstall_=false,kakaoInstall_=false,startAvailable_=false,staged_=false,draftUncertain_=false,dispatchKnown_=false;
     QString roomId_, roomName_, openedRowId_, pendingId_, verifiedDraft_, apiBase_;
     int initialFavoritesState_=0; // 0 unknown, 1 metadata received, 2 unavailable
@@ -88,7 +91,7 @@ private:
     QTimer *installationTimer_, *prepareDeadline_;
     QWidget *favoriteChoicePanel_=nullptr;
     QLabel *favoriteChoiceText_=nullptr;
-    QPushButton *favoriteChoiceYes_=nullptr,*favoriteChoiceNo_=nullptr;
+    QPushButton *favoriteChoiceYes_=nullptr,*favoriteChoiceNo_=nullptr,*favoriteChoiceDismiss_=nullptr;
     QTimer *favoriteChoiceTimer_=nullptr;
     QDeadlineTimer favoriteChoiceDeadline_;
     quint64 favoriteAuthGeneration_=0;
