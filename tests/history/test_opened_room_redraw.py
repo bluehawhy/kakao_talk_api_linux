@@ -39,7 +39,7 @@ class OpenedRoomRedrawTests(TestCase):
         context=(self.focus.window,hashlib.sha256((self.focus.title+"\n").encode()).hexdigest(),0,0,w,h)
         return payload.getvalue(),(0,0,w,h),context
 
-    def path(self,before,after,*,initial="blue",later="shapes",changed=True,foreign=False,delay=False):
+    def path(self,before,after,*,initial="blue",later="shapes",changed=True,foreign=False,delay=False,late_delay=False,late_hwnd_change=False,late_unverified=False):
         hybrid=Mock()
         active=[before]
         def geometry(_):
@@ -51,10 +51,15 @@ class OpenedRoomRedrawTests(TestCase):
         post=self.frame(after,later)
         if foreign:
             post=(post[0],post[1],(18,*post[2][1:]))
-        frames=[initial_frame]+([self.frame(after,"blue")] if delay else [])+[post]*4
+        frames=[initial_frame]+([self.frame(after,"blue")]*4 if late_delay else [self.frame(after,"blue")] if delay else [])+[post]*(8 if before==self.full else 4)
         hybrid.desktop.capture_foreground_png.side_effect=frames
         mode="maximized" if before==self.full else "normal"
         expected="normal" if mode=="maximized" else "maximized"
+        # Passive extended restore must retain the original exact native
+        # incarnation, not merely a same-title X11 root.
+        from app.desktop.window_switch import Target, Native
+        self.late.side_effect=(lambda *_: Target("room",self.focus,Native(1818 if late_hwnd_change and active[0]==after else 1717,
+            208,"123456",(0,0,*active[0]),True),(0,0,*active[0]))) if before==self.full and not late_unverified else None
         def invoke(auth,action=None,*,expected,verify_render_resize=False):
             self.assertEqual(expected,service.window_maximize.Window(17,51,"start",self.focus.title))
             if action is None:
@@ -229,6 +234,31 @@ class OpenedRoomRedrawTests(TestCase):
         self.assertTrue(result["resize_confirmed"])
         self.assertEqual(result["reason"],"detected_shapes")
         self.assertEqual(result["after"],list(self.normal))
+
+    def test_confirmed_restore_late_passive_frames_never_send_additional_mode(self):
+        receipt,hybrid=self.path(self.full,self.normal,late_delay=True)
+        self.assertTrue(receipt["resize_confirmed"])
+        self.assertTrue(receipt["requested_mode_confirmed"])
+        self.assertEqual(receipt["late_passive_frames"],2)
+        self.assertEqual(receipt["reason"],"detected_shapes")
+        self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,7)
+        # Even eight stable blue frames are not a successful room read.
+        receipt,hybrid=self.path(self.full,self.normal,later="blue")
+        self.assertEqual(receipt["reason"],"flat_blue")
+        self.assertEqual(receipt["count"],0)
+        self.assertEqual(receipt["late_passive_frames"],4)
+        self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,9)
+        # A later frame belongs to a different root: discard it, no retry.
+        receipt,hybrid=self.path(self.full,self.normal,late_delay=True,foreign=True)
+        self.assertEqual(receipt["reason"],"render_window_changed")
+        self.assertEqual(receipt["count"],0)
+        receipt,hybrid=self.path(self.full,self.normal,late_delay=True,late_hwnd_change=True)
+        self.assertEqual(receipt["reason"],"render_window_changed")
+        self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,5)
+        receipt,hybrid=self.path(self.full,self.normal,late_delay=True,late_unverified=True)
+        self.assertEqual(receipt["reason"],"flat_blue")
+        self.assertNotIn("late_passive_frames",receipt)
+        self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,5)
 
     def test_already_painted_open_does_not_resize(self):
         result,_=self.path(self.normal,self.full,initial="shapes")

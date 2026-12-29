@@ -1,6 +1,6 @@
 """Session-bound recent chat rows; no durable Kakao room ID is exposed by UIA."""
 from contextlib import contextmanager, ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import re
 import secrets
@@ -11,7 +11,7 @@ from app.handler.auto_self_room import _main_shell
 from app.handler.app_device_auth import device_registry
 from app.handler.closed_room_target import shell_identity
 from app.handler.hybrid_room import candidate_result_rows
-from app.desktop.window_switch import Target, _require_control, _measure, _x11_foreground, _stacking
+from app.desktop.window_switch import Target, Native, _require_control, _measure, _x11_foreground, _stacking
 from app.handler.internal_room_target import RoomTargetError, _client_ids, _window_title
 from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
@@ -1444,6 +1444,46 @@ class AppRooms:
             # May already have dispatched. No fallback search or retry.
             return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":fid}
 
+    def _retain_failed_render_query(self,session,record,fid,receipt,focus,authorize,refresh_guard,principal):
+        """Preserve only refresh/cancel ownership after a positively opened exact room.
+
+        Native selection returned a verified foreground Focus; rendering did
+        not. No room ticket, favorite pin, write credential, automatic clear
+        or repeated selection. The next explicit same-viewer list refresh
+        independently verifies the original main root and exact query/Edit.
+        """
+        from app.uia.favorite_search import SearchReceipt
+        try:
+            self._favorite_guard(session,authorize,refresh_guard)
+            if (not isinstance(receipt,SearchReceipt) or not isinstance(receipt.native,Native) or
+                    not self._automatic_search_receipt(receipt,record) or focus.title!=record["name"] or
+                    self.current.verified_open_focus()!=focus or self.current.focus(authorize)!=focus or
+                    {r["id"]:r for r in self.registry.list_favorites(principal)}.get(fid)!=record):
+                return False
+            desktop=self.current.hybrid.desktop
+            room=_measure("room",focus.title,desktop)
+            main=_measure("main",None,desktop)
+            shell=receipt.shell
+            if (room.focus!=focus or not room.native.foreground or _x11_foreground()!=focus.window or
+                    main.scope!="main" or main.native.foreground or not self._same_instance(main,room) or
+                    main.native!=replace(receipt.native,foreground=False) or main.rect!=receipt.geometry or
+                    (main.native.hwnd,main.native.pid)!=receipt.identity or
+                    (main.focus.window,main.focus.pid,main.focus.process_start,main.focus.title)!=(shell.id,shell.pid,shell.process_start,shell.title) or
+                    not _installed_main_mapping(main) or not _installed_main_mapping(room)):
+                return False
+            self.current.hybrid._guard_room(focus,authorize)
+            if _measure("main",None,desktop)!=main or _measure("room",focus.title,desktop)!=room:
+                return False
+            self._favorite_guard(session,authorize,refresh_guard)
+            # Retain only the original query's proof. In particular the
+            # stale candidate must never be opened or become a room token.
+            session.owned_query=OwnedFavoriteQuery(replace(receipt,candidate=None),fid,record.copy(),self.clock()+120)
+            print("KAKAO_APP_FAVORITE render_failed_owned_query retained",flush=True)
+            return True
+        except (NamedChatError,DesktopError,OSError,ValueError,AttributeError,TypeError):
+            authorize()
+            return False
+
     def _favorite_partial_read(self,session,target,record,fid,verified_kind,stage,reason,
                                authorize,refresh_guard,principal,cleanup_main=None):
         """Publish the exact verified room only, never the failed list.
@@ -1816,6 +1856,7 @@ class AppRooms:
                 session.owned_query=None
             stage="search_recheck"
             opened=False
+            cleanup_preserved=False
             target=None
             cleanup_main=None
             verified_kind="unknown"
@@ -1865,6 +1906,9 @@ class AppRooms:
                 result=self.current._finish_open(focus,authorize)
                 timing("render_kind")
                 if result.get("state")!="opened":
+                    if action=="favorite_select_auto" and result.get("state")=="opened_render_unconfirmed":
+                        cleanup_preserved=self._retain_failed_render_query(session,record,fid,receipt,focus,
+                            authorize,refresh_guard,principal)
                     reject("app_room_open_unconfirmed")
                 kind,source=result.get("room_kind"),result.get("room_kind_source")
                 verified_kind=kind if (kind,source) in {
@@ -2059,7 +2103,8 @@ class AppRooms:
                             display["verification"]=visibility
                         return display
                 return {"state":"favorite_partial" if opened or stage!="search_recheck" else "favorite_blocked",
-                        "stage":stage,"reason":reason,"favorite_id":fid}
+                        "stage":stage,"reason":reason,"favorite_id":fid,
+                        **({"cleanup_pending":True} if cleanup_preserved else {})}
 
     def _measure_recent_favorite(self,record,focus,authorize,*,recent_row=False):
         """Independently measure the actual separately opened native root."""

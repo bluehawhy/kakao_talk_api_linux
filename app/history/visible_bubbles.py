@@ -410,7 +410,7 @@ def redraw_after_open(hybrid,focus,authorize):
             # cross-namespace target witness before the native resize.
             # It can authorize a later *read only* if the command is
             # unconfirmed but the exact same room paints asynchronously.
-            prior=_late_render_target(hybrid,focus,authorize) if state=="flat_blue" else None
+            prior=_late_render_target(hybrid,focus,authorize) if state=="flat_blue" or action=="restore" else None
             if prior is not None and prior.rect!=geo:
                 return finish("render_window_changed")
             # No later retry if the action or its effect is uncertain.
@@ -443,18 +443,35 @@ def redraw_after_open(hybrid,focus,authorize):
                 return finish("render_window_changed")
             def same_render_owner():
                 return not verified_normal or window_maximize._render_resize_current(witness,authorize)
-            # The old frame/rectangle is discarded. A late Wine redraw may
-            # require several fresh captures; at most four, with no further
-            # resize and no input. Two consecutive stable conversation crops
-            # with shapes give positive evidence of rendered bubbles.
+            # The old frame/rectangle is discarded. Following a positively
+            # confirmed restore, Wine can expose the exact normal room shell
+            # before the history has painted. Allow at most four additional
+            # passive captures, within a six-second settle window and the
+            # caller's existing authorization/deadline. No further resize,
+            # key or click. Two identical positive conversation crops are
+            # still required; a stable blue pane is never successful.
             previous=None
             stable=False
-            for _ in range(4):
-                time.sleep(.35)
+            late_restore=confirmed_mode and action=="restore" and prior is not None
+            settle_until=time.monotonic()+6.0
+            passive_target=None
+            for attempt in range(8 if late_restore else 4):
+                if attempt>=4:
+                    if state not in {"flat_blue","no_qualified_shapes","detected_shapes"} or time.monotonic()>=settle_until:
+                        break
+                    receipt["late_passive_frames"]=receipt.get("late_passive_frames",0)+1
+                time.sleep(.35 if attempt<4 else .50)
                 if not same_render_owner():
                     return finish("render_window_changed")
+                if attempt>=4:
+                    now=_late_render_target(hybrid,focus,authorize)
+                    if (now is None or now.identity()!=prior.identity() or now.rect!=geo or
+                            passive_target is not None and now!=passive_target):
+                        return finish("render_window_changed")
+                    passive_target=now
                 frame=_owned_frame(hybrid,focus,authorize,shell,geo)
-                if not same_render_owner():
+                if (not same_render_owner() or
+                        passive_target is not None and _late_render_target(hybrid,focus,authorize)!=passive_target):
                     return finish("render_window_changed")
                 state,count,page=_render_surface(frame)
                 receipt.update(surface=state,count=count)
@@ -1581,9 +1598,13 @@ def capture(hybrid, expected_room, authorize, *, expected_focus=None,include_pho
             raise BubbleReadError("visible_bubbles_room_changed")
         expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
         binding=_owned_geometry(hybrid,focus,authorize)
+        unconfirmed_resize=None
         for attempt in range(3):
             hybrid._guard_room(focus,authorize)
             shell,geo=binding
+            if unconfirmed_resize is not None and (time.monotonic()>=deadline-1 or
+                    not window_maximize._render_resize_current(unconfirmed_resize,authorize)):
+                raise BubbleReadError("visible_bubbles_window_changed")
             try:
                 result=_capture_once(hybrid,focus,authorize,deadline,binding=binding,include_photos=include_photos)
             except BubbleReadError as exc:
@@ -1594,6 +1615,17 @@ def capture(hybrid, expected_room, authorize, *, expected_focus=None,include_pho
                               result.get("media_count",0)>0)
             unavailable=(result is None or (result["state"]=="no_detected_text" and not known_media_only) or
                          any(item["status"]=="provider_unavailable" for item in result["items"]))
+            if unconfirmed_resize is not None:
+                # A fresh result may be read from the exact observed normal
+                # geometry, but the requested maximize still did NOT apply.
+                # Never issue another resize after that unconfirmed mode.
+                if not window_maximize._render_resize_current(unconfirmed_resize,authorize):
+                    raise BubbleReadError("visible_bubbles_window_changed")
+                if result is None:
+                    raise BubbleReadError("visible_bubbles_boundary_unverified")
+                print("KAKAO_VISIBLE_BUBBLES normal_resize_read",result.get("state"),
+                      "mode_confirmed",False,flush=True)
+                return result
             if not unavailable or attempt==2 or deadline-time.monotonic()<4:
                 if result is None:
                     raise BubbleReadError("visible_bubbles_boundary_unverified")
@@ -1617,12 +1649,20 @@ def capture(hybrid, expected_room, authorize, *, expected_focus=None,include_pho
                     raise BubbleReadError("visible_bubbles_boundary_unverified")
                 return result
             hybrid._guard_room(focus,authorize)
-            changed=window_maximize.display_mode(authorize,action,expected=expected)
+            changed=window_maximize.display_mode(authorize,action,expected=expected,
+                **({"verify_render_resize":True} if action=="maximize" else {}))
             hybrid._guard_room(focus,authorize)
             receipt=changed.get("geometry",{})
             measured=receipt.get("after")
-            if (changed.get("state")!="changed" or
-                    changed.get("mode")!=("maximized" if action=="maximize" else "normal") or
+            actual_mode=(changed.get("state")=="changed" and
+                         changed.get("mode")== ("maximized" if action=="maximize" else "normal"))
+            witness=changed.get("_render_resize_witness")
+            observed_normal=(action=="maximize" and changed.get("state")=="blocked" and
+                changed.get("mode")=="normal" and changed.get("stage")=="native_maximize" and
+                changed.get("reason")=="window_maximize_not_applied" and changed.get("render_resize_verified") is True and
+                isinstance(witness,window_maximize._RenderResizeWitness) and
+                window_maximize._render_resize_current(witness,authorize) and witness.target.focus==focus)
+            if ((not actual_mode and not observed_normal) or
                     receipt.get("before")!=list(geo[2:]) or
                     type(measured) is not list or len(measured)!=2 or
                     any(type(v) is not int or v<=0 for v in measured) or measured==list(geo[2:])):
@@ -1636,6 +1676,13 @@ def capture(hybrid, expected_room, authorize, *, expected_focus=None,include_pho
             # absolute bubble boxes below are freshly cropped from the latter.
             time.sleep(.25)
             binding=_owned_geometry(hybrid,focus,authorize)
-            if list(binding[1][2:])!=measured:
+            if (list(binding[1][2:])!=measured or
+                    observed_normal and (binding[1]!=witness.target.rect or
+                        not window_maximize._render_resize_current(witness,authorize))):
                 raise BubbleReadError("visible_bubbles_window_changed")
-            print("KAKAO_VISIBLE_BUBBLES rebound",list(geo[2:]),measured,flush=True)
+            if observed_normal:
+                unconfirmed_resize=witness
+                print("KAKAO_VISIBLE_BUBBLES same_room_changed_normal",list(geo[2:]),measured,
+                      "mode_confirmed",False,flush=True)
+            else:
+                print("KAKAO_VISIBLE_BUBBLES rebound",list(geo[2:]),measured,flush=True)
