@@ -41,6 +41,13 @@ class Geometry:
         return all(abs(a - b) <= 3 for a, b in zip(self.outer, (x, y, x + w, y + h)))
 
 
+@dataclass(frozen=True)
+class _RenderResizeWitness:
+    """Private read-only post-open proof; never a mode/action success receipt."""
+    target: object
+    geometry: Geometry
+
+
 # Bounded, process-local, keyed to the verified native window identity.
 _RESTORE_BOUNDS = OrderedDict()
 
@@ -252,7 +259,84 @@ def _exact_native_mode(target,action,approve):
         approve()
         if foreground_kakao()!=target or _safe_geometry(target.xid)!=geometry or _native_probe(focus)!=native:
             raise NamedChatError("maximize_target_changed")
-    return _require_control(action,bound,target.xid,guard)
+    _require_control(action,bound,target.xid,guard)
+    # Preserve the exact pre-dispatch root for the private post-open
+    # read-only normal-size observation. Public mode verification still
+    # independently measures the requested maximize/restore state.
+    return bound
+
+
+def _render_resize_current(witness,approve):
+    """Recheck the SAME foreground room and exact settled client bounds."""
+    from app.desktop.window_switch import Target, _native_probe, _x11_foreground
+    from app.handler.app_account import _installed_main_mapping
+    if not isinstance(witness,_RenderResizeWitness) or not isinstance(witness.target,Target):
+        return False
+    target,g=witness.target,witness.geometry
+    if target.scope!="room" or not target.native.foreground or g.client_origin is None or not g.client_visible():
+        return False
+    expected=Window(target.focus.window,target.focus.pid,target.focus.process_start,target.focus.title)
+    if target.rect!=g.client_origin+g.client_size:
+        return False
+    try:
+        approve()
+        if (foreground_kakao()!=expected or _x11_foreground()!=expected.xid or
+                _safe_geometry(expected.xid)!=g or _native_probe(target.focus)!=target.native or
+                not _installed_main_mapping(target)):
+            return False
+        # Independent native/X11 receipts must describe the same fully
+        # visible room; native GetWindowRect includes decorations in Wine.
+        x,y,w,h=target.rect; nx,ny,nw,nh=target.native.rect
+        if max(abs(a-b) for a,b in zip((x,y,x+w,y+h),(nx,ny,nx+nw,ny+nh)))>48:
+            return False
+        approve()
+        return (foreground_kakao()==expected and _x11_foreground()==expected.xid and
+                _safe_geometry(expected.xid)==g)
+    except (DesktopError,NamedChatError,OSError,ValueError):
+        return False
+
+
+def _normal_render_resize_witness(target,before,after,bound,approve):
+    """Observe a real settled normal client change after one native ACK.
+
+    Only post-open rendering may use this. A maximize which was reverted
+    by Wine/Openbox remains blocked as a mode operation; there is no retry,
+    second resize, key, pointer, or alternate transport here.
+    """
+    from app.desktop.window_switch import Target, _native_probe
+    if (not isinstance(bound,Target) or bound.scope!="room" or not bound.native.foreground or
+            Window(bound.focus.window,bound.focus.pid,bound.focus.process_start,bound.focus.title)!=target or
+            before is None or after is None or before.area!=after.area or
+            before.client_origin is None or after.client_origin is None or
+            bound.rect!=before.client_origin+before.client_size or
+            not before.client_visible() or not after.client_visible() or
+            _physically_full(after) or _near_native_cover(after)):
+        return None
+    dw,dh=(after.client_size[i]-before.client_size[i] for i in (0,1))
+    if min(dw,dh)<-3 or max(dw,dh)<16:
+        return None
+    forbidden={"_NET_WM_STATE_MAXIMIZED_VERT","_NET_WM_STATE_MAXIMIZED_HORZ",
+               "_NET_WM_STATE_FULLSCREEN","_NET_WM_STATE_HIDDEN","_NET_WM_STATE_SHADED"}
+    try:
+        approve()
+        if _window_atoms(target.xid)&forbidden or _native_position(target)!="normal":
+            return None
+        approve()
+        native=_native_probe(bound.focus)
+        observed=Target("room",bound.focus,native,after.client_origin+after.client_size)
+        witness=_RenderResizeWitness(observed,after)
+        if observed.identity()!=bound.identity() or not _render_resize_current(witness,approve):
+            return None
+        # Confirm the same actual new normal frame on a second settled
+        # sample. A momentary IsZoomed bit or decoration-only unchanged
+        # X11 client is not a real visible resize witness.
+        time.sleep(.1)
+        if (_window_atoms(target.xid)&forbidden or _native_position(target)!="normal" or
+                not _render_resize_current(witness,approve)):
+            return None
+        return witness
+    except (DesktopError,NamedChatError,OSError,ValueError):
+        return None
 
 
 def _native_window(target, action):
@@ -294,8 +378,13 @@ def close_active(approve):
         raise NamedChatError("close_unconfirmed")
 
 
-def display_mode(approve, action=None, *, expected=None, expected_geometry=None):
-    """Observe or change the same foreground Kakao client's real dimensions."""
+def display_mode(approve, action=None, *, expected=None, expected_geometry=None,
+                 verify_render_resize=False):
+    """Observe or change the exact foreground client.
+
+    The opt-in private render witness never changes requested-mode success.
+    Only redraw_after_open consumes it and never serializes the witness.
+    """
     with desktop_transaction(timeout=5):
         approve()
         target=foreground_kakao()
@@ -364,6 +453,7 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
             before=_FULL_AXES
         after,latest=before,baseline
         last_stage="observed"
+        render_witness=None
 
         def result(state, axes, reason=None):
             guard()
@@ -374,9 +464,12 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
             receipt={"action":action or "observe","stage":last_stage,"state":state,
                      "mode":mode,**evidence,
                      **({"native_covering_before":True} if baseline_covering else {}),
+                     **({"render_resize_verified":True} if render_witness is not None else {}),
                      **({"reason":reason} if reason else {})}
             print("KAKAO_WINDOW_MODE "+json.dumps(receipt,separators=(",",":")),flush=True)
             return {"state":state,"mode":mode,"stage":last_stage,"geometry":evidence,
+                    **({"render_resize_verified":True,"_render_resize_witness":render_witness}
+                       if render_witness is not None else {}),
                     **({"reason":reason} if reason else {})}
 
         if action is None:
@@ -425,7 +518,7 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
                 guard()
                 if measure()!=baseline:
                     raise NamedChatError("window_geometry_changed")
-            _exact_native_mode(target,action,approve_mode)
+            bound=_exact_native_mode(target,action,approve_mode)
         except (DesktopError,OSError):
             latest=measure()
             after=observe(latest)
@@ -439,6 +532,13 @@ def display_mode(approve, action=None, *, expected=None, expected_geometry=None)
         guard()
         reason=("window_geometry_unverified" if latest is None else
                 "window_maximize_not_applied" if maximize else "window_restore_not_applied")
+        if (verify_render_resize and maximize and not before and not after and
+                reason=="window_maximize_not_applied"):
+            # The existing native command was acknowledged, but Wine may
+            # settle back to a different *normal* client after repainting.
+            # Keep public mode BLOCKED; only independently proven geometry
+            # may reach the separate stable rendered-bubble check.
+            render_witness=_normal_render_resize_witness(target,baseline,latest,bound,guard)
         return result("blocked",after,reason)
 
 

@@ -312,9 +312,11 @@ def redraw_after_open(hybrid,focus,authorize):
 
     A blue history pane with a real composer edge isn't proof of drawn
     bubbles. Normal→maximize or maximized→restore requests use the existing
-    measured foreground-window control, not a blind shortcut. This operation
-    never navigates, types, scrolls, extracts text or writes history. A later
-    visible-bubble read remains read-only and must acquire its own fresh frame.
+    measured foreground-window control, not a blind shortcut. If a native
+    maximize is acknowledged but Wine settles at a *changed normal size*,
+    independently prove that exact room and sample the fresh rendered pane.
+    Never report the requested maximize as successful and never retry.
+    No navigation, typing, scrolling, text extraction or history writes.
     """
     receipt={"resize_confirmed":False,"before":None,"after":None,
              "before_surface":"unverified","surface":"unverified","count":0}
@@ -347,17 +349,29 @@ def redraw_after_open(hybrid,focus,authorize):
                 return finish("render_resize_unconfirmed")
             hybrid._guard_room(focus,authorize)
             # No later retry if the action or its effect is uncertain.
-            result=window_maximize.display_mode(authorize,action,expected=expected)
+            result=window_maximize.display_mode(authorize,action,expected=expected,
+                **({"verify_render_resize":True} if action=="maximize" else {}))
             measured=result.get("geometry",{})
-            if (result["state"]!="changed" or result["mode"]!=wanted or
+            confirmed_mode=(result["state"]=="changed" and result["mode"]==wanted)
+            witness=result.get("_render_resize_witness")
+            verified_normal=(action=="maximize" and result["state"]=="blocked" and result["mode"]=="normal" and
+                result.get("reason")=="window_maximize_not_applied" and result.get("stage")=="native_maximize" and
+                result.get("render_resize_verified") is True and isinstance(witness,window_maximize._RenderResizeWitness) and
+                window_maximize._render_resize_current(witness,authorize))
+            if ((not confirmed_mode and not verified_normal) or
                     measured.get("before")!=receipt["before"] or measured.get("after") is None or
                     measured["after"]==receipt["before"]):
                 return finish("render_resize_unconfirmed")
             receipt["resize_confirmed"]=True
+            receipt["requested_mode_confirmed"]=confirmed_mode
+            if verified_normal:
+                receipt["resize_observation"]="same_room_changed_normal"
             receipt["after"]=measured["after"]
             shell,geo=_owned_geometry(hybrid,focus,authorize)
-            if list(geo[2:])!=receipt["after"]:
+            if list(geo[2:])!=receipt["after"] or (verified_normal and witness.target.rect!=geo):
                 return finish("render_window_changed")
+            def same_render_owner():
+                return not verified_normal or window_maximize._render_resize_current(witness,authorize)
             # The old frame/rectangle is discarded. A late Wine redraw may
             # require several fresh captures; at most four, with no further
             # resize and no input. Two consecutive stable conversation crops
@@ -366,7 +380,11 @@ def redraw_after_open(hybrid,focus,authorize):
             stable=False
             for _ in range(4):
                 time.sleep(.35)
+                if not same_render_owner():
+                    return finish("render_window_changed")
                 frame=_owned_frame(hybrid,focus,authorize,shell,geo)
+                if not same_render_owner():
+                    return finish("render_window_changed")
                 state,count,page=_render_surface(frame)
                 receipt.update(surface=state,count=count)
                 stable=(previous is not None and state==previous[0] and count==previous[1] and

@@ -51,11 +51,13 @@ class OpenedRoomRedrawTests(TestCase):
         hybrid.desktop.capture_foreground_png.side_effect=frames
         mode="maximized" if before==self.full else "normal"
         expected="normal" if mode=="maximized" else "maximized"
-        def invoke(auth,action=None,*,expected):
+        def invoke(auth,action=None,*,expected,verify_render_resize=False):
             self.assertEqual(expected,service.window_maximize.Window(17,51,"start",self.focus.title))
             if action is None:
+                self.assertFalse(verify_render_resize)
                 return {"state":"observed","mode":mode,"geometry":{"after":list(before)}}
             self.assertEqual(action,"restore" if mode=="maximized" else "maximize")
+            self.assertEqual(verify_render_resize,action=="maximize")
             if changed:
                 active[0]=after
             return {"state":"changed" if changed else "unchanged","mode":("normal" if action=="restore" else "maximized"),
@@ -81,6 +83,55 @@ class OpenedRoomRedrawTests(TestCase):
         self.assertEqual((result["before_surface"],result["reason"],result["count"]),("flat_blue","detected_shapes",2))
         self.assertEqual((result["before"],result["after"]),(list(self.normal),list(self.full)))
         self.assertEqual(h.desktop.capture_foreground_png.call_count,4)
+
+    def test_native_maximize_blocked_but_exact_changed_normal_room_can_repaint(self):
+        from app.desktop import window_maximize as wm
+        from app.desktop.window_switch import Target,Native
+        before=(853,600);after=(861,634);area=(0,0,1280,800)
+        native=Native(1717,208,"123456",(0,0,*after),True)
+        witnessed=wm._RenderResizeWitness(Target("room",self.focus,native,(0,0,*after)),
+                  wm.Geometry(area,(0,0,*after),after,(0,0)))
+        for variant in ("painted","blue","wrong_owner","unverified","mode_conflict","no_material_change","geometry_changed"):
+            with self.subTest(variant=variant):
+                hybrid=Mock();active=[before]
+                hybrid.desktop.window_geometry.side_effect=lambda _:{
+                    "width":active[0][0],"height":active[0][1]}
+                later="blue" if variant=="blue" else "shapes"
+                hybrid.desktop.capture_foreground_png.side_effect=[self.frame(before,"blue")]+[self.frame(after,later)]*4
+                def mode(auth,action=None,*,expected,verify_render_resize=False):
+                    if action is None:
+                        self.assertFalse(verify_render_resize)
+                        return {"state":"observed","mode":"normal","geometry":{"after":list(before)}}
+                    self.assertEqual(action,"maximize");self.assertTrue(verify_render_resize)
+                    active[0]=after if variant!="no_material_change" else before
+                    if variant=="geometry_changed":active[0]=(862,634)
+                    return {"state":"blocked","mode":"partial" if variant=="mode_conflict" else "normal",
+                       "reason":"window_maximize_not_applied","stage":"native_maximize",
+                       "geometry":{"before":list(before),"after":list(before if variant=="no_material_change" else after)},
+                       "render_resize_verified":variant!="unverified","_render_resize_witness":witnessed}
+                identity=(True,True,False) if variant=="wrong_owner" else None
+                guard=Mock(side_effect=identity,return_value=True)
+                with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
+                     patch.object(service,"_geometry",side_effect=lambda _:(0,0,*active[0])), \
+                     patch.object(wm,"display_mode",side_effect=mode) as change, \
+                     patch.object(wm,"_render_resize_current",guard), \
+                     patch.object(service.time,"sleep"),patch.object(service,"_native_text") as read:
+                    result=service.redraw_after_open(hybrid,self.focus,self.auth)
+                self.assertEqual(change.call_count,2)
+                read.assert_not_called()
+                if variant=="painted":
+                    self.assertEqual((result["resize_confirmed"],result["requested_mode_confirmed"],
+                                      result["resize_observation"],result["reason"],result["count"]),
+                        (True,False,"same_room_changed_normal","detected_shapes",2))
+                    self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,3)
+                else:
+                    self.assertNotEqual(result["reason"],"detected_shapes")
+                    if variant=="blue":
+                        self.assertEqual(result["count"],0)
+                        self.assertFalse(result["requested_mode_confirmed"])
+                    if variant in {"unverified","mode_conflict","no_material_change"}:
+                        self.assertFalse(result["resize_confirmed"])
+                        self.assertEqual(hybrid.desktop.capture_foreground_png.call_count,1)
 
     def test_fitted_native_covering_room_repaints_at_verified_normal_size(self):
         from app.desktop import window_maximize as wm
