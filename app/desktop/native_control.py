@@ -19,13 +19,15 @@ _WINDOW_MODES = {
 }
 _PREKEY = {"precondition_unverified", "predispatch_changed", "not_authorized"}
 _POSTKEY = {"shortcut_sent", "window_action_sent", "predispatch_changed", "dispatch_unconfirmed"}
+_WINDOW_CAUSES = frozenset({"window_activation_rejected","window_foreground_unconfirmed",
+                            "window_foreground_modal_or_busy","window_geometry_changed"})
 _SEARCH_CAUSES = frozenset({
     "invalid_context","invalid_spec","process_identity","member_tree","chat_scope",
     "edit_role","edit_password","edit_visibility","edit_conflict","edit_missing",
     "gui_focus","uia_focus_unavailable","uia_focus_conflict","search_button_unverified",
     "focus_changed","identity_changed","input_busy","ack_missing","key_transport",
     "invoke_transport","post_identity","timeout","unavailable","invalid_receipt",
-    "approval_deadline","transport_error","root_focus_verified","com_unavailable","root_unavailable",
+    "approval_deadline","transport_error","root_focus_verified","root_accelerator_verified","com_unavailable","root_unavailable",
     "focus_role_unavailable","focus_password","focus_editable","focus_foreign","focus_offscreen",
     "focus_geometry","focus_scope","focus_property_missing","focus_modal","focus_nonedit",
     "search_button_missing","search_button_ambiguous","search_button_name_conflict",
@@ -116,7 +118,10 @@ def _dispatch(mode, title, spec, xid, approve, *, clock=time.monotonic_ns):
         result=_line(child.stdout,deadline,clock)
         if search:
             return _search_receipt(result,True,point=point is not None)
-        return ControlReceipt(result if result in _POSTKEY else "dispatch_unconfirmed",True)
+        outcome,separator,reason=result.partition(":")
+        if outcome in _POSTKEY and (not separator or reason in _WINDOW_CAUSES):
+            return ControlReceipt(outcome,True,reason if separator else None)
+        return ControlReceipt("dispatch_unconfirmed",True)
     except OSError:
         return ControlReceipt("dispatch_unconfirmed" if attempted else "precondition_unverified",attempted,
                               "transport_error" if search else None)
@@ -158,5 +163,6 @@ def window_action(action, target, source_xid, approve):
     spec=",".join(map(str,(native.hwnd,native.pid,native.process_start,*native.rect,source_xid)))
     receipt=_dispatch(_WINDOW_MODES[action],target.focus.title,spec,target.focus.window,approve)
     if action in {"activate","raise"}:
-        print("KAKAO_WINE_WINDOW",action,receipt.outcome,"ack",int(receipt.attempted),flush=True)
+        print("KAKAO_WINE_WINDOW",action,receipt.outcome,"ack",int(receipt.attempted),
+              "reason",receipt.reason or "none",flush=True)
     return receipt

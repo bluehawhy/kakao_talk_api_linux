@@ -73,6 +73,25 @@ class NativeControlTests(unittest.TestCase):
                          control.ControlReceipt("precondition_unverified",False,"invalid_receipt"))
         self.child.stdin.write.assert_not_called()
 
+    def test_exact_main_accelerator_receipt_does_not_request_pointer_action(self):
+        self.line.side_effect=["ready","shortcut_sent:root_accelerator_verified"]
+        self.assertEqual(control.main_search_shortcut(20,None,self.auth),
+                         control.ControlReceipt("shortcut_sent",True,"root_accelerator_verified"))
+        self.auth.assert_called_once_with()
+        self.child.stdin.write.assert_called_once_with(b"1")
+        self.launch.assert_called_once()
+
+    def test_activation_reason_is_fixed_and_no_replay_after_ack(self):
+        for native,reason in (("dispatch_unconfirmed:window_foreground_unconfirmed","window_foreground_unconfirmed"),
+                              ("dispatch_unconfirmed:private message",None)):
+            self.child.reset_mock()
+            self.launch.reset_mock()
+            self.line.side_effect=["ready",native]
+            self.assertEqual(control.window_action("activate",self.target,99,self.auth),
+                             control.ControlReceipt("dispatch_unconfirmed",True,reason))
+            self.child.stdin.write.assert_called_once_with(b"1")
+            self.launch.assert_called_once()
+
     def test_native_button_point_approval_only_closed_and_one_ack(self):
         ready="ready_button_point,290,50,274,34,306,66"
         self.line.side_effect=[ready,"search_button_clicked"]
