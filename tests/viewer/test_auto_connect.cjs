@@ -180,7 +180,7 @@ test("initial connection loads metadata before login status, no native rooms act
 test("initial saved favorite is usable before manual refresh and reloaded on explicit reconnect",async()=>{
   const id="F".repeat(32),rid="R".repeat(32);let loaded=0;
   const f=fixture({"/favorites":()=>{loaded++;return metadataList([metadataFavorite(id,"저장된 합성 방")]);},
-    "/rooms":body=>{assert.deepEqual(body,{action:"favorite_open",id});return {state:"favorite_reactivated",favorite_id:id,name:"저장된 합성 방",room_id:rid,room_kind:"group",room_access:"read_only"};},
+    "/rooms":body=>{assert.deepEqual(body,{action:"favorite_open_auto",id});return {state:"favorite_reactivated",favorite_id:id,name:"저장된 합성 방",room_id:rid,room_kind:"group",room_access:"read_only"};},
     ["/room?room_id="+rid]:()=>({state:"room",room_id:rid,name:"저장된 합성 방",room_access:"read_only",messages:[{status:"read",text:"synthetic",direction:"incoming"}]})});
   await flush();assert.equal(f.el("favorites").children[0].children[0].disabled,false);
   await f.el("favorites").children[0].children[0].fire("click");

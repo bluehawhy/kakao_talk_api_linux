@@ -45,6 +45,8 @@ public:
     int writeEvidenceVariant=0, bindRecentCalls=0;
     QString bindRecentId,bindFavoriteId,recentLabel;
     bool mixedStaleRows=false;
+    int writeSearchVariant=0,writeSearchCalls=0,writeConfirmCalls=0;
+    bool writeSearchBound=false;
     void request(const QString &method,const QString &path,const QJsonObject &body,
                  std::function<void(ApiResult)> done) override {
         ++calls;
@@ -95,7 +97,7 @@ public:
             if(roomListFailure){result.status=503;done(result);return;}
             if(roomListUnverified){result.body={{"state","recent"},{"list_state","unverified"},{"rooms",QJsonArray{}},{"favorites",QJsonArray{}}};done(result);return;}
             result.body=listing();
-        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_open"){
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_open_auto"){
             ++favoriteOpenCalls;
             if(body.value("id")!=SavedId||favorite.isEmpty()||ambiguousFavorite){result.status=409;}
             else if(reuseVariant==1||reuseVariant==2||reuseVariant==3){
@@ -114,9 +116,39 @@ public:
             }else if(reuseVariant>=4){
                 result.body={{"state","favorite_existing_candidate"},{"favorite_id",SavedId},{"name","Unique room"},{"confirmation_id",ConfirmationId},{"verification","existing_window"}};
             }else if(favoriteBlocked)result.body={{"state","favorite_blocked"},{"stage","search"},{"reason","app_favorite_rebind_unverified"},{"can_cancel",true},{"favorite_id",SavedId},{"confirmation_id",ConfirmationId}};
-            else result.body={{"state",favoriteVisibleOnly?"favorite_visible_candidate":"favorite_candidate"},
-                {"verification",favoriteVisibleOnly?"visible_only":"complete"},{"favorite_id",SavedId},{"confirmation_id",ConfirmationId},
-                {"name",favoriteBadCandidate?"Other room":"Unique room"},{"label","Unique room, <b>plain candidate</b>"}};
+            else if(favoritePartial)result.body={{"state","favorite_partial"},{"stage","reactivate"},{"reason","app_favorite_room_changed"}};
+            else{
+                staleFavorite=true;chosen=SavedId;
+                auto recent=listing(true);if(favoriteBadRecent)recent["list_state"]="unverified";
+                result.body={{"state","opened"},{"favorite_id",favoriteBadId?QString("different-favorite-id-abc"):SavedId},
+                    {"room_id",FavoriteRoomId},{"name",favoriteBadCandidate?"Other room":"Unique room"},{"room_kind",readOnlyVariant==1||readOnlyVariant==2?"unknown":favoriteBadKind?"group":"one_to_one"},{"verification",favoriteVisibleOnly?"visible_only":"complete"},{"recent",recent}};
+                if(readOnlyVariant!=2)result.body["room_access"]=readOnlyVariant==4?"invalid":"read_only";
+                if(readOnlyVariant==5)result.body["verification"]="invalid";
+                if(readOnlyVariant==6)result.body={{"state","favorite_visible_candidate"},{"favorite_id",SavedId},{"name","Unique room"},{"confirmation_id",ConfirmationId},{"verification","visible_only"},{"label","Unique room, preview"}};
+                if(readOnlyVariant==7)result.body.remove("room_access");
+                if(readOnlyVariant==8){result.body["write_evidence"]="exact_recent_row";result.body["bound_kind"]="one_to_one";}
+                if(readOnlyVariant==9){staleFavorite=false;result.body["recent"]=listing(true);}
+                if(cleanupVariant){
+                    result.body["state"]="favorite_opened_read_only";result.body["stage"]="clear_search";
+                    result.body["reason"]=cleanupVariant==3?"app_favorite_room_changed":"app_favorite_clear_unverified";
+                    result.body["room_access"]="read_only";
+                    result.body["room_kind"]=cleanupVariant==2?"group":"unknown";
+                    if(cleanupVariant!=4)result.body.remove("recent");
+                }
+            }
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_bind_search"){
+            ++writeSearchCalls;
+            result.body={{"state","favorite_write_candidate"},{"favorite_id",SavedId},{"name","Unique room"},
+                {"verification","visible_only"},{"confirmation_id",ConfirmationId},{"label","Unique room, <b>preview</b>"}};
+            if(body.value("id")!=SavedId||writeSearchVariant==4)result.body["label"]="Unique room";
+        }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_confirm_write"){
+            ++writeConfirmCalls;chosen=SavedId;
+            staleFavorite=false;writeSearchBound=true;
+            result.body={{"state","opened"},{"favorite_id",SavedId},{"name","Unique room"},{"room_id",FavoriteRoomId},
+                {"room_kind","one_to_one"},{"bound_kind","one_to_one"},{"write_evidence","exact_search_row"},{"verification","visible_only"},{"recent",listing(true)}};
+            if(writeSearchVariant==2)result.body["bound_kind"]="unknown";
+            if(writeSearchVariant==3)result.body["write_evidence"]="exact_recent_row";
+            if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId)result.status=409;
         }else if(path=="/v1/desktop-app/rooms" && body.value("action")=="favorite_confirm_existing"){
             ++existingConfirmCalls;chosen=SavedId;
             if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId)result.status=409;
@@ -129,24 +161,8 @@ public:
             if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId){result.status=409;}
             else result.body={{"state","favorite_cancelled"},{"favorite_id",SavedId}};
         }else if(path=="/v1/desktop-app/rooms" && (body.value("action")=="favorite_confirm"||body.value("action")=="favorite_confirm_visible")){
-            const bool visible=body.value("action")=="favorite_confirm_visible";
-            if(visible)++favoriteVisibleConfirmCalls;else ++favoriteConfirmCalls;
-            if(body.value("id")!=ConfirmationId||body.value("favorite_id")!=SavedId||visible!=favoriteVisibleOnly){result.status=409;}
-            else if(favoritePartial)result.body={{"state","favorite_partial"},{"stage","reactivate"},{"reason","app_favorite_room_changed"}};
-            else{
-                staleFavorite=readOnlyVariant!=0;chosen=SavedId;
-                auto recent=listing(true);if(favoriteBadRecent)recent["list_state"]="unverified";
-                result.body={{"state","opened"},{"favorite_id",favoriteBadId?QString("different-favorite-id-abc"):SavedId},
-                    {"room_id",FavoriteRoomId},{"name","Unique room"},{"room_kind",readOnlyVariant&&readOnlyVariant!=3?"unknown":favoriteBadKind?"group":"one_to_one"},{"recent",recent}};
-                if(readOnlyVariant&&readOnlyVariant!=2)result.body["room_access"]=readOnlyVariant==4?"invalid":"read_only";
-                if(cleanupVariant){
-                    result.body["state"]="favorite_opened_read_only";result.body["stage"]="clear_search";
-                    result.body["reason"]=cleanupVariant==3?"app_favorite_room_changed":"app_favorite_clear_unverified";
-                    result.body["room_access"]="read_only";
-                    result.body["room_kind"]=cleanupVariant==2?"group":"unknown";
-                    if(cleanupVariant!=4)result.body.remove("recent");
-                }
-            }
+            if(body.value("action")=="favorite_confirm_visible")++favoriteVisibleConfirmCalls;else ++favoriteConfirmCalls;
+            result.status=409;
         }else if(path=="/v1/desktop-app/rooms" && (body.value("action")=="open"||body.value("action")=="favorite_open_recent")){
             const bool bind=body.value("action")=="favorite_open_recent";
             if(bind){++bindRecentCalls;bindRecentId=body.value("id").toString();bindFavoriteId=body.value("favorite_id").toString();}
@@ -179,7 +195,7 @@ public:
                           QJsonObject{{"direction","incoming"},{"body","incoming"},{"timestamp","09:00"}},
                           QJsonObject{{"direction","outgoing"},{"body","outgoing"}}}}};
             if(!messageFixture.isEmpty())result.body["messages"]=messageFixture;
-            if(readOnlyVariant==1||cleanupVariant==1||reuseVariant==2||reuseVariant==4)result.body["room_access"]="read_only";
+            if((chosen==SavedId&&reuseVariant==0&&!writeSearchBound)||cleanupVariant==1||reuseVariant==2||reuseVariant==4)result.body["room_access"]="read_only";
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="draft"){
             ++draftCalls;draftText=body.value("text").toString();result.body={{"state","draft_verified"}};
         }else if(path=="/v1/desktop-app/action" && body.value("action")=="send"){
@@ -391,7 +407,7 @@ private slots:
         QVERIFY(btn("prepareKakao")->isEnabled());
         QCOMPARE(api.startCalls,0);
     }
-    void staleFavoriteSearchRequiresExplicitConfirmation(){
+    void staleFavoriteSearchAutoOpens(){
         FakeApi api;
         api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.ambiguousFavorite=true;
         MainWindow window(&api);window.show();
@@ -408,12 +424,8 @@ private slots:
         QVERIFY(!recent->isEnabled());QVERIFY(favorites->isEnabled());
         api.ambiguousFavorite=false;
         clickFavorite();
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
-        QVERIFY(!QApplication::activeModalWidget());btn("favoriteChoiceCancel")->click();QCOMPARE(api.favoriteCancelCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);
-        QCOMPARE(api.openCalls,0);QCOMPARE(api.readCalls,0);QVERIFY(!recent->isEnabled());
-        clickFavorite();
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
-        QVERIFY(!QApplication::activeModalWidget());btn("favoriteChoiceConfirm")->click();QCOMPARE(api.favoriteConfirmCalls,1);QCOMPARE(api.favoriteOpenCalls,3);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        QVERIFY(!QApplication::activeModalWidget());QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.favoriteOpenCalls,2);
         QCOMPARE(api.openCalls,0);QCOMPARE(api.readCalls,1);QVERIFY(recent->isEnabled());
         QCOMPARE(api.chosen,SavedId);
         QCOMPARE(window.findChild<QLabel*>("roomTitle")->text(),QString("Unique room"));
@@ -422,20 +434,20 @@ private slots:
         // A deliberate re-click must reactivate a possibly background
         // exact native window, even when the same room is displayed.
         api.reuseVariant=1;
-        clickFavorite();QCOMPARE(api.favoriteOpenCalls,4);QCOMPARE(api.favoriteConfirmCalls,1);
+        clickFavorite();QCOMPARE(api.favoriteOpenCalls,3);QCOMPARE(api.favoriteConfirmCalls,0);
         QCOMPARE(api.readCalls,2);QVERIFY(!recent->isEnabled());QVERIFY(favorites->isEnabled());
-        btn("refreshRooms")->click();QVERIFY(recent->isEnabled());
+        api.staleFavorite=false;btn("refreshRooms")->click();QVERIFY(recent->isEnabled());
         // Removing via a recent row uses the persistent favorite ID.
         QTest::mouseClick(recent->viewport(),Qt::LeftButton,Qt::NoModifier,recent->visualItemRect(recent->item(2)).center());
         QVERIFY(btn("toggleFavorite")->isEnabled());
         btn("toggleFavorite")->click();QCOMPARE(api.removed,SavedId);QCOMPARE(favorites->count(),0);
     }
-    void visibleFavoriteWarnsAboutUnseenDuplicateAndUsesExplicitAction_data(){
+    void visibleFavoriteAutoOpensReadOnly_data(){
         QTest::addColumn<bool>("readOnly");
         QTest::newRow("known-kind")<<false;
         QTest::newRow("unknown-kind-readonly")<<true;
     }
-    void visibleFavoriteWarnsAboutUnseenDuplicateAndUsesExplicitAction(){
+    void visibleFavoriteAutoOpensReadOnly(){
         QFETCH(bool,readOnly);
         FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.favoriteVisibleOnly=true;
         api.readOnlyVariant=readOnly?1:0;
@@ -447,24 +459,12 @@ private slots:
         btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        auto *choiceText=window.findChild<QLabel*>("favoriteChoiceText");
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());QVERIFY(!QApplication::activeModalWidget());
-        const bool warning=choiceText->text().contains(QStringLiteral("이름이 정확히 일치하는 항목은 1개"))&&
-            choiceText->text().contains(QStringLiteral("화면 밖에 같은 이름"))&&
-            choiceText->text().contains(QStringLiteral("전체 유일성을 확인하지 못했으므로"))&&
-            choiceText->textFormat()==Qt::PlainText;
-        QVERIFY(choiceText->text().contains(QStringLiteral("<b>plain candidate</b>")));
-        QCOMPARE(api.favoriteVisibleConfirmCalls,0);btn("favoriteChoiceCancel")->click();
-        QVERIFY(warning);QCOMPARE(api.favoriteCancelCalls,1);QCOMPARE(api.favoriteVisibleConfirmCalls,0);
-        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());btn("favoriteChoiceConfirm")->click();
-        QCOMPARE(api.favoriteVisibleConfirmCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.readCalls,1);
-        QCOMPARE(window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled(),!readOnly);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());QVERIFY(!QApplication::activeModalWidget());
+        QCOMPARE(api.favoriteOpenCalls,1);QCOMPARE(api.favoriteVisibleConfirmCalls,0);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.readCalls,1);
+        QVERIFY(!window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled());
+        QVERIFY(!btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
+        QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("전체 유일성 미확인")));
         QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
-        if(readOnly){
-            QVERIFY(!btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
-            QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
-        }
     }
     void blockedFavoriteSearchCleanupOnlyOnExplicitApproval(){
         FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.favoriteBlocked=true;
@@ -506,9 +506,8 @@ private slots:
         auto *recent=window.findChild<QListWidget*>("recentRooms");
         const auto previous=recent->item(0)->text();
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QCOMPARE(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible(),failure!=0);
-        if(failure!=0)btn("favoriteChoiceConfirm")->click();
-        QCOMPARE(api.favoriteOpenCalls,1);QCOMPARE(api.favoriteConfirmCalls,failure==0?0:1);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        QCOMPARE(api.favoriteOpenCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);
         QCOMPARE(api.readCalls,0);QCOMPARE(api.openCalls,0);QCOMPARE(api.foregroundReadCalls,0);
         QCOMPARE(recent->count(),5);QCOMPARE(recent->item(0)->text(),previous);QVERIFY(!recent->isEnabled());
         QVERIFY(favorites->isEnabled());QVERIFY(!btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
@@ -517,8 +516,10 @@ private slots:
         QTest::addColumn<int>("variant");
         QTest::newRow("valid")<<1;
         QTest::newRow("unknown-without-marker")<<2;
-        QTest::newRow("known-type-with-marker")<<3;
-        QTest::newRow("unexpected-marker")<<4;
+        QTest::newRow("known-type-read-only")<<3;
+        QTest::newRow("unexpected-marker")<<4;QTest::newRow("invalid-verification")<<5;
+        QTest::newRow("legacy-visible-candidate")<<6;QTest::newRow("known-writable")<<7;
+        QTest::newRow("strong-marker-forbidden")<<8;QTest::newRow("unverified-binding-forbidden")<<9;
     }
     void readOnlyFavorite(){
         QFETCH(int,variant);FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.readOnlyVariant=variant;
@@ -529,16 +530,44 @@ private slots:
         btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
-        QVERIFY(!QApplication::activeModalWidget());btn("favoriteChoiceConfirm")->click();
-        QCOMPARE(api.readCalls,variant==1?1:0);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        QVERIFY(!QApplication::activeModalWidget());
+        QCOMPARE(api.readCalls,variant==1||variant==3?1:0);
+        QCOMPARE(api.favoriteOpenCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.favoriteVisibleConfirmCalls,0);
         auto *compose=window.findChild<QPlainTextEdit*>("composeMessage");
         QVERIFY(!compose->isEnabled());
         compose->setPlainText("synthetic");
         QVERIFY(!btn("inputDraft")->isEnabled());QVERIFY(!btn("sendMessage")->isEnabled());
         btn("inputDraft")->click();btn("sendMessage")->click();
         QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
-        if(variant==1)QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
+        if(variant==1||variant==3)QVERIFY(window.findChild<QLabel*>("draftStatus")->text().contains(QStringLiteral("읽기 전용")));
+    }
+    void optionalWriteSearch_data(){
+        QTest::addColumn<int>("variant");
+        QTest::newRow("confirm")<<0;QTest::newRow("cancel")<<1;QTest::newRow("bad-bound-kind")<<2;
+        QTest::newRow("bad-evidence")<<3;QTest::newRow("bare-label-blocked")<<4;QTest::newRow("auth-change")<<5;
+    }
+    void optionalWriteSearch(){
+        QFETCH(int,variant);FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.writeSearchVariant=variant;
+        MainWindow window(&api);window.show();auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
+        window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/write-search-%1").arg(variant));
+        window.findChild<QLineEdit*>("deviceCode")->setText("synthetic-code");
+        btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
+        auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
+        QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
+        QCOMPARE(api.readCalls,1);QCOMPARE(api.writeSearchCalls,0);QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        QVERIFY(btn("bindFavoriteSearch")->isEnabled());QVERIFY(!window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled());
+        btn("bindFavoriteSearch")->click();QCOMPARE(api.writeSearchCalls,1);QCOMPARE(api.writeConfirmCalls,0);
+        QCOMPARE(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible(),variant!=4);
+        if(variant!=4){
+            const auto label=window.findChild<QLabel*>("favoriteChoiceText");QVERIFY(label->text().contains("<b>preview</b>"));QCOMPARE(label->textFormat(),Qt::PlainText);
+            if(variant==5)api.setViewerToken("changed");
+            btn(variant==1?"favoriteChoiceCancel":"favoriteChoiceConfirm")->click();
+        }
+        QCOMPARE(api.writeConfirmCalls,variant==0||variant==2||variant==3?1:0);
+        QCOMPARE(api.favoriteCancelCalls,variant==1?1:0);QCOMPARE(api.readCalls,variant==0?2:1);
+        QCOMPARE(window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled(),variant==0);
+        QVERIFY(!btn("bindFavoriteSearch")->isVisible());QCOMPARE(api.draftCalls,0);QCOMPARE(api.sendCalls,0);
     }
     void readonlyMediaAndUnresolvedParent(){
         FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.reuseVariant=2;
@@ -600,8 +629,8 @@ private slots:
         btn("enrollDevice")->click();btn("connectServer")->click();btn("refreshRooms")->click();
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
-        QVERIFY(!QApplication::activeModalWidget());btn("favoriteChoiceConfirm")->click();
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        QVERIFY(!QApplication::activeModalWidget());
         QCOMPARE(api.readCalls,variant==1?1:0);
         QVERIFY(!window.findChild<QPlainTextEdit*>("composeMessage")->isEnabled());
         QVERIFY(!btn("sendMessage")->isEnabled());QVERIFY(!btn("inputDraft")->isEnabled());
@@ -778,7 +807,7 @@ private slots:
         QTest::newRow("expire")<<0;QTest::newRow("viewer-token-cleared")<<1;QTest::newRow("disconnect")<<2;QTest::newRow("viewer-token-replaced")<<3;
     }
     void favoriteInlinePendingSafety(){
-        QFETCH(int,variant);FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;
+        QFETCH(int,variant);FakeApi api;api.loggedIn=true;api.favorite=recentId(2);api.staleFavorite=true;api.reuseVariant=4;
         MainWindow window(&api);window.show();
         auto btn=[&](const char *name){return window.findChild<QPushButton*>(name);};
         window.findChild<QLineEdit*>("serverUrl")->setText(QString("https://synthetic.invalid/pending-%1").arg(variant));
@@ -968,12 +997,12 @@ private slots:
         auto *favorites=window.findChild<QListWidget*>("favoriteRooms");
         QVERIFY(favorites);QCOMPARE(favorites->count(),1);
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QVERIFY(window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
-        QVERIFY(!QApplication::activeModalWidget());btn("favoriteChoiceConfirm")->click();
-        QCOMPARE(api.chosen,SavedId);QCOMPARE(api.openCalls,1);QCOMPARE(api.favoriteConfirmCalls,1);QCOMPARE(api.readCalls,2);
+        QVERIFY(!window.findChild<QWidget*>("favoriteChoicePanel")->isVisible());
+        QVERIFY(!QApplication::activeModalWidget());
+        QCOMPARE(api.chosen,SavedId);QCOMPARE(api.openCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.readCalls,2);
         api.reuseVariant=1;
         QTest::mouseClick(favorites->viewport(),Qt::LeftButton,Qt::NoModifier,favorites->visualItemRect(favorites->item(0)).center());
-        QCOMPARE(api.openCalls,1);QCOMPARE(api.favoriteConfirmCalls,1);QCOMPARE(api.readCalls,3);
+        QCOMPARE(api.openCalls,1);QCOMPARE(api.favoriteConfirmCalls,0);QCOMPARE(api.readCalls,3);
         const auto incoming=window.findChildren<QWidget*>("incomingBubble");
         const auto outgoing=window.findChildren<QWidget*>("outgoingBubble");
         QCOMPARE(incoming.size(),1);QCOMPARE(outgoing.size(),1);
