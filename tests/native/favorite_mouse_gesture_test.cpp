@@ -4,37 +4,47 @@
 
 struct Fixture {
     unsigned limit=500;
-    std::uint64_t now=0, row_cost=10;
-    unsigned clicks=0, row_reads=0, pointer_reads=0;
-    unsigned fail_pointer_on=0, fail_click_on=0, last_pointer_cost=0;
-    bool first_opens=false, row_opens=false, row_same=true, change_time=false;
+    std::uint64_t now=0, post_cost=0, last_post_cost=0;
+    unsigned clicks=0, post_reads=0, pointer_reads=0;
+    unsigned block_post_on=0, fail_click_on=0, open_post_on=0, pending_until=0, pending_on=0;
+    bool first_opens=false, change_time=false, pointer_ok=true;
+    bool edit_focus=true; // first click normally transfers focus to the list
     FavoriteMouseResult run() {
         return favorite_mouse_gesture(
             [&]{return limit;},[&]{return now;},
             [&](unsigned t){now+=t;},
-            [&]{++pointer_reads;if(pointer_reads==4) now+=last_pointer_cost;return pointer_reads!=fail_pointer_on;},
-            [&]{return (first_opens && clicks) || (row_opens && row_reads);},
-            [&]{++row_reads;now+=row_cost;if(change_time) ++limit;return row_same;},
-            [&]{return ++clicks!=fail_click_on;});
+            [&]{++pointer_reads;return pointer_ok;},
+            [&]{return (first_opens && clicks) || (open_post_on && post_reads>=open_post_on);},
+            [&]{
+                ++post_reads;now+=post_reads==2?last_post_cost:post_cost;
+                if(change_time) ++limit;
+                if(post_reads==block_post_on) return FavoriteMousePost::blocked;
+                if(post_reads==pending_on || post_reads<=pending_until) return FavoriteMousePost::release_pending;
+                // No search/Edit focus requirement in one mouse gesture.
+                return FavoriteMousePost::ready;
+            },
+            [&]{++clicks;edit_focus=false;return clicks!=fail_click_on;});
     }
 };
 
 int main() {
     using R=FavoriteMouseResult;
-    { Fixture f; assert(f.run()==R::double_dispatched && f.clicks==2 && f.row_reads==1); }
-    { Fixture f; f.first_opens=true; assert(f.run()==R::first_dispatched && f.clicks==1 && !f.row_reads); }
-    { Fixture f; f.row_opens=true; f.row_same=false; assert(f.run()==R::first_dispatched && f.clicks==1); }
-    { Fixture f; f.fail_pointer_on=1; assert(f.run()==R::cursor_changed && !f.clicks); }
-    { Fixture f; f.fail_pointer_on=2; assert(f.run()==R::after_first_changed && f.clicks==1 && !f.row_reads); }
-    { Fixture f; f.fail_pointer_on=3; assert(f.run()==R::after_first_changed && f.clicks==1); }
-    { Fixture f; f.fail_pointer_on=4; assert(f.run()==R::after_first_changed && f.clicks==1); }
-    { Fixture f; f.row_same=false; assert(f.run()==R::row_changed && f.clicks==1); }
+    { Fixture f; assert(f.run()==R::double_dispatched && f.clicks==2 && f.post_reads==2 && !f.edit_focus && f.now==80); }
+    { Fixture f; f.first_opens=true; assert(f.run()==R::first_dispatched && f.clicks==1 && !f.post_reads); }
+    { Fixture f; f.open_post_on=1;f.block_post_on=1; assert(f.run()==R::first_dispatched && f.clicks==1); }
+    { Fixture f; f.open_post_on=2; assert(f.run()==R::first_dispatched && f.clicks==1); }
+    { Fixture f; f.pointer_ok=false; assert(f.run()==R::cursor_changed && !f.clicks && !f.post_reads); }
+    { Fixture f; f.block_post_on=1; assert(f.run()==R::after_first_changed && f.clicks==1 && f.post_reads==1); }
+    { Fixture f; f.block_post_on=2; assert(f.run()==R::after_first_changed && f.clicks==1 && f.post_reads==2); }
+    { Fixture f; f.pending_until=1; assert(f.run()==R::double_dispatched && f.clicks==2 && f.now==90); }
+    { Fixture f; f.pending_until=3; assert(f.run()==R::double_dispatched && f.clicks==2 && f.now==110); }
+    { Fixture f; f.pending_until=100; assert(f.run()==R::release_unconfirmed && f.clicks==1 && f.now==140); }
+    { Fixture f; f.pending_on=2; assert(f.run()==R::release_unconfirmed && f.clicks==1); }
     { Fixture f; f.limit=40; assert(f.run()==R::interval_unverified && !f.clicks); }
-    { Fixture f; f.row_cost=419; assert(f.run()==R::double_dispatched && f.clicks==2 && f.now==499); }
-    { Fixture f; f.row_cost=420; assert(f.run()==R::interval_elapsed && f.clicks==1 && f.now==500); }
-    { Fixture f; f.row_cost=419; f.last_pointer_cost=1; assert(f.run()==R::interval_elapsed && f.clicks==1); }
-    { Fixture f; f.row_cost=800; assert(f.run()==R::interval_elapsed && f.clicks==1); }
+    { Fixture f; f.last_post_cost=419; assert(f.run()==R::double_dispatched && f.clicks==2 && f.now==499); }
+    { Fixture f; f.last_post_cost=420; assert(f.run()==R::interval_elapsed && f.clicks==1 && f.now==500); }
+    { Fixture f; f.post_cost=800; assert(f.run()==R::interval_elapsed && f.clicks==1); }
     { Fixture f; f.change_time=true; assert(f.run()==R::interval_elapsed && f.clicks==1); }
-    { Fixture f; f.fail_click_on=1; assert(f.run()==R::first_uncertain && f.clicks==1 && !f.row_reads); }
+    { Fixture f; f.fail_click_on=1; assert(f.run()==R::first_uncertain && f.clicks==1 && !f.post_reads); }
     { Fixture f; f.fail_click_on=2; assert(f.run()==R::double_uncertain && f.clicks==2); }
 }

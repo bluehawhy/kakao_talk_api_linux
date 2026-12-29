@@ -273,6 +273,16 @@ class FavoriteSearchTests(unittest.TestCase):
                        'favorite_search_open_cursor_position_unverified',
                        'favorite_search_open_first_click_unconfirmed',
                        'favorite_search_open_after_first_changed',
+                       'favorite_search_open_interclick_root_changed',
+                       'favorite_search_open_interclick_host_changed',
+                       'favorite_search_open_interclick_clip_changed',
+                       'favorite_search_open_interclick_cursor_changed',
+                       'favorite_search_open_interclick_hit_changed',
+                       'favorite_search_open_interclick_input_busy',
+                       'favorite_search_open_interclick_gui_changed',
+                       'favorite_search_open_interclick_capture_conflict',
+                       'favorite_search_open_interclick_release_unconfirmed',
+                       'favorite_search_open_interclick_popup_conflict',
                        'favorite_search_open_double_window_unverified',
                        'favorite_search_open_double_window_elapsed',
                        'favorite_search_open_double_click_unconfirmed'):
@@ -311,8 +321,20 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('GetClipCursor(&clip)',opener)
         self.assertIn('GetDoubleClickTime()',opener)
         self.assertIn('GetTickCount64()',opener)
-        self.assertIn('same_pointer,main_left,still_exact_row,dispatch_pair',opener)
-        self.assertIn('c.find(c.root.get(),UIA_ControlTypePropertyId,property)',opener)
+        self.assertIn('same_pointer,main_left,interclick,dispatch_pair',opener)
+        inter=opener.split('const auto interclick=[&]()',1)[1].split('if(!gui_safe()) return blocked(reason);',1)[0]
+        # Exact raw row/query and all overlapping controls are checked in
+        # the full preflight, but the two presses are one native gesture.
+        # A normal search Edit -> row focus change cannot veto the second.
+        self.assertIn('exact_value(query)',opener.split('const auto interclick=[&]()',1)[0])
+        for witness in ('c.guard()', 'same_host()', 'GetCursorPos(&cursor)',
+                        'WindowFromPoint(point)!=target', 'GetGUIThreadInfo(thread,&gui)',
+                        'gui.hwndMenuOwner', 'gui.hwndCapture', 'Post::release_pending',
+                        'physical_modifiers_idle()'):
+            self.assertIn(witness,inter)
+        for forbidden in ('exact_value(', 'all_controls(', 'c.uia', 'c.find(',
+                          'GetFocusedElement(', 'read_scoped_list_name(', 'SetFocus(', 'SetCursorPos('):
+            self.assertNotIn(forbidden,inter)
         self.assertIn('ScreenToClient(target,&local)',opener)
         self.assertIn('room_owns_hwnd(c,target)',opener)
         self.assertIn('window_process_start(c.pid,now)',opener)
