@@ -458,6 +458,66 @@ class FavoriteAutoWriteTests(TestCase):
         self.current._finish_open.side_effect=lambda focus,auth,**kw:{"state":"opened_render_unconfirmed","room_kind":"unknown"}
         self.current.verified_open_focus.side_effect=lambda:self.rooms["Alpha"].focus
 
+    def explicit_write_render_failure_fixture(self):
+        from app.handler.closed_room_target import Shell
+        self.fixture()
+        first=self.split_open()
+        self.action("Alpha","favorite_cleanup_auto",first["room_id"])
+        self.clear.reset_mock()
+        shell=Shell(self.main.focus.window,self.main.focus.pid,self.main.focus.process_start,
+                    self.main.focus.title,*self.main.rect[2:])
+        self.receipt=replace(self.receipt,shell=shell,identity=(self.main.native.hwnd,self.main.native.pid),
+                             native=self.main.native,geometry=self.main.rect)
+        self.active.shell=shell
+        self.begin.return_value=self.receipt
+        self.current.verified_open_focus.side_effect=lambda:self.rooms["Alpha"].focus
+        return self.begin_link()
+
+    def test_write_render_only_failure_keeps_exact_query_no_room_or_write_token(self):
+        candidate=self.explicit_write_render_failure_fixture()
+        prior=self.rooms["Alpha"]
+        def render_failure(*a,**kw):
+            geom=(prior.rect[0],prior.rect[1],prior.rect[2]+8,prior.rect[3]+34)
+            self.rooms["Alpha"]=replace(prior,rect=geom,native=replace(prior.native,rect=geom))
+            return {"state":"opened_render_unconfirmed","room_kind":"unknown"}
+        self.current._finish_open.side_effect=render_failure
+        result=self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
+        self.assertEqual((result["state"],result["stage"],result["cleanup_pending"]),("favorite_partial","open",True))
+        self.assertNotIn("room_id",result)
+        self.assertIsNone(self.session.active)
+        self.assertIsNone(self.session.owned_query.room_id)
+        self.assertIsNone(self.session.owned_query.write_kind)
+        self.assertIsNone(self.session.owned_query.search.candidate)
+        self.assertTrue(self.session.favorite_windows[self.records["Alpha"]["id"]].read_only)
+        self.assertFalse(self.session.favorite_windows[self.records["Alpha"]["id"]].search_row)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
+        self.clear.assert_not_called()
+        # Never clear as a GET or on behalf of another registered viewer.
+        self.service.list("owner",self.auth,principal="device")
+        self.service.list("other",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.clear.assert_not_called()
+        self.service.list("owner",self.auth,principal="device",refresh=True,refresh_guard=self.guard)
+        self.clear.assert_called_once()
+        self.assertIsNone(self.session.owned_query)
+        self.assertEqual(self.dispatched,2)
+        self.no_message()
+
+    def test_write_render_only_failure_never_recovers_replaced_native_incarnation(self):
+        candidate=self.explicit_write_render_failure_fixture()
+        prior=self.rooms["Alpha"]
+        def render_failure(*a,**kw):
+            self.rooms["Alpha"]=replace(prior,native=replace(prior.native,hwnd=98765))
+            return {"state":"opened_render_unconfirmed","room_kind":"unknown"}
+        self.current._finish_open.side_effect=render_failure
+        result=self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
+        self.assertEqual(result["state"],"favorite_partial")
+        self.assertNotIn("cleanup_pending",result)
+        self.assertNotIn("room_id",result)
+        self.assertIsNone(self.session.owned_query)
+        self.clear.assert_not_called()
+        self.no_message()
+
     def test_auto_render_only_failure_retains_query_for_one_explicit_refresh(self):
         self.render_failure_fixture()
         ready=self.action("Alpha","favorite_prepare_auto")
