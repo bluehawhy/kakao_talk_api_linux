@@ -28,12 +28,18 @@ constexpr DWORD KEYEVENTF_EXTENDEDKEY=1,KEYEVENTF_KEYUP=2,KEYEVENTF_UNICODE=4;
 static std::vector<INPUT> events;
 static int chord=0;
 static bool active=true,lose_after_home=false;
+static unsigned fail_after_unicode_groups=0,unicode_groups=0,partial_unicode_group=0;
 static bool physical_modifiers_idle() { return true; }
 static void Sleep(DWORD) {}
 static INPUT search_key(WORD key,WORD scan=0,DWORD flags=0) {return {key,scan,flags};}
 static UINT SendInput(UINT n,INPUT *input,size_t) {
     events.insert(events.end(),input,input+n);
     if(lose_after_home && n==2 && input[0].key==VK_HOME) active=false;
+    if(input[0].flags&KEYEVENTF_UNICODE) {
+        ++unicode_groups;
+        if(fail_after_unicode_groups==unicode_groups) active=false;
+        if(partial_unicode_group==unicode_groups) return n-1;
+    }
     return n;
 }
 template<class Guard> bool compare_key_chord(WORD key,Guard guard) {
@@ -62,6 +68,22 @@ int main() {
     assert(direct_unicode_keys(L"a",true,guard)==0 && chord==1);
     events.clear();
     assert(direct_unicode_keys(L"a",false,guard)==0 && chord==1 && events.size()==2);
+    // Every prior accepted pair is counted and never replayed; a final
+    // caret loss must be distinguished from a partially attempted query.
+    size_t completed=99;
+    events.clear(); unicode_groups=0; fail_after_unicode_groups=2; active=true;
+    assert(direct_unicode_keys(L"ab",false,guard,true,&completed)==98);
+    assert(completed==2 && events.size()==4);
+    events.clear(); unicode_groups=0; fail_after_unicode_groups=1; active=true;
+    assert(direct_unicode_keys(L"ab",false,guard,true,&completed)==98);
+    assert(completed==1 && events.size()==2);
+    events.clear(); unicode_groups=0; fail_after_unicode_groups=0; active=true;
+    assert(direct_unicode_keys(query,false,guard,true,&completed)==0);
+    assert(completed==2 && events.size()==4 && unicode_groups==1);
+    // A partial surrogate unit contributes no completed code units.
+    events.clear(); unicode_groups=0; partial_unicode_group=1;
+    assert(direct_unicode_keys(query,false,guard,true,&completed)==99);
+    assert(completed==0);
 }
 '''
         with tempfile.TemporaryDirectory() as temp:

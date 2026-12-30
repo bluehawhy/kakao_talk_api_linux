@@ -1740,6 +1740,11 @@ class AppRooms:
                 # The exact verified active read-only source remains open.
                 # Revisit its identity after bringing main forward, but
                 # never read or mutate the source composer for focus transfer.
+                # Save display-only evidence for THIS caller before revoking
+                # capabilities. Never treat an unresolved/owned query as clean.
+                recent_before=(self._recent_revalidation_receipt(session)
+                               if action=="favorite_prepare_auto" and not any(
+                                   other.owned_query is not None for other in self.sessions.values()) else None)
                 self._invalidate_all_room_bindings()
                 try:
                     active=self._refresh_main(authorize)
@@ -1754,7 +1759,16 @@ class AppRooms:
                 except SearchBlocked as exc:
                     _favorite_native_cause("search",exc)
                     if exc.receipt is None:
-                        return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified","favorite_id":ticket}
+                        result={"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified","favorite_id":ticket}
+                        # The native query write may have happened; never
+                        # clear/retype it, and no room row was dispatched.
+                        # Each later explicit recent selection must recheck
+                        # the empty search field, exact label and native root.
+                        if recent_before is not None and exc.code=="favorite_search_write_uncertain":
+                            self._favorite_guard(session,authorize,refresh_guard)
+                            if self._retain_recent_revalidation(session,recent_before):
+                                result["recent_revalidate"]=True
+                        return result
                     nonce=secrets.token_urlsafe(24)
                     session.favorite_search=(nonce,ticket,record.copy(),exc.receipt,self.clock()+120)
                     return {"state":"favorite_blocked","stage":"search","reason":"app_favorite_search_unverified",
@@ -2131,8 +2145,16 @@ class AppRooms:
         return None
 
     def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
+        # Fixed stage names only. A stalled native call leaves the last
+        # started stage visible; no query, label, ID or text is logged.
+        started=time.monotonic()
+        def trace(stage):
+            if action in {"open","favorite_open_recent"}:
+                print("KAKAO_APP_RECENT_OPEN",stage,int((time.monotonic()-started)*1000),flush=True)
+        trace("waiting_for_desktop")
         with desktop_transaction(timeout=5), ExitStack() as operation:
             authorize()
+            trace("ticket_check")
             session=self._session(owner)
             # Browser and native apps share the authenticated owner's durable
             # metadata, never the per-viewer exact row or active-room receipt.
@@ -2190,7 +2212,9 @@ class AppRooms:
                 # new selection must not retain its old action-capable token.
                 session.active=None
                 session.active_window_receipt=None
+            trace("main_activation")
             active=self._main(authorize,activate=True)
+            trace("recent_snapshot")
             _,snapshot=self._snapshot(active)
             # Explicit open does not depend on unrelated previews or order.
             # The selected row still requires an exact previously reviewed
@@ -2265,6 +2289,7 @@ class AppRooms:
                 reject("room_ambiguous")
             # Ask the existing independent exact-title provider, then select
             # the same reviewed row by geometry; never search again by title.
+            trace("exact_row")
             named=active.snapshot_names(entry.name)
             entries=project(named)
             if scoped_open:
@@ -2303,8 +2328,10 @@ class AppRooms:
             # Consume before attempted selection, never auto-retry.
             session.active=None
             session.ready=False
+            trace("native_select")
             focus=self.current.hybrid.select_open(active.shell,selected,row,entry.name,
                                                    authorize=authorize,selection_guard=check)
+            trace("render_verify")
             result=self.current._finish_open(focus,authorize)
             if result["state"]!="opened":
                 reject("app_room_open_unconfirmed")
@@ -2419,6 +2446,7 @@ class AppRooms:
             # not claim the unseen entire recent list was refreshed.
             session.ready=not stale
             session.revalidate_recent=stale
+            trace("published")
             return {"state":"opened","room_id":room_id,"name":focus.title,
                     "room_kind":verified_kind,**evidence,**({"recent_revalidate":True} if stale else {})}
 

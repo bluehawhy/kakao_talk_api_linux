@@ -230,6 +230,15 @@ def _write(active, mode, receipt, data, row):
             raise SearchBlocked('favorite_search_native_unconfirmed')
         child.stdin.close()
         result=_line(child.stdout,deadline,time.monotonic_ns)
+        # Fixed, private-text-free substage signals distinguish incomplete
+        # key dispatch from missing or conflicting final Value evidence.
+        # Keep the existing external uncertain-write behavior: no receipt,
+        # cancellation authority, retry, or another input transport.
+        if result in {"favorite_search_write_dispatch_incomplete",
+                      "favorite_search_write_postvalue_conflict",
+                      "favorite_search_write_postvalue_unverified"}:
+            print("KAKAO_WINE_UIA search_write_unconfirmed",result,flush=True)
+            raise SearchBlocked("favorite_search_write_uncertain")
         if result!='favorite_search_value_verified':
             raise SearchBlocked(_native_reason(result,'favorite_search_native_unconfirmed'))
         _bind(active,receipt)

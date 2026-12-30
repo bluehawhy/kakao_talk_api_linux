@@ -205,6 +205,74 @@ class FavoriteRecentWriteTests(TestCase):
         self.assertNotIn(self.records["Alpha"]["id"],self.service._shared_favorite_windows)
         self.assert_no_message_work()
 
+    def blocked_prepare(self,code="favorite_search_write_uncertain",receipt=None):
+        from app.uia.favorite_search import SearchBlocked
+        self.service._favorite_target_for_auto_open=Mock(return_value=None)
+        self.begin.side_effect=SearchBlocked(code,receipt)
+        return self.action("Alpha",action="favorite_prepare_auto")
+
+    def test_failed_query_write_retains_only_owner_exact_recent_for_explicit_click(self):
+        tickets=self.recent_fixture(("Alpha, exact preview, now","Beta"))
+        foreign=self.service.list("other",self.auth,principal="device")["rooms"][0]["id"]
+        before=self.service._main.call_count
+        result=self.blocked_prepare()
+        self.assertEqual(result,{"state":"favorite_blocked","stage":"search",
+            "reason":"app_favorite_search_unverified","favorite_id":self.records["Alpha"]["id"],
+            "recent_revalidate":True})
+        self.assertFalse(self.session.ready)
+        self.assertIsNone(self.session.active)
+        self.assertEqual(self.service._main.call_count,before)
+        self.current.hybrid.select_open.assert_not_called()
+        self.assertEqual(set(self.session.tickets),{tickets["Alpha"]})
+        for owner,ticket in (("other",foreign),("other",tickets["Alpha"]),("owner",tickets["Beta"])):
+            with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+                self.open_recent(ticket,owner)
+        opened=self.open_recent(tickets["Alpha"])
+        self.assertEqual(opened["state"],"opened")
+        self.assertNotIn("favorite_id",opened)
+        self.assertNotIn("write_evidence",opened)
+        self.begin.assert_called_once()
+        self.clear.assert_not_called()
+        self.assert_no_message_work()
+
+    def test_failed_query_then_changed_or_still_filtered_stale_click_never_selects(self):
+        for changed in ("filtered","different_preview"):
+            with self.subTest(changed=changed):
+                tickets=self.recent_fixture()
+                self.assertTrue(self.blocked_prepare()["recent_revalidate"])
+                if changed=="filtered":
+                    self.recent_frame["rows"][0][10]=1024
+                else:
+                    self.recent_frame=frame(("Alpha, updated preview, now","Beta, second preview, now"))
+                with self.assertRaises(NamedChatError):
+                    self.open_recent(tickets["Alpha"])
+                self.assertIsNone(self.session.active)
+                self.assertFalse(self.session.revalidate_recent)
+        self.current.hybrid.select_open.assert_not_called()
+        self.clear.assert_not_called()
+        self.assert_no_message_work()
+
+    def test_failed_prepare_without_safe_pre_open_receipt_keeps_controls_stale(self):
+        from unittest.mock import sentinel
+        for code,receipt in (("favorite_search_results_unverified",sentinel.receipt),
+                             ("favorite_search_query_unverified",None)):
+            with self.subTest(code=code):
+                self.session.favorite_search=None
+                self.recent_fixture()
+                result=self.blocked_prepare(code,receipt)
+                self.assertNotIn("recent_revalidate",result)
+                self.assertFalse(self.session.revalidate_recent)
+                self.assertFalse(self.session.ready)
+                self.assertFalse(self.session.tickets)
+        self.current.hybrid.select_open.assert_not_called()
+        self.assert_no_message_work()
+
+    def test_no_revalidation_marker_without_eligible_recent_labels(self):
+        self.recent_fixture(("Alpha","Beta, 3명"))
+        self.assertNotIn("recent_revalidate",self.blocked_prepare())
+        self.assertFalse(self.session.revalidate_recent)
+        self.assert_no_message_work()
+
     def test_direct_favorite_retains_composite_recent_rows_for_explicit_recheck_only(self):
         tickets=self.recent_fixture()
         self.link(tickets["Alpha"])
