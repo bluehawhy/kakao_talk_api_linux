@@ -93,3 +93,22 @@ static bool favorite_recent_tail_sliver(const Rect &r,const Rect &pane) {
         2LL*(static_cast<long long>(pane.bottom)-r.top)<
             static_cast<long long>(r.bottom)-r.top;
 }
+
+// The registered recent projection only includes fully visible current
+// Chats rows. UIA's raw descendant tree may additionally contain hidden
+// virtual rows outside this exact pane or report an actual zero-area row.
+// A missing/inverted rectangle or any partially intersecting row (except
+// the existing strictly less-than-half bottom sliver) remains ambiguous.
+enum class FavoriteRecentRowGeometry { not_visible, whole, tail_sliver, ambiguous };
+template<class Rect>
+static FavoriteRecentRowGeometry favorite_recent_row_geometry(const Rect &r,const Rect &pane) {
+    using G=FavoriteRecentRowGeometry;
+    if(r.right<r.left || r.bottom<r.top) return G::ambiguous;
+    if(r.right==r.left || r.bottom==r.top ||
+       r.right<=pane.left || r.left>=pane.right ||
+       r.bottom<=pane.top || r.top>=pane.bottom) return G::not_visible;
+    if(r.left>=pane.left && r.top>=pane.top && r.right<=pane.right && r.bottom<=pane.bottom)
+        return G::whole;
+    if(favorite_recent_tail_sliver(r,pane)) return G::tail_sliver;
+    return G::ambiguous;
+}

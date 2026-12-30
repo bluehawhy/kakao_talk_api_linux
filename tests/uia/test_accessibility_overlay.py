@@ -1052,6 +1052,22 @@ class SeparateWindowContextTests(unittest.TestCase):
                 "offscreen_hr":-2147467263,"password_hr":-2147467263,
                 "offscreen_getter":-1,"password_getter":-1}])
         self.data["rows"][4][6]=0
+        # Native tree index 6 has no emitted row. It cannot acquire a Name,
+        # Value, geometry, or action from the diagnostic receipt.
+        missing=self.data["total"]+1
+        self.data["total"]=missing
+        self.data["room_omitted_rows"]=[[missing,"clipped_window"]]
+        accepted=overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,
+                               allow_bubbles=True,allow_provider_diagnostics=True)
+        self.assertEqual(accepted["room_omitted_rows"],[[missing,"clipped_window"]])
+        for invalid in ([],[[missing,"private text"]],[[missing,"outside_window"],[missing,"outside_window"]],
+                        [[5,"outside_window"]],[[missing,{"text":private}]]):
+            with self.subTest(invalid=invalid):
+                self.data["room_omitted_rows"]=invalid
+                with self.assertRaisesRegex(ValueError,"invalid room omitted row diagnostics"):
+                    overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,
+                                  allow_bubbles=True,allow_provider_diagnostics=True)
+        self.data["room_omitted_rows"]=[[missing,"clipped_window"]]
         # Strict-send and old room reader cannot accept extended metadata.
         with self.assertRaises(ValueError):
             overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,allow_bubbles=True)
@@ -1063,6 +1079,9 @@ class SeparateWindowContextTests(unittest.TestCase):
         self.assertEqual(self.run.call_args_list[1].args[2],"inspect_room_bubbles_diagnostics")
         self.assertNotIn(private,output.getvalue())
         self.assertIn("KAKAO_UIA_ROOM_PROVIDER",output.getvalue())
+        self.assertIn("KAKAO_UIA_ROOM_OMISSIONS",output.getvalue())
+        self.assertIn("clipped_window",output.getvalue())
+        self.assertNotIn("room_omitted_rows",result)
         self.assertEqual(result["room_text_reads"],self.data["room_text_reads"])
         self.assertEqual(result["actionable"],[])
         with patch.object(main,"authorize_viewer_session"),patch.object(overlay,"inspect",return_value=result) as inspect:

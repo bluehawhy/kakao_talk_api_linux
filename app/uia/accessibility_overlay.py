@@ -397,7 +397,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 optional.update(("room_bubble_boundary","room_bubble_reads"))
                 if allow_provider_diagnostics:
                     optional.update(("room_text_reads","room_provider_diagnostics","room_provider_scope",
-                                     "raw_name_scope","room_password_meta"))
+                                     "raw_name_scope","room_password_meta","room_omitted_rows"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -442,6 +442,18 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 (flags & 1536 and (role != 50004 or flags & 1536 == 1536))):
             raise ValueError("invalid row values")
         ids.add(idx)
+    if "room_omitted_rows" in data:
+        omitted=data["room_omitted_rows"]
+        expected=set(range(1,total+1))-ids
+        seen=set()
+        reasons={"element_unavailable","bounds_unavailable","empty_bounds","outside_window","clipped_window"}
+        if not isinstance(omitted,list) or len(omitted)!=len(expected):
+            raise ValueError("invalid room omitted row diagnostics")
+        for entry in omitted:
+            if (not isinstance(entry,list) or len(entry)!=2 or type(entry[0]) is not int or
+                    entry[0] not in expected or entry[0] in seen or type(entry[1]) is not str or entry[1] not in reasons):
+                raise ValueError("invalid room omitted row diagnostics")
+            seen.add(entry[0])
     if include_panel:
         panel=data.get("panel")
         if (room or not isinstance(panel,dict) or set(panel)!={"xid","hwnd","pid","nodes"} or
@@ -1068,7 +1080,20 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         g2 = _geometry(shell)
         if not unchanged() or g1 != g2:
             raise DesktopError("accessibility_window_changed")
+        raw_native_ids={row[0] for row in data["rows"]}
+        raw_native_total=data["total"]
+        raw_omitted=data.pop("room_omitted_rows",None)
         data = align_snapshot(data, g1, room_comparison=room_comparison)
+        if provider_diagnostics and read_bubbles and focus is not None:
+            # Numeric tree indices and fixed enum reasons, never labels,
+            # provider text, coordinates, titles, or hidden element properties.
+            projected={row[0] for row in data["rows"]}
+            print("KAKAO_UIA_ROOM_OMISSIONS",{
+                "native":raw_omitted,
+                "unknown_native_ids":sorted(set(range(1,raw_native_total+1))-raw_native_ids)
+                    if raw_omitted is None else [],
+                "outside_projection":sorted(raw_native_ids-projected),
+                "clipped_projection":sorted(raw_native_ids & set(data.get("_clipped_rows",{})))},flush=True)
         rect = data["bounds"]
         def try_crop(frame):
             if frame is None:
