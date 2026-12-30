@@ -59,6 +59,40 @@ class NativeRecentRowTests(unittest.TestCase):
         x11.assert_not_called()
         room.desktop.click_positioned.assert_not_called()
 
+    def test_counted_recent_requires_exact_full_window_title(self):
+        title="Synthetic A, Synthetic B, Synthetic C"
+        shell,data,row,entry=self.fixture((title+", 4명, synthetic preview, now",
+                                           "Other, preview, now"))
+        self.assertEqual(entry.name,title)
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        exact=Focus(85,85,title,shell.pid,shell.process_start)
+        with patch.object(h,"_unique_candidate",side_effect=h.RoomTargetError("room_not_found")), \
+             patch.object(h,"verified_new_foreground",return_value=exact) as verify, \
+             patch.object(room,"_guard_shell"),patch.object(room,"_guard_room"), \
+             patch.object(f,"dispatch_recent_open") as dispatch:
+            self.assertEqual(room.select_open(shell,data,row,title,authorize=Mock(),selection_guard=Mock()),exact)
+            verify.assert_called_once_with(title)
+            dispatch.assert_called_once()
+        with patch.object(f,"dispatch_recent_open") as dispatch:
+            with self.assertRaisesRegex(NamedChatError,"hybrid_result_unverified"):
+                room.select_open(shell,data,row,"Synthetic A",authorize=Mock(),selection_guard=Mock())
+            dispatch.assert_not_called()
+
+    def test_counted_recent_never_accepts_first_fragment_as_native_room(self):
+        title="Synthetic A, Synthetic B, Synthetic C"
+        shell,data,row,entry=self.fixture((title+", 4명, synthetic preview, now",
+                                           "Other, preview, now"))
+        room=h.HybridRoom(desktop=Mock(),native=Mock())
+        wrong=Focus(85,85,"Synthetic A",shell.pid,shell.process_start)
+        with patch.object(h,"_unique_candidate",side_effect=h.RoomTargetError("room_not_found")), \
+             patch.object(h,"verified_new_foreground",return_value=wrong), \
+             patch.object(room,"_guard_shell"),patch.object(room,"_guard_room") as guard, \
+             patch.object(f,"dispatch_recent_open") as dispatch, \
+             self.assertRaisesRegex(NamedChatError,"hybrid_window_unverified"):
+            room.select_open(shell,data,row,title,authorize=Mock(),selection_guard=Mock())
+        dispatch.assert_called_once()
+        guard.assert_not_called()
+
     def test_recent_open_single_and_legacy_noncomposite_receipts_still_require_all_hashes(self):
         shell,data,row,entry=self.fixture(("Alpha",),composite=False)
         self.assertIsNone(data["_query_list_proof"].recent_target)

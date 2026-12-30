@@ -2028,15 +2028,18 @@ class HybridRoom:
             else:
                 self._click_verified_result(shell,data,row,authorize,name=name,**({"selection_guard":selection_guard} if selection_guard is not None else {}))
         with phase(Phase.VERIFY_NEW_WINDOW):
-            deadline=time.monotonic()+4
+            from app.handler.favorite_request import bounded_room_timeout
+            deadline=time.monotonic()+bounded_room_timeout(4)
             while time.monotonic()<deadline:
+                authorize()
                 try:
                     focus=verified_new_foreground(name)
                 except RoomTargetError as exc:
                     if exc.code!="room_not_found":
                         raise
                 else:
-                    if focus.window==shell.id or (focus.pid,focus.process_start)!=(shell.pid,shell.process_start):
+                    if (focus.title!=name or focus.window==shell.id or
+                            (focus.pid,focus.process_start)!=(shell.pid,shell.process_start)):
                         _reject("hybrid_window_unverified")
                     if prior is not None and prior!=focus:
                         _reject("hybrid_window_unverified")

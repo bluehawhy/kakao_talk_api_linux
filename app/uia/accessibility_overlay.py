@@ -397,7 +397,7 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                 optional.update(("room_bubble_boundary","room_bubble_reads"))
                 if allow_provider_diagnostics:
                     optional.update(("room_text_reads","room_provider_diagnostics","room_provider_scope",
-                                     "raw_name_scope","room_password_meta","room_omitted_rows"))
+                                     "raw_name_scope","room_password_meta","room_omitted_rows","room_clipped_history"))
     if result_titles and not room:
         optional.update(("result_title_evidence","result_title_scope",
                          "result_title_scope_reason","result_title_chat_view_proof"))
@@ -454,6 +454,52 @@ def parse(raw, *, room=False, result_titles=False, include_names=False, allow_bu
                     entry[0] not in expected or entry[0] in seen or type(entry[1]) is not str or entry[1] not in reasons):
                 raise ValueError("invalid room omitted row diagnostics")
             seen.add(entry[0])
+    if "room_clipped_history" in data:
+        records=data["room_clipped_history"]
+        clip_ids={idx for idx,reason in data.get("room_omitted_rows",[]) if reason=="clipped_window"}
+        known=set()
+        width,height=bounds[2:]
+        boundary=data.get("room_bubble_boundary")
+        def rect_ok(rect):
+            return (isinstance(rect,list) and len(rect)==4 and all(type(v) is int and abs(v)<=8192 for v in rect)
+                    and rect[2]>0 and rect[3]>0)
+        def contain(box,inside):
+            x,y,w,h=box; l,t,iw,ih=inside
+            return x<=l and y<=t and l+iw<=x+w and t+ih<=y+h
+        if not isinstance(records,list) or len(records)>8:
+            raise ValueError("invalid clipped history evidence")
+        for entry in records:
+            if (not isinstance(entry,dict) or set(entry)!={"id","role","state","raw","visible","pane","text"}
+                    or type(entry["id"]) is not int or entry["id"] not in clip_ids or entry["id"] in known
+                    or type(entry["role"]) is not int or not 0<=entry["role"]<=100000
+                    or type(entry["state"]) is not str or entry["state"] not in
+                    {"geometry_unverified","scope_changed","provider_unavailable","visible_text_range"}
+                    or not rect_ok(entry["raw"])):
+                raise ValueError("invalid clipped history evidence")
+            known.add(entry["id"])
+            if entry["state"] in {"geometry_unverified","scope_changed"}:
+                if any(entry[k] is not None for k in ("visible","pane","text")):
+                    raise ValueError("invalid clipped history evidence")
+                continue
+            raw,visible,pane=entry["raw"],entry["visible"],entry["pane"]
+            if (entry["role"] not in {50004,50020} or type(boundary) is not int or
+                    not rect_ok(visible) or not rect_ok(pane) or not contain([0,0,width,height],pane)
+                    or not 24<=pane[1]<=height//3 or pane[2]<width*2//3 or pane[3]<height//4
+                    or not boundary-height//5<=pane[1]+pane[3]<=boundary+2
+                    or raw[1]>=0 or raw[1]<-4096 or raw[0]<0 or raw[0]+raw[2]>width
+                    or not 84<=raw[1]+raw[3]<=boundary or not contain(raw,visible) or not contain(pane,visible)
+                    or not contain([0,76,width,boundary-76],visible) or visible[2]<8 or visible[3]<8):
+                raise ValueError("invalid clipped history scope")
+            expected_visible=snapshot_geometry.intersection(raw,[0,76,width,boundary-76])
+            if expected_visible is None or snapshot_geometry.intersection(expected_visible,pane)!=visible:
+                raise ValueError("invalid clipped history scope")
+            value=entry["text"]
+            if entry["state"]=="visible_text_range":
+                from app.uia.room_bubble_diagnostics import _text_units
+                if not isinstance(value,str) or not value.strip() or not _text_units(value):
+                    raise ValueError("invalid clipped history text")
+            elif value is not None:
+                raise ValueError("invalid clipped history text")
     if include_panel:
         panel=data.get("panel")
         if (room or not isinstance(panel,dict) or set(panel)!={"xid","hwnd","pid","nodes"} or
@@ -1083,6 +1129,8 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
         raw_native_ids={row[0] for row in data["rows"]}
         raw_native_total=data["total"]
         raw_omitted=data.pop("room_omitted_rows",None)
+        raw_clipped=data.pop("room_clipped_history",[])
+        native_bounds=tuple(data["bounds"])
         data = align_snapshot(data, g1, room_comparison=room_comparison)
         if provider_diagnostics and read_bubbles and focus is not None:
             # Numeric tree indices and fixed enum reasons, never labels,
@@ -1094,6 +1142,13 @@ def inspect(authorize, control=None, *, target_name=None, native_context=False, 
                     if raw_omitted is None else [],
                 "outside_projection":sorted(raw_native_ids-projected),
                 "clipped_projection":sorted(raw_native_ids & set(data.get("_clipped_rows",{})))},flush=True)
+            print("KAKAO_UIA_CLIPPED_HISTORY",{"rows":[{key:record[key] for key in ("id","role","state","raw","visible","pane")}
+                                                      for record in raw_clipped]},flush=True)
+            # No projected row or action is created. History alone may
+            # compare two independent exact native receipts to stable pixels.
+            data["_clipped_history"]=[{**record,"native_bounds":native_bounds} for record in raw_clipped
+                                     if record["state"]=="visible_text_range"]
+
         rect = data["bounds"]
         def try_crop(frame):
             if frame is None:

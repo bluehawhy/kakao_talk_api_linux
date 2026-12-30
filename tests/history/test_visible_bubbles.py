@@ -54,6 +54,7 @@ class SnapshotTests(TestCase):
              patch.object(service,"_native_text",return_value=native or ({},set(),"unavailable")) as run, \
              patch.object(service,"capture_parent_rows",return_value=None), \
              patch.object(service,"_scoped_edit_text",return_value=({},set())), \
+             patch.object(service,"_clipped_fragment_text",return_value={}), \
              patch.object(service.window_maximize,"display_mode",return_value={"state":"unavailable"}) as mode, \
              patch.object(service,"_late_render_target",return_value=None), \
              patch.object(service,"_ocr_text",return_value=ocr or ("beta","read",92.0,"bilingual")) as read, \
@@ -113,6 +114,32 @@ class SnapshotTests(TestCase):
         self.assertEqual((result["items"][0]["direction"],result["items"][0]["status"],result["items"][0]["text"]),
                          ("outgoing","provider_unavailable",None))
         native.assert_not_called();ocr.assert_not_called()
+
+    def test_clipped_range_requires_same_native_incarnation_and_literal(self):
+        focus=Focus(17,17,TITLE,51,"start")
+        geo=(10,20,877,702)
+        rec={"state":"visible_text_range","id":11,"role":50004,"raw":[240,-50,600,500],
+             "visible":[240,76,600,374],"pane":[0,76,877,490],"text":"synthetic visible range",
+             "native_bounds":geo}
+        snapshot={"_native_room_focus":focus,"context_binding":{"scope":"room","foreground":True,
+                  "x11_window":17,"hwnd":42,"win32_pid":61},
+                  "window_identity":{"x11":{"rect":geo},"win32":{"active":{"rect":geo}}},
+                  "_clipped_history":[rec]}
+        hybrid=Mock(); authorize=Mock()
+        fragments=[(230,0,855,400)]
+        origin=(10,111)
+        cases=[(snapshot,snapshot,{0:rec["text"]}),
+               (snapshot,{**snapshot,"_clipped_history":[{**rec,"text":"changed"}]},{}),
+               (snapshot,{**snapshot,"_clipped_history":[{**rec,"visible":[240,480,600,10]}]},{}),
+               (snapshot,{**snapshot,"_clipped_history":[rec,rec]},{}),
+               ({**snapshot,"_clipped_history":[]},snapshot,{})]
+        for first,second,want in cases:
+            with self.subTest(want=want),patch.object(service.accessibility_overlay,"inspect",side_effect=[first,second]):
+                got=service._clipped_fragment_text(hybrid,focus,authorize,geo,origin,fragments,service.time.monotonic()+10)
+                self.assertEqual(got,want)
+        other={**snapshot,"context_binding":{**snapshot["context_binding"],"hwnd":43}}
+        with patch.object(service.accessibility_overlay,"inspect",side_effect=[snapshot,other]),self.assertRaises(service.BubbleReadError):
+            service._clipped_fragment_text(hybrid,focus,authorize,geo,origin,fragments,service.time.monotonic()+10)
 
     def test_changed_room_boundary_and_popup_like_frames_fail_closed(self):
         # 서로 다른 방, 렌더되지 않은 화면, 판독 도중 바뀐 픽셀은 본문을 반환하지 않음.

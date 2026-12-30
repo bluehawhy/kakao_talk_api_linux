@@ -1628,6 +1628,51 @@ def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history
     return matched,conflicts
 
 
+def _clipped_fragment_text(hybrid,focus,authorize,geo,origin,fragments,deadline):
+    """Two exact native visible-range receipts; only within a rendered fragment."""
+    def sample():
+        if deadline-time.monotonic()<2:
+            return None
+        try:
+            snapshot=accessibility_overlay.inspect(authorize,hybrid.desktop,include_names=True,
+                    native_context=True,scope="room",read_bubbles=True,allow_unpainted_read=True,
+                    provider_diagnostics=True,native_timeout=min(3,max(.1,deadline-time.monotonic()-1)))
+        except (DesktopError,ValueError):
+            return None
+        hybrid._guard_room(focus,authorize)
+        binding=_parent_native_binding(snapshot)
+        if (snapshot.get("_native_room_focus")!=focus or binding is None or binding[0]!=focus.window or
+                tuple(snapshot.get("window_identity",{}).get("x11",{}).get("rect",()))!=geo):
+            raise BubbleReadError("visible_bubbles_window_changed")
+        candidates={}
+        for record in snapshot.get("_clipped_history",[]):
+            if record.get("state")!="visible_text_range" or not _text_valid(record.get("text")):
+                continue
+            nx,ny,*_=record["native_bounds"]
+            x,y,w,h=record["visible"]
+            l,t,r,b=x+nx-origin[0],y+ny-origin[1],x+nx-origin[0]+w,y+ny-origin[1]+h
+            # The portion above our conservative crop is not proof of a
+            # different message. Require exact horizontal and lower body
+            # containment in the *one* rendered clipped yellow fragment.
+            hits=[i for i,(fl,ft,fr,fb) in enumerate(fragments)
+                  if fl<=l<r<=fr and t<=ft<b<=fb and b-ft>=8]
+            if len(hits)==1:
+                candidates.setdefault(hits[0],[]).append(record)
+        return binding,candidates
+    first=sample()
+    if first is None or not first[1]:
+        return {}
+    second=sample()
+    if second is None:
+        return {}
+    if first[0]!=second[0]:
+        raise BubbleReadError("visible_bubbles_window_changed")
+    # A repeated exact visible-range literal may be shown as partial text;
+    # no reconstruction of any missing prefix/suffix, no send verification.
+    return {idx:records[0]["text"] for idx,records in second[1].items()
+            if len(records)==1 and first[1].get(idx)==records}
+
+
 def _capture_once(hybrid,focus,authorize,deadline,*,binding=None,include_photos=False):
     # A verified size change invalidates all old pixel/box coordinates.
     # The caller passes the newly sampled exact room and geometry after
@@ -1684,13 +1729,16 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None,include_photos=
         counts[source or status]+=1
         items.append({"direction":direction,"source":source,"status":status,"text":body,
                       "ocr_score":None,"ocr_profile":None})
-    # Fragments are always top-clipped; keep a literal unresolved row only
-    # if the same entire current crop is still stable. Never associate the
-    # card's three independent Edit values with its missing yellow body.
-    # Limit the merged visible result without querying any clipped body.
+    # Fragments are always top-clipped. A repeated exact native visible
+    # range can be displayed literally, without claiming a full body.
+    # Never associate independent link-card Edit values with missing text.
     if fragments:
-        placeholders=[{"direction":"outgoing","source":None,"status":"provider_unavailable",
-                       "text":None,"ocr_score":None,"ocr_profile":None} for _ in fragments]
+        clipped_reads=_clipped_fragment_text(hybrid,focus,authorize,geo,origin,fragments,deadline)
+        placeholders=[{"direction":"outgoing","source":None,
+                       "status":"provider_conflict" if i in clipped_reads else "provider_unavailable",
+                       "text":None,"ocr_score":None,"ocr_profile":None,
+                       **({"raw_parent_name":clipped_reads[i]} if i in clipped_reads else {})}
+                      for i,_ in enumerate(fragments)]
         items=(placeholders+items)[-MAX_ROWS:]
         counts=Counter(item["source"] or item["status"] for item in items)
     last = frame()

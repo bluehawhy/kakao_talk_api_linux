@@ -16,7 +16,7 @@ from app.handler.internal_room_target import RoomTargetError, _client_ids, _wind
 from app.handler.app_account import _installed_main_mapping
 from app.handler.named_chat import NamedChatError
 from app.uia.automatic_navigation import ActiveMain, _filtered_list_observation, RECENT_CANDIDATE_LIMIT
-from app.uia.search_row_names import list_room_title, _NAME_SOURCES
+from app.uia.search_row_names import list_room_title, unresolved_counted_display_title, _NAME_SOURCES
 
 
 RECENT_VISIBLE_LIMIT=5
@@ -38,6 +38,7 @@ class Entry:
     geometry: tuple
     name: str
     label: str
+    selectable: bool = True
 
 
 _SAFE_LIST_REASONS=frozenset({
@@ -196,26 +197,32 @@ def project(frame):
         if evidence.get("status")!="read" or evidence.get("source") not in _NAME_SOURCES:
             fail("app_recent_name_unverified")
         name=list_room_title(label,self_badge=bool(row[10]&4096))
+        selectable=name is not None
+        if not selectable:
+            name=unresolved_counted_display_title(label)
         if not name or len(name)>120:
             fail("app_recent_name_unverified")
-        entries.append(Entry(tuple(row[1:6]), name, label))
+        entries.append(Entry(tuple(row[1:6]),name,label,selectable))
     print("KAKAO_APP_ROOMS projection verified candidate_rows",row_count,flush=True)
     return tuple(entries)
 
 
 def composite_row_receipt(entry):
     """Non-title literal evidence; never treat a bare title as a moved room."""
+    if not entry.selectable:
+        return False
     label=entry.label
     for prefix in ("나와의 채팅, ","오픈채팅, ",""):
         start=prefix+entry.name+", "
         if not label.startswith(start):
             continue
         remainder=label[len(start):]
-        if prefix=="오픈채팅, ":
+        first,separator,tail=remainder.partition(", ")
+        if prefix=="오픈채팅, " or first.endswith("명") and first[:-1].isdecimal():
             # The member count alone describes the row kind, not its preview.
-            _,separator,remainder=remainder.partition(", ")
             if not separator:
                 return False
+            remainder=tail
         evidence=remainder.strip(" ,\r\n\t")
         # A bare member count supplies type metadata only, not independent
         # non-title conversation evidence. Do not follow a relocation by it.
@@ -228,7 +235,7 @@ def exact_recent_target(entries,name,label,geometry):
     matches=[e for e in entries if e.name==name]
     if len(matches)>1:
         reject("room_ambiguous")
-    if len(matches)!=1 or matches[0].label!=label or matches[0].geometry!=geometry:
+    if len(matches)!=1 or not matches[0].selectable or matches[0].label!=label or matches[0].geometry!=geometry:
         reject("app_room_list_changed")
     return matches[0]
 
@@ -593,7 +600,7 @@ class AppRooms:
         # UIA provides no durable room identifier. Do not guess that a
         # same-title group/direct row is equivalent to another occurrence.
         return {"id":ticket,"name":entry.name,"label":entry.label,"favorite":favorite,
-                "can_open":valid and sum(e.name==entry.name for e in entries)==1}
+                "can_open":valid and entry.selectable and sum(e.name==entry.name for e in entries)==1}
 
     @staticmethod
     def _initial_status_result(state,reason=None,recent=None):
@@ -878,7 +885,7 @@ class AppRooms:
         for fid,record in durable.items():
             ticket=session.favorites.get(fid)
             entry=session.tickets.get(ticket)
-            valid=(entry is not None and entry.name==record["name"] and
+            valid=(entry is not None and entry.selectable and entry.name==record["name"] and
                    sum(e.name==entry.name for e in entries)==1)
             # Do not preserve or return a stale private preview. The
             # durable entry is only the user's explicitly saved label.
@@ -2226,7 +2233,7 @@ class AppRooms:
             stale=not session.ready and session.revalidate_recent
             explicit_recent=action=="favorite_open_recent"
             open_actions={"open","rebind","favorite_open_recent"}
-            if (entry is None or not session.ready and
+            if (entry is None or not entry.selectable or not session.ready and
                     (not stale or action!="open" or from_favorite is not None
                      or not composite_row_receipt(entry))):
                 reject("app_room_ticket_expired")

@@ -1068,6 +1068,22 @@ class SeparateWindowContextTests(unittest.TestCase):
                     overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,
                                   allow_bubbles=True,allow_provider_diagnostics=True)
         self.data["room_omitted_rows"]=[[missing,"clipped_window"]]
+        clipped={"id":missing,"role":50004,"state":"visible_text_range",
+                 "raw":[100,-40,200,340],"visible":[100,76,200,224],
+                 "pane":[0,60,400,356],"text":"synthetic visible range"}
+        self.data["room_clipped_history"]=[clipped]
+        accepted=overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,
+                               allow_bubbles=True,allow_provider_diagnostics=True)
+        self.assertEqual(accepted["room_clipped_history"],[clipped])
+        for mutation in ({"role":50000},{"id":5},{"visible":[100,0,200,300]},
+                         {"visible":[100,76,200,230]},{"raw":[100,25,200,340]},
+                         {"pane":[0,0,400,416]},{"state":"geometry_unverified"},
+                         {"text":"\x00"}):
+            self.data["room_clipped_history"]=[{**clipped,**mutation}]
+            with self.subTest(mutation=mutation),self.assertRaises(ValueError):
+                overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,
+                              allow_bubbles=True,allow_provider_diagnostics=True)
+        self.data["room_clipped_history"]=[clipped]
         # Strict-send and old room reader cannot accept extended metadata.
         with self.assertRaises(ValueError):
             overlay.parse(json.dumps(self.data).encode(),room=True,include_names=True,allow_bubbles=True)
@@ -1082,6 +1098,9 @@ class SeparateWindowContextTests(unittest.TestCase):
         self.assertIn("KAKAO_UIA_ROOM_OMISSIONS",output.getvalue())
         self.assertIn("clipped_window",output.getvalue())
         self.assertNotIn("room_omitted_rows",result)
+        self.assertNotIn("synthetic visible range",output.getvalue())
+        self.assertEqual(result["_clipped_history"][0]["text"],clipped["text"])
+        self.assertNotIn("room_clipped_history",result)
         self.assertEqual(result["room_text_reads"],self.data["room_text_reads"])
         self.assertEqual(result["actionable"],[])
         with patch.object(main,"authorize_viewer_session"),patch.object(overlay,"inspect",return_value=result) as inspect:
