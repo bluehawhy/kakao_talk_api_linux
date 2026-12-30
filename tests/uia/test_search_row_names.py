@@ -32,15 +32,15 @@ class SearchRowNameTests(unittest.TestCase):
     def test_count_boundary_not_inferred_from_invalid_or_ambiguous_fields(self):
         for label in ("A, B, C, 5명, preview", "A, B, 3명, 4명, preview",
                       "A, B, C, 4명, preview, 4명", "A, B, C, 2명, preview",
-                      "A, B, C, 4명, A", "A, B, C, 4명"):
-            if label in ("A, B, C, 4명, A","A, B, C, 4명"):
-                # A count-only label can name the room but cannot supply
-                # a separate conversation preview/rebinding proof.
+                      "A, B, C, 4명, A"):
+            if label=="A, B, C, 4명, A":
                 self.assertEqual(list_room_title(label),"A, B, C")
                 continue
             with self.subTest(label=label):
                 self.assertIsNone(list_room_title(label))
                 self.assertEqual(classify_name(label,"A, B, C"),"unknown")
+        self.assertEqual(classify_name("A, B, C, 4명","A, B, C"),"unknown")
+        self.assertEqual(classify_name("A, B, preview, 3명","A"),"exact")
         self.assertEqual(classify_name("A, B, preview, now","A, B"),"unknown")
         self.assertEqual(classify_name("A, B","A, B"),"exact")
         self.assertEqual(classify_name("A, B, C, 04명, preview","A, B, C"),"unknown")

@@ -75,8 +75,11 @@ def _counted_participant_title(text):
         return None
     markers=[(i,int(field[:-1])) for i,field in enumerate(fields)
              if i>=1 and _MEMBER_COUNT.fullmatch(field)]
-    if not any(i>=2 for i,_ in markers):
-        return None  # ordinary single-field title (including group badge)
+    if not any(2<=i<len(fields)-1 for i,_ in markers):
+        # A count-looking TERMINAL preview token is not the observed
+        # explicit ", N명, " group boundary. Preserve ordinary legacy
+        # literal-first classification rather than inventing a title.
+        return None
     if len(markers)!=1:
         return _COUNTED_AMBIGUOUS
     i,count=markers[0]
