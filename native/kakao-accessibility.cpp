@@ -3174,6 +3174,8 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     std::vector<DiagnosticName> names;
     RoomBubbleDiagnostics bubbles;
     RoomProviderDiagnostics providers;
+    // Structural exclusions only: never read a Name/Value from a skipped element.
+    std::vector<std::pair<int,const char *>> omitted_room_rows;
     if(main_diag) { providers.main=true; providers.boundary=c.bounds.bottom; }
     if(include_bubbles) bubbles.boundary=providers.boundary=room_bubble_boundary(c,controls.get());
     std::vector<std::array<int,4>> room_edit_meta;
@@ -3211,9 +3213,17 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     std::vector<std::pair<int,int>> panel_nodes;
     for(int i=0;i<n;i++) {
         auto e=at(controls.get(),i); RECT r{};
-        if(!e || FAILED(e->get_CurrentBoundingRectangle(&r))) continue;
+        const auto omitted=[&](const char *reason) {
+            if(provider_diag) omitted_room_rows.emplace_back(i+1,reason);
+        };
+        if(!e) { omitted("element_unavailable"); continue; }
+        if(FAILED(e->get_CurrentBoundingRectangle(&r))) { omitted("bounds_unavailable"); continue; }
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
-        if(x<0||y<0||w<=0||h<=0||x+w>width||y+h>height) continue;
+        if(w<=0||h<=0) { omitted("empty_bounds"); continue; }
+        if(x<0||y<0||x+w>width||y+h>height) {
+            omitted(x+w<=0||y+h<=0||x>=width||y>=height?"outside_window":"clipped_window");
+            continue;
+        }
         CONTROLTYPEID type=0;
         e->get_CurrentControlType(&type);
         BOOL off=TRUE;
@@ -3693,6 +3703,12 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             if(!c.guard()) return 32;
         }
         if(include_bubbles) { if(provider_diag) providers.write(c.bounds.top); else bubbles.write(c.bounds.top); }
+        if(provider_diag) {
+            std::printf(",\"room_omitted_rows\":[");
+            for(size_t i=0;i<omitted_room_rows.size();++i)
+                std::printf("%s[%d,\"%s\"]",i?",":"",omitted_room_rows[i].first,omitted_room_rows[i].second);
+            std::putchar(']');
+        }
         std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
         for(size_t i=0;i<room_edit_meta.size();++i) {
             const auto &r=room_edit_meta[i];
@@ -9685,40 +9701,65 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     std::vector<std::pair<RECT,CONTROLTYPEID>> rows;
     bool tail_seen=false;
     LONG tail_top=0;
-    auto recent_tail=[&](const RECT &r) {
-        return recent_open && favorite_recent_tail_sliver(r,pane_rect);
+    const auto row_scope_error=[&](const char *category) {
+        return blocked(recent_open?category:(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified"));
+    };
+    const auto is_selected_row=[&](const RECT &r,CONTROLTYPEID role) {
+        return role==selected_role && EqualRect(&r,&selected_rect);
+    };
+    const auto recent_hidden=[&](IUIAutomationElement *item,int property_offscreen) {
+        if(!recent_open || property_offscreen==0) return false;
+        BOOL off=FALSE;
+        // A positive offscreen getter is equivalent to the explicit hidden
+        // property when the latter is unavailable. A contrary live false
+        // is not accepted by this fallback and remains a scope conflict.
+        return item->get_CurrentIsOffscreen(&off)==S_OK && off;
     };
     for(int i=0;i<count(tree.get());++i) {
         auto e=at(tree.get(),i); CONTROLTYPEID role=0; RECT r{};
-        if(!e || e->get_CurrentControlType(&role)!=S_OK) return blocked("favorite_search_complete_rows_unverified");
+        if(!e || e->get_CurrentControlType(&role)!=S_OK)
+            return blocked(recent_open?"recent_row_inventory_role_unverified":"favorite_search_complete_rows_unverified");
         if(role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) continue;
-        // Full route never skips a hidden row. Visible-only route is
-        // deliberately distinct; the caller must explicitly warn that
-        // unseen duplicate rows cannot be ruled out.
-        if(visible && explicit_bool(e.get(),UIA_IsOffscreenPropertyId)==1) continue;
-        if(e->get_CurrentBoundingRectangle(&r)!=S_OK || IsRectEmpty(&r))
-            return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
-        // Match the registered recent projection: at most one <half
-        // clipped bottom sliver, never read or select that row. A full,
-        // half-or-more visible, or overlapping row cannot be skipped.
-        if(recent_tail(r)) {
-            if(tail_seen) return blocked("favorite_search_open_visible_rows_changed");
-            tail_seen=true;
-            tail_top=r.top;
-            continue;
-        }
-        if((complete && (!ancestor_of(pane.get(),e.get()) || explicit_bool(e.get(),UIA_IsOffscreenPropertyId)!=0)) ||
-           !ordinary_name_member(c,e.get(),r,role,true) ||
-           r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom ||
-           (visible && !native_owned_point(c,result_title_point(r))) ||
-           rows.size()>=row_limit) return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
+        // Never skip a visible unproved candidate. A raw virtualized
+        // offscreen/zero-area/disjoint node is not a currently visible
+        // Chats row (the registered projection already excludes it).
+        const int offscreen=explicit_bool(e.get(),UIA_IsOffscreenPropertyId);
+        if((visible && offscreen==1) || recent_hidden(e.get(),offscreen)) continue;
+        if(e->get_CurrentBoundingRectangle(&r)!=S_OK)
+            return row_scope_error("recent_row_inventory_bounds_unavailable");
+        if(recent_open) {
+            const auto geometry=favorite_recent_row_geometry(r,pane_rect);
+            if(geometry==FavoriteRecentRowGeometry::not_visible) continue;
+            if(geometry==FavoriteRecentRowGeometry::ambiguous)
+                return row_scope_error("recent_row_inventory_geometry_conflict");
+            if(geometry==FavoriteRecentRowGeometry::tail_sliver) {
+                if(tail_seen) return row_scope_error("recent_row_inventory_multiple_slivers");
+                tail_seen=true;
+                tail_top=r.top;
+                continue;
+            }
+        } else if(IsRectEmpty(&r)) return row_scope_error("recent_row_inventory_bounds_unavailable");
+        if((complete && (!ancestor_of(pane.get(),e.get()) || offscreen!=0)) ||
+           !ordinary_name_member(c,e.get(),r,role,true))
+            return row_scope_error("recent_row_inventory_scope_unverified");
+        if(r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom)
+            return row_scope_error("recent_row_inventory_geometry_conflict");
+        // In the recent list only the SELECTED row receives mouse input:
+        // require its exact native hit, not point/action authority on an
+        // unrelated read-only row. Every row must still be a freshly
+        // scoped root-descendant with the exact supplied raw Name digest.
+        // Filtered favorites retain their preexisting all-point contract.
+        if(visible && (!recent_open || is_selected_row(r,role)) &&
+           !native_owned_point(c,result_title_point(r)))
+            return row_scope_error("recent_row_inventory_selected_point_unverified");
+        if(rows.size()>=row_limit) return row_scope_error("recent_row_inventory_count_unverified");
         for(const auto &old:rows) if(r.top<old.first.bottom && old.first.top<r.bottom)
-            return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
+            return row_scope_error("recent_row_inventory_overlap");
         rows.emplace_back(r,role);
     }
     if(tail_seen && std::any_of(rows.begin(),rows.end(),[&](const auto &item){return item.first.bottom>tail_top;}))
-        return blocked("favorite_search_open_visible_rows_changed");
-    if(rows.empty()) return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
+        return row_scope_error("recent_row_inventory_overlap");
+    if(rows.empty()) return row_scope_error("recent_row_inventory_count_unverified");
     std::sort(rows.begin(),rows.end(),[](const auto &x,const auto &y){return x.first.top<y.first.top;});
     if(visible) {
         if(!exact_value(expected_filter) || !c.guard()) return blocked("favorite_search_query_unverified");
@@ -9759,11 +9800,12 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         };
         auto label_equal=[&](BSTR label) { return label_matches_digest(label,label_digest); };
         if(!visible_witnesses.empty()) {
-            if(visible_witnesses.size()!=rows.size()) return blocked("favorite_search_open_visible_rows_changed");
+            if(visible_witnesses.size()!=rows.size())
+                return blocked(recent_open?"recent_row_inventory_count_unverified":"favorite_search_open_visible_rows_changed");
             for(size_t i=0;i<rows.size();++i)
                 if(visible_witnesses[i].role!=rows[i].second ||
                    !EqualRect(&visible_witnesses[i].rect,&rows[i].first))
-                    return blocked("favorite_search_open_visible_rows_changed");
+                    return blocked(recent_open?"recent_row_inventory_witness_changed":"favorite_search_open_visible_rows_changed");
         }
         if(std::count_if(rows.begin(),rows.end(),[&](const auto &item){
             return item.second==selected_role && EqualRect(&item.first,&selected_rect);
@@ -9861,8 +9903,13 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             Ptr<IUIAutomationElement> selected; int panes=0;
             for(int i=0;i<count(current.get());++i) {
                 auto item=at(current.get(),i); CONTROLTYPEID role=0; RECT r{};
-                if(!item || item->get_CurrentControlType(&role)!=S_OK) return false;
-                if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
+                if(!item || item->get_CurrentControlType(&role)!=S_OK) {
+                    if(recent_open) reason="recent_row_inventory_role_unverified";
+                    return false;
+                }
+                const int offscreen=explicit_bool(item.get(),UIA_IsOffscreenPropertyId);
+                const bool list_item=role==UIA_ListItemControlTypeId || role==UIA_DataItemControlTypeId;
+                if(offscreen==1 || (list_item && recent_hidden(item.get(),offscreen))) continue;
                 const bool located=item->get_CurrentBoundingRectangle(&r)==S_OK && !IsRectEmpty(&r);
                 if(located && PtInRect(&r,point) && !at_selected_point(item.get(),role,r)) {
                     reason=point_conflict;return false;
@@ -9875,18 +9922,40 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                     }
                     continue;
                 }
-                if(role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) continue;
-                if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
-                if(item->get_CurrentBoundingRectangle(&r)!=S_OK || IsRectEmpty(&r)) return false;
-                if(recent_tail(r)) {
-                    if(actual_tail_seen) {reason="favorite_search_open_visible_rows_changed";return false;}
-                    actual_tail_seen=true;
-                    actual_tail_top=r.top;
-                    continue;
+                if(!list_item) continue;
+                if(item->get_CurrentBoundingRectangle(&r)!=S_OK) {
+                    if(recent_open) reason="recent_row_inventory_bounds_unavailable";
+                    return false;
                 }
-                if(!ordinary_name_member(c,item.get(),r,role,true) ||
-                   r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom ||
-                   !native_owned_point(c,result_title_point(r)) || actual.size()>=row_limit) return false;
+                if(recent_open) {
+                    const auto geometry=favorite_recent_row_geometry(r,pane_rect);
+                    if(geometry==FavoriteRecentRowGeometry::not_visible) continue;
+                    if(geometry==FavoriteRecentRowGeometry::ambiguous) {
+                        reason="recent_row_inventory_geometry_conflict";return false;
+                    }
+                    if(geometry==FavoriteRecentRowGeometry::tail_sliver) {
+                        if(actual_tail_seen) {reason="recent_row_inventory_multiple_slivers";return false;}
+                        actual_tail_seen=true;
+                        actual_tail_top=r.top;
+                        continue;
+                    }
+                } else if(IsRectEmpty(&r)) return false;
+                if(!ordinary_name_member(c,item.get(),r,role,true)) {
+                    if(recent_open) reason="recent_row_inventory_scope_unverified";
+                    return false;
+                }
+                if(r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom) {
+                    if(recent_open) reason="recent_row_inventory_geometry_conflict";
+                    return false;
+                }
+                if((!recent_open || is_selected_row(r,role)) && !native_owned_point(c,result_title_point(r))) {
+                    if(recent_open) reason="recent_row_inventory_selected_point_unverified";
+                    return false;
+                }
+                if(actual.size()>=row_limit) {
+                    if(recent_open) reason="recent_row_inventory_count_unverified";
+                    return false;
+                }
                 actual.emplace_back(r,role);
                 if(!visible_witnesses.empty()) {
                     const auto witness=std::find_if(visible_witnesses.begin(),visible_witnesses.end(),
@@ -9894,12 +9963,12 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                             return candidate.role==role && EqualRect(&candidate.rect,&r);
                         });
                     if(witness==visible_witnesses.end()) {
-                        reason="favorite_search_open_visible_rows_changed";return false;
+                        reason=recent_open?"recent_row_inventory_witness_changed":"favorite_search_open_visible_rows_changed";return false;
                     }
                     ListNameProviderReceipt member_receipt; bool member_action_label=false;
                     const auto member_label=read_scoped_list_name(c,item.get(),r,member_receipt,member_action_label);
                     if(!label_matches_digest(member_label.text.get(),witness->digest.c_str())) {
-                        reason="favorite_search_open_visible_rows_changed";return false;
+                        reason=recent_open?"recent_row_inventory_label_changed":"favorite_search_open_visible_rows_changed";return false;
                     }
                 }
                 if(role==selected_role && EqualRect(&r,&selected_rect)) {
@@ -9909,9 +9978,12 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             }
             std::sort(actual.begin(),actual.end(),[](const auto &x,const auto &y){return x.first.top<y.first.top;});
             if(actual_tail_seen && std::any_of(actual.begin(),actual.end(),[&](const auto &item){return item.first.bottom>actual_tail_top;})) {
-                reason="favorite_search_open_visible_rows_changed";return false;
+                reason=recent_open?"recent_row_inventory_overlap":"favorite_search_open_visible_rows_changed";return false;
             }
-            if(panes!=1 || !selected || actual.size()!=rows.size()) return false;
+            if(panes!=1 || !selected || actual.size()!=rows.size()) {
+                if(recent_open) reason="recent_row_inventory_count_unverified";
+                return false;
+            }
             for(size_t i=0;i<rows.size();++i)
                 if(actual[i].second!=rows[i].second || !EqualRect(&actual[i].first,&rows[i].first)) return false;
             ListNameProviderReceipt receipt; bool action_label=false;

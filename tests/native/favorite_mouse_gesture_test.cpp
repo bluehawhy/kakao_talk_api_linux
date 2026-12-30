@@ -48,6 +48,19 @@ int main() {
     assert(!favorite_recent_tail_sliver(Rect{70,540,390,600},pane)); // full
     assert(!favorite_recent_tail_sliver(Rect{69,582,390,642},pane)); // out of pane
     assert(!favorite_recent_tail_sliver(Rect{70,600,390,660},pane)); // outside pane
+    using G=FavoriteRecentRowGeometry;
+    assert(favorite_recent_row_geometry(Rect{70,110,390,170},pane)==G::whole);
+    assert(favorite_recent_row_geometry(Rect{70,582,390,642},pane)==G::tail_sliver);
+    assert(favorite_recent_row_geometry(Rect{70,570,390,630},pane)==G::ambiguous); // half
+    assert(favorite_recent_row_geometry(Rect{70,560,390,620},pane)==G::ambiguous);
+    assert(favorite_recent_row_geometry(Rect{69,582,390,642},pane)==G::ambiguous);
+    assert(favorite_recent_row_geometry(Rect{70,80,390,120},pane)==G::ambiguous); // partially visible top
+    assert(favorite_recent_row_geometry(Rect{70,600,390,660},pane)==G::not_visible);
+    assert(favorite_recent_row_geometry(Rect{70,0,390,100},pane)==G::not_visible);
+    assert(favorite_recent_row_geometry(Rect{0,120,70,180},pane)==G::not_visible);
+    assert(favorite_recent_row_geometry(Rect{70,110,70,170},pane)==G::not_visible); // actual zero area
+    assert(favorite_recent_row_geometry(Rect{70,170,390,170},pane)==G::not_visible);
+    assert(favorite_recent_row_geometry(Rect{390,110,70,170},pane)==G::ambiguous); // invalid, not omitted
     using O=FavoritePointerObservation;
     { unsigned reads=0,paused=0; assert(favorite_pointer_settle([&]{return ++reads==3?O::ready:O::position_pending;},[&](unsigned t){paused+=t;}) && reads==3 && paused==100); }
     { unsigned reads=0,paused=0; assert(!favorite_pointer_settle([&]{++reads;return O::position_pending;},[&](unsigned t){paused+=t;}) && reads==5 && paused==200); }

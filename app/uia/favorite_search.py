@@ -630,6 +630,30 @@ def dispatch_recent_open(shell,data,row,guard):
     _dispatch_native_row(shell,'recent_row_open','채팅',spec,guard,tag="KAKAO_APP_RECENT_NATIVE")
 
 
+# Private, fixed categories identify where the current unfiltered native
+# inventory differs from the previously projected rows. Keep the existing
+# public failure contract and do not turn a rejected proof into a retry.
+_RECENT_INVENTORY_REASONS=frozenset({
+    "recent_row_inventory_role_unverified",
+    "recent_row_inventory_bounds_unavailable",
+    "recent_row_inventory_geometry_conflict",
+    "recent_row_inventory_multiple_slivers",
+    "recent_row_inventory_scope_unverified",
+    "recent_row_inventory_selected_point_unverified",
+    "recent_row_inventory_count_unverified",
+    "recent_row_inventory_overlap",
+    "recent_row_inventory_witness_changed",
+    "recent_row_inventory_label_changed",
+})
+
+
+def _native_row_reason(mode,value,default):
+    if mode=="recent_row_open" and isinstance(value,str) and value in _RECENT_INVENTORY_REASONS:
+        return value,"favorite_search_visible_unverified"
+    reason=_native_reason(value,default)
+    return reason,reason
+
+
 def _dispatch_native_row(shell,mode,query,spec,guard,*,tag):
     guard()
     from app.handler.favorite_request import bounded_room_timeout
@@ -644,8 +668,8 @@ def _dispatch_native_row(shell,mode,query,spec,guard,*,tag):
                                stderr=subprocess.DEVNULL,bufsize=0,env=native_context_env(shell.id))
         ready=_line(child.stdout,deadline,time.monotonic_ns)
         if ready!='ready':
-            reason=_native_reason(ready,'favorite_search_open_target_unverified')
-            print(tag,"row_open_preflight_blocked ack 0",reason,flush=True)
+            diagnostic,reason=_native_row_reason(mode,ready,'favorite_search_open_target_unverified')
+            print(tag,"row_open_preflight_blocked ack 0",diagnostic,flush=True)
             raise SearchBlocked(reason)
         print(tag,"row_open_preflight_verified ack 0",flush=True)
         guard()
@@ -657,8 +681,8 @@ def _dispatch_native_row(shell,mode,query,spec,guard,*,tag):
         gesture={"favorite_search_open_first_click_dispatched":"first_click",
                  "favorite_search_open_double_click_dispatched":"double_click"}.get(result)
         if gesture is None:
-            reason=_native_reason(result,'favorite_search_open_dispatch_unconfirmed')
-            print(tag,"row_open_dispatched_unconfirmed ack 1",reason,flush=True)
+            diagnostic,reason=_native_row_reason(mode,result,'favorite_search_open_dispatch_unconfirmed')
+            print(tag,"row_open_dispatched_unconfirmed ack 1",diagnostic,flush=True)
             raise SearchBlocked(reason)
         print(tag,"row_open_dispatched native_mouse",gesture,flush=True)
         # The caller must independently verify the actual new foreground

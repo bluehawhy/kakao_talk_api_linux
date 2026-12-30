@@ -133,6 +133,24 @@ class NativeRecentRowTests(unittest.TestCase):
             room.select_open(shell,data,row,entry.name,authorize=Mock(),selection_guard=Mock())
         child.stdin.write.assert_called_once_with(b"1");checked.assert_not_called()
 
+    def test_recent_inventory_categorical_rejections_keep_public_failure_and_never_replay(self):
+        shell,data,row,_=self.fixture()
+        for category in sorted(f._RECENT_INVENTORY_REASONS):
+            for preflight in (True,False):
+                child=Mock();child.stdin.write.return_value=1
+                lines=[category] if preflight else ["ready",category]
+                with patch.object(f.subprocess,"Popen",return_value=child) as launch, \
+                     patch.object(f,"_line",side_effect=lines),patch("builtins.print") as log, \
+                     self.assertRaisesRegex(f.SearchBlocked,"favorite_search_visible_unverified"):
+                    f.dispatch_recent_open(shell,data,row,Mock())
+                launch.assert_called_once()
+                self.assertEqual(child.stdin.write.call_count,0 if preflight else 1)
+                log.assert_any_call("KAKAO_APP_RECENT_NATIVE",
+                    "row_open_preflight_blocked ack 0" if preflight else "row_open_dispatched_unconfirmed ack 1",
+                    category,flush=True)
+            # Recent-only diagnostics cannot alter filtered favorites.
+            self.assertEqual(f._native_row_reason("favorite_search_open",category,"fallback"),("fallback","fallback"))
+
     def test_native_mode_has_empty_filter_complete_witness_and_no_search_write(self):
         src=(Path(__file__).resolve().parents[2]/"native/kakao-accessibility.cpp").read_text()
         op=src.split("static int favorite_search_operation(",1)[1].split("static int act(",1)[0]
@@ -144,7 +162,15 @@ class NativeRecentRowTests(unittest.TestCase):
             'recent_open && wcscmp(query,L"채팅")',
             'recent_open && third==std::wstring::npos',
             'visible_witnesses.size()<(recent_open?1u:2u)',
-            'favorite_recent_tail_sliver(r,pane_rect)',
+            'favorite_recent_row_geometry(r,pane_rect)',
+            'geometry==FavoriteRecentRowGeometry::not_visible',
+            'geometry==FavoriteRecentRowGeometry::ambiguous',
+            'recent_hidden(e.get(),offscreen)',
+            'ordinary_name_member(c,e.get(),r,role,true)',
+            'ordinary_name_member(c,item.get(),r,role,true)',
+            '(!recent_open || is_selected_row(r,role))',
+            'native_owned_point(c,result_title_point(r))',
+            'WindowFromPoint(point)==host',
             'if(tail_seen)', 'item.first.bottom>tail_top',
             'if(actual_tail_seen)', 'item.first.bottom>actual_tail_top',
             'label_matches_digest(member_label.text.get(),witness->digest.c_str())',
