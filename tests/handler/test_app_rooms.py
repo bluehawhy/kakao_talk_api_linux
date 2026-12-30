@@ -495,6 +495,59 @@ class AppRoomsTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertEqual(composite_row_receipt(Entry(geometry,"Alpha",label)),valid)
 
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_ambiguous_counted_row_preserves_other_recent_but_cannot_open_or_star(self,transaction):
+        labels=("Synthetic, comma, ambiguous, 8명, preview","Other, preview, now")
+        current=Mock()
+        service=AppRooms(current,registry=Registry())
+        active=Mock(shell="synthetic shell",identity=("hwnd","pid"),geometry=(0,0,400,640))
+        active.snapshot_names.return_value=frame(labels)
+        active.existing_result.side_effect=lambda name,observed,**kw:observed[0].copy()
+        service._main=Mock(return_value=active)
+        auth=Mock()
+        listed=service.list("owner",auth,principal="device-one")
+        self.assertEqual(len(listed["rooms"]),2)
+        ambiguous,other=listed["rooms"]
+        self.assertFalse(ambiguous["can_open"])
+        self.assertTrue(other["can_open"])
+        for action in ("open","favorite"):
+            with self.assertRaises(NamedChatError):
+                service.action("owner",action,ambiguous["id"],auth,principal="device-one")
+        current.hybrid.select_open.assert_not_called()
+        current.hybrid.select_open.return_value=Mock(title="Other")
+        current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.assertEqual(service.action("owner","open",other["id"],auth,principal="device-one")["name"],"Other")
+        current.hybrid.select_open.assert_called_once()
+
+    @patch("app.handler.app_rooms.desktop_transaction")
+    def test_registered_recent_projection_and_open_preserve_counted_group_name(self,transaction):
+        title="Synthetic A, Synthetic B, Synthetic C"
+        label=title+", 4명, synthetic preview, now"
+        current=Mock()
+        registry=Registry()
+        service=AppRooms(current,registry=registry)
+        recent=frame((label,"Other room, preview, now","Third room, preview, now"))
+        active=Mock(shell="synthetic shell",identity=("hwnd","pid"),geometry=(0,0,400,640))
+        active.snapshot_names.return_value=recent
+        active.existing_result.side_effect=lambda name,observed,**kw:observed[0].copy()
+        service._main=Mock(return_value=active)
+        auth=Mock()
+        listed=service.list("owner",auth,principal="device-one")
+        self.assertEqual((listed["rooms"][0]["name"],listed["rooms"][0]["label"]),(title,label))
+        self.assertTrue(composite_row_receipt(project(recent)[0]))
+        self.assertFalse(composite_row_receipt(Entry(project(recent)[0].geometry,title,title+", 4명, ")))
+        focus=Mock(title=title)
+        def select(shell,data,row,name,*,authorize,selection_guard):
+            self.assertEqual(name,title)
+            selection_guard()
+            return focus
+        current.hybrid.select_open.side_effect=select
+        current._finish_open.return_value={"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"}
+        result=service.action("owner","open",listed["rooms"][0]["id"],auth,principal="device-one")
+        self.assertEqual((result["state"],result["name"],result["room_kind"]),("opened",title,"group"))
+        current.hybrid.select_open.assert_called_once()
+        current.send.assert_not_called();current.draft.assert_not_called()
+
     def _target_open_fixture(self,labels=("Alpha, same preview, yesterday","Beta, old preview, now","Gamma, old preview, now"),*,height=640):
         current=Mock()
         registry=Registry()

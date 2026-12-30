@@ -1,7 +1,7 @@
 """Private Name comparison; synthetic labels only, no actual account data."""
 import unittest
 from unittest.mock import patch
-from app.uia.search_row_names import _unresolved_shape, classify_name, result_name_states
+from app.uia.search_row_names import _unresolved_shape, classify_name, list_room_title, result_name_states
 
 
 class SearchRowNameTests(unittest.TestCase):
@@ -15,6 +15,42 @@ class SearchRowNameTests(unittest.TestCase):
                          "합성(친구), 합성 내용, 2. 29."):
             with self.subTest(observed=observed):
                 self.assertEqual(classify_name(observed,"합성(친구)"),"exact")
+
+    def test_counted_generated_group_title_preserves_entire_literal_name(self):
+        # Synthetic reproduction of the verified live grammar; no chats.
+        title="친구A, 친구B, 친구C"
+        label=title+", 4명, 합성 미리보기, 오전 6:56"
+        self.assertEqual(list_room_title(label),title)
+        self.assertEqual(classify_name(label,title),"exact")
+        self.assertEqual(classify_name(label,"친구A"),"unknown")
+        self.assertEqual(classify_name(label,"친구A, 친구B"),"unknown")
+        self.assertEqual(classify_name(label,"친구A, 친구D, 친구C"),"different")
+        self.assertEqual(classify_name("다른방, 합성 내용, 어제",title),"different")
+        self.assertEqual(classify_name("다른방",title),"different")
+        self.assertEqual(classify_name("친구A, 내용, 어제",title),"unknown")
+
+    def test_count_boundary_not_inferred_from_invalid_or_ambiguous_fields(self):
+        for label in ("A, B, C, 5명, preview", "A, B, 3명, 4명, preview",
+                      "A, B, C, 4명, preview, 4명", "A, B, C, 2명, preview",
+                      "A, B, C, 4명, A"):
+            if label=="A, B, C, 4명, A":
+                self.assertEqual(list_room_title(label),"A, B, C")
+                continue
+            with self.subTest(label=label):
+                self.assertIsNone(list_room_title(label))
+                self.assertEqual(classify_name(label,"A, B, C"),"unknown")
+        self.assertEqual(classify_name("A, B, C, 4명","A, B, C"),"unknown")
+        self.assertEqual(classify_name("A, B, preview, 3명","A"),"exact")
+        self.assertEqual(classify_name("A, B, preview, now","A, B"),"unknown")
+        self.assertEqual(classify_name("A, B","A, B"),"exact")
+        self.assertEqual(classify_name("A, B, C, 04명, preview","A, B, C"),"unknown")
+        # A count-looking preview alone cannot certify the first fragment.
+        self.assertEqual(classify_name("A, B, C, 4명, preview","A"),"unknown")
+        # Any independent conflicting complete native title vetoes a match.
+        row=[20,70,110,300,60,50007,0,1,0,0,0]
+        evidence=[{"id":20,"status":"read","source":"uia_current_name","name":"A, B, C, 4명, preview"}]
+        self.assertEqual(result_name_states([row],[row],evidence,"A, B, C",
+             title_labels=[[20,2]])[tuple(row[1:6])],"unknown")
 
     def test_participant_preview_and_similar_title_are_not_exact(self):
         for observed in ("다른 단체방, 합성(친구) 대화, 오전 6:56",

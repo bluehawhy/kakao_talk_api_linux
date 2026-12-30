@@ -2915,6 +2915,102 @@ static ProviderRead diagnose_room_text(const Client &c,int id,IUIAutomationEleme
     return out;
 }
 
+
+// Separate clipped history diagnostic. Never add a clipped element to the
+// regular row/action tree. Require actual history-ancestor membership and
+// positive nonsecret, visible, readonly role receipts before any text getter.
+struct ClippedHistoryRead {
+    int id=0; CONTROLTYPEID role=0; RECT raw{}, visible{}, pane{};
+    const char *state="geometry_unverified";
+    String text;
+};
+static bool clipped_history_scope(const Client &c,IUIAutomationElement *e,
+        IUIAutomationElementArray *tree,const RECT &raw,CONTROLTYPEID role,LONG boundary,
+        RECT &visible,RECT &pane) {
+    const LONG width=c.bounds.right-c.bounds.left,height=c.bounds.bottom-c.bounds.top;
+    if((role!=UIA_EditControlTypeId && role!=UIA_TextControlTypeId) ||
+       raw.top>=c.bounds.top || raw.top<c.bounds.top-4096 ||
+       raw.left<c.bounds.left || raw.right>c.bounds.right || raw.bottom>boundary ||
+       raw.bottom<c.bounds.top+84 || raw.right-raw.left<8 || raw.right-raw.left>width ||
+       !c.guard()) return false;
+    // Do not use the clipped rectangle as an action coordinate. The contained
+    // visible part is only a read-only owner/geometry witness.
+    RECT body{c.bounds.left,c.bounds.top+76,c.bounds.right,boundary};
+    RECT candidate{};
+    if(!IntersectRect(&candidate,&raw,&body) || !scoped_diagnostic_name_member(c,e,candidate) ||
+       explicit_bool(e,UIA_IsOffscreenPropertyId)!=0 || explicit_bool(e,UIA_IsPasswordPropertyId)!=0 ||
+       positive_secure_edit(c,e,raw)) return false;
+    BOOL off=TRUE,pw=TRUE;
+    if((e->get_CurrentIsOffscreen(&off)==S_OK && off) ||
+       (e->get_CurrentIsPassword(&pw)==S_OK && pw)) return false;
+    // The exact native root already owns FindAll; require positive HWND or
+    // exact same-root PID instead of absence of contradictory owner evidence.
+    UIA_HWND handle=nullptr; int pid=0, root_pid=0;
+    bool owner=false;
+    if(e->get_CurrentNativeWindowHandle(&handle)==S_OK && handle)
+        owner=room_owns_hwnd(c,reinterpret_cast<HWND>(handle));
+    else owner=e->get_CurrentProcessId(&pid)==S_OK && pid>0 &&
+        (DWORD(pid)==c.pid || (c.root->get_CurrentProcessId(&root_pid)==S_OK && root_pid==pid));
+    if(!owner) return false;
+    if(role==UIA_EditControlTypeId) {
+        if(!room_readonly_source(e)) return false;
+    } else if(explicit_bool(e,UIA_ValueIsReadOnlyPropertyId)==0) return false;
+    auto legacy=pattern<IUIAutomationLegacyIAccessiblePattern>(e,UIA_LegacyIAccessiblePatternId,IID_IUIAutomationLegacyIAccessiblePattern);
+    DWORD state=0;
+    if(legacy && (legacy->get_CurrentState(&state)!=S_OK ||
+       state&(STATE_SYSTEM_PROTECTED|STATE_SYSTEM_OFFSCREEN|STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_UNAVAILABLE))) return false;
+    // Geometry alone is not a history-pane proof. Find the exact candidate
+    // in a bounded pane's descendants; a missing Wine comparison is a veto.
+    int matches=0;
+    const int n=count(tree);
+    for(int i=0;i<n && c.guard();++i) {
+        auto parent=at(tree,i);
+        RECT r{}; CONTROLTYPEID ptype=0;
+        if(!parent || parent->get_CurrentControlType(&ptype)!=S_OK ||
+           (ptype!=UIA_ListControlTypeId && ptype!=UIA_DocumentControlTypeId && ptype!=UIA_PaneControlTypeId) ||
+           parent->get_CurrentBoundingRectangle(&r)!=S_OK ||
+           !scoped_diagnostic_name_member(c,parent.get(),r) ||
+           r.top<c.bounds.top+24 || r.top>c.bounds.top+height/3 ||
+           r.right-r.left<width*2/3 || r.bottom-r.top<height/4 ||
+           r.bottom<boundary-height/5 || r.bottom>boundary+2 ||
+           r.left>candidate.left || r.right<candidate.right || r.bottom<candidate.bottom) continue;
+        VARIANT v; VariantInit(&v); V_VT(&v)=VT_I4; V_I4(&v)=role;
+        auto children=c.find(parent.get(),UIA_ControlTypePropertyId,v);
+        const int m=count(children.get()); int contained=0;
+        for(int j=0;j<m;++j) {
+            auto child=at(children.get(),j); BOOL equal=FALSE;
+            if(!child || c.uia->CompareElements(child.get(),e,&equal)!=S_OK) return false;
+            if(equal) ++contained;
+        }
+        if(contained!=1) continue;
+        RECT clip{};
+        if(!IntersectRect(&clip,&candidate,&r) || clip.bottom-clip.top<8) continue;
+        if(++matches!=1) return false;
+        visible=clip; pane=r;
+    }
+    RECT fresh{}; CONTROLTYPEID actual=0;
+    return matches==1 && e->get_CurrentBoundingRectangle(&fresh)==S_OK && EqualRect(&fresh,&raw) &&
+        e->get_CurrentControlType(&actual)==S_OK && actual==role && c.guard();
+}
+static ClippedHistoryRead clipped_history_read(const Client &c,int id,IUIAutomationElement *e,
+        IUIAutomationElementArray *tree,const RECT &raw,LONG boundary) {
+    ClippedHistoryRead out; out.id=id; out.raw=raw;
+    if(e->get_CurrentControlType(&out.role)!=S_OK || out.role<0 || out.role>100000) {out.role=0;return out;}
+    if(!clipped_history_scope(c,e,tree,raw,out.role,boundary,out.visible,out.pane)) return out;
+    // Only an independently enclosed *visible text range* is a readable
+    // clipped fragment. Whole Name/Value may describe hidden content or a
+    // composite preview and cannot be promoted to the visible body.
+    out.state="provider_unavailable";
+    out.text=visible_bubble_text(c,e,out.visible);
+    RECT visible{},pane{};
+    if(!clipped_history_scope(c,e,tree,raw,out.role,boundary,visible,pane) ||
+       !EqualRect(&visible,&out.visible) || !EqualRect(&pane,&out.pane)) {
+        out.text.reset();out.state="scope_changed";return out;
+    }
+    if(out.text && SysStringLen(out.text.get())) out.state="visible_text_range";
+    else out.text.reset();
+    return out;
+}
 struct RoomProviderDiagnostics {
     LONG boundary=0;
     std::vector<ProviderRead> items;
@@ -3176,6 +3272,7 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
     RoomProviderDiagnostics providers;
     // Structural exclusions only: never read a Name/Value from a skipped element.
     std::vector<std::pair<int,const char *>> omitted_room_rows;
+    std::vector<ClippedHistoryRead> clipped_history_rows;
     if(main_diag) { providers.main=true; providers.boundary=c.bounds.bottom; }
     if(include_bubbles) bubbles.boundary=providers.boundary=room_bubble_boundary(c,controls.get());
     std::vector<std::array<int,4>> room_edit_meta;
@@ -3221,7 +3318,11 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
         LONG x=r.left-c.bounds.left,y=r.top-c.bounds.top,w=r.right-r.left,h=r.bottom-r.top;
         if(w<=0||h<=0) { omitted("empty_bounds"); continue; }
         if(x<0||y<0||x+w>width||y+h>height) {
-            omitted(x+w<=0||y+h<=0||x>=width||y>=height?"outside_window":"clipped_window");
+            const bool outside=x+w<=0||y+h<=0||x>=width||y>=height;
+            omitted(outside?"outside_window":"clipped_window");
+            if(provider_diag && !outside && clipped_history_rows.size()<8 &&
+               x>=-8192 && y>=-8192 && w<=8192 && h<=8192)
+                clipped_history_rows.push_back(clipped_history_read(c,i+1,e.get(),controls.get(),r,providers.boundary));
             continue;
         }
         CONTROLTYPEID type=0;
@@ -3707,6 +3808,23 @@ static int inspect(const Client &c,const wchar_t *self_name=nullptr,bool room=fa
             std::printf(",\"room_omitted_rows\":[");
             for(size_t i=0;i<omitted_room_rows.size();++i)
                 std::printf("%s[%d,\"%s\"]",i?",":"",omitted_room_rows[i].first,omitted_room_rows[i].second);
+            std::putchar(']');
+            std::printf(",\"room_clipped_history\":[");
+            for(size_t i=0;i<clipped_history_rows.size();++i) {
+                const auto &r=clipped_history_rows[i];
+                std::printf("%s{\"id\":%d,\"role\":%d,\"state\":\"%s\",\"raw\":[%ld,%ld,%ld,%ld],\"visible\":",
+                    i?",":"",r.id,int(r.role),r.state,
+                    r.raw.left-c.bounds.left,r.raw.top-c.bounds.top,r.raw.right-r.raw.left,r.raw.bottom-r.raw.top);
+                const auto rect=[&](const RECT &box) {
+                    if(IsRectEmpty(&box)) std::printf("null");
+                    else std::printf("[%ld,%ld,%ld,%ld]",box.left-c.bounds.left,box.top-c.bounds.top,
+                        box.right-box.left,box.bottom-box.top);
+                };
+                const bool proven=!std::strcmp(r.state,"provider_unavailable") || !std::strcmp(r.state,"visible_text_range");
+                if(proven) rect(r.visible); else std::printf("null");
+                std::printf(",\"pane\":"); if(proven) rect(r.pane); else std::printf("null");
+                std::printf(",\"text\":");write_bubble_string(r.text);std::putchar('}');
+            }
             std::putchar(']');
         }
         std::printf(",\"room_native_edit_probe\":\"%s\",\"room_edit_meta\":[",native_probe);
