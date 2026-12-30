@@ -54,6 +54,7 @@ _KIND_RECEIPTS = {
     b"one_to_one uia_type": ("one_to_one","uia_type"),
     b"group uia_type": ("group","uia_type"),
     b"group uia_member_count": ("group","uia_member_count"),
+    b"group msaa_member_count": ("group","msaa_member_count"),
     b"self uia_type": ("self","uia_type"),
     b"one_to_one msaa_type": ("one_to_one","msaa_type"),
     b"group msaa_type": ("group","msaa_type"),
@@ -134,7 +135,7 @@ class CurrentChat:
         """Private receipt of the exact separate room opened by this service."""
         return self._last_verified_open_focus
 
-    def _finish_open(self, focus, authorize):
+    def _finish_open(self, focus, authorize, *, allow_native_display=False):
         self.hybrid._guard_room(focus, authorize)
         # The exact title/unique foreground was proved by the existing Open
         # workflow before any redraw. UIA room Name alone cannot prove a
@@ -143,8 +144,22 @@ class CurrentChat:
         self._last_open_kind=None
         redraw=visible_bubbles.redraw_after_open(self.hybrid,focus,authorize)
         if redraw["reason"]!="detected_shapes" or redraw.get("count",0)<=0:
-            return {"state":"opened_render_unconfirmed","reason":redraw["reason"],
+            result={"state":"opened_render_unconfirmed","reason":redraw["reason"],
                     "room_kind":"unknown","redraw":redraw}
+            if allow_native_display and redraw["reason"]!="render_window_changed":
+                # An exact pinned/verified read-only consumer can distinguish
+                # unavailable pixels from actual native history evidence.
+                # Keep the ordinary opened/write gate strictly unchanged.
+                witness=visible_bubbles.native_display_evidence(self.hybrid,focus,authorize)
+                self.hybrid._guard_room(focus,authorize)
+                kind,source=_read_room_kind(focus)
+                self.hybrid._guard_room(focus,authorize)
+                result.update(room_kind=kind)
+                if source:
+                    result["room_kind_source"]=source
+                if witness in {"readable_native_item","repeated_scoped_parent"}:
+                    result["native_display_verified"]=True
+            return result
         authorize()
         kind,source=_read_room_kind(focus)
         # If focus changed during this optional read, keep the verified open

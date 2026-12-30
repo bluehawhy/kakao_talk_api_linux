@@ -52,7 +52,7 @@ class FavoriteAutoWriteTests(TestCase):
         data=frame()
         snap=("main","native","geometry",project(data))
         self.service._snapshot=Mock(return_value=(data,snap))
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
         self.dispatched=0
         def select(shell,data,row,name,*,authorize,selection_guard):
             selection_guard()
@@ -193,6 +193,60 @@ class FavoriteAutoWriteTests(TestCase):
         self.assertEqual(self.dispatched,1)
         self.no_message()
 
+    def test_split_cleanup_revalidates_resized_same_readonly_room_without_composer(self):
+        self.fixture()
+        selected=self.split_open()
+        prior=self.rooms["Alpha"]
+        moved=(prior.rect[0],prior.rect[1],prior.rect[2]+8,prior.rect[3]+34)
+        self.rooms["Alpha"]=replace(prior,rect=moved,native=replace(prior.native,rect=moved))
+        # Missing native editor value should not block leaving this exact
+        # READ-ONLY source; cleanup touches only the original main query.
+        self.service._empty_foreground.side_effect=AssertionError("no composer probe during exact read-only cleanup")
+        result=self.action("Alpha","favorite_cleanup_auto",selected["room_id"])
+        self.assertEqual(result["state"],"favorite_cleaned")
+        self.clear.assert_called_once_with(self.active,self.current.hybrid,self.receipt)
+        self.assertEqual(self.foreground,prior.focus.window)
+        self.assert_readonly(selected)
+        self.assertEqual(self.dispatched,1)
+        self.no_message()
+
+    def test_split_cleanup_vetoes_changed_instance_or_foreground_or_pending_draft(self):
+        for scenario in ("hwnd","pid","foreground","draft"):
+            with self.subTest(scenario=scenario):
+                # Use a fresh instance per scenario: a recent room opening
+                # receipt cannot be replayed after an ambiguous transition.
+                case=type(self)(self._testMethodName)
+                try:
+                    case.setUp()
+                    case.fixture()
+                    selected=case.split_open()
+                    prior=case.rooms["Alpha"]
+                    if scenario=="hwnd":
+                        case.rooms["Alpha"]=replace(prior,native=replace(prior.native,hwnd=555))
+                    elif scenario=="pid":
+                        case.rooms["Alpha"]=replace(prior,native=replace(prior.native,process_start="9999"))
+                    elif scenario=="foreground":
+                        case.foreground=case.rooms["Beta"].focus.window
+                    else:
+                        case.service._session("other").draft_pending=True
+                    with case.assertRaises(NamedChatError):
+                        case.action("Alpha","favorite_cleanup_auto",selected["room_id"])
+                    case.clear.assert_not_called()
+                    case.no_message()
+                finally:
+                    case.doCleanups()
+
+    def test_native_display_evidence_allows_auto_readonly_open_and_cleanup(self):
+        self.fixture()
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened_render_unconfirmed",
+            "native_display_verified":True,"room_kind":"unknown","room_kind_source":"metadata_missing"}
+        selected=self.split_open()
+        self.assertTrue(self.current._finish_open.call_args.kwargs["allow_native_display"])
+        self.assert_readonly(selected)
+        self.assertEqual(self.action("Alpha","favorite_cleanup_auto",selected["room_id"])["state"],"favorite_cleaned")
+        self.clear.assert_called_once()
+        self.no_message()
+
     def test_split_auto_wrong_candidate_mode_and_uncertain_dispatch_no_owned_query(self):
         self.fixture()
         initial=self.action("Alpha","favorite_open")
@@ -277,7 +331,7 @@ class FavoriteAutoWriteTests(TestCase):
         self.action("Alpha","favorite_cleanup_auto",first["room_id"])
         candidate=self.begin_link()
         selected=self.action("Alpha","favorite_select_write",candidate["confirmation_id"])
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
             self.action("Alpha","favorite_cleanup_write",selected["room_id"])
         self.assertFalse(self.session.favorite_windows[self.records["Alpha"]["id"]].search_row)
@@ -299,7 +353,7 @@ class FavoriteAutoWriteTests(TestCase):
 
     def test_complete_auto_open_typed_header_does_not_silently_bind_or_update_unknown(self):
         self.fixture(visibility="complete")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         result=self.auto()
         self.assertEqual((result["state"],result["verification"],result["room_kind"]),("opened","complete","group"))
         self.assertEqual(self.records["Alpha"]["kind"],"unknown")
@@ -313,7 +367,7 @@ class FavoriteAutoWriteTests(TestCase):
 
     def test_auto_for_known_kind_matching_positive_is_still_read_only(self):
         self.fixture(known="group")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         self.assert_readonly(self.auto())
         self.assertEqual(self.records["Alpha"]["kind"],"group")
         self.no_message()
@@ -329,7 +383,7 @@ class FavoriteAutoWriteTests(TestCase):
                     if self.original.focus.window not in self.stack:self.stack.append(self.original.focus.window)
                     self.foreground=100
                 self.fixture(known=known)
-                self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":kind,"room_kind_source":source}
+                self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":kind,"room_kind_source":source}
                 result=self.auto()
                 self.assertEqual((result["state"],result["reason"]),("favorite_partial","app_favorite_rebind_unverified"))
                 self.assertNotIn("room_id",result)
@@ -401,7 +455,7 @@ class FavoriteAutoWriteTests(TestCase):
         self.receipt=replace(self.receipt,shell=shell,identity=(self.main.native.hwnd,self.main.native.pid),
                              native=self.main.native,geometry=self.main.rect)
         self.active.shell=shell;self.begin.return_value=self.receipt
-        self.current._finish_open.side_effect=lambda focus,auth:{"state":"opened_render_unconfirmed","room_kind":"unknown"}
+        self.current._finish_open.side_effect=lambda focus,auth,**kw:{"state":"opened_render_unconfirmed","room_kind":"unknown"}
         self.current.verified_open_focus.side_effect=lambda:self.rooms["Alpha"].focus
 
     def test_auto_render_only_failure_retains_query_for_one_explicit_refresh(self):
@@ -437,7 +491,7 @@ class FavoriteAutoWriteTests(TestCase):
                 other=FavoriteAutoWriteTests(methodName="runTest");other.setUp()
                 try:
                     other.render_failure_fixture()
-                    def finish(focus,auth):
+                    def finish(focus,auth,**kw):
                         if case=="main_hwnd":other.main=replace(other.main,native=replace(other.main.native,hwnd=8888))
                         elif case=="main_geometry":other.main=replace(other.main,rect=(441,80,400,640))
                         elif case=="foreign":other.foreground=12
@@ -585,11 +639,11 @@ class FavoriteAutoWriteTests(TestCase):
 
     def test_write_link_newly_observed_type_conflict_vetoes_previous_exact_header(self):
         self.fixture()
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         self.assert_readonly(self.auto())
         self.assertEqual(self.records["Alpha"]["kind"],"unknown")
         candidate=self.begin_link()
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
         result=self.confirm_link(candidate["confirmation_id"])
         self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
         self.assertNotIn("room_id",result)

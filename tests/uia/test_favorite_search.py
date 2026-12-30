@@ -632,7 +632,7 @@ class FavoriteSearchTests(unittest.TestCase):
         # Exact raw row/query and all overlapping controls are checked in
         # the full preflight, but the two presses are one native gesture.
         # A normal search Edit -> row focus change cannot veto the second.
-        self.assertIn('exact_value(query)',opener.split('const auto interclick=[&]()',1)[0])
+        self.assertIn('exact_value(expected_filter)',opener.split('const auto interclick=[&]()',1)[0])
         for witness in ('c.guard()', 'same_host()', 'GetCursorPos(&cursor)',
                         'WindowFromPoint(point)!=target', 'GetGUIThreadInfo(thread,&gui)',
                         'gui.hwndMenuOwner', 'gui.hwndCapture', 'Post::release_pending',

@@ -54,12 +54,14 @@ class SnapshotTests(TestCase):
              patch.object(service,"_native_text",return_value=native or ({},set(),"unavailable")) as run, \
              patch.object(service,"capture_parent_rows",return_value=None), \
              patch.object(service,"_scoped_edit_text",return_value=({},set())), \
-             patch.object(service.window_maximize,"display_mode",return_value={"state":"unavailable"}), \
+             patch.object(service.window_maximize,"display_mode",return_value={"state":"unavailable"}) as mode, \
+             patch.object(service,"_late_render_target",return_value=None), \
              patch.object(service,"_ocr_text",return_value=ocr or ("beta","read",92.0,"bilingual")) as read, \
              patch("sys.stdout",new_callable=StringIO) as log:
             try:
                 result=service.capture(hybrid,room,auth or Mock())
             finally:
+                mode.assert_not_called()
                 self.assertTrue(all(kw=={"expected_window_id":17}
                                     for _,kw in hybrid.desktop.capture_foreground_png.call_args_list))
                 self.assertFalse(any(any(name in str(call) for name in ("scroll","click","activate","press","resize"))
@@ -93,6 +95,25 @@ class SnapshotTests(TestCase):
         result,_,read=self.capture(images=[frame]*3)
         self.assertEqual((result["state"],result["clipped_or_limited"],read.call_count),("partial",True,0))
 
+    def test_large_outgoing_bubble_clipped_at_history_top_is_unresolved_not_empty(self):
+        w,h=877,702
+        pic=Image.new("RGB",(w+20,h+30),"black")
+        d=ImageDraw.Draw(pic)
+        d.rectangle((10,20,w+9,596),fill="#b4c8d8")
+        d.rectangle((10,597,w+9,h+19),fill="white")
+        # Reproduce the observed geometry only, with synthetic pixels and no
+        # real messages. The history crop starts at 91px, the bubble at 86.
+        d.rectangle((247,106,864,493),fill="#ffeb37")
+        d.rectangle((634,499,864,581),fill="white")
+        out=BytesIO();pic.save(out,format="PNG")
+        frame=out.getvalue(),(10,20,10+w,20+h),(17,hashlib.sha256((TITLE+"\n").encode()).hexdigest(),10,20,w,h)
+        result,native,ocr=self.capture(w=w,h=h,images=[frame]*3)
+        self.assertEqual((result["state"],result["surface"],result["clipped"]),("partial","clipped_visible_shapes",True))
+        self.assertEqual(len(result["items"]),1)
+        self.assertEqual((result["items"][0]["direction"],result["items"][0]["status"],result["items"][0]["text"]),
+                         ("outgoing","provider_unavailable",None))
+        native.assert_not_called();ocr.assert_not_called()
+
     def test_changed_room_boundary_and_popup_like_frames_fail_closed(self):
         # 서로 다른 방, 렌더되지 않은 화면, 판독 도중 바뀐 픽셀은 본문을 반환하지 않음.
         frame=self.make()
@@ -104,129 +125,73 @@ class SnapshotTests(TestCase):
             with self.subTest(code=code),self.assertRaisesRegex(service.BubbleReadError,code):
                 self.capture(**inputs)
 
-    def test_missing_native_provider_attempts_at_most_three_exact_room_reads(self):
-        hybrid=Mock(); focus=Focus(17,17,TITLE,51,"start"); auth=Mock()
-        partial={"state":"partial","items":[{"status":"provider_unavailable"}]}
-        normal=(10,20,380,640); large=(0,0,1280,800)
-        receipts=[{"state":"observed","mode":"normal","geometry":{"after":[380,640]}},
-                  {"state":"changed","mode":"maximized","geometry":{"before":[380,640],"after":[1280,800]}},
-                  {"state":"observed","mode":"maximized","geometry":{"after":[1280,800]}},
-                  {"state":"changed","mode":"normal","geometry":{"before":[1280,800],"after":[380,640]}}]
+    def test_missing_native_provider_preserves_visible_placeholder_without_any_resize_across_reads(self):
+        hybrid=Mock();focus=Focus(17,17,TITLE,51,"start");auth=Mock()
+        partial={"state":"partial","surface":"detected_shapes","items":[{"status":"provider_unavailable","text":None}]}
+        normal=(10,20,853,600)
         with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
              patch.object(service,"current_focus",return_value=focus), \
              patch.object(service,"_capture_once",return_value=partial) as read, \
-             patch.object(service,"_owned_geometry",side_effect=[(normal,normal),(large,large),(normal,normal)]), \
-             patch.object(service,"_geometry",side_effect=lambda shell:shell), \
-             patch.object(service.window_maximize,"display_mode",side_effect=receipts) as mode, \
-             patch.object(service.time,"sleep"):
-            self.assertEqual(service.capture(hybrid,TITLE,auth),partial)
-        self.assertEqual(read.call_count,3)
-        self.assertEqual([c.kwargs["binding"][1] for c in read.call_args_list],[normal,large,normal])
-        self.assertEqual(mode.call_count,4)
-        self.assertEqual([c.args[1] for c in mode.call_args_list if len(c.args)==2],["maximize","restore"])
-        self.assertTrue(all(c.kwargs["expected"].xid==17 for c in mode.call_args_list))
-        hybrid.desktop.scroll.assert_not_called()
-        hybrid.desktop.press.assert_not_called()
+             patch.object(service,"_owned_geometry",return_value=(normal,normal)), \
+             patch.object(service.window_maximize,"display_mode") as mode, \
+             patch.object(service,"_late_render_target") as measure, \
+             patch.object(service,"_ocr_text") as ocr:
+            for _ in range(4):
+                self.assertEqual(service.capture(hybrid,TITLE,auth),partial)
+        self.assertEqual(read.call_count,4)
+        self.assertEqual([c.kwargs["binding"][1] for c in read.call_args_list],[normal]*4)
+        for operation in (mode,measure,ocr,hybrid.desktop.scroll,hybrid.desktop.press,hybrid.desktop.click):
+            operation.assert_not_called()
 
-    def test_acknowledged_normal_geometry_rebind_reads_only_same_verified_incarnation(self):
-        from app.desktop import window_maximize as wm
+    def test_only_passive_same_incarnation_and_geometry_may_retry_empty_display(self):
         from app.desktop.window_switch import Native,Target
         focus=Focus(17,17,TITLE,51,"start");auth=Mock()
-        before=(10,20,853,600);after=(10,20,861,634)
-        observed=Target("room",focus,Native(1717,208,"123456",after,True),after)
-        witness=wm._RenderResizeWitness(observed,wm.Geometry((0,0,1280,800),
-                    (10,20,871,654),after[2:],after[:2]))
-        initial={"state":"no_detected_text","surface":"flat_blue","items":[]}
-        read={"state":"read","items":[{"text":"verified fixture","status":"read"}]}
-        for variant in ("read","still_blue","partial","wrong_root","wrong_bounds","missing_witness",
-                        "missing_flag","late_identity_change","mode_conflict","same_size","other_reason"):
+        geo=(10,20,853,600);changed=(10,20,861,634)
+        prior=Target("room",focus,Native(1717,208,"123456",geo,True),geo)
+        other=Target("room",focus,Native(1818,208,"123456",geo,True),geo)
+        moved=Target("room",focus,Native(1717,208,"123456",changed,True),changed)
+        initial={"state":"no_detected_text","surface":"no_qualified_shapes","items":[]}
+        positive={"state":"read","surface":"uia_parent_rows","items":[{"text":"verified fixture","status":"read"}]}
+        for variant in ("read","still_empty","partial","no_target","foreign_root","changed_geometry","fresh_geometry_mismatch","late_identity_change"):
             with self.subTest(variant=variant):
                 hybrid=Mock()
-                later=initial if variant=="still_blue" else {"state":"partial","items":[{"status":"provider_unavailable"}]} if variant=="partial" else read
-                proof=witness
-                if variant=="wrong_root":
-                    other=Focus(19,19,TITLE,51,"start")
-                    proof=wm._RenderResizeWitness(Target("room",other,observed.native,after),witness.geometry)
-                if variant=="missing_witness":proof=None
-                size=before[2:] if variant=="same_size" else after[2:]
-                result={"state":"blocked","mode":"partial" if variant=="mode_conflict" else "normal",
-                    "stage":"native_maximize","reason":"window_native_action_unconfirmed" if variant=="other_reason" else "window_maximize_not_applied",
-                    "geometry":{"before":list(before[2:]),"after":list(size)},"render_resize_verified":variant!="missing_flag",
-                    "_render_resize_witness":proof}
-                crop=(10,20,862,634) if variant=="wrong_bounds" else after
+                later=initial if variant=="still_empty" else {"state":"partial","items":[{"status":"provider_unavailable","text":None}]} if variant=="partial" else positive
+                observed=[None] if variant=="no_target" else [prior,other] if variant=="foreign_root" else \
+                         [prior,moved] if variant=="changed_geometry" else [prior,prior,other] if variant=="late_identity_change" else [prior]*3
+                fresh=changed if variant=="fresh_geometry_mismatch" else geo
                 with (patch.object(service,"desktop_transaction",return_value=nullcontext()),
                       patch.object(service,"current_focus",return_value=focus),
                       patch.object(service,"_capture_once",side_effect=[initial,later]) as sample,
-                      patch.object(service,"_owned_geometry",side_effect=[(before,before),(crop,crop)]),
-                      patch.object(service,"_geometry",side_effect=lambda shell:shell),
-                      patch.object(wm,"display_mode",side_effect=[{"state":"observed","mode":"normal","geometry":{"after":list(before[2:])}},result]) as mode,
-                      patch.object(wm,"_render_resize_current",side_effect=[True,True,True,False] if variant=="late_identity_change" else None,return_value=True),
+                      patch.object(service,"_owned_geometry",side_effect=[(geo,geo),(fresh,fresh)]),
+                      patch.object(service,"_late_render_target",side_effect=observed),
+                      patch.object(service.window_maximize,"display_mode") as mode,
                       patch.object(service.time,"sleep"),patch.object(service,"_ocr_text") as ocr):
-                    if variant in {"read","still_blue","partial"}:
-                        self.assertEqual(service.capture(hybrid,TITLE,auth),later)
-                        self.assertEqual(sample.call_count,2)
-                        self.assertEqual(sample.call_args.kwargs["binding"][1],after)
+                    if variant in {"read","still_empty","partial","no_target"}:
+                        self.assertEqual(service.capture(hybrid,TITLE,auth),initial if variant=="no_target" else later)
+                        self.assertEqual(sample.call_count,1 if variant=="no_target" else 2)
                     else:
                         with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
                             service.capture(hybrid,TITLE,auth)
-                    self.assertEqual(mode.call_count,2)
-                    self.assertEqual(mode.call_args.args[1],"maximize")
-                    self.assertTrue(mode.call_args.kwargs["verify_render_resize"])
-                    ocr.assert_not_called()
+                    mode.assert_not_called();ocr.assert_not_called()
                 hybrid.desktop.press.assert_not_called();hybrid.desktop.scroll.assert_not_called();hybrid.desktop.click.assert_not_called()
 
-    def test_own_verified_resize_rebinds_actual_crop_when_provider_omits_values(self):
-        # Same room survives a normal/full/normal transition. Different native
-        # decoration sizes are not reused as X11 client/visible bubble geometry.
-        hybrid=Mock();focus=Focus(17,17,TITLE,51,"start");auth=Mock()
-        normal=(10,20,853,600);large=(10,20,1280,800)
-        active=[normal]
-        hybrid.desktop.window_geometry.side_effect=lambda xid:{"width":active[0][2],"height":active[0][3]}
-        hybrid.desktop.capture_foreground_png.side_effect=lambda **kw:self.make(*active[0][2:])
-        def mode(authorize,action=None,*,expected,verify_render_resize=False):
-            self.assertEqual(expected.xid,focus.window)
-            before=list(active[0][2:])
-            if action is None:
-                return {"state":"observed","mode":"normal" if active[0]==normal else "maximized",
-                        "geometry":{"after":before}}
-            active[0]=large if action=="maximize" else normal
-            return {"state":"changed","mode":"maximized" if action=="maximize" else "normal",
-                    "geometry":{"before":before,"after":list(active[0][2:])}}
-        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
-             patch.object(service,"current_focus",return_value=focus), \
-             patch.object(service,"_geometry",side_effect=lambda shell:active[0]), \
-             patch.object(service,"capture_parent_rows",return_value=None), \
-             patch.object(service,"_scoped_edit_text",return_value=({},set())), \
-             patch.object(service,"_native_text",return_value=({},set(),"no_scoped_text")) as native, \
-             patch.object(service.window_maximize,"display_mode",side_effect=mode), \
-             patch.object(service,"_ocr_text") as ocr,patch.object(service.time,"sleep"):
-            out=service.capture(hybrid,TITLE,auth)
-        self.assertEqual(out["state"],"partial")
-        self.assertEqual(out["surface"],"detected_shapes")
-        self.assertTrue(out["items"])
-        self.assertTrue(all(row["status"]=="provider_unavailable" and row["text"] is None and row["source"] is None
-                            for row in out["items"]))
-        self.assertEqual([call.args[1] for call in native.call_args_list],
-                         [(10,20,863,620),(10,20,1290,820),(10,20,863,620)])
-        self.assertEqual(native.call_count,3)
-        ocr.assert_not_called()
-        self.assertTrue(all(call.kwargs=={"expected_window_id":17}
-                            for call in hybrid.desktop.capture_foreground_png.call_args_list))
-
-    def test_resize_receipt_must_match_fresh_same_room_geometry(self):
-        focus=Focus(17,17,TITLE,51,"start");partial={"state":"partial","items":[{"status":"provider_unavailable"}]}
-        normal=(10,20,853,600);different=(0,0,1200,700)
-        receipts=[{"state":"observed","mode":"normal","geometry":{"after":[853,600]}},
-                  {"state":"changed","mode":"maximized","geometry":{"before":[853,600],"after":[1280,800]}}]
-        with patch.object(service,"desktop_transaction",return_value=nullcontext()), \
-             patch.object(service,"current_focus",return_value=focus), \
-             patch.object(service,"_capture_once",return_value=partial) as read, \
-             patch.object(service,"_owned_geometry",side_effect=[(normal,normal),(different,different)]), \
-             patch.object(service,"_geometry",side_effect=lambda shell:shell), \
-             patch.object(service.window_maximize,"display_mode",side_effect=receipts),patch.object(service.time,"sleep"):
-            with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_window_changed"):
-                service.capture(Mock(),TITLE,Mock())
-        read.assert_called_once()
+    def test_passive_retry_of_transient_boundary_does_not_return_old_content(self):
+        from app.desktop.window_switch import Native,Target
+        focus=Focus(17,17,TITLE,51,"start");auth=Mock()
+        geo=(10,20,853,600)
+        prior=Target("room",focus,Native(1717,208,"123456",geo,True),geo)
+        with (patch.object(service,"desktop_transaction",return_value=nullcontext()),
+              patch.object(service,"current_focus",return_value=focus),
+              patch.object(service,"_capture_once",side_effect=[
+                  service.BubbleReadError("visible_bubbles_boundary_unverified"),
+                  service.BubbleReadError("visible_bubbles_frame_changed")]) as sample,
+              patch.object(service,"_owned_geometry",return_value=(geo,geo)),
+              patch.object(service,"_late_render_target",return_value=prior),
+              patch.object(service.window_maximize,"display_mode") as mode,
+              patch.object(service.time,"sleep")):
+            with self.assertRaisesRegex(service.BubbleReadError,"visible_bubbles_frame_changed"):
+                service.capture(Mock(),TITLE,auth)
+        self.assertEqual(sample.call_count,2);mode.assert_not_called()
 
     def test_read_only_edit_values_can_survive_unrelated_header_repaint(self):
         focus=Focus(17,17,TITLE,51,"start")

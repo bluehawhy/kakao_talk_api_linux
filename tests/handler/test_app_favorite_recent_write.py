@@ -27,7 +27,7 @@ class FavoriteRecentWriteTests(TestCase):
         self.recent_frame=frame(labels)
         self.main_active=Mock(shell="synthetic-shell",identity=(self.main.native.hwnd,self.main.native.pid),
                               geometry=self.main.rect)
-        self.main_active.snapshot_names.side_effect=lambda *a:self.recent_frame
+        self.main_active.snapshot_names.side_effect=lambda *a,**kw:self.recent_frame
         self.main_active.existing_result.side_effect=lambda name,observed,**kw:observed[0].copy()
         def main(auth,*,activate=False):
             if activate:
@@ -42,7 +42,7 @@ class FavoriteRecentWriteTests(TestCase):
             self.stack.remove(self.foreground);self.stack.append(self.foreground)
             return room.focus
         self.current.hybrid.select_open.side_effect=select
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
         rows=self.service.list("owner",self.auth,principal="device")["rooms"]
         return {r["name"]:r["id"] for r in rows}
 
@@ -132,14 +132,14 @@ class FavoriteRecentWriteTests(TestCase):
         self.assertNotIn(self.records["Alpha"]["id"],self.service._shared_favorite_windows)
         tickets=self.recent_fixture()
         self.records["Alpha"]["kind"]="group"
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_member_count"}
         first=self.link(tickets["Alpha"])
         self.assertEqual(first["bound_kind"],"group")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
         reused=self.action("Alpha",owner="other")
         self.assertEqual((reused["state"],reused["room_kind"],reused["bound_kind"]),("favorite_reactivated","unknown","group"))
         self.assertNotIn("room_access",reused)
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"one_to_one","room_kind_source":"uia_type"}
         blocked=self.action("Alpha",owner="third")
         self.assertEqual((blocked["state"],blocked["reason"]),("favorite_blocked","app_favorite_rebind_unverified"))
         self.assertNotIn("room_id",blocked)
@@ -151,7 +151,7 @@ class FavoriteRecentWriteTests(TestCase):
                         {"state":"opened","room_kind":"unknown","room_kind_source":"conflict"}):
             with self.subTest(receipt=receipt):
                 tickets=self.recent_fixture()
-                self.current._finish_open.side_effect=lambda *a:receipt
+                self.current._finish_open.side_effect=lambda *a,**kw:receipt
                 with self.assertRaisesRegex(NamedChatError,"app_favorite_rebind_unverified"):
                     self.link(tickets["Alpha"])
                 self.assertIsNone(self.session.active)
@@ -279,7 +279,7 @@ class FavoriteRecentWriteTests(TestCase):
         self.pin("Beta")
         # B's known type still must match actual header metadata if using
         # legacy (non recent-row) pin; this test focuses on retained recent.
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         before=self.service._main.call_count
         reopened=self.action("Beta")
         self.assertTrue(reopened["recent_revalidate"])
@@ -295,7 +295,7 @@ class FavoriteRecentWriteTests(TestCase):
         # User chooses the old Alpha display row. Other preview and row
         # order changed; selected complete raw Name unchanged.
         self.recent_frame=frame(("Beta, changed preview","Alpha, exact preview, now"))
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
         reply=self.open_recent(tickets["Alpha"])
         self.assertTrue(reply["recent_revalidate"])
         self.assertEqual(reply["write_evidence"],"exact_recent_row")
@@ -312,7 +312,7 @@ class FavoriteRecentWriteTests(TestCase):
             with self.subTest(labels=labels):
                 tickets=self.recent_fixture()
                 self.pin("Beta")
-                self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+                self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
                 self.assertTrue(self.action("Beta")["recent_revalidate"])
                 self.recent_frame=frame(labels)
                 self.current.hybrid.select_open.reset_mock()
@@ -327,7 +327,7 @@ class FavoriteRecentWriteTests(TestCase):
     def test_retained_stale_row_blocks_protected_pending_draft_and_manual_state(self):
         tickets=self.recent_fixture()
         self.pin("Beta")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         self.assertTrue(self.action("Beta")["recent_revalidate"])
         for attr in ("draft_pending","pending_request"):
             with self.subTest(attr=attr):
@@ -345,7 +345,7 @@ class FavoriteRecentWriteTests(TestCase):
     def test_stale_native_main_incarnation_change_never_dispatches(self):
         tickets=self.recent_fixture()
         self.pin("Beta")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         self.assertTrue(self.action("Beta")["recent_revalidate"])
         self.main_active.identity=(8888,self.main.native.pid)
         with self.assertRaisesRegex(NamedChatError,"app_room_list_changed"):

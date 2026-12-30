@@ -4241,9 +4241,20 @@ static unsigned room_member_count(BSTR value) {
     return 0;
 }
 
-static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,bool &supported,bool &visible_title) {
+struct HeaderMetadata {
+    RoomKind kind=RoomKind::unknown;
+    unsigned members=0;
+    bool supported=false,title=false,conflict=false;
+};
+
+// A missing UIA title does not prevent an independent native MSAA point
+// from proving that this exact bounded slot is the visible room header.
+// Never infer room kind from its title or a bare numerical badge.
+static HeaderMetadata msaa_exact_room_header_metadata(const Client &c,const RECT &rect,
+        CONTROLTYPEID uia_role,BSTR uia_name) {
+    HeaderMetadata metadata;
     const POINT point{rect.left+(rect.right-rect.left)/2,rect.top+(rect.bottom-rect.top)/2};
-    if(!c.guard() || !native_owned_point(c,point)) return RoomKind::unknown;
+    if(!c.guard() || !native_owned_point(c,point)) return metadata;
     IAccessible *raw=nullptr;
     VARIANT child,role,state;
     VariantInit(&child); VariantInit(&role); VariantInit(&state);
@@ -4258,21 +4269,34 @@ static RoomKind msaa_exact_room_header_kind(const Client &c,const RECT &rect,boo
        x>=rect.left-3 && y>=rect.top-3 && x+w<=rect.right+3 && y+h<=rect.bottom+3 &&
        x<=point.x && point.x<x+w && y<=point.y && point.y<y+h &&
        SUCCEEDED(accessible->get_accRole(child,&role)) && V_VT(&role)==VT_I4 &&
-       (V_I4(&role)==ROLE_SYSTEM_STATICTEXT || V_I4(&role)==ROLE_SYSTEM_TEXT) &&
        SUCCEEDED(accessible->get_accState(child,&state)) && V_VT(&state)==VT_I4 &&
        !(V_I4(&state)&(STATE_SYSTEM_INVISIBLE|STATE_SYSTEM_OFFSCREEN|
                       STATE_SYSTEM_PROTECTED|STATE_SYSTEM_UNAVAILABLE)) &&
-       SUCCEEDED(accessible->get_accName(child,&name_raw)) && same(name_raw,c.title) &&
+       SUCCEEDED(accessible->get_accName(child,&name_raw)) && name_raw &&
        c.guard() && native_owned_point(c,point)) {
-        visible_title=true;
-        if(SUCCEEDED(accessible->get_accDescription(child,&description_raw)) &&
-           description_raw && SysStringLen(description_raw)>0) supported=true;
+        // Never use contradictory names from the two independent sources.
+        // Missing UIA Name alone is an availability issue.
+        const bool compatible=!uia_name || !SysStringLen(uia_name) || same(uia_name,name_raw);
+        const bool text=V_I4(&role)==ROLE_SYSTEM_STATICTEXT || V_I4(&role)==ROLE_SYSTEM_TEXT;
+        const bool button=V_I4(&role)==ROLE_SYSTEM_PUSHBUTTON && uia_role==UIA_ButtonControlTypeId;
+        metadata.title=compatible && text && uia_role!=UIA_ButtonControlTypeId && same(name_raw,c.title);
+        const unsigned count=compatible && button && !same(name_raw,c.title)?room_member_count(name_raw):0;
+        if(metadata.title || count) {
+            metadata.members=count;
+            if(SUCCEEDED(accessible->get_accDescription(child,&description_raw)) &&
+               description_raw && SysStringLen(description_raw)>0 && !same(description_raw,c.title)) {
+                metadata.supported=true;
+                if(metadata.title) metadata.kind=semantic_room_type(description_raw);
+                const auto described=room_member_count(description_raw);
+                if(described && metadata.members && described!=metadata.members) metadata.conflict=true;
+                if(described) metadata.members=described;
+            }
+        }
     }
     String name(name_raw),description(description_raw);
     VariantClear(&state); VariantClear(&role); VariantClear(&child);
-    if(!supported || same(description.get(),c.title) || !c.guard() || !native_owned_point(c,point))
-        return RoomKind::unknown;
-    return semantic_room_type(description.get());
+    if(!c.guard() || !native_owned_point(c,point)) return {};
+    return metadata;
 }
 
 struct RoomKindEvidence {
@@ -4289,7 +4313,7 @@ static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr)
     if(total<0) { if(evidence) *evidence={}; else puts("unknown"); return 0; }
     const LONG band=height/6<105?height/6:105;
     RoomKind type=RoomKind::unknown;
-    bool conflict=false,has_uia_type=false;
+    bool conflict=false,has_uia_type=false,has_uia_members=false;
     unsigned members=0;
     int header_candidates=0,uia_visible_count=0,uia_visibility_unavailable=0;
     int uia_help_count=0,msaa_attempted=0,msaa_description_count=0,msaa_visible_title=0,hybrid_visible_title=0;
@@ -4299,6 +4323,15 @@ static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr)
         type=candidate;
         if(from_uia) has_uia_type=true;
     };
+    const auto member_evidence=[&](unsigned n,bool from_uia) {
+        if(!n) return;
+        if(members && members!=n) conflict=true;
+        members=n;
+        if(from_uia) has_uia_members=true;
+    };
+    std::vector<RECT> native_titles;
+    std::vector<std::pair<RECT,HeaderMetadata>> native_counts;
+    const auto native_probe_started=GetTickCount64();
     for(int i=0;i<total;i++) {
         auto e=at(controls.get(),i);
         RECT r{};
@@ -4322,11 +4355,26 @@ static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr)
         // When UIA cannot export HelpText, an actual native title control can
         // independently describe its room kind through an explicit MSAA value.
         bool exact_native_header=false;
-        if(title_match && role!=UIA_ButtonControlTypeId && msaa_attempted<3) {
+        // Some Wine trees export no Name and cannot establish UIA
+        // ownership. Allow a bounded independent MSAA point probe of a
+        // non-contradictory public header slot, not only UIA title matches.
+        UIA_HWND candidate_handle=nullptr;
+        const bool concrete_foreign=SUCCEEDED(e->get_CurrentNativeWindowHandle(&candidate_handle)) &&
+            candidate_handle && !room_owns_hwnd(c,reinterpret_cast<HWND>(candidate_handle));
+        const bool semantic_candidate=title_match || !name || !SysStringLen(name.get()) ||
+            (role==UIA_ButtonControlTypeId && room_member_count(name.get())>0);
+        if(semantic_candidate && !concrete_foreign && explicit_bool(e.get(),UIA_IsOffscreenPropertyId)!=1 &&
+           msaa_attempted<8 && GetTickCount64()-native_probe_started<700) {
             ++msaa_attempted;
-            bool supported=false;
-            type_evidence(msaa_exact_room_header_kind(c,r,supported,exact_native_header),false);
-            if(supported) ++msaa_description_count;
+            const auto native=msaa_exact_room_header_metadata(c,r,role,name.get());
+            type_evidence(native.kind,false);
+            if(native.title) {
+                native_titles.push_back(r);
+                member_evidence(native.members,false);
+                if(native.conflict) conflict=true;
+            } else if(native.members) native_counts.push_back({r,native});
+            if(native.supported) ++msaa_description_count;
+            exact_native_header=native.title;
             if(exact_native_header) ++msaa_visible_title;
         }
         if(uia_visible) ++uia_visible_count;
@@ -4355,12 +4403,20 @@ static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr)
             type_evidence(semantic_room_type(help.get()),true);
         if(!title_match && (role==UIA_HeaderControlTypeId || role==UIA_HeaderItemControlTypeId))
             type_evidence(semantic_room_type(name.get()),true);
-        const unsigned count_help=room_member_count(help.get());
+        const unsigned count_help=!same(help.get(),c.title)?room_member_count(help.get()):0;
         const unsigned count_name=role==UIA_ButtonControlTypeId && !title_match?room_member_count(name.get()):0;
-        for(unsigned n:{count_help,count_name}) {
-            if(!n) continue;
-            if(members && members!=n) conflict=true;
-            members=n;
+        for(unsigned n:{count_help,count_name}) member_evidence(n,true);
+    }
+    // A participant button is public metadata only on the same header
+    // row as the independently observed exact native title. If no title
+    // or multiple title slots were observed its position is not proven.
+    if(native_titles.size()==1) {
+        const auto &title=native_titles.front();
+        for(const auto &candidate:native_counts) {
+            const auto &r=candidate.first;
+            if(r.top>=title.bottom || r.bottom<=title.top) continue;
+            member_evidence(candidate.second.members,false);
+            if(candidate.second.conflict) conflict=true;
         }
     }
     if(!c.guard()) return 32;
@@ -4376,7 +4432,7 @@ static int inspect_room_kind(const Client &c,RoomKindEvidence *evidence=nullptr)
     else if(type==RoomKind::direct) puts(has_uia_type?"one_to_one uia_type":"one_to_one msaa_type");
     else if(type==RoomKind::self) puts(has_uia_type?"self uia_type":"self msaa_type");
     else if(type==RoomKind::group) puts(has_uia_type?"group uia_type":"group msaa_type");
-    else if(members>=3) puts("group uia_member_count");
+    else if(members>=3) puts(has_uia_members?"group uia_member_count":"group msaa_member_count");
     else if(header_candidates>0) puts("unknown metadata_missing");
     else puts("unknown");  // Two participants or no badge is not proof of 1:1.
     // Only the completed header inspection with missing evidence (not a
@@ -8521,7 +8577,8 @@ static bool favorite_search_mode(const wchar_t *mode) {
            !wcscmp(mode,L"favorite_search_complete") || !wcscmp(mode,L"favorite_search_read") ||
            !wcscmp(mode,L"favorite_search_empty") || !wcscmp(mode,L"favorite_search_relocated_read") ||
            !wcscmp(mode,L"favorite_search_relocated_clear") ||
-           !wcscmp(mode,L"favorite_search_visible") || !wcscmp(mode,L"favorite_search_open");
+           !wcscmp(mode,L"favorite_search_visible") || !wcscmp(mode,L"favorite_search_open") ||
+           !wcscmp(mode,L"recent_row_open");
 }
 // Native physical single click for the specifically proved stale-caret
 // recovery. Existing focus and the destination are independently proved by
@@ -8594,7 +8651,13 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     DWORD departed_pid=0;
     bool departed_receipt=false;
     LONG selected_role=0;
-    const bool opening=!wcscmp(mode,L"favorite_search_open");
+    const bool recent_open=!wcscmp(mode,L"recent_row_open");
+    const bool opening=recent_open || !wcscmp(mode,L"favorite_search_open");
+    // Recent rows are never search results. The fixed public argument is
+    // just an operation marker; an independently exact EMPTY Value in
+    // the bound compact/ordinary Chats Edit is mandatory throughout.
+    const wchar_t *expected_filter=recent_open?L"":query;
+    const size_t row_limit=recent_open?16:12;
     const bool complete=!wcscmp(mode,L"favorite_search_complete");
     const bool visible=opening || !wcscmp(mode,L"favorite_search_visible");
     const bool result_mode=complete || visible;
@@ -8605,7 +8668,8 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             return (ch>=L'0'&&ch<=L'9')||(ch>=L'a'&&ch<=L'f');
         });
     };
-    if(!c.expected_xid || !c.guard() || !valid_search_query(query) || !encoded)
+    if(!c.expected_xid || !c.guard() || !valid_search_query(query) || !encoded ||
+       (recent_open && wcscmp(query,L"채팅")))
         return blocked("favorite_search_window_unverified");
     if(opening) {
         // Existing complete/single-row confirmations carry the exact
@@ -8618,6 +8682,10 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         const size_t first=spec.find(L';');
         const size_t second=first==std::wstring::npos?first:spec.find(L';',first+1);
         const size_t third=second==std::wstring::npos?second:spec.find(L';',second+1);
+        // Every recent visible row has a positive server witness, even a
+        // one-row panel; no title-only/selected-digest-only recent action.
+        if(recent_open && third==std::wstring::npos)
+            return blocked("favorite_search_open_visible_rows_changed");
         const auto selected_spec=spec.substr(0,third);
         if(selected_spec.size()>180 || swscanf(selected_spec.c_str(),L"%ld,%ld,%ld,%ld;%ld,%ld,%ld,%ld,%ld;%64ls%lc",
             &rect.left,&rect.top,&rect.right,&rect.bottom,
@@ -8632,7 +8700,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 const auto field=spec.substr(at,end==std::wstring::npos?end:end-at);
                 VisibleWitness witness;
                 wchar_t checksum[65]{},trailing=0;
-                if(field.empty() || field.size()>128 || visible_witnesses.size()>=12 ||
+                if(field.empty() || field.size()>128 || visible_witnesses.size()>=row_limit ||
                    swscanf(field.c_str(),L"%ld,%ld,%ld,%ld,%ld,%64ls%lc",
                        &witness.rect.left,&witness.rect.top,&witness.rect.right,&witness.rect.bottom,
                        &witness.role,checksum,&trailing)!=6 ||
@@ -8651,7 +8719,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 if(end==std::wstring::npos) break;
                 at=end+1;
             }
-            if(visible_witnesses.size()<2 || selected_matches!=1)
+            if(visible_witnesses.size()<(recent_open?1u:2u) || selected_matches!=1)
                 return blocked("favorite_search_open_visible_rows_changed");
         }
     } else if(!wcscmp(mode,L"favorite_search_write") && wcschr(encoded,L';')) {
@@ -9549,7 +9617,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             "favorite_search_write_postvalue_conflict":"favorite_search_write_postvalue_unverified");
     }
     if(!pane) return blocked("favorite_search_complete_pane_unverified");
-    if(!exact_value(query)) return blocked("favorite_search_query_unverified");
+    if(!exact_value(expected_filter)) return blocked("favorite_search_query_unverified");
     auto scroll=pattern<IUIAutomationScrollPattern>(pane.get(),UIA_ScrollPatternId,IID_IUIAutomationScrollPattern);
     auto explicit_double=[](IUIAutomationElement *element,PROPERTYID id,double expected) {
         VARIANT v; VariantInit(&v);
@@ -9615,6 +9683,11 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         return false;
     };
     std::vector<std::pair<RECT,CONTROLTYPEID>> rows;
+    bool tail_seen=false;
+    LONG tail_top=0;
+    auto recent_tail=[&](const RECT &r) {
+        return recent_open && favorite_recent_tail_sliver(r,pane_rect);
+    };
     for(int i=0;i<count(tree.get());++i) {
         auto e=at(tree.get(),i); CONTROLTYPEID role=0; RECT r{};
         if(!e || e->get_CurrentControlType(&role)!=S_OK) return blocked("favorite_search_complete_rows_unverified");
@@ -9623,20 +9696,32 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         // deliberately distinct; the caller must explicitly warn that
         // unseen duplicate rows cannot be ruled out.
         if(visible && explicit_bool(e.get(),UIA_IsOffscreenPropertyId)==1) continue;
-        if(e->get_CurrentBoundingRectangle(&r)!=S_OK || IsRectEmpty(&r) ||
-           (complete && (!ancestor_of(pane.get(),e.get()) || explicit_bool(e.get(),UIA_IsOffscreenPropertyId)!=0)) ||
+        if(e->get_CurrentBoundingRectangle(&r)!=S_OK || IsRectEmpty(&r))
+            return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
+        // Match the registered recent projection: at most one <half
+        // clipped bottom sliver, never read or select that row. A full,
+        // half-or-more visible, or overlapping row cannot be skipped.
+        if(recent_tail(r)) {
+            if(tail_seen) return blocked("favorite_search_open_visible_rows_changed");
+            tail_seen=true;
+            tail_top=r.top;
+            continue;
+        }
+        if((complete && (!ancestor_of(pane.get(),e.get()) || explicit_bool(e.get(),UIA_IsOffscreenPropertyId)!=0)) ||
            !ordinary_name_member(c,e.get(),r,role,true) ||
            r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom ||
            (visible && !native_owned_point(c,result_title_point(r))) ||
-           rows.size()>=12) return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
+           rows.size()>=row_limit) return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
         for(const auto &old:rows) if(r.top<old.first.bottom && old.first.top<r.bottom)
             return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
         rows.emplace_back(r,role);
     }
+    if(tail_seen && std::any_of(rows.begin(),rows.end(),[&](const auto &item){return item.first.bottom>tail_top;}))
+        return blocked("favorite_search_open_visible_rows_changed");
     if(rows.empty()) return blocked(visible?"favorite_search_visible_unverified":"favorite_search_complete_rows_unverified");
     std::sort(rows.begin(),rows.end(),[](const auto &x,const auto &y){return x.first.top<y.first.top;});
     if(visible) {
-        if(!exact_value(query) || !c.guard()) return blocked("favorite_search_query_unverified");
+        if(!exact_value(expected_filter) || !c.guard()) return blocked("favorite_search_query_unverified");
         if(!opening) {
             // Enumerate ALL whole visible rows, not a total result count.
             // Python requires exactly one exact name and every other
@@ -9765,12 +9850,14 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         };
         auto prove=[&]() {
             reason="favorite_search_open_target_unverified";
-            if(!fresh_unique(false) || !exact_value(query) || !typed_input_idle()) return false;
+            if(!fresh_unique(false) || !exact_value(expected_filter) || !typed_input_idle()) return false;
             auto current=all_controls(c);
             if(count(current.get())<1 || count(current.get())>4096) return false;
             const auto latest=semantic_main_name_scope(c,current.get());
             if(!latest.verified() || latest.kind!=2 || !EqualRect(&scope.header,&latest.header)) return false;
             std::vector<std::pair<RECT,CONTROLTYPEID>> actual;
+            bool actual_tail_seen=false;
+            LONG actual_tail_top=0;
             Ptr<IUIAutomationElement> selected; int panes=0;
             for(int i=0;i<count(current.get());++i) {
                 auto item=at(current.get(),i); CONTROLTYPEID role=0; RECT r{};
@@ -9790,9 +9877,16 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 }
                 if(role!=UIA_ListItemControlTypeId && role!=UIA_DataItemControlTypeId) continue;
                 if(explicit_bool(item.get(),UIA_IsOffscreenPropertyId)==1) continue;
-                if(item->get_CurrentBoundingRectangle(&r)!=S_OK || !ordinary_name_member(c,item.get(),r,role,true) ||
+                if(item->get_CurrentBoundingRectangle(&r)!=S_OK || IsRectEmpty(&r)) return false;
+                if(recent_tail(r)) {
+                    if(actual_tail_seen) {reason="favorite_search_open_visible_rows_changed";return false;}
+                    actual_tail_seen=true;
+                    actual_tail_top=r.top;
+                    continue;
+                }
+                if(!ordinary_name_member(c,item.get(),r,role,true) ||
                    r.left<pane_rect.left || r.top<pane_rect.top || r.right>pane_rect.right || r.bottom>pane_rect.bottom ||
-                   !native_owned_point(c,result_title_point(r)) || actual.size()>=12) return false;
+                   !native_owned_point(c,result_title_point(r)) || actual.size()>=row_limit) return false;
                 actual.emplace_back(r,role);
                 if(!visible_witnesses.empty()) {
                     const auto witness=std::find_if(visible_witnesses.begin(),visible_witnesses.end(),
@@ -9814,6 +9908,9 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
                 }
             }
             std::sort(actual.begin(),actual.end(),[](const auto &x,const auto &y){return x.first.top<y.first.top;});
+            if(actual_tail_seen && std::any_of(actual.begin(),actual.end(),[&](const auto &item){return item.first.bottom>actual_tail_top;})) {
+                reason="favorite_search_open_visible_rows_changed";return false;
+            }
             if(panes!=1 || !selected || actual.size()!=rows.size()) return false;
             for(size_t i=0;i<rows.size();++i)
                 if(actual[i].second!=rows[i].second || !EqualRect(&actual[i].first,&rows[i].first)) return false;
@@ -9888,7 +9985,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             }
             hit_host=host;client_point=local;
             reason="favorite_search_open_target_unverified";
-            return exact_value(query) && c.guard() && WindowFromPoint(point)==host && typed_input_idle();
+            return exact_value(expected_filter) && c.guard() && WindowFromPoint(point)==host && typed_input_idle();
         };
         if(!prove()) return blocked(reason);
         typed_control_reply("ready");
@@ -10092,7 +10189,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
     if(!count_proved || (standard_count>=0 && standard_list_count()!=standard_count))
         return blocked("favorite_search_complete_count_unverified");
     if(!fully_visible()) return blocked("favorite_search_complete_scroll_unverified");
-    if(!exact_value(query) || !c.guard()) return blocked("favorite_search_query_unverified");
+    if(!exact_value(expected_filter) || !c.guard()) return blocked("favorite_search_query_unverified");
     std::sort(rows.begin(),rows.end(),[](const auto &a,const auto &b){return a.first.top<b.first.top;});
     puts("favorite_search_complete_verified");
     for(const auto &item:rows) { const auto &r=item.first; std::printf("%ld,%ld,%ld,%ld,%d\n",r.left,r.top,r.right-r.left,r.bottom-r.top,int(item.second)); }

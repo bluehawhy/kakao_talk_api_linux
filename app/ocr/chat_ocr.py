@@ -83,6 +83,7 @@ def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False, 
             x1, y1, x2, y2, area = min(a, x1), min(b, y1), max(c, x2), max(d, y2), count + area
         components[label] = (x1, y1, x2, y2, area, color)
     result, incomplete, excluded = [], False, 0
+    clipped_top_outgoing=[]
     for left, top, right, bottom, area, color in components.values():
         w, h = right - left, bottom - top
         if history:
@@ -124,10 +125,17 @@ def _bubble_boxes(image, *, scrolling=False, history=False, visible_only=False, 
             result.append(Bubble("left" if color == 1 else "right", (left, top, right, bottom)))
         elif visible_only:
             incomplete = True  # Explicitly report any clipped candidate in a viewport read.
+            # A long, anchored outgoing yellow bubble can begin above the
+            # conservative history crop even though much of it is visible.
+            # Expose only its shape as a diagnostic placeholder. Do not add
+            # it to boxes: no OCR/native body extraction or send evidence.
+            if history and color==2 and w>=width*.30 and h>=60:
+                clipped_top_outgoing.append((left,top,right,bottom))
     result.sort(key=lambda bubble: (bubble.rect[1], bubble.rect[0]))
     limit=32 if history else MAX_BUBBLES
     if details is not None:
-        details.update(found=len(result),clipped=incomplete,unanchored=excluded)
+        details.update(found=len(result),clipped=incomplete,unanchored=excluded,
+                       clipped_top_outgoing=tuple(sorted(clipped_top_outgoing)))
     return result[-limit:], incomplete or len(result) > limit
 
 

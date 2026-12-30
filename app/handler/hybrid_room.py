@@ -1994,9 +1994,13 @@ class HybridRoom:
         from app.uia.automatic_navigation import FilteredListProof
         proof=data.get("_query_list_proof")
         favorite=isinstance(proof,FilteredListProof) and proof.favorite_filtered
+        recent=isinstance(proof,FilteredListProof) and proof.recent_panel
         if (("_favorite_search_edit" in data and not favorite) or
-                (favorite and (direct_only or not callable(selection_guard)))):
+                (favorite and recent) or
+                ((favorite or recent) and (proof.name!=name or direct_only or not callable(selection_guard))) or
+                (recent and (not proof.existing or proof.unread_candidates))):
             _reject("hybrid_result_unverified")
+        native_tag="KAKAO_APP_FAVORITE_NATIVE" if favorite else "KAKAO_APP_RECENT_NATIVE"
         with phase(Phase.SELECT_ROOM):
             if row not in result_rows(data):
                 _reject("hybrid_result_unverified")
@@ -2008,14 +2012,17 @@ class HybridRoom:
             except RoomTargetError as exc:
                 if exc.code!="room_not_found":
                     raise
-            if favorite:
-                from app.uia.favorite_search import dispatch_open
+            if favorite or recent:
+                from app.uia.favorite_search import dispatch_open, dispatch_recent_open
                 def exact_guard():
                     authorize()
                     self._guard_shell(shell,data)
                     selection_guard()
                     self._guard_shell(shell,data)
-                dispatch_open(shell,data,row,exact_guard)
+                if recent:
+                    dispatch_recent_open(shell,data,row,exact_guard)
+                else:
+                    dispatch_open(shell,data,row,exact_guard)
             elif direct_only:
                 self._invoke_reviewed_result(shell,data,row,authorize)
             else:
@@ -2034,12 +2041,12 @@ class HybridRoom:
                     if prior is not None and prior!=focus:
                         _reject("hybrid_window_unverified")
                     self._guard_room(focus,authorize)
-                    if favorite:
-                        print("KAKAO_APP_FAVORITE_NATIVE row_open_room_foreground_verified",flush=True)
+                    if favorite or recent:
+                        print(native_tag,"row_open_room_foreground_verified",flush=True)
                     return focus
                 time.sleep(.15)
-            if favorite:
-                print("KAKAO_APP_FAVORITE_NATIVE row_open_room_foreground_unverified",flush=True)
+            if favorite or recent:
+                print(native_tag,"row_open_room_foreground_unverified",flush=True)
             _reject("direct_uia_open_unconfirmed" if direct_only else "hybrid_window_unverified")
 
     def _invoke_reviewed_result(self,shell,data,row,authorize):

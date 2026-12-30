@@ -24,7 +24,7 @@ RECENT_VISIBLE_LIMIT=5
 # No stored display title is a durable native room ID.
 _VERIFIED_KINDS=frozenset({
     ("one_to_one","uia_type"),("one_to_one","msaa_type"),
-    ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),
+    ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),("group","msaa_member_count"),
     ("self","uia_type"),("self","msaa_type")
 })
 
@@ -1382,8 +1382,18 @@ class AppRooms:
                     print("KAKAO_APP_FAVORITE existing_window_structure",evidence,flush=True)
             # Positive previous pin or independently verified chat structure,
             # then the usual painted-bubble/room-kind verification.
-            result=self.current._finish_open(target.focus,permitted)
-            if result.get("state")!="opened":
+            result=self.current._finish_open(target.focus,permitted,**({"allow_native_display":True} if pin is not None else {}))
+            # Only a prior positive exact native pin may survive a current
+            # rendering failure. A fresh unlinked same-title window still
+            # requires the original positive structure/render evidence.
+            # A fallback is strictly read-only, independent of old write
+            # association. No bubble body or kind is synthesized.
+            partial=(pin is not None and result.get("state")=="opened_render_unconfirmed" and
+                     result.get("reason")!="render_window_changed" and
+                     (result.get("native_display_verified") is True or
+                      result.get("room_kind_source")=="metadata_missing" or
+                      (result.get("room_kind"),result.get("room_kind_source")) in _VERIFIED_KINDS))
+            if result.get("state")!="opened" and not partial:
                 reject("app_favorite_open_unconfirmed")
             kind,kind_source=result.get("room_kind"),result.get("room_kind_source")
             verified=kind if (kind,kind_source) in _VERIFIED_KINDS else "unknown"
@@ -1407,8 +1417,8 @@ class AppRooms:
             # sessions. A display-only search/visible/existing association
             # never upgrades merely because another header read succeeds.
             evidence=self._favorite_write_evidence(pin)
-            strong=bool(evidence and (record["kind"]=="unknown" or pin.kind==record["kind"]))
-            read_only=not strong and (shared or pin is None or pin.read_only or missing or record["kind"]=="unknown")
+            strong=bool(not partial and evidence and (record["kind"]=="unknown" or pin.kind==record["kind"]))
+            read_only=partial or not strong and (shared or pin is None or pin.read_only or missing or record["kind"]=="unknown")
             # Preserve the previous independently observed type witness to
             # veto contradictions; never infer a current kind from title.
             pin_kind=pin.kind if pin is not None and verified=="unknown" else verified
@@ -1590,17 +1600,50 @@ class AppRooms:
                     reject("app_room_ticket_expired")
                 receipt=owned.search
                 target=pair[1]
-                if self.clock()>owned.expiry or _measure("room",target.focus.title,self.current.hybrid.desktop)!=target:
+                started=time.monotonic()
+                def cleanup_stage(stage):
+                    print("KAKAO_APP_FAVORITE_CLEANUP",stage,int((time.monotonic()-started)*1000),flush=True)
+                cleanup_stage("room_receipt")
+                if self.clock()>owned.expiry:
                     reject("app_favorite_room_changed")
-                self._empty_foreground(authorize)
+                # The intervening READ may redraw or resize this room.
+                # Geometry drift alone does not authorize a different
+                # recipient, nor invalidate an otherwise exact native
+                # instance. Pin the CURRENT stable independently checked
+                # geometry, both process starts and both window IDs.
+                desktop=self.current.hybrid.desktop
+                current=_measure("room",target.focus.title,desktop)
+                if (current.identity()!=target.identity() or not current.native.foreground or
+                        _x11_foreground()!=target.focus.window or self.current.focus(authorize)!=target.focus or
+                        not _installed_main_mapping(current) or
+                        _measure("room",target.focus.title,desktop)!=current):
+                    reject("app_favorite_room_changed")
+                self._favorite_topmost(current,current,authorize)
+                self.current.hybrid._guard_room(current.focus,authorize)
+                if current!=target:
+                    cleanup_stage("same_room_geometry_revalidated")
+                target=current
+                # Same exact read-only room, no composer edit/clear/close.
+                # The multi-viewer pending-send/draft/manual guards still
+                # protect shared operations. Do not probe the unavailable
+                # composer merely to leave this exact source.
+                self._favorite_guard(session,authorize,refresh_guard)
+                cleanup_stage("main_activation")
                 main=self._refresh_main(authorize)
                 source=self._favorite_main_source(main,authorize)
-                session.owned_query=None
-                clear_search(main,self.current.hybrid,receipt)
+                session.owned_query=None # consume before possible mutation
+                cleanup_stage("owned_search_clear")
+                try:
+                    clear_search(main,self.current.hybrid,receipt)
+                except SearchBlocked as exc:
+                    _favorite_native_cause("cleanup",exc)
+                    raise
                 self._favorite_guard(session,authorize,refresh_guard)
+                cleanup_stage("room_return")
                 self._favorite_reactivate(target,authorize,source_target=source)
                 self._favorite_topmost(target,source,authorize)
                 if not write_cleanup:
+                    cleanup_stage("completed")
                     return {"state":"favorite_cleaned","favorite_id":favorite_id}
                 # Cleanup is a single-use continuation, not a new search,
                 # open or implicit write. Before granting a fresh token,
@@ -1917,9 +1960,14 @@ class AppRooms:
                     authorize=authorize,selection_guard=check)
                 opened=True
                 timing("native_select")
-                result=self.current._finish_open(focus,authorize)
+                result=self.current._finish_open(focus,authorize,**({"allow_native_display":True} if automatic else {}))
                 timing("render_kind")
-                if result.get("state")!="opened":
+                # Positive scoped native display proof may show a selected
+                # room read-only even if painted-shape detection fails.
+                # Explicit write-bind still requires normal render proof.
+                partial=(automatic and result.get("state")=="opened_render_unconfirmed" and
+                         result.get("native_display_verified") is True)
+                if result.get("state")!="opened" and not partial:
                     if action=="favorite_select_auto" and result.get("state")=="opened_render_unconfirmed":
                         cleanup_preserved=self._retain_failed_render_query(session,record,fid,receipt,focus,
                             authorize,refresh_guard,principal)
@@ -1927,7 +1975,7 @@ class AppRooms:
                 kind,source=result.get("room_kind"),result.get("room_kind_source")
                 verified_kind=kind if (kind,source) in {
                     ("one_to_one","uia_type"),("one_to_one","msaa_type"),
-                    ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),
+                    ("group","uia_type"),("group","uia_member_count"),("group","msaa_type"),("group","msaa_member_count"),
                     ("self","uia_type"),("self","msaa_type")} else "unknown"
                 # A completed native header inspection can report that
                 # type metadata is missing (not contradictory). The user

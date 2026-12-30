@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from io import BytesIO
 import json
@@ -303,8 +303,15 @@ def _render_surface(frame):
         state=room_surface_state(frame)
         return ("white_blank" if state=="white_blank" else "boundary_unverified"),0,None
     page=frame.crop(rect)
-    boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True)
-    return ("detected_shapes" if boxes else _surface_without_boxes(page)),len(boxes),page
+    details={}
+    boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True,details=details)
+    if boxes:
+        return "detected_shapes",len(boxes),page
+    # Positive clipped geometry is not absent paint, but it supplies no
+    # parsed content or complete open/dispatch proof either.
+    if details["clipped_top_outgoing"]:
+        return "clipped_visible_shapes",len(details["clipped_top_outgoing"]),page
+    return _surface_without_boxes(page),0,page
 
 
 def _late_render_target(hybrid,focus,authorize):
@@ -365,6 +372,32 @@ def _late_paint_after_unconfirmed_resize(hybrid,focus,authorize,prior,measured,r
     return False
 
 
+# A mode request acknowledged by Wine can still return to a *different
+# normal* client. Repeating it on subsequent reads would grow the client
+# by its frame extents every time. This bounded in-memory fence remembers
+# only a failed/unconfirmed automatic mode operation, never chat contents.
+# The desktop transaction serializes access. An exact replacement native
+# HWND incarnation can try afresh; unknown identity cannot clear the fence.
+_RENDER_MODE_FENCE=OrderedDict()
+
+
+def _reserve_render_mode(expected,action,prior):
+    key=(expected,action)
+    identity=prior.identity() if prior is not None else None
+    if key in _RENDER_MODE_FENCE:
+        previous=_RENDER_MODE_FENCE[key]
+        if previous is None or identity is None or identity==previous:
+            _RENDER_MODE_FENCE.move_to_end(key)
+            return False
+    # Reserve before the command: exceptions after possible dispatch also
+    # leave it fenced. Only a positively confirmed mode clears this entry.
+    _RENDER_MODE_FENCE[key]=identity
+    _RENDER_MODE_FENCE.move_to_end(key)
+    while len(_RENDER_MODE_FENCE)>64:
+        _RENDER_MODE_FENCE.popitem(last=False)
+    return True
+
+
 def redraw_after_open(hybrid,focus,authorize):
     """After an explicit verified Open, resize only if paint is unverified.
 
@@ -393,8 +426,9 @@ def redraw_after_open(hybrid,focus,authorize):
             receipt["before"]=list(geo[2:])
             state,count,_=_render_surface(before)
             receipt.update(before_surface=state,surface=state,count=count)
-            if state=="detected_shapes":
+            if state in {"detected_shapes","clipped_visible_shapes"}:
                 # The already visible conversation needs no cosmetic action.
+                # A clipped shape does not upgrade the strict Open gate.
                 # Readability is verified separately by the native reader.
                 hybrid._guard_room(focus,authorize)
                 receipt["after"]=receipt["before"]
@@ -410,14 +444,23 @@ def redraw_after_open(hybrid,focus,authorize):
             # cross-namespace target witness before the native resize.
             # It can authorize a later *read only* if the command is
             # unconfirmed but the exact same room paints asynchronously.
-            prior=_late_render_target(hybrid,focus,authorize) if state=="flat_blue" or action=="restore" else None
+            prior=_late_render_target(hybrid,focus,authorize)
             if prior is not None and prior.rect!=geo:
                 return finish("render_window_changed")
-            # No later retry if the action or its effect is uncertain.
+            if not _reserve_render_mode(expected,action,prior):
+                receipt.update(after=receipt["before"],requested_mode_confirmed=False,
+                               resize_suppressed=True)
+                return finish("render_resize_unconfirmed")
+            # No later retry if the action or its effect is uncertain,
+            # including on another HTTP request for this same exact window.
             result=window_maximize.display_mode(authorize,action,expected=expected,
                 **({"verify_render_resize":True} if action=="maximize" else {}))
             measured=result.get("geometry",{})
-            confirmed_mode=(result["state"]=="changed" and result["mode"]==wanted)
+            confirmed_mode=(result["state"]=="changed" and result["mode"]==wanted and
+                            measured.get("before")==receipt["before"] and
+                            measured.get("after") is not None and measured.get("after")!=receipt["before"])
+            if confirmed_mode:
+                _RENDER_MODE_FENCE.pop((expected,action),None)
             witness=result.get("_render_resize_witness")
             verified_normal=(action=="maximize" and result["state"]=="blocked" and result["mode"]=="normal" and
                 result.get("reason")=="window_maximize_not_applied" and result.get("stage")=="native_maximize" and
@@ -479,7 +522,7 @@ def redraw_after_open(hybrid,focus,authorize):
                         page is not None and previous[2] is not None and _same(previous[2],page))
                 if stable and count>0:
                     hybrid._guard_room(focus,authorize)
-                    return finish("detected_shapes")
+                    return finish(state)
                 previous=(state,count,page)
             hybrid._guard_room(focus,authorize)
             if state in {"white_blank","boundary_unverified"} or stable:
@@ -1427,6 +1470,72 @@ def existing_room_structure_evidence(result,expected_room):
     return None
 
 
+def native_display_evidence(hybrid,focus,authorize):
+    """Repeat exact native history evidence without changing or painting the room.
+
+    This is a private positive display-only witness, not an opened/painted
+    or writable-room receipt. Both snapshots must refer to the same active
+    X11/HWND/process and geometry; one literally repeated, independently
+    scoped native message region is sufficient. No pixel text recognition,
+    resize, sender/body guessing, or retention/replay outside this call.
+    """
+    deadline=time.monotonic()+8
+    try:
+        with desktop_transaction(timeout=3):
+            prior=_late_render_target(hybrid,focus,authorize)
+            if prior is None:
+                return None
+            _,geo=_owned_geometry(hybrid,focus,authorize)
+            if prior.rect!=geo:
+                return None
+            expected=(focus.window,prior.native.hwnd,prior.native.pid,prior.native.rect)
+            def observe():
+                if deadline-time.monotonic()<2 or _late_render_target(hybrid,focus,authorize)!=prior:
+                    return None
+                sample=_capture_parent_observation(hybrid,focus,authorize,geo,deadline,
+                                                   read_only_composites=True,include_photos=False)
+                if sample is None or sample.binding!=expected or _late_render_target(hybrid,focus,authorize)!=prior:
+                    return None
+                return sample
+            first=observe()
+            if first is None:
+                return None
+            time.sleep(.15)
+            second=observe()
+            if second is None:
+                return None
+            def evidence(sample):
+                found={}
+                for region,item in zip(sample.regions,sample.result["items"]):
+                    if item.get("direction") not in {"incoming","outgoing"}:
+                        continue
+                    if (item.get("status")=="read" and item.get("source") in {"uia","msaa"}
+                            and _text_valid(item.get("text"))):
+                        key=("readable_native_item",region,item["direction"],item["source"],
+                             item["text"],item.get("timestamp"))
+                    elif (item.get("status")=="provider_conflict" and item.get("text") is None
+                            and item.get("source") is None and region in sample.raw_names):
+                        literal,source=sample.raw_names[region]
+                        stamp=_PARENT_TIME.search(literal) if _text_valid(literal) else None
+                        if stamp is None or not _text_valid(literal[:stamp.start()]):
+                            continue
+                        key=("repeated_scoped_parent",region,item["direction"],source,literal)
+                    else:
+                        continue
+                    found[region]=key
+                return found
+            a,b=evidence(first),evidence(second)
+            for region,key in a.items():
+                if b.get(region)==key:
+                    authorize()
+                    hybrid._guard_room(focus,authorize)
+                    print("KAKAO_ROOM_OPEN native_display_only",key[0],flush=True)
+                    return key[0]
+    except (DesktopError,NamedChatError,OSError,ValueError,TypeError,KeyError):
+        authorize()
+    return None
+
+
 def _scoped_edit_text(hybrid,focus,authorize,geo,origin,boxes,deadline,*,history_only=False,parent_rows=False):
     """Match independently proved visible read-only Edit values to one box.
 
@@ -1547,9 +1656,11 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None,include_photos=
     details={}
     boxes,_=chat_ocr._bubble_boxes(page,history=True,visible_only=True,details=details)
     clipped=details["clipped"]
-    limited=details["found"]>MAX_ROWS
+    fragments=details["clipped_top_outgoing"]
+    limited=details["found"]+len(fragments)>MAX_ROWS
     boxes=boxes[-MAX_ROWS:]
-    surface="detected_shapes" if boxes else _surface_without_boxes(page)
+    surface=("detected_shapes" if boxes else
+             "clipped_visible_shapes" if fragments else _surface_without_boxes(page))
     origin=(x+rect[0],y+rect[1])
     answers,conflicts,provider={},set(),"not_run_no_boxes"
     if boxes:
@@ -1573,6 +1684,15 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None,include_photos=
         counts[source or status]+=1
         items.append({"direction":direction,"source":source,"status":status,"text":body,
                       "ocr_score":None,"ocr_profile":None})
+    # Fragments are always top-clipped; keep a literal unresolved row only
+    # if the same entire current crop is still stable. Never associate the
+    # card's three independent Edit values with its missing yellow body.
+    # Limit the merged visible result without querying any clipped body.
+    if fragments:
+        placeholders=[{"direction":"outgoing","source":None,"status":"provider_unavailable",
+                       "text":None,"ocr_score":None,"ocr_profile":None} for _ in fragments]
+        items=(placeholders+items)[-MAX_ROWS:]
+        counts=Counter(item["source"] or item["status"] for item in items)
     last = frame()
     if _bounds(last) != rect or not _same(last.crop(rect),page):
         raise BubbleReadError("visible_bubbles_frame_changed")
@@ -1589,100 +1709,57 @@ def _capture_once(hybrid,focus,authorize,deadline,*,binding=None,include_photos=
 
 
 def capture(hybrid, expected_room, authorize, *, expected_focus=None,include_photos=False):
-    """Read active native bubbles; at most three captures and two verified resizes."""
+    """A read-only history request must not change the native window size.
+
+    The explicit Open workflow owns its one guarded paint recovery. History
+    GET/diagnostic reads already prefer exact scoped UIA parent text and use
+    stable visible geometry only as a separate native-text fallback. A
+    visible but unreadable box is a legitimate partial result, not authority
+    to maximize a room. At most one passive same-incarnation retry is allowed
+    for an unpainted/changed sample; no old text or geometry is reused.
+    """
     deadline=time.monotonic()+MAX_SECONDS
     with desktop_transaction(timeout=3):
         authorize()
         focus=current_focus()
         if focus.title!=expected_room or (expected_focus is not None and focus!=expected_focus):
             raise BubbleReadError("visible_bubbles_room_changed")
-        expected=window_maximize.Window(focus.window,focus.pid,focus.process_start,focus.title)
         binding=_owned_geometry(hybrid,focus,authorize)
-        unconfirmed_resize=None
-        for attempt in range(3):
-            hybrid._guard_room(focus,authorize)
-            shell,geo=binding
-            if unconfirmed_resize is not None and (time.monotonic()>=deadline-1 or
-                    not window_maximize._render_resize_current(unconfirmed_resize,authorize)):
-                raise BubbleReadError("visible_bubbles_window_changed")
-            try:
-                result=_capture_once(hybrid,focus,authorize,deadline,binding=binding,include_photos=include_photos)
-            except BubbleReadError as exc:
-                if str(exc)!="visible_bubbles_boundary_unverified" or attempt==2:
-                    raise
-                result=None
-            known_media_only=(result is not None and result.get("surface")=="uia_media_rows" and
-                              result.get("media_count",0)>0)
-            unavailable=(result is None or (result["state"]=="no_detected_text" and not known_media_only) or
-                         any(item["status"]=="provider_unavailable" for item in result["items"]))
-            if unconfirmed_resize is not None:
-                # A fresh result may be read from the exact observed normal
-                # geometry, but the requested maximize still did NOT apply.
-                # Never issue another resize after that unconfirmed mode.
-                if not window_maximize._render_resize_current(unconfirmed_resize,authorize):
-                    raise BubbleReadError("visible_bubbles_window_changed")
-                if result is None:
-                    raise BubbleReadError("visible_bubbles_boundary_unverified")
-                print("KAKAO_VISIBLE_BUBBLES normal_resize_read",result.get("state"),
-                      "mode_confirmed",False,flush=True)
-                return result
-            if not unavailable or attempt==2 or deadline-time.monotonic()<4:
-                if result is None:
-                    raise BubbleReadError("visible_bubbles_boundary_unverified")
-                return result
-
-            # Retry only the unavailable read; old boxes/values cannot be
-            # reused after a resize. Before the operation require exactly
-            # the same room and X11 geometry as the preceding capture.
-            hybrid._guard_room(focus,authorize)
-            if _geometry(shell)!=geo:
-                raise BubbleReadError("visible_bubbles_window_changed")
-            observed=window_maximize.display_mode(authorize,expected=expected)
-            action={"normal":"maximize","maximized":"restore"}.get(observed.get("mode"))
-            if _geometry(shell)!=geo:
-                raise BubbleReadError("visible_bubbles_window_changed")
-            if (observed.get("state")!="observed" or action is None or
-                    observed.get("geometry",{}).get("after")!=list(geo[2:])):
-                # No resize requested: this capture's partial/native-only
-                # result remains valid. Never convert missing text to empty.
-                if result is None:
-                    raise BubbleReadError("visible_bubbles_boundary_unverified")
-                return result
-            hybrid._guard_room(focus,authorize)
-            changed=window_maximize.display_mode(authorize,action,expected=expected,
-                **({"verify_render_resize":True} if action=="maximize" else {}))
-            hybrid._guard_room(focus,authorize)
-            receipt=changed.get("geometry",{})
-            measured=receipt.get("after")
-            actual_mode=(changed.get("state")=="changed" and
-                         changed.get("mode")== ("maximized" if action=="maximize" else "normal"))
-            witness=changed.get("_render_resize_witness")
-            observed_normal=(action=="maximize" and changed.get("state")=="blocked" and
-                changed.get("mode")=="normal" and changed.get("stage")=="native_maximize" and
-                changed.get("reason")=="window_maximize_not_applied" and changed.get("render_resize_verified") is True and
-                isinstance(witness,window_maximize._RenderResizeWitness) and
-                window_maximize._render_resize_current(witness,authorize) and witness.target.focus==focus)
-            if ((not actual_mode and not observed_normal) or
-                    receipt.get("before")!=list(geo[2:]) or
-                    type(measured) is not list or len(measured)!=2 or
-                    any(type(v) is not int or v<=0 for v in measured) or measured==list(geo[2:])):
-                raise BubbleReadError("visible_bubbles_window_changed")
-
-            # A real alternate-size receipt proves only the self-initiated
-            # geometry change, not the new frame or bubble content. Sample
-            # the same active room again after settling; require its actual
-            # measured client size to match the receipt. Win32 decorations
-            # need not numerically equal the X11 client rectangle, but all
-            # absolute bubble boxes below are freshly cropped from the latter.
-            time.sleep(.25)
-            binding=_owned_geometry(hybrid,focus,authorize)
-            if (list(binding[1][2:])!=measured or
-                    observed_normal and (binding[1]!=witness.target.rect or
-                        not window_maximize._render_resize_current(witness,authorize))):
-                raise BubbleReadError("visible_bubbles_window_changed")
-            if observed_normal:
-                unconfirmed_resize=witness
-                print("KAKAO_VISIBLE_BUBBLES same_room_changed_normal",list(geo[2:]),measured,
-                      "mode_confirmed",False,flush=True)
-            else:
-                print("KAKAO_VISIBLE_BUBBLES rebound",list(geo[2:]),measured,flush=True)
+        _,geo=binding
+        failure=None
+        try:
+            result=_capture_once(hybrid,focus,authorize,deadline,binding=binding,include_photos=include_photos)
+        except BubbleReadError as exc:
+            if str(exc) not in {"visible_bubbles_boundary_unverified","visible_bubbles_frame_changed"}:
+                raise
+            failure=exc
+            result=None
+        # Do not discard a positively observed unresolved visible bubble or
+        # a known media-only row to chase a better count at a different size.
+        known_media_only=(result is not None and result.get("surface")=="uia_media_rows" and
+                          result.get("media_count",0)>0)
+        if result is not None and (result["state"]!="no_detected_text" or known_media_only):
+            return result
+        prior=_late_render_target(hybrid,focus,authorize) if deadline-time.monotonic()>=4 else None
+        if prior is None:
+            if failure is not None:
+                raise failure
+            return result
+        if prior.rect!=geo:
+            raise BubbleReadError("visible_bubbles_window_changed")
+        time.sleep(.25)
+        if _late_render_target(hybrid,focus,authorize)!=prior:
+            raise BubbleReadError("visible_bubbles_window_changed")
+        if deadline-time.monotonic()<3:
+            if failure is not None:
+                raise failure
+            return result
+        fresh=_owned_geometry(hybrid,focus,authorize)
+        if fresh[1]!=geo:
+            raise BubbleReadError("visible_bubbles_window_changed")
+        result=_capture_once(hybrid,focus,authorize,deadline,binding=fresh,include_photos=include_photos)
+        if _late_render_target(hybrid,focus,authorize)!=prior:
+            raise BubbleReadError("visible_bubbles_window_changed")
+        print("KAKAO_VISIBLE_BUBBLES passive_retry",result.get("state"),result.get("surface"),
+              "count",len(result.get("items",[])),flush=True)
+        return result
