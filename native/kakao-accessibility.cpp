@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #include "favorite-mouse-gesture.inc"
+#include "favorite-search-write.inc"
 
 template<class T> struct Release { void operator()(T *p) const { if(p) p->Release(); } };
 template<class T> using Ptr = std::unique_ptr<T, Release<T>>;
@@ -3067,6 +3068,30 @@ static bool named_panel_search_safe(const Client &c,IUIAutomationElement *e,cons
     return c.guard();
 }
 
+// Read one exact focused search Edit through MSAA only when its ordinary
+// Value/Text providers omit data. The native caret remains independently
+// attached to that bounded slot before and after the read; no root/window
+// wrapper, Name, arbitrary HWND text or input action is used.
+static String named_panel_focused_search_value(const Client &c,IUIAutomationElement *edit,const RECT &rect) {
+    if(!named_panel_search_safe(c,edit,rect) || composer_hit(c,edit,rect)) return {};
+    const HWND focus=composer_gui_focus(c);
+    UIA_HWND handle=nullptr;
+    edit->get_CurrentNativeWindowHandle(&handle);
+    const HWND native=reinterpret_cast<HWND>(handle);
+    if(!win32_owned_search_hit(c,focus,rect) ||
+       (native && native!=focus && !IsChild(native,focus))) return {};
+    BSTR raw=nullptr;
+    focused_by_msaa(c,focus,rect,&raw);
+    if(!win32_owned_search_hit(c,focus,rect) || !named_panel_search_safe(c,edit,rect)) {
+        if(raw) {
+            SecureZeroMemory(raw,SysStringLen(raw)*sizeof(wchar_t));
+            SysFreeString(raw);
+        }
+        return {};
+    }
+    return String(raw);
+}
+
 static NamedPanelSearchState named_panel_search_state(const Client &c,IUIAutomationElementArray *controls,
                                                        const MainNameScope &scope) {
     NamedPanelSearchState result;
@@ -3086,6 +3111,7 @@ static NamedPanelSearchState named_panel_search_state(const Client &c,IUIAutomat
     auto value=accessible_value(chosen.get());
     if(!value) value=msaa_read_at(c,result.rect,false);
     auto document=edit_document(chosen.get());
+    if(!value && !document) value=named_panel_focused_search_value(c,chosen.get(),result.rect);
     // Only an explicit BSTR proves empty/nonempty. A contradictory
     // independent Text provider cannot certify an empty filter.
     if(value && document && ((SysStringLen(value.get())==0)!=(SysStringLen(document.get())==0))) {
@@ -6784,7 +6810,12 @@ static_assert(sizeof(wchar_t)==2 && ARRAYSIZE(L"\U0001FA77")==3 &&
 // Zero means the complete sequence was attempted, not that the UI actually
 // contains the text. 96 means no key was attempted, 97-99 uncertain input.
 template<class Guard>
-static int direct_unicode_keys(const wchar_t *text,bool replace,Guard guard,bool search_line=false) {
+static int direct_unicode_keys(const wchar_t *text,bool replace,Guard guard,bool search_line=false,
+                               size_t *complete_units=nullptr) {
+    // Count only fully accepted down/up pairs (a surrogate pair is atomic).
+    // A caller may read back after a lost FINAL guard, but never after a
+    // partially dispatched unit or by resending the unfinished sequence.
+    if(complete_units) *complete_units=0;
     if(!guard() || !physical_modifiers_idle()) return 96;
     if(replace && search_line) {
         // Ctrl+A is also Kakao's global Add Friend shortcut. Even a
@@ -6843,6 +6874,7 @@ static int direct_unicode_keys(const wchar_t *text,bool replace,Guard guard,bool
             if(sent<events && sent%2) SendInput(1,&press[sent],sizeof(INPUT));
             return 99;
         }
+        if(complete_units) *complete_units=i+1;
         Sleep(pause);
     }
     Sleep(500);
@@ -8735,7 +8767,7 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         return c.guard() && window_process_start(c.pid,now) && now==started &&
                same_slot(edit.get(),rect);
     };
-    auto fresh_unique=[&](bool before_write) {
+    auto fresh_unique=[&](bool before_write,bool same_writer=true) {
         unsigned long long now=0;
         if(!c.guard() || !window_process_start(c.pid,now) || now!=started) return false;
         auto current=all_controls(c);
@@ -8760,16 +8792,24 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
         // value are rechecked after the native ACK on this replacement.
         auto fresh_value=pattern<IUIAutomationValuePattern>(replacement.get(),UIA_ValuePatternId,IID_IUIAutomationValuePattern);
         auto fresh_text=pattern<IUIAutomationTextPattern>(replacement.get(),UIA_TextPatternId,IID_IUIAutomationTextPattern);
-        if(bool(fresh_value)!=bool(value)) return false;
+        if(same_writer && bool(fresh_value)!=bool(value)) return false;
         edit=std::move(replacement);
         value=std::move(fresh_value);
         text=std::move(fresh_text);
         return same_edit();
     };
-    auto exact_value=[&](const wchar_t *expected) {
-        if(!same_edit()) return false;
-        unsigned matched=0,conflict=0;
-        auto witness=[&](BSTR raw) { if(raw) { if(same(raw,expected)) ++matched; else ++conflict; } };
+    auto value_observation=[&](const wchar_t *expected,const wchar_t *transient_prefix) {
+        if(!same_edit()) return FavoriteSearchValueState::pending;
+        unsigned matched=0,pending=0,conflict=0;
+        auto witness=[&](BSTR raw) {
+            if(!raw) return;
+            if(same(raw,expected)) ++matched;
+            // Only the old value or a literal query prefix may be a
+            // delayed provider during the ONE already-dispatched write.
+            // An unrelated nonempty value remains a contradiction.
+            else if(transient_prefix && favorite_search_prefix(raw,SysStringLen(raw),transient_prefix)) ++pending;
+            else ++conflict;
+        };
         BSTR raw=nullptr;
         if(value && value->get_CurrentValue(&raw)==S_OK) witness(raw);
         if(raw) { SecureZeroMemory(raw,SysStringLen(raw)*sizeof(wchar_t)); SysFreeString(raw); }
@@ -8778,7 +8818,22 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             witness(source->get());
             SecureZeroMemory(source->get(),SysStringLen(source->get())*sizeof(wchar_t));
         }
-        return matched && !conflict && same_edit();
+        // An exact focused MSAA text field is an additional read witness
+        // when all above providers omit Value. Never use a focused wrapper,
+        // Name, stale caret, or a different HWND to read the search value.
+        if(!matched && !pending && !conflict) {
+            auto focused_value=named_panel_focused_search_value(c,edit.get(),rect);
+            if(focused_value) {
+                if(same_edit()) witness(focused_value.get());
+                SecureZeroMemory(focused_value.get(),SysStringLen(focused_value.get())*sizeof(wchar_t));
+            }
+        }
+        if(conflict) return FavoriteSearchValueState::blocked;
+        if(matched && !conflict && !pending && same_edit()) return FavoriteSearchValueState::exact;
+        return FavoriteSearchValueState::pending;
+    };
+    auto exact_value=[&](const wchar_t *expected) {
+        return value_observation(expected,nullptr)==FavoriteSearchValueState::exact;
     };
     if(!wcscmp(mode,L"favorite_search_read")) {
         if(!exact_value(query)) return blocked("favorite_search_query_unverified");
@@ -9446,15 +9501,52 @@ static int favorite_search_operation(const Client &c,const wchar_t *mode,const w
             }
         } else {
             if(!keyboard_guard() || !exact_value(previous)) return blocked("favorite_search_predispatch_changed");
-            if(direct_unicode_keys(query,false,keyboard_guard,true)!=0) return blocked("favorite_search_write_uncertain");
+            size_t complete_units=0;
+            auto guarded_search_keys=[&] {
+                if(keyboard_guard()) return true;
+                // A filtered-list refresh may invalidate the old UIA
+                // proxy mid-write. Rebind only when that proxy is actually
+                // stale, the SAME native focus/caret still occupies this
+                // exact search slot, and every previously accepted code
+                // unit is independently read back as the exact prefix.
+                // No focus request, new click, or key replay here.
+                if(same_edit() || !typed_input_idle() ||
+                   !win32_owned_search_hit(c,focus,rect) ||
+                   !fresh_unique(false)) return false;
+                String prefix(SysAllocStringLen(query,static_cast<UINT>(complete_units)));
+                if(!prefix) return false;
+                const bool exact=exact_value(prefix.get());
+                SecureZeroMemory(prefix.get(),SysStringLen(prefix.get())*sizeof(wchar_t));
+                return exact && keyboard_guard();
+            };
+            const int rc=direct_unicode_keys(query,false,guarded_search_keys,true,&complete_units);
+            // Losing the final caret observation after every pair was
+            // accepted is not a new write or proof of the final Value.
+            // It merely permits the read-only final verification below.
+            if(!favorite_search_full_dispatch(rc,complete_units,wcslen(query)))
+                return blocked("favorite_search_write_dispatch_incomplete");
         }
-        // Never switch transport or replay after a possible write.
-        for(int i=0;i<4;++i) {
-            if(fresh_unique(false) && exact_value(next))
-                return typed_control_reply("favorite_search_value_verified");
-            Sleep(50);
-        }
-        return blocked("favorite_search_write_uncertain");
+        // Native acceptance is not final Value proof. The filtered list
+        // can reflow after keyboard dispatch; wait for two consecutive
+        // independent exact, non-conflicting reads on the same main/slot.
+        // The post-write phase is READ-ONLY (no focus/retype/clear/replay).
+        // A different concrete field, root/process, or unrelated Value
+        // cannot certify completion; the outer subprocess deadline still
+        // bounds potentially slow Wine/UIA calls.
+        const auto observation=favorite_search_settle(
+            [&] {
+                unsigned long long now=0;
+                if(!c.guard() || !window_process_start(c.pid,now) || now!=started)
+                    return FavoriteSearchValueState::blocked;
+                // Provider availability may change on reflow, but this is
+                // read-only; identity/semantic header/unique slot remain.
+                if(!fresh_unique(false,false)) return FavoriteSearchValueState::pending;
+                return value_observation(next,query);
+            },[]{ return GetTickCount64(); },[](unsigned delay){ Sleep(delay); });
+        if(observation==FavoriteSearchValueState::exact)
+            return typed_control_reply("favorite_search_value_verified");
+        return blocked(observation==FavoriteSearchValueState::blocked?
+            "favorite_search_write_postvalue_conflict":"favorite_search_write_postvalue_unverified");
     }
     if(!pane) return blocked("favorite_search_complete_pane_unverified");
     if(!exact_value(query)) return blocked("favorite_search_query_unverified");

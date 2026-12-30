@@ -677,8 +677,9 @@ class FavoriteSearchTests(unittest.TestCase):
         focus=native.split('if(acquire_focus) {',1)[1].split('if(setter) {',1)[0]
         self.assertLess(focus.index('exact_value(previous)'),focus.index('edit->SetFocus()'))
         self.assertIn('!focused || !fresh_unique(true) || !exact_value(previous)',focus)
-        self.assertIn('direct_unicode_keys(query,false,keyboard_guard,true)',native)
-        self.assertIn('fresh_unique(false) && exact_value(next)',native)
+        self.assertIn('direct_unicode_keys(query,false,guarded_search_keys,true,&complete_units)',native)
+        self.assertIn('fresh_unique(false,false)',native)
+        self.assertIn('value_observation(next,query)',native)
 
     def test_native_contract_no_retry_and_complete_provider(self):
         source=(Path(__file__).resolve().parents[2]/'native/kakao-accessibility.cpp').read_text()
@@ -696,7 +697,7 @@ class FavoriteSearchTests(unittest.TestCase):
         self.assertIn('edit_document(edit.get())',native)
         self.assertIn('msaa_read_at(c,rect,false)',native)
         self.assertIn('matched && !conflict',native)
-        self.assertIn('direct_unicode_keys(query,false,keyboard_guard,true)',native)
+        self.assertIn('direct_unicode_keys(query,false,guarded_search_keys,true,&complete_units)',native)
         self.assertIn('win32_owned_search_hit(c,focus,rect)',native)
         self.assertIn('selection_exact(query)',native)
         self.assertLess(native.index('selection_exact(query)'),native.index('send_pair(VK_DELETE)'))

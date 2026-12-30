@@ -68,20 +68,31 @@ def smoke(executable):
                           "label":"synthetic room, preview" if i==1 else f"synthetic {i}, preview",
                           "can_open":True,"favorite":False} for i in range(1,6)],
                 "favorites":[{"id":"F"*32,"name":"synthetic favorite","label":"synthetic favorite",
-                              "favorite":True,"kind":"one_to_one","can_open":False}]}
+                              "favorite":True,"kind":"one_to_one","can_open":False},
+                             {"id":"G"*32,"name":"synthetic room","label":"synthetic room",
+                              "favorite":True,"kind":"unknown","can_open":False}]}
             case.rooms.capture_initial_recent.side_effect=[
                 {"initial_recent_state":"ready","initial_recent":case.rooms.list.return_value},
                 {"initial_recent_state":"fallback"}]
             case.rooms.complete_initial_status.return_value={"initial_recent_state":"fallback"}
-            favorite_calls=[]
+            favorite_calls=[];recent_opens=[];blocked=False
             def action(owner,kind,token,auth,**kw):
                 auth()
+                nonlocal blocked
                 if kind=="open":
-                    return {"state":"opened","room_id":"R"*32,"name":"synthetic room"}
+                    assert token==f"{1:032d}" and kw.get("favorite_id") is None
+                    recent_opens.append(token)
+                    case.rooms.guard_room.return_value=case.focus
+                    return {"state":"opened","room_id":"R"*32,"name":"synthetic room",
+                            **({"recent_revalidate":True} if blocked else {})}
                 kw["refresh_guard"]()
                 favorite_calls.append((kind,token,kw["favorite_id"]))
                 assert kind in {"favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto","favorite_bind_search","favorite_select_write","favorite_cleanup_write"}
                 if kind=="favorite_prepare_auto":
+                    if token=="G"*32:
+                        blocked=True
+                        return {"state":"favorite_blocked","stage":"search","favorite_id":token,
+                                "reason":"app_favorite_search_unverified","recent_revalidate":True}
                     assert token=="F"*32 and kw["favorite_id"] is None
                     return {"state":"favorite_ready","favorite_id":"F"*32,"confirmation_id":"A"*32}
                 if kind=="favorite_select_auto":
@@ -185,11 +196,24 @@ def smoke(executable):
                     expect(page.locator("#local-screen-frame iframe")).to_have_count(0)
                     assert calls.count(("POST","session"))==2,calls
                     assert calls.count(("POST","status"))==2 and calls.count(("POST","rooms/refresh"))==1,calls
+                    # An unlinked, same-title favorite fails before selection.
+                    # Plain recent click should not enter a 90s link prompt,
+                    # and must send one exact ticket after fresh validation.
+                    page.locator("#app-favorites button[title='synthetic room']").click()
+                    expect(page.locator("#app-recent")).to_have_attribute("data-list-state","revalidate",timeout=10000)
+                    expect(page.locator("#app-compose")).to_be_disabled()
+                    expect(page.locator("#app-favorite-choice")).to_be_hidden()
+                    page.locator("#app-recent button[title='synthetic room']").click(timeout=5000)
+                    expect(page.locator("#app-messages")).to_contain_text("synthetic UIA body",timeout=10000)
+                    expect(page.locator("#app-compose")).to_be_enabled()
+                    expect(page.locator("#app-favorite-choice")).to_be_hidden()
+                    assert recent_opens==[f"{1:032d}"]*2 and favorite_calls[-1]==("favorite_prepare_auto","G"*32,None)
+                    assert calls.count(("POST","rooms/refresh"))==1 and not received
                     assert not any(method=="GET" and path.startswith("rooms") for method,path in calls)
                     assert not offsite and not errors,(len(offsite),errors)
                     assert case.current.draft.call_count==0 and case.current.send.call_count==0
                     assert not any(path in {"enroll","action","photo"} for method,path in calls)
-                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; initial_fast=1; initial_fallback=1; room_read=2; auto_favorite_search=1; explicit_write_link=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
+                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; initial_fast=1; initial_fallback=1; recent_direct_same_name=2; blocked_favorite_revalidated=1; auto_favorite_search=1; explicit_write_link=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
                 finally:b.close()
             revoke(BRIDGE,data["device_id"],data["device_token"],registry=case.registry)
     finally:
