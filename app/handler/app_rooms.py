@@ -1461,7 +1461,8 @@ class AppRooms:
             # May already have dispatched. No fallback search or retry.
             return {"state":"favorite_blocked","stage":"reactivate","reason":reason,"favorite_id":fid}
 
-    def _retain_failed_render_query(self,session,record,fid,receipt,focus,authorize,refresh_guard,principal):
+    def _retain_failed_render_query(self,session,record,fid,receipt,focus,authorize,refresh_guard,principal,
+                                    *,expected_write=None):
         """Preserve only refresh/cancel ownership after a positively opened exact room.
 
         Native selection returned a verified foreground Focus; rendering did
@@ -1479,6 +1480,16 @@ class AppRooms:
                 return False
             desktop=self.current.hybrid.desktop
             room=_measure("room",focus.title,desktop)
+            # An explicitly associated search must keep the exact former
+            # window incarnation too. A resize may change geometry but a
+            # replacement HWND/XID/source never inherits the query receipt.
+            if expected_write is not None:
+                old_pin,old_target=expected_write
+                if (session.favorite_windows.get(fid)!=old_pin or not old_pin.read_only or
+                        old_target.identity()!=room.identity() or
+                        not self._matching_favorite_pin(old_pin,record,room) or
+                        not self._automatic_search_receipt(receipt,record,write=True)):
+                    return False
             main=_measure("main",None,desktop)
             shell=receipt.shell
             if (room.focus!=focus or not room.native.foreground or _x11_foreground()!=focus.window or
@@ -1975,9 +1986,10 @@ class AppRooms:
                 partial=(automatic and result.get("state")=="opened_render_unconfirmed" and
                          result.get("native_display_verified") is True)
                 if result.get("state")!="opened" and not partial:
-                    if action=="favorite_select_auto" and result.get("state")=="opened_render_unconfirmed":
+                    if (action in {"favorite_select_auto","favorite_select_write"} and
+                            result.get("state")=="opened_render_unconfirmed"):
                         cleanup_preserved=self._retain_failed_render_query(session,record,fid,receipt,focus,
-                            authorize,refresh_guard,principal)
+                            authorize,refresh_guard,principal,expected_write=write_candidate if write_bind else None)
                     reject("app_room_open_unconfirmed")
                 kind,source=result.get("room_kind"),result.get("room_kind_source")
                 verified_kind=kind if (kind,source) in {

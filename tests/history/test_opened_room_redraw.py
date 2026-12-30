@@ -29,8 +29,10 @@ class OpenedRoomRedrawTests(TestCase):
         image=Image.new("RGB",size,"white")
         draw=ImageDraw.Draw(image)
         if kind!="white":
-            edge=int(h*.81)
+            edge=h if kind=="boundary" else int(h*.81)
             draw.rectangle((0,0,w-1,edge-1),fill="#b4c8d8")
+            if kind=="clipped":
+                draw.rectangle((w//3,45,w-20,220),fill="#ffeb37")
             if kind=="shapes":
                 draw.rounded_rectangle((55,150,140,186),6,fill="white")
                 draw.rounded_rectangle((w-150,250,w-20,289),6,fill="#ffeb37")
@@ -149,16 +151,21 @@ class OpenedRoomRedrawTests(TestCase):
     def test_unconfirmed_maximize_late_same_window_paint_does_not_claim_resize(self):
         from app.desktop.window_switch import Target,Native
         before=(885,736);after=(893,770)
-        for variant in ("painted","same_size_painted","blue","one_frame","foreign_hwnd","wrong_geometry","moving_root","unknown_before","partial_mode","other_reason"):
+        for variant in ("painted","same_size_painted","blue","one_frame","foreign_hwnd","wrong_geometry","moving_root",
+                        "unknown_before","partial_mode","other_reason","boundary_painted","boundary_same_size",
+                        "boundary_clipped","boundary_unpainted","boundary_foreign_start","boundary_lost_foreground"):
             with self.subTest(variant=variant):
                 self.fence.clear()
                 hybrid=Mock();active=[before]
-                target_after=before if variant=="same_size_painted" else after
+                target_after=before if variant in {"same_size_painted","boundary_same_size"} else after
                 stable=[self.frame(target_after,"shapes")]*4
+                if variant=="boundary_clipped":stable=[self.frame(target_after,"clipped")]*4
+                if variant=="boundary_unpainted":stable=[self.frame(target_after,"boundary")]*4
                 if variant=="blue":stable=[self.frame(target_after,"blue")]*4
                 if variant=="one_frame":stable=[self.frame(target_after,"shapes"),self.frame(target_after,"blue"),self.frame(target_after,"shapes"),self.frame(target_after,"blue")]
                 hybrid.desktop.window_geometry.side_effect=lambda _:{"width":active[0][0],"height":active[0][1]}
-                hybrid.desktop.capture_foreground_png.side_effect=[self.frame(before,"blue")]+stable
+                initial="boundary" if variant.startswith("boundary_") else "blue"
+                hybrid.desktop.capture_foreground_png.side_effect=[self.frame(before,initial)]+stable
                 def mode(auth,action=None,*,expected,verify_render_resize=False):
                     if action is None:
                         return {"state":"observed","mode":"normal","geometry":{"after":list(before)}}
@@ -174,7 +181,9 @@ class OpenedRoomRedrawTests(TestCase):
                     hwnd=1818 if variant=="foreign_hwnd" and calls[0]>1 or variant=="moving_root" and calls[0]>2 else 1717
                     rect=(0,0,*active[0])
                     if variant=="wrong_geometry" and calls[0]>1:rect=(0,0,892,770)
-                    return Target("room",self.focus,Native(hwnd,208,"123456",rect,True),rect)
+                    process_start="123457" if variant=="boundary_foreign_start" and calls[0]>1 else "123456"
+                    foreground=not (variant=="boundary_lost_foreground" and calls[0]>1)
+                    return Target("room",self.focus,Native(hwnd,208,process_start,rect,foreground),rect)
                 self.late.side_effect=late
                 with (patch.object(service,"desktop_transaction",return_value=nullcontext()),
                       patch.object(service,"_geometry",side_effect=lambda _:(0,0,*active[0])),
@@ -185,7 +194,9 @@ class OpenedRoomRedrawTests(TestCase):
                 display.assert_called();self.assertEqual(display.call_count,2)
                 native.assert_not_called();ocr.assert_not_called()
                 self.assertFalse(receipt["resize_confirmed"])
-                if variant in {"painted","same_size_painted"}:
+                if variant.startswith("boundary_"):
+                    self.assertEqual(receipt["before_surface"],"boundary_unverified")
+                if variant in {"painted","same_size_painted","boundary_painted"}:
                     self.assertEqual(receipt["reason"],"detected_shapes")
                     self.assertTrue(receipt["paint_after_unconfirmed_resize"])
                     self.assertFalse(receipt["requested_mode_confirmed"])

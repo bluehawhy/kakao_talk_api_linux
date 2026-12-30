@@ -339,15 +339,18 @@ def _late_paint_after_unconfirmed_resize(hybrid,focus,authorize,prior,measured,r
     consecutive unchanged positive conversation frames prove paint, not
     that the requested maximize/restore succeeded.
     """
-    if (prior is None or measured.get("before")!=receipt["before"] or
-            not isinstance(measured.get("after"),list) or len(measured["after"])!=2):
+    if (prior is None or prior.native.foreground is not True or
+            measured.get("before")!=receipt["before"] or
+            not isinstance(measured.get("after"),list) or len(measured["after"])!=2 or
+            any(type(value) is not int or not 1<=value<=4096 for value in measured["after"])):
         return False
     baseline=None
     previous=None
     for _ in range(4):
         time.sleep(.30)
         actual=_late_render_target(hybrid,focus,authorize)
-        if (actual is None or actual.identity()!=prior.identity() or actual.focus!=prior.focus or
+        if (actual is None or actual.native.foreground is not True or
+                actual.identity()!=prior.identity() or actual.focus!=prior.focus or
                 list(actual.rect[2:])!=measured["after"] or
                 (baseline is not None and actual!=baseline)):
             return False
@@ -440,8 +443,8 @@ def redraw_after_open(hybrid,focus,authorize):
                     mode.get("geometry",{}).get("after")!=receipt["before"] or _geometry(shell)!=geo):
                 return finish("render_resize_unconfirmed")
             hybrid._guard_room(focus,authorize)
-            # For an actual blue pane retain one additional independent
-            # cross-namespace target witness before the native resize.
+            # Retain an independent cross-namespace target witness before
+            # the native resize, including an initially missing boundary.
             # It can authorize a later *read only* if the command is
             # unconfirmed but the exact same room paints asynchronously.
             prior=_late_render_target(hybrid,focus,authorize)
@@ -469,7 +472,15 @@ def redraw_after_open(hybrid,focus,authorize):
             if ((not confirmed_mode and not verified_normal) or
                     measured.get("before")!=receipt["before"] or measured.get("after") is None or
                     measured["after"]==receipt["before"]):
-                if (state=="flat_blue" and result.get("state")=="blocked" and
+                # A missing history/composer boundary before a resize is
+                # not positive paint. The exact same foreground native
+                # incarnation may expose a *new*, independently measured
+                # geometry after Wine's uncertain ACK. Only a fresh pair
+                # of stable detected_shapes frames can qualify; neither
+                # the old absent boundary nor the ACK grants render proof.
+                eligible_late_paint=(state=="flat_blue" or
+                    (state=="boundary_unverified" and measured.get("after")!=receipt["before"]))
+                if (eligible_late_paint and result.get("state")=="blocked" and
                         result.get("stage")=="native_"+action and
                         result.get("reason")=="window_native_action_unconfirmed" and
                         result.get("mode") in {"normal","maximized"} and
