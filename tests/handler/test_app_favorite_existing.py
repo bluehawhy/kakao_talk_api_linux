@@ -31,7 +31,7 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.stack=[11,12,100]
         self.events=[]
         self.current.focus.side_effect=lambda auth:self.by_xid(self.foreground).focus
-        self.current._finish_open.side_effect=lambda focus,auth:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda focus,auth,**kw:{"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         self.enterContext(patch("app.handler.app_rooms.desktop_transaction",return_value=nullcontext()))
         self.enterContext(patch("app.handler.app_rooms._measure",side_effect=self.measure))
         self.enterContext(patch("app.handler.app_rooms._x11_foreground",side_effect=lambda:self.foreground))
@@ -104,10 +104,34 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.current.send.assert_not_called()
         self.current.draft.assert_not_called()
 
+    def test_positive_native_display_without_render_retains_only_exact_readonly_token(self):
+        self.pin("Alpha","group",False)
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened_render_unconfirmed",
+            "native_display_verified":True,"room_kind":"group","room_kind_source":"msaa_member_count"}
+        result=self.action("Alpha")
+        self.assertEqual(result["state"],"favorite_reactivated")
+        self.assertEqual(result["room_access"],"read_only")
+        self.assertNotIn("write_evidence",result)
+        self.assertEqual(self.service.guard_room("owner",result["room_id"],self.auth,allow_read_only=True),self.rooms["Alpha"].focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_read_only"):
+            self.service.guard_room("owner",result["room_id"],self.auth)
+        self.assertTrue(self.current._finish_open.call_args.kwargs["allow_native_display"])
+        self.assert_no_search_or_send()
+
+    def test_exact_previously_readonly_room_stays_readonly_when_body_is_unavailable(self):
+        self.pin("Alpha","group",True)
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened_render_unconfirmed",
+            "reason":"no_qualified_shapes","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        result=self.action("Alpha")
+        self.assertEqual((result["state"],result["room_access"]),("favorite_reactivated","read_only"))
+        self.assertEqual(result["room_kind"],"unknown")
+        self.assertNotIn("write_evidence",result)
+        self.assert_no_search_or_send()
+
     def test_two_previously_verified_favorites_actual_entrypoint_a_b_a_b_no_search(self):
         self.pin("Alpha")
         self.pin("Beta","unknown",True)
-        def finish(focus,auth):
+        def finish(focus,auth,**kw):
             # Missing metadata may never upgrade the prior read-only pin
             # even if the next inspection reports a positive matching type.
             return {"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
@@ -234,7 +258,7 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.assertNotIn(fid,self.service._shared_favorite_windows)
         self.action("Alpha","favorite_cancel",result["confirmation_id"],owner="other")
         self.pin("Alpha")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
         result=self.action("Alpha",owner="other")
         self.assertEqual((result["state"],result["reason"]),("favorite_blocked","app_favorite_rebind_unverified"))
         self.assertNotIn("room_id",result)
@@ -247,12 +271,12 @@ class ExistingFavoriteTests(unittest.TestCase):
         self.pin("Alpha","group",True)
         fid=self.records["Alpha"]["id"]
         for actual,source in (("unknown","metadata_missing"),("group","uia_type")):
-            self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":actual,"room_kind_source":source}
+            self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":actual,"room_kind_source":source}
             result=self.action("Alpha",owner="other")
             self.assertEqual((result["state"],result["room_access"]),("favorite_reactivated","read_only"))
             self.assertEqual(self.service._shared_favorite_windows[fid].kind,"group")
             self.assertEqual(self.service._session("other").favorite_windows[fid].kind,"group")
-        self.current._finish_open.side_effect=lambda *a:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *a,**kw:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
         result=self.action("Alpha",owner="yet-another")
         self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
         self.assertNotIn(fid,self.service._shared_favorite_windows)
@@ -480,7 +504,7 @@ class ExistingFavoriteTests(unittest.TestCase):
     def test_pinned_known_kind_mismatch_and_type_conflict_block_without_new_search(self):
         for value,source in (("self","uia_type"),("unknown","conflict"),("unknown",None)):
             self.pin("Alpha")
-            self.current._finish_open.side_effect=lambda *args:{"state":"opened","room_kind":value,"room_kind_source":source}
+            self.current._finish_open.side_effect=lambda *args,**kw:{"state":"opened","room_kind":value,"room_kind_source":source}
             result=self.action("Alpha")
             self.assertEqual(result["state"],"favorite_blocked")
             self.assertEqual(result["reason"],"app_favorite_rebind_unverified")
@@ -491,7 +515,7 @@ class ExistingFavoriteTests(unittest.TestCase):
     def test_pinned_metadata_missing_downgrades_and_newly_known_never_upgrades(self):
         self.pin("Alpha")
         for actual,source in (("unknown","metadata_missing"),("group","uia_type")):
-            self.current._finish_open.side_effect=lambda *args:{"state":"opened","room_kind":actual,"room_kind_source":source}
+            self.current._finish_open.side_effect=lambda *args,**kw:{"state":"opened","room_kind":actual,"room_kind_source":source}
             result=self.action("Alpha")
             self.assertEqual(result["state"],"favorite_reactivated")
             self.assertEqual(result["room_access"],"read_only")
@@ -533,7 +557,7 @@ class ExistingFavoriteTests(unittest.TestCase):
 
     def test_viewable_overlapping_window_above_is_not_success(self):
         self.pin("Alpha")
-        def cover(focus,auth):
+        def cover(focus,auth,**kw):
             self.stack.append(9999)
             return {"state":"opened","room_kind":"group","room_kind_source":"uia_type"}
         self.current._finish_open.side_effect=cover
@@ -582,7 +606,7 @@ class ExistingFavoriteTests(unittest.TestCase):
             self.stack.append(self.foreground)
             return initial.focus
         self.current.hybrid.select_open.side_effect=opened
-        self.current._finish_open.side_effect=lambda f,a:{"state":"opened","room_kind":"unknown",
+        self.current._finish_open.side_effect=lambda f,a,**kw:{"state":"opened","room_kind":"unknown",
                                                           "room_kind_source":"metadata_missing"}
         with patch("app.uia.favorite_search.verify_search",return_value=({},[1,70,100,300,55,50007])):
             candidate=self.action("Alpha")
@@ -607,11 +631,11 @@ class ExistingFavoriteTests(unittest.TestCase):
     def test_unknown_saved_kind_preserves_positive_pin_type_during_missing_metadata(self):
         self.records["Alpha"]["kind"]="unknown"
         self.pin("Alpha","group",True)
-        self.current._finish_open.side_effect=lambda *args:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
+        self.current._finish_open.side_effect=lambda *args,**kw:{"state":"opened","room_kind":"unknown","room_kind_source":"metadata_missing"}
         result=self.action("Alpha")
         self.assertEqual(result["room_access"],"read_only")
         self.assertEqual(self.session.favorite_windows[self.records["Alpha"]["id"]].kind,"group")
-        self.current._finish_open.side_effect=lambda *args:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
+        self.current._finish_open.side_effect=lambda *args,**kw:{"state":"opened","room_kind":"self","room_kind_source":"uia_type"}
         result=self.action("Alpha")
         self.assertEqual(result["state"],"favorite_blocked")
         self.assertEqual(result["reason"],"app_favorite_rebind_unverified")

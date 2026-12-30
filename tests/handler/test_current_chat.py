@@ -408,6 +408,7 @@ class CurrentChatTests(TestCase):
             (b"one_to_one msaa_type\nroom_kind_meta extra data\n",("unknown",None)),
             (b"group uia_type\n",("group","uia_type")),
             (b"group uia_member_count\n",("group","uia_member_count")),
+            (b"group msaa_member_count\n",("group","msaa_member_count")),
             (b"self uia_type\n",("self","uia_type")),
             (b"unknown\n",("unknown",None)),(b"2",("unknown",None)),
             (b"unknown metadata_missing\nroom_kind_meta 6 0 0 0 0 0 0 0\n",("unknown","metadata_missing")),
@@ -493,6 +494,25 @@ class CurrentChatTests(TestCase):
         self.redraw.assert_called_once()
         self.read_kind.assert_not_called()
         self.h.desktop.press.assert_not_called()
+
+    def test_render_unconfirmed_native_display_marker_is_not_opened_or_writable(self):
+        self.redraw_receipt.update(surface="no_qualified_shapes",count=0,reason="no_qualified_shapes")
+        self.read_kind.return_value=("unknown","metadata_missing")
+        for witness in ("readable_native_item","repeated_scoped_parent",None):
+            with self.subTest(witness=witness),patch("app.history.visible_bubbles.native_display_evidence",return_value=witness) as proof:
+                result=self.current._finish_open(self.focus,self.auth,allow_native_display=True)
+                self.assertEqual(result["state"],"opened_render_unconfirmed")
+                self.assertEqual(result["room_kind_source"],"metadata_missing")
+                self.assertEqual(result.get("native_display_verified",False),witness is not None)
+                self.assertEqual(self.current.kind_for(self.focus),{"room_kind":"unknown"})
+                proof.assert_called_once()
+                self.current.send_button.dispatch.assert_not_called()
+        # An ordinary developer/action open still requires actual paint.
+        with patch("app.history.visible_bubbles.native_display_evidence") as proof:
+            result=self.current._finish_open(self.focus,self.auth)
+        proof.assert_not_called()
+        self.assertNotIn("native_display_verified",result)
+        self.assertEqual(result["state"],"opened_render_unconfirmed")
 
     def test_room_open_never_resizes_unverified_window(self):
         self.h._guard_room.side_effect=NamedChatError("hybrid_window_unverified")

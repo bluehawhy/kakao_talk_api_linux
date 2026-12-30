@@ -40,6 +40,14 @@ struct FocusFixture {
 };
 
 int main() {
+    struct Rect { long left,top,right,bottom; };
+    const Rect pane{70,100,390,600};
+    assert(favorite_recent_tail_sliver(Rect{70,582,390,642},pane));
+    assert(!favorite_recent_tail_sliver(Rect{70,570,390,630},pane)); // exactly half
+    assert(!favorite_recent_tail_sliver(Rect{70,560,390,620},pane)); // mostly visible
+    assert(!favorite_recent_tail_sliver(Rect{70,540,390,600},pane)); // full
+    assert(!favorite_recent_tail_sliver(Rect{69,582,390,642},pane)); // out of pane
+    assert(!favorite_recent_tail_sliver(Rect{70,600,390,660},pane)); // outside pane
     using O=FavoritePointerObservation;
     { unsigned reads=0,paused=0; assert(favorite_pointer_settle([&]{return ++reads==3?O::ready:O::position_pending;},[&](unsigned t){paused+=t;}) && reads==3 && paused==100); }
     { unsigned reads=0,paused=0; assert(!favorite_pointer_settle([&]{++reads;return O::position_pending;},[&](unsigned t){paused+=t;}) && reads==5 && paused==200); }

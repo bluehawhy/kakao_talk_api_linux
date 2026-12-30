@@ -576,6 +576,61 @@ def dispatch_open(shell,data,row,guard):
         for (x,y,w,h,role),checksum in witnesses:
             fields.append(','.join(map(str,(ox+x,oy+y,ox+x+w,oy+y+h,role,checksum))))
         spec+=';'+'|'.join(fields)
+    _dispatch_native_row(shell,'favorite_search_open',proof.search_text,spec,guard,
+                         tag="KAKAO_APP_FAVORITE_NATIVE")
+
+
+def dispatch_recent_open(shell,data,row,guard):
+    """Open the exact unfiltered, registered recent row by native gesture.
+
+    Carry the entire positively classified current visible row set as only
+    geometry+raw-name digests. The native mode independently requires an
+    actually EMPTY search field and the same signed-in Chats pane. It never
+    writes or clears a filter and never falls back to the X11 click path.
+    """
+    from app.uia.automatic_navigation import ActiveMain, FilteredListProof, _only_exact_recent
+    proof=data.get('_query_list_proof')
+    key=tuple(row[1:6])
+    if (not isinstance(proof,FilteredListProof) or not proof.recent_panel or not proof.existing or
+            proof.favorite_filtered or proof.unread_candidates or proof.shell!=shell or
+            data.get('_native_shell')!=shell or data.get('_native_identity')!=proof.identity or
+            data.get('_native_geometry')!=proof.geometry or
+            key!=data.get('_uia_exact_result') or not _only_exact_recent(proof.entries,key) or
+            dict(proof.entries)!=data.get('_open_result_names') or row[5] not in {50007,50029} or
+            data.get('name_scope')!='signed_in_main' or data.get('_native_view')!='chats'):
+        raise SearchBlocked('favorite_search_open_target_unverified')
+    edit=ActiveMain._structural_search_edit(data,recent=True)
+    if edit is None or tuple(edit[1:6])!=proof.edit or edit[10]&1536!=512:
+        raise SearchBlocked('favorite_search_query_unverified')
+    from app.handler.hybrid_room import candidate_result_rows
+    geometries=tuple(tuple(candidate[1:6]) for candidate in sorted(candidate_result_rows(data),key=lambda r:(r[2],r[1])))
+    if tuple(geometry for geometry,_ in proof.entries)!=geometries:
+        raise SearchBlocked('favorite_search_open_visible_rows_changed')
+    witnesses=_visible_row_digests(data,proof.entries)
+    if not witnesses or tuple(geometry for geometry,_ in witnesses)!=geometries:
+        raise SearchBlocked('favorite_search_open_visible_rows_changed')
+    digest=dict(witnesses).get(key)
+    if proof.recent_target is not None:
+        # The selected exact composite row receipt is still the same
+        # approved one, not just a title at a new coordinate.
+        reviewed_key,label=proof.recent_target
+        if reviewed_key!=key or not isinstance(label,str) or _row_digest(label)!=digest:
+            raise SearchBlocked('favorite_search_open_label_changed')
+    ox,oy=data['bounds'][:2]
+    ex,ey,ew,eh,_=proof.edit
+    x,y,w,h=row[1:5]
+    edit_rect=(ox+ex,oy+ey,ox+ex+ew,oy+ey+eh)
+    target=(ox+x,oy+y,ox+x+w,oy+y+h,row[5])
+    fields=[]
+    for (x,y,w,h,role),checksum in witnesses:
+        fields.append(','.join(map(str,(ox+x,oy+y,ox+x+w,oy+y+h,role,checksum))))
+    spec=','.join(map(str,edit_rect))+';'+','.join(map(str,target))+';'+digest+';'+'|'.join(fields)
+    # A fixed public mode argument, never a private room title/preview or
+    # pretend query. The native operation positively checks empty Value.
+    _dispatch_native_row(shell,'recent_row_open','채팅',spec,guard,tag="KAKAO_APP_RECENT_NATIVE")
+
+
+def _dispatch_native_row(shell,mode,query,spec,guard,*,tag):
     guard()
     from app.handler.favorite_request import bounded_room_timeout
     budget=bounded_room_timeout(22.0)
@@ -584,24 +639,28 @@ def dispatch_open(shell,data,row,guard):
     deadline=time.monotonic_ns()+int(budget*1_000_000_000)
     child=None
     try:
-        child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe','favorite_search_open',
-                                proof.search_text,spec],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+        child=subprocess.Popen(['wine','/opt/kakao/kakao-accessibility.exe',mode,
+                                query,spec],stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL,bufsize=0,env=native_context_env(shell.id))
         ready=_line(child.stdout,deadline,time.monotonic_ns)
         if ready!='ready':
-            raise SearchBlocked(_native_reason(ready,'favorite_search_open_target_unverified'))
-        print("KAKAO_APP_FAVORITE_NATIVE row_open_preflight_verified ack 0",flush=True)
+            reason=_native_reason(ready,'favorite_search_open_target_unverified')
+            print(tag,"row_open_preflight_blocked ack 0",reason,flush=True)
+            raise SearchBlocked(reason)
+        print(tag,"row_open_preflight_verified ack 0",flush=True)
         guard()
         if time.monotonic_ns()>=deadline or child.stdin.write(b'1')!=1:
             raise SearchBlocked('favorite_search_open_dispatch_unconfirmed')
-        print("KAKAO_APP_FAVORITE_NATIVE row_open_acknowledged ack 1",flush=True)
+        print(tag,"row_open_acknowledged ack 1",flush=True)
         child.stdin.close()
         result=_line(child.stdout,deadline,time.monotonic_ns)
         gesture={"favorite_search_open_first_click_dispatched":"first_click",
                  "favorite_search_open_double_click_dispatched":"double_click"}.get(result)
         if gesture is None:
-            raise SearchBlocked(_native_reason(result,'favorite_search_open_dispatch_unconfirmed'))
-        print("KAKAO_APP_FAVORITE_NATIVE row_open_dispatched native_mouse",gesture,flush=True)
+            reason=_native_reason(result,'favorite_search_open_dispatch_unconfirmed')
+            print(tag,"row_open_dispatched_unconfirmed ack 1",reason,flush=True)
+            raise SearchBlocked(reason)
+        print(tag,"row_open_dispatched native_mouse",gesture,flush=True)
         # The caller must independently verify the actual new foreground
         # room's exact title, process/start/XID and stored kind before
         # exposing any messages; a click receipt is not a room receipt.

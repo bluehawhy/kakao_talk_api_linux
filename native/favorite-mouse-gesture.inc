@@ -81,3 +81,15 @@ static FavoriteFocusClickResult favorite_focus_click(Proof proof,Move move,Pause
     if(!dispatch()) return FavoriteFocusClickResult::dispatch_unconfirmed;
     return FavoriteFocusClickResult::dispatched;
 }
+
+// Match the Python registered recent-list projection: a clipped bottom
+// sliver less than half the row height is not a fully visible candidate.
+// This never permits skipping an unread full row, or selecting a sliver;
+// the caller separately excludes duplicate slivers and overlap.
+template<class Rect>
+static bool favorite_recent_tail_sliver(const Rect &r,const Rect &pane) {
+    return r.left>=pane.left && r.right<=pane.right && r.left<r.right &&
+        r.top>=pane.top && r.top<pane.bottom && r.bottom>pane.bottom &&
+        2LL*(static_cast<long long>(pane.bottom)-r.top)<
+            static_cast<long long>(r.bottom)-r.top;
+}

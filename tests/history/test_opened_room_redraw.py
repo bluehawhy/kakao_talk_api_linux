@@ -1,5 +1,6 @@
 """Post-open repaint checks with synthetic frames; no chat contents or send."""
 from contextlib import nullcontext
+from collections import OrderedDict
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from dataclasses import replace
@@ -21,6 +22,7 @@ class OpenedRoomRedrawTests(TestCase):
     def setUp(self):
         # Synthetic frames must never interrogate a real X11/native window.
         self.late=self.enterContext(patch.object(service,"_late_render_target",return_value=None))
+        self.fence=self.enterContext(patch.object(service,"_RENDER_MODE_FENCE",OrderedDict()))
 
     def frame(self,size,kind="blue"):
         w,h=size
@@ -40,6 +42,7 @@ class OpenedRoomRedrawTests(TestCase):
         return payload.getvalue(),(0,0,w,h),context
 
     def path(self,before,after,*,initial="blue",later="shapes",changed=True,foreign=False,delay=False,late_delay=False,late_hwnd_change=False,late_unverified=False):
+        self.fence.clear()  # independent scenario, not a repeated request
         hybrid=Mock()
         active=[before]
         def geometry(_):
@@ -102,6 +105,7 @@ class OpenedRoomRedrawTests(TestCase):
                   wm.Geometry(area,(0,0,*after),after,(0,0)))
         for variant in ("painted","blue","wrong_owner","unverified","mode_conflict","no_material_change","geometry_changed"):
             with self.subTest(variant=variant):
+                self.fence.clear()
                 hybrid=Mock();active=[before]
                 hybrid.desktop.window_geometry.side_effect=lambda _:{
                     "width":active[0][0],"height":active[0][1]}
@@ -147,6 +151,7 @@ class OpenedRoomRedrawTests(TestCase):
         before=(885,736);after=(893,770)
         for variant in ("painted","same_size_painted","blue","one_frame","foreign_hwnd","wrong_geometry","moving_root","unknown_before","partial_mode","other_reason"):
             with self.subTest(variant=variant):
+                self.fence.clear()
                 hybrid=Mock();active=[before]
                 target_after=before if variant=="same_size_painted" else after
                 stable=[self.frame(target_after,"shapes")]*4
@@ -289,3 +294,52 @@ class OpenedRoomRedrawTests(TestCase):
             result=service.redraw_after_open(hybrid,self.focus,self.auth)
         mode.assert_not_called()
         self.assertFalse(result["resize_confirmed"])
+
+    def test_unconfirmed_native_maximize_cannot_drift_again_on_subsequent_explicit_open(self):
+        from app.desktop import window_maximize as wm
+        from app.desktop.window_switch import Target,Native
+        active=[(853,600)];hwnd=[1717];painted=[False];mutations=[]
+        area=(0,0,1280,800)
+        hybrid=Mock()
+        hybrid.desktop.window_geometry.side_effect=lambda _:{
+            "width":active[0][0],"height":active[0][1]}
+        hybrid.desktop.capture_foreground_png.side_effect=lambda **_:self.frame(active[0],"shapes" if painted[0] else "blue")
+        def target(*_):
+            rect=(0,0,*active[0])
+            return Target("room",self.focus,Native(hwnd[0],208,"123456",rect,True),rect)
+        self.late.side_effect=target
+        def mode(auth,action=None,*,expected,verify_render_resize=False):
+            if action is None:
+                return {"state":"observed","mode":"normal","geometry":{"after":list(active[0])}}
+            self.assertEqual(action,"maximize")
+            before=active[0];mutations.append(before)
+            # Reproduce decoration extents accidentally added to the normal
+            # rectangle, even though the requested mode never applied.
+            active[0]=(before[0]+8,before[1]+34)
+            proof=wm._RenderResizeWitness(target(),wm.Geometry(area,(0,0,*active[0]),active[0],(0,0)))
+            return {"state":"blocked","mode":"normal","reason":"window_maximize_not_applied",
+                    "stage":"native_maximize","geometry":{"before":list(before),"after":list(active[0])},
+                    "render_resize_verified":True,"_render_resize_witness":proof}
+        with (patch.object(service,"desktop_transaction",return_value=nullcontext()),
+              patch.object(service,"_geometry",side_effect=lambda _:(0,0,*active[0])),
+              patch.object(wm,"display_mode",side_effect=mode),
+              patch.object(wm,"_render_resize_current",return_value=True),
+              patch.object(service.time,"sleep")):
+            first=service.redraw_after_open(hybrid,self.focus,self.auth)
+            self.assertFalse(first["requested_mode_confirmed"])
+            self.assertEqual(active[0],(861,634))
+            for _ in range(3):
+                repeated=service.redraw_after_open(hybrid,self.focus,self.auth)
+                self.assertTrue(repeated["resize_suppressed"])
+                self.assertFalse(repeated["resize_confirmed"])
+                self.assertEqual(active[0],(861,634))
+            # If the same room actually paints, the fence is not a reason
+            # to reject current positive rendered content.
+            painted[0]=True
+            self.assertEqual(service.redraw_after_open(hybrid,self.focus,self.auth)["reason"],"detected_shapes")
+            self.assertEqual(mutations,[(853,600)])
+            # A positively different native HWND incarnation is independent.
+            painted[0]=False;hwnd[0]=1818
+            fresh=service.redraw_after_open(hybrid,self.focus,self.auth)
+            self.assertFalse(fresh["requested_mode_confirmed"])
+            self.assertEqual(mutations,[(853,600),(861,634)])
