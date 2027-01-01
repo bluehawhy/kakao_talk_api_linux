@@ -1056,7 +1056,9 @@ void MainWindow::handleFavoriteOpen(const ApiResult &r,const QString &id,const Q
             return;
         }
         if(state=="favorite_reactivated"){if(!acceptReactivated(r.body,id,name,kind,selectedSplit,selectedSplit))finishFavorite(tr("기존 방 식별값 미확인. 작업을 중단합니다."));return;}
-        markRoomsStale();
+        // Only this pre-search candidate can retain the individually revalidatable
+        // display tickets while comparing the full row shown to the user.
+        markRoomsStale(!selectedSplit&&state=="favorite_existing_candidate"&&r.body.contains("recent_match"));
         if(state=="favorite_partial"){finishFavorite(favoriteFailureMessage(r.body));return;}
         const auto confirmation=r.body.value("confirmation_id").toString();
         if(state=="favorite_blocked"){
@@ -1126,19 +1128,32 @@ void MainWindow::handleFavoriteOpen(const ApiResult &r,const QString &id,const Q
            r.body.contains("room_id")||r.body.contains("room_access")||r.body.contains("recent")){
             finishFavorite(tr("검색 후보를 검증하지 못했습니다. 채팅방을 열지 않았습니다."));return;
         }
-        showFavoriteChoice(tr("같은 이름의 기존 대화창을 찾았지만 저장된 방과 연결되었는지 확인하지 못했습니다. 읽기 전용으로 열까요?")+
-            QStringLiteral("\n")+tr("즐겨찾기: ")+name,
-            tr("확인"),tr("취소"),[this,id,name,kind,confirmation](bool accepted){
+        const bool linkRecent=r.body.contains("recent_match");
+        const auto label=r.body.value("recent_match").toString();
+        if(linkRecent){
+            bool matches=false;
+            for(int i=0;i<recent_->count();++i){
+                const auto row=recent_->item(i)->data(Qt::UserRole).toJsonObject();
+                if(row.value("name")==name&&row.value("label")==label&&canRevalidateRecentRow(row))matches=true;
+            }
+            if(!matches){finishFavorite(tr("최근 채팅 원문을 확인하지 못했습니다."));return;}
+        }
+        const auto message=linkRecent?tr("이 최근 채팅이 저장한 즐겨찾기인가요?")+QStringLiteral("\n")+label+
+            QStringLiteral("\n")+tr("동일한 실제 창으로 검증되면 입력할 수 있어요. 메시지는 보내지 않습니다."):
+            tr("같은 이름의 기존 대화창을 찾았지만 저장된 방과 연결되었는지 확인하지 못했습니다. 읽기 전용으로 열까요?")+
+            QStringLiteral("\n")+tr("즐겨찾기: ")+name;
+        showFavoriteChoice(message,linkRecent?tr("연결해 열기"):tr("확인"),tr("취소"),[this,id,name,kind,confirmation,linkRecent](bool accepted){
             status(accepted?tr("기존 방을 다시 검증 중…"):tr("확인 취소 중…"));
-            request("POST","/v1/desktop-app/rooms",{{"action",accepted?"favorite_confirm_existing":"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
-                [this,id,name,kind,accepted](const ApiResult &result){
+            request("POST","/v1/desktop-app/rooms",{{"action",accepted?(linkRecent?"favorite_confirm_write":"favorite_confirm_existing"):"favorite_cancel"},{"id",confirmation},{"favorite_id",id}},
+                [this,id,name,kind,accepted,linkRecent](const ApiResult &result){
                     if(!favoriteFlow_||!connected_||api_->authGeneration()!=favoriteAuthGeneration_){finishFavorite(tr("서버 연결 상태가 변경되었습니다."));return;}
                     if(!result.ok()){finishFavorite(tr("즐겨찾기 동작을 확인하지 못했습니다. 자동으로 반복하지 않습니다."));fail(result,tr("즐겨찾기 동작"));return;}
                     if(!accepted){
                         finishFavorite(result.body.value("state")=="favorite_cancelled"&&result.body.value("favorite_id")==id?
                             tr("기존 대화창 확인을 취소했습니다."):tr("검색 취소 상태가 불확실합니다. 화면 연결에서 확인해 주세요."));return;
                     }
-                    if(!acceptReactivated(result.body,id,name,kind,true))finishFavorite(tr("기존 창 읽기 전용 확인 실패. 작업을 중단합니다."));
+                    if((linkRecent&&!validExactRecentEvidence(result.body,id,kind))||
+                       !acceptReactivated(result.body,id,name,kind,!linkRecent))finishFavorite(tr("기존 창 연결 확인 실패. 작업을 중단합니다."));
                 });
         });
 }

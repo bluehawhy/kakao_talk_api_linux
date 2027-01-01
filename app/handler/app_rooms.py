@@ -283,6 +283,10 @@ class FavoriteWindow:
 class ExistingFavorite:
     target: Target
     source: Target
+    # Opaque, previously displayed complete recent row. Old clients can
+    # still confirm the window for reading without authorizing this link.
+    recent_ticket: str | None = None
+    recent_entry: Entry | None = None
 
 
 @dataclass(frozen=True)
@@ -1595,6 +1599,41 @@ class AppRooms:
         # not a bare title or participant badge.
         return not write or composite_row_receipt(Entry(receipt.candidate,receipt.name,receipt.label))
 
+    @staticmethod
+    def _existing_recent(session,record):
+        """Find an eligible display receipt, not proof of a saved association."""
+        if not (session.ready or session.revalidate_recent) or session.snapshot is None:
+            return None
+        entries=session.snapshot[-1]
+        matches=[e for e in entries if e.name==record["name"]]
+        if len(matches)!=1 or matches[0] not in entries[:RECENT_VISIBLE_LIMIT] or not composite_row_receipt(matches[0]):
+            return None
+        row=matches[0]
+        tickets=[t for t,e in session.tickets.items() if e==row]
+        if len(tickets)!=1:
+            return None
+        ticket=tickets[0]
+        if (session.favorites.get(record["id"],ticket)!=ticket or
+            any(fid!=record["id"] and t==ticket for fid,t in session.favorites.items())):
+            return None
+        return ticket,row
+
+    def _open_existing_recent(self,owner,session,record,receipt,authorize,refresh_guard,principal):
+        # This private continuation only runs inside the existing favorite
+        # transaction. A current row click must return to the precise native
+        # target the user identified, not just to a window with the same title.
+        if (receipt.recent_entry is None or not self._favorite_running or
+                self._existing_recent(session,record)!=(receipt.recent_ticket,receipt.recent_entry) or
+                self._favorite_existing_target(record,authorize)!=receipt.target or
+                self._favorite_source(receipt.target,authorize)!=receipt.source):
+            reject("app_favorite_room_changed")
+        result=self._action(owner,"favorite_open_recent",receipt.recent_ticket,authorize,
+                            principal=principal,favorite_id=record["id"],refresh_guard=refresh_guard,
+                            _existing=receipt,_expected_record=record)
+        # _action returned only after publishing the newly verified exact
+        # recent/native binding. Reuse the clients' strict receipt validator.
+        return {**result,"state":"favorite_reactivated","recent_revalidate":True}
+
     def _favorite_action(self,owner,action,ticket,authorize,*,principal,favorite_id,refresh_guard):
         from app.uia.favorite_search import begin_search,verify_search,clear_search,SearchBlocked
         from app.uia import tab_retry
@@ -1769,6 +1808,21 @@ class AppRooms:
                             self._forget_favorite_window(ticket)
                             pinned_shared=None
                         pin=session.favorite_windows.get(ticket)
+                        # A stored star/rebind attached to this exact row
+                        # may be reopened immediately. Without that positive
+                        # link, a complete recent label may be offered once
+                        # for explicit comparison, never trusted by title.
+                        recent=self._existing_recent(session,record) if action=="favorite_prepare_auto" else None
+                        eligible_pins=[p for p in (pin,pinned_shared) if self._matching_favorite_pin(p,record,target)]
+                        previous_write=any(self._favorite_write_evidence(p) or not p.read_only for p in eligible_pins)
+                        if recent is not None and not previous_write:
+                            receipt=ExistingFavorite(target,source,*recent)
+                            if (session.favorites.get(ticket)==recent[0] and session.favorite_records.get(ticket)==record):
+                                return self._open_existing_recent(owner,session,record,receipt,authorize,refresh_guard,principal)
+                            nonce=secrets.token_urlsafe(24)
+                            session.favorite_search=(nonce,ticket,record.copy(),receipt,self.clock()+120)
+                            return {"state":"favorite_existing_candidate","favorite_id":ticket,"confirmation_id":nonce,
+                                    "name":record["name"],"verification":"existing_window","recent_match":recent[1].label}
                         if (self._matching_favorite_pin(pin,record,target) and
                                 not (pinned_shared is not None and self._favorite_write_evidence(pinned_shared) and
                                      not self._favorite_write_evidence(pin))):
@@ -1894,6 +1948,9 @@ class AppRooms:
                 elif action=="favorite_select_auto":
                     reject("app_room_ticket_expired")
                 if isinstance(receipt,ExistingFavorite):
+                    if action=="favorite_confirm_write" and receipt.recent_entry is not None:
+                        session.favorite_search=None # consume before any native action
+                        return self._open_existing_recent(owner,session,record,receipt,authorize,refresh_guard,principal)
                     if action not in {"favorite_confirm_existing","favorite_cancel"}:
                         return {"state":"favorite_blocked","stage":"search_recheck","reason":"app_favorite_search_unverified",
                                 "favorite_id":fid}
@@ -2211,7 +2268,7 @@ class AppRooms:
             return target
         return None
 
-    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None):
+    def _action(self,owner,action,ticket,authorize,*,principal=None,favorite_id=None,refresh_guard=None,_existing=None,_expected_record=None):
         # Fixed stage names only. A stalled native call leaves the last
         # started stage visible; no query, label, ID or text is logged.
         started=time.monotonic()
@@ -2226,7 +2283,14 @@ class AppRooms:
             # Browser and native apps share the authenticated owner's durable
             # metadata, never the per-viewer exact row or active-room receipt.
             durable={r["id"]:r.copy() for r in self.registry.list_favorites(principal)}
-            if self.favorite_search_active():
+            joining=isinstance(_existing,ExistingFavorite)
+            if joining:
+                if durable.get(favorite_id)!=_expected_record:
+                    reject("app_favorite_rebind_unverified")
+                if (not self._favorite_running or action!="favorite_open_recent" or not favorite_id or
+                        any(s.favorite_search or s.owned_query for s in self.sessions.values())):
+                    reject("app_favorite_search_pending")
+            elif self.favorite_search_active():
                 reject("app_favorite_search_pending")
             if action=="unfavorite":
                 fid=favorite_id or ticket
@@ -2246,7 +2310,7 @@ class AppRooms:
             explicit_recent=action=="favorite_open_recent"
             open_actions={"open","rebind","favorite_open_recent"}
             if (entry is None or not entry.selectable or not session.ready and
-                    (not stale or action!="open" or from_favorite is not None
+                    (not stale or (action!="open" and not joining) or from_favorite is not None
                      or not composite_row_receipt(entry))):
                 reject("app_room_ticket_expired")
             if (from_favorite is not None and durable[from_favorite]["name"]!=entry.name):
@@ -2270,7 +2334,8 @@ class AppRooms:
                 # Local manual screen must not be granted mid-operation,
                 # including a launcher restart. Same bounded busy marker
                 # as the favorite native search path; no candidate stored.
-                operation.enter_context(self._favorite_operation())
+                if not joining:
+                    operation.enter_context(self._favorite_operation())
                 # A failed revalidation is not a new list receipt.
                 session.ready=False
                 session.revalidate_recent=False
@@ -2385,6 +2450,12 @@ class AppRooms:
                         any(linked==ticket and fid in durable and current_records.get(fid)!=durable[fid]
                             for fid,linked in session.favorites.items())):
                     reject("app_favorite_rebind_unverified")
+                if joining:
+                    # Foreground is main now. Identity excludes geometry and
+                    # foreground, but includes both native IDs and process starts.
+                    before=self._favorite_existing_target(record,authorize)
+                    if before is None or before.identity()!=_existing.target.identity():
+                        reject("app_favorite_room_changed")
                 _,latest=self._snapshot(active)
                 if scoped_open:
                     if latest[:3]!=snapshot[:3]:
@@ -2399,6 +2470,8 @@ class AppRooms:
             focus=self.current.hybrid.select_open(active.shell,selected,row,entry.name,
                                                    authorize=authorize,selection_guard=check)
             trace("render_verify")
+            if joining and focus!=_existing.target.focus:
+                reject("app_favorite_room_changed")
             result=self.current._finish_open(focus,authorize)
             if result["state"]!="opened":
                 reject("app_room_open_unconfirmed")
@@ -2453,6 +2526,9 @@ class AppRooms:
                 if strong:
                     self._favorite_guard(session,authorize,refresh_guard)
                     target=self._measure_recent_favorite(prior_record,focus,authorize,recent_row=True)
+                    if joining and (target is None or target.identity()!=_existing.target.identity()):
+                        self._forget_favorite_window(fid)
+                        reject("app_favorite_room_changed")
                     if target is None:
                         self._forget_favorite_window(fid)
                         if explicit_recent:
@@ -2511,8 +2587,8 @@ class AppRooms:
                 session.active_window_receipt=(room_id,target)
             # Retained display rows still need individual fresh proofs; do
             # not claim the unseen entire recent list was refreshed.
-            session.ready=not stale
-            session.revalidate_recent=stale
+            session.ready=not (stale or joining)
+            session.revalidate_recent=stale or joining
             trace("published")
             return {"state":"opened","room_id":room_id,"name":focus.title,
                     "room_kind":verified_kind,**evidence,**({"recent_revalidate":True} if stale else {})}
