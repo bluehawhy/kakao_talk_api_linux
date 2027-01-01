@@ -1342,3 +1342,26 @@ test("ordinary recent rejection keeps actionable sidebar failure and never retri
   assert.equal(f.calls.filter(c=>c.body?.action==="open").length,1);
   assert.equal(f.el("compose").disabled,true);
 });
+
+test("existing favorite + exact displayed recent row confirms once; composer requires strict write receipt and fresh room read",async()=>{
+ for(const variant of ["ok","cancel","changed_preview","wrong_evidence","wrong_kind","wrong_room"]){
+  const saved={id:serverFavorite,name:"테스트 방",kind:"unknown",can_open:false};
+  const label=saved.name+", 확인할 최근 미리보기";
+  const f=fixture(true,{"/rooms":body=>{
+   if(!body)return listed([saved],[{id:row,name:saved.name,label,can_open:true,favorite:false}]);
+   if(body.action==="favorite_prepare_auto")return {...existingCandidate(),recent_match:variant==="changed_preview"?label+"변경":label};
+   assert.deepEqual(body,{action:variant==="cancel"?"favorite_cancel":"favorite_confirm_write",id:confirmation,favorite_id:saved.id});
+   if(variant==="cancel")return {state:"favorite_cancelled",favorite_id:saved.id};
+   return {state:"favorite_reactivated",room_id:room,favorite_id:saved.id,name:saved.name,room_kind:"unknown",
+       bound_kind:variant==="wrong_kind"?"group":"unknown",write_evidence:variant==="wrong_evidence"?"exact_search_row":"exact_recent_row",recent_revalidate:true};
+  },["/room?room_id="+room]:()=>({state:"room",room_id:room,name:variant==="wrong_room"?"다른 방":saved.name,
+      messages:[{status:"read",direction:"incoming",text:"synthetic"}]})});
+  await flush();await f.el("rooms-refresh").fire("click");
+  const msg=await selectFavorite(f,undefined,variant!=="cancel");
+  if(variant!=="changed_preview")assert.ok(msg.includes(label));
+  assert.equal(f.el("compose").disabled,variant!=="ok",variant);
+  assert.equal(f.calls.filter(c=>c.body?.action==="favorite_bind_search").length,0);
+  assert.equal(f.calls.filter(c=>c.body?.action==="favorite_confirm_write").length,["changed_preview","cancel"].includes(variant)?0:1);
+  assert.equal(f.calls.filter(c=>["/send-flow","/action","/photo"].includes(c.path)).length,0);
+ }
+});

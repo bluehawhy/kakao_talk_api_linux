@@ -362,3 +362,95 @@ class FavoriteRecentWriteTests(TestCase):
             self.service.guard_room("owner",result["room_id"],self.auth)
         self.assertIsNone(self.session.active)
         self.assert_no_message_work()
+
+    def test_autoprepare_exact_starred_row_does_not_ask_again_or_search(self):
+        tickets=self.recent_fixture()
+        fid=self.records["Alpha"]["id"]
+        self.registry.delete_favorite("device",fid)
+        saved=self.service.action("owner","favorite",tickets["Alpha"],self.auth,principal="device")
+        self.records["Alpha"]=next(r for r in self.registry.list_favorites("device") if r["id"]==saved["favorite_id"])
+        self.pin("Alpha","unknown",True) # display-only proof must not block stronger actual row selection
+        result=self.action("Alpha","favorite_prepare_auto")
+        self.assertEqual((result["state"],result["write_evidence"],result["room_kind"]),("favorite_reactivated","exact_recent_row","unknown"))
+        self.assertTrue(result["recent_revalidate"])
+        self.assertEqual(self.service.guard_room("owner",result["room_id"],self.auth),self.rooms["Alpha"].focus)
+        self.current.hybrid.select_open.assert_called_once()
+        self.begin.assert_not_called();self.clear.assert_not_called();self.assert_no_message_work()
+
+    def test_existing_unlinked_group_confirm_once_compares_whole_row_and_same_window(self):
+        name="North, East, West";label=name+", 4명, synthetic preview, 12:15"
+        self.records[name]=self.registry.add_favorite("device",name,"unknown")
+        self.rooms[name]=self.target("room",name,13,1013,(213,100,853,600));self.stack.insert(0,13)
+        self.recent_fixture((label,"Beta, independent preview, now"))
+        candidate=self.action(name,"favorite_prepare_auto")
+        self.assertEqual(candidate["recent_match"],label)
+        self.assertNotIn("room_id",candidate)
+        self.current.hybrid.select_open.assert_not_called()
+        opened=self.action(name,"favorite_confirm_write",candidate["confirmation_id"])
+        self.assertEqual(opened["name"],name)
+        self.assertEqual(opened["write_evidence"],"exact_recent_row")
+        self.assertNotIn("room_access",opened)
+        self.assertEqual(self.service.guard_room("owner",opened["room_id"],self.auth),self.rooms[name].focus)
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action(name,"favorite_confirm_write",candidate["confirmation_id"])
+        reused=self.action(name,"favorite_prepare_auto",owner="reloaded-browser")
+        self.assertNotIn("confirmation_id",reused)
+        self.assertEqual(reused["write_evidence"],"exact_recent_row")
+        self.assertNotEqual(opened["room_id"],reused["room_id"])
+        self.begin.assert_not_called();self.current.hybrid.select_open.assert_called_once()
+        self.assert_no_message_work()
+
+    def test_legacy_unlinked_window_does_not_upgrade_on_readonly_confirm(self):
+        self.recent_fixture()
+        answer=self.action("Alpha","favorite_prepare_auto")
+        res=self.action("Alpha","favorite_confirm_existing",answer["confirmation_id"])
+        self.assertEqual(res["room_access"],"read_only")
+        self.assertNotIn("write_evidence",res);self.assert_no_message_work()
+
+    def test_truncated_legacy_or_duplicate_name_is_not_an_exact_recent_candidate(self):
+        for labels in [("Alpha, East, West, 4명, group preview","Beta, preview"),
+                       ("Alpha, preview","Alpha, another preview"),("Alpha, 3명","Beta, preview")]:
+            with self.subTest(labels=labels):
+                self.recent_fixture(labels)
+                c=self.action("Alpha","favorite_prepare_auto")
+                self.assertNotIn("recent_match",c)
+                r=self.action("Alpha","favorite_confirm_write",c["confirmation_id"])
+                self.assertNotIn("room_id",r)
+                self.action("Alpha","favorite_cancel",c["confirmation_id"])
+        self.current.hybrid.select_open.assert_not_called();self.assert_no_message_work()
+
+    def test_new_write_choice_wrong_owner_replay_changed_row_or_incarnation_fail_closed(self):
+        self.recent_fixture()
+        c=self.action("Alpha","favorite_prepare_auto")
+        with self.assertRaisesRegex(NamedChatError,"app_room_ticket_expired"):
+            self.action("Alpha","favorite_confirm_write",c["confirmation_id"],owner="other")
+        self.recent_frame=frame(("Alpha, changed preview","Beta, second preview, now"))
+        with self.assertRaisesRegex(NamedChatError,"app_room_list_changed"):
+            self.action("Alpha","favorite_confirm_write",c["confirmation_id"])
+        self.current.hybrid.select_open.assert_not_called()
+        self.assertIsNone(self.session.active)
+        self.recent_fixture()
+        c=self.action("Alpha","favorite_prepare_auto")
+        select=self.current.hybrid.select_open.side_effect
+        def replace_window(*a,**kw):
+            result=select(*a,**kw)
+            room=self.rooms["Alpha"]
+            self.rooms["Alpha"]=replace(room,native=replace(room.native,hwnd=9011))
+            return result
+        self.current.hybrid.select_open.side_effect=replace_window
+        with self.assertRaisesRegex(NamedChatError,"app_favorite_room_changed"):
+            self.action("Alpha","favorite_confirm_write",c["confirmation_id"])
+        self.assertIsNone(self.session.active)
+        self.assertNotIn(self.records["Alpha"]["id"],self.service._shared_favorite_windows)
+        self.assert_no_message_work()
+
+    def test_restart_retains_durable_favorite_not_previous_window_authority(self):
+        self.link(self.recent_fixture()["Alpha"])
+        # A fresh Desktop service and newly authenticated session. No old
+        # write tokens, window pins or recent tickets cross the restart.
+        self.service=type(self.service)(self.current,registry=self.registry)
+        self.session=self.service._session("owner")
+        self.recent_fixture()
+        c=self.action("Alpha","favorite_prepare_auto")
+        self.assertIn("recent_match",c);self.assertNotIn("room_id",c)
+        self.assertFalse(self.service._shared_favorite_windows)

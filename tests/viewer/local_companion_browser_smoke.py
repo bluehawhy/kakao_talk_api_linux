@@ -87,9 +87,18 @@ def smoke(executable):
                             **({"recent_revalidate":True} if blocked else {})}
                 kw["refresh_guard"]()
                 favorite_calls.append((kind,token,kw["favorite_id"]))
-                assert kind in {"favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto","favorite_bind_search","favorite_select_write","favorite_cleanup_write"}
+                assert kind in {"favorite_prepare_auto","favorite_select_auto","favorite_cleanup_auto","favorite_bind_search","favorite_select_write","favorite_cleanup_write","favorite_confirm_write"}
+                if kind=="favorite_confirm_write":
+                    assert (token,kw["favorite_id"])==("E"*32,"G"*32)
+                    case.rooms.guard_room.return_value=case.focus
+                    return {"state":"favorite_reactivated","room_id":"L"*32,"favorite_id":"G"*32,
+                            "name":"synthetic room","room_kind":"unknown","bound_kind":"unknown",
+                            "write_evidence":"exact_recent_row","recent_revalidate":True}
                 if kind=="favorite_prepare_auto":
                     if token=="G"*32:
+                        if blocked:
+                            return {"state":"favorite_existing_candidate","favorite_id":token,"name":"synthetic room",
+                                    "verification":"existing_window","confirmation_id":"E"*32,"recent_match":"synthetic room, preview"}
                         blocked=True
                         return {"state":"favorite_blocked","stage":"search","favorite_id":token,
                                 "reason":"app_favorite_search_unverified","recent_revalidate":True}
@@ -209,11 +218,22 @@ def smoke(executable):
                     expect(page.locator("#app-favorite-choice")).to_be_hidden()
                     assert recent_opens==[f"{1:032d}"]*2 and favorite_calls[-1]==("favorite_prepare_auto","G"*32,None)
                     assert calls.count(("POST","rooms/refresh"))==1 and not received
+                    page.locator("#app-favorites button[title='synthetic room']").click()
+                    expect(page.locator("#app-favorite-choice-text")).to_contain_text("synthetic room, preview")
+                    page.locator("#app-favorite-choice-actions button").filter(has_text="연결해 열기").click()
+                    expect(page.locator("#app-compose")).to_be_enabled()
+                    expect(page.locator("#app-messages")).to_contain_text("synthetic UIA body")
+                    page.locator("#app-compose").fill("가상 입력\n123")
+                    expect(page.locator("#app-compose")).to_have_value("가상 입력\n123")
+                    page.locator("#app-compose").fill("")
+                    expect(page.locator("#app-send")).to_be_disabled()
+                    assert favorite_calls[-2:]==[("favorite_prepare_auto","G"*32,None),("favorite_confirm_write","E"*32,"G"*32)]
+                    assert calls.count(("POST","rooms/refresh"))==1 and not received
                     assert not any(method=="GET" and path.startswith("rooms") for method,path in calls)
                     assert not offsite and not errors,(len(offsite),errors)
                     assert case.current.draft.call_count==0 and case.current.send.call_count==0
                     assert not any(path in {"enroll","action","photo"} for method,path in calls)
-                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; initial_fast=1; initial_fallback=1; recent_direct_same_name=2; blocked_favorite_revalidated=1; auto_favorite_search=1; explicit_write_link=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
+                    print("actual loopback + Chromium + native FastAPI fixture: PASS; recent=5; initial_fast=1; initial_fallback=1; recent_direct_same_name=2; blocked_favorite_revalidated=1; auto_favorite_search=1; explicit_write_link=1; exact_existing_recent_write=1; screen_ws=1; fresh_app_session=1; device_code_input=0; draft_send=0; external_requests=0")
                 finally:b.close()
             revoke(BRIDGE,data["device_id"],data["device_token"],registry=case.registry)
     finally:
